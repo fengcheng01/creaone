@@ -278,6 +278,9 @@ export async function startRuntime({
       }
       emitActivity(approvalsChanged, taskResult);
     }
+    if (type === 'task_usage') {
+      personalAssistant?.observeTaskUsage(data);
+    }
     if (type === 'turn_completed' || type === 'turn_error' || type === 'task_dispatched' || type === 'task_completed') {
       projectControl?.observeEvent(type, data, { authoritative: true, taskResult });
     } else {
@@ -891,18 +894,31 @@ export async function startRuntime({
   });
   personalAssistant = new PersonalAssistantService({
     store,
+    signal: shutdown.signal,
     broadcast: payload => streams.broadcastGlobal('assistant_updated', payload),
+    onOutboxCreated: () => {
+      projectControl?.wakePending();
+    },
+    onWorkspaceRevoked: (_revokedWorkspaceIds, detail) => {
+      for (const run of detail.cancelledRuns) {
+        if (run.sessionId) {
+          queues.removeExecutionRun(run.sessionId, run.runId, run.queueItemId);
+        }
+      }
+    },
   });
   personalAssistant.ensureHomeTopic();
   projectControl = new ProjectControlService({
     home, store, writer, agent, queues, registry, models,
-    publish: (_sessionId, type, data) => publishAll(type as keyof StreamEvents, data as never),
+    assistant: personalAssistant,
+    publish: publishAll,
     signal: shutdown.signal,
     isBusy: sessionId => agent.isActive(sessionId) || pipeline.hasActiveRun(sessionId) ||
       dag?.hasActiveRun(sessionId) === true || orchestrator.hasActiveTasks(sessionId),
     broadcast: payload => streams.broadcastGlobal('project_control_updated', payload),
   });
   void projectControl.start().catch(() => {});
+  void personalAssistant.start().catch(() => {});
   const enqueueDag = async (
     sessionId: string,
     input: ReturnType<typeof startDagWorkflowSchema.parse>,
@@ -1562,6 +1578,7 @@ export async function startRuntime({
       closing ??= (async () => {
         island.close();
         shutdown.abort();
+        personalAssistant?.dispose();
         projectControl?.dispose();
         clearTimeout(indexTimer);
         clearTimeout(storageTimer);

@@ -52,6 +52,11 @@ const projectTaskToolSchema = z.object({
   /** 目标项目必须显式传入；缺省时在多授权项目场景下自动生成待确认选项目草案，绝不盲猜首个项目。 */
   workspaceId: z.string().trim().min(1).max(256).nullable().optional(),
   idempotencyKey: z.string().trim().min(1).max(256).optional(),
+  harnessId: z.string().trim().min(1).max(128).optional(),
+  providerId: z.string().trim().max(256).optional(),
+  modelId: z.string().trim().max(256).optional(),
+  modelSource: z.enum(['default', 'native', 'creaone']).optional(),
+  reasoning: z.enum(['auto', 'low', 'medium', 'high']).optional(),
 });
 
 /**
@@ -174,7 +179,14 @@ export class AssistantToolController {
           : profile.permissionCap === 'read_only'
             ? '当前权限上限为只读保护，请调整权限后再确认执行'
             : '目标项目未获授权，请先核对授权范围',
-        payload: { description: input.description },
+        payload: {
+          description: input.description,
+          ...(input.harnessId ? { harnessId: input.harnessId } : {}),
+          ...(input.providerId ? { providerId: input.providerId } : {}),
+          ...(input.modelId ? { modelId: input.modelId } : {}),
+          ...(input.modelSource ? { modelSource: input.modelSource } : {}),
+          ...(input.reasoning ? { reasoning: input.reasoning } : {}),
+        },
         idempotencyKey,
       });
       return { status: 'awaiting_confirmation', duplicate, draft };
@@ -188,6 +200,11 @@ export class AssistantToolController {
       description: input.description,
       idempotencyKey,
       autoStart: true,
+      ...(input.harnessId ? { harnessId: input.harnessId } : {}),
+      ...(input.providerId ? { providerId: input.providerId } : {}),
+      ...(input.modelId ? { modelId: input.modelId } : {}),
+      ...(input.modelSource ? { modelSource: input.modelSource } : {}),
+      ...(input.reasoning ? { reasoning: input.reasoning } : {}),
     });
     return { status: 'started', ...result };
   }

@@ -352,3 +352,472 @@ test('P1-2 多授权项目严格隔离、撤销全链路重检、预算门禁、
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('P1-1 真实守望调度、文件/Git 探针、补偿策略、到期停用、重启幂等与通知投递闭环', async t => {
+  const home = makeTempDir();
+  const wsRoot = makeTempDir();
+  let fakeNow = new Date('2026-12-28T09:00:00.000Z');
+  const now = () => new Date(fakeNow.getTime());
+  const ac = new AbortController();
+
+  // 初始化真实 Git 仓库。
+  const { execFileSync } = await import('node:child_process');
+  const { writeFileSync } = await import('node:fs');
+  execFileSync('git', ['init', '-b', 'main'], { cwd: wsRoot, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'pa@creaone.local'], { cwd: wsRoot, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'PA Test'], { cwd: wsRoot, stdio: 'ignore' });
+  writeFileSync(join(wsRoot, 'a.txt'), 'v1\n');
+  execFileSync('git', ['add', 'a.txt'], { cwd: wsRoot, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: wsRoot, stdio: 'ignore' });
+  execFileSync('git', ['tag', 'v1.0.0'], { cwd: wsRoot, stdio: 'ignore' });
+
+  let store = new Store(home);
+  const ws = store.createWorkspace({ name: 'Release 项目', kind: 'coding', rootPath: wsRoot });
+  const { ProjectControlService } = await import('../src/runtime/project-control.ts');
+  const { MessageQueues } = await import('../src/runtime/message-queue.ts');
+  const makeSvc = (s) => new PersonalAssistantService({ store: s, now, signal: ac.signal });
+  const makePc = (s, pa) => {
+    const agent = {
+      isActive: () => false, activeTurnId: () => undefined, hasBackgroundTasks: () => false,
+      abort: async () => {}, start: () => { throw new Error('unexpected'); }, acceptsInstruction: () => false,
+    };
+    const queues = new MessageQueues({
+      store: s, agent, publish: () => {}, hasPending: () => false, acceptsInstruction: () => false,
+      isBusy: () => false, checkAvailable: () => {}, startWorkflow: async () => {},
+      startDag: async () => {}, editDagPrompt: () => {}, cancelQueuedDag: () => {},
+      cancelQueuedExecutionRun: () => {},
+    });
+    return new ProjectControlService({
+      home, store: s, agent, queues, assistant: pa,
+      registry: { has: () => true, get: () => undefined, cachedInfo: () => undefined },
+      publish: () => {}, isBusy: () => false, signal: ac.signal,
+    });
+  };
+  t.after(() => {
+    ac.abort();
+    try { store.close(); } catch { /* 已关闭 */ }
+    rmSync(home, { recursive: true, force: true });
+    rmSync(wsRoot, { recursive: true, force: true });
+  });
+
+  let assistant = makeSvc(store);
+  let pc = makePc(store, assistant);
+  const topic = assistant.ensureHomeTopic();
+  assistant.updateProfile({ authorizedWorkspaceIds: [ws.id], proactiveEnabled: true, proactiveDailyCap: 20 });
+
+  // 1. 创建 git_tag 守望（每 60 分钟，命中一次即停用）与 skip/latest 周期提醒。
+  const { watch: tagWatch } = assistant.createWatch({
+    kind: 'watch', title: '新版本标签守望', prompt: '发现新标签提醒我',
+    workspaceId: ws.id, originTopicId: topic.sessionId,
+    rule: { scheduleType: 'interval', everyMinutes: 60 },
+    stopPolicy: 'once_on_trigger',
+    watchCondition: { probeType: 'git_tag', lastTag: 'v1.0.0' },
+    checkMode: 'lightweight_probe',
+    idempotencyKey: 'watch-tag-1',
+  });
+  const { watch: skipWatch } = assistant.createWatch({
+    kind: 'periodic', title: '跨天跳过检查', prompt: '每天提醒',
+    workspaceId: ws.id, originTopicId: topic.sessionId,
+    rule: { scheduleType: 'daily', time: '09:00' },
+    stopPolicy: 'manual', catchUpPolicy: 'skip', notifyPolicy: 'always',
+    idempotencyKey: 'watch-skip-1',
+  });
+  const { watch: latestWatch } = assistant.createWatch({
+    kind: 'periodic', title: '停机补偿一次', prompt: '停机后只补一次',
+    workspaceId: ws.id, originTopicId: topic.sessionId,
+    rule: { scheduleType: 'daily', time: '09:00' },
+    stopPolicy: 'manual', catchUpPolicy: 'latest', notifyPolicy: 'always',
+    idempotencyKey: 'watch-latest-1',
+  });
+  const { watch: untilWatch } = assistant.createWatch({
+    kind: 'periodic', title: '到期自动停用', prompt: '临时提醒',
+    workspaceId: ws.id, originTopicId: topic.sessionId,
+    rule: { scheduleType: 'interval', everyMinutes: 30 },
+    stopPolicy: 'until_at',
+    watchCondition: { untilAt: '2026-12-28T09:30:00.000Z' },
+    notifyPolicy: 'always',
+    idempotencyKey: 'watch-until-1',
+  });
+
+  // 未到期不触发。
+  const early = await assistant.tickWatches();
+  assert.equal(early.checked, 0);
+
+  // 推进 60 分钟：tagWatch 到期但无新 tag，不通知并推进 next_due_at。
+  fakeNow = new Date('2026-12-28T10:00:00.000Z');
+  const firstTick = await assistant.tickWatches();
+  assert.ok(firstTick.checked >= 1);
+  assert.equal(assistant.repository.getWatch(tagWatch.id).enabled, true);
+  assert.equal(assistant.repository.getWatch(untilWatch.id).enabled, false, '超过 untilAt 必须自动停用');
+  assert.equal(
+    store.get("SELECT count(*) AS c FROM execution_outbox WHERE delivery_kind='notification'").c,
+    0,
+  );
+
+  // 真实打上新 Git Tag，并推进假时钟 60 分钟触发命中 + 投递到目标话题。
+  execFileSync('git', ['tag', 'v1.1.0'], { cwd: wsRoot, stdio: 'ignore' });
+  fakeNow = new Date('2026-12-28T11:00:00.000Z');
+  await assistant.tickWatches();
+  await pc.deliverPending();
+
+  const afterHit = assistant.repository.getWatch(tagWatch.id);
+  assert.equal(afterHit.enabled, false, 'once_on_trigger 命中后原子停用');
+  const topicMsgs = store.all(
+    "SELECT payload_json FROM events WHERE session_id=? AND type='assistant_message'",
+    topic.sessionId,
+  );
+  assert.ok(topicMsgs.some(m => String(m.payload_json).includes('v1.1.0')), '通知必须真实写入目标话题');
+
+  // 模拟停机 3 天后重启：skip 不补跑，latest 最多补跑 1 次并推进未来。
+  fakeNow = new Date('2027-01-01T12:00:00.000Z');
+  store.close();
+  store = new Store(home);
+  assistant = makeSvc(store);
+  pc = makePc(store, assistant);
+  await assistant.tickWatches();
+  await pc.deliverPending();
+
+  const skipRuns = store.all("SELECT status FROM execution_runs WHERE watch_id=?", skipWatch.id);
+  assert.equal(skipRuns.filter(r => r.status === 'succeeded').length, 0, 'skip 策略不得补跑');
+  const latestRuns = store.all("SELECT status FROM execution_runs WHERE watch_id=?", latestWatch.id);
+  assert.equal(latestRuns.filter(r => r.status === 'succeeded').length, 1, 'latest 策略停机 3 天最多补跑 1 次');
+  assert.ok(Date.parse(assistant.repository.getWatch(latestWatch.id).nextDueAt) > fakeNow.getTime());
+
+  // 同一时间再次 tick 不重复通知（重启幂等）。
+  const countBefore = store.get("SELECT count(*) AS c FROM execution_outbox WHERE delivery_kind='notification'").c;
+  await assistant.tickWatches();
+  assert.equal(store.get("SELECT count(*) AS c FROM execution_outbox WHERE delivery_kind='notification'").c, countBefore);
+
+  // 暂停与恢复守望：暂停后跨越到期点绝不触发，恢复后按新到期点正常触发并投递通知。
+  const { watch: pauseWatch } = assistant.createWatch({
+    kind: 'periodic', title: '暂停恢复提醒', prompt: '恢复后应送达',
+    workspaceId: ws.id, originTopicId: topic.sessionId,
+    rule: { scheduleType: 'interval', everyMinutes: 30 },
+    stopPolicy: 'once_on_trigger', notifyPolicy: 'always',
+    idempotencyKey: 'watch-pause-1',
+  });
+  const paused = assistant.updateWatch(pauseWatch.id, { enabled: false });
+  assert.equal(paused.enabled, false);
+  assert.equal(paused.nextDueAt, null);
+  fakeNow = new Date('2027-01-01T14:00:00.000Z');
+  await assistant.tickWatches();
+  await pc.deliverPending();
+  assert.equal(store.all("SELECT id FROM execution_runs WHERE watch_id=?", pauseWatch.id).length, 0, '暂停期间不得触发');
+
+  const resumed = assistant.updateWatch(pauseWatch.id, { enabled: true });
+  assert.equal(resumed.enabled, true);
+  fakeNow = new Date(Date.parse(resumed.nextDueAt) + 1000);
+  await assistant.tickWatches();
+  await pc.deliverPending();
+  assert.equal(assistant.repository.getWatch(pauseWatch.id).enabled, false, '恢复后命中 once_on_trigger 停用');
+  const resumedMsgs = store.all(
+    "SELECT payload_json FROM events WHERE session_id=? AND type='assistant_message'",
+    topic.sessionId,
+  );
+  assert.ok(resumedMsgs.some(m => String(m.payload_json).includes('恢复后应送达')));
+});
+
+test('P1-2 助手交办任务在目标授权项目创建独立执行会话、按所选引擎启动并把结果回流到发起话题', async t => {
+  const home = makeTempDir();
+  const wsRoot = makeTempDir();
+  const ac = new AbortController();
+  const store = new Store(home);
+  const ws = store.createWorkspace({ name: '工程项目', kind: 'coding', rootPath: wsRoot });
+  const { ProjectControlService } = await import('../src/runtime/project-control.ts');
+  const { MessageQueues } = await import('../src/runtime/message-queue.ts');
+  const { TaskResultTracker } = await import('../src/runtime/activity-results.ts');
+  t.after(() => {
+    ac.abort();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+    rmSync(wsRoot, { recursive: true, force: true });
+  });
+
+  const startCalls = [];
+  const tracker = new TaskResultTracker();
+  const active = new Set();
+  const assistant = new PersonalAssistantService({ store, signal: ac.signal });
+  const originTopic = assistant.ensureHomeTopic();
+  assistant.updateProfile({ authorizedWorkspaceIds: [ws.id], permissionCap: 'standard' });
+
+  let pc;
+  const agent = {
+    isActive: id => active.has(id), activeTurnId: () => undefined, hasBackgroundTasks: () => false,
+    abort: async () => {}, acceptsInstruction: () => false,
+    start: (sessionId, input, _a, _b, _c, execution) => {
+      startCalls.push({ sessionId, input, execution });
+      const turnId = `pa-turn-${startCalls.length}`;
+      active.add(sessionId);
+      pc.repository.bindRunTurn(execution.executionRunId, turnId, sessionId, null);
+      return { turnId, ready: Promise.resolve() };
+    },
+  };
+  const publish = (type, data) => {
+    const signal = tracker.accept(type, data);
+    if (type === 'turn_completed' || type === 'turn_error' || type === 'task_dispatched' || type === 'task_completed') {
+      pc.observeEvent(type, data, { authoritative: true, taskResult: signal });
+    } else {
+      pc.observeEvent(type, data);
+    }
+  };
+  const queues = new MessageQueues({
+    store, agent, publish, hasPending: () => false, acceptsInstruction: () => false,
+    isBusy: id => active.has(id), checkAvailable: () => {}, startWorkflow: async () => {},
+    startDag: async () => {}, editDagPrompt: () => {}, cancelQueuedDag: () => {},
+    cancelQueuedExecutionRun: () => {},
+  });
+  pc = new ProjectControlService({
+    home, store, agent, queues, assistant,
+    registry: { has: id => id === 'creaone-native' || id === 'claude-code', get: () => undefined, cachedInfo: () => undefined },
+    publish, isBusy: id => active.has(id), signal: ac.signal,
+  });
+
+  // 助手交办任务（指定 claude-code 引擎）。
+  const created = assistant.createProjectTaskDirect({
+    workspaceId: ws.id,
+    topicId: originTopic.sessionId,
+    title: '修复 Windows 路径编码',
+    description: '修复并运行单测',
+    idempotencyKey: 'pa-proj-1',
+    autoStart: true,
+    harnessId: 'claude-code',
+  });
+  await pc.deliverPending();
+
+  assert.equal(startCalls.length, 1);
+  const execSessionId = startCalls[0].sessionId;
+  assert.notEqual(execSessionId, originTopic.sessionId, '严禁把发起话题作为项目执行会话');
+  assert.equal(store.session(execSessionId).workspaceId, ws.id, '必须在目标授权项目下创建独立执行会话');
+  assert.equal(startCalls[0].input.harnessId, 'claude-code', '应使用指定引擎');
+
+  // 模拟执行会话产出一份答复并结束轮次。
+  store.append(execSessionId, 'assistant', 'assistant_message', { content: '已修复路径编码并通过 12 项单测。' });
+  const turnId = pc.repository.run(created.runId).turnId;
+  active.delete(execSessionId);
+  publish('turn_completed', { sessionId: execSessionId, turnId, finishReason: 'stop' });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  await pc.deliverPending();
+
+  assert.equal(pc.repository.task(created.taskId).status, 'pending_acceptance');
+  const feedback = store.all(
+    "SELECT payload_json FROM events WHERE session_id=? AND type='assistant_message'",
+    originTopic.sessionId,
+  );
+  assert.ok(
+    feedback.some(e => String(e.payload_json).includes('已修复路径编码并通过 12 项单测')),
+    '终态结果摘要应回流投递回发起话题',
+  );
+});
+
+test('P1-3 真实预算事件流汇总、记忆整理记账、重启保持、门禁拦截与跨日重置', async t => {
+  const home = makeTempDir();
+  const wsRoot = makeTempDir();
+  let fakeNow = new Date('2026-12-28T10:00:00.000Z');
+  const now = () => new Date(fakeNow.getTime());
+  let store = new Store(home);
+  const ws = store.createWorkspace({ name: '普通项目', kind: 'coding', rootPath: wsRoot });
+  const normalSession = store.createSession({ workspaceId: ws.id, title: '普通对话' });
+  t.after(() => {
+    try { store.close(); } catch { /* 已关闭 */ }
+    rmSync(home, { recursive: true, force: true });
+    rmSync(wsRoot, { recursive: true, force: true });
+  });
+
+  let assistant = new PersonalAssistantService({ store, now });
+  const topic = assistant.ensureHomeTopic();
+  assistant.updateProfile({
+    dailyTokenBudget: 1000,
+    dailyCallBudget: 3,
+    proactiveDailyCap: 1,
+    memoryUpkeepDailyCap: 1,
+    proactiveEnabled: true,
+    memoryUpkeepEnabled: true,
+    budgetExceededAction: 'block_new',
+    authorizedWorkspaceIds: [ws.id],
+  });
+
+  // 通过真实 TaskUsageTracker 驱动 task_usage 事件流：普通项目会话不得计入个人助手预算。
+  const { TaskUsageTracker } = await import('../src/runtime/task-usage.ts');
+  const observedEvents = [];
+  const tracker = new TaskUsageTracker({
+    store,
+    publish: (type, data) => {
+      if (type === 'task_usage') {
+        observedEvents.push(assistant.observeTaskUsage(data));
+      }
+    },
+  });
+  await tracker.track({ sessionId: normalSession.id, turnId: 'n-turn-1' }, false, async () => {
+    tracker.before({ sessionId: normalSession.id, turnId: 'n-turn-1' }, 'main');
+    tracker.record({ sessionId: normalSession.id, turnId: 'n-turn-1' }, 'main', {
+      inputTokens: 9000, outputTokens: 9000,
+    });
+  });
+  assert.ok(observedEvents.length > 0 && observedEvents.every(e => e.recorded === false), '普通项目会话真实 task_usage 事件不得计入');
+  assert.equal(assistant.getUsage().totalTokens, 0);
+
+  // 通过真实 TaskUsageTracker 驱动助手对话轮次：同轮次两次 record 按修订号覆盖，不重复累加。
+  await tracker.track({ sessionId: topic.sessionId, turnId: 'a-turn-1' }, false, async () => {
+    tracker.before({ sessionId: topic.sessionId, turnId: 'a-turn-1' }, 'main');
+    tracker.record({ sessionId: topic.sessionId, turnId: 'a-turn-1' }, 'main', {
+      inputTokens: 400, outputTokens: 200,
+    });
+    tracker.record({ sessionId: topic.sessionId, turnId: 'a-turn-1' }, 'main', {
+      inputTokens: 50, outputTokens: 50,
+    });
+  });
+  assert.equal(assistant.getUsage().totalTokens, 700);
+  assert.equal(assistant.getUsage().calls, 1);
+
+  // 真实执行记忆整理（清理过期与同 scope+title 重复记忆）并计入 memoryUpkeepRuns。
+  assistant.createMemory({
+    kind: 'fact', scope: 'personal', title: '过期记忆', content: 'old',
+    expiresAt: '2026-12-27T00:00:00.000Z',
+  });
+  assistant.createMemory({ kind: 'rule', scope: 'personal', title: '重复规则', content: 'v1', pinned: false });
+  assistant.createMemory({ kind: 'rule', scope: 'personal', title: '重复规则', content: 'v2', pinned: true });
+  const upkeep1 = assistant.runMemoryUpkeep();
+  assert.equal(upkeep1.ran, true);
+  assert.equal(upkeep1.expiredDeleted, 1);
+  assert.equal(upkeep1.deduplicated, 1);
+  assert.equal(assistant.runMemoryUpkeep().ran, false, '达今日记忆整理上限后必须拦截');
+
+  // 真实守望检查一次消耗 proactiveRuns。
+  assistant.createWatch({
+    kind: 'periodic', title: '单次主动检查', prompt: 'check', workspaceId: ws.id, originTopicId: topic.sessionId,
+    rule: { scheduleType: 'interval', everyMinutes: 15 }, notifyPolicy: 'always', idempotencyKey: 'b-watch',
+  });
+  fakeNow = new Date('2026-12-28T10:15:00.000Z');
+  await assistant.tickWatches();
+  assert.equal(assistant.canRunProactive('watch').allowed, false, '达 proactiveDailyCap 后必须拦截');
+
+  // 模拟重启：累计用量与门禁严格保持。
+  store.close();
+  store = new Store(home);
+  assistant = new PersonalAssistantService({ store, now });
+  assert.equal(assistant.getUsage().totalTokens, 700);
+  assert.equal(assistant.getUsage().calls, 3);
+  assert.equal(assistant.getUsage().exceeded, true);
+  assert.throws(() => assistant.createProjectTaskDirect({
+    workspaceId: ws.id, title: '超预算任务', idempotencyKey: 'over-budget-1',
+  }), /预算上限/);
+
+  // 假时钟跨天后预算自动重置。
+  fakeNow = new Date('2026-12-29T10:00:00.000Z');
+  assert.equal(assistant.getUsage().totalTokens, 0);
+  assert.equal(assistant.getUsage().exceeded, false);
+  assert.equal(assistant.canRunProactive('watch').allowed, true);
+});
+
+test('P1-4 授权撤销严格隔离无关普通项目任务，并在派发前实时复核拦截助手任务', async t => {
+  const home = makeTempDir();
+  const wsRoot = makeTempDir();
+  const ac = new AbortController();
+  const store = new Store(home);
+  const ws = store.createWorkspace({ name: '共存项目', kind: 'coding', rootPath: wsRoot });
+  const normalSession = store.createSession({ workspaceId: ws.id, title: '普通会话' });
+  const { ProjectControlService } = await import('../src/runtime/project-control.ts');
+  const { MessageQueues } = await import('../src/runtime/message-queue.ts');
+  t.after(() => {
+    ac.abort();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+    rmSync(wsRoot, { recursive: true, force: true });
+  });
+
+  const started = [];
+  const active = new Set([normalSession.id]);
+  let pc;
+  const agent = {
+    isActive: id => active.has(id), activeTurnId: () => undefined, hasBackgroundTasks: () => false,
+    abort: async () => {}, acceptsInstruction: () => false,
+    start: (sessionId, input, _a, _b, _c, execution) => {
+      started.push({ sessionId, input, execution });
+      active.add(sessionId);
+      const turnId = `iso-turn-${started.length}`;
+      pc.repository.bindRunTurn(execution.executionRunId, turnId, sessionId, null);
+      return { turnId, ready: Promise.resolve() };
+    },
+  };
+  let queues;
+  queues = new MessageQueues({
+    store, agent, publish: () => {}, hasPending: () => false, acceptsInstruction: () => false,
+    isBusy: id => active.has(id), checkAvailable: () => {}, startWorkflow: async () => {},
+    startDag: async () => {}, editDagPrompt: () => {}, cancelQueuedDag: () => {},
+    cancelQueuedExecutionRun: () => {},
+  });
+  const assistant = new PersonalAssistantService({
+    store, signal: ac.signal,
+    onWorkspaceRevoked: (_ids, detail) => {
+      for (const r of detail.cancelledRuns) {
+        if (r.sessionId) queues.removeExecutionRun(r.sessionId, r.runId, r.queueItemId);
+      }
+    },
+  });
+  pc = new ProjectControlService({
+    home, store, agent, queues, assistant,
+    registry: { has: () => true, get: () => undefined, cachedInfo: () => undefined },
+    publish: () => {}, isBusy: id => active.has(id), signal: ac.signal,
+  });
+
+  assistant.updateProfile({ authorizedWorkspaceIds: [ws.id], permissionCap: 'standard' });
+
+  // 同一项目内并存：1 个普通项目任务（排队中）+ 1 个助手交办任务（排队中）+ 1 个助手守望。
+  const normalTask = await pc.createTask({ workspaceId: ws.id, title: '普通项目任务' });
+  const normalAssigned = await pc.assignTask(normalTask.id, {
+    requestId: 'normal-iso-1', expectedRevision: normalTask.revision,
+    assigneeKind: 'agent', assigneeId: 'creaone-native', linkedSessionId: normalSession.id,
+  });
+  assert.equal(normalAssigned.status, 'queued');
+  assert.equal(queues.get(normalSession.id).items.length, 1);
+
+  const paCreated = assistant.createProjectTaskDirect({
+    workspaceId: ws.id, title: '助手交办任务', idempotencyKey: 'pa-iso-1',
+  });
+  const { watch } = assistant.createWatch({
+    kind: 'watch', title: '助手守望', prompt: 'check', workspaceId: ws.id,
+    rule: { scheduleType: 'daily', time: '09:00' }, idempotencyKey: 'wa-iso-1',
+  });
+
+  // 撤销助手对该项目的授权。
+  assistant.updateProfile({ authorizedWorkspaceIds: [] });
+
+  // 断言：助手守望暂停、助手交办任务 Run/Outbox/Task 全一致取消；普通项目任务与队列完好无损。
+  assert.equal(assistant.repository.getWatch(watch.id).enabled, false);
+  assert.equal(pc.repository.run(paCreated.runId).status, 'cancelled');
+  assert.equal(pc.repository.task(paCreated.taskId).status, 'cancelled');
+  assert.equal(pc.repository.task(paCreated.taskId).activeRunId, null);
+
+  assert.equal(pc.repository.run(normalAssigned.activeRunId).status, 'queued', '普通项目 Run 不得受撤权影响');
+  assert.equal(pc.repository.task(normalTask.id).status, 'queued', '普通项目任务状态不得受撤权影响');
+  assert.equal(queues.get(normalSession.id).items.length, 1, '普通项目队列项不得受撤权影响');
+
+  // 释放普通会话后，普通项目任务可正常出队启动。
+  active.delete(normalSession.id);
+  queues.advance(normalSession.id);
+  assert.equal(started.length, 1);
+  assert.equal(started[0].sessionId, normalSession.id);
+  assert.equal(pc.repository.run(normalAssigned.activeRunId).status, 'running');
+
+  // 派发前运行时授权与只读降级复核：绕过 updateProfile 直接将库内助手降级为 read_only 后再派发，
+  // deliverOutboxOnce 必须实时拦下助手任务，同时普通项目任务不受任何影响。
+  assistant.updateProfile({ authorizedWorkspaceIds: [ws.id], permissionCap: 'standard' });
+  const paBlocked = assistant.createProjectTaskDirect({
+    workspaceId: ws.id, title: '派发前降级拦截任务', idempotencyKey: 'pa-iso-ro-1',
+  });
+  store.run("UPDATE assistant_profile SET permission_cap='read_only' WHERE id='default'");
+  await pc.deliverPending();
+  assert.equal(pc.repository.run(paBlocked.runId).status, 'failed');
+  assert.equal(pc.repository.task(paBlocked.taskId).status, 'failed');
+  assert.equal(pc.repository.task(paBlocked.taskId).activeRunId, null);
+  assert.equal(started.length, 1, '被运行时复核拦截的助手任务不得启动引擎');
+
+  const normalTask2 = await pc.createTask({ workspaceId: ws.id, title: '只读降级期间的普通任务' });
+  const normalAssigned2 = await pc.assignTask(normalTask2.id, {
+    requestId: 'normal-iso-2', expectedRevision: normalTask2.revision,
+    assigneeKind: 'agent', assigneeId: 'creaone-native',
+  });
+  assert.equal(normalAssigned2.status, 'in_progress');
+  assert.equal(started.length, 2, '助手降级只读不得影响普通项目任务正常派发');
+});

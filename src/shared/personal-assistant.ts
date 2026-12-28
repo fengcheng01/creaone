@@ -190,6 +190,11 @@ export const assistantProjectTaskCreateSchema = z.object({
   description: z.string().trim().max(50_000).default(''),
   idempotencyKey: z.string().trim().min(1).max(256),
   autoStart: z.boolean().default(true),
+  harnessId: z.string().trim().min(1).max(128).optional(),
+  providerId: z.string().trim().max(256).optional(),
+  modelId: z.string().trim().max(256).optional(),
+  modelSource: z.enum(['default', 'native', 'creaone']).optional(),
+  reasoning: z.enum(['auto', 'low', 'medium', 'high']).optional(),
 });
 export type AssistantProjectTaskCreate = z.infer<typeof assistantProjectTaskCreateSchema>;
 

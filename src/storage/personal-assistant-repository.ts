@@ -463,20 +463,62 @@ export class PersonalAssistantRepository {
     return current.authorizedWorkspaceIds.includes(workspaceId);
   }
 
-  /** 撤销授权或降级权限后，清理受影响的守望、排队任务和话题原生会话绑定。 */
+  /** 撤销授权或降级权限后，仅清理受影响的助手守望、助手排队任务与话题原生会话绑定，严禁影响无关普通项目任务。 */
   invalidateRevokedWorkspaceAccess(revokedWorkspaceIds: string[], permissionDowngraded = false): {
     pausedWatchIds: string[];
     cancelledRunIds: string[];
     clearedBindingSessionIds: string[];
+    cancelledRuns: Array<{ runId: string; taskId: string | null; sessionId: string | null; queueItemId: string | null }>;
   } {
     if (!revokedWorkspaceIds.length && !permissionDowngraded) {
-      return { pausedWatchIds: [], cancelledRunIds: [], clearedBindingSessionIds: [] };
+      return { pausedWatchIds: [], cancelledRunIds: [], clearedBindingSessionIds: [], cancelledRuns: [] };
     }
     return this.store.transaction(() => {
       const now = nowIso();
       const pausedWatchIds: string[] = [];
       const cancelledRunIds: string[] = [];
       const clearedBindingSessionIds: string[] = [];
+      const cancelledRuns: Array<{ runId: string; taskId: string | null; sessionId: string | null; queueItemId: string | null }> = [];
+
+      const cancelAssistantRunRow = (
+        row: { id: string; taskId: string | null; sessionId: string | null; queueItemId: string | null },
+        reason: string,
+        eventMessage: string,
+      ) => {
+        if (cancelledRunIds.includes(row.id)) return;
+        this.store.run(
+          `UPDATE execution_runs SET status='cancelled', reason=?,
+            ended_at=?, updated_at=? WHERE id=? AND status IN ('pending','queued')`,
+          reason, now, now, row.id,
+        );
+        this.store.run(
+          `UPDATE execution_outbox SET state='cancelled', last_error=?,
+            updated_at=? WHERE run_id=? AND state IN ('pending','dispatching','retry_wait')`,
+          reason, now, row.id,
+        );
+        if (row.taskId) {
+          const info = this.store.run(
+            `UPDATE project_tasks SET status='cancelled', active_run_id=NULL,
+              revision=revision+1, updated_at=?
+             WHERE id=? AND active_run_id=?`,
+            now, row.taskId, row.id,
+          );
+          if (Number(info.changes) > 0) {
+            this.store.run(
+              `INSERT INTO project_task_events(id, task_id, kind, message, metadata_json, created_at)
+               VALUES (?, ?, 'cancelled', ?, ?, ?)`,
+              randomUUID(), row.taskId, eventMessage, JSON.stringify({ runId: row.id, reason }), now,
+            );
+          }
+        }
+        cancelledRunIds.push(row.id);
+        cancelledRuns.push({
+          runId: row.id,
+          taskId: row.taskId,
+          sessionId: row.sessionId,
+          queueItemId: row.queueItemId,
+        });
+      };
 
       if (revokedWorkspaceIds.length > 0) {
         const placeholders = revokedWorkspaceIds.map(() => '?').join(',');
@@ -487,29 +529,24 @@ export class PersonalAssistantRepository {
         );
         for (const row of watchRows) {
           this.store.run(
-            'UPDATE assistant_watches SET enabled=0, revision=revision+1, updated_at=? WHERE id=?',
+            'UPDATE assistant_watches SET enabled=0, next_due_at=NULL, revision=revision+1, updated_at=? WHERE id=?',
             now, row.id,
           );
           pausedWatchIds.push(row.id);
         }
-        // 2. 取消尚未真正运行的排队任务与对应 outbox。
-        const runRows = this.store.all<{ id: string }>(
-          `SELECT id FROM execution_runs
-           WHERE workspace_id IN (${placeholders}) AND status IN ('pending','queued')`,
+        // 2. 仅取消属于个人助手/守望的待执行排队任务，严禁误伤 trigger IN ('task','review') 的普通项目任务。
+        const runRows = this.store.all<{
+          id: string; taskId: string | null; sessionId: string | null; queueItemId: string | null;
+        }>(
+          `SELECT id, task_id AS taskId, session_id AS sessionId, queue_item_id AS queueItemId
+           FROM execution_runs
+           WHERE workspace_id IN (${placeholders})
+             AND trigger IN ('assistant','watch')
+             AND status IN ('pending','queued')`,
           ...revokedWorkspaceIds,
         );
         for (const row of runRows) {
-          this.store.run(
-            `UPDATE execution_runs SET status='cancelled', reason='workspace_authorization_revoked',
-              ended_at=?, updated_at=? WHERE id=?`,
-            now, now, row.id,
-          );
-          this.store.run(
-            `UPDATE execution_outbox SET state='cancelled', last_error='workspace_authorization_revoked',
-              updated_at=? WHERE run_id=? AND state IN ('pending','sending','retry_wait')`,
-            now, row.id,
-          );
-          cancelledRunIds.push(row.id);
+          cancelAssistantRunRow(row, 'workspace_authorization_revoked', '项目授权已撤销，已取消助手排队任务');
         }
         // 3. 清理绑定被撤销项目的助手话题外部原生会话恢复句柄，防止恢复越权上下文。
         const topicRows = this.store.all<{ sessionId: string }>(
@@ -523,27 +560,20 @@ export class PersonalAssistantRepository {
       }
 
       if (permissionDowngraded) {
-        // 降级只读时同样清理待执行的标准写入类排队任务。
-        const queuedRows = this.store.all<{ id: string }>(
-          `SELECT id FROM execution_runs
+        // 降级只读时仅清理助手待执行的标准写入类排队任务，不影响普通项目任务。
+        const queuedRows = this.store.all<{
+          id: string; taskId: string | null; sessionId: string | null; queueItemId: string | null;
+        }>(
+          `SELECT id, task_id AS taskId, session_id AS sessionId, queue_item_id AS queueItemId
+           FROM execution_runs
            WHERE trigger='assistant' AND status IN ('pending','queued')`,
         );
         for (const row of queuedRows) {
-          this.store.run(
-            `UPDATE execution_runs SET status='cancelled', reason='permission_downgraded_read_only',
-              ended_at=?, updated_at=? WHERE id=?`,
-            now, now, row.id,
-          );
-          this.store.run(
-            `UPDATE execution_outbox SET state='cancelled', last_error='permission_downgraded_read_only',
-              updated_at=? WHERE run_id=? AND state IN ('pending','sending','retry_wait')`,
-            now, row.id,
-          );
-          if (!cancelledRunIds.includes(row.id)) cancelledRunIds.push(row.id);
+          cancelAssistantRunRow(row, 'permission_downgraded_read_only', '助手权限已降级为只读，已取消助手排队任务');
         }
       }
 
-      return { pausedWatchIds, cancelledRunIds, clearedBindingSessionIds };
+      return { pausedWatchIds, cancelledRunIds, clearedBindingSessionIds, cancelledRuns };
     });
   }
 
@@ -814,8 +844,106 @@ export class PersonalAssistantRepository {
     return row ? mapWatch(row) : null;
   }
 
-  /** 幂等创建守望/周期计划（支持直接执行免审批路径同样防重复）。 */
-  createWatchIdempotent(raw: AssistantWatchCreate): { watch: AssistantWatch; duplicate: boolean } {
+  /** 查询已到期的启用守望/周期计划。 */
+  dueWatches(atIso: string): AssistantWatch[] {
+    return this.store.all<WatchRow>(
+      `${WATCH_SELECT} WHERE enabled=1 AND next_due_at IS NOT NULL AND next_due_at <= ?
+       ORDER BY next_due_at ASC, id ASC`,
+      atIso,
+    ).map(mapWatch);
+  }
+
+  /** 查询所有启用守望中最早的下次到期时间。 */
+  nextWatchDueAt(): string | null {
+    const row = this.store.get<{ nextDueAt: string | null }>(
+      `SELECT MIN(next_due_at) AS nextDueAt FROM assistant_watches WHERE enabled=1 AND next_due_at IS NOT NULL`,
+    );
+    return row?.nextDueAt ?? null;
+  }
+
+  /** 检查未命中、跳过或停用后推进守望状态，必要时幂等记录 skipped 运行。 */
+  advanceWatchAfterCheck(watchId: string, input: {
+    expectedRevision: number;
+    nextDueAt: string | null;
+    enabled?: boolean;
+    lastResult: Record<string, unknown>;
+    newCondition?: Record<string, unknown>;
+    nowDate?: Date;
+    skipRun?: { occurrenceKey: string; scheduledFor: string; reason: string };
+  }): AssistantWatch {
+    return this.store.transaction(() => {
+      const existing = this.getWatch(watchId);
+      if (!existing) throw new ApiError(40401, '守望或计划不存在');
+      if (existing.revision !== input.expectedRevision) {
+        throw new ApiError(40901, '该守望或计划已变更，请刷新后重试');
+      }
+      const now = (input.nowDate ?? new Date()).toISOString();
+      const nextEnabled = input.enabled !== undefined ? input.enabled : existing.enabled;
+      const nextCondition = input.newCondition ?? existing.watchCondition;
+      if (input.skipRun) {
+        this.store.run(
+          `INSERT OR IGNORE INTO execution_runs(
+            id, task_id, watch_id, scheduled_for, trigger, job_kind, idempotency_key,
+            assignment_revision, config_snapshot_json, workspace_id, session_id,
+            status, reason, evidence_refs_json, notify_state, started_at, ended_at, created_at, updated_at
+          ) VALUES (?, NULL, ?, ?, 'watch', 'watch_check', ?, ?, ?, ?, ?, 'skipped', ?, '[]', 'silent', ?, ?, ?, ?)`,
+          `run-watch-skip-${randomUUID()}`,
+          existing.id,
+          input.skipRun.scheduledFor,
+          input.skipRun.occurrenceKey,
+          existing.revision,
+          JSON.stringify({ checkMode: existing.checkMode, stopPolicy: existing.stopPolicy }),
+          existing.workspaceId ?? PERSONAL_WORKSPACE_ID,
+          existing.originTopicId,
+          input.skipRun.reason,
+          now, now, now, now,
+        );
+      }
+      this.store.run(
+        `UPDATE assistant_watches SET
+          enabled=?, next_due_at=?, watch_condition_json=?, last_result_json=?,
+          revision=revision+1, updated_at=?
+         WHERE id=? AND revision=?`,
+        nextEnabled ? 1 : 0,
+        nextEnabled ? input.nextDueAt : null,
+        JSON.stringify(nextCondition),
+        JSON.stringify(input.lastResult),
+        now, existing.id, existing.revision,
+      );
+      return this.getWatch(existing.id)!;
+    });
+  }
+
+  /** 执行一次真实记忆整理：清理过期记忆并去除同 scope+title 的低优先级旧重复条目。 */
+  runMemoryUpkeepAtomic(nowDate = new Date()): { expiredDeleted: number; deduplicated: number } {
+    return this.store.transaction(() => {
+      const now = nowDate.toISOString();
+      const expired = this.store.run(
+        'DELETE FROM assistant_memories WHERE expires_at IS NOT NULL AND expires_at <= ?',
+        now,
+      );
+      const dupGroups = this.store.all<{ scope: string; title: string; cnt: number }>(
+        `SELECT scope, title, COUNT(*) AS cnt FROM assistant_memories
+         GROUP BY scope, title HAVING COUNT(*) > 1`,
+      );
+      let deduplicated = 0;
+      for (const group of dupGroups) {
+        const rows = this.store.all<{ id: string }>(
+          `SELECT id FROM assistant_memories WHERE scope=? AND title=?
+           ORDER BY pinned DESC, confidence DESC, updated_at DESC, id DESC`,
+          group.scope, group.title,
+        );
+        for (const stale of rows.slice(1)) {
+          this.store.run('DELETE FROM assistant_memories WHERE id=?', stale.id);
+          deduplicated += 1;
+        }
+      }
+      return { expiredDeleted: Number(expired.changes), deduplicated };
+    });
+  }
+
+  /** 幂等创建守望/周期计划（支持直接执行免审批路径同样防重复，支持传入时钟便于假时钟测试）。 */
+  createWatchIdempotent(raw: AssistantWatchCreate, nowDate = new Date()): { watch: AssistantWatch; duplicate: boolean } {
     const input = assistantWatchCreateSchema.parse(raw);
     if (input.workspaceId && !this.isWorkspaceAuthorized(input.workspaceId)) {
       throw new ApiError(40301, '不能为未授权项目创建守望或计划');
@@ -828,8 +956,8 @@ export class PersonalAssistantRepository {
         if (existing) return { watch: mapWatch(existing), duplicate: true };
       }
       const id = `watch-${randomUUID()}`;
-      const now = nowIso();
-      const nextDueAt = input.enabled ? nextScheduleDue(input.rule, input.timezone, new Date()) : null;
+      const now = nowDate.toISOString();
+      const nextDueAt = input.enabled ? nextScheduleDue(input.rule, input.timezone, nowDate) : null;
       this.store.run(
         `INSERT INTO assistant_watches(
           id, kind, title, prompt, workspace_id, origin_topic_id, rule_json, timezone,
@@ -845,7 +973,7 @@ export class PersonalAssistantRepository {
     });
   }
 
-  updateWatch(id: string, raw: AssistantWatchPatch): AssistantWatch {
+  updateWatch(id: string, raw: AssistantWatchPatch, nowDate = new Date()): AssistantWatch {
     const input = assistantWatchPatchSchema.parse(raw);
     return this.store.transaction(() => {
       const existing = this.getWatch(id);
@@ -860,8 +988,8 @@ export class PersonalAssistantRepository {
       const nextRule = input.rule ?? existing.rule;
       const nextTz = input.timezone ?? existing.timezone;
       const nextEnabled = input.enabled ?? existing.enabled;
-      const nextDueAt = nextEnabled ? nextScheduleDue(nextRule, nextTz, new Date()) : null;
-      const now = nowIso();
+      const nextDueAt = nextEnabled ? nextScheduleDue(nextRule, nextTz, nowDate) : null;
+      const now = nowDate.toISOString();
       this.store.run(
         `UPDATE assistant_watches SET
           title=?, prompt=?, workspace_id=?, rule_json=?, timezone=?,
@@ -900,19 +1028,20 @@ export class PersonalAssistantRepository {
    */
   triggerWatchAtomic(watchId: string, input: {
     occurrenceKey: string;
+    scheduledFor?: string;
     summary: string;
     evidence?: Record<string, unknown>;
     newCondition?: Record<string, unknown>;
     notifyPayload?: Record<string, unknown>;
-  }): AssistantWatchTriggerResult {
+  }, nowDate = new Date()): AssistantWatchTriggerResult {
     return this.store.transaction(() => {
       const watch = this.getWatch(watchId);
       if (!watch) throw new ApiError(40401, '守望或计划不存在');
+      const now = nowDate.toISOString();
       // 授权实时重检。
       if (watch.workspaceId && !this.isWorkspaceAuthorized(watch.workspaceId)) {
-        const now = nowIso();
         this.store.run(
-          'UPDATE assistant_watches SET enabled=0, revision=revision+1, updated_at=? WHERE id=?',
+          'UPDATE assistant_watches SET enabled=0, next_due_at=NULL, revision=revision+1, updated_at=? WHERE id=?',
           now, watch.id,
         );
         throw new ApiError(40301, '守望关联项目授权已被撤销，已自动暂停');
@@ -934,7 +1063,6 @@ export class PersonalAssistantRepository {
           stopped: !watch.enabled,
         };
       }
-      const now = nowIso();
       const runId = `run-watch-${randomUUID()}`;
       const outboxId = `outbox-watch-${randomUUID()}`;
       const wsId = watch.workspaceId ?? PERSONAL_WORKSPACE_ID;
@@ -947,7 +1075,7 @@ export class PersonalAssistantRepository {
         ) VALUES (?, NULL, ?, ?, 'watch', 'watch_trigger', ?, ?, ?, ?, ?, 'succeeded', ?, ?, 'pending', ?, ?, ?, ?)`,
         runId,
         watch.id,
-        now,
+        input.scheduledFor ?? now,
         input.occurrenceKey,
         watch.revision,
         JSON.stringify({ checkMode: watch.checkMode, stopPolicy: watch.stopPolicy }),
@@ -975,11 +1103,16 @@ export class PersonalAssistantRepository {
         }),
         now, now,
       );
-      // 3. 同事务推进游标并在 once_on_trigger 模式下原子停用守望。
-      const shouldStop = watch.stopPolicy === 'once_on_trigger';
-      const nextEnabled = shouldStop ? false : watch.enabled;
-      const nextDueAt = nextEnabled ? nextScheduleDue(watch.rule, watch.timezone, new Date()) : null;
+      // 3. 同事务推进游标并在 once_on_trigger 或 until_at 到期时原子停用守望。
       const nextCondition = input.newCondition ?? watch.watchCondition;
+      const untilAtRaw = typeof nextCondition.untilAt === 'string' ? nextCondition.untilAt : null;
+      const untilAtMs = untilAtRaw ? Date.parse(untilAtRaw) : NaN;
+      const candidateNextDue = nextScheduleDue(watch.rule, watch.timezone, nowDate);
+      const reachedUntilAt = watch.stopPolicy === 'until_at' && Number.isFinite(untilAtMs)
+        && (nowDate.getTime() >= untilAtMs || (candidateNextDue ? Date.parse(candidateNextDue) > untilAtMs : true));
+      const shouldStop = watch.stopPolicy === 'once_on_trigger' || reachedUntilAt;
+      const nextEnabled = shouldStop ? false : watch.enabled;
+      const nextDueAt = nextEnabled ? candidateNextDue : null;
       const lastResult = { at: now, summary: input.summary, runId, outboxId, evidence: input.evidence ?? null };
       this.store.run(
         `UPDATE assistant_watches SET
@@ -1105,32 +1238,53 @@ export class PersonalAssistantRepository {
         const runId = `run-${randomUUID()}`;
         const outboxId = `outbox-${randomUUID()}`;
         const description = typeof mergedPayload.description === 'string' ? mergedPayload.description : draft.summary;
-        // 幂等创建唯一项目任务与运行记录（idempotency_key 绑定草案幂等键）。
+        const harnessId = typeof mergedPayload.harnessId === 'string' && mergedPayload.harnessId.trim()
+          ? mergedPayload.harnessId.trim() : profile.defaultHarnessId;
+        const modelId = typeof mergedPayload.modelId === 'string' ? mergedPayload.modelId : profile.defaultModelId;
+        const providerId = typeof mergedPayload.providerId === 'string' ? mergedPayload.providerId : profile.defaultProviderId;
+        const modelSource = mergedPayload.modelSource === 'default' || mergedPayload.modelSource === 'native'
+          || mergedPayload.modelSource === 'creaone'
+          ? mergedPayload.modelSource : profile.defaultModelSource;
+        const reasoning = mergedPayload.reasoning === 'auto' || mergedPayload.reasoning === 'low'
+          || mergedPayload.reasoning === 'medium' || mergedPayload.reasoning === 'high'
+          ? mergedPayload.reasoning : profile.defaultReasoning;
+        // 幂等创建唯一项目任务与运行记录：绝不把发起话题 draft.topicId 当作项目执行会话；
+        // linked_session_id 与 execution_runs.session_id 保持 NULL，由 ProjectControlService 在目标授权项目下创建独立执行会话后回写。
         this.store.run(
           `INSERT INTO project_tasks(
             id, workspace_id, title, description, priority, status, assignee_kind, assignee_id,
             active_run_id, linked_session_id, acceptance_criteria_json, source_kind, source_ref,
             dedupe_key, revision, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, 'normal', 'queued', 'agent', ?, ?, ?, '[]', 'assistant', ?, ?, 1, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, 'normal', 'queued', 'agent', ?, ?, NULL, '[]', 'assistant', ?, ?, 1, ?, ?)`,
           taskId, targetWorkspaceId, draft.title, description,
-          profile.defaultHarnessId, runId, draft.topicId, draft.id, draft.idempotencyKey, now, now,
+          harnessId, runId, draft.id, draft.idempotencyKey, now, now,
+        );
+        this.store.run(
+          `INSERT INTO project_task_events(id, task_id, kind, message, metadata_json, created_at)
+           VALUES (?, ?, 'created', ?, ?, ?)`,
+          randomUUID(), taskId, `个人助手已交办任务给 Agent（${harnessId}）`,
+          JSON.stringify({ draftId: draft.id, originTopicId: draft.topicId, runId }), now,
         );
         this.store.run(
           `INSERT INTO execution_runs(
             id, task_id, watch_id, trigger, job_kind, idempotency_key,
             assignment_revision, config_snapshot_json, workspace_id, session_id,
             status, notify_state, created_at, updated_at
-          ) VALUES (?, ?, NULL, 'assistant', 'general', ?, 1, ?, ?, ?, 'queued', 'pending', ?, ?)`,
+          ) VALUES (?, ?, NULL, 'assistant', 'general', ?, 1, ?, ?, NULL, 'pending', 'pending', ?, ?)`,
           runId, taskId, draft.idempotencyKey,
           JSON.stringify({
             approvedByDraftId: draft.id,
             skipDuplicatePermissionGate: true,
+            originTopicId: draft.topicId,
             workspaceId: targetWorkspaceId,
             permissionCap: profile.permissionCap,
-            harnessId: profile.defaultHarnessId,
-            modelId: profile.defaultModelId,
+            harnessId,
+            modelId,
+            providerId,
+            modelSource,
+            reasoning,
           }),
-          targetWorkspaceId, draft.topicId, now, now,
+          targetWorkspaceId, now, now,
         );
         this.store.run(
           `INSERT INTO execution_outbox(
@@ -1138,8 +1292,15 @@ export class PersonalAssistantRepository {
           ) VALUES (?, ?, ?, 'execution', ?, 'pending', 0, ?, ?)`,
           outboxId, runId, `exec:${draft.idempotencyKey}`,
           JSON.stringify({
-            taskId, runId, workspaceId: targetWorkspaceId,
+            taskId,
+            runId,
+            workspaceId: targetWorkspaceId,
             prompt: description || draft.title,
+            harnessId,
+            modelId: modelId || undefined,
+            providerId: providerId || undefined,
+            modelSource,
+            reasoning,
             skipDuplicatePermissionGate: true,
             originTopicId: draft.topicId,
           }),
@@ -1219,7 +1380,7 @@ export class PersonalAssistantRepository {
     });
   }
 
-  /** 记录单轮助手用量（用于日预算与主动频率上限统计）。 */
+  /** 记录单轮助手用量（用于日预算与主动频率上限统计，支持传入时钟便于假时钟测试）。 */
   recordUsageTurn(input: {
     sessionId: string;
     turnId: string;
@@ -1232,10 +1393,9 @@ export class PersonalAssistantRepository {
       costUsd?: number | null;
     };
     revision?: number;
-  }): void {
+  }, nowDate = new Date()): void {
     const profile = this.getProfile();
-    const now = new Date();
-    const day = localDay(now, profile.timezone);
+    const day = localDay(nowDate, profile.timezone);
     this.store.run(
       `INSERT INTO assistant_usage_turns(session_id, turn_id, kind, usage_day, usage_timezone, usage_json, revision, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -1243,7 +1403,7 @@ export class PersonalAssistantRepository {
          usage_json=excluded.usage_json, revision=excluded.revision, updated_at=excluded.updated_at
        WHERE excluded.revision >= assistant_usage_turns.revision`,
       input.sessionId, input.turnId, input.kind ?? 'chat', day, profile.timezone,
-      JSON.stringify(input.usage), input.revision ?? 1, now.toISOString(),
+      JSON.stringify(input.usage), input.revision ?? 1, nowDate.toISOString(),
     );
   }
 

@@ -650,6 +650,21 @@ export class SessionRouter {
       if (!['pending', 'queued'].includes(exactRun.status)) {
         throw new ApiError(40901, '关联的执行记录已停止或已进入终态，拒绝启动');
       }
+      // P1-4 出队启动前实时复核个人助手授权与预算；普通项目任务（task/review）完全独立跳过。
+      if (exactRun.trigger === 'assistant') {
+        const repo = new PersonalAssistantRepository(this.store);
+        const profile = repo.getProfile();
+        if (!repo.isWorkspaceAuthorized(session.workspaceId, profile)) {
+          throw new ApiError(40301, '目标项目授权已被撤销，已阻断助手任务执行');
+        }
+        if (profile.permissionCap === 'read_only') {
+          throw new ApiError(40301, '个人助手权限已降级为只读保护，已阻断写入任务执行');
+        }
+        const usage = repo.getDailyUsageSummary();
+        if (usage.exceeded && profile.budgetExceededAction === 'block_new') {
+          throw new ApiError(42901, `个人助手今日用量已达预算上限：${usage.reasons.join('；')}`);
+        }
+      }
     }
     const activeRuns = this.store.all<ExecutionRunGuardRow>(
       `SELECT id, trigger, status, config_snapshot_json AS configSnapshotJson,

@@ -346,6 +346,11 @@ function executeWrite(db: Store, op: DatabaseWriteOp): unknown {
     case 'finishReassign':
     case 'claimOutbox':
     case 'finishOutbox':
+    case 'claimNotification':
+    case 'retryNotification':
+    case 'completeNotification':
+    case 'failNotification':
+    case 'bindRunSession':
     case 'finishRun':
     case 'recordSkippedRun':
     case 'clearWorktree':

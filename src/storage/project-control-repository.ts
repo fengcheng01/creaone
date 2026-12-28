@@ -76,8 +76,14 @@ export type ProjectControlWriteOp =
   | { type: 'claimOutbox'; id: string }
   | { type: 'finishOutbox'; id: string; state: 'dispatched' | 'failed' | 'ambiguous'; receipt?: Record<string, unknown>;
       error?: string; run?: Partial<ExecutionRun>; eventMessage?: string }
+  | { type: 'claimNotification'; id: string }
+  | { type: 'retryNotification'; id: string; error: string; nextAttemptAt: string }
+  | { type: 'completeNotification'; id: string; runId: string }
+  | { type: 'failNotification'; id: string; runId: string; error: string }
+  | { type: 'bindRunSession'; runId: string; sessionId: string; taskId?: string | null }
   | { type: 'finishRun'; runId: string; status: ExecutionRunStatus; reason?: string; evidenceRefs?: string[];
-      turnId?: string; sessionId?: string; eventMessage?: string; notifyState?: ExecutionRun['notifyState'] }
+      turnId?: string; sessionId?: string; eventMessage?: string; notifyState?: ExecutionRun['notifyState'];
+      notification?: { requestId: string; payload: Record<string, unknown> } }
   | { type: 'bindRunTurn'; runId: string; turnId: string; sessionId: string; queueItemId?: string | null }
   | { type: 'cancelQueuedRun'; runId: string; reason: string }
   | { type: 'markSessionStopRequested'; sessionId: string; reason: string; turnId?: string }
@@ -115,7 +121,14 @@ const RUN_SELECT = `SELECT
   started_at AS startedAt, ended_at AS endedAt, created_at AS createdAt, updated_at AS updatedAt
   FROM execution_runs`;
 
-/** 纯项目任务、执行记录与投递队列仓储（已彻底移除旧多 Bot 与圆桌逻辑）。 */
+const OUTBOX_SELECT = `SELECT
+  id, run_id AS runId, request_id AS requestId, delivery_kind AS kind,
+  payload_json AS payloadJson, state, attempts, last_error AS lastError,
+  next_attempt_at AS nextAttemptAt, receipt_json AS receiptJson,
+  created_at AS createdAt, updated_at AS updatedAt
+  FROM execution_outbox`;
+
+/** 纯项目任务、执行记录与投递队列仓储（已彻底移除旧多 Bot 与圆桌逻辑，完整保留任务派发、重派、隔离工作树、队列与重启恢复能力）。 */
 export class ProjectControlRepository {
   private readonly store: Store;
 
@@ -134,6 +147,11 @@ export class ProjectControlRepository {
       case 'finishReassign': return this.finishReassign(op);
       case 'claimOutbox': return this.claimOutbox(op.id);
       case 'finishOutbox': return this.finishOutbox(op);
+      case 'claimNotification': return this.claimNotification(op.id);
+      case 'retryNotification': return this.retryNotification(op.id, op.error, op.nextAttemptAt);
+      case 'completeNotification': return this.completeNotification(op.id, op.runId);
+      case 'failNotification': return this.failNotification(op.id, op.runId, op.error);
+      case 'bindRunSession': return this.bindRunSession(op.runId, op.sessionId, op.taskId);
       case 'finishRun': return this.finishRun(op);
       case 'bindRunTurn': return this.bindRunTurn(op.runId, op.turnId, op.sessionId, op.queueItemId);
       case 'cancelQueuedRun': return this.cancelQueuedRun(op.runId, op.reason);
@@ -148,7 +166,7 @@ export class ProjectControlRepository {
     }
   }
 
-  private appendEvent(taskId: string, kind: ProjectTaskEvent['kind'], message: string, metadata: Record<string, unknown> = {}) {
+  private event(taskId: string, kind: ProjectTaskEvent['kind'], message: string, metadata: Record<string, unknown> = {}) {
     this.store.run(
       `INSERT INTO project_task_events(id, task_id, kind, message, metadata_json, created_at)
        VALUES (?, ?, ?, ?, ?, ?)`,
@@ -156,25 +174,38 @@ export class ProjectControlRepository {
     );
   }
 
+  /** 判断会话是否属于个人助手专属话题（普通项目任务不得误绑到助手话题）。 */
+  isAssistantTopicSession(sessionId: string): boolean {
+    return Boolean(this.store.get('SELECT 1 AS present FROM assistant_topics WHERE session_id=? LIMIT 1', sessionId));
+  }
+
   tasks(filters: { workspaceId?: string; status?: string; query?: string; limit?: number; before?: string } = {}): {
     items: ProjectTask[];
-    nextCursor: string | null;
+    total: number;
+    nextBefore?: string;
   } {
-    const clauses: string[] = ['t.archived_at IS NULL'];
-    const params: SQLInputValue[] = [];
+    const baseClauses: string[] = ['t.archived_at IS NULL'];
+    const baseParams: SQLInputValue[] = [];
     if (filters.workspaceId) {
-      clauses.push('t.workspace_id=?');
-      params.push(filters.workspaceId);
+      baseClauses.push('t.workspace_id=?');
+      baseParams.push(filters.workspaceId);
     }
     if (filters.status) {
-      clauses.push('t.status=?');
-      params.push(filters.status);
+      baseClauses.push('t.status=?');
+      baseParams.push(filters.status);
     }
     if (filters.query?.trim()) {
       const like = `%${filters.query.trim()}%`;
-      clauses.push('(t.title LIKE ? OR t.description LIKE ?)');
-      params.push(like, like);
+      baseClauses.push('(t.title LIKE ? OR t.description LIKE ?)');
+      baseParams.push(like, like);
     }
+    const total = this.store.get<{ count: number }>(
+      `SELECT count(*) AS count FROM project_tasks t WHERE ${baseClauses.join(' AND ')}`,
+      ...baseParams,
+    )?.count ?? 0;
+
+    const pageClauses = [...baseClauses];
+    const pageParams = [...baseParams];
     if (filters.before) {
       let decoded: { timestamp: string; id: string } | null;
       try {
@@ -183,21 +214,22 @@ export class ProjectControlRepository {
         throw new ApiError(40001, '无效的分页游标');
       }
       if (decoded) {
-        clauses.push('(t.updated_at < ? OR (t.updated_at = ? AND t.id < ?))');
-        params.push(decoded.timestamp, decoded.timestamp, decoded.id);
+        pageClauses.push('(t.updated_at < ? OR (t.updated_at = ? AND t.id < ?))');
+        pageParams.push(decoded.timestamp, decoded.timestamp, decoded.id);
       }
     }
     const limit = Math.max(1, Math.min(100, filters.limit ?? 50));
     const rows = this.store.all<TaskRow>(
-      `${TASK_SELECT} WHERE ${clauses.join(' AND ')} ORDER BY t.updated_at DESC, t.id DESC LIMIT ?`,
-      ...params, limit + 1,
+      `${TASK_SELECT} WHERE ${pageClauses.join(' AND ')} ORDER BY t.updated_at DESC, t.id DESC LIMIT ?`,
+      ...pageParams, limit + 1,
     );
     const hasMore = rows.length > limit;
     const slice = hasMore ? rows.slice(0, limit) : rows;
     const last = slice.at(-1);
     return {
       items: slice.map(taskValue),
-      nextCursor: hasMore && last ? encodeProjectControlCursor(last.updatedAt, last.id) : null,
+      total,
+      ...(hasMore && last ? { nextBefore: encodeProjectControlCursor(last.updatedAt, last.id) } : {}),
     };
   }
 
@@ -207,10 +239,18 @@ export class ProjectControlRepository {
     return taskValue(row);
   }
 
+  taskByDedupe(workspaceId: string, dedupeKey: string): ProjectTask | undefined {
+    const row = this.store.get<TaskRow>(
+      `${TASK_SELECT} WHERE t.workspace_id=? AND t.dedupe_key=? AND t.archived_at IS NULL LIMIT 1`,
+      workspaceId, dedupeKey,
+    );
+    return row ? taskValue(row) : undefined;
+  }
+
   taskDetail(id: string): ProjectTask {
     const task = this.task(id);
     const runs = this.store.all<RunRow>(
-      `${RUN_SELECT} WHERE task_id=? ORDER BY created_at DESC LIMIT 50`, id,
+      `${RUN_SELECT} WHERE task_id=? ORDER BY created_at DESC, id DESC LIMIT 50`, id,
     ).map(runValue);
     const events = this.store.all<{
       id: string; taskId: string; kind: ProjectTaskEvent['kind']; message: string;
@@ -223,115 +263,173 @@ export class ProjectControlRepository {
   }
 
   createProjectTask(id: string, input: CreateProjectTaskInput): ProjectTask {
-    return this.store.transaction(() => {
-      if (input.dedupeKey) {
-        const existing = this.store.get<TaskRow>(
-          `${TASK_SELECT} WHERE t.workspace_id=? AND t.dedupe_key=? AND t.archived_at IS NULL LIMIT 1`,
-          input.workspaceId, input.dedupeKey,
-        );
-        if (existing) return taskValue(existing);
+    if (input.linkedSessionId) {
+      if (this.isAssistantTopicSession(input.linkedSessionId)) {
+        throw new ApiError(40301, '普通项目任务不能关联个人助手专属话题会话');
       }
-      const timestamp = now();
-      this.store.run(
-        `INSERT INTO project_tasks(
-          id, workspace_id, title, description, priority, due_at, status, assignee_kind, assignee_id,
-          linked_session_id, acceptance_criteria_json, has_waivers, source_kind, source_ref, parent_id,
-          dedupe_key, revision, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'todo', ?, ?, ?, ?, 0, ?, ?, ?, ?, 1, ?, ?)`,
-        id,
-        input.workspaceId,
-        input.title,
-        input.description ?? '',
-        input.priority ?? 'normal',
-        input.dueAt ?? null,
-        input.assigneeKind ?? 'none',
-        input.assigneeId ?? null,
-        input.linkedSessionId ?? null,
-        JSON.stringify(input.acceptanceCriteria ?? []),
-        input.sourceKind ?? 'manual',
-        input.sourceRef ?? '',
-        input.parentId ?? null,
-        input.dedupeKey ?? null,
-        timestamp, timestamp,
-      );
-      this.appendEvent(id, 'created', `创建任务「${input.title}」`);
-      return this.task(id);
+      const session = this.store.session(input.linkedSessionId);
+      if (session.workspaceId !== input.workspaceId) {
+        throw new ApiError(40301, '关联会话不属于任务卡所在工作空间');
+      }
+    }
+    const criteria = input.acceptanceCriteria ?? [];
+    const criterionIds = criteria.map(item => item.id);
+    if (new Set(criterionIds).size !== criterionIds.length) {
+      throw new ApiError(40001, '验收条件编号不能重复');
+    }
+    const timestamp = now();
+    this.store.transaction(() => {
+      try {
+        this.store.run(
+          `INSERT INTO project_tasks(
+            id, workspace_id, title, description, priority, due_at, status, assignee_kind, assignee_id,
+            linked_session_id, acceptance_criteria_json, has_waivers, source_kind, source_ref, parent_id,
+            dedupe_key, revision, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+          id,
+          input.workspaceId,
+          input.title,
+          input.description ?? '',
+          input.priority ?? 'normal',
+          input.dueAt ?? null,
+          input.assigneeKind ?? 'none',
+          input.assigneeId ?? null,
+          input.linkedSessionId ?? null,
+          JSON.stringify(criteria),
+          criteria.some(item => item.status === 'waived') ? 1 : 0,
+          input.sourceKind ?? 'manual',
+          input.sourceRef ?? '',
+          input.parentId ?? null,
+          input.dedupeKey ?? null,
+          timestamp, timestamp,
+        );
+      } catch (error) {
+        if (String(error).includes('UNIQUE')) {
+          throw new ApiError(40901, '同一来源的任务卡已经存在');
+        }
+        throw error;
+      }
+      this.event(id, 'created', '任务已创建', { sourceKind: input.sourceKind ?? 'manual' });
     });
+    return this.taskDetail(id);
   }
 
   updateProjectTask(id: string, raw: Record<string, unknown>, expectedRevision: number): ProjectTask {
     const input = projectTaskPatchSchema.parse(raw);
-    return this.store.transaction(() => {
-      const current = this.task(id);
-      if (current.revision !== expectedRevision) {
-        throw new ApiError(40901, '任务已被修改，请刷新后重试');
+    const current = this.task(id);
+    if (current.revision !== expectedRevision) {
+      throw new ApiError(40901, '任务卡已变化，请刷新后重试');
+    }
+    if (current.status === 'done' && input.acceptanceCriteria !== undefined) {
+      throw new ApiError(40901, '已完成任务的验收清单已锁定，不能修改；请新建关联任务跟进新增要求');
+    }
+    const columns: string[] = [];
+    const values: SQLInputValue[] = [];
+    const add = (column: string, value: SQLInputValue) => { columns.push(`${column}=?`); values.push(value); };
+    if (input.title !== undefined) add('title', input.title);
+    if (input.description !== undefined) add('description', input.description);
+    if (input.priority !== undefined) add('priority', input.priority);
+    if (input.dueAt !== undefined) add('due_at', input.dueAt);
+    const rewrittenHistoryNotes: string[] = [];
+    if (input.acceptanceCriteria !== undefined) {
+      const ids = input.acceptanceCriteria.map(item => item.id);
+      if (new Set(ids).size !== ids.length) {
+        throw new ApiError(40001, '验收条件编号不能重复');
       }
-      const timestamp = now();
-      const criteria = input.acceptanceCriteria ?? current.acceptanceCriteria;
-      const hasWaivers = criteria.some(c => c.status === 'waived') ? 1 : 0;
-      const info = this.store.run(
-        `UPDATE project_tasks SET
-          title=?, description=?, priority=?, due_at=?, acceptance_criteria_json=?, has_waivers=?,
-          revision=revision+1, updated_at=?
-         WHERE id=? AND revision=?`,
-        input.title ?? current.title,
-        input.description !== undefined ? input.description : current.description,
-        input.priority ?? current.priority,
-        input.dueAt !== undefined ? input.dueAt : current.dueAt,
-        JSON.stringify(criteria),
-        hasWaivers,
-        timestamp, id, expectedRevision,
+      const existingById = new Map<string, AcceptanceCriterion>();
+      for (const item of current.acceptanceCriteria) {
+        if (!existingById.has(item.id)) existingById.set(item.id, item);
+      }
+      const normalizedCriteria = input.acceptanceCriteria.map(item => {
+        const previous = existingById.get(item.id);
+        if (previous && previous.text !== item.text && previous.status !== 'unverified') {
+          rewrittenHistoryNotes.push(
+            `验收条件「${previous.text}」已改写为「${item.text}」，原结论（${previous.status}）已重置为未验证`,
+          );
+          return {
+            ...item,
+            status: 'unverified' as const,
+            evidenceRefs: [],
+            verifiedAt: undefined,
+            waivedReason: undefined,
+            waivedBy: undefined,
+          };
+        }
+        return item;
+      });
+      add('acceptance_criteria_json', JSON.stringify(normalizedCriteria));
+      add('has_waivers', normalizedCriteria.some(item => item.status === 'waived') ? 1 : 0);
+    }
+    columns.push('revision=revision+1', 'updated_at=?');
+    values.push(now(), id, expectedRevision);
+    this.store.transaction(() => {
+      const result = this.store.run(
+        `UPDATE project_tasks SET ${columns.join(', ')} WHERE id=? AND revision=?`,
+        ...values,
       );
-      if (Number(info.changes) === 0) throw new ApiError(40901, '任务已被修改，请刷新后重试');
-      return this.task(id);
+      if (Number(result.changes) !== 1) throw new ApiError(40901, '任务卡已变化，请刷新后重试');
+      for (const note of rewrittenHistoryNotes) {
+        this.event(id, 'comment', note);
+      }
     });
+    return this.taskDetail(id);
   }
 
   archiveProjectTask(id: string, expectedRevision: number): ProjectTask {
-    return this.store.transaction(() => {
+    const timestamp = now();
+    this.store.transaction(() => {
       const current = this.task(id);
-      if (current.revision !== expectedRevision) throw new ApiError(40901, '任务已被修改，请刷新后重试');
+      if (current.revision !== expectedRevision) throw new ApiError(40901, '任务卡已变化，请刷新后重试');
       if (current.activeRunId) throw new ApiError(40901, '任务仍有活跃执行，无法归档');
-      const timestamp = now();
-      this.store.run(
-        `UPDATE project_tasks SET archived_at=?, revision=revision+1, updated_at=? WHERE id=? AND revision=?`,
+      const info = this.store.run(
+        `UPDATE project_tasks SET archived_at=?, revision=revision+1, updated_at=? WHERE id=? AND revision=? AND active_run_id IS NULL`,
         timestamp, timestamp, id, expectedRevision,
       );
-      return this.task(id);
+      if (Number(info.changes) !== 1) throw new ApiError(40901, '任务卡已变化或仍有活跃执行');
     });
+    return this.task(id);
   }
 
   runs(filters: {
     taskId?: string; watchId?: string; sessionId?: string; status?: string; workspaceId?: string;
     limit?: number; before?: string;
-  } = {}): { items: ExecutionRun[]; nextCursor: string | null } {
-    const clauses: string[] = [];
-    const params: SQLInputValue[] = [];
-    if (filters.taskId) { clauses.push('task_id=?'); params.push(filters.taskId); }
-    if (filters.watchId) { clauses.push('watch_id=?'); params.push(filters.watchId); }
-    if (filters.sessionId) { clauses.push('session_id=?'); params.push(filters.sessionId); }
-    if (filters.status) { clauses.push('status=?'); params.push(filters.status); }
-    if (filters.workspaceId) { clauses.push('workspace_id=?'); params.push(filters.workspaceId); }
+  } = {}): { items: ExecutionRun[]; total: number; nextBefore?: string } {
+    const baseClauses: string[] = [];
+    const baseParams: SQLInputValue[] = [];
+    if (filters.taskId) { baseClauses.push('task_id=?'); baseParams.push(filters.taskId); }
+    if (filters.watchId) { baseClauses.push('watch_id=?'); baseParams.push(filters.watchId); }
+    if (filters.sessionId) { baseClauses.push('session_id=?'); baseParams.push(filters.sessionId); }
+    if (filters.status) { baseClauses.push('status=?'); baseParams.push(filters.status); }
+    if (filters.workspaceId) { baseClauses.push('workspace_id=?'); baseParams.push(filters.workspaceId); }
+    const baseWhere = baseClauses.length ? `WHERE ${baseClauses.join(' AND ')}` : '';
+    const total = this.store.get<{ count: number }>(
+      `SELECT count(*) AS count FROM execution_runs ${baseWhere}`,
+      ...baseParams,
+    )?.count ?? 0;
+
+    const pageClauses = [...baseClauses];
+    const pageParams = [...baseParams];
     if (filters.before) {
       let decoded: { timestamp: string; id: string } | null;
       try { decoded = decodeProjectControlCursor(filters.before); } catch { throw new ApiError(40001, '无效的分页游标'); }
       if (decoded) {
-        clauses.push('(created_at < ? OR (created_at = ? AND id < ?))');
-        params.push(decoded.timestamp, decoded.timestamp, decoded.id);
+        pageClauses.push('(created_at < ? OR (created_at = ? AND id < ?))');
+        pageParams.push(decoded.timestamp, decoded.timestamp, decoded.id);
       }
     }
-    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const where = pageClauses.length ? `WHERE ${pageClauses.join(' AND ')}` : '';
     const limit = Math.max(1, Math.min(200, filters.limit ?? 50));
     const rows = this.store.all<RunRow>(
       `${RUN_SELECT} ${where} ORDER BY created_at DESC, id DESC LIMIT ?`,
-      ...params, limit + 1,
+      ...pageParams, limit + 1,
     );
     const hasMore = rows.length > limit;
     const slice = hasMore ? rows.slice(0, limit) : rows;
     const last = slice.at(-1);
     return {
       items: slice.map(runValue),
-      nextCursor: hasMore && last ? encodeProjectControlCursor(last.createdAt, last.id) : null,
+      total,
+      ...(hasMore && last ? { nextBefore: encodeProjectControlCursor(last.createdAt, last.id) } : {}),
     };
   }
 
@@ -363,16 +461,55 @@ export class ProjectControlRepository {
     return this.activeRunsForSession(sessionId)[0];
   }
 
+  stoppingRunsForSession(sessionId: string, turnId?: string): ExecutionRun[] {
+    return this.store.all<RunRow>(
+      `${RUN_SELECT} WHERE session_id=?
+         AND stop_requested_at IS NOT NULL
+         AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')
+         ${turnId ? 'AND (turn_id=? OR turn_id IS NULL)' : ''}
+       ORDER BY created_at DESC`,
+      ...(turnId ? [sessionId, turnId] : [sessionId]),
+    ).map(runValue);
+  }
+
+  bindRunSession(runId: string, sessionId: string, taskId?: string | null): ExecutionRun {
+    return this.store.transaction(() => {
+      const timestamp = now();
+      this.store.run(
+        'UPDATE execution_runs SET session_id=coalesce(session_id, ?), updated_at=? WHERE id=?',
+        sessionId, timestamp, runId,
+      );
+      if (taskId) {
+        this.store.run(
+          'UPDATE project_tasks SET linked_session_id=coalesce(linked_session_id, ?), updated_at=? WHERE id=?',
+          sessionId, timestamp, taskId,
+        );
+      }
+      return this.run(runId);
+    });
+  }
+
   bindRunTurn(runId: string, turnId: string, sessionId: string, queueItemId?: string | null): ExecutionRun | undefined {
     const timestamp = now();
-    const info = this.store.run(
-      `UPDATE execution_runs SET turn_id=?, session_id=?, queue_item_id=COALESCE(?, queue_item_id),
-        status=CASE WHEN status IN ('pending','queued') THEN 'running' ELSE status END,
-        started_at=COALESCE(started_at, ?), updated_at=?
-       WHERE id=? AND status NOT IN ('succeeded','failed','cancelled','skipped','interrupted','needs_review')`,
-      turnId, sessionId, queueItemId ?? null, timestamp, timestamp, runId,
-    );
-    return Number(info.changes) > 0 ? this.run(runId) : undefined;
+    return this.store.transaction(() => {
+      const info = this.store.run(
+        `UPDATE execution_runs SET turn_id=?, session_id=?, queue_item_id=COALESCE(?, queue_item_id),
+          status=CASE WHEN status IN ('pending','queued') THEN 'running' ELSE status END,
+          started_at=COALESCE(started_at, ?), updated_at=?
+         WHERE id=? AND status NOT IN ('succeeded','failed','cancelled','skipped','interrupted','needs_review')`,
+        turnId, sessionId, queueItemId ?? null, timestamp, timestamp, runId,
+      );
+      if (Number(info.changes) === 0) return undefined;
+      const updated = this.run(runId);
+      if (updated.status === 'running' && updated.taskId && updated.trigger !== 'watch') {
+        this.store.run(
+          `UPDATE project_tasks SET status='in_progress', revision=revision+1, updated_at=?
+           WHERE id=? AND active_run_id=? AND status='queued'`,
+          timestamp, updated.taskId, updated.id,
+        );
+      }
+      return updated;
+    });
   }
 
   createExecution(op: Extract<ProjectControlWriteOp, { type: 'createExecution' }>): ExecutionRun {
@@ -399,8 +536,8 @@ export class ProjectControlRepository {
       );
       this.store.run(
         `INSERT INTO execution_outbox(
-          id, run_id, request_id, delivery_kind, payload_json, state, attempts, created_at, updated_at
-        ) VALUES (?, ?, ?, 'execution', ?, 'pending', 0, ?, ?)`,
+          id, run_id, request_id, delivery_kind, payload_json, state, attempts, receipt_json, created_at, updated_at
+        ) VALUES (?, ?, ?, 'execution', ?, 'pending', 0, '{}', ?, ?)`,
         randomUUID(), r.id, op.outboxRequestId, JSON.stringify(op.payload), timestamp, timestamp,
       );
       if (r.taskId && op.expectedTaskRevision !== undefined) {
@@ -420,7 +557,7 @@ export class ProjectControlRepository {
           timestamp, r.taskId, op.expectedTaskRevision,
         );
         if (Number(info.changes) === 0) throw new ApiError(40901, '任务状态已变化，请刷新后重试');
-        if (op.eventMessage) this.appendEvent(r.taskId, 'assigned', op.eventMessage, { runId: r.id });
+        if (op.eventMessage) this.event(r.taskId, 'assigned', op.eventMessage, { runId: r.id });
       }
       return this.run(r.id);
     });
@@ -430,15 +567,18 @@ export class ProjectControlRepository {
     return this.store.transaction(() => {
       const task = this.task(taskId);
       if (task.revision !== expectedRevision || task.activeRunId !== expectedRunId) {
-        throw new ApiError(40901, '任务状态已变更，请刷新后重试');
+        throw new ApiError(40901, '任务卡状态已变更，请刷新后重试');
       }
       const timestamp = now();
-      this.store.run(
-        `UPDATE project_tasks SET status='stopping_for_reassign', revision=revision+1, updated_at=? WHERE id=?`,
-        timestamp, taskId,
+      const updated = this.store.run(
+        `UPDATE project_tasks SET status='stopping_for_reassign', revision=revision+1, updated_at=?
+         WHERE id=? AND revision=? AND active_run_id=?`,
+        timestamp, taskId, expectedRevision, expectedRunId,
       );
+      if (Number(updated.changes) !== 1) throw new ApiError(40901, '任务卡状态已变更，请刷新后重试');
       this.store.run(
-        `UPDATE execution_runs SET status='stopping_for_reassign', stop_requested_at=?, updated_at=? WHERE id=?`,
+        `UPDATE execution_runs SET status='stopping_for_reassign', stop_requested_at=coalesce(stop_requested_at, ?), updated_at=?
+         WHERE id=? AND status NOT IN ('succeeded','failed','cancelled','skipped','interrupted','needs_review')`,
         timestamp, timestamp, expectedRunId,
       );
       return this.task(taskId);
@@ -450,15 +590,20 @@ export class ProjectControlRepository {
     return this.store.transaction(() => {
       const timestamp = now();
       this.store.run(
-        `UPDATE project_tasks SET status=?, revision=revision+1, updated_at=? WHERE id=? AND revision=?`,
+        `UPDATE project_tasks SET status=?, revision=revision+1, updated_at=?
+         WHERE id=? AND revision=? AND status='stopping_for_reassign'`,
         previousStatus, timestamp, taskId, revision,
       );
       if (previousRunId) {
+        const restoredStatus: ExecutionRunStatus = previousStatus === 'queued' ? 'queued'
+          : previousStatus === 'waiting_approval' ? 'waiting_approval' : 'running';
         this.store.run(
-          `UPDATE execution_runs SET status='running', reason=?, updated_at=? WHERE id=? AND status='stopping_for_reassign'`,
-          reason, timestamp, previousRunId,
+          `UPDATE execution_runs SET status=?, stop_requested_at=NULL, reason=?, updated_at=?
+           WHERE id=? AND status='stopping_for_reassign'`,
+          restoredStatus, reason, timestamp, previousRunId,
         );
       }
+      this.event(taskId, 'reassigned', `转派已中止：${reason}`);
       return this.task(taskId);
     });
   }
@@ -467,7 +612,13 @@ export class ProjectControlRepository {
     return this.store.transaction(() => {
       const timestamp = now();
       this.store.run(
-        `UPDATE execution_runs SET status='cancelled', reason='任务已改派', ended_at=?, updated_at=? WHERE id=?`,
+        `UPDATE execution_outbox SET state='cancelled', last_error='任务已转派', updated_at=?
+         WHERE run_id=? AND delivery_kind='execution' AND state='pending'`,
+        timestamp, op.previousRunId,
+      );
+      this.store.run(
+        `UPDATE execution_runs SET status='cancelled', reason='任务已转派', ended_at=coalesce(ended_at, ?), updated_at=?
+         WHERE id=? AND status NOT IN ('succeeded','failed','cancelled','skipped','interrupted','needs_review')`,
         timestamp, timestamp, op.previousRunId,
       );
       this.createExecution({
@@ -481,27 +632,58 @@ export class ProjectControlRepository {
         assigneeKind: op.assigneeKind,
         assigneeId: op.assigneeId,
         linkedSessionId: op.linkedSessionId,
-        eventMessage: '任务已改派并重新排队',
+        eventMessage: '任务已转派并重新排队',
       });
-      return this.task(op.taskId);
+      return this.taskDetail(op.taskId);
     });
   }
 
-  pendingOutbox(limit = 20): ExecutionOutboxItem[] {
+  outbox(id: string): ExecutionOutboxItem {
+    const row = this.store.get<OutboxRow>(`${OUTBOX_SELECT} WHERE id=? LIMIT 1`, id);
+    if (!row) throw new ApiError(40401, '投递记录不存在');
+    return outboxValue(row);
+  }
+
+  outboxByRequest(requestId: string): ExecutionOutboxItem | undefined {
+    const row = this.store.get<OutboxRow>(`${OUTBOX_SELECT} WHERE request_id=? LIMIT 1`, requestId);
+    return row ? outboxValue(row) : undefined;
+  }
+
+  pendingOutboxByRun(runId: string): ExecutionOutboxItem | undefined {
+    const row = this.store.get<OutboxRow>(
+      `${OUTBOX_SELECT} WHERE run_id=? AND delivery_kind='execution' AND state='pending' ORDER BY created_at ASC LIMIT 1`,
+      runId,
+    );
+    return row ? outboxValue(row) : undefined;
+  }
+
+  pendingOutbox(limit = 50, after?: { createdAt: string; id: string }): ExecutionOutboxItem[] {
     const timestamp = now();
+    const params: SQLInputValue[] = [timestamp];
+    const cursorClause = after ? 'AND (created_at > ? OR (created_at = ? AND id > ?))' : '';
+    if (after) params.push(after.createdAt, after.createdAt, after.id);
+    params.push(limit);
     return this.store.all<OutboxRow>(
-      `SELECT id, run_id AS runId, request_id AS requestId, delivery_kind AS kind,
-        payload_json AS payloadJson, state, attempts, last_error AS lastError,
-        next_attempt_at AS nextAttemptAt, receipt_json AS receiptJson,
-        created_at AS createdAt, updated_at AS updatedAt
-       FROM execution_outbox
-       WHERE state='pending' AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
-       ORDER BY created_at ASC LIMIT ?`,
-      timestamp, limit,
+      `${OUTBOX_SELECT}
+       WHERE delivery_kind='execution' AND state='pending'
+         AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+         ${cursorClause}
+       ORDER BY created_at ASC, id ASC LIMIT ?`,
+      ...params,
     ).map(outboxValue);
   }
 
-  claimOutbox(id: string): ExecutionOutboxItem | null {
+  pendingNotifications(limit = 50, nowAt = now()): ExecutionOutboxItem[] {
+    return this.store.all<OutboxRow>(
+      `${OUTBOX_SELECT}
+       WHERE delivery_kind='notification' AND state IN ('pending','retry_wait')
+         AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+       ORDER BY created_at ASC, id ASC LIMIT ?`,
+      nowAt, limit,
+    ).map(outboxValue);
+  }
+
+  claimOutbox(id: string): ExecutionOutboxItem {
     return this.store.transaction(() => {
       const timestamp = now();
       const info = this.store.run(
@@ -509,111 +691,404 @@ export class ProjectControlRepository {
          WHERE id=? AND state='pending'`,
         timestamp, id,
       );
-      if (Number(info.changes) === 0) return null;
-      const row = this.store.get<OutboxRow>(
-        `SELECT id, run_id AS runId, request_id AS requestId, delivery_kind AS kind,
-          payload_json AS payloadJson, state, attempts, last_error AS lastError,
-          next_attempt_at AS nextAttemptAt, receipt_json AS receiptJson,
-          created_at AS createdAt, updated_at AS updatedAt
-         FROM execution_outbox WHERE id=? LIMIT 1`,
-        id,
-      );
-      return row ? outboxValue(row) : null;
+      if (Number(info.changes) !== 1) throw new ApiError(40901, '投递记录已被领取或状态已变化');
+      return this.outbox(id);
     });
   }
 
-  finishOutbox(op: Extract<ProjectControlWriteOp, { type: 'finishOutbox' }>): void {
-    this.store.transaction(() => {
+  claimNotification(id: string): ExecutionOutboxItem {
+    return this.store.transaction(() => {
+      const timestamp = now();
+      const info = this.store.run(
+        `UPDATE execution_outbox SET state='dispatching', attempts=attempts+1, updated_at=?
+         WHERE id=? AND delivery_kind='notification' AND state IN ('pending','retry_wait')`,
+        timestamp, id,
+      );
+      if (Number(info.changes) !== 1) throw new ApiError(40901, '通知记录已被领取或状态已变化');
+      return this.outbox(id);
+    });
+  }
+
+  retryNotification(id: string, error: string, nextAttemptAt: string): ExecutionOutboxItem {
+    this.store.run(
+      `UPDATE execution_outbox SET state='retry_wait', last_error=?, next_attempt_at=?, updated_at=?
+       WHERE id=? AND delivery_kind='notification'`,
+      error, nextAttemptAt, now(), id,
+    );
+    return this.outbox(id);
+  }
+
+  completeNotification(id: string, runId: string): ExecutionOutboxItem {
+    return this.store.transaction(() => {
       const timestamp = now();
       this.store.run(
-        `UPDATE execution_outbox SET state=?, receipt_json=?, last_error=?, updated_at=? WHERE id=?`,
-        op.state, JSON.stringify(op.receipt ?? {}), op.error ?? null, timestamp, op.id,
+        `UPDATE execution_outbox SET state='dispatched', last_error=NULL, receipt_json=?, updated_at=?
+         WHERE id=? AND delivery_kind='notification'`,
+        JSON.stringify({ deliveredAt: timestamp }), timestamp, id,
       );
+      this.store.run(
+        `UPDATE execution_runs SET notify_state='notified', updated_at=? WHERE id=?`,
+        timestamp, runId,
+      );
+      return this.outbox(id);
+    });
+  }
+
+  failNotification(id: string, runId: string, error: string): ExecutionOutboxItem {
+    return this.store.transaction(() => {
+      const timestamp = now();
+      this.store.run(
+        `UPDATE execution_outbox SET state='failed', last_error=?, updated_at=?
+         WHERE id=? AND delivery_kind='notification'`,
+        error, timestamp, id,
+      );
+      this.store.run(
+        `UPDATE execution_runs SET notify_state='failed', updated_at=? WHERE id=?`,
+        timestamp, runId,
+      );
+      return this.outbox(id);
+    });
+  }
+
+  finishOutbox(op: Extract<ProjectControlWriteOp, { type: 'finishOutbox' }>): ExecutionOutboxItem {
+    const timestamp = now();
+    this.store.transaction(() => {
+      this.store.run(
+        `UPDATE execution_outbox SET state=?, last_error=?, receipt_json=?, updated_at=? WHERE id=?`,
+        op.state, op.error ?? null, JSON.stringify(op.receipt ?? {}), timestamp, op.id,
+      );
+      const item = this.outbox(op.id);
+      const current = this.run(item.runId);
+      if (op.state === 'failed') {
+        if (!TERMINAL_RUN_STATUSES.has(current.status)) {
+          this.finishRun({
+            type: 'finishRun',
+            runId: item.runId,
+            status: 'failed',
+            reason: op.error ?? op.run?.reason ?? '执行启动失败',
+            ...(op.run?.sessionId ? { sessionId: op.run.sessionId } : {}),
+            eventMessage: op.eventMessage ?? (op.error ? `执行启动失败：${op.error}` : '执行启动失败'),
+          });
+        }
+        return;
+      }
+      if (op.state === 'ambiguous') {
+        if (!TERMINAL_RUN_STATUSES.has(current.status)) {
+          this.finishRun({
+            type: 'finishRun',
+            runId: item.runId,
+            status: 'needs_review',
+            reason: op.error ?? '派发状态无法确认，已停止自动重试',
+            eventMessage: op.eventMessage ?? '执行投递状态无法确认，已停止自动重试，请人工核对',
+          });
+        }
+        return;
+      }
       if (op.run) {
-        const outbox = this.store.get<{ runId: string }>('SELECT run_id AS runId FROM execution_outbox WHERE id=?', op.id);
-        if (outbox) {
+        // 第一步：仅补齐缺失的元数据字段，不修改终态、ended_at，也不覆写已有 turn_id / queue_item_id。
+        const metaColumns: string[] = [];
+        const metaValues: SQLInputValue[] = [];
+        if (op.run.sessionId) { metaColumns.push('session_id=coalesce(session_id, ?)'); metaValues.push(op.run.sessionId); }
+        if (op.run.turnId) { metaColumns.push('turn_id=coalesce(turn_id, ?)'); metaValues.push(op.run.turnId); }
+        if (op.run.queueItemId) { metaColumns.push('queue_item_id=coalesce(queue_item_id, ?)'); metaValues.push(op.run.queueItemId); }
+        if (op.run.worktreeId !== undefined) { metaColumns.push('worktree_id=?'); metaValues.push(op.run.worktreeId); }
+        if (op.run.worktreePath !== undefined) { metaColumns.push('worktree_path=?'); metaValues.push(op.run.worktreePath); }
+        if (op.run.baseSha !== undefined) { metaColumns.push('base_sha=?'); metaValues.push(op.run.baseSha); }
+        if (op.run.targetSha !== undefined) { metaColumns.push('target_sha=?'); metaValues.push(op.run.targetSha); }
+        if (metaColumns.length) {
+          metaColumns.push('updated_at=?');
+          metaValues.push(timestamp);
+          this.store.run(`UPDATE execution_runs SET ${metaColumns.join(', ')} WHERE id=?`, ...metaValues, item.runId);
+        }
+        // 第二步：仅在非终态时单调推进状态，终态绝不能被迟到投递回执回退或覆盖。
+        if (!TERMINAL_RUN_STATUSES.has(current.status)) {
+          if (op.run.status === 'queued') {
+            this.store.run(
+              `UPDATE execution_runs SET status='queued', reason=coalesce(?, reason), updated_at=?
+               WHERE id=? AND status='pending'`,
+              op.run.reason ?? null, timestamp, item.runId,
+            );
+          } else if (op.run.status === 'running') {
+            this.store.run(
+              `UPDATE execution_runs SET status='running', started_at=coalesce(started_at, ?), updated_at=?
+               WHERE id=? AND status IN ('pending','queued')`,
+              timestamp, timestamp, item.runId,
+            );
+            const afterRun = this.run(item.runId);
+            if (afterRun.status === 'running' && current.taskId && current.trigger !== 'watch') {
+              this.store.run(
+                `UPDATE project_tasks SET status='in_progress', revision=revision+1, updated_at=?
+                 WHERE id=? AND active_run_id=? AND status='queued'`,
+                timestamp, current.taskId, item.runId,
+              );
+            }
+          }
+        }
+      }
+    });
+    return this.outbox(op.id);
+  }
+
+  recoverAmbiguousOutbox(): number {
+    return this.store.transaction(() => {
+      const rows = this.store.all<{ id: string; runId: string }>(
+        `SELECT id, run_id AS runId FROM execution_outbox WHERE delivery_kind='execution' AND state='dispatching'`,
+      );
+      const timestamp = now();
+      for (const row of rows) {
+        this.store.run(
+          `UPDATE execution_outbox SET state='ambiguous', last_error='进程在派发中退出，状态无法确认，已停止自动重试', updated_at=?
+           WHERE id=?`,
+          timestamp, row.id,
+        );
+        this.finishRun({
+          type: 'finishRun',
+          runId: row.runId,
+          status: 'needs_review',
+          reason: '派发期间进程重启，状态待人工核对',
+          eventMessage: '执行投递状态因重启待核对，已停止自动重试',
+        });
+      }
+      return rows.length;
+    });
+  }
+
+  reconcileAfterRestart(): {
+    ambiguousOutbox: number;
+    reconciledRuns: number;
+    cleanupWorktrees: Array<{ runId: string; workspaceId: string; worktreePath: string }>;
+  } {
+    const timestamp = now();
+    const cleanupWorktrees: Array<{ runId: string; workspaceId: string; worktreePath: string }> = [];
+    const seenWorktrees = new Set<string>();
+    const collectWorktree = (run: ExecutionRun) => {
+      if (run.worktreeEphemeral && run.worktreePath && !seenWorktrees.has(run.id)) {
+        seenWorktrees.add(run.id);
+        cleanupWorktrees.push({ runId: run.id, workspaceId: run.workspaceId, worktreePath: run.worktreePath });
+      }
+    };
+    const reconcileTurnState = (run: ExecutionRun): { status: ExecutionRunStatus; reason: string; eventMessage: string } => {
+      if (run.stopRequestedAt) {
+        return {
+          status: 'cancelled',
+          reason: run.reason || '应用重启前已请求停止，任务已取消',
+          eventMessage: '重启恢复确认停止意图，执行已取消',
+        };
+      }
+      if (run.turnId && run.sessionId) {
+        const terminalEvent = this.store.get<{ type: string; payloadJson: string }>(
+          `SELECT type, payload_json AS payloadJson FROM events
+           WHERE session_id=? AND type IN ('turn_completed', 'turn_error')
+             AND json_extract(payload_json, '$.turnId')=?
+           ORDER BY seq DESC LIMIT 1`,
+          run.sessionId, run.turnId,
+        );
+        if (terminalEvent) {
+          const payload = json<Record<string, unknown>>(terminalEvent.payloadJson, {});
+          if (terminalEvent.type === 'turn_completed') {
+            if (payload.finishReason === 'aborted') {
+              return { status: 'cancelled', reason: '应用重启前已取消', eventMessage: '应用重启前执行已取消' };
+            }
+            if (payload.stepLimitReached === true) {
+              return {
+                status: 'failed',
+                reason: '模型达到最大步数上限，任务未完成',
+                eventMessage: '重启恢复确认执行失败：模型达到最大步数上限',
+              };
+            }
+            const unfinishedTasks = this.store.get<{ count: number }>(
+              `SELECT count(*) AS count FROM agent_tasks
+               WHERE session_id=? AND parent_turn_id=? AND status IN ('queued', 'running')`,
+              run.sessionId, run.turnId,
+            )?.count ?? 0;
+            if (unfinishedTasks > 0) {
+              return {
+                status: 'interrupted',
+                reason: '应用重启时后台协作任务尚未完成，请核对后继续',
+                eventMessage: '应用重启时后台协作任务尚未完成，执行已中断',
+              };
+            }
+            if (payload.awaitingWorkers === true) {
+              const failedWorkers = this.store.get<{ count: number }>(
+                `SELECT count(*) AS count FROM agent_tasks
+                 WHERE session_id=? AND parent_turn_id=? AND status='failed'`,
+                run.sessionId, run.turnId,
+              )?.count ?? 0;
+              if (failedWorkers > 0) {
+                return {
+                  status: 'failed',
+                  reason: '后台协作者执行失败，任务未完成',
+                  eventMessage: '重启恢复确认执行失败：后台协作者未成功完成',
+                };
+              }
+            }
+            return { status: 'succeeded', reason: '重启恢复确认已完成', eventMessage: '重启恢复确认执行已完成，等待验收' };
+          }
+          if (payload.recoverable !== true) {
+            const message = typeof payload.message === 'string' && payload.message.trim()
+              ? payload.message : '执行失败';
+            return { status: 'failed', reason: message, eventMessage: `重启恢复确认执行失败：${message}` };
+          }
+        }
+        if (run.status === 'stopping_for_reassign') {
+          return {
+            status: 'failed',
+            reason: '应用重启，转派前原执行停止状态未完成，请核对后重新指派',
+            eventMessage: '应用重启，转派停止未完成',
+          };
+        }
+        return {
+          status: 'interrupted',
+          reason: '应用重启，本轮执行已中断',
+          eventMessage: '应用重启，本轮执行已中断',
+        };
+      }
+      return {
+        status: 'needs_review',
+        reason: '应用重启，执行缺少轮次绑定，已转人工核对',
+        eventMessage: '应用重启，执行缺少轮次绑定，请人工核对',
+      };
+    };
+
+    return this.store.transaction(() => {
+      const ambiguousRows = this.store.all<{ runId: string }>(
+        `SELECT run_id AS runId FROM execution_outbox WHERE delivery_kind='execution' AND state='dispatching'`,
+      );
+      const ambiguousOutbox = this.recoverAmbiguousOutbox();
+      // 通知有确定性事件 ID，重启后可安全重放；不能像未知派发一样转人工后永久丢失。
+      this.store.run(
+        `UPDATE execution_outbox SET state='pending', next_attempt_at=NULL, updated_at=?
+         WHERE delivery_kind='notification' AND state='dispatching'`,
+        timestamp,
+      );
+      for (const row of ambiguousRows) {
+        try { collectWorktree(this.run(row.runId)); } catch { /* 忽略已删除记录 */ }
+      }
+      let reconciledRuns = 0;
+      const activeRows = this.store.all<{ id: string }>(
+        `SELECT id FROM execution_runs
+         WHERE status IN ('queued','running','waiting_approval','stopping_for_reassign')
+         ORDER BY created_at ASC`,
+      );
+      for (const row of activeRows) {
+        const run = this.run(row.id);
+        let outcome: { status: ExecutionRunStatus; reason: string; eventMessage: string } | undefined;
+        if (run.status === 'queued') {
+          const outbox = this.store.get<{ state: string }>(
+            `SELECT state FROM execution_outbox
+             WHERE run_id=? AND delivery_kind='execution' ORDER BY created_at DESC LIMIT 1`,
+            run.id,
+          );
+          if (outbox?.state === 'pending') continue;
+          if (outbox?.state === 'dispatched' && run.sessionId) {
+            const queueRow = this.store.get<{ itemsJson: string }>(
+              'SELECT items_json AS itemsJson FROM session_queues WHERE session_id=?',
+              run.sessionId,
+            );
+            const items = json<Array<{ id?: string; executionRunId?: string }>>(queueRow?.itemsJson, []);
+            const stillQueued = items.some(item =>
+              item.executionRunId === run.id || (Boolean(run.queueItemId) && item.id === run.queueItemId));
+            if (stillQueued) continue;
+          }
+          outcome = run.turnId
+            ? reconcileTurnState(run)
+            : {
+              status: 'needs_review',
+              reason: '应用重启，排队记录已丢失且无对应执行轮次，已转人工核对',
+              eventMessage: '应用重启，排队记录已丢失，请人工核对',
+            };
+        } else {
+          outcome = reconcileTurnState(run);
+        }
+        const wasStopping = run.status === 'stopping_for_reassign';
+        this.finishRun({
+          type: 'finishRun',
+          runId: run.id,
+          status: outcome.status,
+          reason: outcome.reason,
+          eventMessage: outcome.eventMessage,
+        });
+        if (wasStopping && run.taskId) {
+          const result = this.store.run(
+            `UPDATE project_tasks SET status='failed', active_run_id=NULL,
+              revision=revision+1, updated_at=?
+             WHERE id=? AND active_run_id=? AND status='stopping_for_reassign'`,
+            timestamp, run.taskId, run.id,
+          );
+          if (Number(result.changes)) {
+            this.event(run.taskId, 'failed', outcome.eventMessage, { runId: run.id });
+          }
+        }
+        collectWorktree(run);
+        reconciledRuns += 1;
+      }
+      return { ambiguousOutbox, reconciledRuns, cleanupWorktrees };
+    });
+  }
+
+  finishRun(op: Extract<ProjectControlWriteOp, { type: 'finishRun' }>): ExecutionRun | undefined {
+    const timestamp = now();
+    this.store.transaction(() => {
+      const current = this.run(op.runId);
+      if (TERMINAL_RUN_STATUSES.has(current.status)) {
+        if (op.notifyState === 'notified' && current.notifyState === 'pending') {
           this.store.run(
-            `UPDATE execution_runs SET
-              status=COALESCE(?, status),
-              session_id=COALESCE(?, session_id),
-              turn_id=COALESCE(?, turn_id),
-              queue_item_id=COALESCE(?, queue_item_id),
-              reason=COALESCE(?, reason),
-              updated_at=?
-             WHERE id=?`,
-            op.run.status ?? null, op.run.sessionId ?? null, op.run.turnId ?? null,
-            op.run.queueItemId ?? null, op.run.reason ?? null, timestamp, outbox.runId,
+            'UPDATE execution_runs SET notify_state=?, updated_at=? WHERE id=?',
+            op.notifyState, timestamp, op.runId,
           );
         }
+        return;
       }
-    });
-  }
-
-  finishRun(op: Extract<ProjectControlWriteOp, { type: 'finishRun' }>): ExecutionRun | null {
-    return this.store.transaction(() => {
-      const existing = this.store.get<RunRow>(`${RUN_SELECT} WHERE id=? LIMIT 1`, op.runId);
-      if (!existing) return null;
-      const run = runValue(existing);
-      if (TERMINAL_RUN_STATUSES.has(run.status)) return run;
-      const timestamp = now();
-      this.store.run(
-        `UPDATE execution_runs SET
-          status=?, reason=COALESCE(?, reason),
-          evidence_refs_json=COALESCE(?, evidence_refs_json),
-          turn_id=COALESCE(?, turn_id), session_id=COALESCE(?, session_id),
-          notify_state=COALESCE(?, notify_state),
-          ended_at=?, updated_at=?
-         WHERE id=?`,
-        op.status, op.reason ?? null,
-        op.evidenceRefs ? JSON.stringify(op.evidenceRefs) : null,
-        op.turnId ?? null, op.sessionId ?? null,
-        op.notifyState ?? null,
-        timestamp, timestamp, op.runId,
-      );
-      if (run.taskId) {
-        const taskStatus: ProjectTaskStatus = op.status === 'succeeded'
-          ? 'pending_acceptance'
-          : op.status === 'cancelled'
-            ? 'cancelled'
-            : 'failed';
+      const columns: string[] = ['status=?', 'reason=?', 'updated_at=?'];
+      const values: SQLInputValue[] = [op.status, op.reason ?? current.reason, timestamp];
+      if (op.turnId) { columns.push('turn_id=?'); values.push(op.turnId); }
+      if (op.sessionId) { columns.push('session_id=?'); values.push(op.sessionId); }
+      if (op.evidenceRefs) { columns.push('evidence_refs_json=?'); values.push(JSON.stringify(op.evidenceRefs)); }
+      if (op.notifyState) { columns.push('notify_state=?'); values.push(op.notifyState); }
+      if (op.status === 'running') { columns.push('started_at=coalesce(started_at,?)'); values.push(timestamp); }
+      if (TERMINAL_RUN_STATUSES.has(op.status)) {
+        columns.push('ended_at=?'); values.push(timestamp);
+      }
+      this.store.run(`UPDATE execution_runs SET ${columns.join(', ')} WHERE id=?`, ...values, op.runId);
+      if (op.notification) {
         this.store.run(
-          `UPDATE project_tasks SET
-            status=CASE WHEN active_run_id=? THEN ? ELSE status END,
-            active_run_id=CASE WHEN active_run_id=? THEN NULL ELSE active_run_id END,
-            revision=revision+1, updated_at=?
-           WHERE id=?`,
-          op.runId, taskStatus, op.runId, timestamp, run.taskId,
+          `INSERT OR IGNORE INTO execution_outbox(
+            id, run_id, request_id, delivery_kind, payload_json, state, attempts, receipt_json, created_at, updated_at
+          ) VALUES (?, ?, ?, 'notification', ?, 'pending', 0, '{}', ?, ?)`,
+          randomUUID(), op.runId, op.notification.requestId,
+          JSON.stringify(op.notification.payload), timestamp, timestamp,
         );
-        if (op.eventMessage) {
-          this.appendEvent(run.taskId, op.status === 'succeeded' ? 'completed' : op.status === 'cancelled' ? 'cancelled' : 'failed',
-            op.eventMessage, { runId: op.runId, status: op.status });
+      }
+      if (current.taskId && current.trigger !== 'watch') {
+        const taskStatus: ProjectTaskStatus | undefined = op.status === 'running' ? 'in_progress'
+          : op.status === 'waiting_approval' ? 'waiting_approval'
+            : op.status === 'succeeded' ? 'pending_acceptance'
+              : op.status === 'cancelled' ? 'cancelled'
+                : op.status === 'failed' || op.status === 'interrupted' || op.status === 'needs_review' ? 'failed'
+                  : undefined;
+        if (taskStatus) {
+          const terminal = taskStatus === 'pending_acceptance' || taskStatus === 'cancelled' || taskStatus === 'failed';
+          // 转派等待旧执行退出期间，旧 Run 终态只能更新自身记录，不能覆写任务卡转派状态。
+          const result = this.store.run(
+            `UPDATE project_tasks SET status=?, active_run_id=?,
+              revision=revision+1, updated_at=?
+             WHERE id=? AND active_run_id=? AND status <> 'stopping_for_reassign'`,
+            taskStatus, terminal ? null : op.runId, timestamp, current.taskId, op.runId,
+          );
+          if (Number(result.changes) && op.eventMessage) {
+            this.event(
+              current.taskId,
+              taskStatus === 'pending_acceptance' ? 'verification'
+                : taskStatus === 'failed' ? 'failed'
+                  : taskStatus === 'cancelled' ? 'cancelled' : 'progress',
+              op.eventMessage,
+              { runId: op.runId },
+            );
+          }
         }
       }
-      return this.run(op.runId);
     });
-  }
-
-  cancelQueuedRun(runId: string, reason: string): ExecutionRun | null {
-    return this.store.transaction(() => {
-      const timestamp = now();
-      this.store.run(
-        `UPDATE execution_outbox SET state='cancelled', last_error=?, updated_at=?
-         WHERE run_id=? AND state IN ('pending','dispatching')`,
-        reason, timestamp, runId,
-      );
-      return this.finishRun({ type: 'finishRun', runId, status: 'cancelled', reason, eventMessage: reason });
-    });
-  }
-
-  markSessionStopRequested(sessionId: string, reason: string, turnId?: string): number {
-    const timestamp = now();
-    const info = this.store.run(
-      `UPDATE execution_runs SET stop_requested_at=?, reason=COALESCE(reason, ?), updated_at=?
-       WHERE session_id=? ${turnId ? 'AND turn_id=?' : ''}
-         AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')`,
-      ...(turnId ? [timestamp, reason, timestamp, sessionId, turnId] : [timestamp, reason, timestamp, sessionId]),
-    );
-    return Number(info.changes);
+    return this.run(op.runId);
   }
 
   recordSkippedRun(run: ExecutionRun): ExecutionRun {
@@ -631,118 +1106,133 @@ export class ProjectControlRepository {
     return this.run(run.id);
   }
 
-  clearWorktree(runId: string): void {
+  clearWorktree(runId: string): ExecutionRun {
     this.store.run(
       'UPDATE execution_runs SET worktree_id=NULL, worktree_path=NULL, updated_at=? WHERE id=?',
       now(), runId,
     );
+    return this.run(runId);
+  }
+
+  markSessionStopRequested(sessionId: string, reason: string, turnId?: string): ExecutionRun[] {
+    const timestamp = now();
+    return this.store.transaction(() => {
+      const affected = this.store.all<RunRow>(
+        `${RUN_SELECT} WHERE session_id=?
+           AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')
+           ${turnId ? 'AND turn_id=?' : ''}`,
+        ...(turnId ? [sessionId, turnId] : [sessionId]),
+      );
+      for (const row of affected) {
+        this.store.run(
+          `UPDATE execution_runs SET stop_requested_at=coalesce(stop_requested_at, ?),
+            reason=coalesce(reason, ?), updated_at=? WHERE id=?`,
+          timestamp, reason, timestamp, row.id,
+        );
+      }
+      return affected.map(row => this.run(row.id));
+    });
+  }
+
+  cancelQueuedRun(runId: string, reason: string): boolean {
+    return this.store.transaction(() => {
+      const timestamp = now();
+      const current = this.run(runId);
+      if (current.turnId || (current.status !== 'pending' && current.status !== 'queued')) {
+        return false;
+      }
+      this.store.run(
+        `UPDATE execution_outbox SET state='cancelled', last_error=?, updated_at=?
+         WHERE run_id=? AND delivery_kind='execution' AND state IN ('pending','dispatching')`,
+        reason, timestamp, runId,
+      );
+      this.finishRun({
+        type: 'finishRun',
+        runId,
+        status: 'cancelled',
+        reason,
+        eventMessage: '任务已取消',
+      });
+      return true;
+    });
   }
 
   cancelIdleTask(taskId: string, expectedRevision: number, reason: string): ProjectTask {
-    return this.store.transaction(() => {
-      const task = this.task(taskId);
-      if (task.revision !== expectedRevision) throw new ApiError(40901, '任务状态已变更，请刷新后重试');
-      if (task.activeRunId) throw new ApiError(40901, '任务仍有活跃执行');
-      const timestamp = now();
-      this.store.run(
-        `UPDATE project_tasks SET status='cancelled', revision=revision+1, updated_at=? WHERE id=?`,
-        timestamp, taskId,
+    const timestamp = now();
+    this.store.transaction(() => {
+      const result = this.store.run(
+        `UPDATE project_tasks SET status='cancelled', revision=revision+1, updated_at=?
+         WHERE id=? AND revision=? AND active_run_id IS NULL AND status IN ('todo','failed')`,
+        timestamp, taskId, expectedRevision,
       );
-      this.appendEvent(taskId, 'cancelled', reason);
-      return this.task(taskId);
+      if (Number(result.changes) !== 1) throw new ApiError(40901, '任务卡已有活跃执行或状态已变化');
+      this.event(taskId, 'cancelled', '任务已取消', { reason });
     });
+    return this.taskDetail(taskId);
   }
 
   acceptTask(taskId: string, input: AcceptProjectTaskInput): ProjectTask {
-    return this.store.transaction(() => {
-      const task = this.task(taskId);
-      if (task.revision !== input.expectedRevision) throw new ApiError(40901, '任务状态已变更，请刷新后重试');
-      const resolutionMap = new Map((input.resolutions ?? []).map(r => [r.id, r]));
-      const nextCriteria = task.acceptanceCriteria.map(criterion => {
-        const res = resolutionMap.get(criterion.id);
-        if (!res) return criterion;
+    const task = this.task(taskId);
+    if (task.revision !== input.expectedRevision) throw new ApiError(40901, '任务卡已变化，请刷新后重试');
+    if (task.status !== 'pending_acceptance') throw new ApiError(40901, '只有待验收任务可以确认完成');
+    const criterionIds = task.acceptanceCriteria.map(item => item.id);
+    if (new Set(criterionIds).size !== criterionIds.length) {
+      throw new ApiError(40901, '任务存在重复编号的验收条件，请先在编辑中核对区分后再验收');
+    }
+    const rawResolutions = input.resolutions ?? [];
+    if (new Set(rawResolutions.map(item => item.id)).size !== rawResolutions.length) {
+      throw new ApiError(40001, '验收决议编号不能重复');
+    }
+    const resolutions = new Map(rawResolutions.map(item => [item.id, item]));
+    const currentIds = new Set(criterionIds);
+    if ([...resolutions.keys()].some(id => !currentIds.has(id))) throw new ApiError(40001, '验收项不属于当前任务');
+    const criteria = task.acceptanceCriteria.map(item => {
+      const resolution = resolutions.get(item.id);
+      if (!resolution) return item;
+      if (resolution.status === 'verified') {
+        const evidenceRefs = resolution.evidenceRefs ?? [];
+        if (!evidenceRefs.length) throw new ApiError(40001, '实测通过必须附证据引用');
         return {
-          ...criterion,
-          status: res.status,
-          evidenceRefs: res.evidenceRefs,
-          verifiedAt: res.status === 'verified' ? now() : criterion.verifiedAt,
-          waivedReason: res.waivedReason,
-          waivedBy: res.waivedBy,
+          ...item, status: 'verified' as const, evidenceRefs, verifiedAt: now(),
+          waivedReason: undefined, waivedBy: undefined,
         };
-      });
-      const hasWaivers = nextCriteria.some(c => c.status === 'waived') ? 1 : 0;
-      const timestamp = now();
-      this.store.run(
-        `UPDATE project_tasks SET status='done', acceptance_criteria_json=?, has_waivers=?, active_run_id=NULL,
-          revision=revision+1, updated_at=? WHERE id=?`,
-        JSON.stringify(nextCriteria), hasWaivers, timestamp, taskId,
-      );
-      this.appendEvent(taskId, 'completed', '任务验收通过');
-      return this.task(taskId);
+      }
+      if (!resolution.waivedReason || !resolution.waivedBy) throw new ApiError(40001, '显式豁免必须填写理由与操作人');
+      return {
+        ...item, status: 'waived' as const, waivedReason: resolution.waivedReason, waivedBy: resolution.waivedBy,
+        verifiedAt: undefined,
+      };
     });
+    const blocked = criteria.filter(item => item.required && item.status === 'unverified');
+    if (blocked.length) throw new ApiError(40901, `仍有 ${blocked.length} 项必需验收未验证；请补验或显式签字豁免`);
+    const timestamp = now();
+    this.store.transaction(() => {
+      const result = this.store.run(
+        `UPDATE project_tasks SET status='done', acceptance_criteria_json=?, has_waivers=?,
+          revision=revision+1, updated_at=? WHERE id=? AND revision=? AND status='pending_acceptance'`,
+        JSON.stringify(criteria), criteria.some(item => item.status === 'waived') ? 1 : 0, timestamp, taskId, input.expectedRevision,
+      );
+      if (Number(result.changes) !== 1) throw new ApiError(40901, '任务卡已变化，请刷新后重试');
+      this.event(
+        taskId,
+        'completed',
+        criteria.some(item => item.status === 'waived') ? '用户确认完成（含豁免项）' : '用户确认完成',
+        { hasWaivers: criteria.some(item => item.status === 'waived') },
+      );
+    });
+    return this.taskDetail(taskId);
   }
 
   reworkTask(taskId: string, expectedRevision: number, reason: string): ProjectTask {
-    return this.store.transaction(() => {
-      const task = this.task(taskId);
-      if (task.revision !== expectedRevision) throw new ApiError(40901, '任务状态已变更，请刷新后重试');
-      const timestamp = now();
-      this.store.run(
-        `UPDATE project_tasks SET status='todo', active_run_id=NULL, revision=revision+1, updated_at=? WHERE id=?`,
-        timestamp, taskId,
+    this.store.transaction(() => {
+      const result = this.store.run(
+        `UPDATE project_tasks SET status='todo', revision=revision+1, updated_at=?
+         WHERE id=? AND revision=? AND status IN ('pending_acceptance','failed')`,
+        now(), taskId, expectedRevision,
       );
-      this.appendEvent(taskId, 'rework', reason);
-      return this.task(taskId);
+      if (Number(result.changes) !== 1) throw new ApiError(40901, '任务卡已变化，请刷新后重试');
+      this.event(taskId, 'rework', '验收未通过，已退回返工', { reason });
     });
-  }
-
-  recoverAmbiguousOutbox(): number {
-    const timestamp = now();
-    const info = this.store.run(
-      `UPDATE execution_outbox SET state='pending', updated_at=? WHERE state='ambiguous'`,
-      timestamp,
-    );
-    return Number(info.changes);
-  }
-
-  reconcileAfterRestart(): {
-    ambiguousOutbox: number;
-    reconciledRuns: number;
-    cleanupWorktrees: Array<{ runId: string; workspaceId: string; worktreePath: string }>;
-  } {
-    return this.store.transaction(() => {
-      const timestamp = now();
-      const outboxInfo = this.store.run(
-        `UPDATE execution_outbox SET state='ambiguous', last_error='进程重启导致派发状态待核对', updated_at=?
-         WHERE state='dispatching'`,
-        timestamp,
-      );
-      const staleRuns = this.store.all<{ id: string; taskId: string | null; workspaceId: string; worktreePath: string | null }>(
-        `SELECT id, task_id AS taskId, workspace_id AS workspaceId, worktree_path AS worktreePath
-         FROM execution_runs WHERE status IN ('running','waiting_approval','stopping_for_reassign')`,
-      );
-      const cleanupWorktrees: Array<{ runId: string; workspaceId: string; worktreePath: string }> = [];
-      for (const run of staleRuns) {
-        this.store.run(
-          `UPDATE execution_runs SET status='interrupted', reason='进程重启中断', ended_at=?, updated_at=? WHERE id=?`,
-          timestamp, timestamp, run.id,
-        );
-        if (run.taskId) {
-          this.store.run(
-            `UPDATE project_tasks SET status='failed', active_run_id=NULL, revision=revision+1, updated_at=?
-             WHERE id=? AND active_run_id=?`,
-            timestamp, run.taskId, run.id,
-          );
-        }
-        if (run.worktreePath) {
-          cleanupWorktrees.push({ runId: run.id, workspaceId: run.workspaceId, worktreePath: run.worktreePath });
-        }
-      }
-      return {
-        ambiguousOutbox: Number(outboxInfo.changes),
-        reconciledRuns: staleRuns.length,
-        cleanupWorktrees,
-      };
-    });
+    return this.taskDetail(taskId);
   }
 }
