@@ -296,9 +296,9 @@ function setupAgent(t, model, permissionMode = 'full', scene = 'office', removeT
 test('端到端 AgentLoop：临时脚本连续失败 3 次自动触发收敛且推理 Token 保持 null', { timeout: 15_000 }, async t => {
   const model = new MockLanguageModelV3({
     doStream: [
-      { stream: simulateReadableStream({ chunks: [toolCallChunk('s1', 'run_shell', { command: 'python3 -c "import missing_a"' }), finishChunk('tool-calls')] }) },
-      { stream: simulateReadableStream({ chunks: [toolCallChunk('s2', 'run_shell', { command: 'python3 -c "import missing_b"' }), finishChunk('tool-calls')] }) },
-      { stream: simulateReadableStream({ chunks: [toolCallChunk('s3', 'run_shell', { command: 'python3 -c "import missing_c"' }), finishChunk('tool-calls')] }) },
+      { stream: simulateReadableStream({ chunks: [toolCallChunk('s1', 'run_shell', { command: 'node -e "process.exit(11)"' }), finishChunk('tool-calls')] }) },
+      { stream: simulateReadableStream({ chunks: [toolCallChunk('s2', 'run_shell', { command: 'node -e "process.exit(12)"' }), finishChunk('tool-calls')] }) },
+      { stream: simulateReadableStream({ chunks: [toolCallChunk('s3', 'run_shell', { command: 'node -e "process.exit(13)"' }), finishChunk('tool-calls')] }) },
       { stream: simulateReadableStream({ chunks: [
         { type: 'text-start', id: 'ans' },
         { type: 'text-delta', id: 'ans', delta: '检测到临时脚本连续失败，已停止重试。' },
@@ -307,11 +307,20 @@ test('端到端 AgentLoop：临时脚本连续失败 3 次自动触发收敛且�
       ] }) },
     ],
   });
-  const { agent, session, emitter } = setupAgent(t, model, 'full', 'office');
+  const { agent, session, events, emitter } = setupAgent(t, model, 'full', 'office');
   const done = once(emitter, 'terminal', { signal: AbortSignal.timeout(10_000) });
   agent.start(session.id, { content: '仅优化这份 Word 文档排版' });
   const [terminal] = await done;
   assert.equal(terminal.type, 'turn_completed');
+  assert.deepEqual(
+    events.filter(event => event.type === 'tool_result').map(event => [
+      event.data.callId,
+      event.data.ok,
+      event.data.output?.exitCode,
+      event.data.output?.timedOut,
+    ]),
+    [['s1', false, 11, false], ['s2', false, 12, false], ['s3', false, 13, false]],
+  );
   assert.equal(terminal.data.stats.lastTurnTelemetry.toolFailures, 3);
   assert.ok(terminal.data.stats.lastTurnTelemetry.progressInterventions >= 2);
   assert.equal(terminal.data.stats.lastTurnTelemetry.tokens.reasoningTokens, null);
