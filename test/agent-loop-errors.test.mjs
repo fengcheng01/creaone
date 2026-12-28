@@ -696,21 +696,31 @@ test('人工拒绝计入审批等待和失败次数，不计入工具执行耗�
 test('成功轮次在收尾结束后记录总耗时，并把等待明确计入未归类时间', { timeout: 10_000 }, async t => {
   const model = new MockLanguageModelV3({ doStream: textResponse() });
   const { agent, emitter, session } = setup(t, model);
-  const startedAt = performance.now();
+  let turnStartedEventAt = 0;
+  let afterTurnStartedAt = 0;
   let afterTurnFinishedAt = 0;
+  emitter.once('turn_started', () => {
+    turnStartedEventAt = performance.now();
+  });
   const terminal = once(emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
   agent.start(session.id, { content: '完成一个带收尾工作的普通任务' }, {
     afterTurn: async () => {
+      afterTurnStartedAt = performance.now();
       await new Promise(resolve => setTimeout(resolve, 300));
       afterTurnFinishedAt = performance.now();
     },
   });
   const [event] = await terminal;
   assert.equal(event.type, 'turn_completed');
-  assert.ok(afterTurnFinishedAt - startedAt >= 280, '模拟收尾确实等待约 300ms');
+  assert.ok(
+    turnStartedEventAt > 0 && afterTurnStartedAt >= turnStartedEventAt && afterTurnFinishedAt > afterTurnStartedAt,
+    '轮次启动与收尾时间点顺序有效',
+  );
+  assert.ok(afterTurnFinishedAt - afterTurnStartedAt >= 280, '模拟收尾确实等待约 300ms');
   const metrics = event.data.stats.lastTurnTelemetry;
-  assert.ok(metrics.totalElapsedMs >= afterTurnFinishedAt - startedAt - 10,
-    `总耗时应覆盖收尾：${metrics.totalElapsedMs}ms < ${afterTurnFinishedAt - startedAt}ms`);
+  // turn_started 在 run() 记录 turnStartedAt 之后发出，snapshot 在 afterTurnFinishedAt 之后采集，二者构成同一生命周期的确定性下界。
+  assert.ok(metrics.totalElapsedMs >= Math.floor(afterTurnFinishedAt - turnStartedEventAt) - 2,
+    `总耗时应覆盖收尾：${metrics.totalElapsedMs}ms < ${afterTurnFinishedAt - turnStartedEventAt}ms`);
   assert.ok(metrics.unclassifiedMs >= 280, `收尾等待应记入未归类时间，实际 ${metrics.unclassifiedMs}ms`);
   const categorizedMs = metrics.setupMs + metrics.modelRequestMs + metrics.retryMs + metrics.toolDurationMs +
     metrics.approvalWaitMs + metrics.validationMs + metrics.handoffMs + metrics.providerWaitMs;

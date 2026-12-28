@@ -485,14 +485,15 @@ if [ "$1" = prefix ]; then echo "${dir}"; exit 0; fi
 echo "$*" > "${argsFile}"
 echo "corrupted" > "${binPath}"
 echo "started" > "${startedFile}"
-sleep 5
-exit 0
+exec "${process.execPath}" -e "setTimeout(() => {}, 30000)"
 `, { mode: 0o755 });
   const diags = [];
   const harness = { id: 'qoder', executablePath: binPath, version: '1.0.0' };
   const upgrading = upgradeHarness(harness, controller.signal, async () => ({ ...harness, version: '2.0.0', available: true }), {
     onDiagnostic: record => diags.push(record),
   });
+  // 提前挂接 rejection 处理，避免启动异常早退时出现未处理 Promise rejection。
+  upgrading.catch(() => {});
   const { existsSync, readFileSync } = await import('node:fs');
   for (let i = 0; i < 100 && !existsSync(startedFile); i++) {
     await new Promise(resolve => setTimeout(resolve, 20));
