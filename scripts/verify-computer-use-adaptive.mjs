@@ -41,6 +41,7 @@ const EXPECTED_ADAPTIVE_TABLE = {
   screenshots: 0,
   primaryKeyCol: 0,
   primaryKeys: Array.from({ length: 15 }, (_, idx) => String(idx + 1).padStart(3, '0')),
+  requiredNonEmptyCols: [0, 1],
   rowIds: Array.from({ length: 15 }, (_, idx) => `row-${idx + 1}`),
   keyCells: [
     { rowId: 'row-1', matchCol: 0, matchValue: '001', col: 0, value: '001' },

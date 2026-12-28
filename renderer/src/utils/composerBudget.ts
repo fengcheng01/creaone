@@ -57,11 +57,12 @@ export function evaluateComposerBudget(
   const safeTruncated =
     typeof truncatedFromLength === "number" &&
     Number.isFinite(truncatedFromLength) &&
-    truncatedFromLength > bodyLength
+    truncatedFromLength > 0
       ? Math.floor(truncatedFromLength)
       : null;
-  const missingChars = safeTruncated !== null ? safeTruncated - bodyLength : 0;
-  const truncatedRecovery = missingChars > 0;
+  // H04：只要存在未核对截断来源长度即保持锁定，不因字数粘贴到等长/超长后自动解除。
+  const missingChars = safeTruncated !== null ? Math.max(0, safeTruncated - bodyLength) : 0;
+  const truncatedRecovery = safeTruncated !== null;
   const overLimit = overflow > 0;
   return {
     bodyLength,

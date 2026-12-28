@@ -104,6 +104,33 @@ test('受限 partial 保留必须明确标记 partial 与原因，不能冒充�
 
   const validPartialRows = Array.from({ length: 5 }, (_, idx) => [String(idx + 1).padStart(3, '0'), `${idx + 1}.10`, `条目${idx + 1}`]);
   assert.equal(evaluateTableReadPartialPreserved(basePartial(validPartialRows), 5, partialOpts).ok, true);
+
+  // H06：15 行夹具清空 002 金额时，完整读取与部分读取必须一致判为失败；仅 007 备注为空时仍通过。
+  const rows15 = expectedKeys.map((key, idx) => [
+    key,
+    idx === 6 ? '12.50' : idx === 14 ? '99.90' : `${idx + 1}.10`,
+    idx === 6 ? '' : `条目${idx + 1}`,
+  ]);
+  const fullOpts = {
+    ...partialOpts,
+    rowsTotal: 15,
+    expectedTotal: 15,
+    requirePagination: true,
+    rowIds: expectedKeys.map((_, idx) => `row-${idx + 1}`),
+    keyCells: [
+      { rowId: 'row-1', matchCol: 0, matchValue: '001', col: 0, value: '001' },
+      { rowId: 'row-7', matchCol: 0, matchValue: '007', col: 1, value: '12.50' },
+      { rowId: 'row-15', matchCol: 0, matchValue: '015', col: 1, value: '99.90' },
+    ],
+  };
+  const baseComplete = rows => ({
+    ok: true, completeness: 'complete', endReached: true, pagesRead: 3, rowsTotal: 15, expectedTotal: 15, approvals: 1, screenshots: 0, rows,
+  });
+  assert.equal(evaluateTableReadComplete(baseComplete(rows15), fullOpts).ok, true);
+
+  const missingAmountRows = rows15.map((row, idx) => (idx === 1 ? [row[0], '', row[2]] : row));
+  assert.equal(evaluateTableReadPartialPreserved(basePartial(missingAmountRows.slice(0, 5)), 5, partialOpts).ok, false);
+  assert.equal(evaluateTableReadComplete(baseComplete(missingAmountRows), fullOpts).ok, false);
 });
 
 test('外部探测区分仅列举窗口与实际读取字段；对照任务强制要求 turn.completed', () => {

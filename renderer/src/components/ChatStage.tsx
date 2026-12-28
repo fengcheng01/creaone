@@ -73,7 +73,6 @@ import { desktopPermissionMeta, formatDesktopGrantSummary, macOsUpgradePermissio
 import { buildDesktopStatusPillModel } from "../utils/desktopStatusPill";
 import { computeFloatingTooltipPosition, type TooltipPosition } from "../utils/floatingTooltip";
 import type { DesktopPermissionKey } from "../types/contract";
-import type { ComposerDraftSnapshot } from "../utils/composerDraft";
 import {
   FILE_INPUT_ACCEPT,
   MAX_ATTACHMENTS_PER_MESSAGE,
@@ -82,8 +81,17 @@ import {
   createLocalAttachmentId,
   draftsToAttachmentInputs,
   extractRetryAttachments,
-  isServerAttachmentId
+  isServerAttachmentId,
+  revokeAttachmentPreviewUrl
 } from "../utils/attachments";
+import {
+  closeMessageEditCopy,
+  createLongTextConvertRegistry,
+  openMessageEditCopy,
+  updateMessageEditCopy,
+  type MessageEditCopy,
+  type MessageEditCopyMap,
+} from "../utils/editMessageDraft";
 import {
   groupHarnessChoices,
   mergeHarnessHandoffEntries,
@@ -279,11 +287,8 @@ function filterSlashSkills(enabledSkills: ExtensionSkill[], scenes: SceneConfig[
 
 /** 没有协同任务的回合共用同一个空数组，保证传给消息卡片的引用稳定 */
 const EMPTY_TASKS: AgentTaskRecord[] = [];
-
-interface ComposerEditDraft {
-  snapshot: ComposerDraftSnapshot;
-  skillId: string | null;
-}
+/** H05：模块级长文转附件跨会话注册表，切走会话后再返回仍可复用已就绪附件，不重复上传。 */
+const longTextConvertRegistry = createLongTextConvertRegistry();
 
 function createReplyQuoteId(): string {
   if (typeof globalThis.crypto?.randomUUID === "function") {
@@ -339,8 +344,8 @@ export const ChatStage: React.FC = () => {
     compactingSession,
     contextStatus,
     compactCurrentSession,
-    attachments,
-    selectedSkillId,
+    attachments: rawAttachments,
+    selectedSkillId: rawSelectedSkillId,
     plugins,
     skills,
     models,
@@ -415,11 +420,11 @@ export const ChatStage: React.FC = () => {
     tablePreviewTurnIds,
     openTurnDiff,
     openTurnTable,
-    addAttachments,
-    removeAttachment,
-    retryAttachment,
+    removeAttachment: rawRemoveAttachment,
+    retryAttachment: rawRetryAttachment,
     enqueueAttachmentFiles,
-    setSelectedSkillId,
+    uploadStandaloneAttachmentFiles,
+    setSelectedSkillId: rawSetSelectedSkillId,
     pendingToolGroups,
     togglePendingToolGroup,
     refreshContextCache,
@@ -450,19 +455,6 @@ export const ChatStage: React.FC = () => {
   const chatEntries = useMemo(() => mergeHarnessHandoffEntries(
     history.pages.length ? history.pages.flat().concat(liveEntries) : liveEntries
   ), [history.pages, liveEntries]);
-  const serverImageIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const entry of chatEntries) {
-      for (const attachment of entry.attachments ?? []) {
-        if (attachment.kind === "image" && isServerAttachmentId(attachment.id)) ids.add(attachment.id);
-      }
-    }
-    for (const attachment of attachments) {
-      if (attachment.kind === "image" && isServerAttachmentId(attachment.id)) ids.add(attachment.id);
-    }
-    return [...ids];
-  }, [chatEntries, attachments]);
-  const attachmentImageUrls = useAttachmentPreviewUrls(activeSession?.id, serverImageIds);
   const [record, setRecord] = useState<{ task: typeof sourceTask; entries: ChatEntry[]; error?: string }>();
   useEffect(() => {
     if (!sourceTask) { setRecord(undefined); return; }
@@ -482,13 +474,82 @@ export const ChatStage: React.FC = () => {
   }, [record, sourceTask]);
   const historyStart = history.before !== null && chatEntries[0]?.createdAt ? Date.parse(chatEntries[0].createdAt) : 0;
   const activeDraftSessionId = activeSession?.id ?? null;
+  const activeDraftKey = draftKeyForSession(activeDraftSessionId);
   const activeSessionIdRef = useRef<string | null>(activeDraftSessionId);
   activeSessionIdRef.current = activeDraftSessionId;
   const visibleSession = useRef(activeDraftSessionId);
   visibleSession.current = activeDraftSessionId;
-  const [inputText, setInputText] = useComposerText(activeDraftSessionId);
-  const replyQuotes = useComposerQuotes(activeDraftSessionId);
-  const truncatedFromLength = useComposerTruncatedFromLength(activeDraftSessionId);
+  // H03：历史消息编辑副本按会话键独立存储，原普通草稿正文、引用、附件、技能与截断锁全程不受影响。
+  const [editCopiesBySession, setEditCopiesBySession] = useState<MessageEditCopyMap>({});
+  const editCopiesRef = useRef<MessageEditCopyMap>(editCopiesBySession);
+  editCopiesRef.current = editCopiesBySession;
+  const activeEditCopy = editCopiesBySession[activeDraftKey] ?? null;
+  const editingMessageMeta = activeEditCopy
+    ? { entryId: activeEditCopy.entryId, preview: activeEditCopy.preview }
+    : null;
+  const [rawInputText, setRawInputText] = useComposerText(activeDraftSessionId);
+  const rawReplyQuotes = useComposerQuotes(activeDraftSessionId);
+  const rawTruncatedFromLength = useComposerTruncatedFromLength(activeDraftSessionId);
+  const inputText = activeEditCopy ? activeEditCopy.text : rawInputText;
+  const replyQuotes = activeEditCopy ? activeEditCopy.quotes : rawReplyQuotes;
+  const attachments = activeEditCopy ? activeEditCopy.attachments : rawAttachments;
+  const selectedSkillId = activeEditCopy ? activeEditCopy.skillId : rawSelectedSkillId;
+  const truncatedFromLength = activeEditCopy ? null : rawTruncatedFromLength;
+  const setInputText = useCallback(
+    (next: string) => {
+      const key = draftKeyForSession(activeSessionIdRef.current);
+      if (editCopiesRef.current[key]) {
+        setEditCopiesBySession((prev) => updateMessageEditCopy(prev, key, (copy) => ({ ...copy, text: next })));
+        return;
+      }
+      setRawInputText(next);
+    },
+    [setRawInputText],
+  );
+  const setSelectedSkillId = useCallback(
+    (skillId: string | null) => {
+      const key = draftKeyForSession(activeSessionIdRef.current);
+      if (editCopiesRef.current[key]) {
+        setEditCopiesBySession((prev) => updateMessageEditCopy(prev, key, (copy) => ({ ...copy, skillId })));
+        return;
+      }
+      rawSetSelectedSkillId(skillId);
+    },
+    [rawSetSelectedSkillId],
+  );
+  const removeAttachment = useCallback(
+    (id: string) => {
+      const key = draftKeyForSession(activeSessionIdRef.current);
+      if (editCopiesRef.current[key]) {
+        setEditCopiesBySession((prev) =>
+          updateMessageEditCopy(prev, key, (copy) => {
+            const target = copy.attachments.find((att) => att.id === id);
+            if (target?.previewUrl) revokeAttachmentPreviewUrl(target.previewUrl);
+            return { ...copy, attachments: copy.attachments.filter((att) => att.id !== id) };
+          }),
+        );
+        return;
+      }
+      rawRemoveAttachment(id);
+    },
+    [rawRemoveAttachment],
+  );
+  const retryAttachment = useCallback(
+    async (id: string) => {
+      const key = draftKeyForSession(activeSessionIdRef.current);
+      if (editCopiesRef.current[key]) return;
+      await rawRetryAttachment(id);
+    },
+    [rawRetryAttachment],
+  );
+  const clearQuotesForActiveView = useCallback(() => {
+    const key = draftKeyForSession(activeSessionIdRef.current);
+    if (editCopiesRef.current[key]) {
+      setEditCopiesBySession((prev) => updateMessageEditCopy(prev, key, (copy) => ({ ...copy, quotes: [] })));
+      return;
+    }
+    composerTextStore.setQuotes(key, []);
+  }, []);
   const hasReplyQuotes = replyQuotes.length > 0;
   const hasComposerContent = Boolean(inputText.trim() || hasReplyQuotes || attachments.length > 0);
   const composerBudget = useMemo(
@@ -498,20 +559,35 @@ export const ChatStage: React.FC = () => {
   const [pendingLongTextConvert, setPendingLongTextConvert] = useState<LongTextAttachmentConversion | null>(null);
   const [convertingLongText, setConvertingLongText] = useState(false);
   const convertingLongTextRef = useRef(false);
-  const longTextConvertedRef = useRef<{ draftKey: string; content: string; attachmentId: string } | null>(null);
+  const [, setConvertRegistryVersion] = useState(0);
   useEffect(() => {
     setPendingLongTextConvert(null);
-    longTextConvertedRef.current = null;
   }, [activeDraftSessionId]);
   useEffect(() => {
-    // 预览后用户若继续编辑正文，立即使旧快照失效，避免确认时上传过期内容或覆盖新输入。
+    // 预览后用户若继续编辑正文，立即使旧快照失效；仅当正文变化或附件移除时才清理转换复用记录（切换会话绝不清理，H05）。
     if (pendingLongTextConvert && pendingLongTextConvert.content !== inputText) {
       setPendingLongTextConvert(null);
     }
-    if (longTextConvertedRef.current && longTextConvertedRef.current.content !== inputText) {
-      longTextConvertedRef.current = null;
+    if (longTextConvertRegistry.pruneIfStale(activeDraftKey, inputText, attachments)) {
+      setConvertRegistryVersion((v) => v + 1);
     }
-  }, [pendingLongTextConvert, inputText]);
+  }, [pendingLongTextConvert, inputText, activeDraftKey, attachments]);
+  const reusableConverted = !activeEditCopy
+    ? longTextConvertRegistry.findReusable(activeDraftKey, inputText, attachments)
+    : null;
+  const serverImageIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const entry of chatEntries) {
+      for (const attachment of entry.attachments ?? []) {
+        if (attachment.kind === "image" && isServerAttachmentId(attachment.id)) ids.add(attachment.id);
+      }
+    }
+    for (const attachment of attachments) {
+      if (attachment.kind === "image" && isServerAttachmentId(attachment.id)) ids.add(attachment.id);
+    }
+    return [...ids];
+  }, [chatEntries, attachments]);
+  const attachmentImageUrls = useAttachmentPreviewUrls(activeSession?.id, serverImageIds);
   const { openSession, opening } = useOpenSession(activeDraftSessionId);
   const [botTask, setBotTask] = useState<{ sessionId: string; taskId: string } | null>(null);
   const boundBot = activeSession?.botId ? {
@@ -654,8 +730,6 @@ export const ChatStage: React.FC = () => {
     window.addEventListener("pointercancel", onUp);
   };
   const [copiedUserEntryId, setCopiedUserEntryId] = useState<string | null>(null);
-  const [editingMessageMeta, setEditingMessageMeta] = useState<{ entryId: string; preview: string } | null>(null);
-  const [draftBeforeEdit, setDraftBeforeEdit] = useState<ComposerEditDraft | null>(null);
   const [orchestrateBarOpen, setOrchestrateBarOpen] = useState(false);
   const collaborationMode = resolveComposerCollaborationMode(collabChoice, orchestrationProfile.autonomous?.defaultMode);
   const collabMeta = resolveCollaborationModeMeta(collaborationMode);
@@ -1001,12 +1075,14 @@ export const ChatStage: React.FC = () => {
   const modelSearchInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
-  /** 把 Agent 回复选区加入当前会话的引用卡片，并聚焦输入框继续写追问。 */
+  /** 把 Agent 回复选区加入当前视图（独立编辑副本或普通草稿）的引用卡片，并聚焦输入框继续写追问。 */
   const quoteReplyToComposer = useCallback((selectedText: string) => {
     const sessionId = activeDraftSessionId;
     const key = draftKeyForSession(sessionId);
-    const currentText = composerTextStore.getText(key);
-    const fit = fitComposerReplyQuote(currentText, composerTextStore.getQuotes(key), selectedText);
+    const activeCopy = editCopiesRef.current[key];
+    const currentText = activeCopy ? activeCopy.text : composerTextStore.getText(key);
+    const currentQuotes = activeCopy ? activeCopy.quotes : composerTextStore.getQuotes(key);
+    const fit = fitComposerReplyQuote(currentText, currentQuotes, selectedText);
     if (!fit.inserted) {
       if (fit.reason === "quote-limit") {
         pushToast("一条消息最多引用 4 段回复，可先移除一条再添加", "info");
@@ -1017,12 +1093,16 @@ export const ChatStage: React.FC = () => {
       }
       return;
     }
-    const added = composerTextStore.addQuote(key, {
+    const newQuote = {
       id: createReplyQuoteId(),
       text: fit.text,
       truncated: fit.truncated
-    });
-    if (!added) {
+    };
+    if (activeCopy) {
+      setEditCopiesBySession((prev) =>
+        updateMessageEditCopy(prev, key, (copy) => ({ ...copy, quotes: [...copy.quotes, newQuote] })),
+      );
+    } else if (!composerTextStore.addQuote(key, newQuote)) {
       pushToast("未加入回复引用，请重试", "error");
       return;
     }
@@ -1043,15 +1123,23 @@ export const ChatStage: React.FC = () => {
 
   const removeReplyQuote = useCallback((quoteId: string) => {
     const key = draftKeyForSession(activeDraftSessionId);
+    if (editCopiesRef.current[key]) {
+      setEditCopiesBySession((prev) =>
+        updateMessageEditCopy(prev, key, (copy) => ({
+          ...copy,
+          quotes: copy.quotes.filter((quote) => quote.id !== quoteId),
+        })),
+      );
+      window.requestAnimationFrame(() => textareaRef.current?.focus({ preventScroll: true }));
+      return;
+    }
     if (composerTextStore.removeQuote(key, quoteId)) {
       window.requestAnimationFrame(() => textareaRef.current?.focus({ preventScroll: true }));
     }
   }, [activeDraftSessionId]);
 
-  /** 切换会话时重置用户消息编辑提示与草稿暂存，并清理复制定时器 */
+  /** H03：切换会话时保留各会话的历史消息编辑副本与取消入口，不再清空原稿备份。 */
   useEffect(() => {
-    setEditingMessageMeta(null);
-    setDraftBeforeEdit(null);
     setCopiedUserEntryId(null);
     setPreflightBlocker(null);
     setPendingFullConfirm(false);
@@ -1603,11 +1691,13 @@ export const ChatStage: React.FC = () => {
 
       setPreflightBlocker(null);
       setOrchestrateBarOpen(false);
-      composerTextStore.clear(draftKey);
-      // 清空已随编排提交的附件草稿
-      for (const att of attachments) removeAttachment(att.id);
-      setEditingMessageMeta(null);
-      setDraftBeforeEdit(null);
+      if (editCopiesRef.current[draftKey]) {
+        setEditCopiesBySession((prev) => closeMessageEditCopy(prev, draftKey));
+      } else {
+        composerTextStore.clear(draftKey);
+        // 清空已随编排提交的普通附件草稿
+        for (const att of rawAttachments) rawRemoveAttachment(att.id);
+      }
       setSlashSubView(null);
       setSlashDismissed(false);
       return true;
@@ -1635,7 +1725,7 @@ export const ChatStage: React.FC = () => {
     const nextText = nextInputAfterSlashPick(inputText, slashMenuState.source);
     if (nextText !== inputText) setInputText(nextText);
     if (fromInput) {
-      composerTextStore.setQuotes(draftKeyForSession(activeDraftSessionId), []);
+      clearQuotesForActiveView();
     }
     setSlashManualOpen(false);
     setSlashSubView(null);
@@ -1672,7 +1762,7 @@ export const ChatStage: React.FC = () => {
     const nextText = nextInputAfterSlashPick(inputText, slashMenuState.source);
     if (nextText !== inputText) setInputText(nextText);
     if (fromInput) {
-      composerTextStore.setQuotes(draftKeyForSession(activeDraftSessionId), []);
+      clearQuotesForActiveView();
     }
     setSlashManualOpen(false);
     setSlashSubView(null);
@@ -1860,7 +1950,7 @@ export const ChatStage: React.FC = () => {
     if (cmdMatch.matched) {
       if (!cmdMatch.prompt && orchestrateMode !== "review_only") {
         setInputText("");
-        composerTextStore.setQuotes(draftKeyForSession(activeDraftSessionId), []);
+        clearQuotesForActiveView();
         setSlashSubView(null);
         setSlashDismissed(false);
         setOrchestrateBarOpen(true);
@@ -1900,31 +1990,40 @@ export const ChatStage: React.FC = () => {
     const restoredText = inputText;
     const restoredQuotes = [...replyQuotes];
     const content = composeMessageWithQuotes(inputText, restoredQuotes);
-    const prevEditingMeta = editingMessageMeta;
-    const prevDraft = draftBeforeEdit;
-    composerTextStore.clear(draftKey);
-    setEditingMessageMeta(null);
-    setDraftBeforeEdit(null);
+    const prevEditCopy = editCopiesRef.current[draftKey] ?? null;
+    if (prevEditCopy) {
+      setEditCopiesBySession((prev) => closeMessageEditCopy(prev, draftKey));
+    } else {
+      composerTextStore.clear(draftKey);
+    }
     setSlashSubView(null);
     setSlashDismissed(false);
     if (!activeDraftSessionId && collabChoice) collabCarryOverRef.current = true;
-    const ok = await sendMessage(content, {
-      restoreTextOnFailure: true,
-      restoreText: restoredText,
-      restoreQuotes: restoredQuotes,
-      queue: shouldQueue,
-      collaborationMode: collaborationMode,
-      ...(replyTarget ? { replyTo: replyTarget } : {})
-    });
+    const ok = await sendMessage(content, prevEditCopy
+      ? {
+          isolated: true,
+          attachments: prevEditCopy.attachments,
+          skillIds: prevEditCopy.skillId ? [prevEditCopy.skillId] : undefined,
+          queue: shouldQueue,
+          collaborationMode: collaborationMode,
+          ...(replyTarget ? { replyTo: replyTarget } : {})
+        }
+      : {
+          restoreTextOnFailure: true,
+          restoreText: restoredText,
+          restoreQuotes: restoredQuotes,
+          queue: shouldQueue,
+          collaborationMode: collaborationMode,
+          ...(replyTarget ? { replyTo: replyTarget } : {})
+        });
     if (ok) setReplyTarget(null);
     if (!ok) collabCarryOverRef.current = false;
     if (ok && preservePausedQueue) {
       pushToast("已单独发送这条，原暂停队列保持不变", "info");
     }
-    if (!ok && visibleSession.current === activeDraftSessionId) {
-      // 发送失败时恢复编辑上下文（文本草稿已由 sendMessage 按捕获/迁移后的会话键精准回滚）
-      setEditingMessageMeta(prevEditingMeta);
-      setDraftBeforeEdit(prevDraft);
+    if (!ok && prevEditCopy) {
+      // H03：编辑副本发送失败时按原会话键恢复独立副本，绝不污染原普通草稿。
+      setEditCopiesBySession((prev) => openMessageEditCopy(prev, draftKey, prevEditCopy));
     }
     setSending(false);
   };
@@ -1959,29 +2058,13 @@ export const ChatStage: React.FC = () => {
     window.setTimeout(() => element.classList.remove("msg-reply-highlight"), 1600);
   };
 
-  /** 将历史用户消息回填至底部输入框，支持就地修改后作为新指令发送 */
+  /** H03：将历史用户消息载入独立编辑副本，全程不读写原普通草稿正文、附件、引用、技能与截断锁 */
   const handleEditUserMessage = (entry: ChatEntry) => {
     const draftKey = draftKeyForSession(activeDraftSessionId);
-    if (!editingMessageMeta) {
-      setDraftBeforeEdit({
-        snapshot: composerTextStore.captureSnapshot(draftKey),
-        skillId: selectedSkillId
-      });
-    }
-    setSelectedSkillId(entry.skillIds?.[0] ?? null);
     const parsed = parseMessageQuoteBlocks(entry.content);
-    // G01：进入编辑历史消息时原子替换正文、引用与截断锁（仅临时解除锁定以便编辑消息，取消时完整还原）。
-    composerTextStore.restoreSnapshot(draftKey, {
-      text: parsed.body,
-      quotes: parsed.quotes.map((quote) => ({
-        id: createReplyQuoteId(),
-        text: quote.text,
-        truncated: quote.truncated
-      })),
-      truncatedFromLength: null,
-    });
+    let restoredAttachments: DraftAttachment[] = [];
     if (entry.attachments && entry.attachments.length > 0) {
-      const restoredDrafts: DraftAttachment[] = entry.attachments.map((att) => ({
+      restoredAttachments = entry.attachments.map((att) => ({
         ...att,
         previewUrl:
           att.kind === "image"
@@ -1992,9 +2075,8 @@ export const ChatStage: React.FC = () => {
             : undefined,
         status: "ready"
       }));
-      addAttachments(restoredDrafts);
     } else if (entry.attachedFiles && entry.attachedFiles.length > 0) {
-      const legacyDrafts: DraftAttachment[] = entry.attachedFiles.map((filePath) => ({
+      restoredAttachments = entry.attachedFiles.map((filePath) => ({
         id: createLocalAttachmentId("wsfile"),
         kind: "file",
         name: filePath,
@@ -2003,12 +2085,20 @@ export const ChatStage: React.FC = () => {
         size: 0,
         status: "ready"
       }));
-      addAttachments(legacyDrafts);
     }
-    setEditingMessageMeta({
+    const copy: MessageEditCopy = {
       entryId: entry.id,
-      preview: summarizeEditTargetPreview(entry.content)
-    });
+      preview: summarizeEditTargetPreview(entry.content),
+      text: parsed.body,
+      quotes: parsed.quotes.map((quote) => ({
+        id: createReplyQuoteId(),
+        text: quote.text,
+        truncated: quote.truncated
+      })),
+      attachments: restoredAttachments,
+      skillId: entry.skillIds?.[0] ?? null,
+    };
+    setEditCopiesBySession((prev) => openMessageEditCopy(prev, draftKey, copy));
     setSlashSubView(null);
     setSlashManualOpen(false);
     setSlashDismissed(true);
@@ -2017,24 +2107,21 @@ export const ChatStage: React.FC = () => {
       const textarea = textareaRef.current;
       if (!textarea) return;
       textarea.focus();
-      const len = entry.content.length;
+      const len = parsed.body.length;
       textarea.setSelectionRange(len, len);
     }, 0);
   };
 
-  /** 取消编辑历史消息并按需完整恢复原有草稿（含截断锁定状态，G01） */
+  /** H03：取消编辑历史消息并丢弃独立副本，原普通草稿（正文/附件/引用/技能/截断锁）纹丝未动 */
   const handleCancelEditMessage = () => {
-    if (!editingMessageMeta) return;
-    polish.cancelAll(true);
-    const previous = draftBeforeEdit;
     const draftKey = draftKeyForSession(activeDraftSessionId);
-    composerTextStore.restoreSnapshot(
-      draftKey,
-      previous?.snapshot ?? { text: "", quotes: [], truncatedFromLength: null },
-    );
-    setSelectedSkillId(previous?.skillId ?? null);
-    setEditingMessageMeta(null);
-    setDraftBeforeEdit(null);
+    const activeCopy = editCopiesRef.current[draftKey];
+    if (!activeCopy) return;
+    polish.cancelAll(true);
+    for (const att of activeCopy.attachments) {
+      if (att.previewUrl?.startsWith("blob:")) revokeAttachmentPreviewUrl(att.previewUrl);
+    }
+    setEditCopiesBySession((prev) => closeMessageEditCopy(prev, draftKey));
     setSlashDismissed(false);
     textareaRef.current?.focus();
   };
@@ -2097,6 +2184,24 @@ export const ChatStage: React.FC = () => {
     }
   };
 
+  const attachFilesToActiveView = (files: File[]) => {
+    const key = draftKeyForSession(activeSessionIdRef.current);
+    const copy = editCopiesRef.current[key];
+    if (copy) {
+      void uploadStandaloneAttachmentFiles(files, copy.attachments.length).then((res) => {
+        if (res.ready.length === 0 && res.failed.length === 0) return;
+        setEditCopiesBySession((prev) =>
+          updateMessageEditCopy(prev, key, (current) => ({
+            ...current,
+            attachments: [...current.attachments, ...res.ready, ...res.failed].slice(0, MAX_ATTACHMENTS_PER_MESSAGE),
+          })),
+        );
+      });
+      return;
+    }
+    void enqueueAttachmentFiles(files);
+  };
+
   /** 处理原生文件选择、粘贴与输入框拖放采集 */
   const handleFilesSelected = (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
@@ -2106,7 +2211,7 @@ export const ChatStage: React.FC = () => {
       if (f) files.push(f);
     }
     if (files.length > 0) {
-      void enqueueAttachmentFiles(files);
+      attachFilesToActiveView(files);
     }
   };
 
@@ -2115,7 +2220,7 @@ export const ChatStage: React.FC = () => {
     const { files } = classifyClipboard(e.clipboardData);
     if (files.length > 0) {
       e.preventDefault();
-      void enqueueAttachmentFiles(files);
+      attachFilesToActiveView(files);
     }
   };
 
@@ -3674,7 +3779,9 @@ export const ChatStage: React.FC = () => {
               {composerBudget.truncatedRecovery ? (
                 <>
                   <span>
-                    检测到上次保存时草稿发生截断（原 {composerBudget.truncatedFromLength?.toLocaleString()} 字，当前 {composerBudget.bodyLength.toLocaleString()} 字，缺失 {composerBudget.missingChars.toLocaleString()} 字），已锁定发送防止误发残缺指令。
+                    {composerBudget.missingChars > 0
+                      ? `检测到上次保存时草稿发生截断（原 ${composerBudget.truncatedFromLength?.toLocaleString()} 字，当前 ${composerBudget.bodyLength.toLocaleString()} 字，缺失 ${composerBudget.missingChars.toLocaleString()} 字），已锁定发送防止误发残缺指令。`
+                      : `检测到上次保存时草稿曾发生截断（原 ${composerBudget.truncatedFromLength?.toLocaleString()} 字，当前 ${composerBudget.bodyLength.toLocaleString()} 字），尚未核对，已锁定发送防止误发残缺指令。`}
                   </span>
                   <button
                     type="button"
@@ -3690,7 +3797,29 @@ export const ChatStage: React.FC = () => {
                     正文超出 {composerBudget.overflow.toLocaleString()} 个字符单位（当前 {Math.max(composerBudget.bodyLength, composerBudget.composedLength).toLocaleString()} / {composerBudget.limit.toLocaleString()}），已保留完整内容
                     {composerBudget.memoryOnly ? "（当前仅保存在内存中，关闭窗口前请缩短或转为附件）" : ""}。
                   </span>
-                  {!pendingLongTextConvert ? (
+                  {reusableConverted ? (
+                    <span className="composer-budget-confirm">
+                      <span>
+                        已存在对应的就绪附件 <code>{reusableConverted.fileName}</code>，可直接使用，无需重复上传。
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => {
+                          const key = draftKeyForSession(activeSessionIdRef.current);
+                          const hit = longTextConvertRegistry.findReusable(key, composerTextStore.getText(key), rawAttachments);
+                          if (!hit) return;
+                          longTextConvertRegistry.consume(key);
+                          setConvertRegistryVersion((v) => v + 1);
+                          setPendingLongTextConvert(null);
+                          composerTextStore.setText(key, hit.suggestedPrompt);
+                          pushToast("已复用已有附件，请核对后发送");
+                        }}
+                      >
+                        使用已有附件
+                      </button>
+                    </span>
+                  ) : !pendingLongTextConvert ? (
                     <button
                       type="button"
                       className="btn btn-subtle btn-sm"
@@ -3713,19 +3842,19 @@ export const ChatStage: React.FC = () => {
                           const plan = pendingLongTextConvert;
                           const originText = plan.content;
                           const initialDraftKey = draftKeyForSession(activeSessionIdRef.current);
-                          // G04：若同一次转换已经上传就绪且仍在当前草稿中，直接复用并替换正文，避免重复上传产生两份附件。
-                          const prior = longTextConvertedRef.current;
-                          if (
-                            prior &&
-                            prior.draftKey === initialDraftKey &&
-                            prior.content === originText &&
-                            attachments.some((item) => item.id === prior.attachmentId && item.status === "ready")
-                          ) {
+                          if (activeEditCopy) {
+                            pushToast("请先取消历史消息编辑，再将超长普通草稿转为附件", "info");
+                            return;
+                          }
+                          // H05：按跨会话注册表复用已上传就绪附件，避免切换会话返回后重复上传同一内容。
+                          const prior = longTextConvertRegistry.findReusable(initialDraftKey, originText, attachments);
+                          if (prior) {
                             if (composerTextStore.getText(initialDraftKey) === originText) {
+                              longTextConvertRegistry.consume(initialDraftKey);
+                              setConvertRegistryVersion((v) => v + 1);
                               setPendingLongTextConvert(null);
-                              longTextConvertedRef.current = null;
-                              composerTextStore.setText(initialDraftKey, plan.suggestedPrompt);
-                              pushToast("已将完整正文转为附件，请核对后发送");
+                              composerTextStore.setText(initialDraftKey, prior.suggestedPrompt);
+                              pushToast("已复用已有附件，请核对后发送");
                             }
                             return;
                           }
@@ -3746,19 +3875,24 @@ export const ChatStage: React.FC = () => {
                               );
                               return;
                             }
-                            longTextConvertedRef.current = {
+                            longTextConvertRegistry.record({
                               draftKey: result.draftKey,
                               content: originText,
                               attachmentId: result.readyIds[0],
-                            };
+                              fileName: plan.fileName,
+                              suggestedPrompt: plan.suggestedPrompt,
+                              byteSize: plan.byteSize,
+                            });
+                            setConvertRegistryVersion((v) => v + 1);
                             const currentKey = draftKeyForSession(activeSessionIdRef.current);
                             const currentText = composerTextStore.getText(result.draftKey);
                             if (currentKey !== result.draftKey || currentText !== originText) {
                               pushToast("正文或会话已变更，附件已保留但未自动覆盖当前输入框", "info");
                               return;
                             }
+                            longTextConvertRegistry.consume(result.draftKey);
+                            setConvertRegistryVersion((v) => v + 1);
                             setPendingLongTextConvert(null);
-                            longTextConvertedRef.current = null;
                             composerTextStore.setText(result.draftKey, plan.suggestedPrompt);
                             pushToast("已将完整正文转为附件，请核对后发送");
                           }).catch(() => {

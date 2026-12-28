@@ -738,38 +738,26 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   /** 卸载时取消未执行的审批自动重试，避免定时器在 Provider 销毁后触发 setState。 */
   useEffect(() => () => clearApprovalResync(), [clearApprovalResync]);
 
-  const persistAttachmentDrafts = useCallback((map: AttachmentDraftMap) => {
-    const attUpdatedAt = getAttachmentUpdatedAt();
-    const retainedKeys = selectRetainedDraftKeys(
-      composerTextStore.getUpdatedAtMap(),
-      attUpdatedAt,
-    );
-    const activeKey = draftKeyForSession(activeSessionIdRef.current);
-    const saved = saveAttachmentDrafts(map, {
-      retainedKeys,
-      updatedAtByKey: attUpdatedAt,
-      priorityKeys: activeKey === NEW_SESSION_DRAFT_KEY ? [NEW_SESSION_DRAFT_KEY] : [activeKey, NEW_SESSION_DRAFT_KEY],
-    });
+  const reportAttachmentPersistResult = useCallback((saved: { ok: boolean }) => {
     if (!saved.ok) {
       if (!storageWarnedRef.current.attachments) {
         storageWarnedRef.current.attachments = true;
         pushToastRef.current(
-          "本地存储空间不足，已保留原有已保存附件；本次变更仅在内存中，关闭前请先导出或发送",
+          "本地存储空间不足，已保留原有已保存版本；本次变更仅在内存中，关闭前请先导出或发送",
           "error",
         );
       }
     } else {
       storageWarnedRef.current.attachments = false;
     }
-    return saved;
   }, []);
 
   useEffect(() => {
     composerTextStore.setRetainedKeysResolver((textUpdatedAt) =>
       selectRetainedDraftKeys(textUpdatedAt, getAttachmentUpdatedAt()),
     );
-    // F05/G02：仅在正文成功落盘后用同一份 retainedKeys 同步刷新附件持久化（不再调 flush 防止递归）。
-    composerTextStore.setAfterPersistListener((retainedKeys) => {
+    // H01：将附件持久化挂载为 composerTextStore.writeNow() 的第二阶段，文本失败不写附件、附件失败回滚文本。
+    composerTextStore.setAttachmentPersister((retainedKeys) => {
       const attUpdatedAt = getAttachmentUpdatedAt();
       const activeKey = draftKeyForSession(activeSessionIdRef.current);
       const saved = saveAttachmentDrafts(attachmentDraftsRef.current, {
@@ -777,17 +765,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         updatedAtByKey: attUpdatedAt,
         priorityKeys: activeKey === NEW_SESSION_DRAFT_KEY ? [NEW_SESSION_DRAFT_KEY] : [activeKey, NEW_SESSION_DRAFT_KEY],
       });
-      if (!saved.ok) {
-        if (!storageWarnedRef.current.attachments) {
-          storageWarnedRef.current.attachments = true;
-          pushToastRef.current(
-            "本地存储空间不足，已保留原有已保存附件；本次变更仅在内存中，关闭前请先导出或发送",
-            "error",
-          );
-        }
-      } else {
-        storageWarnedRef.current.attachments = false;
-      }
+      reportAttachmentPersistResult(saved);
+      return saved;
     });
     composerTextStore.setPersistStatusListener((result) => {
       if (!result.ok && result.unsavedKeys.length > 0) {
@@ -798,27 +777,32 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             "error",
           );
         }
+      } else if (result.degradedTruncation) {
+        pushToastRef.current(
+          "本地存储空间不足，当前超长草稿已按 20,000 字符降级保存（未编辑的其他草稿完整保留）",
+          "error",
+        );
       } else if (result.ok) {
         storageWarnedRef.current.text = false;
       }
     });
     return () => {
       composerTextStore.setRetainedKeysResolver(null);
-      composerTextStore.setAfterPersistListener(null);
+      composerTextStore.setAttachmentPersister(null);
       composerTextStore.setPersistStatusListener(null);
     };
-  }, []);
+  }, [reportAttachmentPersistResult]);
 
   useEffect(() => {
     return window.creaoneHost?.onTraySleepPrepare?.(() => {
+      // H01：休眠前统一走单事务 flush，确保正文与附件同版提交。
       composerTextStore.flush();
-      persistAttachmentDrafts(attachmentDraftsRef.current);
       patchTraySnapshot({
         activeSessionId: activeSessionIdRef.current ?? undefined,
         activeWorkspaceId: activeWorkspaceIdRef.current ?? undefined
       });
     });
-  }, [persistAttachmentDrafts]);
+  }, []);
 
   /** 发送全局 Toast；计时与悬停暂停由 ToastContainer 管理。 */
   const pushToast = useCallback((text: string, kind: "info" | "error" = "info") => {
@@ -914,7 +898,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
   }, [applyQueue, pushToast, refreshQueue]);
 
-  /** 原子同步更新按会话键隔离的附件草稿：立即推进权威 ref 并持久化，避免异步上传读回过期状态（G04） */
+  /** 原子同步更新按会话键隔离的附件草稿：立即推进权威 ref，统一经 composerTextStore.flush() 同版提交（H01/G04） */
   const commitAttachmentDrafts = useCallback(
     (updater: (prev: AttachmentDraftMap) => AttachmentDraftMap) => {
       const prev = attachmentDraftsRef.current;
@@ -933,11 +917,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
       }
       attachmentDraftsRef.current = next;
-      persistAttachmentDrafts(next);
       composerTextStore.flush();
       setAttachmentDrafts(next);
     },
-    [persistAttachmentDrafts]
+    []
   );
 
   /** 将新建前草稿（文本 + 附件 + Skill 选择）迁移至新创建的会话 ID */
@@ -4777,6 +4760,101 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [activeWorkspace?.rootPath, addAttachmentsForKey, pushToast, uploadDraftFile]
   );
 
+  /** H03：独立上传附件供历史消息编辑副本使用，绝不读写普通草稿附件列表或持久化存储。 */
+  const uploadStandaloneAttachmentFiles = useCallback(
+    async (files: File[], existingCount: number): Promise<import("./workbenchTypes").StandaloneUploadResult> => {
+      if (files.length === 0) return { ready: [], failed: [], rejectedByLimit: 0 };
+      const remaining = MAX_ATTACHMENTS_PER_MESSAGE - Math.max(0, existingCount);
+      if (remaining <= 0) {
+        pushToast(`最多 ${MAX_ATTACHMENTS_PER_MESSAGE} 个附件`, "error");
+        return { ready: [], failed: [], rejectedByLimit: files.length };
+      }
+      const accepted = files.length > remaining ? files.slice(0, remaining) : files;
+      const rejectedByLimit = Math.max(0, files.length - remaining);
+      if (rejectedByLimit > 0) {
+        pushToast(`最多 ${MAX_ATTACHMENTS_PER_MESSAGE} 个附件`, "error");
+      }
+      const workspaceRoot = activeWorkspace?.rootPath ?? null;
+      const ready: DraftAttachment[] = [];
+      const failed: DraftAttachment[] = [];
+      for (const file of accepted) {
+        const isImg =
+          isSupportedImage(file) ||
+          (file.type ?? "").trim().toLowerCase().startsWith("image/");
+        if (!isImg && workspaceRoot) {
+          let absPath = "";
+          if (typeof window.creaoneHost?.pathForFile === "function") {
+            try {
+              absPath = (await window.creaoneHost.pathForFile(file)) ?? "";
+            } catch {
+              absPath = "";
+            }
+          }
+          if (!absPath) {
+            const legacyPath = (file as File & { path?: string }).path;
+            if (typeof legacyPath === "string") absPath = legacyPath;
+          }
+          const relative = resolveWorkspaceRelative(absPath, workspaceRoot);
+          if (relative) {
+            ready.push({
+              id: createLocalAttachmentId("wsfile"),
+              kind: "file",
+              name: relative,
+              path: relative,
+              mime: file.type || "",
+              size: file.size || 0,
+              status: "ready",
+            });
+            continue;
+          }
+        }
+        const localId = createLocalAttachmentId(isImg ? "img" : "file");
+        const displayName = inferAttachmentName(file);
+        try {
+          const prepared = isImg ? await normalizeImageFile(file) : file;
+          const sizeCheck = validateAttachmentSize(prepared, isImg);
+          if (!sizeCheck.ok) {
+            const errMsg = sizeCheck.error ?? "附件体积超出上限";
+            failed.push({ id: localId, kind: isImg ? "image" : "file", name: displayName, mime: prepared.type || "", size: prepared.size, status: "failed", error: errMsg });
+            pushToast(errMsg, "error");
+            continue;
+          }
+          const targetSessionId = activeSessionIdRef.current ?? (await ensureSessionForAttachment());
+          if (!targetSessionId) {
+            const errMsg = "无法创建会话以暂存附件，请检查 Runtime 连接";
+            failed.push({ id: localId, kind: isImg ? "image" : "file", name: displayName, mime: prepared.type || "", size: prepared.size, status: "failed", error: errMsg });
+            pushToast(errMsg, "error");
+            continue;
+          }
+          const base64Data = await fileToBase64(prepared);
+          const meta = await apiClient.uploadAttachment(targetSessionId, {
+            fileName: inferAttachmentName(prepared),
+            mime: prepared.type || (isImg ? "image/png" : "application/octet-stream"),
+            size: prepared.size,
+            base64Data,
+          });
+          ready.push({
+            id: meta.id,
+            kind: meta.kind,
+            name: meta.name,
+            mime: meta.mime,
+            size: meta.size,
+            width: meta.width,
+            height: meta.height,
+            path: meta.path,
+            status: "ready",
+          });
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : "附件上传失败";
+          failed.push({ id: localId, kind: isImg ? "image" : "file", name: displayName, mime: file.type || "", size: file.size || 0, status: "failed", error: errMsg });
+          pushToast(errMsg, "error");
+        }
+      }
+      return { ready, failed, rejectedByLimit };
+    },
+    [activeWorkspace?.rootPath, ensureSessionForAttachment, pushToast],
+  );
+
   /**
    * 向正在执行的轮次直接发送引导；内置引擎在下一个安全步骤注入，Codex 注入即送达，
    * Pi 先受理排队、送达后才写入对话记录，进度由状态条展示。
@@ -8068,6 +8146,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     removeAttachment,
     retryAttachment,
     enqueueAttachmentFiles,
+    uploadStandaloneAttachmentFiles,
     clearAllDrafts,
     selectedSkillId,
     setSelectedSkillId,

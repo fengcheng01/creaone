@@ -642,3 +642,119 @@ test("G05 createAttachmentCheckTracker 分离在途与已完成状态，支持 A
   const t3 = tracker.begin(sigA);
   assert.ok(t3 !== null && t3 !== t2);
 });
+
+test("H01 统一两阶段提交：正文失败不写附件，附件失败回滚正文，重建只接受同版组合", () => {
+  const db = new Map();
+  let maxLen = 18_000;
+  let failAtt = false;
+  const storage = {
+    getItem: key => db.get(key) ?? null,
+    setItem(key, val) {
+      if (key === COMPOSER_TEXT_STORAGE_KEY && val.length > maxLen) throw new Error("QuotaExceededError");
+      if (key === "files" && failAtt) throw new Error("QuotaExceededError");
+      db.set(key, val);
+    },
+    removeItem: key => db.delete(key),
+  };
+
+  let attState = {
+    A: [{ id: "wsfile-cur", kind: "file", path: "current.csv", name: "current.csv", mime: "text/csv", size: 10, status: "ready" }],
+  };
+  const store = createComposerTextStore({ storage });
+  store.setRetainedKeysResolver(ts => selectRetainedDraftKeys(ts, { A: 1 }));
+  store.setAttachmentPersister(retainedKeys => {
+    try {
+      storage.setItem("files", serializeAttachmentDrafts(attState, { retainedKeys }));
+      return { ok: true };
+    } catch {
+      return { ok: false };
+    }
+  });
+
+  store.setText("A", "a".repeat(16_000));
+  assert.equal(store.flush().ok, true);
+
+  // 场景 1：改为 19,000 字并替换附件，正文超配额失败 -> 存储仍保持 16,000 + current.csv
+  attState = {
+    A: [{ id: "wsfile-new", kind: "file", path: "new.csv", name: "new.csv", mime: "text/csv", size: 10, status: "ready" }],
+  };
+  store.setText("A", "b".repeat(19_000));
+  const res1 = store.flush();
+  assert.equal(res1.ok, false);
+  assert.equal(parseTextDrafts(db.get(COMPOSER_TEXT_STORAGE_KEY)).A?.text.length, 16_000);
+  assert.equal(parseAttachmentDrafts(db.get("files")).A?.[0]?.name, "current.csv");
+
+  // 场景 2：放开正文配额但让第二步附件写失败 -> 正文必须回滚到 16,000，避免旧附件配新正文
+  maxLen = 50_000;
+  failAtt = true;
+  const res2 = store.flush();
+  assert.equal(res2.ok, false);
+  assert.equal(parseTextDrafts(db.get(COMPOSER_TEXT_STORAGE_KEY)).A?.text.length, 16_000);
+  assert.equal(parseAttachmentDrafts(db.get("files")).A?.[0]?.name, "current.csv");
+});
+
+test("H02 只修改 B 时，未编辑的 30,000 字旧长稿 A 绝不被裁切缩短", () => {
+  const db = new Map();
+  const storage = {
+    getItem: key => db.get(key) ?? null,
+    setItem(key, val) {
+      if (val.length > 39_500) throw new Error("QuotaExceededError");
+      db.set(key, val);
+    },
+    removeItem: key => db.delete(key),
+  };
+  const open = () => createComposerTextStore({ storage });
+  const s = open();
+  const aText = "A".repeat(29_996) + "禁止发送";
+  s.setText("A", aText);
+  assert.equal(s.flush().ok, true);
+
+  s.setText("B", "B".repeat(16_000));
+  const resB = s.flush();
+  assert.equal(resB.ok, false);
+  assert.equal(resB.degradedTruncation, false);
+  assert.deepEqual(resB.unsavedKeys, ["B"]);
+  assert.equal(open().getText("A"), aText, "A 的完整正文与末句必须一字不差保留");
+  assert.equal(open().getText("B"), "");
+});
+
+test("H04 截断草稿粘贴到等长/超长再撤销后，仍保持未核对锁定并阻断发送", () => {
+  const db = new Map();
+  const storage = {
+    getItem: key => db.get(key) ?? null,
+    setItem(key, val) {
+      if (val.length > 20_500) throw new Error("QuotaExceededError");
+      db.set(key, val);
+    },
+    removeItem: key => db.delete(key),
+  };
+  const open = () => createComposerTextStore({ storage });
+  const initial = open();
+  initial.setText("A", "A".repeat(22_000) + "禁止发送");
+  assert.equal(initial.flush().degradedTruncation, true);
+
+  const s = open();
+  const prefix = s.getText("A");
+  const before = s.getTruncatedFromLength("A");
+  assert.equal(before, 22_004);
+
+  // 粘贴等长无关文字再撤销
+  s.setText("A", prefix + "X".repeat(before - prefix.length));
+  assert.equal(s.getTruncatedFromLength("A"), 22_004);
+  // 再粘贴超长文字再撤销
+  s.setText("A", prefix + "Y".repeat(5_000));
+  assert.equal(s.getTruncatedFromLength("A"), 22_004);
+  s.setText("A", prefix);
+  assert.equal(s.getTruncatedFromLength("A"), 22_004);
+  s.flush();
+
+  const restarted = open();
+  const after = restarted.getTruncatedFromLength("A");
+  assert.equal(after, 22_004);
+  assert.equal(evaluateComposerBudget(restarted.getText("A"), [], undefined, after).sendBlocked, true);
+
+  // 仅显式核对后才解除
+  restarted.acknowledgeTruncation("A");
+  assert.equal(restarted.getTruncatedFromLength("A"), null);
+  assert.equal(evaluateComposerBudget(restarted.getText("A"), [], undefined, restarted.getTruncatedFromLength("A")).sendBlocked, false);
+});

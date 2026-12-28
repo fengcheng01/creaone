@@ -316,8 +316,8 @@ test("回复正文以结构化卡片接入选区右键菜单、输入区和已�
   assert.match(markdown, /quoteIgnoredSelector = "\.answer-outline, \.md-code-head"/u);
   assert.match(markdown, /role="menu"[\s\S]*aria-label="引用到对话"/u);
   assert.match(markdown, /event\.key === "Escape"[\s\S]*close\(true\)/u);
-  assert.match(chat, /fitComposerReplyQuote\(currentText, composerTextStore\.getQuotes\(key\), selectedText\)/u);
-  assert.match(chat, /composerTextStore\.addQuote\(key,[\s\S]*truncated: fit\.truncated/u);
+  assert.match(chat, /const currentQuotes = activeCopy \? activeCopy\.quotes : composerTextStore\.getQuotes\(key\);[\s\S]*fitComposerReplyQuote\(currentText, currentQuotes, selectedText\)/u);
+  assert.match(chat, /const newQuote = \{[\s\S]*truncated: fit\.truncated[\s\S]*composerTextStore\.addQuote\(key, newQuote\)/u);
   assert.match(chat, /className="composer-quote-card"/u);
   assert.match(cards, /className="msg-user-quote"/u);
   assert.match(chat, /restoreText: restoredText,\s*restoreQuotes: restoredQuotes/u);

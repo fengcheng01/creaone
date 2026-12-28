@@ -10,6 +10,12 @@ export interface EnqueueAttachmentFilesResult {
   ok: boolean;
 }
 
+export interface StandaloneUploadResult {
+  ready: DraftAttachment[];
+  failed: DraftAttachment[];
+  rejectedByLimit: number;
+}
+
 import type {
   AcpHarnessPreset,
   ActBrowserInput,
@@ -255,6 +261,7 @@ export interface WorkbenchContextValue extends ReturnType<typeof useAppearance> 
   removeAttachment: (id: string) => void;
   retryAttachment: (id: string) => Promise<void>;
   enqueueAttachmentFiles: (files: File[]) => Promise<EnqueueAttachmentFilesResult>;
+  uploadStandaloneAttachmentFiles: (files: File[], existingCount: number) => Promise<StandaloneUploadResult>;
   clearAllDrafts: () => void;
   selectedSkillId: string | null;
   setSelectedSkillId: (skillId: string | null) => void;

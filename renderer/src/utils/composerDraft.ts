@@ -45,15 +45,18 @@ export interface ComposerTextDraft {
   text: string;
   updatedAt: number;
   quotes?: ComposerReplyQuote[];
-  /** 若持久化或配额降级时发生过裁切，记录裁切前的原始字符长度（用于重启后显式锁定发送）。 */
+  /** 若持久化或配额降级时发生过裁切，记录裁切前的原始字符长度（用于展示差异）。 */
   truncatedFromLength?: number;
+  /** H04：独立于当前字数的「仍需用户核对」锁定标记，防止粘贴至等长/超长再撤销后误解锁。 */
+  truncationUnverified?: boolean;
 }
 
-/** 文本草稿完整内存快照（G01：编辑历史消息进入/取消时原子保存与恢复，不丢截断锁定状态） */
+/** 文本草稿完整内存快照（G01/H04：编辑历史消息进入/取消时原子保存与恢复，不丢截断锁定状态） */
 export interface ComposerDraftSnapshot {
   text: string;
   quotes: ComposerReplyQuote[];
   truncatedFromLength: number | null;
+  truncationUnverified?: boolean;
 }
 
 /** 文本草稿持久化结果（G02：向调用方与监听器明确反馈是否成功及未落盘会话键） */
@@ -317,10 +320,29 @@ export function createAttachmentCheckTracker(): AttachmentCheckTracker {
   };
 }
 
-function normalizeTruncatedFromLength(raw: unknown, textLength: number): number | undefined {
+function normalizePositiveLength(raw: unknown): number | undefined {
   if (typeof raw !== "number" || !Number.isFinite(raw)) return undefined;
   const value = Math.floor(raw);
-  return value > textLength ? value : undefined;
+  return value > 0 ? value : undefined;
+}
+
+/**
+ * H04：将「仍需核对」与「原稿长度」分开解析：
+ * - 若显式标记 truncationUnverified === true，即使当前字数 >= 原稿长度也必须保留锁定；
+ * - 若兼容旧数据未携带该字段，则仅在原稿长度 > 当前字数时推断为未核对锁定。
+ */
+function resolveTruncationState(
+  rawLength: unknown,
+  rawUnverified: unknown,
+  textLength: number,
+): { truncatedFromLength?: number; truncationUnverified?: boolean } {
+  const len = normalizePositiveLength(rawLength);
+  if (len === undefined) return {};
+  if (rawUnverified === true) {
+    return { truncatedFromLength: len, truncationUnverified: true };
+  }
+  if (rawUnverified === false) return {};
+  return len > textLength ? { truncatedFromLength: len, truncationUnverified: true } : {};
 }
 
 /** 规范化并限额裁剪文本草稿映射 */
@@ -337,12 +359,17 @@ export function normalizeTextDraftMap(
     }
     if (retainedKeys && !retainedKeys.has(key)) continue;
     const sourceText = typeof draft.text === "string" ? draft.text : "";
-    const previousTruncated = normalizeTruncatedFromLength(draft.truncatedFromLength, sourceText.length);
+    const previousState = resolveTruncationState(
+      draft.truncatedFromLength,
+      draft.truncationUnverified,
+      sourceText.length,
+    );
     const exceeded = sourceText.length > maxTextLength;
     const text = exceeded ? safeQuoteSlice(sourceText, maxTextLength) : sourceText;
     const truncatedFromLength = exceeded
-      ? Math.max(sourceText.length, previousTruncated ?? 0)
-      : normalizeTruncatedFromLength(previousTruncated, text.length);
+      ? Math.max(sourceText.length, previousState.truncatedFromLength ?? 0)
+      : previousState.truncatedFromLength;
+    const truncationUnverified = exceeded || previousState.truncationUnverified === true;
     const quotes = normalizeComposerReplyQuotes(draft.quotes);
     if (text.length === 0 && quotes.length === 0) continue;
     const updatedAt =
@@ -351,7 +378,10 @@ export function normalizeTextDraftMap(
         : 0;
     const normalized: ComposerTextDraft = { text, updatedAt };
     if (quotes.length > 0) normalized.quotes = quotes;
-    if (truncatedFromLength !== undefined) normalized.truncatedFromLength = truncatedFromLength;
+    if (truncationUnverified && truncatedFromLength !== undefined) {
+      normalized.truncatedFromLength = truncatedFromLength;
+      normalized.truncationUnverified = true;
+    }
     entries.push([key, normalized]);
   }
 
@@ -397,10 +427,17 @@ export function parseTextDrafts(raw: string | null): Record<string, ComposerText
         typeof obj.updatedAt === "number" && Number.isFinite(obj.updatedAt) && obj.updatedAt >= 0
           ? Math.floor(obj.updatedAt)
           : 0;
-      const truncatedFromLength = normalizeTruncatedFromLength(obj.truncatedFromLength, text.length);
+      const truncationState = resolveTruncationState(
+        obj.truncatedFromLength,
+        obj.truncationUnverified,
+        text.length,
+      );
       const entry: ComposerTextDraft = { text, updatedAt };
       if (quotes.length > 0) entry.quotes = quotes;
-      if (truncatedFromLength !== undefined) entry.truncatedFromLength = truncatedFromLength;
+      if (truncationState.truncationUnverified && truncationState.truncatedFromLength !== undefined) {
+        entry.truncatedFromLength = truncationState.truncatedFromLength;
+        entry.truncationUnverified = true;
+      }
       candidate[key] = entry;
     }
     return normalizeTextDraftMap(candidate);
@@ -602,6 +639,7 @@ export interface ComposerTextStoreInstance {
   getUpdatedAtMap(): Record<string, number>;
   isOverPersistLimit(key: string): boolean;
   setRetainedKeysResolver(resolver: ((textUpdatedAt: Record<string, number>) => ReadonlySet<string>) | null): void;
+  setAttachmentPersister(persister: ((retainedKeys: ReadonlySet<string>) => { ok: boolean }) | null): void;
   setAfterPersistListener(listener: ((retainedKeys: ReadonlySet<string>) => void) | null): void;
   setPersistStatusListener(listener: ((result: ComposerPersistResult) => void) | null): void;
   setText(key: string, text: string): void;
@@ -651,8 +689,16 @@ export function createComposerTextStore(options?: {
   const listeners = new Map<string, Set<() => void>>();
   let persistTimer: ReturnType<typeof setTimeout> | null = null;
   let retainedKeysResolver: ((textUpdatedAt: Record<string, number>) => ReadonlySet<string>) | null = null;
+  let attachmentPersister: ((retainedKeys: ReadonlySet<string>) => { ok: boolean }) | null = null;
   let afterPersistListener: ((retainedKeys: ReadonlySet<string>) => void) | null = null;
   let persistStatusListener: ((result: ComposerPersistResult) => void) | null = null;
+  // H02：保留上一份已成功落盘的文本快照副本，配额降级时只允许裁切脏超限草稿，绝不缩短未编辑旧长稿。
+  let persistedDrafts: Record<string, ComposerTextDraft> = Object.fromEntries(
+    Object.entries(drafts).map(([key, draft]) => [
+      key,
+      draft.quotes ? { ...draft, quotes: draft.quotes.map((q) => ({ ...q })) } : { ...draft },
+    ]),
+  );
   const lastPersistedKeys = new Set<string>(Object.keys(drafts));
   const dirtyKeys = new Set<string>();
   let unsavedKeys: string[] = [];
@@ -673,11 +719,19 @@ export function createComposerTextStore(options?: {
     }
   };
 
+  const cloneDraftMap = (source: Record<string, ComposerTextDraft>): Record<string, ComposerTextDraft> =>
+    Object.fromEntries(
+      Object.entries(source).map(([key, draft]) => [
+        key,
+        draft.quotes ? { ...draft, quotes: draft.quotes.map((q) => ({ ...q })) } : { ...draft },
+      ]),
+    );
+
   const writeToStorage = (
     payloadMap: Record<string, ComposerTextDraft>,
     retainedKeys: ReadonlySet<string> | undefined,
     maxTextLength: number,
-  ): string[] => {
+  ): { keys: string[]; normalized: Record<string, ComposerTextDraft> } => {
     const normalized = normalizeTextDraftMap(payloadMap, retainedKeys, maxTextLength);
     const serialized = JSON.stringify(normalized);
     if (serialized === "{}") {
@@ -685,7 +739,16 @@ export function createComposerTextStore(options?: {
     } else {
       storage!.setItem(COMPOSER_TEXT_STORAGE_KEY, serialized);
     }
-    return Object.keys(normalized);
+    return { keys: Object.keys(normalized), normalized };
+  };
+
+  const restoreRawStorage = (key: string, prevRaw: string | null) => {
+    try {
+      if (prevRaw === null) storage!.removeItem(key);
+      else storage!.setItem(key, prevRaw);
+    } catch {
+      // 回滚失败时保留内存状态，不再抛出二次异常覆盖原错误
+    }
   };
 
   const writeNow = (): ComposerPersistResult => {
@@ -694,41 +757,94 @@ export function createComposerTextStore(options?: {
       persistTimer = null;
     }
     if (!storage) {
-      const result: ComposerPersistResult = {
+      return {
         ok: true,
         degradedTruncation: false,
         persistedKeys: new Set(lastPersistedKeys),
         unsavedKeys: [],
       };
-      return result;
     }
     const textUpdatedAt = getUpdatedAtMap();
     const retainedKeys = retainedKeysResolver ? retainedKeysResolver(textUpdatedAt) : undefined;
     const effectiveRetainedKeys = retainedKeys ?? selectRetainedDraftKeys(textUpdatedAt, {});
-    const targetEntries = Object.entries(drafts).filter(([key]) => !retainedKeys || retainedKeys.has(key));
-    const hasOverSendLimit = targetEntries.some(([, draft]) => draft.text.length > MAX_DRAFT_TEXT_LENGTH);
+    // H02：仅检查本次实际被修改且超过发送限额的草稿，未编辑的旧长稿绝不参与裁切降级。
+    const dirtyOverSendLimitKeys = [...dirtyKeys].filter(
+      (key) => (!retainedKeys || retainedKeys.has(key)) && (drafts[key]?.text.length ?? 0) > MAX_DRAFT_TEXT_LENGTH,
+    );
 
-    let ok = false;
+    let prevTextRaw: string | null = null;
+    try {
+      prevTextRaw = storage.getItem(COMPOSER_TEXT_STORAGE_KEY);
+    } catch {
+      prevTextRaw = null;
+    }
+
+    let textOk = false;
     let degradedTruncation = false;
     let writtenKeys: string[] = [];
+    let writtenNormalized: Record<string, ComposerTextDraft> = {};
     try {
-      writtenKeys = writeToStorage(drafts, retainedKeys, MAX_PERSIST_DRAFT_TEXT_LENGTH);
-      ok = true;
+      const wrote = writeToStorage(drafts, retainedKeys, MAX_PERSIST_DRAFT_TEXT_LENGTH);
+      writtenKeys = wrote.keys;
+      writtenNormalized = wrote.normalized;
+      textOk = true;
     } catch {
-      // G02：仅当目标集合中确实有超发送限额草稿时才尝试按 20,000 裁切重存全部会话；
-      // 绝不执行「仅保留最新一条覆盖整份存储」的破坏性兜底，确保已落盘的旧会话完整可恢复。
-      if (hasOverSendLimit) {
+      if (dirtyOverSendLimitKeys.length > 0) {
         try {
-          writtenKeys = writeToStorage(drafts, retainedKeys, MAX_DRAFT_TEXT_LENGTH);
-          ok = true;
+          const degradedMap: Record<string, ComposerTextDraft> = {};
+          const dirtyOverSet = new Set(dirtyOverSendLimitKeys);
+          const candidateKeys = new Set<string>([...Object.keys(drafts), ...Object.keys(persistedDrafts)]);
+          for (const key of candidateKeys) {
+            if (retainedKeys && !retainedKeys.has(key)) continue;
+            if (!dirtyKeys.has(key)) {
+              // 未编辑会话严格保留已成功落盘的完整快照（含 30k+ 长稿末句），一字不删。
+              const saved = persistedDrafts[key] ?? drafts[key];
+              if (saved) degradedMap[key] = saved;
+              continue;
+            }
+            const current = drafts[key];
+            if (!current) continue;
+            if (dirtyOverSet.has(key) && current.text.length > MAX_DRAFT_TEXT_LENGTH) {
+              const prevState = resolveTruncationState(
+                current.truncatedFromLength,
+                current.truncationUnverified,
+                current.text.length,
+              );
+              degradedMap[key] = {
+                ...current,
+                text: safeQuoteSlice(current.text, MAX_DRAFT_TEXT_LENGTH),
+                truncatedFromLength: Math.max(current.text.length, prevState.truncatedFromLength ?? 0),
+                truncationUnverified: true,
+              };
+            } else {
+              degradedMap[key] = current;
+            }
+          }
+          // 传入 MAX_PERSIST_DRAFT_TEXT_LENGTH，避免二次裁切未编辑的旧长稿。
+          const wrote = writeToStorage(degradedMap, retainedKeys, MAX_PERSIST_DRAFT_TEXT_LENGTH);
+          writtenKeys = wrote.keys;
+          writtenNormalized = wrote.normalized;
+          textOk = true;
           degradedTruncation = true;
         } catch {
-          ok = false;
+          textOk = false;
         }
       }
     }
 
+    // H01：文本写入成功后立即在同一提交边界内写附件；附件失败则将文本回滚到旧快照，确保两侧同版。
+    let ok = textOk;
+    if (textOk && attachmentPersister) {
+      const attResult = attachmentPersister(effectiveRetainedKeys);
+      if (!attResult.ok) {
+        restoreRawStorage(COMPOSER_TEXT_STORAGE_KEY, prevTextRaw);
+        ok = false;
+        degradedTruncation = false;
+      }
+    }
+
     if (ok) {
+      persistedDrafts = cloneDraftMap(writtenNormalized);
       lastPersistedKeys.clear();
       for (const key of writtenKeys) lastPersistedKeys.add(key);
       dirtyKeys.clear();
@@ -774,13 +890,15 @@ export function createComposerTextStore(options?: {
   const getTruncatedFromLength = (key: string): number | null => {
     const draft = drafts[key];
     if (!draft) return null;
-    const normalized = normalizeTruncatedFromLength(draft.truncatedFromLength, draft.text.length);
-    return normalized ?? null;
+    const state = resolveTruncationState(draft.truncatedFromLength, draft.truncationUnverified, draft.text.length);
+    return state.truncationUnverified && state.truncatedFromLength !== undefined
+      ? state.truncatedFromLength
+      : null;
   };
 
   const acknowledgeTruncation = (key: string): void => {
     const current = drafts[key];
-    if (!current || current.truncatedFromLength === undefined) return;
+    if (!current || (current.truncatedFromLength === undefined && !current.truncationUnverified)) return;
     const next: ComposerTextDraft = {
       text: current.text,
       updatedAt: current.updatedAt,
@@ -792,20 +910,25 @@ export function createComposerTextStore(options?: {
     schedulePersist();
   };
 
-  const captureSnapshot = (key: string): ComposerDraftSnapshot => ({
-    text: getText(key),
-    quotes: [...getQuotes(key)],
-    truncatedFromLength: getTruncatedFromLength(key),
-  });
+  const captureSnapshot = (key: string): ComposerDraftSnapshot => {
+    const truncatedFromLength = getTruncatedFromLength(key);
+    return {
+      text: getText(key),
+      quotes: [...getQuotes(key)],
+      truncatedFromLength,
+      truncationUnverified: truncatedFromLength !== null,
+    };
+  };
 
   const restoreSnapshot = (key: string, snapshot: ComposerDraftSnapshot): void => {
     const normalizedQuotes = normalizeComposerReplyQuotes(snapshot.quotes);
     const text = snapshot.text;
-    const truncatedFromLength = normalizeTruncatedFromLength(snapshot.truncatedFromLength, text.length);
+    const shouldLock = snapshot.truncatedFromLength !== null && snapshot.truncationUnverified !== false;
+    const truncatedFromLength = shouldLock ? normalizePositiveLength(snapshot.truncatedFromLength) : undefined;
     const previous = drafts[key];
     const previousText = previous?.text ?? "";
     const previousQuotes = previous?.quotes ?? EMPTY_COMPOSER_REPLY_QUOTES;
-    const previousTruncated = normalizeTruncatedFromLength(previous?.truncatedFromLength, previousText.length);
+    const previousTruncated = getTruncatedFromLength(key) ?? undefined;
     if (
       previousText === text &&
       sameComposerReplyQuotes(previousQuotes, normalizedQuotes) &&
@@ -820,7 +943,7 @@ export function createComposerTextStore(options?: {
         text,
         updatedAt: Date.now(),
         ...(normalizedQuotes.length > 0 ? { quotes: normalizedQuotes } : {}),
-        ...(truncatedFromLength !== undefined ? { truncatedFromLength } : {}),
+        ...(truncatedFromLength !== undefined ? { truncatedFromLength, truncationUnverified: true } : {}),
       };
     }
     dirtyKeys.add(key);
@@ -838,6 +961,12 @@ export function createComposerTextStore(options?: {
     resolver: ((textUpdatedAt: Record<string, number>) => ReadonlySet<string>) | null,
   ): void => {
     retainedKeysResolver = resolver;
+  };
+
+  const setAttachmentPersister = (
+    persister: ((retainedKeys: ReadonlySet<string>) => { ok: boolean }) | null,
+  ): void => {
+    attachmentPersister = persister;
   };
 
   const setAfterPersistListener = (
@@ -871,13 +1000,19 @@ export function createComposerTextStore(options?: {
     if (text.length === 0 && normalizedQuotes.length === 0) {
       delete drafts[key];
     } else {
-      // G01：不依赖字符串变化自动清除截断锁定；仅通过 acknowledgeTruncation、清空草稿或 restoreSnapshot(null) 解除。
-      const truncatedFromLength = normalizeTruncatedFromLength(previous?.truncatedFromLength, text.length);
+      // H04：只要原记录仍未核对，无论用户粘贴到等长/超长还是撤销回原稿，都必须保留锁定标记。
+      const prevState = resolveTruncationState(
+        previous?.truncatedFromLength,
+        previous?.truncationUnverified,
+        previousText.length,
+      );
       drafts[key] = {
         text,
         updatedAt: Date.now(),
         ...(normalizedQuotes.length > 0 ? { quotes: normalizedQuotes } : {}),
-        ...(truncatedFromLength !== undefined ? { truncatedFromLength } : {}),
+        ...(prevState.truncationUnverified && prevState.truncatedFromLength !== undefined
+          ? { truncatedFromLength: prevState.truncatedFromLength, truncationUnverified: true }
+          : {}),
       };
     }
     dirtyKeys.add(key);
@@ -938,16 +1073,23 @@ export function createComposerTextStore(options?: {
       ...(source.quotes ?? []),
       ...(target?.quotes ?? [])
     ]);
-    const hasTruncated = source.truncatedFromLength !== undefined || target?.truncatedFromLength !== undefined;
+    const sourceState = source.truncationUnverified || (source.truncatedFromLength ?? 0) > sourceText.length
+      ? resolveTruncationState(source.truncatedFromLength, source.truncationUnverified, sourceText.length)
+      : {};
+    const targetState = target && (target.truncationUnverified || (target.truncatedFromLength ?? 0) > targetText.length)
+      ? resolveTruncationState(target.truncatedFromLength, target.truncationUnverified, targetText.length)
+      : {};
+    const hasTruncated = Boolean(sourceState.truncationUnverified || targetState.truncationUnverified);
     const expectedTotal = hasTruncated
-      ? (source.truncatedFromLength ?? sourceText.length) + (target?.truncatedFromLength ?? targetText.length)
+      ? (sourceState.truncatedFromLength ?? sourceText.length) + (targetState.truncatedFromLength ?? targetText.length)
       : undefined;
-    const truncatedFromLength = normalizeTruncatedFromLength(expectedTotal, mergedText.length);
     drafts[to] = {
       text: mergedText,
       updatedAt: Date.now(),
       ...(mergedQuotes.length > 0 ? { quotes: mergedQuotes } : {}),
-      ...(truncatedFromLength !== undefined ? { truncatedFromLength } : {}),
+      ...(hasTruncated && expectedTotal !== undefined
+        ? { truncatedFromLength: expectedTotal, truncationUnverified: true }
+        : {}),
     };
     delete drafts[from];
     dirtyKeys.add(from);
@@ -973,6 +1115,7 @@ export function createComposerTextStore(options?: {
   const clearAll = (): void => {
     const existingKeys = new Set<string>([...Object.keys(drafts), ...listeners.keys()]);
     drafts = {};
+    persistedDrafts = {};
     dirtyKeys.clear();
     lastPersistedKeys.clear();
     unsavedKeys = [];
@@ -1040,6 +1183,7 @@ export function createComposerTextStore(options?: {
     getUpdatedAtMap,
     isOverPersistLimit,
     setRetainedKeysResolver,
+    setAttachmentPersister,
     setAfterPersistListener,
     setPersistStatusListener,
     setText,
