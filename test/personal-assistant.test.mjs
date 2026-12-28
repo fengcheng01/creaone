@@ -4194,3 +4194,206 @@ test('PersonalAssistantService 关停边界：close() 等待在途异步检查�
     await new Promise(resolve => setTimeout(resolve, 120));
   }
 });
+
+test('PersonalAssistantService 调度容错：瞬时异常后自动恢复、分支隔离、指数退避限速与关停不重排', async t => {
+  const waitFor = async (predicate, label, timeoutMs = 1500) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (predicate()) return;
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+    assert.fail(`等待超时：${label}`);
+  };
+
+  // 场景 1：定时回调 tickWatches 瞬时 reject 一次 -> 记录诊断、同周期 memory upkeep 不被拖死、自动重排并在下一次成功。
+  {
+    const home = makeTempDir();
+    const store = new Store(home);
+    const errors = [];
+    let svc;
+    t.after(async () => {
+      await svc?.close();
+      try { store.close(); } catch { /* 已关闭 */ }
+      removeTempDir(home);
+    });
+    svc = new PersonalAssistantService({
+      store,
+      schedulerRetryBaseMs: 60,
+      schedulerRetryMaxMs: 240,
+      onSchedulerError: event => errors.push(event),
+    });
+    const topic = svc.ensureHomeTopic();
+    svc.updateProfile({ proactiveEnabled: true, memoryUpkeepEnabled: true, proactiveDailyCap: 10, memoryUpkeepDailyCap: 5 });
+    const w = svc.createWatch({
+      kind: 'periodic', title: '瞬时异常恢复', prompt: 'check',
+      originTopicId: topic.sessionId, rule: { scheduleType: 'interval', everyMinutes: 10 },
+      notifyPolicy: 'always', idempotencyKey: 'sched-transient-watch',
+    }).watch;
+    const pastIso = new Date(Date.now() - 1000).toISOString();
+    store.run('UPDATE assistant_watches SET next_due_at=? WHERE id=?', pastIso, w.id);
+    store.run("UPDATE assistant_profile SET next_memory_upkeep_at=? WHERE id='default'", pastIso);
+
+    const origTick = svc.tickWatches.bind(svc);
+    let attempts = 0;
+    let upkeepRuns = 0;
+    const origUpkeep = svc.tickMemoryUpkeep.bind(svc);
+    svc.tickWatches = async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('模拟瞬时守望异常');
+      return origTick();
+    };
+    svc.tickMemoryUpkeep = () => {
+      const res = origUpkeep();
+      if (res.ran) upkeepRuns += 1;
+      return res;
+    };
+
+    svc.reschedule();
+    await waitFor(() => attempts >= 1 && errors.length >= 1, '首次 tickWatches 异常被捕获并记录诊断');
+    assert.equal(errors[0].phase, 'watch_tick');
+    assert.equal(errors[0].consecutiveFailures, 1);
+    assert.match(errors[0].message, /模拟瞬时守望异常/);
+    assert.equal(upkeepRuns, 1, '守望抛错不得拖死同周期记忆整理');
+    assert.equal(svc.getSchedulerStatus().timerArmed, true, '异常后必须继续安排重排定时器');
+
+    await waitFor(() => attempts >= 2 && svc.getSchedulerStatus().consecutiveFailures === 0, '下一次定时触发自动恢复成功');
+    assert.equal(store.get('SELECT count(*) AS c FROM execution_outbox WHERE delivery_kind=?', 'notification').c, 1);
+  }
+
+  // 场景 2：start() 初次扫描失败 -> 仍执行 memory upkeep、记录 start 诊断并自动重排恢复。
+  {
+    const home = makeTempDir();
+    const store = new Store(home);
+    const errors = [];
+    let svc;
+    t.after(async () => {
+      await svc?.close();
+      try { store.close(); } catch { /* 已关闭 */ }
+      removeTempDir(home);
+    });
+    svc = new PersonalAssistantService({
+      store,
+      schedulerRetryBaseMs: 60,
+      schedulerRetryMaxMs: 240,
+      onSchedulerError: event => errors.push(event),
+    });
+    const topic = svc.ensureHomeTopic();
+    svc.updateProfile({ proactiveEnabled: true, memoryUpkeepEnabled: true, proactiveDailyCap: 10, memoryUpkeepDailyCap: 5 });
+    const w = svc.createWatch({
+      kind: 'periodic', title: '启动异常恢复', prompt: 'check',
+      originTopicId: topic.sessionId, rule: { scheduleType: 'interval', everyMinutes: 10 },
+      notifyPolicy: 'always', idempotencyKey: 'sched-start-fail',
+    }).watch;
+    const pastIso = new Date(Date.now() - 1000).toISOString();
+    store.run('UPDATE assistant_watches SET next_due_at=? WHERE id=?', pastIso, w.id);
+    store.run("UPDATE assistant_profile SET next_memory_upkeep_at=? WHERE id='default'", pastIso);
+
+    const origTick = svc.tickWatches.bind(svc);
+    let attempts = 0;
+    svc.tickWatches = async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('模拟启动扫描异常');
+      return origTick();
+    };
+
+    await svc.start();
+    assert.equal(attempts, 1);
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].phase, 'start');
+    assert.equal(svc.getSchedulerStatus().timerArmed, true, 'start 失败后必须仍安排恢复定时器');
+    assert.equal(store.get('SELECT count(*) AS c FROM assistant_usage_turns WHERE kind=?', 'memory_upkeep').c, 1);
+
+    await waitFor(() => attempts >= 2 && svc.getSchedulerStatus().consecutiveFailures === 0, 'start 失败后后续定时器恢复成功');
+  }
+
+  // 场景 3：tickMemoryUpkeep 异常不拖死守望。
+  {
+    const home = makeTempDir();
+    const store = new Store(home);
+    const errors = [];
+    let svc;
+    t.after(async () => {
+      await svc?.close();
+      try { store.close(); } catch { /* 已关闭 */ }
+      removeTempDir(home);
+    });
+    svc = new PersonalAssistantService({
+      store,
+      schedulerRetryBaseMs: 60,
+      schedulerRetryMaxMs: 240,
+      onSchedulerError: event => errors.push(event),
+    });
+    const topic = svc.ensureHomeTopic();
+    svc.updateProfile({ proactiveEnabled: true, memoryUpkeepEnabled: true, proactiveDailyCap: 10, memoryUpkeepDailyCap: 5 });
+    const w = svc.createWatch({
+      kind: 'periodic', title: '整理异常不拖死守望', prompt: 'check',
+      originTopicId: topic.sessionId, rule: { scheduleType: 'interval', everyMinutes: 10 },
+      notifyPolicy: 'always', idempotencyKey: 'sched-upkeep-fail',
+    }).watch;
+    const pastIso = new Date(Date.now() - 1000).toISOString();
+    store.run('UPDATE assistant_watches SET next_due_at=? WHERE id=?', pastIso, w.id);
+    store.run("UPDATE assistant_profile SET next_memory_upkeep_at=? WHERE id='default'", pastIso);
+
+    const origUpkeep = svc.tickMemoryUpkeep.bind(svc);
+    let upkeepAttempts = 0;
+    svc.tickMemoryUpkeep = () => {
+      upkeepAttempts += 1;
+      if (upkeepAttempts === 1) throw new Error('模拟记忆整理异常');
+      return origUpkeep();
+    };
+
+    await svc.start();
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].phase, 'memory_upkeep');
+    assert.equal(svc.getSchedulerStatus().timerArmed, true);
+    assert.equal(store.get('SELECT count(*) AS c FROM execution_outbox WHERE delivery_kind=?', 'notification').c, 1, '整理异常不得拖死守望');
+    await waitFor(() => upkeepAttempts >= 2 && svc.getSchedulerStatus().consecutiveFailures === 0, '记忆整理异常后下一次定时恢复成功');
+  }
+
+  // 场景 4：持续异常指数退避限速（60 -> 120 -> 240）且关停后严格禁止重排。
+  {
+    const home = makeTempDir();
+    const store = new Store(home);
+    const errors = [];
+    let svc;
+    t.after(async () => {
+      await svc?.close();
+      try { store.close(); } catch { /* 已关闭 */ }
+      removeTempDir(home);
+    });
+    svc = new PersonalAssistantService({
+      store,
+      schedulerRetryBaseMs: 60,
+      schedulerRetryMaxMs: 240,
+      onSchedulerError: event => errors.push(event),
+    });
+    const topic = svc.ensureHomeTopic();
+    svc.updateProfile({ proactiveEnabled: true, proactiveDailyCap: 10 });
+    const w = svc.createWatch({
+      kind: 'periodic', title: '持续异常限速', prompt: 'check',
+      originTopicId: topic.sessionId, rule: { scheduleType: 'interval', everyMinutes: 10 },
+      notifyPolicy: 'always', idempotencyKey: 'sched-persistent-fail',
+    }).watch;
+    store.run('UPDATE assistant_watches SET next_due_at=? WHERE id=?', new Date(Date.now() - 1000).toISOString(), w.id);
+
+    let attempts = 0;
+    svc.tickWatches = async () => {
+      attempts += 1;
+      throw new Error(`持续失败-${attempts}`);
+    };
+
+    await svc.start();
+    await waitFor(() => errors.length >= 3, '观察到至少 3 次退避重试');
+    assert.deepEqual(errors.slice(0, 3).map(e => e.backoffMs), [60, 120, 240]);
+    const countBeforeExtra = attempts;
+    await new Promise(resolve => setTimeout(resolve, 140));
+    assert.ok(attempts - countBeforeExtra <= 1, '达到 240ms 最大退避后不得出现 50ms 忙循环');
+
+    await svc.close();
+    assert.equal(svc.getSchedulerStatus().timerArmed, false, '关停后严格禁止保留或重排定时器');
+    const attemptsAfterClose = attempts;
+    store.close();
+    await new Promise(resolve => setTimeout(resolve, 180));
+    assert.equal(attempts, attemptsAfterClose, '关停后不得再触发任何调度重试');
+  }
+});

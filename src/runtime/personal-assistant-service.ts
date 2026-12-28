@@ -34,6 +34,19 @@ const MAX_FILE_PROBE_BYTES = 256 * 1024;
 const MAX_HTTP_PROBE_BYTES = 64 * 1024;
 /** 自动记忆整理默认周期（6 小时）。 */
 export const DEFAULT_MEMORY_UPKEEP_INTERVAL_MS = 6 * 60 * 60_000;
+/** 调度器异常重试默认基础退避与最大退避（毫秒）。 */
+const DEFAULT_SCHEDULER_RETRY_BASE_MS = 100;
+const DEFAULT_SCHEDULER_RETRY_MAX_MS = 60_000;
+
+/** 调度器异常诊断事件（供宿主日志记录或测试断言）。 */
+export interface AssistantSchedulerErrorEvent {
+  phase: 'start' | 'watch_tick' | 'memory_upkeep' | 'reschedule';
+  error: unknown;
+  message: string;
+  consecutiveFailures: number;
+  backoffMs: number;
+  at: string;
+}
 
 /** 条件探针或检查轮次的结构化输出。 */
 export interface WatchProbeOutcome {
@@ -93,6 +106,12 @@ export interface PersonalAssistantServiceOptions {
   validateEngineSpec?: (spec: AssistantEngineSpec) => AssistantEngineSpec;
   /** 读取指定助手话题当前正在执行轮次的真实底座快照。 */
   getRunningEngine?: (sessionId: string) => AssistantRunningEngine | null;
+  /** 可选调度异常诊断回调（未提供时输出 console.error）。 */
+  onSchedulerError?: (event: AssistantSchedulerErrorEvent) => void;
+  /** 可选调度异常指数退避基础间隔（毫秒，默认 100）。 */
+  schedulerRetryBaseMs?: number;
+  /** 可选调度异常指数退避最大间隔（毫秒，默认 60000）。 */
+  schedulerRetryMaxMs?: number;
 }
 
 /** 校验目标路径严格位于指定根目录内部（禁止逃逸）。 */
@@ -292,11 +311,16 @@ export class PersonalAssistantService {
   private readonly fullTurnRunner?: PersonalAssistantServiceOptions['fullTurnRunner'];
   private readonly validateEngineSpec?: PersonalAssistantServiceOptions['validateEngineSpec'];
   private readonly getRunningEngine?: PersonalAssistantServiceOptions['getRunningEngine'];
+  private readonly onSchedulerError?: PersonalAssistantServiceOptions['onSchedulerError'];
+  private readonly schedulerRetryBaseMs: number;
+  private readonly schedulerRetryMaxMs: number;
   /** 记录当前活跃的完整轮次守望检查会话，以便 task_usage 准确计为 kind='watch'。 */
   private readonly watchCheckSessions = new Set<string>();
   private timer?: ReturnType<typeof setTimeout>;
   private readonly activeTasks = new Set<Promise<void>>();
   private readonly onAbort = () => { this.dispose(); };
+  private consecutiveSchedulerFailures = 0;
+  private lastSchedulerError: AssistantSchedulerErrorEvent | null = null;
   private ticking = false;
   private tickAgain = false;
   private disposed = false;
@@ -314,6 +338,9 @@ export class PersonalAssistantService {
     this.fullTurnRunner = options.fullTurnRunner;
     this.validateEngineSpec = options.validateEngineSpec;
     this.getRunningEngine = options.getRunningEngine;
+    this.onSchedulerError = options.onSchedulerError;
+    this.schedulerRetryBaseMs = Math.max(10, options.schedulerRetryBaseMs ?? DEFAULT_SCHEDULER_RETRY_BASE_MS);
+    this.schedulerRetryMaxMs = Math.max(this.schedulerRetryBaseMs, options.schedulerRetryMaxMs ?? DEFAULT_SCHEDULER_RETRY_MAX_MS);
     if (this.signal?.aborted) {
       this.disposed = true;
     } else if (this.signal) {
@@ -365,12 +392,103 @@ export class PersonalAssistantService {
     this.broadcast?.({ ...payload, at: this.now().toISOString() });
   }
 
-  /** 启动守望与自动记忆整理调度器：立即扫描一次到期项并安排下次唤醒。 */
+  /** 获取调度器当前健康与定时器状态快照。 */
+  getSchedulerStatus(): {
+    timerArmed: boolean;
+    consecutiveFailures: number;
+    lastError: AssistantSchedulerErrorEvent | null;
+  } {
+    return {
+      timerArmed: Boolean(this.timer),
+      consecutiveFailures: this.consecutiveSchedulerFailures,
+      lastError: this.lastSchedulerError,
+    };
+  }
+
+  private computeRetryBackoffMs(failures: number): number {
+    const exp = Math.min(10, Math.max(0, failures - 1));
+    return Math.min(this.schedulerRetryMaxMs, this.schedulerRetryBaseMs * 2 ** exp);
+  }
+
+  private reportSchedulerError(
+    phase: AssistantSchedulerErrorEvent['phase'],
+    error: unknown,
+    backoffMs: number,
+  ): void {
+    if (this.disposed || this.signal?.aborted) return;
+    const message = error instanceof Error ? error.message : String(error);
+    const event: AssistantSchedulerErrorEvent = {
+      phase,
+      error,
+      message,
+      consecutiveFailures: this.consecutiveSchedulerFailures,
+      backoffMs,
+      at: this.now().toISOString(),
+    };
+    this.lastSchedulerError = event;
+    if (this.onSchedulerError) {
+      try {
+        this.onSchedulerError(event);
+      } catch {
+        // 诊断回调自身异常不能阻断后续调度恢复。
+      }
+      return;
+    }
+    console.error(`[personal-assistant] 后台调度异常 (${phase}, 连续失败 ${event.consecutiveFailures} 次, ${backoffMs}ms 后重试): ${message}`);
+  }
+
+  /** 执行单次完整调度周期：守望与记忆整理相互隔离，异常记录诊断并按指数退避继续重排；关停时严格退出不重排。 */
+  private async runScheduledCycle(source: 'start' | 'timer'): Promise<void> {
+    if (this.disposed || this.signal?.aborted) return;
+    let cycleHadError = false;
+    try {
+      if (this.getProfile().proactiveEnabled) {
+        await this.tickWatches();
+      }
+    } catch (error) {
+      if (this.disposed || this.signal?.aborted) return;
+      cycleHadError = true;
+      this.consecutiveSchedulerFailures += 1;
+      this.reportSchedulerError(
+        source === 'start' ? 'start' : 'watch_tick',
+        error,
+        this.computeRetryBackoffMs(this.consecutiveSchedulerFailures),
+      );
+    }
+    if (this.disposed || this.signal?.aborted) return;
+    try {
+      this.tickMemoryUpkeep();
+    } catch (error) {
+      if (this.disposed || this.signal?.aborted) return;
+      cycleHadError = true;
+      this.consecutiveSchedulerFailures += 1;
+      this.reportSchedulerError(
+        'memory_upkeep',
+        error,
+        this.computeRetryBackoffMs(this.consecutiveSchedulerFailures),
+      );
+    }
+    if (this.disposed || this.signal?.aborted) return;
+    if (!cycleHadError) {
+      this.consecutiveSchedulerFailures = 0;
+    }
+    this.reschedule(cycleHadError ? this.computeRetryBackoffMs(this.consecutiveSchedulerFailures) : undefined);
+  }
+
+  private armTimer(waitMs: number): void {
+    if (this.disposed || this.signal?.aborted) return;
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      if (this.disposed || this.signal?.aborted) return;
+      void this.trackActiveTask(this.runScheduledCycle('timer'));
+    }, waitMs);
+    this.timer.unref?.();
+  }
+
+  /** 启动守望与自动记忆整理调度器：立即扫描一次到期项，失败时记录诊断并按退避安排后续恢复。 */
   async start(): Promise<void> {
     if (this.disposed || this.signal?.aborted) return;
-    await this.tickWatches();
-    this.tickMemoryUpkeep();
-    this.reschedule();
+    await this.trackActiveTask(this.runScheduledCycle('start'));
   }
 
   /** 停止调度定时器并阻止后续触发。 */
@@ -391,51 +509,44 @@ export class PersonalAssistantService {
   }
 
   /** 根据库内最早到期守望与自动记忆整理槽位重排定时器（R06：全局关闭主动提醒时排除守望，避免空转）。 */
-  reschedule(): void {
+  reschedule(minDelayMs?: number): void {
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
     if (this.disposed || this.signal?.aborted) return;
-    const candidates: number[] = [];
-    const profile = this.getProfile();
-    if (profile.proactiveEnabled) {
-      const nextWatch = this.repository.nextWatchDueAt();
-      if (nextWatch) {
-        const ms = Date.parse(nextWatch);
+    let waitMs: number | null = null;
+    try {
+      const candidates: number[] = [];
+      const profile = this.getProfile();
+      if (profile.proactiveEnabled) {
+        const nextWatch = this.repository.nextWatchDueAt();
+        if (nextWatch) {
+          const ms = Date.parse(nextWatch);
+          if (Number.isFinite(ms)) candidates.push(ms);
+        }
+      }
+      if (profile.memoryUpkeepEnabled && profile.nextMemoryUpkeepAt) {
+        const ms = Date.parse(profile.nextMemoryUpkeepAt);
         if (Number.isFinite(ms)) candidates.push(ms);
       }
-    }
-    if (profile.memoryUpkeepEnabled && profile.nextMemoryUpkeepAt) {
-      const ms = Date.parse(profile.nextMemoryUpkeepAt);
-      if (Number.isFinite(ms)) candidates.push(ms);
-    }
-    if (!candidates.length) return;
-    const earliestMs = Math.min(...candidates);
-    const waitMs = Math.max(50, Math.min(60_000, earliestMs - this.now().getTime()));
-    this.timer = setTimeout(() => {
-      this.timer = undefined;
+      if (!candidates.length) {
+        if (minDelayMs !== undefined && (profile.proactiveEnabled || profile.memoryUpkeepEnabled)) {
+          waitMs = minDelayMs;
+        } else {
+          return;
+        }
+      } else {
+        const earliestMs = Math.min(...candidates);
+        const normalWaitMs = Math.max(50, Math.min(60_000, earliestMs - this.now().getTime()));
+        waitMs = minDelayMs !== undefined ? Math.max(normalWaitMs, minDelayMs) : normalWaitMs;
+      }
+    } catch (error) {
       if (this.disposed || this.signal?.aborted) return;
-      void this.trackActiveTask((async () => {
-        if (this.disposed || this.signal?.aborted) return;
-        try {
-          if (this.getProfile().proactiveEnabled) {
-            await this.tickWatches();
-          }
-        } catch (error) {
-          if (this.disposed || this.signal?.aborted) return;
-          throw error;
-        }
-        if (this.disposed || this.signal?.aborted) return;
-        try {
-          this.tickMemoryUpkeep();
-        } catch (error) {
-          if (this.disposed || this.signal?.aborted) return;
-          throw error;
-        }
-        if (this.disposed || this.signal?.aborted) return;
-        this.reschedule();
-      })());
-    }, waitMs);
-    this.timer.unref?.();
+      this.consecutiveSchedulerFailures += 1;
+      const backoffMs = this.computeRetryBackoffMs(this.consecutiveSchedulerFailures);
+      this.reportSchedulerError('reschedule', error, backoffMs);
+      waitMs = backoffMs;
+    }
+    this.armTimer(waitMs);
   }
 
   getProfile(): AssistantProfile {
