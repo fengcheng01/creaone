@@ -82,6 +82,7 @@ type TaskHistoryRow = {
   workflowStatus: WorkflowRunStatus | null;
   round: number | null;
   message: string | null;
+  errorCategory?: string | null;
   eventType: string | null;
   interrupted: number | null;
   limited: number | null;
@@ -90,7 +91,14 @@ type TaskHistoryRow = {
 };
 
 // 出错文本可能包含命令或本地路径。活动列表只返回归类。
-function activityIssue(message: string | null, workflow: boolean): SessionActivity['issue'] {
+function activityIssue(message: string | null, workflow: boolean, errorCategory?: string | null): SessionActivity['issue'] {
+  if (errorCategory === 'auth') return 'access';
+  if (errorCategory === 'quota') return 'quota';
+  if (errorCategory === 'network') return 'network';
+  if (errorCategory === 'context_overflow') return 'context';
+  if (errorCategory === 'empty_result' || errorCategory === 'outcome_unknown' || errorCategory === 'process' || errorCategory === 'model' || errorCategory === 'api') {
+    return workflow ? 'workflow' : 'execution';
+  }
   const text = message ?? '';
   if (/超时|timeout|timed out/iu.test(text)) return 'timeout';
   if (/上下文|context length|context window/iu.test(text)) return 'context';
@@ -501,10 +509,18 @@ export class Store extends DatabaseConnection {
     super(home, secondary ? undefined : migrate, options);
     this.db.function('creaone_norm', { deterministic: true }, value =>
       typeof value === 'string' ? value.normalize('NFKC').toLowerCase() : '');
-    this.db.function('creaone_issue', { deterministic: true }, (message, workflow) =>
-      activityIssue(typeof message === 'string' ? message : null, Number(workflow) === 1) ?? '');
-    this.db.function('creaone_issue_label', { deterministic: true }, (message, workflow) => {
-      const issue = activityIssue(typeof message === 'string' ? message : null, Number(workflow) === 1);
+    this.db.function('creaone_issue', { deterministic: true }, (message, workflow, errorCategory) =>
+      activityIssue(
+        typeof message === 'string' ? message : null,
+        Number(workflow) === 1,
+        typeof errorCategory === 'string' ? errorCategory : null,
+      ) ?? '');
+    this.db.function('creaone_issue_label', { deterministic: true }, (message, workflow, errorCategory) => {
+      const issue = activityIssue(
+        typeof message === 'string' ? message : null,
+        Number(workflow) === 1,
+        typeof errorCategory === 'string' ? errorCategory : null,
+      );
       return issue ? taskIssueLabels[issue] : '';
     });
     if (!secondary) this.migrateUtilitySelection();
@@ -2501,7 +2517,7 @@ export class Store extends DatabaseConnection {
     }
     type Row = {
       sessionId: string; eventType: string | null; eventAt: string | null; turnId: string | null;
-      message: string | null; workflowMessage: string | null; round: number;
+      message: string | null; errorCategory: string | null; workflowMessage: string | null; round: number;
       turnUsage?: string; workflowUsage?: string;
       aborted: number; interrupted: number; limited: number; workflowId: string | null;
       workflowAt: string | null; workflowStatus: WorkflowRunStatus | null; workflowTurn: string | null;
@@ -2515,6 +2531,7 @@ export class Store extends DatabaseConnection {
         e.payload_json ->> 'interrupted' AS interrupted, e.payload_json ->> 'stepLimitReached' AS limited,
         w.id AS workflowId, w.updated_at AS workflowAt, w.status AS workflowStatus, w.turn_id AS workflowTurn,
         w.round AS round, w.error_message AS workflowMessage, e.payload_json ->> 'message' AS message,
+        e.payload_json ->> 'errorCategory' AS errorCategory,
         d.id AS dagId, d.updated_at AS dagAt, d.status AS dagStatus, d.turn_id AS dagTurn, d.error AS dagError,
         ${activeElapsed ? 'tu.usage_json AS turnUsage, wu.usage_json AS workflowUsage,' : ''}
         w.error_message = ? AS workflowInterrupted, q.item_count AS queueCount, q.revision AS queueRevision,
@@ -2583,7 +2600,7 @@ export class Store extends DatabaseConnection {
       const issue = status === 'interrupted' ? (row.recoveryCount ? 'writes' : 'interrupted')
         : status !== 'failed' ? undefined : dag ? activityIssue(row.dagError, true)
           : !workflow && row.limited ? 'steps'
-            : activityIssue(workflow ? row.workflowMessage : row.message, Boolean(workflow));
+            : activityIssue(workflow ? row.workflowMessage : row.message, Boolean(workflow), workflow ? undefined : row.errorCategory);
       const approvalTargets = targetsBySession.get(sessionId) ?? [];
       result.push({ sessionId, status, approvalIds, ...(approvalTargets.length ? { approvalTargets } : {}), activeWorkers, recoveryCount: row.recoveryCount,
         ...(issue ? { issue } : {}), ...(usage ? { usage } : {}),
@@ -2644,21 +2661,21 @@ export class Store extends DatabaseConnection {
     const historyBaseColumns = [
       'id', 'sessionId', 'sessionTitle', 'workspaceName', 'turnId', 'prompt', 'status',
       'updatedAt', 'usageJson', 'workflowId', 'workflowStatus', 'round', 'message',
-      'eventType', 'interrupted', 'limited', 'sourceKind'
+      'errorCategory', 'eventType', 'interrupted', 'limited', 'sourceKind'
     ].join(', ');
     const historyColumns = historyBaseColumns + ', issue';
     const issueExpr = `CASE
       WHEN status='interrupted' THEN 'interrupted'
       WHEN status!='failed' THEN NULL
-      WHEN workflowId IS NOT NULL THEN creaone_issue(message, 1)
+      WHEN workflowId IS NOT NULL THEN creaone_issue(message, 1, NULL)
       WHEN limited=1 THEN 'steps'
-      ELSE creaone_issue(message, 0)
+      ELSE creaone_issue(message, 0, errorCategory)
     END`;
     const issueLabelExpr = `CASE
       WHEN status='interrupted' THEN '运行中断'
-      WHEN status='failed' AND workflowId IS NOT NULL THEN creaone_issue_label(message, 1)
+      WHEN status='failed' AND workflowId IS NOT NULL THEN creaone_issue_label(message, 1, NULL)
       WHEN status='failed' AND limited=1 THEN '达到步数上限'
-      WHEN status='failed' THEN creaone_issue_label(message, 0)
+      WHEN status='failed' THEN creaone_issue_label(message, 0, errorCategory)
       ELSE ''
     END`;
     const searchTextExpr = `creaone_norm(
@@ -2687,7 +2704,7 @@ export class Store extends DatabaseConnection {
           END AS status,
           w.updated_at AS updatedAt, tu.usage_json AS usageJson,
           w.id AS workflowId, w.status AS workflowStatus, w.round AS round,
-          w.error_message AS message, NULL AS eventType, NULL AS interrupted, NULL AS limited,
+          w.error_message AS message, NULL AS errorCategory, NULL AS eventType, NULL AS interrupted, NULL AS limited,
           'workflow' AS sourceKind
         FROM workflow_runs w
         JOIN sessions s ON s.id=w.session_id
@@ -2708,7 +2725,7 @@ export class Store extends DatabaseConnection {
           d.updated_at AS updatedAt, tu.usage_json AS usageJson,
           NULL AS workflowId, NULL AS workflowStatus, NULL AS round,
           COALESCE(NULLIF(d.error,''), '自由编排 ' || d.graph_revision) AS message,
-          NULL AS eventType, NULL AS interrupted, NULL AS limited,
+          NULL AS errorCategory, NULL AS eventType, NULL AS interrupted, NULL AS limited,
           'dag' AS sourceKind
         FROM dag_workflow_runs d
         JOIN sessions s ON s.id=d.session_id
@@ -2726,7 +2743,8 @@ export class Store extends DatabaseConnection {
             THEN 1 ELSE 0 END AS interrupted,
           CASE WHEN COALESCE(json_extract(e.payload_json, '$.stepLimitReached'), 0) NOT IN (0,'0','false','')
             THEN 1 ELSE 0 END AS limited,
-          e.payload_json ->> '$.message' AS message, e.created_at AS updatedAt,
+          e.payload_json ->> '$.message' AS message, e.payload_json ->> '$.errorCategory' AS errorCategory,
+          e.created_at AS updatedAt,
           tu.usage_json AS usageJson,
           (e.session_id || ':' || json_extract(e.payload_json, '$.turnId')) AS recordId,
           ${includePrompt ? `(SELECT substr(json_extract(um.payload_json, '$.content'), 1, 4096) FROM events um
@@ -2770,7 +2788,7 @@ export class Store extends DatabaseConnection {
             ELSE 'failed'
           END AS status,
           updatedAt, usageJson, NULL AS workflowId, NULL AS workflowStatus, NULL AS round,
-          message, eventType, interrupted, limited,
+          message, errorCategory, eventType, interrupted, limited,
           'turn' AS sourceKind
         FROM turn_candidates
       ),
@@ -2800,7 +2818,7 @@ export class Store extends DatabaseConnection {
     const issue = row.issue && isTaskHistoryIssue(row.issue) ? row.issue
       : row.status === 'interrupted' ? 'interrupted'
         : row.status !== 'failed' ? undefined
-          : !workflow && row.limited ? 'steps' : activityIssue(row.message, workflow);
+          : !workflow && row.limited ? 'steps' : activityIssue(row.message, workflow, row.errorCategory);
     const usage = activityUsage(row.usageJson);
     return {
       id: row.id,
@@ -3608,6 +3626,11 @@ export class Store extends DatabaseConnection {
       finishReason: string | null; stepLimitReached: number | null;
       ok: number | null; code: number | null; errorMessage: string | null;
       interrupted: number | null; recoverable: number | null;
+      errorCategory: string | null; outcomeStatus: string | null; recoveryMode: string | null;
+      sideEffectsObserved: number | null; confirmedZeroExecution: number | null; autoRetried: number | null;
+      diagnosticId: string | null;
+      userHarnessId: string | null; userModelId: string | null; userProviderId: string | null;
+      userReasoning: string | null; userScene: string | null;
       summary: string | null; outputExitCode: number | null; outputExitCodeSnake: number | null;
       outputStatus: string | null; outputTimedOut: number | null; outputSummary: string | null;
       outputAggregatedOutput: string | null;
@@ -3679,6 +3702,27 @@ export class Store extends DatabaseConnection {
           THEN json_extract(payload_json,'$.message') END AS errorMessage,
         CASE WHEN type='turn_error' THEN json_extract(payload_json,'$.interrupted') END AS interrupted,
         CASE WHEN type='turn_error' THEN json_extract(payload_json,'$.recoverable') END AS recoverable,
+        CASE WHEN type='turn_error' AND json_type(payload_json,'$.errorCategory')='text'
+          THEN json_extract(payload_json,'$.errorCategory') END AS errorCategory,
+        CASE WHEN type='turn_error' AND json_type(payload_json,'$.outcomeStatus')='text'
+          THEN json_extract(payload_json,'$.outcomeStatus') END AS outcomeStatus,
+        CASE WHEN type='turn_error' AND json_type(payload_json,'$.recoveryMode')='text'
+          THEN json_extract(payload_json,'$.recoveryMode') END AS recoveryMode,
+        CASE WHEN type='turn_error' THEN json_extract(payload_json,'$.sideEffectsObserved') END AS sideEffectsObserved,
+        CASE WHEN type='turn_error' THEN json_extract(payload_json,'$.confirmedZeroExecution') END AS confirmedZeroExecution,
+        CASE WHEN type='turn_error' THEN json_extract(payload_json,'$.autoRetried') END AS autoRetried,
+        CASE WHEN type='turn_error' AND json_type(payload_json,'$.diagnosticId')='text'
+          THEN json_extract(payload_json,'$.diagnosticId') END AS diagnosticId,
+        CASE WHEN type='user_message' AND json_type(payload_json,'$.harnessId')='text'
+          THEN json_extract(payload_json,'$.harnessId') END AS userHarnessId,
+        CASE WHEN type='user_message' AND json_type(payload_json,'$.modelId')='text'
+          THEN json_extract(payload_json,'$.modelId') END AS userModelId,
+        CASE WHEN type='user_message' AND json_type(payload_json,'$.providerId')='text'
+          THEN json_extract(payload_json,'$.providerId') END AS userProviderId,
+        CASE WHEN type='user_message' AND json_type(payload_json,'$.reasoning')='text'
+          THEN json_extract(payload_json,'$.reasoning') END AS userReasoning,
+        CASE WHEN type='user_message' AND json_type(payload_json,'$.scene')='text'
+          THEN json_extract(payload_json,'$.scene') END AS userScene,
         CASE WHEN type='tool_result' AND json_type(payload_json,'$.summary')='text'
           THEN json_extract(payload_json,'$.summary') END AS summary,
         CASE WHEN type='tool_result' THEN json_extract(payload_json,'$.output.exitCode') END AS outputExitCode,
@@ -3796,6 +3840,11 @@ export class Store extends DatabaseConnection {
         payload = {
           content: row.content ?? '', ...(row.turnId && { turnId: row.turnId }),
           attachments: parsed(row.attachmentsJson), attachedFiles: parsed(row.attachedFilesJson),
+          ...(row.userHarnessId !== null && { harnessId: safeField(row.userHarnessId, 128) }),
+          ...(row.userModelId !== null && { modelId: safeField(row.userModelId, 256) }),
+          ...(row.userProviderId !== null && { providerId: safeField(row.userProviderId, 128) }),
+          ...(row.userReasoning !== null && { reasoning: safeField(row.userReasoning, 64) }),
+          ...(row.userScene !== null && { scene: safeField(row.userScene, 64) }),
           ...imported,
         };
       } else if (row.type === 'turn_instruction' || row.type === 'assistant_message') {
@@ -3861,6 +3910,13 @@ export class Store extends DatabaseConnection {
           ...(row.errorMessage !== null && { message: safeField(row.errorMessage, 2000) }),
           ...(booleanValue(row.interrupted) !== undefined && { interrupted: booleanValue(row.interrupted) }),
           ...(booleanValue(row.recoverable) !== undefined && { recoverable: booleanValue(row.recoverable) }),
+          ...(row.errorCategory !== null && { errorCategory: safeField(row.errorCategory, 64) }),
+          ...(row.outcomeStatus !== null && { outcomeStatus: safeField(row.outcomeStatus, 64) }),
+          ...(row.recoveryMode !== null && { recoveryMode: safeField(row.recoveryMode, 64) }),
+          ...(booleanValue(row.sideEffectsObserved) !== undefined && { sideEffectsObserved: booleanValue(row.sideEffectsObserved) }),
+          ...(booleanValue(row.confirmedZeroExecution) !== undefined && { confirmedZeroExecution: booleanValue(row.confirmedZeroExecution) }),
+          ...(booleanValue(row.autoRetried) !== undefined && { autoRetried: booleanValue(row.autoRetried) }),
+          ...(row.diagnosticId !== null && { diagnosticId: safeField(row.diagnosticId, 128) }),
         };
       } else if (row.type === 'task_completed' || row.type === 'task_discarded') {
         const taskTurnId = row.turnId ?? row.taskParentTurnId;

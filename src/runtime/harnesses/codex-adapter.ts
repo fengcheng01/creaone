@@ -20,6 +20,7 @@ import {
   externalCwdAvailable, externalIsoTime, externalMessageKey, externalProfileIdentity, externalTextBlocks,
   externalHistoryRevision, normalizeExternalMessages,
 } from './external-sessions-util.ts';
+import { isSideEffectToolName } from './turn-outcome.ts';
 
 type CodexProcessFactory = (executable: string, options?: { env?: NodeJS.ProcessEnv }) => ChildProcessWithoutNullStreams;
 export const CODEX_APP_SERVER_ARGS = ['app-server', '--disable', 'hooks', '-c', 'notify=[]'] as const;
@@ -34,6 +35,15 @@ type ActiveTurn = {
   orchestratorMcp?: boolean;
   items: Map<string, Item>;
   textItems: Set<string>;
+  /** 按 itemId 记录已流式输出的正文，item/completed 时可增量补齐尾部而非全量跳过。 */
+  streamedTextByItem: Map<string, string>;
+  effectiveTextLength: number;
+  effectiveReasoningLength: number;
+  toolCallCount: number;
+  toolResultCount: number;
+  sideEffectToolCount: number;
+  eventCounts: Record<string, number>;
+  snapshotFilled: boolean;
   usage?: HarnessUsage;
   usageSequence?: number;
   lastTotal?: number;
@@ -468,6 +478,14 @@ class CodexConnection {
     });
     const turn: ActiveTurn = {
       callbacks, worker, readOnly, orchestratorMcp, approvalSignal: new AbortController(), items: new Map(), textItems: new Set(),
+      streamedTextByItem: new Map(),
+      effectiveTextLength: 0,
+      effectiveReasoningLength: 0,
+      toolCallCount: 0,
+      toolResultCount: 0,
+      sideEffectToolCount: 0,
+      eventCounts: {},
+      snapshotFilled: false,
       pauseTimeout: () => deadline.pause(), resumeTimeout: () => deadline.resume(),
       resetTimeout: () => deadline.reset(),
       notify: completed.resolve, fail: completed.reject,
@@ -536,8 +554,31 @@ class CodexConnection {
       });
       const [outcome] = await Promise.all([completed.promise, start]);
       signal.throwIfAborted();
+      const outcomeStatus = string(outcome.status) || undefined;
+      callbacks.reportOutcome?.({
+        confirmedStarted: true,
+        eventCounts: { ...turn.eventCounts },
+        effectiveTextLength: turn.effectiveTextLength,
+        effectiveReasoningLength: turn.effectiveReasoningLength,
+        toolCallCount: turn.toolCallCount,
+        toolResultCount: turn.toolResultCount,
+        sideEffectToolCount: turn.sideEffectToolCount,
+        stopReason: outcomeStatus,
+        isError: outcomeStatus !== 'completed',
+        snapshotFilled: turn.snapshotFilled,
+      });
       if (outcome.status !== 'completed') throw providerFailure(outcome, 'Codex 轮次未成功完成');
     } catch (error) {
+      callbacks.reportOutcome?.({
+        confirmedStarted: Boolean(turn.remoteId),
+        eventCounts: { ...turn.eventCounts },
+        effectiveTextLength: turn.effectiveTextLength,
+        effectiveReasoningLength: turn.effectiveReasoningLength,
+        toolCallCount: turn.toolCallCount,
+        toolResultCount: turn.toolResultCount,
+        sideEffectToolCount: turn.sideEffectToolCount,
+        snapshotFilled: turn.snapshotFilled,
+      });
       // 无法确认启动结果时终止连接，避免未被追踪的轮次继续写入。
       if (!turn.remoteId || signal.aborted && !interrupt) await this.close();
       throw error;
@@ -602,6 +643,7 @@ class CodexConnection {
     if (turnId && !turn.remoteId) turn.remoteId = turnId;
     // 收到活跃轮次的任何有效通知即续期空闲计时器，避免持续工作的长任务被 25 分钟上限误杀。
     turn.resetTimeout?.();
+    turn.eventCounts[method] = (turn.eventCounts[method] ?? 0) + 1;
     const { callbacks } = turn;
     try {
       if (method === 'turn/completed') turn.notify(remote);
@@ -681,10 +723,14 @@ class CodexConnection {
       }
       const delta = string(params.delta);
       if (method === 'item/agentMessage/delta' && delta) {
-        turn.textItems.add(string(params.itemId));
+        const itemId = string(params.itemId);
+        turn.textItems.add(itemId);
+        turn.streamedTextByItem.set(itemId, (turn.streamedTextByItem.get(itemId) ?? '') + delta);
+        turn.effectiveTextLength += delta.trim().length;
         callbacks.emit('text_delta', { delta });
       }
       if ((method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') && delta) {
+        turn.effectiveReasoningLength += delta.trim().length;
         callbacks.emit('reasoning_delta', { delta });
       }
       if (method === 'item/started' || method === 'item/completed') {
@@ -692,8 +738,23 @@ class CodexConnection {
         const callId = string(item.id);
         const kind = string(item.type);
         if (method === 'item/started' && kind === 'agentMessage' && item.phase === 'final_answer') callbacks.startAnswer?.();
-        if (method === 'item/completed' && kind === 'agentMessage' && !turn.textItems.has(callId) && string(item.text)) {
-          callbacks.emit('text_delta', { delta: string(item.text) });
+        if (method === 'item/completed' && kind === 'agentMessage') {
+          const fullText = string(item.text);
+          if (fullText) {
+            const emitted = turn.streamedTextByItem.get(callId) ?? '';
+            if (!emitted) {
+              turn.streamedTextByItem.set(callId, fullText);
+              turn.effectiveTextLength += fullText.trim().length;
+              turn.snapshotFilled = true;
+              callbacks.emit('text_delta', { delta: fullText });
+            } else if (fullText.startsWith(emitted) && fullText.length > emitted.length) {
+              const tail = fullText.slice(emitted.length);
+              turn.streamedTextByItem.set(callId, fullText);
+              turn.effectiveTextLength += tail.trim().length;
+              turn.snapshotFilled = true;
+              callbacks.emit('text_delta', { delta: tail });
+            }
+          }
         }
         const toolName = ({
           commandExecution: 'run_shell', fileChange: 'apply_patch', mcpToolCall: 'mcp_tool', dynamicToolCall: 'dynamic_tool',
@@ -702,12 +763,15 @@ class CodexConnection {
         if (!toolName || !callId) return;
         if (!turn.items.has(callId)) {
           turn.items.set(callId, item);
+          turn.toolCallCount += 1;
+          if (isSideEffectToolName(toolName)) turn.sideEffectToolCount += 1;
           callbacks.emit('tool_call', { callId, toolName, args: item, riskLevel: 'L3' });
         }
         if (method === 'item/completed') {
           const exitCode = kind === 'commandExecution' ? codexCommandExitCode(item) : undefined;
           const ok = (item.status === 'completed' || item.status === undefined) &&
             (exitCode === undefined || exitCode === 0);
+          turn.toolResultCount += 1;
           callbacks.emit('tool_result', { callId, toolName, ok, summary: ok ? '工具执行完成' : '工具执行未完成',
             output: codexToolOutput(kind, item), durationMs: typeof item.durationMs === 'number' ? item.durationMs : 0 });
         }

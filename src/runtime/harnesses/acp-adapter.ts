@@ -45,6 +45,7 @@ import {
 import { cliVersion, zcodeVersion } from './cli-version.ts';
 import type { HarnessAdapter, HarnessToolApproval, HarnessTurnCallbacks, HarnessTurnRequest } from './types.ts';
 import { externalCapabilities, object, string, turnPrompt } from './types.ts';
+import { isSideEffectToolName } from './turn-outcome.ts';
 
 export const QODER_NOTIFICATION_SETTINGS = JSON.stringify({
   disableAllHooks: true,
@@ -1059,8 +1060,28 @@ export class AcpAdapter implements HarnessAdapter {
     let localMcp = false;
     let hasText = false;
     let sawTool = false;
+    let effectiveTextLength = 0;
+    let effectiveReasoningLength = 0;
+    let toolCallCount = 0;
+    let toolResultCount = 0;
+    let sideEffectToolCount = 0;
+    const eventCounts: Record<string, number> = {};
     let observedAcpModelId = '';
     let promptIdleTimeout: PausableTimeout | undefined;
+    const emitOutcome = (stopReason?: string, isError?: boolean, stderrSummary?: string) => {
+      callbacks.reportOutcome?.({
+        confirmedStarted: hasText || sawTool || effectiveReasoningLength > 0,
+        eventCounts: { ...eventCounts },
+        effectiveTextLength,
+        effectiveReasoningLength,
+        toolCallCount,
+        toolResultCount,
+        sideEffectToolCount,
+        ...(stopReason ? { stopReason } : {}),
+        ...(isError !== undefined ? { isError } : {}),
+        ...(stderrSummary ? { stderrSummary } : {}),
+      });
+    };
     const markDelivered = () => {
       if (delivered) return;
       delivered = true;
@@ -1072,14 +1093,38 @@ export class AcpAdapter implements HarnessAdapter {
         promptIdleTimeout?.reset();
         promptIdleTimeout?.pause();
         try {
-          return await callbacks.approve(input, approvalToolSignal);
+          const allowed = await callbacks.approve(input, approvalToolSignal);
+          if (allowed) {
+            sawTool = true;
+            toolCallCount += 1;
+            toolResultCount += 1;
+            if (isSideEffectToolName(input.toolName)) sideEffectToolCount += 1;
+          }
+          return allowed;
         } finally {
           promptIdleTimeout?.resume();
         }
       },
       emit(type, data) {
-        if (type === 'text_delta' && 'delta' in data && data.delta) hasText = true;
-        if (type === 'tool_call' || type === 'tool_result') sawTool = true;
+        eventCounts[type] = (eventCounts[type] ?? 0) + 1;
+        if (type === 'text_delta' && 'delta' in data && data.delta) {
+          const text = String(data.delta);
+          effectiveTextLength += text.trim().length;
+          if (text.trim()) hasText = true;
+        }
+        if (type === 'reasoning_delta' && 'delta' in data && data.delta) {
+          effectiveReasoningLength += String(data.delta).trim().length;
+        }
+        if (type === 'tool_call') {
+          sawTool = true;
+          toolCallCount += 1;
+          const toolName = 'toolName' in data ? String(data.toolName ?? '') : '';
+          if (isSideEffectToolName(toolName)) sideEffectToolCount += 1;
+        }
+        if (type === 'tool_result') {
+          sawTool = true;
+          toolResultCount += 1;
+        }
         callbacks.emit(type, data);
       },
     };
@@ -1427,23 +1472,36 @@ export class AcpAdapter implements HarnessAdapter {
         }
         const stopReason = string(promptResult.stopReason);
         if (!hasText && stopReason && stopReason !== 'end_turn') {
-          throw new ApiError(50001, 'ACP 引擎提前中止（' + stopReason + '），未产出回复内容');
-        }
-        // MiMo 无凭据或共享模式下（MiMo/OpenCode 遇到 401/404 等错误）会「正常」结束却什么都没产出：
-        // 不能算成功，也不能盲猜缺原生 Key。共享模式下明确归因到共享连接且绝不提示原生登录。
-        if ((this.mimo || route) && !hasText && !sawTool && (!stopReason || stopReason === 'end_turn')) {
           const diagnostic = stderrDiagnostic(await connection.closeAndCollectStderr(600));
-          if (route) {
-            throw new ApiError(50001, `${this.name} 使用 CreaOne 共享模型「${route.modelId}」未返回内容：本轮已正常结束，但没有回复正文或工具结果。未回退到原生模型，请检查模型连接后重试` +
-              (diagnostic ? `（引擎诊断：${diagnostic}）` : ''));
-          }
-          throw new ApiError(50001, '引擎未返回内容：本轮已正常结束，但没有回复正文或工具结果。' +
-            '请检查引擎状态或换用其它引擎重试' + (diagnostic ? '（引擎诊断：' + diagnostic + '）' : ''));
+          emitOutcome(stopReason, true, diagnostic);
+          throw new ApiError(50001, 'ACP 引擎提前中止（' + stopReason + '），未产出回复内容' +
+            (diagnostic ? `（引擎诊断：${diagnostic}）` : ''));
         }
-        // 仅在确认未提前中止且产出有效内容后才标记送达，避免静默失败误推进交接游标。
-        markDelivered();
+        // 所有 ACP 引擎在无正文且无工具时「正常」结束都不能算成功：
+        // 共享模式明确归因到共享连接且绝不提示原生登录；原生非 MCP 模式如实报空终态并附脱敏诊断；
+        // 挂载了宿主 HTTP MCP 的主会话可能仅通过 MCP 完成派单，交由外层 SessionRouter 结合子任务记录统一裁决。
+        if (!hasText && !sawTool && (!stopReason || stopReason === 'end_turn')) {
+          if (!this.mimo && !route && localMcp) {
+            emitOutcome(stopReason || 'end_turn', false);
+            markDelivered();
+          } else {
+            const diagnostic = stderrDiagnostic(await connection.closeAndCollectStderr(600));
+            emitOutcome(stopReason || 'end_turn', false, diagnostic);
+            if (route) {
+              throw new ApiError(50001, `${this.name} 使用 CreaOne 共享模型「${route.modelId}」未返回内容：本轮已正常结束，但没有回复正文或工具结果。未回退到原生模型，请检查模型连接后重试` +
+                (diagnostic ? `（引擎诊断：${diagnostic}）` : ''));
+            }
+            throw new ApiError(50001, '引擎未返回内容：本轮已正常结束，但没有回复正文或工具结果。' +
+              '请检查引擎状态或换用其它引擎重试' + (diagnostic ? '（引擎诊断：' + diagnostic + '）' : ''));
+          }
+        } else {
+          emitOutcome(stopReason || 'end_turn', false);
+          // 仅在确认未提前中止且产出有效内容后才标记送达，避免静默失败误推进交接游标。
+          markDelivered();
+        }
       } catch (error) {
         signal.throwIfAborted();
+        emitOutcome(undefined, true);
         throw error;
       } finally {
         promptIdleTimeout?.dispose();

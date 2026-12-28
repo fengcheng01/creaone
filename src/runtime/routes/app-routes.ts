@@ -9,6 +9,7 @@ import type { Store } from '../../storage/db.ts';
 import type { DatabaseWriter } from '../../storage/database-writer.ts';
 import type { AgentLoop } from '../agent-loop.ts';
 import type { FastshRuntime } from '../fastsh.ts';
+import type { RuntimeDiagnosticsStore } from '../runtime-diagnostics.ts';
 import type { BrowserManager } from '../browser-manager.ts';
 import { readBody, send } from '../http-helpers.ts';
 import type { OrchestratorEngine } from '../orchestrator.ts';
@@ -155,6 +156,7 @@ export interface SystemRouteContext {
   onUpdateConfigChanged: (feedChanged: boolean) => void;
   disableBackgroundSummaries?: () => void;
   fastsh?: FastshRuntime;
+  diagnostics?: RuntimeDiagnosticsStore;
 }
 
 /** 处理场景、应用配置、更新检查、审批裁决与快照撤销路由。 */
@@ -197,6 +199,31 @@ export async function handleSystemRoutes(ctx: SystemRouteContext): Promise<boole
   if (resource === 'app' && count === 3 && id === 'fastsh' && action === 'status' && method === 'GET') {
     send(res, ctx.fastsh?.status() ?? { supported: false, enabled: false, state: 'unsupported' });
     return true;
+  }
+  if (resource === 'app' && id === 'diagnostics' && action === 'runtime' && method === 'GET') {
+    const report = ctx.diagnostics?.exportReport() ?? {
+      generatedAt: new Date().toISOString(),
+      appVersion: 'unknown',
+      platform: process.platform,
+      arch: process.arch,
+      retentionDays: 14,
+      turns: [],
+      harnessUpdates: [],
+    };
+    if (count === 4 && ctx.req.url?.includes('/export')) {
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="creaone-runtime-diagnostics.json"',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(JSON.stringify(report, null, 2));
+      return true;
+    }
+    if (count === 3) {
+      send(res, report);
+      return true;
+    }
   }
   if (resource === 'browser' && count === 3 && id === 'work' && action === 'clear' && method === 'POST') {
     await readBody(req, emptyBodySchema);

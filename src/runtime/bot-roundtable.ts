@@ -1673,13 +1673,16 @@ export class BotRoundtableService {
         if (exec.controller.signal.aborted || this.signal.aborted) {
           throw new RoundtableCancelledError('调用已取消');
         }
-        // 严格区分完整成功与中断后的部分内容：凡出现 turn_error 或未收到 turn_completed，绝不误判为 succeeded。
+        // 严格区分完整成功与中断后的部分内容：凡出现 turn_error、未收到 turn_completed 或发言正文为空，绝不误判为 succeeded。
         if (errEv) {
           const payload = errEv.payload as { message?: string };
           throw new ApiError(50001, payload.message || '成员引擎执行失败');
         }
         if (!completedEv) {
           throw new ApiError(50001, '成员引擎异常退出，未收到完整完成信号');
+        }
+        if (!contentMarkdown.trim()) {
+          throw new ApiError(50001, '成员引擎结束但未生成有效发言内容，已按异常记录');
         }
       }
 

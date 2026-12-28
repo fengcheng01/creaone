@@ -19,6 +19,7 @@ import { externalCapabilities, object, string, turnPrompt } from './types.ts';
 import type {
   HarnessAdapter, HarnessSteer, HarnessSteerOutcome, HarnessSteerReceipt, HarnessTurnCallbacks, HarnessTurnRequest,
 } from './types.ts';
+import { isSideEffectToolName } from './turn-outcome.ts';
 
 export const PI_RPC_ARGS = ['--mode', 'rpc', '--offline', '--no-approve', '--no-extensions', '--no-mcp',
   '--no-skills', '--no-prompt-templates', '--no-themes', '--no-context-files'];
@@ -401,9 +402,31 @@ export class PiAdapter implements HarnessAdapter {
       let messageSequence = 0;
       let streamed = false;
       let answered = false;
+      let effectiveTextLength = 0;
+      let effectiveReasoningLength = 0;
+      let toolCallCount = 0;
+      let toolResultCount = 0;
+      let sideEffectToolCount = 0;
+      let lastStopReason: string | undefined;
+      const eventCounts: Record<string, number> = {};
+      const emitOutcome = (isError?: boolean) => {
+        callbacks.reportOutcome?.({
+          confirmedStarted: accepted,
+          eventCounts: { ...eventCounts },
+          effectiveTextLength,
+          effectiveReasoningLength,
+          toolCallCount,
+          toolResultCount,
+          sideEffectToolCount,
+          ...(lastStopReason ? { stopReason: lastStopReason } : {}),
+          ...(isError !== undefined ? { isError } : {}),
+        });
+      };
       const submit = (send: Send) => send({ type: 'prompt', id: 'prompt', message: prompt });
       await rpc(request.executablePath, request.cwd, args, env, request.signal, async (event, send) => {
         steerSender = send;
+        const evType = string(event.type);
+        if (evType) eventCounts[evType] = (eventCounts[evType] ?? 0) + 1;
         const data = object(event.data);
         if (event.type === 'response' && typeof event.id === 'string' && event.id.startsWith('steer-')) {
           const pending = steers.get(event.id);
@@ -461,10 +484,14 @@ export class PiAdapter implements HarnessAdapter {
           const part = object(event.assistantMessageEvent);
           const delta = string(part.delta);
           if (part.type === 'text_delta' && delta) {
+            effectiveTextLength += delta.trim().length;
             callbacks.emit('text_delta', { delta });
             streamed = true;
           }
-          if (part.type === 'thinking_delta' && delta) callbacks.emit('reasoning_delta', { delta });
+          if (part.type === 'thinking_delta' && delta) {
+            effectiveReasoningLength += delta.trim().length;
+            callbacks.emit('reasoning_delta', { delta });
+          }
         } else if (event.type === 'message_end' && object(event.message).role === 'assistant') {
           const message = object(event.message);
           const usage = object(message.usage);
@@ -512,9 +539,13 @@ export class PiAdapter implements HarnessAdapter {
           }
           const text = (Array.isArray(message.content) ? message.content : [])
             .filter(block => block.type === 'text').map(block => string(block.text)).join('');
-          if (!streamed && text) callbacks.emit('text_delta', { delta: text });
+          if (!streamed && text) {
+            effectiveTextLength += text.trim().length;
+            callbacks.emit('text_delta', { delta: text });
+          }
           answered = answered || streamed || Boolean(text.trim());
           streamed = false;
+          lastStopReason = string(message.stopReason) || lastStopReason;
           failure = message.stopReason === 'length'
             ? new ApiError(50001, 'Pi 模型达到输出长度限制，本轮回复不完整')
             : ['error', 'aborted'].includes(string(message.stopReason))
@@ -529,16 +560,28 @@ export class PiAdapter implements HarnessAdapter {
             break;
           }
         } else if (event.type === 'tool_execution_start') {
-          callbacks.emit('tool_call', { callId: string(event.toolCallId), ...toolMeta(string(event.toolName)), args: object(event.args) });
+          const meta = toolMeta(string(event.toolName));
+          toolCallCount += 1;
+          if (isSideEffectToolName(meta.toolName)) sideEffectToolCount += 1;
+          callbacks.emit('tool_call', { callId: string(event.toolCallId), ...meta, args: object(event.args) });
         } else if (event.type === 'tool_execution_end') {
           const ok = event.isError !== true;
+          toolResultCount += 1;
           callbacks.emit('tool_result', { callId: string(event.toolCallId), toolName: toolMeta(string(event.toolName)).toolName,
             ok, summary: ok ? '工具执行完成' : '工具执行未完成', output: event.result, durationMs: Number(event.durationMs) || 0 });
         } else if (event.type === 'agent_settled') {
           // Pi 不会再自动处理队列：仍未出现送达事件的引导就是未送达。
           finishSteers('missed');
-          if (failure) throw failure;
-          if (event.aborted || !answered) throw new ApiError(50001, 'Pi 本轮已结束，但未返回完整回答');
+          const toolOnlyCompleted = toolCallCount > 0 && toolResultCount > 0;
+          if (failure) {
+            emitOutcome(true);
+            throw failure;
+          }
+          if (event.aborted || (!answered && !toolOnlyCompleted)) {
+            emitOutcome(Boolean(event.aborted));
+            throw new ApiError(50001, 'Pi 本轮已结束，但未返回完整回答');
+          }
+          emitOutcome(false);
           settled = true;
         }
         return accepted && settled;

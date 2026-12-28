@@ -8,6 +8,7 @@ import type { PermissionGate } from '../permission-gate.ts';
 import type { OperationDenials, WorkerApprovalAuditEvent, WorkerValidationGrant } from '../worker-approval.ts';
 import type { ModelMetricEvent } from '../telemetry.ts';
 import type { RequestUsageRecord } from '../usage-normalize.ts';
+import type { HarnessTurnOutcomeEvidence } from './turn-outcome.ts';
 
 export type HarnessToolApproval = Omit<Parameters<PermissionGate['wait']>[0],
   'sessionId' | 'workspaceId' | 'turnId' | 'taskId' | 'permissionMode' | 'applicant'> & {
@@ -192,6 +193,8 @@ export interface HarnessTurnCallbacks {
   delivered?(): void;
   /** 送达后持续上报本次发送对应的原生轮次或消息 ID，失败和主动停止时仍可用于核对已落盘内容。 */
   sourceEvidence?(evidence: HarnessTurnSourceEvidence): void;
+  /** 上报本轮终态裁决与脱敏诊断所需的结构化证据（不含正文或敏感参数）。 */
+  reportOutcome?(evidence: Partial<HarnessTurnOutcomeEvidence>): void;
   /** 支持安全插入时注册实时引导处理器；不支持则保持缺省，界面必须明确降级为排队。 */
   setSteer?(steer: HarnessSteer | undefined): void;
   resumeFallback?(): void;

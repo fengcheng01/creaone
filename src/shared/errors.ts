@@ -1,4 +1,4 @@
-import type { PromptPolishReasonCode, TurnInputReasonCode } from './contract.ts';
+import type { PromptPolishReasonCode, TurnErrorCategory, TurnInputReasonCode, TurnRecoveryMode } from './contract.ts';
 
 const statuses = {
   40001: 400, 40100: 401, 40301: 403, 40302: 403, 40401: 404, 40901: 409, 40902: 409,
@@ -279,4 +279,110 @@ export function staleObservation() {
 export function replayBlockedAction() {
   return new ApiError(40902, 'action_replay_blocked: 上一个相同动作已经发出或结果未知，没有自动重放。'
     + '请先重新 browser_observe 确认它是否生效；确认未生效后传 retry: true 显式重试，无法确认时请用户人工检查');
+}
+
+/** 统一轮次错误分类结果：用于前后端错误提示、重试策略与脱敏诊断。 */
+export interface ClassifiedTurnError {
+  category: TurnErrorCategory;
+  recoveryMode: TurnRecoveryMode;
+  message: string;
+}
+
+const modelConfigPattern = /model[_ ]?not[_ ]?found|unknown model|invalid model|does not exist|unsupported model|not supported by|模型不存在|不支持此模型|所选模型不在/iu;
+const processCrashPattern = /\b(?:ENOENT|ENOEXEC|EACCES|EPERM|SIGKILL|SIGTERM|SIGSEGV|SIGABRT|SIGILL)\b|spawn |exited with code|process crashed|进程异常退出|无法启动|未找到.*可执行文件|原生二进制未就绪|占位文件|exec format error|bad cpu type/iu;
+const apiErrorPattern = /invalid[_ ]?request|bad request|http\s*(?:4\d\d|5\d\d)|api[_ ]?error|internal server error|service unavailable|bad gateway|gateway timeout|overloaded_error/iu;
+const emptyResultPattern = /未生成有效输出|未返回内容|空终态|zero execution|empty result|num_turns\s*=\s*0/iu;
+
+function collectErrorText(error: unknown, detail?: string): string {
+  const parts: string[] = [];
+  if (detail && detail.trim()) parts.push(detail.trim());
+  for (const item of errorDetails(error)) {
+    if (item.name) parts.push(item.name);
+    if (item.code) parts.push(item.code);
+    if (item.statusCode !== undefined) parts.push(`HTTP ${item.statusCode}`);
+    if (item.message) parts.push(item.message);
+  }
+  return parts.join('\n');
+}
+
+/**
+ * 将引擎/模型/进程异常统一归类为面向用户的类别与恢复模式。
+ * 保留既有 ApiError 的中文消息（不吞掉上游真实错误），仅补充结构化分类信息。
+ */
+export function classifyTurnError(
+  error: unknown,
+  detail?: string,
+  fallbackMessage = '执行过程中出现异常，请稍后重试',
+): ClassifiedTurnError {
+  const existingCode = error instanceof ApiError ? error.code : undefined;
+  const existingMessage = error instanceof ApiError ? error.message : '';
+  const combined = collectErrorText(error, detail);
+  const providerKind = classifyProviderError(error ?? detail);
+  const defaultMessage = existingMessage || apiError(error ?? new Error(fallbackMessage)).message || fallbackMessage;
+
+  if (providerKind === 'auth_failed' || existingCode === 40100 || /鉴权|认证|登录态|api key|unauthori[sz]ed|forbidden|invalid x-api-key|auth login/iu.test(combined)) {
+    return {
+      category: 'auth',
+      recoveryMode: 'fix_config',
+      message: existingMessage || '模型或引擎认证失败，请检查登录态、API Key 或权限配置后重试',
+    };
+  }
+  if (providerKind === 'rate_limited' || existingCode === 42901 || /限流|额度|配额|余额|billing|quota|rate[_ ]?limit|too many requests|credit balance|usage limit/iu.test(combined)) {
+    return {
+      category: 'quota',
+      recoveryMode: 'fix_config',
+      message: existingMessage || '触发限流或额度不足，请检查账户用量并稍后重试',
+    };
+  }
+  if (providerKind === 'context_overflow' || /上下文.*(?:超|上限|限制|不足)|context[_ ]?(?:length|window|overflow)|prompt is too long|too many tokens/iu.test(combined)) {
+    return {
+      category: 'context_overflow',
+      recoveryMode: 'fix_config',
+      message: existingMessage || '请求内容超出模型上下文上限，请压缩会话、减少附件或切换模型',
+    };
+  }
+  if (providerKind === 'unsupported_vision' || modelConfigPattern.test(combined)) {
+    return {
+      category: 'model',
+      recoveryMode: 'fix_config',
+      message: existingMessage || '当前模型不可用或不支持本次请求配置，请检查模型设置后重试',
+    };
+  }
+  if (processCrashPattern.test(combined)) {
+    return {
+      category: 'process',
+      recoveryMode: 'fix_config',
+      message: existingMessage || '引擎进程异常退出或无法启动，请检查安装状态后重试',
+    };
+  }
+  if (
+    providerKind === 'retryable_stream' ||
+    [...errorDetails(error)].some(({ name, code }) => name === 'TimeoutError' || timeoutCodes.has(code) || networkCodes.has(code) || interruptedCodes.has(code)) ||
+    /超时|timeout|timed out|无法连接|网络|连接意外中断|socket hang up|econn|enotfound|fetch failed|premature close|other side closed/iu.test(combined)
+  ) {
+    return {
+      category: 'network',
+      recoveryMode: 'retry_original',
+      message: existingMessage || '网络或流连接异常中断，请检查网络状态后重试',
+    };
+  }
+  if (emptyResultPattern.test(combined)) {
+    return {
+      category: 'empty_result',
+      recoveryMode: 'retry_original',
+      message: existingMessage || '引擎未返回有效内容即结束（确认零执行），请直接重试原消息',
+    };
+  }
+  if (apiErrorPattern.test(combined) || existingCode === 50201 || existingCode === 50401) {
+    return {
+      category: 'api',
+      recoveryMode: 'retry_original',
+      message: defaultMessage,
+    };
+  }
+  return {
+    category: 'unknown',
+    recoveryMode: 'retry_original',
+    message: defaultMessage,
+  };
 }

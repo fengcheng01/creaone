@@ -19,7 +19,8 @@ import type {
   MessageReplyReference, ProjectActionId, ProjectActionResult, Publish, Risk, Role, Session, SessionStats, Snapshot, ToolMcpMeta,
   WorkspaceProjectActionsConfig,
 } from '../shared/contract.ts';
-import { ApiError, apiError, classifyProviderError, toolFailureSummary } from '../shared/errors.ts';
+import { ApiError, apiError, classifyProviderError, classifyTurnError, toolFailureSummary } from '../shared/errors.ts';
+import { evaluateTurnSettlement } from './harnesses/turn-outcome.ts';
 import type { Store } from '../storage/db.ts';
 import type { CommitTurnEventItem } from '../storage/database-write-worker.ts';
 import type { DatabaseWriter } from '../storage/database-writer.ts';
@@ -1459,11 +1460,13 @@ export class AgentLoop {
       };
       let step = 0;
       let remindedUnfinished = false;
+      let completedToolCalls = 0;
       for (; step < maxSteps; step++) {
         const { result, toolCount, stepText, finish } = await streamStep(step, tools, nextSeparate);
         this.publish('turn_metrics', { ...scope, stats });
         lastMetricsMs = performance.now();
         if (toolCount) {
+          completedToolCalls += toolCount;
           releaseProjectedFrames();
           messages.push(...(await result.response).messages);
           injectProjectedFrames();
@@ -1540,7 +1543,7 @@ export class AgentLoop {
           ...(firstOutputAt !== undefined ? { firstOutputAt } : {}),
         }),
       };
-      if (!await this.finish(turn, text, reasoning, 'stop', stats, stepLimitReached)) return;
+      if (!await this.finish(turn, text, reasoning, 'stop', stats, stepLimitReached, completedToolCalls)) return;
       // 仅当上下文已接近自动压缩阈值（同一 75%）才预生成摘要：低占用时下一轮不会压缩，
       // 提前生成只会白花额度。预生成仍异步，不阻塞本轮返回。
       const scheduledInputLimit = stats.contextInputLimit ?? stats.contextWindow;
@@ -1654,10 +1657,66 @@ export class AgentLoop {
     });
   }
 
-  private async finish(turn: Turn, text: string, reasoning: string, finishReason: 'stop' | 'aborted', stats: SessionStats, stepLimitReached = false) {
+  private async finish(
+    turn: Turn, text: string, reasoning: string, finishReason: 'stop' | 'aborted', stats: SessionStats,
+    stepLimitReached = false, completedToolCalls = 0,
+  ) {
     const metrics = { sessionId: turn.session.id, turnId: turn.turnId, stats };
     // 主 Agent 结束时仍有后台 Worker：终态载荷如实透出未完成数，之后的终态与队列推进以服务端任务记录为准。
     const unfinishedTaskCount = finishReason === 'stop' ? turn.orchestration?.engine.unfinishedTaskCount(turn.session.id, turn.turnId) ?? 0 : 0;
+    // 内置 Agent 终态防御：普通非空任务若出现零正文、零工具且无后台任务，不得静默写 turn_completed。
+    if (finishReason === 'stop' && !stepLimitReached) {
+      const settlement = evaluateTurnSettlement({
+        hasUserTask: true,
+        cancelled: false,
+        delivered: true,
+        effectiveTextLength: text.trim().length,
+        effectiveReasoningLength: reasoning.trim().length,
+        toolCallCount: completedToolCalls,
+        toolResultCount: completedToolCalls,
+        sideEffectToolCount: 0,
+        activeBackgroundTaskCount: unfinishedTaskCount,
+      });
+      if (settlement.lifecycle === 'failed' || settlement.lifecycle === 'outcome_unknown') {
+        const classified = classifyTurnError(new ApiError(50001, settlement.errorMessage ?? '模型未返回有效回复即结束'));
+        const failure: StreamEvents['turn_error'] = {
+          sessionId: turn.session.id,
+          turnId: turn.turnId,
+          code: 50001,
+          message: settlement.errorMessage ?? classified.message,
+          errorCategory: settlement.errorCategory ?? classified.category,
+          outcomeStatus: settlement.lifecycle,
+          recoveryMode: settlement.recoveryMode ?? 'resume_or_inspect',
+          sideEffectsObserved: settlement.sideEffectsObserved,
+          confirmedZeroExecution: settlement.confirmedZeroExecution,
+        };
+        let terminalEventId: string | undefined;
+        let terminalCreatedAt: string | undefined;
+        if (this.writer) {
+          try {
+            await this.writer.verifyTurnWrites(turn.session.id, turn.turnId).catch(() => {});
+            const result = await this.writer.commitTurn(this.store, failure, {
+              events: this.outputEvents(turn, text, reasoning, stepLimitReached), stats,
+            });
+            terminalEventId = result.eventId;
+            terminalCreatedAt = result.createdAt;
+          } finally {
+            this.writer.clearTurnWrites(turn.session.id, turn.turnId);
+          }
+        } else {
+          terminalEventId = this.store.transaction(() => {
+            this.persistOutput(turn, text, reasoning, stepLimitReached);
+            this.store.updateSessionStats(turn.session.id, stats);
+            terminalCreatedAt = new Date().toISOString();
+            return this.store.append(turn.session.id, 'system', 'turn_error',
+              { ...failure, createdAt: terminalCreatedAt }, undefined, terminalCreatedAt);
+          });
+        }
+        this.publish('turn_metrics', metrics);
+        this.publish('turn_error', failure, undefined, terminalEventId, terminalCreatedAt);
+        return false;
+      }
+    }
     const event = { ...metrics, finishReason, ...(turn.answerStart && { answerStart: turn.answerStart }), ...(stepLimitReached ? { stepLimitReached } : {}),
       ...(unfinishedTaskCount > 0 && { unfinishedTaskCount, awaitingWorkers: true as const }) };
     let terminalEventId: string | undefined;

@@ -60,6 +60,11 @@ import {
 import { BotBudgetController, type BotBudgetReservation } from '../bot-budget.ts';
 import type { SharedModelRouter, SharedModelLease } from '../shared-model-router.ts';
 import type { ExternalSessionCompletedTurn, ExternalSessionContinuity } from '../external-sessions.ts';
+import type { RuntimeDiagnosticsStore } from '../runtime-diagnostics.ts';
+import {
+  decisionLifecyclePhase, evaluateTurnSettlement, isSideEffectToolName, mergeOutcomeEvidence,
+  type HarnessTurnOutcomeEvidence,
+} from './turn-outcome.ts';
 
 const busy = () => new ApiError(40301, '请等待当前会话的轮次或压缩任务完成');
 const orchestrationInstructions = '可通过 creaone-orchestrator 查询可用引擎、并发派单、等待、读取或中止任务，并调用 read_session_history 回查当前会话。' +
@@ -185,6 +190,7 @@ export class SessionRouter {
   private readonly onBackgroundStop?: (id: string, masterRunning: boolean, turnId?: string) => void;
   private readonly botBudget: BotBudgetController;
   private readonly browserRoutes = new SessionBrowserRouteStore();
+  private readonly diagnostics?: RuntimeDiagnosticsStore;
   readonly gate: PermissionGate;
 
   constructor(options: {
@@ -200,7 +206,9 @@ export class SessionRouter {
     sharedModels?: SharedModelRouter;
     externalSessionContinuity?: ExternalSessionContinuity;
     botBudget?: BotBudgetController;
+    diagnostics?: RuntimeDiagnosticsStore;
   }) {
+    this.diagnostics = options.diagnostics;
     this.onSettled = options.onSettled;
     this.onBackgroundStop = options.onBackgroundStop;
     this.onCapabilitiesChanged = options.onCapabilitiesChanged;
@@ -1251,6 +1259,12 @@ export class SessionRouter {
           turnId, content: effectiveContent, attachedFiles, attachments: attachmentMetas,
           ...(input.skillIds?.length ? { skillIds: input.skillIds } : {}),
           ...(replyTo ? { replyTo } : {}),
+          // 记录轻量发送配置快照（不含密钥），供异常原地重试恢复模型、引擎与思考等级。
+          harnessId: target,
+          ...(modelId ? { modelId } : {}),
+          ...(providerId ? { providerId } : {}),
+          ...(effectiveReasoning ? { reasoning: effectiveReasoning } : {}),
+          scene: input.scene ?? session.scene,
         };
         onAccept(message);
         this.store.claimPendingHandoffSelections(id, target, selectedIds, turnId);
@@ -1264,7 +1278,13 @@ export class SessionRouter {
     };
     const commitUserMessageAsync = async () => {
       const message = { turnId, content: effectiveContent, attachedFiles, attachments: attachmentMetas,
-        ...(replyTo ? { replyTo } : {}) };
+        ...(replyTo ? { replyTo } : {}),
+        harnessId: target,
+        ...(modelId ? { modelId } : {}),
+        ...(providerId ? { providerId } : {}),
+        ...(effectiveReasoning ? { reasoning: effectiveReasoning } : {}),
+        scene: input.scene ?? session.scene,
+      };
       const userEventId = randomUUID();
       const createdAt = new Date().toISOString();
       const shouldSaveSelection = !(!external && same && (!input.harnessId || (!input.modelId && !input.providerId)));
@@ -1574,6 +1594,25 @@ export class SessionRouter {
     let fallbackEmitted = false;
     let textGap = false;
     let answerStart = 0;
+    let settled = false;
+    let lateEventsDropped = 0;
+    let toolCallCount = 0;
+    let toolResultCount = 0;
+    let sideEffectToolCount = 0;
+    let adapterOutcome: HarnessTurnOutcomeEvidence | undefined;
+    const dispatchedAtIso = new Date().toISOString();
+    let confirmedStartedAtIso: string | undefined;
+    let firstOutputAtIso: string | undefined;
+    let attempt = 1;
+    let autoRetried = false;
+    const hasUserTask = Boolean(request.input.content.trim() || (request.input.attachments?.length ?? 0) > 0 || (request.input.attachedFiles?.length ?? 0) > 0);
+    const engineVersion = this.registry.cachedInfo?.(adapter.id)?.version ?? undefined;
+    const isStaleCallback = () => settled || this.active.get(sessionId) !== active;
+    const dropLateIfStale = () => {
+      if (!isStaleCallback()) return false;
+      lateEventsDropped += 1;
+      return true;
+    };
     const taskProfile = classifyTaskProfile({
       scene: session.scene,
       userText: request.input.content,
@@ -1613,10 +1652,14 @@ export class SessionRouter {
     const emit = <K extends TurnSignal>(
       type: K, data: Omit<StreamEvents[K], 'sessionId' | 'turnId'>,
     ) => {
+      if (dropLateIfStale()) return;
       const tool = type === 'tool_call' || type === 'tool_result';
       let mcpMeta: ToolMcpMeta | undefined;
       if (type === 'tool_call') {
         const callData = data as Omit<StreamEvents['tool_call'], 'sessionId' | 'turnId'>;
+        toolCallCount += 1;
+        if (isSideEffectToolName(callData.toolName)) sideEffectToolCount += 1;
+        if (!firstOutputAtIso) firstOutputAtIso = new Date().toISOString();
         mcpMeta = resolveToolMcpMeta({
           toolName: callData.toolName,
           args: (callData.args && typeof callData.args === 'object' ? callData.args : undefined) as Record<string, unknown> | undefined,
@@ -1626,6 +1669,7 @@ export class SessionRouter {
         });
         if (mcpMeta) mcpByCallId.set(callData.callId, mcpMeta);
       } else if (type === 'tool_result') {
+        toolResultCount += 1;
         const resultData = data as Omit<StreamEvents['tool_result'], 'sessionId' | 'turnId'>;
         mcpMeta = resultData.mcp ?? mcpByCallId.get(resultData.callId);
       }
@@ -1635,6 +1679,7 @@ export class SessionRouter {
       };
       if (type === 'text_delta' && 'delta' in data) {
         const delta = String(data.delta ?? '');
+        if (!firstOutputAtIso && delta.trim()) firstOutputAtIso = new Date().toISOString();
         // 工具调用后模型重新开口时补一个空行：外部引擎的文本块不带前导换行，
         // 直接拼接会把多段说明粘成一句（内置引擎的 emitText 也是同样处理）。
         if (textGap && text && delta.trim()) answerStart = text.length;
@@ -1710,8 +1755,12 @@ export class SessionRouter {
     };
     const callbacks: HarnessTurnCallbacks = {
       emit,
-      startAnswer: () => { textGap = true; },
+      startAnswer: () => {
+        if (dropLateIfStale()) return;
+        textGap = true;
+      },
       usage: snapshot => {
+        if (dropLateIfStale()) return;
         if (started.modelId && snapshot.contextWindow !== undefined) {
           this.registry.rememberContextWindow(adapter.id, started.modelId, snapshot.contextWindow);
         }
@@ -1719,10 +1768,12 @@ export class SessionRouter {
         publishMetrics(true);
       },
       metric: event => {
+        if (dropLateIfStale()) return;
         meter.metric(event);
         publishMetrics(event.type === 'usage' || event.type === 'finish');
       },
       resumeFallback: () => {
+        if (dropLateIfStale()) return;
         meter.begin(turnPrompt({ ...request, handoffPrefix: request.resumeFallbackPrefix ?? request.handoffPrefix }), 0);
         fallbackNotice ??= {
           reason: 'resume_failed',
@@ -1730,12 +1781,14 @@ export class SessionRouter {
         };
       },
       bind: externalSessionId => {
+        if (dropLateIfStale()) return;
         externalId = externalSessionId;
         if (delivered) deliveredExternalId = externalSessionId;
       },
       delivered: () => {
-        if (delivered) return;
+        if (dropLateIfStale() || delivered) return;
         delivered = true;
+        confirmedStartedAtIso ??= new Date().toISOString();
         updateSteering(active.steer);
         deliveredExternalId ||= externalId || request.externalSessionId || '';
         // 确认请求真正送达外部引擎后，才把已准备的 Skill 正文标记为已送达并落库发布。
@@ -1765,7 +1818,12 @@ export class SessionRouter {
         publishMetrics(true);
       },
       sourceEvidence: evidence => {
+        if (dropLateIfStale()) return;
         sourceEvidence = evidence;
+      },
+      reportOutcome: evidence => {
+        if (dropLateIfStale()) return;
+        adapterOutcome = mergeOutcomeEvidence(adapterOutcome, evidence);
       },
       setSteer: updateSteering,
       approve: async (tool, toolSignal) => {
@@ -1790,7 +1848,7 @@ export class SessionRouter {
         return true;
       },
     };
-    let failure: Pick<StreamEvents['turn_error'], 'code' | 'message'> | undefined;
+    let failure: Omit<StreamEvents['turn_error'], 'sessionId' | 'turnId'> | undefined;
     let token: string | undefined;
     const startedEventId = this.appendEvent(sessionId, 'system', 'turn_started', started);
     this.publish('turn_started', started, undefined, startedEventId);
@@ -1855,45 +1913,211 @@ export class SessionRouter {
         }
       }
       const taskUsage = this.native.loop.usage;
+      let finalDecision: ReturnType<typeof evaluateTurnSettlement> | undefined;
       const run = async () => {
         meter.begin(turnPrompt(request), request.externalSessionId ? session.stats.lastContextTokens : 0);
         publishMetrics(true);
-        let modelLease: SharedModelLease | undefined;
-        try {
-          if (request.providerId) {
-            if (!this.sharedModels) throw new ApiError(50001, '共享模型路由尚未初始化');
-            // 用户消息落库到正式派发之间有异步准备：派发前再核对一次，期间改过地址、协议或连接版本就不发。
-            options.verifyRoute?.();
-            // 经过本机 Relay 的请求具有真实发出/首增量时间，优先作为该路径的精确来源；
-            // 未经过 Relay 的 Claude Code 等适配器则由各自原生事件补充。
-            const providerWaitStartedAt = performance.now();
-            modelLease = await this.sharedModels.issue(adapter.id, request.providerId, request.modelId, undefined,
-              event => {
-                meter.metric(event);
-                publishMetrics(event.type === 'usage' || event.type === 'finish');
-              });
-            meter.providerWait(performance.now() - providerWaitStartedAt);
-            request.modelRoute = modelLease;
+        const executeOnce = async () => {
+          let modelLease: SharedModelLease | undefined;
+          let adapterError: unknown;
+          try {
+            if (request.providerId) {
+              if (!this.sharedModels) throw new ApiError(50001, '共享模型路由尚未初始化');
+              // 用户消息落库到正式派发之间有异步准备：派发前再核对一次，期间改过地址、协议或连接版本就不发。
+              options.verifyRoute?.();
+              const providerWaitStartedAt = performance.now();
+              modelLease = await this.sharedModels.issue(adapter.id, request.providerId, request.modelId, undefined,
+                event => {
+                  meter.metric(event);
+                  publishMetrics(event.type === 'usage' || event.type === 'finish');
+                });
+              meter.providerWait(performance.now() - providerWaitStartedAt);
+              request.modelRoute = modelLease;
+            }
+            // 外部引擎收到引用上下文模板；本地事件与 UI 永远只保存纯净用户正文 + 结构化 replyTo。
+            const adapterRequest = request.replyContext
+              ? { ...request, input: { ...request.input, content: request.replyContext + request.input.content } }
+              : request;
+            meter.markSetup();
+            const completedSource = await adapter.run(adapterRequest, callbacks);
+            if (completedSource) sourceEvidence = completedSource;
+          } catch (error) {
+            adapterError = error;
+          } finally {
+            if (modelLease) this.sharedModels?.revoke(modelLease);
+            delete request.modelRoute;
+            // 任务用量仅计入引擎实际报告的数据，估计值只用于会话状态栏。
+            const usage = meter.reportedUsage();
+            if (usage.inputTokens !== undefined || usage.outputTokens !== undefined) taskUsage?.record(scope, 'external', usage);
           }
-          // 外部引擎收到引用上下文模板；本地事件与 UI 永远只保存纯净用户正文 + 结构化 replyTo。
-          const adapterRequest = request.replyContext
-            ? { ...request, input: { ...request.input, content: request.replyContext + request.input.content } }
-            : request;
-          meter.markSetup();
-          const completedSource = await adapter.run(adapterRequest, callbacks);
-          if (completedSource) sourceEvidence = completedSource;
-        } finally {
-          if (modelLease) this.sharedModels?.revoke(modelLease);
-          delete request.modelRoute;
-          // 任务用量仅计入引擎实际报告的数据，估计值只用于会话状态栏。
-          const usage = meter.reportedUsage();
-          if (usage.inputTokens !== undefined || usage.outputTokens !== undefined) taskUsage?.record(scope, 'external', usage);
+          const unfinishedCount = signal.aborted ? 0 : this.orchestrator?.unfinishedTaskCount(sessionId, scope.turnId) ?? 0;
+          const dispatchedTaskCount = this.store.agentTasks(sessionId).filter(task => task.parentTurnId === scope.turnId).length;
+          const decision = evaluateTurnSettlement({
+            hasUserTask,
+            cancelled: signal.aborted,
+            delivered,
+            effectiveTextLength: text.trim().length,
+            effectiveReasoningLength: reasoning.trim().length,
+            toolCallCount: Math.max(toolCallCount, dispatchedTaskCount),
+            toolResultCount: Math.max(toolResultCount, dispatchedTaskCount),
+            sideEffectToolCount,
+            activeBackgroundTaskCount: unfinishedCount,
+            adapterError,
+            adapterOutcome,
+          });
+          return { adapterError, decision, unfinishedCount };
+        };
+
+        let result = await executeOnce();
+        // 安全自动重试边界：仅在确认零执行、零副作用、零活跃后台任务、未取消且错误允许重试时，最多自动重试 1 次。
+        if (
+          attempt === 1 &&
+          !signal.aborted &&
+          result.decision.canAutoRetry &&
+          result.decision.confirmedZeroExecution &&
+          !result.decision.sideEffectsObserved &&
+          result.unfinishedCount === 0
+        ) {
+          this.diagnostics?.recordTurn({
+            sessionId,
+            turnId: scope.turnId,
+            attempt: 1,
+            harnessId: adapter.id,
+            engineVersion,
+            lifecyclePhase: decisionLifecyclePhase(result.decision),
+            dispatchedAt: dispatchedAtIso,
+            confirmedStartedAt: confirmedStartedAtIso,
+            firstOutputAt: firstOutputAtIso,
+            endedAt: new Date().toISOString(),
+            confirmedStarted: Boolean(delivered || adapterOutcome?.confirmedStarted),
+            effectiveTextLength: Math.max(text.trim().length, adapterOutcome?.effectiveTextLength ?? 0),
+            effectiveReasoningLength: Math.max(reasoning.trim().length, adapterOutcome?.effectiveReasoningLength ?? 0),
+            toolCallCount: Math.max(toolCallCount, adapterOutcome?.toolCallCount ?? 0),
+            toolResultCount: Math.max(toolResultCount, adapterOutcome?.toolResultCount ?? 0),
+            sideEffectToolCount: Math.max(sideEffectToolCount, adapterOutcome?.sideEffectToolCount ?? 0),
+            activeBackgroundTaskCount: result.unfinishedCount,
+            eventCounts: adapterOutcome?.eventCounts ?? {},
+            subtype: adapterOutcome?.subtype,
+            stopReason: adapterOutcome?.stopReason,
+            numTurns: adapterOutcome?.numTurns,
+            isError: adapterOutcome?.isError,
+            errorCategory: result.decision.errorCategory,
+            errorSummary: result.decision.errorMessage,
+            exitCode: adapterOutcome?.exitCode,
+            signal: adapterOutcome?.signal,
+            snapshotFilled: Boolean(adapterOutcome?.snapshotFilled),
+            resultFallbackUsed: Boolean(adapterOutcome?.resultFallbackUsed),
+            lateEventsDropped,
+            autoRetried: true,
+            settlementReason: result.decision.settlementReason,
+          });
+          attempt = 2;
+          autoRetried = true;
+          delivered = false;
+          deliveredExternalId = '';
+          sourceEvidence = undefined;
+          adapterOutcome = undefined;
+          toolCallCount = 0;
+          toolResultCount = 0;
+          sideEffectToolCount = 0;
+          text = '';
+          reasoning = '';
+          firstOutputAtIso = undefined;
+          result = await executeOnce();
         }
+        if (result.decision.lifecycle === 'failed' || result.decision.lifecycle === 'outcome_unknown') {
+          const baseCode = result.adapterError instanceof ApiError ? result.adapterError.code : 50001;
+          failure = {
+            code: baseCode,
+            message: result.decision.errorMessage ?? '引擎未成功完成本次请求，请检查状态后重试',
+            errorCategory: result.decision.errorCategory,
+            outcomeStatus: result.decision.lifecycle,
+            recoveryMode: result.decision.recoveryMode,
+            sideEffectsObserved: result.decision.sideEffectsObserved,
+            confirmedZeroExecution: result.decision.confirmedZeroExecution,
+            ...(autoRetried ? { autoRetried: true } : {}),
+          };
+        } else if (result.decision.lifecycle === 'cancelled' && result.adapterError && !signal.aborted) {
+          throw result.adapterError;
+        }
+        finalDecision = result.decision;
       };
       await (taskUsage ? taskUsage.track(scope, true, run) : run());
+      const settledDecision = finalDecision ?? evaluateTurnSettlement({
+        hasUserTask,
+        cancelled: signal.aborted,
+        delivered,
+        effectiveTextLength: text.trim().length,
+        effectiveReasoningLength: reasoning.trim().length,
+        toolCallCount,
+        toolResultCount,
+        sideEffectToolCount,
+        activeBackgroundTaskCount: signal.aborted ? 0 : this.orchestrator?.unfinishedTaskCount(sessionId, scope.turnId) ?? 0,
+        adapterOutcome,
+      });
+      const diagnostic = this.diagnostics?.recordTurn({
+        sessionId,
+        turnId: scope.turnId,
+        attempt,
+        harnessId: adapter.id,
+        engineVersion,
+        lifecyclePhase: decisionLifecyclePhase(settledDecision),
+        dispatchedAt: dispatchedAtIso,
+        confirmedStartedAt: confirmedStartedAtIso,
+        firstOutputAt: firstOutputAtIso,
+        endedAt: new Date().toISOString(),
+        confirmedStarted: Boolean(delivered || adapterOutcome?.confirmedStarted),
+        effectiveTextLength: Math.max(text.trim().length, adapterOutcome?.effectiveTextLength ?? 0),
+        effectiveReasoningLength: Math.max(reasoning.trim().length, adapterOutcome?.effectiveReasoningLength ?? 0),
+        toolCallCount: Math.max(toolCallCount, adapterOutcome?.toolCallCount ?? 0),
+        toolResultCount: Math.max(toolResultCount, adapterOutcome?.toolResultCount ?? 0),
+        sideEffectToolCount: Math.max(sideEffectToolCount, adapterOutcome?.sideEffectToolCount ?? 0),
+        activeBackgroundTaskCount: signal.aborted ? 0 : this.orchestrator?.unfinishedTaskCount(sessionId, scope.turnId) ?? 0,
+        eventCounts: adapterOutcome?.eventCounts ?? {},
+        subtype: adapterOutcome?.subtype,
+        stopReason: adapterOutcome?.stopReason,
+        numTurns: adapterOutcome?.numTurns,
+        isError: adapterOutcome?.isError,
+        errorCategory: settledDecision.errorCategory,
+        errorSummary: settledDecision.errorMessage,
+        exitCode: adapterOutcome?.exitCode,
+        signal: adapterOutcome?.signal,
+        snapshotFilled: Boolean(adapterOutcome?.snapshotFilled),
+        resultFallbackUsed: Boolean(adapterOutcome?.resultFallbackUsed),
+        lateEventsDropped,
+        autoRetried,
+        settlementReason: settledDecision.settlementReason,
+      });
+      if (failure && diagnostic) failure.diagnosticId = diagnostic.diagnosticId;
     } catch (error) {
-      if (!signal.aborted) failure = this.errorPayload(error);
+      if (!signal.aborted) {
+        const decision = evaluateTurnSettlement({
+          hasUserTask,
+          cancelled: false,
+          delivered,
+          effectiveTextLength: text.trim().length,
+          effectiveReasoningLength: reasoning.trim().length,
+          toolCallCount,
+          toolResultCount,
+          sideEffectToolCount,
+          activeBackgroundTaskCount: this.orchestrator?.unfinishedTaskCount(sessionId, scope.turnId) ?? 0,
+          adapterError: error,
+          adapterOutcome,
+        });
+        const payload = this.errorPayload(error);
+        failure = {
+          code: payload.code,
+          message: decision.errorMessage ?? payload.message,
+          errorCategory: decision.errorCategory,
+          outcomeStatus: decision.lifecycle === 'outcome_unknown' ? 'outcome_unknown' : 'failed',
+          recoveryMode: decision.recoveryMode,
+          sideEffectsObserved: decision.sideEffectsObserved,
+          confirmedZeroExecution: decision.confirmedZeroExecution,
+          ...(autoRetried ? { autoRetried: true } : {}),
+        };
+      }
     } finally {
+      settled = true;
       this.activeExternalMeters.delete(meterKey);
       if (token) this.orchestratorMcp?.revokeSessionToken(token);
       approvals.abort();

@@ -18,6 +18,7 @@ import { handleOrchestrationRoutes } from './routes/orchestration-routes.ts';
 import { handleSessionsRoutes } from './routes/sessions-routes.ts';
 import { handleProjectControlRoutes } from './routes/project-control-routes.ts';
 import { handleBotRoundtableRoutes } from './routes/bot-roundtable-routes.ts';
+import { RuntimeDiagnosticsStore } from './runtime-diagnostics.ts';
 export { parseByteRange };
 import { TaskResultTracker } from './activity-results.ts';
 import { DagWorkflowEngine } from './workflow-dag-engine.ts';
@@ -619,7 +620,7 @@ export async function startRuntime({
       if ((type === 'turn_completed' || type === 'turn_error') && 'sessionId' in data) {
         void desktop.settleTurn(data.sessionId, turnId);
       }
-      if (type === 'turn_started' && 'harnessId' in data && 'sessionId' in data) {
+      if (type === 'turn_started' && 'harnessId' in data && typeof data.harnessId === 'string' && 'sessionId' in data) {
         const { harnessId, sessionId } = data;
         const cwd = store.workspace(store.session(sessionId).workspaceId).rootPath ?? undefined;
         const preset = harnessId.startsWith('acp-') ? store.customAcpHarnesses()[harnessId]?.presetId : undefined;
@@ -781,8 +782,10 @@ export async function startRuntime({
   });
   const orchestratorMcp = new OrchestratorMcpServer(
     orchestrator, context => agent.isMasterActive(context), sessionHostTools);
+  const diagnostics = new RuntimeDiagnosticsStore({ dataDir: home });
   const agent: SessionRouter = new SessionRouter({
     store, writer, native, registry, checkpoints, snapshots, gate, publish: publishTurn, orchestrator, orchestratorMcp, attachments, titles,
+    diagnostics,
     fastshGuidance: context => sessionHostTools.fastshGuidance(context),
     desktopGuidance: ({ sessionId }) => desktop.promptGuidance(sessionId),
     releaseFastshSession: sessionId => mcp.releaseFastshSession(sessionId),
@@ -1308,6 +1311,7 @@ export async function startRuntime({
       store, writer, host, registry, externalSessions, orchestrator, pipeline, dag,
       shutdownSignal: shutdown.signal,
       acpAdapter,
+      diagnostics,
       isHarnessActive: harnessId => agent.isHarnessActive(harnessId),
     })) return;
 
@@ -1328,6 +1332,7 @@ export async function startRuntime({
       req, res, method, resource, id, action, count,
       store, writer, agent, browser, checkAppUpdate,
       fastsh,
+      diagnostics,
       onUpdateConfigChanged: feedChanged => {
         if (feedChanged) {
           updateFeedGeneration++;

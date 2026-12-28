@@ -14,7 +14,10 @@ import type {
   ExplicitReasoningLevel, ExternalSessionMessage, ExternalSessionSummary, UpdateHarnessConfigInput,
 } from '../../shared/contract.ts';
 import { normalizeExplicitReasoningLevels } from '../../shared/reasoning-capabilities.ts';
-import { ApiError, providerFailure } from '../../shared/errors.ts';
+import { ApiError, classifyTurnError, providerFailure } from '../../shared/errors.ts';
+import { redactSensitiveText } from '../../shared/redaction.ts';
+import { ClaudeStreamMerger } from './claude-stream-merger.ts';
+import { isSideEffectToolName } from './turn-outcome.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import {
   mergeNormalizedUsage, nonNegativeInt, normalizeRawUsage, type NormalizedUsageSnapshot, type RequestUsageRecord,
@@ -290,9 +293,38 @@ function createClaudeExternalSessions(reader: () => Promise<ClaudeSessionReader>
     },
   };
 }
-// 引擎返回的失败按统一分类给出原因（限流、鉴权、上下文超限等），无法归类时沿用兜底文案。
-const resultError = (detail?: unknown) => providerFailure(detail,
-  'Claude Code 未成功完成请求，请检查登录态或会话配置');
+// 引擎返回的失败按统一分类给出原因（限流、鉴权、上下文超限、进程/网络等），无法归类时沿用兜底文案。
+const resultError = (detail?: unknown, stderrTail = '') => {
+  const providerErr = providerFailure(detail ?? stderrTail,
+    'Claude Code 未成功完成请求，请检查登录态或会话配置');
+  if (providerErr.message !== 'Claude Code 未成功完成请求，请检查登录态或会话配置') {
+    return providerErr;
+  }
+  const errorText = [
+    detail && typeof detail === 'object' ? JSON.stringify(detail) : String(detail ?? ''),
+    stderrTail,
+  ].filter(Boolean).join('\n');
+  const classified = classifyTurnError(undefined, errorText, 'Claude Code 未成功完成请求，请检查登录态或会话配置');
+  if (classified.category !== 'unknown') {
+    return new ApiError(50001, classified.message);
+  }
+  return providerErr;
+};
+
+/** 收集有界 stderr 尾部（最多 8KB），绝不阻塞子进程输出或无限增长内存。 */
+function createStderrTail(maxBytes = 8192) {
+  let text = '';
+  return {
+    append(chunk: Buffer | string) {
+      text += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      if (text.length > maxBytes) text = text.slice(-maxBytes);
+    },
+    sanitized() {
+      const cleaned = redactSensitiveText(text).trim();
+      return cleaned.length > 512 ? cleaned.slice(-512) : cleaned;
+    },
+  };
+}
 
 async function approvalResponse(approve: () => boolean | Promise<boolean>, input: Record<string, unknown>) {
   try {
@@ -345,6 +377,8 @@ export function buildClaudeSdkOptions(
   executable: string,
   controller: AbortController,
   children: Set<ChildProcessWithoutNullStreams>,
+  onStderr?: (chunk: Buffer | string) => void,
+  onExit?: (code: number | null, signal: NodeJS.Signals | null) => void,
 ): Options {
   return {
     pathToClaudeCodeExecutable: executable, abortController: controller, permissionMode: 'default',
@@ -352,7 +386,9 @@ export function buildClaudeSdkOptions(
     spawnClaudeCodeProcess({ command, args, cwd, env }) {
       const child = spawnCliProcess(command, args, { cwd, env });
       children.add(child);
-      child.stderr.resume();
+      if (onStderr) child.stderr.on('data', onStderr);
+      else child.stderr.resume();
+      if (onExit) child.once('close', onExit);
       child.stdin.on('error', () => {});
       return child;
     },
@@ -372,8 +408,20 @@ async function* runSdk(executable: string, options: RunnerOptions) {
   options.signal.addEventListener('abort', abort, { once: true });
   const settings = permissionSettings(options);
   const children = new Set<ChildProcessWithoutNullStreams>();
+  const stderrTail = createStderrTail();
+  let exitCode: number | null = null;
+  let exitSignal: NodeJS.Signals | null = null;
   let session: ReturnType<typeof query> | undefined;
-  const baseOptions = buildClaudeSdkOptions(executable, controller, children);
+  const baseOptions = buildClaudeSdkOptions(
+    executable,
+    controller,
+    children,
+    chunk => stderrTail.append(chunk),
+    (code, sig) => {
+      exitCode = code;
+      exitSignal = sig;
+    },
+  );
   if (options.modelRoute) {
     const env = buildClaudeSharedModelEnvironment(options.modelRoute);
     baseOptions.env = env;
@@ -393,6 +441,17 @@ async function* runSdk(executable: string, options: RunnerOptions) {
         () => options.approve(name, input, context.toolUseID, context.signal, context.blockedPath), input),
     } });
     yield* session;
+  } catch (error) {
+    if (options.signal.aborted) throw error;
+    const detail = stderrTail.sanitized();
+    const exitHint = exitSignal ? `信号 ${exitSignal}` : exitCode !== null ? `退出码 ${exitCode}` : '';
+    if (detail || exitHint) {
+      throw resultError(
+        `${error instanceof Error ? error.message : String(error)}${exitHint ? `（${exitHint}）` : ''}`,
+        detail,
+      );
+    }
+    throw error;
   } finally {
     options.signal.removeEventListener('abort', abort);
     session?.close();
@@ -422,10 +481,17 @@ async function* runCli(executable: string, options: RunnerOptions) {
     const running = child = spawnCliProcess(executable, args, {
       cwd: options.cwd, ...(options.modelRoute ? { env: buildClaudeSharedModelEnvironment(options.modelRoute) } : {}),
     });
-    running.stderr.resume();
+    const stderrTail = createStderrTail();
+    running.stderr.on('data', chunk => stderrTail.append(chunk));
+    let exitCode: number | null = null;
+    let exitSignal: NodeJS.Signals | null = null;
     const exited = new Promise<number | null>((resolve, reject) => {
       running.once('error', reject);
-      running.once('close', resolve);
+      running.once('close', (code, sig) => {
+        exitCode = code;
+        exitSignal = sig;
+        resolve(code);
+      });
     });
     void exited.catch(() => {});
     running.stdin.on('error', () => {});
@@ -463,12 +529,16 @@ async function* runCli(executable: string, options: RunnerOptions) {
         }).catch(() => {});
       } else {
         yield event;
-        if (event.type === 'result') return;
+        if (event.type === 'result') {
+          return;
+        }
       }
     }
     await exited;
     options.signal.throwIfAborted();
-    throw resultError();
+    const stderrSummary = stderrTail.sanitized();
+    const exitHint = exitSignal ? `信号 ${exitSignal}` : exitCode !== null ? `退出码 ${exitCode}` : '连接意外断开';
+    throw resultError(`Claude Code 在返回终态前退出（${exitHint}）`, stderrSummary);
   } finally {
     options.signal.removeEventListener('abort', abort);
     if (child) await (stopped ?? stopCli(child));
@@ -585,9 +655,42 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     let succeeded = false;
     let delivered = false;
     let activeMessageId = '';
-    let streamedText = '';
-    let streamedReasoning = '';
     let messageSequence = 0;
+    const merger = new ClaudeStreamMerger();
+    const eventCounts: Record<string, number> = {};
+    let toolCallCount = 0;
+    let toolResultCount = 0;
+    let sideEffectToolCount = 0;
+    let resultSubtype: string | undefined;
+    let resultStopReason: string | undefined;
+    let resultNumTurns: number | undefined;
+    let resultIsError: boolean | undefined;
+    let exitCode: number | null | undefined;
+    let exitSignal: string | null | undefined;
+    let lastErrorSummary: string | undefined;
+    const recordEventCount = (key: string) => {
+      eventCounts[key] = (eventCounts[key] ?? 0) + 1;
+    };
+    const emitOutcome = () => {
+      callbacks.reportOutcome?.({
+        confirmedStarted: delivered,
+        eventCounts: { ...eventCounts },
+        effectiveTextLength: merger.effectiveTextLength,
+        effectiveReasoningLength: merger.effectiveReasoningLength,
+        toolCallCount,
+        toolResultCount,
+        sideEffectToolCount,
+        ...(resultSubtype !== undefined ? { subtype: resultSubtype } : {}),
+        ...(resultStopReason !== undefined ? { stopReason: resultStopReason } : {}),
+        ...(resultNumTurns !== undefined ? { numTurns: resultNumTurns } : {}),
+        ...(resultIsError !== undefined ? { isError: resultIsError } : {}),
+        ...(exitCode !== undefined ? { exitCode } : {}),
+        ...(exitSignal !== undefined ? { signal: exitSignal } : {}),
+        snapshotFilled: merger.snapshotFilled,
+        resultFallbackUsed: merger.resultFallbackUsed,
+        ...(lastErrorSummary ? { stderrSummary: lastErrorSummary } : {}),
+      });
+    };
     const messageUsageSnapshots = new Map<string, NormalizedUsageSnapshot>();
     const metricRequests = new Set<string>();
     const metricUsage = new Map<string, number>();
@@ -635,8 +738,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     ]]);
     const resetMessageState = (id = '') => {
       activeMessageId = id;
-      streamedText = '';
-      streamedReasoning = '';
+      if (!id) merger.endCurrentMessage();
     };
     const calls = new Map<string, { name: string; started: number }>();
     const worker = Boolean(request.worker) || (request.depth ?? 0) > 0;
@@ -688,20 +790,28 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     for await (const value of run) {
       request.signal.throwIfAborted();
       const event = object(value);
+      const eventType = string(event.type) || 'unknown';
       const externalId = string(event.session_id);
       if (externalId) pendingSessionId = externalId;
       const stream = object(event.event);
-      // system 帧或带 session_id 的错误终帧只能证明进程建立过连接。只有协议给出实际消费输入的
-      // 证据后才确认送达；否则 num_turns=0 的错误会错误消耗待交接内容并推进同步游标。
+      const streamType = string(stream.type);
+      const isSubagent = ClaudeStreamMerger.isSubagentEvent(event, stream);
+      recordEventCount(eventType === 'stream_event' && streamType ? `stream:${streamType}` : eventType);
+      // 严禁仅凭 system 帧、session_id 或空 success / num_turns=0 的 result 确认送达。
+      // 只有协议给出实际消费输入的证据后才确认送达并绑定会话，否则异常空终态不会推进同步游标。
+      const resultHasContent = event.type === 'result' && !event.is_error &&
+        typeof event.result === 'string' && event.result.trim().length > 0;
+      const resultHasTurns = event.type === 'result' && !event.is_error &&
+        typeof event.num_turns === 'number' && event.num_turns > 0 &&
+        (resultHasContent || toolCallCount > 0 || merger.effectiveTextLength > 0);
       const acceptanceEvidence =
         event.type === 'assistant' || event.type === 'user' ||
         (event.type === 'stream_event' && (
-          stream.type === 'message_start' || ['text_delta', 'thinking_delta'].includes(string(object(stream.delta).type))
+          stream.type === 'message_start' ||
+          stream.type === 'content_block_start' ||
+          ['text_delta', 'thinking_delta', 'input_json_delta'].includes(string(object(stream.delta).type))
         )) ||
-        (event.type === 'result' && (
-          (!event.is_error && event.subtype === 'success') ||
-          (typeof event.num_turns === 'number' && event.num_turns > 0)
-        ));
+        resultHasTurns;
       if (!delivered && acceptanceEvidence) {
         delivered = true;
         callbacks.delivered?.();
@@ -715,44 +825,55 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       if (event.type === 'stream_event') {
         if (stream.type === 'message_start') {
           const startMessage = object(stream.message);
-          const nextMessageId = string(startMessage.id) || `claude-msg-${++messageSequence}`;
-          if (activeMessageId && nextMessageId && activeMessageId !== nextMessageId) {
-            // 同一轮里开始下一请求仍未收到上一请求的 message_stop：有最终 assistant
-            // 用量才视为正常收尾，否则按重试前的失败请求归因。
-            finishMetric(activeMessageId, metricUsage.has(activeMessageId) ? 'complete' : 'error');
+          const nextMessageId = isSubagent
+            ? (string(startMessage.id) || `claude-sub-${++messageSequence}`)
+            : merger.startMessage(string(startMessage.id), false);
+          if (!isSubagent) {
+            if (activeMessageId && nextMessageId && activeMessageId !== nextMessageId) {
+              // 同一轮里开始下一请求仍未收到上一请求的 message_stop：有最终 assistant
+              // 用量才视为正常收尾，否则按重试前的失败请求归因。
+              finishMetric(activeMessageId, metricUsage.has(activeMessageId) ? 'complete' : 'error');
+            }
+            activeMessageId = nextMessageId;
           }
-          resetMessageState(nextMessageId);
           if (object(startMessage.usage) && Object.keys(object(startMessage.usage)).length) {
             reportMessageUsage(nextMessageId, startMessage.usage, false);
           }
+        } else if (stream.type === 'content_block_start') {
+          const contentBlock = object(stream.content_block);
+          merger.startBlock(stream.index, contentBlock.type, isSubagent);
         } else if (stream.type === 'message_delta') {
           const deltaUsage = object(stream.usage);
+          const deltaStopReason = string(object(stream.delta).stop_reason);
+          if (!isSubagent && deltaStopReason) resultStopReason = deltaStopReason;
           if (Object.keys(deltaUsage).length) {
-            const reqId = activeMessageId || `claude-msg-${++messageSequence}`;
-            activeMessageId = reqId;
+            const reqId = isSubagent
+              ? `claude-sub-${++messageSequence}`
+              : (activeMessageId || `claude-msg-${++messageSequence}`);
+            if (!isSubagent) activeMessageId = reqId;
             reportMessageUsage(reqId, deltaUsage, true);
           }
-        } else if (stream.type === 'message_stop') finishMetric(activeMessageId, 'complete');
-        else if (stream.type === 'error') finishMetric(activeMessageId, 'error');
+        } else if (stream.type === 'message_stop') {
+          if (!isSubagent) finishMetric(activeMessageId, 'complete');
+        } else if (stream.type === 'error') {
+          if (!isSubagent) finishMetric(activeMessageId, 'error');
+        }
         const delta = object(stream.delta);
-        if (delta.type === 'text_delta' && string(delta.text)) {
-          const text = string(delta.text);
-          streamedText += text;
-          observeMetric(activeMessageId, text);
-          callbacks.emit('text_delta', { delta: text });
-        } else if (delta.type === 'thinking_delta' && string(delta.thinking)) {
-          const thinking = string(delta.thinking);
-          streamedReasoning += thinking;
-          observeMetric(activeMessageId, thinking);
-          callbacks.emit('reasoning_delta', { delta: thinking });
-        } else if (delta.type === 'input_json_delta' && string(delta.partial_json)) {
-          // 工具参数也是模型有效输出；只进入性能计量，不伪装成正文事件。
-          observeMetric(activeMessageId, string(delta.partial_json));
+        if (!isSubagent) {
+          const merged = merger.applyStreamDelta(stream, false);
+          if (merged) {
+            activeMessageId = merged.messageId;
+            observeMetric(activeMessageId, merged.delta);
+            callbacks.emit(merged.kind, { delta: merged.delta });
+          } else if (delta.type === 'input_json_delta' && string(delta.partial_json)) {
+            // 工具参数也是模型有效输出；只进入性能计量，不伪装成正文事件。
+            observeMetric(activeMessageId, string(delta.partial_json));
+          }
         }
       }
       const message = object(event.message);
       const content = message.content;
-      if (event.type === 'assistant' && !event.parent_tool_use_id && Array.isArray(content) &&
+      if (event.type === 'assistant' && !isSubagent && Array.isArray(content) &&
           externalTextBlocks(content).trim()) {
         const messageId = string(event.uuid) || string(message.uuid);
         if (messageId) {
@@ -802,50 +923,64 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
           }
         } else if (Object.keys(usage).length) {
           const metricId = string(message.id) || activeMessageId || `claude-msg-${++messageSequence}`;
-          if (!activeMessageId) activeMessageId = metricId;
+          if (!isSubagent && !activeMessageId) activeMessageId = metricId;
           reportMessageUsage(metricId, usage, true);
         }
       }
       if ((event.type === 'assistant' || event.type === 'user') && Array.isArray(content)) {
-        if (event.type === 'assistant') {
+        if (event.type === 'assistant' && !isSubagent) {
           const messageId = string(message.id);
-          if (messageId && activeMessageId && messageId !== activeMessageId) resetMessageState(messageId);
-          else if (messageId && !activeMessageId) activeMessageId = messageId;
+          if (messageId) activeMessageId = messageId;
+          // 按消息 ID + 内容块索引归并完整快照，补齐缺失的流式内容且不重复输出。
+          const filled = merger.applyAssistantSnapshot(event, content);
+          for (const item of filled) {
+            callbacks.emit(item.kind, { delta: item.delta });
+          }
         }
         for (const value of content) {
           const block = object(value);
-          // 仅在流式帧未输出过该段正文或思考内容时兜底补发，避免块下标不一致导致重复输出。
-          if (event.type === 'assistant') {
-            const blockText = block.type === 'text' ? string(block.text) : '';
-            if (blockText && !streamedText.includes(blockText)) {
-              streamedText += blockText;
-              callbacks.emit('text_delta', { delta: blockText });
-            }
-            const blockThinking = block.type === 'thinking' ? string(block.thinking) : '';
-            if (blockThinking && !streamedReasoning.includes(blockThinking)) {
-              streamedReasoning += blockThinking;
-              callbacks.emit('reasoning_delta', { delta: blockThinking });
-            }
-          }
           if (block.type === 'tool_use' && string(block.id) && !calls.has(string(block.id))) {
             const callId = string(block.id);
             const toolName = string(block.name);
             calls.set(callId, { name: toolName, started: Date.now() });
+            if (!isSubagent) {
+              toolCallCount += 1;
+              if (isSideEffectToolName(toolName)) sideEffectToolCount += 1;
+            }
             callbacks.emit('tool_call', { callId, toolName, args: object(block.input), riskLevel: 'L2' });
           }
           if (block.type === 'tool_result') {
             const callId = string(block.tool_use_id);
             const call = calls.get(callId);
             const ok = block.is_error !== true;
+            if (!isSubagent) toolResultCount += 1;
             callbacks.emit('tool_result', { callId, toolName: call?.name ?? 'Claude Code', ok,
               summary: ok ? '工具执行完成' : '工具执行未完成', output: block.content, durationMs: call ? Date.now() - call.started : 0 });
           }
         }
-        // 工具结果回传后即开启下一轮助手回复，重置已流式文本缓冲。
-        if (event.type === 'user') resetMessageState();
+        // 工具结果回传后即开启下一轮助手回复，关闭当前消息指针。
+        if (event.type === 'user' && !isSubagent) resetMessageState();
       }
       if (event.type === 'result') {
-        if (event.is_error || event.subtype !== 'success') throw resultError(event);
+        resultSubtype = string(event.subtype) || undefined;
+        resultStopReason = string(event.stop_reason) || resultStopReason;
+        resultNumTurns = typeof event.num_turns === 'number' ? event.num_turns : undefined;
+        resultIsError = event.is_error === true;
+        if (resultIsError || resultSubtype !== 'success') {
+          lastErrorSummary = redactSensitiveText(
+            typeof event.result === 'string' && event.result.trim()
+              ? event.result
+              : JSON.stringify(event.errors ?? event.subtype ?? 'result_error'),
+          ).slice(0, 300);
+          emitOutcome();
+          throw resultError(event);
+        }
+        // 成功终态 result 仅在没有完整正文时补充发射，绝不覆盖已知完整正文。
+        const fallback = merger.applyResult(event);
+        if (fallback) {
+          callbacks.emit(fallback.kind, { delta: fallback.delta });
+        }
+        emitOutcome();
         succeeded = true;
         // Claude 的 result 已经是本轮协议终态。后台任务或常驻开发服务可能让底层流继续持有
         // 句柄；若继续等迭代器自然结束，回合会永久显示“正在生成回复”且耗时持续增长。
@@ -853,6 +988,10 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
         break;
       }
     }
+    } catch (error) {
+      if (error instanceof Error) lastErrorSummary ??= redactSensitiveText(error.message).slice(0, 300);
+      emitOutcome();
+      throw error;
     } finally {
       const outcome = request.signal.aborted ? 'cancelled' : succeeded ? 'complete' : 'error';
       if (!request.modelRoute) {
@@ -862,7 +1001,11 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       }
     }
     request.signal.throwIfAborted();
-    if (!succeeded) throw resultError();
+    if (!succeeded) {
+      emitOutcome();
+      throw resultError('Claude Code 未返回终态 result 即结束');
+    }
+    emitOutcome();
     return {
       externalSessionId: sessionId || pendingSessionId || request.externalSessionId || '',
       ...(sourceMessages.size ? { messages: [...sourceMessages.values()] } : {}),

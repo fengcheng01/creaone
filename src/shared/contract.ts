@@ -824,6 +824,107 @@ export interface HarnessInfo {
   envKeys?: string[];
 }
 
+/** 任务执行生命周期阶段，供服务端裁决、前端展示与脱敏诊断共用。 */
+export type TurnLifecyclePhase =
+  | 'queued'
+  | 'dispatched'
+  | 'confirmed_started'
+  | 'running'
+  | 'waiting_approval'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'outcome_unknown';
+
+/** 轮次异常的统一分类，用于可操作提示、重试边界与历史归类。 */
+export type TurnErrorCategory =
+  | 'auth'
+  | 'quota'
+  | 'network'
+  | 'model'
+  | 'api'
+  | 'process'
+  | 'empty_result'
+  | 'outcome_unknown'
+  | 'context_overflow'
+  | 'unknown';
+
+/** 异常轮次的恢复建议：原地重试原消息、先核对/续接会话，或先修复配置。 */
+export type TurnRecoveryMode = 'retry_original' | 'resume_or_inspect' | 'fix_config';
+
+/** 单轮脱敏结构化诊断记录（绝不含密钥、用户正文、文件内容或工具敏感参数）。 */
+export interface TurnDiagnosticRecord {
+  diagnosticId: string;
+  recordedAt: string;
+  sessionId: string;
+  turnId: string;
+  attempt: number;
+  harnessId: HarnessId;
+  engineVersion?: string;
+  lifecyclePhase: TurnLifecyclePhase;
+  queuedAt?: string;
+  dispatchedAt?: string;
+  confirmedStartedAt?: string;
+  firstOutputAt?: string;
+  endedAt?: string;
+  durationMs?: number;
+  confirmedStarted: boolean;
+  effectiveTextLength: number;
+  effectiveReasoningLength: number;
+  toolCallCount: number;
+  toolResultCount: number;
+  sideEffectToolCount: number;
+  activeBackgroundTaskCount: number;
+  eventCounts: Record<string, number>;
+  subtype?: string;
+  stopReason?: string;
+  numTurns?: number;
+  isError?: boolean;
+  errorCategory?: TurnErrorCategory;
+  errorSummary?: string;
+  exitCode?: number | null;
+  signal?: string | null;
+  snapshotFilled: boolean;
+  resultFallbackUsed: boolean;
+  lateEventsDropped: number;
+  autoRetried: boolean;
+  settlementReason: string;
+}
+
+/** 引擎更新/安装脱敏结构化诊断记录。 */
+export interface HarnessUpdateDiagnosticRecord {
+  diagnosticId: string;
+  recordedAt: string;
+  harnessId: HarnessId;
+  action: 'install' | 'upgrade';
+  channel: 'npm' | 'brew' | 'winget' | 'native' | 'unknown';
+  detectedPath?: string;
+  realPath?: string;
+  npmPrefix?: string;
+  conflictPaths?: string[];
+  fromVersion?: string | null;
+  targetVersion?: string | null;
+  actualVersion?: string | null;
+  binaryValid?: boolean;
+  binaryFormat?: string;
+  postinstallRan?: boolean;
+  rolledBack?: boolean;
+  succeeded: boolean;
+  failureStage?: string;
+  errorSummary?: string;
+}
+
+/** 导出的脱敏运行时诊断报告。 */
+export interface RuntimeDiagnosticsReport {
+  generatedAt: string;
+  appVersion: string;
+  platform: string;
+  arch: string;
+  retentionDays: number;
+  turns: TurnDiagnosticRecord[];
+  harnessUpdates: HarnessUpdateDiagnosticRecord[];
+}
+
 /** 检查只读取版本，升级需单独点击，执行渠道由运行时决定。 */
 export interface HarnessUpgradeInfo {
   id: HarnessId;
@@ -836,6 +937,10 @@ export interface HarnessUpgradeInfo {
   status: 'latest' | 'update-available' | 'unknown' | 'manual' | 'missing';
   canUpgrade: boolean;
   note?: string;
+  /** 识别到的实际安装渠道。 */
+  channel?: 'npm' | 'brew' | 'winget' | 'native' | 'unknown';
+  /** 检测到的多份冲突安装入口（去重后的不同实体）。 */
+  conflictPaths?: string[];
 }
 
 /** Magpie 路由模型条目（接口组 14） */
@@ -3819,6 +3924,12 @@ export interface StreamEvents {
   user_message: Turn & {
     content: string; attachedFiles: string[]; attachments: AttachmentMeta[]; skillIds?: string[];
     replyTo?: MessageReplyReference;
+    /** 发起该消息时的执行配置快照（不含密钥），供异常原地重试恢复使用。 */
+    harnessId?: HarnessId;
+    modelId?: string;
+    providerId?: string;
+    reasoning?: ReasoningLevel;
+    scene?: Scene;
   };
   turn_instruction: Turn & { id: string; content: string };
   turn_started: Turn & { scene: Scene; modelId: string; harnessId: HarnessId };
@@ -3879,6 +3990,13 @@ export interface StreamEvents {
     /** 服务端实际结束时间。实时推送与断线重放复用同一值，旧事件可能缺失。 */
     createdAt?: string;
     code: number; message: string; recoverable?: boolean;
+    errorCategory?: TurnErrorCategory;
+    outcomeStatus?: 'failed' | 'outcome_unknown';
+    recoveryMode?: TurnRecoveryMode;
+    sideEffectsObserved?: boolean;
+    confirmedZeroExecution?: boolean;
+    autoRetried?: boolean;
+    diagnosticId?: string;
   };
   /** 轮次能力或未决操作发生变化；只带标识、状态与版本，界面按版本重新查询，不携带正文。 */
   turn_input_capabilities_changed: { sessionId: string; turnId?: string; revision: number };
