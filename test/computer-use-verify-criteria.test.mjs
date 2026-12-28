@@ -65,6 +65,29 @@ test('受限 partial 保留必须明确标记 partial 与原因，不能冒充�
     ok: true, completeness: 'partial', truncatedReason: '', rowsTotal: 5, rows: rows5,
   }, 5);
   assert.equal(missingReason.ok, false);
+
+  // F06 反例 1：真机 1 页 1 行 complete 不得对 15 行预期判为通过
+  const singleRowComplete = evaluateTableReadComplete({
+    ok: true, completeness: 'complete', endReached: true, pagesRead: 1, rowsTotal: 1, approvals: 1, screenshots: 0,
+    rows: [['001', '1.10', '条目1']],
+  }, {
+    rowsTotal: 15,
+    expectedTotal: 15,
+    requirePagination: true,
+    approvals: 1,
+    screenshots: 0,
+    primaryKeyCol: 0,
+    primaryKeys: Array.from({ length: 15 }, (_, idx) => String(idx + 1).padStart(3, '0')),
+    rowIds: Array.from({ length: 15 }, (_, idx) => `row-${idx + 1}`),
+  });
+  assert.equal(singleRowComplete.ok, false);
+
+  // F06 反例 2：rows 为空但虚报 rowsTotal=15 的 partial 不得判为保留通过
+  const emptyRowsPartial = evaluateTableReadPartialPreserved({
+    ok: true, completeness: 'partial', truncatedReason: 'pagination_unavailable', rowsTotal: 15, rows: [],
+    approvals: 1, screenshots: 0,
+  }, 5, { primaryKeyCol: 0, approvals: 1, screenshots: 0 });
+  assert.equal(emptyRowsPartial.ok, false);
 });
 
 test('外部探测区分仅列举窗口与实际读取字段；对照任务强制要求 turn.completed', () => {

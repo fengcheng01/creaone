@@ -9,6 +9,7 @@ import {
   isTaskDetailActionable,
   memoryBudgetPercent,
   pickLiveTaskDetail,
+  reconcileCriterionResolutions,
   resolveBotSelection,
   resolveTaskSelection,
   scheduleCatchUpPolicy,
@@ -247,4 +248,33 @@ test("R09 前后端在间隔计划仅改文案时保持原定锚点，改周期�
   }, at0955);
   assert.equal(frontChanged.preserved, false);
   assert.equal(frontChanged.nextDueAt, backChanged);
+});
+
+test("F01 reconcileCriterionResolutions 在条件改写、删除或状态变化时失效旧草稿", () => {
+  const criteria = [
+    { id: "c1", text: "新条件文本", status: "unverified" },
+    { id: "c2", text: "保持不变", status: "unverified" },
+    { id: "c3", text: "已验证条件", status: "verified" },
+  ];
+  const draft = {
+    c1: { status: "verified", evidence: "旧证据", reason: "", operator: "", criterionText: "旧条件文本" },
+    c2: { status: "waived", evidence: "", reason: "原因", operator: "张三", criterionText: "保持不变" },
+    c3: { status: "verified", evidence: "e3", reason: "", operator: "", criterionText: "已验证条件" },
+    c4: { status: "verified", evidence: "已删除项", reason: "", operator: "", criterionText: "已删除" },
+  };
+  const { next, invalidatedIds } = reconcileCriterionResolutions(criteria, draft);
+  assert.deepEqual(invalidatedIds.sort(), ["c1", "c3", "c4"]);
+  assert.deepEqual(Object.keys(next), ["c2"]);
+  assert.equal(next.c2, draft.c2);
+
+  // 无变更时保持原引用
+  const stable = reconcileCriterionResolutions([{ id: "c2", text: "保持不变", status: "unverified" }], { c2: draft.c2 });
+  assert.equal(stable.invalidatedIds.length, 0);
+});
+
+test("F04 resolveTaskSelection 在显式 focusedId 不在首屏时绝不回退到首项", () => {
+  assert.equal(resolveTaskSelection("task-a", ["task-a", "task-b"], { focusedId: "task-z" }), "task-z");
+  assert.equal(resolveTaskSelection(null, ["task-a", "task-b"], { focusedId: "task-z" }), "task-z");
+  assert.equal(resolveTaskSelection("task-z", ["task-a", "task-b"], { focusedId: "task-z" }), "task-z");
+  assert.equal(resolveTaskSelection("task-a", ["task-a", "task-b"], { focusedId: "   " }), "task-a");
 });

@@ -129,17 +129,51 @@ export function resolveBotSelection(
   return bots[0]?.id ?? null;
 }
 
-/** 列表刷新后确定任务卡选中项：归档/过滤掉当前项时清空或回退首项，分页追加时保留原选中。 */
+/** 列表刷新后确定任务卡选中项：归档/过滤掉当前项时清空或回退首项，分页追加时保留原选中；显式聚焦目标时绝不回退到首屏第一项。 */
 export function resolveTaskSelection(
   previousId: string | null,
   ids: string[],
   options: { append?: boolean; focusedId?: string | null } = {},
 ): string | null {
-  const wanted = options.focusedId ?? previousId;
-  if (wanted && ids.includes(wanted)) return wanted;
+  const focused = typeof options.focusedId === "string" && options.focusedId.trim()
+    ? options.focusedId
+    : null;
+  if (focused) return focused;
   if (options.append && previousId) return previousId;
   if (previousId && ids.includes(previousId)) return previousId;
   return ids[0] ?? null;
+}
+
+/** 待提交验收草稿：绑定写入时的条件正文，防止条件改写或删除后把旧证据提交给新条件。 */
+export type CriterionResolutionEntry = {
+  status: "verified" | "waived";
+  evidence: string;
+  reason: string;
+  operator: string;
+  criterionText: string;
+};
+
+/** 校准任务验收草稿：仅保留仍存在、仍未验证且正文未改变的条目。 */
+export function reconcileCriterionResolutions(
+  criteria: readonly Pick<ProjectTask["acceptanceCriteria"][number], "id" | "text" | "status">[],
+  draft: Readonly<Record<string, CriterionResolutionEntry>> | undefined,
+): { next: Record<string, CriterionResolutionEntry>; invalidatedIds: string[] } {
+  if (!draft) return { next: {}, invalidatedIds: [] };
+  const byId = new Map(criteria.map(item => [item.id, item] as const));
+  const next: Record<string, CriterionResolutionEntry> = {};
+  const invalidatedIds: string[] = [];
+  for (const [id, entry] of Object.entries(draft)) {
+    const criterion = byId.get(id);
+    if (!criterion || criterion.status !== "unverified" || criterion.text !== entry.criterionText) {
+      invalidatedIds.push(id);
+      continue;
+    }
+    next[id] = entry;
+  }
+  return {
+    next: invalidatedIds.length === 0 ? (draft as Record<string, CriterionResolutionEntry>) : next,
+    invalidatedIds,
+  };
 }
 
 /**

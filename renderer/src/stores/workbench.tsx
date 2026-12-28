@@ -173,6 +173,7 @@ import {
 import {
   COMPOSER_ATTACHMENTS_STORAGE_KEY,
   NEW_SESSION_DRAFT_KEY,
+  applyUnavailableAttachments,
   draftKeyForSession,
   partitionRestoredAttachments,
   selectRetainedDraftKeys,
@@ -749,8 +750,19 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     composerTextStore.setRetainedKeysResolver((textUpdatedAt) =>
       selectRetainedDraftKeys(textUpdatedAt, getAttachmentUpdatedAt()),
     );
+    // F05：正文防抖落盘或关窗/切后台 flush 时，用同一份 retainedKeys 同步刷新附件持久化（不再调 flush 防止递归）。
+    composerTextStore.setAfterPersistListener((retainedKeys) => {
+      const attUpdatedAt = getAttachmentUpdatedAt();
+      const activeKey = draftKeyForSession(activeSessionIdRef.current);
+      saveAttachmentDrafts(attachmentDraftsRef.current, {
+        retainedKeys,
+        updatedAtByKey: attUpdatedAt,
+        priorityKeys: activeKey === NEW_SESSION_DRAFT_KEY ? [NEW_SESSION_DRAFT_KEY] : [activeKey, NEW_SESSION_DRAFT_KEY],
+      });
+    });
     return () => {
       composerTextStore.setRetainedKeysResolver(null);
+      composerTextStore.setAfterPersistListener(null);
     };
   }, []);
 
@@ -3271,6 +3283,47 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [activeSession?.activeHarness, draftHarnessId]
   );
 
+  // F05：联网且当前会话存在就绪草稿附件时，按会话与附件签名去重向服务端核验真实可读性，失效项标为 failed。
+  const checkedAttachmentSignaturesRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (runtimeStatus !== "online" || !activeSessionId) return;
+    const readyList = (attachmentDraftsRef.current[activeSessionId] ?? EMPTY_ATTACHMENTS)
+      .filter((att) => att.status === "ready");
+    if (readyList.length === 0) return;
+    const inputs = draftsToAttachmentInputs(readyList);
+    if (inputs.length === 0) return;
+    const signature = `${activeSessionId}|${activeHarness}|${inputs.map((item) =>
+      "path" in item ? `p:${item.path}` : `${item.kind}:${item.id}`
+    ).sort().join(",")}`;
+    if (checkedAttachmentSignaturesRef.current.has(signature)) return;
+    checkedAttachmentSignaturesRef.current.add(signature);
+    let cancelled = false;
+    void apiClient.checkAttachments(activeSessionId, inputs, activeHarness).then((checked) => {
+      if (cancelled || !checked?.unavailable?.length) return;
+      let missingNames: string[] = [];
+      commitAttachmentDrafts((prev) => {
+        const current = prev[activeSessionId];
+        if (!current || current.length === 0) return prev;
+        const applied = applyUnavailableAttachments(current, checked.unavailable);
+        if (applied.next === current) return prev;
+        missingNames = applied.missingNames;
+        return { ...prev, [activeSessionId]: applied.next };
+      });
+      if (missingNames.length > 0) {
+        pushToast(
+          `部分草稿附件文件已移走或不可读，已标记失败：${[...new Set(missingNames)].slice(0, 3).join("、")}`,
+          "error",
+        );
+      }
+    }).catch(() => {
+      // 单次在线检查网络抖动时不破坏本地草稿，允许后续切换或重连重试
+      checkedAttachmentSignaturesRef.current.delete(signature);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [runtimeStatus, activeSessionId, activeHarness, attachmentDrafts, commitAttachmentDrafts, pushToast]);
+
   const activeHarnessInfo = useMemo<HarnessInfo>(
     () =>
       harnesses.find((h) => h.id === activeHarness) ??
@@ -4420,15 +4473,20 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   /** 执行单个草稿附件的压缩、校验与 HTTP 上传（全程绑定捕获的 draftKey，切会话不串扰） */
   const uploadDraftFile = useCallback(
-    async (localId: string, rawFile: File, isImage: boolean, initialDraftKey: string) => {
+    async (
+      localId: string,
+      rawFile: File,
+      isImage: boolean,
+      initialDraftKey: string
+    ): Promise<{ ok: boolean; attachmentId?: string; draftKey: string }> => {
       let draftKey = initialDraftKey;
       const hasDraftInKey = (key: string) =>
         (attachmentDraftsRef.current[key] ?? EMPTY_ATTACHMENTS).some((item) => item.id === localId);
 
       try {
-        if (!pendingAttachmentFilesRef.current.has(localId)) return;
+        if (!pendingAttachmentFilesRef.current.has(localId)) return { ok: false, draftKey };
         const prepared = isImage ? await normalizeImageFile(rawFile) : rawFile;
-        if (!pendingAttachmentFilesRef.current.has(localId)) return;
+        if (!pendingAttachmentFilesRef.current.has(localId)) return { ok: false, draftKey };
         const sizeCheck = validateAttachmentSize(prepared, isImage);
         if (!sizeCheck.ok) {
           const errMsg = sizeCheck.error ?? "附件体积超出上限";
@@ -4438,7 +4496,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             error: errMsg
           });
           pushToast(errMsg, "error");
-          return;
+          return { ok: false, draftKey };
         }
 
         let targetSessionId: string | null =
@@ -4453,7 +4511,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           const errMsg = "无法创建会话以暂存附件，请检查 Runtime 连接";
           updateAttachmentForKey(draftKey, localId, { status: "failed", error: errMsg });
           pushToast(errMsg, "error");
-          return;
+          return { ok: false, draftKey };
         }
 
         const fileName = inferAttachmentName(prepared);
@@ -4461,7 +4519,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
         // 上传前确认草稿未被用户移除
         if (!hasDraftInKey(draftKey)) {
-          return;
+          return { ok: false, draftKey };
         }
 
         const meta = await apiClient.uploadAttachment(targetSessionId, {
@@ -4473,7 +4531,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
         // 上传返回后再次确认草稿未被移除
         if (!hasDraftInKey(draftKey)) {
-          return;
+          return { ok: false, draftKey };
         }
 
         pendingAttachmentFilesRef.current.delete(localId);
@@ -4489,12 +4547,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           status: "ready",
           error: undefined
         });
+        return { ok: true, attachmentId: meta.id, draftKey };
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : "附件上传失败";
         if (hasDraftInKey(draftKey)) {
           updateAttachmentForKey(draftKey, localId, { status: "failed", error: errMsg });
         }
         pushToast(errMsg, "error");
+        return { ok: false, draftKey };
       }
     },
     [ensureSessionForAttachment, pushToast, updateAttachmentForKey]
@@ -4520,26 +4580,37 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   /** 采集文件列表（粘贴 / 拖拽 / 选择）：工作区内文档走相对路径零拷贝，图片与外部文件并发上传（最多 3 并发） */
   const enqueueAttachmentFiles = useCallback(
-    async (files: File[]) => {
-      if (files.length === 0) return;
-
+    async (files: File[]): Promise<import("./workbenchTypes").EnqueueAttachmentFilesResult> => {
       const capturedDraftKey = draftKeyForSession(activeSessionIdRef.current);
+      if (files.length === 0) {
+        return { draftKey: capturedDraftKey, readyIds: [], failedCount: 0, rejectedByLimit: 0, ok: false };
+      }
+
       const existingDrafts = attachmentDraftsRef.current[capturedDraftKey] ?? EMPTY_ATTACHMENTS;
       const currentCount = existingDrafts.length;
       const remaining = MAX_ATTACHMENTS_PER_MESSAGE - currentCount;
       if (remaining <= 0) {
         pushToast(`最多 ${MAX_ATTACHMENTS_PER_MESSAGE} 个附件`, "error");
-        return;
+        return {
+          draftKey: capturedDraftKey,
+          readyIds: [],
+          failedCount: 0,
+          rejectedByLimit: files.length,
+          ok: false,
+        };
       }
 
       let accepted = files;
+      let rejectedByLimit = 0;
       if (files.length > remaining) {
         accepted = files.slice(0, remaining);
+        rejectedByLimit = files.length - remaining;
         pushToast(`最多 ${MAX_ATTACHMENTS_PER_MESSAGE} 个附件`, "error");
       }
 
       const workspaceRoot = activeWorkspace?.rootPath ?? null;
       const draftsToAdd: DraftAttachment[] = [];
+      const directReadyIds: string[] = [];
       const uploadTasks: Array<{ localId: string; file: File; isImage: boolean }> = [];
 
       for (const file of accepted) {
@@ -4563,12 +4634,13 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           const relative = resolveWorkspaceRelative(absPath, workspaceRoot);
           if (relative) {
             const latestExisting = attachmentDraftsRef.current[capturedDraftKey] ?? EMPTY_ATTACHMENTS;
-            const existsInDrafts =
-              latestExisting.some((a) => a.kind === "file" && a.path === relative) ||
-              draftsToAdd.some((a) => a.kind === "file" && a.path === relative);
-            if (!existsInDrafts) {
+            const existingMatch =
+              latestExisting.find((a) => a.kind === "file" && a.path === relative) ??
+              draftsToAdd.find((a) => a.kind === "file" && a.path === relative);
+            if (!existingMatch) {
+              const localId = createLocalAttachmentId("wsfile");
               draftsToAdd.push({
-                id: createLocalAttachmentId("wsfile"),
+                id: localId,
                 kind: "file",
                 name: relative,
                 path: relative,
@@ -4576,6 +4648,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 size: file.size || 0,
                 status: "ready"
               });
+              directReadyIds.push(localId);
+            } else if (existingMatch.status === "ready") {
+              directReadyIds.push(existingMatch.id);
             }
             continue;
           }
@@ -4599,6 +4674,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         addAttachmentsForKey(capturedDraftKey, draftsToAdd);
       }
 
+      let finalDraftKey = capturedDraftKey;
+      let failedCount = 0;
+      const candidateReadyIds = [...directReadyIds];
+
       if (uploadTasks.length > 0) {
         const maxConcurrency = 3;
         let cursor = 0;
@@ -4608,12 +4687,33 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             while (cursor < uploadTasks.length) {
               const task = uploadTasks[cursor];
               cursor += 1;
-              await uploadDraftFile(task.localId, task.file, task.isImage, capturedDraftKey);
+              const outcome = await uploadDraftFile(task.localId, task.file, task.isImage, capturedDraftKey);
+              finalDraftKey = outcome.draftKey;
+              if (outcome.ok && outcome.attachmentId) {
+                candidateReadyIds.push(outcome.attachmentId);
+              } else {
+                failedCount += 1;
+              }
             }
           }
         );
         await Promise.all(workers);
       }
+
+      // 核实最终草稿键上确实处于 ready 状态的附件 ID，避免上传期间被用户移除仍被判定为成功。
+      const finalDrafts = attachmentDraftsRef.current[finalDraftKey] ?? EMPTY_ATTACHMENTS;
+      const readySet = new Set(
+        finalDrafts.filter((item) => item.status === "ready").map((item) => item.id),
+      );
+      const readyIds = [...new Set(candidateReadyIds)].filter((id) => readySet.has(id));
+      const ok = readyIds.length > 0 && failedCount === 0 && rejectedByLimit === 0;
+      return {
+        draftKey: finalDraftKey,
+        readyIds,
+        failedCount,
+        rejectedByLimit,
+        ok,
+      };
     },
     [activeWorkspace?.rootPath, addAttachmentsForKey, pushToast, uploadDraftFile]
   );

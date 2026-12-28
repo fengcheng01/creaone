@@ -2,6 +2,14 @@
  * 工作台 Context 接口与状态类型定义（自 workbench.tsx 拆离）
  */
 
+export interface EnqueueAttachmentFilesResult {
+  draftKey: string;
+  readyIds: string[];
+  failedCount: number;
+  rejectedByLimit: number;
+  ok: boolean;
+}
+
 import type {
   AcpHarnessPreset,
   ActBrowserInput,
@@ -246,7 +254,7 @@ export interface WorkbenchContextValue extends ReturnType<typeof useAppearance> 
   updateAttachment: (id: string, patch: Partial<DraftAttachment>) => void;
   removeAttachment: (id: string) => void;
   retryAttachment: (id: string) => Promise<void>;
-  enqueueAttachmentFiles: (files: File[]) => Promise<void>;
+  enqueueAttachmentFiles: (files: File[]) => Promise<EnqueueAttachmentFilesResult>;
   clearAllDrafts: () => void;
   selectedSkillId: string | null;
   setSelectedSkillId: (skillId: string | null) => void;

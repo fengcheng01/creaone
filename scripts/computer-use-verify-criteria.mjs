@@ -106,7 +106,7 @@ export function evaluateTableReadComplete(readResult, expected) {
 }
 
 /** 校验受限表格是否保留了已读首屏结果并明确标注 partial 与原因（绝不等同于跨页完整读取通过）。 */
-export function evaluateTableReadPartialPreserved(readResult, minRows = 5) {
+export function evaluateTableReadPartialPreserved(readResult, minRows = 5, options = {}) {
   const issues = [];
   if (!readResult?.ok) issues.push('读取工具未成功');
   if (readResult?.completeness !== 'partial') {
@@ -115,11 +115,30 @@ export function evaluateTableReadPartialPreserved(readResult, minRows = 5) {
   if (typeof readResult?.truncatedReason !== 'string' || !readResult.truncatedReason.trim()) {
     issues.push('缺少明确的 truncatedReason 原因');
   }
+  if (options?.approvals !== undefined && readResult?.approvals !== options.approvals) {
+    issues.push(`审批次数=${readResult?.approvals ?? 0}，预期 ${options.approvals}`);
+  }
+  if (options?.screenshots !== undefined && readResult?.screenshots !== options.screenshots) {
+    issues.push(`截图次数=${readResult?.screenshots ?? 0}，预期 ${options.screenshots}`);
+  }
+  // 仅按实际返回的唯一行计数，绝不用 rowsTotal 兜底掩盖空行集或丢失内容。
   const rows = Array.isArray(readResult?.rows) ? readResult.rows : [];
-  const uniqueRows = new Set(rows.map((row, idx) => row?.id || `idx:${row?.index ?? idx}:${JSON.stringify(row?.values ?? [])}`));
-  const effectiveCount = Math.max(uniqueRows.size, Number(readResult?.rowsTotal) || 0);
-  if (effectiveCount < minRows) {
-    issues.push(`已保留行数=${effectiveCount}，少于最低要求 ${minRows}`);
+  const uniqueRows = new Set();
+  const primaryKeyCol = options?.primaryKeyCol;
+  for (let idx = 0; idx < rows.length; idx += 1) {
+    const row = rows[idx];
+    if (!row || (typeof row !== 'object' && !Array.isArray(row))) continue;
+    const values = Array.isArray(row) ? row : row.values;
+    if (typeof row?.id === 'string' && row.id) {
+      uniqueRows.add(`id:${row.id}`);
+    } else if (primaryKeyCol !== undefined && Array.isArray(values) && typeof values[primaryKeyCol] === 'string' && values[primaryKeyCol]) {
+      uniqueRows.add(`pk:${values[primaryKeyCol]}`);
+    } else {
+      uniqueRows.add(`idx:${row?.index ?? idx}:${JSON.stringify(values ?? [])}`);
+    }
+  }
+  if (uniqueRows.size < minRows) {
+    issues.push(`实际保留唯一行数=${uniqueRows.size}，少于最低要求 ${minRows}`);
   }
   return {
     category: 'partial_preserved',

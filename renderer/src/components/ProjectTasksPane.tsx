@@ -12,8 +12,8 @@ import { clearTaskFocus, peekTaskFocus } from "../utils/taskFocus";
 import { confirmAction } from "../utils/appDialog";
 import {
   PROJECT_CONTROL_LIVE_DEBOUNCE_MS, collectProjectTaskPages, createLiveOpenHandler, isCurrentLiveResponse,
-  isTaskDetailActionable, pickLiveTaskDetail, resolveTaskSelection, updateEntityDraft,
-  type TaskDetailSlot,
+  isTaskDetailActionable, pickLiveTaskDetail, reconcileCriterionResolutions, resolveTaskSelection, updateEntityDraft,
+  type CriterionResolutionEntry, type TaskDetailSlot,
 } from "../utils/projectControlLive";
 import {
   addCriterionRow, buildProjectTaskPatch, formatLocalDateTimeInput, getLocalTimeZoneDisplay,
@@ -71,12 +71,7 @@ type AssignDraft = {
   harnessId: string;
 };
 
-type CriterionResolution = {
-  status: "verified" | "waived";
-  evidence: string;
-  reason: string;
-  operator: string;
-};
+type CriterionResolution = CriterionResolutionEntry;
 
 type CriterionResolutionMap = Record<string, CriterionResolution>;
 const EMPTY_RESOLUTIONS: CriterionResolutionMap = {};
@@ -448,6 +443,7 @@ export function ProjectTasksPane() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(() => peekTaskFocus());
+  const [focusedTaskId, setFocusedTaskId] = useState<string | null>(() => peekTaskFocus());
   const { openSession } = useOpenSession(selectedId);
   // R01：按任务 ID 隔离详情快照、加载与错误态，杜绝切换失败或慢响应时把操作指向旧任务。
   const [detailById, setDetailById] = useState<Record<string, TaskDetailSlot>>({});
@@ -461,6 +457,8 @@ export function ProjectTasksPane() {
   const [reassignTask, setReassignTask] = useState<ProjectTask | null>(null);
   // 验收草稿按任务 ID 独立保存：切换任务或收到 SSE 局部刷新都不丢失对应实体尚未提交的编辑。
   const [resolutionsByTask, setResolutionsByTask] = useState<Record<string, CriterionResolutionMap>>({});
+  const resolutionsByTaskRef = useRef(resolutionsByTask);
+  resolutionsByTaskRef.current = resolutionsByTask;
   const requestRef = useRef(0);
   const detailRequestRef = useRef(0);
   const selectedIdRef = useRef<string | null>(selectedId);
@@ -471,6 +469,14 @@ export function ProjectTasksPane() {
   itemsRef.current = items;
   const refreshRef = useRef<(append?: boolean, preserveLoaded?: boolean) => Promise<void>>(async () => {});
   const pendingFocusRef = useRef<string | null>(peekTaskFocus());
+  const focusedTaskIdRef = useRef<string | null>(focusedTaskId);
+  focusedTaskIdRef.current = focusedTaskId;
+  const clearFocusTarget = useCallback(() => {
+    pendingFocusRef.current = null;
+    focusedTaskIdRef.current = null;
+    setFocusedTaskId(null);
+    clearTaskFocus();
+  }, []);
   const currentDetailSlot = selectedId ? detailById[selectedId] : undefined;
   const detailLoading = Boolean(selectedId && currentDetailSlot?.status === "loading");
   const resolutions = selectedId ? resolutionsByTask[selectedId] ?? EMPTY_RESOLUTIONS : EMPTY_RESOLUTIONS;
@@ -483,6 +489,19 @@ export function ProjectTasksPane() {
       return Object.keys(next).length === 0 ? undefined : next;
     }));
   }, [selectedId]);
+  const reconcileTaskResolutions = useCallback((task: ProjectTask, notify = false) => {
+    const current = resolutionsByTaskRef.current[task.id];
+    if (!current || Object.keys(current).length === 0) return { next: EMPTY_RESOLUTIONS, invalidatedIds: [] as string[] };
+    const reconciled = reconcileCriterionResolutions(task.acceptanceCriteria, current);
+    if (reconciled.invalidatedIds.length > 0) {
+      setResolutionsByTask(previous => updateEntityDraft(previous, task.id, () =>
+        Object.keys(reconciled.next).length === 0 ? undefined : reconciled.next));
+      if (notify) {
+        pushToast("验收条件已变更或删除，已清除对应待提交结论，请重新核对", "info");
+      }
+    }
+    return reconciled;
+  }, [pushToast]);
 
   const refresh = useCallback(async (append = false, preserveLoaded = false) => {
     const request = ++requestRef.current;
@@ -507,11 +526,16 @@ export function ProjectTasksPane() {
       if (pending && page.items.some(item => item.id === pending)) {
         pendingFocusRef.current = null;
         clearTaskFocus();
+        setFocusedTaskId(pending);
+        focusedTaskIdRef.current = pending;
         setSelectedId(pending);
         return;
       }
       const ids = page.items.map(item => item.id);
-      setSelectedId(previous => resolveTaskSelection(previous, ids, { append }));
+      setSelectedId(previous => resolveTaskSelection(previous, ids, {
+        append,
+        focusedId: pending ?? focusedTaskIdRef.current,
+      }));
     } catch (err) {
       if (request !== requestRef.current) return;
       setError(err instanceof Error ? err.message : "读取任务失败");
@@ -529,10 +553,11 @@ export function ProjectTasksPane() {
 
   useEffect(() => {
     if (pendingFocusRef.current) return;
+    if (selectedId && selectedId === focusedTaskId) return;
     if (selectedId && !items.some(item => item.id === selectedId) && !loading) {
       setSelectedId(items[0]?.id ?? null);
     }
-  }, [items, selectedId, loading]);
+  }, [items, selectedId, focusedTaskId, loading]);
 
   const fetchTaskDetail = useCallback((taskId: string, silentError = false) => {
     const request = ++detailRequestRef.current;
@@ -549,6 +574,11 @@ export function ProjectTasksPane() {
     });
     return apiClient.projectTask(taskId).then(task => {
       if (!isCurrentLiveResponse(task.id, selectedIdRef.current, request, detailRequestRef.current)) return null;
+      if (pendingFocusRef.current === task.id) {
+        pendingFocusRef.current = null;
+        clearTaskFocus();
+      }
+      reconcileTaskResolutions(task, true);
       setDetailById(prev => ({
         ...prev,
         [task.id]: {
@@ -573,7 +603,7 @@ export function ProjectTasksPane() {
       }
       return null;
     });
-  }, [pushToast]);
+  }, [pushToast, reconcileTaskResolutions]);
 
   useEffect(() => {
     if (!selectedId) {
@@ -626,6 +656,8 @@ export function ProjectTasksPane() {
       const taskId = (event as CustomEvent<{ taskId?: string }>).detail?.taskId;
       if (!taskId) return;
       pendingFocusRef.current = taskId;
+      focusedTaskIdRef.current = taskId;
+      setFocusedTaskId(taskId);
       setStatus("all");
       setQuery("");
       setSelectedId(taskId);
@@ -635,6 +667,7 @@ export function ProjectTasksPane() {
   }, []);
 
   const applyTaskSnapshot = useCallback((task: ProjectTask) => {
+    reconcileTaskResolutions(task, true);
     setItems(prev => prev.map(item => item.id === task.id ? { ...item, ...task } : item));
     setDetailById(prev => ({
       ...prev,
@@ -643,7 +676,7 @@ export function ProjectTasksPane() {
         task: pickLiveTaskDetail(prev[task.id]?.task ?? null, task),
       },
     }));
-  }, []);
+  }, [reconcileTaskResolutions]);
 
   const reloadDetail = useCallback(async (id: string) => {
     const request = ++detailRequestRef.current;
@@ -651,6 +684,7 @@ export function ProjectTasksPane() {
       const task = await apiClient.projectTask(id);
       setItems(prev => prev.map(item => item.id === id ? { ...item, ...task } : item));
       if (!isCurrentLiveResponse(task.id, selectedIdRef.current, request, detailRequestRef.current)) return;
+      reconcileTaskResolutions(task, true);
       setDetailById(prev => ({
         ...prev,
         [task.id]: {
@@ -666,7 +700,7 @@ export function ProjectTasksPane() {
         [id]: { status: "error", task: null, error: message },
       }));
     }
-  }, []);
+  }, [reconcileTaskResolutions]);
 
   const groupedItems = useMemo(() => {
     const groups = new Map<ProjectTaskStatus, ProjectTask[]>();
@@ -740,7 +774,10 @@ export function ProjectTasksPane() {
         delete next[task.id];
         return next;
       });
-      if (selectedId === task.id) setSelectedId(null);
+      if (selectedId === task.id) {
+        clearFocusTarget();
+        setSelectedId(null);
+      }
       pushToast("任务卡已归档");
       await refresh(false);
     } catch (err) {
@@ -752,13 +789,21 @@ export function ProjectTasksPane() {
 
   const accept = (task: ProjectTask) => {
     if (task.id !== selectedIdRef.current) return;
+    const reconciled = reconcileCriterionResolutions(task.acceptanceCriteria, resolutionsByTaskRef.current[task.id]);
+    if (reconciled.invalidatedIds.length > 0) {
+      setResolutionsByTask(previous => updateEntityDraft(previous, task.id, () =>
+        Object.keys(reconciled.next).length === 0 ? undefined : reconciled.next));
+      pushToast("部分验收条件已变更或删除，已清除失效草稿，请重新核对后再确认完成", "error");
+      return;
+    }
+    const activeResolutions = reconciled.next;
     const unresolved = task.acceptanceCriteria.filter(item => item.required && item.status === "unverified"
-      && !resolutions[item.id]);
+      && !activeResolutions[item.id]);
     if (unresolved.length) {
       pushToast(`仍有 ${unresolved.length} 项必需验收未验证，请补充证据或显式豁免`, "error");
       return;
     }
-    const incomplete = Object.values(resolutions).find(value =>
+    const incomplete = Object.values(activeResolutions).find(value =>
       value.status === "verified"
         ? !value.evidence.trim()
         : !value.reason.trim() || !value.operator.trim());
@@ -769,7 +814,7 @@ export function ProjectTasksPane() {
     void runAction(task.id, "任务已确认完成", async () => {
       const updated = await apiClient.acceptProjectTask(task.id, {
         requestId: crypto.randomUUID(), expectedRevision: task.revision,
-        resolutions: Object.entries(resolutions).map(([id, value]) => ({
+        resolutions: Object.entries(activeResolutions).map(([id, value]) => ({
           id, status: value.status,
           evidenceRefs: value.status === "verified"
             ? value.evidence.split(/[\n,]+/u).map(item => item.trim()).filter(Boolean) : [],
@@ -798,7 +843,10 @@ export function ProjectTasksPane() {
               aria-label="搜索任务卡" onChange={event => setQuery(event.target.value)} />
             {query && <button type="button" aria-label="清除搜索" onClick={() => setQuery("")}><X size={13} /></button>}
           </label>
-          <select aria-label="按工作空间筛选" value={workspaceId} onChange={event => setWorkspaceId(event.target.value)}>
+          <select aria-label="按工作空间筛选" value={workspaceId} onChange={event => {
+            clearFocusTarget();
+            setWorkspaceId(event.target.value);
+          }}>
             <option value="">全部空间</option>
             {workspaces.map(workspace => <option key={workspace.id} value={workspace.id}>{workspace.name}</option>)}
           </select>
@@ -821,7 +869,7 @@ export function ProjectTasksPane() {
       <div className="pc-status-tabs" role="group" aria-label="按状态筛选">
         {statusFilters.map(item => (
           <button key={item.value} type="button" aria-pressed={status === item.value}
-            onClick={() => { setStatus(item.value); setSelectedId(null); }}>
+            onClick={() => { clearFocusTarget(); setStatus(item.value); setSelectedId(null); }}>
             {item.label}
           </button>
         ))}
@@ -853,7 +901,7 @@ export function ProjectTasksPane() {
                 </button>
                 {!isCollapsed && group.map(task => (
                   <button key={task.id} type="button" className={`pc-task-row ${selectedId === task.id ? "selected" : ""}`}
-                    onClick={() => setSelectedId(task.id)}>
+                    onClick={() => { clearFocusTarget(); setSelectedId(task.id); }}>
                     <span className={`pc-status-chip pc-status-${task.status}`}>{statusLabel[task.status]}</span>
                     <span className="pc-task-row-main">
                       <strong>{task.title}</strong>
@@ -867,7 +915,7 @@ export function ProjectTasksPane() {
             );
           }) : items.map(task => (
             <button key={task.id} type="button" className={`pc-task-row ${selectedId === task.id ? "selected" : ""}`}
-              onClick={() => setSelectedId(task.id)}>
+              onClick={() => { clearFocusTarget(); setSelectedId(task.id); }}>
               <span className={`pc-status-chip pc-status-${task.status}`}>{statusLabel[task.status]}</span>
               <span className="pc-task-row-main"><strong>{task.title}</strong>
                 <small>{task.workspaceName ?? ""} · {timeLabel(task.updatedAt)}</small></span>
@@ -878,11 +926,23 @@ export function ProjectTasksPane() {
           {total > 0 && <small className="pc-count">已加载 {items.length} / {total}</small>}
         </div>
         <aside className="pc-detail" aria-label="任务详情" aria-busy={detailLoading}>
-          {!selectedSummary ? (
+          {!selectedSummary && selectedId && focusedTaskId === selectedId && currentDetailSlot?.status === "error" ? (
+            <div className="pc-error" role="alert">
+              <span>无法定位任务卡（{selectedId}）：{currentDetailSlot.error || "请稍后重试"}</span>
+              <button type="button" onClick={() => {
+                clearFocusTarget();
+                setSelectedId(items[0]?.id ?? null);
+              }}>返回任务列表</button>
+            </div>
+          ) : !selectedSummary && selectedId && focusedTaskId === selectedId ? (
+            <div className="pc-empty pc-detail-empty"><ClipboardListIcon /><strong>正在定位任务卡…</strong>
+              <span>正在按编号读取目标任务详情，不会回退到其他任务。</span></div>
+          ) : !selectedSummary ? (
             <div className="pc-empty pc-detail-empty"><ClipboardListIcon /><strong>选择左侧任务卡查看详情</strong>
               <span>筛选切换后，详情会同步到首个可见任务或显示空状态。</span></div>
           ) : (() => {
             const task = readyDetail ?? selectedSummary;
+            const focusedByIdOnly = Boolean(focusedTaskId && task.id === focusedTaskId && !items.some(item => item.id === task.id));
             const activeRun = readyDetail
               ? (readyDetail.runs?.find(run => run.id === readyDetail.activeRunId) ?? readyDetail.runs?.[0] ?? null)
               : null;
@@ -893,6 +953,7 @@ export function ProjectTasksPane() {
                 <header className="pc-detail-head">
                   <div>
                     <span className={`pc-status-chip pc-status-${task.status}`}>{statusLabel[task.status]}</span>
+                    {focusedByIdOnly && <span className="pc-chip pc-chip-muted">已按编号定位</span>}
                     <h3>{task.title}</h3>
                     <small>{task.workspaceName ?? ""} · 更新于 {timeLabel(task.updatedAt)}</small>
                   </div>
@@ -1007,6 +1068,7 @@ export function ProjectTasksPane() {
                                         [criterion.id]: {
                                           status: value, evidence: previous?.evidence ?? "",
                                           reason: previous?.reason ?? "", operator: previous?.operator ?? "",
+                                          criterionText: criterion.text,
                                         },
                                       };
                                     })}>{label}</button>
@@ -1110,6 +1172,7 @@ export function ProjectTasksPane() {
         parentTask={followupParent}
         onClose={() => { setCreateOpen(false); setFollowupParent(null); }}
         onCreated={task => {
+          clearFocusTarget();
           setItems(prev => [task, ...prev.filter(item => item.id !== task.id)]);
           setDetailById(prev => ({ ...prev, [task.id]: { status: "ready", task } }));
           setSelectedId(task.id);

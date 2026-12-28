@@ -82,3 +82,17 @@ export function useComposerQuotes(sessionId: string | null): readonly ComposerRe
     () => EMPTY_COMPOSER_REPLY_QUOTES
   );
 }
+
+/** 按会话键订阅重启/配额降级导致的截断前字符长度，非空时锁定发送等待用户核对。 */
+export function useComposerTruncatedFromLength(sessionId: string | null): number | null {
+  const key = draftKeyForSession(sessionId);
+
+  const subscribe = useCallback(
+    (listener: () => void) => composerTextStore.subscribe(key, listener),
+    [key]
+  );
+
+  const getSnapshot = useCallback(() => composerTextStore.getTruncatedFromLength(key), [key]);
+
+  return useSyncExternalStore(subscribe, getSnapshot, () => null);
+}

@@ -851,3 +851,147 @@ test("R08 真实 BotsPage：切换 Bot 后用量失败与迟到运行回执均�
   rowA.props.onClick();
   await waitFor(() => textContent(runtime.tree).includes("A 的执行"), "A 保留了自己的迟到运行记录");
 });
+
+test("F01 真实 ProjectTasksPane：改写条件文本后旧验收证据自动失效，不提交到新条件", async t => {
+  const runtime = createHookRuntime();
+  t.after(() => {
+    runtime.unmount();
+    delete globalThis.__projectControlHooks;
+    delete globalThis.__projectControlApi;
+    delete globalThis.__projectControlWorkbench;
+  });
+  installWindow(t);
+  globalThis.__projectControlHooks = runtime;
+  const toasts = [];
+  const acceptCalls = [];
+  let serverTask = {
+    id: "task-f01", workspaceId: "ws-1", workspaceName: "默认空间", title: "验收防串",
+    description: "", priority: "normal", dueAt: null, status: "pending_acceptance",
+    assigneeKind: "agent", assigneeId: "creaone-native", assigneeName: "内置 Agent",
+    activeRunId: null, linkedSessionId: null,
+    acceptanceCriteria: [
+      { id: "c1", text: "导出 CSV 列名完整", required: true, status: "unverified", evidenceRefs: [] },
+    ],
+    sourceKind: "manual", sourceRef: "", parentId: null, dedupeKey: null,
+    hasWaivers: false, revision: 1, archivedAt: null,
+    createdAt: "2026-12-28T01:00:00.000Z", updatedAt: "2026-12-28T01:00:00.000Z",
+    runs: [], events: [],
+  };
+  globalThis.__projectControlWorkbench = {
+    workspaces: [{ id: "ws-1", name: "默认空间" }],
+    activeWorkspace: { id: "ws-1", name: "默认空间" },
+    sessions: [],
+    setMainView() {},
+    pushToast(msg, kind) { toasts.push({ msg, kind }); },
+  };
+  globalThis.__projectControlApi = {
+    async projectTasks() { return { items: [serverTask], total: 1 }; },
+    async projectTask() { return serverTask; },
+    async bots() { return []; },
+    async acceptProjectTask(_id, payload) {
+      acceptCalls.push(payload);
+      return { ...serverTask, status: "done", revision: serverTask.revision + 1 };
+    },
+    subscribeSessionStream() { return () => {}; },
+  };
+
+  const mod = await bundleComponent(t, "ProjectTasksPane");
+  runtime.mount(mod.ProjectTasksPane, {});
+  await waitFor(() => textContent(runtime.tree).includes("导出 CSV 列名完整"), "加载待验收任务");
+
+  // 勾选 c1 实测通过并填写旧证据
+  const verifyBtn = findElement(runtime.tree, node =>
+    node.type === "button" && textContent(node) === "实测通过");
+  assert.ok(verifyBtn);
+  verifyBtn.props.onClick();
+  await waitFor(() => Boolean(findElement(runtime.tree, node =>
+    node.type === "input" && node.props?.["aria-label"] === "导出 CSV 列名完整 的证据引用")), "渲染证据输入框");
+  const evidenceInput = findElement(runtime.tree, node =>
+    node.type === "input" && node.props?.["aria-label"] === "导出 CSV 列名完整 的证据引用");
+  evidenceInput.props.onChange({ target: { value: "test:old-csv" } });
+  await new Promise(resolve => setTimeout(resolve, 20));
+
+  // 模拟服务端把 c1 文本改写为新条件（修订号升到 2），通过编辑回调触发对账
+  const updatedTask = {
+    ...serverTask,
+    revision: 2,
+    acceptanceCriteria: [
+      { id: "c1", text: "导出 PDF 支持水印", required: true, status: "unverified", evidenceRefs: [] },
+    ],
+  };
+  serverTask = updatedTask;
+  const editBtn = findElement(runtime.tree, node =>
+    node.type === "button" && textContent(node).includes("编辑"));
+  editBtn.props.onClick();
+  await waitFor(() => findElement(runtime.tree, node =>
+    typeof node.type === "function" && node.type.name === "EditTaskDialog"), "打开编辑弹窗");
+  const editDialog = findElement(runtime.tree, node =>
+    typeof node.type === "function" && node.type.name === "EditTaskDialog");
+  editDialog.props.onSaved(updatedTask);
+  await waitFor(() => textContent(runtime.tree).includes("导出 PDF 支持水印"), "显示新验收条件");
+
+  // 点击确认完成，绝不得把旧证据 test:old-csv 提交给新条件
+  const confirmBtn = findElement(runtime.tree, node =>
+    node.type === "button" && textContent(node).includes("确认完成"));
+  assert.ok(confirmBtn);
+  confirmBtn.props.onClick();
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.deepEqual(acceptCalls, [], "改写条件后旧草稿失效，不得自动提交旧证据");
+  assert.ok(toasts.some(item => item.msg.includes("已清除") || item.msg.includes("未验证")), "应明确提示用户重新核对");
+});
+
+test("F04 真实 ProjectTasksPane：跨页跳转到不在首屏的任务 Z 时不回退 A，找不到显示返回任务列表", async t => {
+  const runtime = createHookRuntime();
+  t.after(() => {
+    runtime.unmount();
+    delete globalThis.__projectControlHooks;
+    delete globalThis.__projectControlApi;
+    delete globalThis.__projectControlWorkbench;
+  });
+  installWindow(t);
+  globalThis.__projectControlHooks = runtime;
+  const taskA = {
+    ...makeTask(1, "首屏任务 A"), id: "task-a", workspaceId: "ws-1", status: "in_progress", activeRunId: "run-a",
+  };
+  const taskZ = {
+    ...makeTask(99, "第二页任务 Z"), id: "task-z", workspaceId: "ws-1", status: "todo", description: "Z 专属详情",
+  };
+  globalThis.__projectControlWorkbench = {
+    workspaces: [{ id: "ws-1", name: "默认空间" }],
+    activeWorkspace: { id: "ws-1", name: "默认空间" },
+    sessions: [],
+    setMainView() {},
+    pushToast() {},
+  };
+  globalThis.__projectControlApi = {
+    async projectTasks() { return { items: [taskA], total: 2, nextBefore: "cursor-2" }; },
+    async projectTask(id) {
+      if (id === "task-z") return taskZ;
+      if (id === "task-a") return taskA;
+      throw new Error("任务不存在");
+    },
+    async bots() { return []; },
+    subscribeSessionStream() { return () => {}; },
+  };
+
+  const mod = await bundleComponent(t, "ProjectTasksPane");
+  runtime.mount(mod.ProjectTasksPane, {});
+  await waitFor(() => textContent(runtime.tree).includes("首屏任务 A"), "首屏加载完成");
+
+  // 派发跳转到不在首屏的 task-z
+  window.dispatchEvent(new CustomEvent("creaone:focus-task", { detail: { taskId: "task-z" } }));
+  await waitFor(() => textContent(runtime.tree).includes("Z 专属详情"), "按编号定位展示 task-z 详情");
+  assert.ok(textContent(runtime.tree).includes("已按编号定位"), "应显式标注已按编号定位");
+  const stopBtn = findElement(runtime.tree, node =>
+    node.type === "button" && textContent(node).includes("停止"));
+  assert.equal(stopBtn, null, "不得误显示或开放首屏任务 A 的停止按钮");
+
+  // 派发跳转到不存在的任务，应显示返回任务列表按钮而非回退 A
+  window.dispatchEvent(new CustomEvent("creaone:focus-task", { detail: { taskId: "task-missing" } }));
+  await waitFor(() => textContent(runtime.tree).includes("无法定位任务卡"), "找不到时显示无法定位提示");
+  const backBtn = findElement(runtime.tree, node =>
+    node.type === "button" && textContent(node) === "返回任务列表");
+  assert.ok(backBtn, "应提供返回任务列表按钮");
+  backBtn.props.onClick();
+  await waitFor(() => textContent(runtime.tree).includes("首屏任务 A"), "点击返回任务列表后回到首屏");
+});

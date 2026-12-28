@@ -3,7 +3,7 @@
  * 区分编辑缓冲、允许发送的长度与持久化额度，绝不静默截断用户输入或切坏 Unicode 代理对。
  */
 
-import { MAX_DRAFT_TEXT_LENGTH } from "./composerDraft.ts";
+import { MAX_DRAFT_TEXT_LENGTH, MAX_PERSIST_DRAFT_TEXT_LENGTH } from "./composerDraft.ts";
 import { composeMessageWithQuotes, type MessageQuoteBlock } from "./messageQuote.ts";
 
 /** 单条消息允许发送的字符上限（按 UTF-16 代码单元与原有草稿限额对齐）。 */
@@ -34,24 +34,46 @@ export interface ComposerBudgetStatus {
   overLimit: boolean;
   /** 是否因超过持久化上限而仅保留在内存中。 */
   memoryOnly: boolean;
+  /** 若重启或配额降级前曾被截断，记录原始字符长度。 */
+  truncatedFromLength: number | null;
+  /** 与原始长度相比缺失的字符数。 */
+  missingChars: number;
+  /** 是否处于截断恢复锁定状态。 */
+  truncatedRecovery: boolean;
+  /** 综合发送阻断标记（超发送限额或截断恢复未核对）。 */
+  sendBlocked: boolean;
 }
 
 export function evaluateComposerBudget(
   body: string,
   quotes: readonly MessageQuoteBlock[] = [],
   limit = MAX_COMPOSER_SEND_LENGTH,
+  truncatedFromLength: number | null = null,
 ): ComposerBudgetStatus {
   const bodyLength = body.length;
   const composedLength = composeMessageWithQuotes(body, quotes).length;
   const effectiveLength = Math.max(bodyLength, composedLength);
   const overflow = Math.max(0, effectiveLength - limit);
+  const safeTruncated =
+    typeof truncatedFromLength === "number" &&
+    Number.isFinite(truncatedFromLength) &&
+    truncatedFromLength > bodyLength
+      ? Math.floor(truncatedFromLength)
+      : null;
+  const missingChars = safeTruncated !== null ? safeTruncated - bodyLength : 0;
+  const truncatedRecovery = missingChars > 0;
+  const overLimit = overflow > 0;
   return {
     bodyLength,
     composedLength,
     limit,
     overflow,
-    overLimit: overflow > 0,
-    memoryOnly: bodyLength > MAX_DRAFT_TEXT_LENGTH,
+    overLimit,
+    memoryOnly: bodyLength > MAX_PERSIST_DRAFT_TEXT_LENGTH,
+    truncatedFromLength: safeTruncated,
+    missingChars,
+    truncatedRecovery,
+    sendBlocked: overLimit || truncatedRecovery,
   };
 }
 

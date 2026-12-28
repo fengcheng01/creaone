@@ -32,6 +32,22 @@ import {
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const FORM_VALUES = { 姓名: '张三', 部门: '研发部', 项目: 'CreaOne', 预算: '5000', 负责人: '李四', 备注: '联调' };
+/** 场景 2 模拟与真机共用的 15 行明细表格验收预期（防止真机分支漏传主键/翻页/关键单元格校验）。 */
+const EXPECTED_ADAPTIVE_TABLE = {
+  rowsTotal: 15,
+  expectedTotal: 15,
+  requirePagination: true,
+  approvals: 1,
+  screenshots: 0,
+  primaryKeyCol: 0,
+  primaryKeys: Array.from({ length: 15 }, (_, idx) => String(idx + 1).padStart(3, '0')),
+  rowIds: Array.from({ length: 15 }, (_, idx) => `row-${idx + 1}`),
+  keyCells: [
+    { rowId: 'row-1', matchCol: 0, matchValue: '001', col: 0, value: '001' },
+    { rowId: 'row-7', matchCol: 0, matchValue: '007', col: 1, value: '12.50' },
+    { rowId: 'row-15', matchCol: 0, matchValue: '015', col: 1, value: '99.90' },
+  ],
+};
 
 function parseArgs(argv) {
   let mode = 'contract';
@@ -766,27 +782,11 @@ async function runContractSuite(desktopKind) {
           error: readEv?.ok ? null : readEv?.summary,
         };
       });
-      const completeEval = env.kind === 'simulated'
-        ? evaluateTableReadComplete(readRes, {
-          rowsTotal: 15,
-          expectedTotal: 15,
-          requirePagination: true,
-          approvals: 1,
-          screenshots: 0,
-          primaryKeyCol: 0,
-          primaryKeys: Array.from({ length: 15 }, (_, idx) => String(idx + 1).padStart(3, '0')),
-          rowIds: Array.from({ length: 15 }, (_, idx) => `row-${idx + 1}`),
-          keyCells: [
-            { rowId: 'row-1', matchCol: 0, matchValue: '001', col: 0, value: '001' },
-            { rowId: 'row-7', matchCol: 0, matchValue: '007', col: 1, value: '12.50' },
-            { rowId: 'row-15', matchCol: 0, matchValue: '015', col: 1, value: '99.90' },
-          ],
-        })
-        : readRes.completeness === 'complete'
-          ? evaluateTableReadComplete(readRes, { approvals: 1, screenshots: 0 })
-          : evaluateTableReadPartialPreserved(readRes, 5);
+      const completeEval = env.kind === 'simulated' || readRes.completeness === 'complete'
+        ? evaluateTableReadComplete(readRes, EXPECTED_ADAPTIVE_TABLE)
+        : evaluateTableReadPartialPreserved(readRes, 5, { primaryKeyCol: 0, approvals: 1, screenshots: 0 });
       const conclusionLabel = completeEval.category === 'partial_preserved'
-        ? '受限首屏保留（未验证跨页完整）'
+        ? '受限首屏保留（跨页未验证）'
         : '完整读取';
       results.push({
         scene: '2. 跨页表格读取',

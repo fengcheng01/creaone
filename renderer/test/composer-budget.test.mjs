@@ -20,8 +20,21 @@ test("R04 评估 19999 / 20000 / 20001 及跨边界 emoji，绝不切坏代理�
   const at20001 = "A".repeat(MAX_COMPOSER_SEND_LENGTH + 1);
   const status20001 = evaluateComposerBudget(at20001);
   assert.equal(status20001.overLimit, true);
+  assert.equal(status20001.sendBlocked, true);
   assert.equal(status20001.overflow, 1);
-  assert.equal(status20001.memoryOnly, true);
+  assert.equal(status20001.memoryOnly, false, "200,000 以内超发送限额仍完整持久化，避免重启丢失尾部指令");
+
+  const at200001 = "A".repeat(200_001);
+  const status200001 = evaluateComposerBudget(at200001);
+  assert.equal(status200001.overLimit, true);
+  assert.equal(status200001.memoryOnly, true, "超过 200,000 才标为仅内存");
+
+  // F03 截断恢复锁定：即使当前正文低于发送上限，只要存在 truncatedFromLength 也必须阻断发送。
+  const truncatedStatus = evaluateComposerBudget("已截断正文", [], MAX_COMPOSER_SEND_LENGTH, 200_004);
+  assert.equal(truncatedStatus.overLimit, false);
+  assert.equal(truncatedStatus.truncatedRecovery, true);
+  assert.equal(truncatedStatus.missingChars, 200_004 - 5);
+  assert.equal(truncatedStatus.sendBlocked, true);
 
   // 跨边界 emoji：切片后必须保持 well-formed Unicode
   const withEmoji = "A".repeat(MAX_COMPOSER_SEND_LENGTH - 1) + "📎请只输出摘要";

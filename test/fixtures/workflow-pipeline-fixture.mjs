@@ -91,18 +91,48 @@ export async function fixture(t, respond = () => '已完成', options = {}) {
     return true;
   } });
   let runtime;
+  let runtimeInstance = 0;
+  let closingAt = null;
+  const closeRuntime = async () => {
+    if (!runtime) return;
+    closingAt = Date.now();
+    try {
+      await runtime.close();
+    } finally {
+      closingAt = null;
+    }
+  };
   const start = async () => {
+    runtimeInstance += 1;
+    closingAt = null;
     runtime = await startRuntime({
       host: createKeychain(), home: data, externalHarnesses: options.externalHarnesses ?? [], islandBridgePath,
       ...(options.projectActionExecutor && { projectActionExecutor: options.projectActionExecutor }),
     });
   };
-  t.after(async () => { await runtime?.close(); await fake.close(); rmSync(home, { recursive: true, force: true }); });
+  t.after(async () => { await closeRuntime(); await fake.close(); rmSync(home, { recursive: true, force: true }); });
   await start();
-  const api = async (path, method = 'GET', body) => (await fetch(runtime.config.baseUrl + path, {
-    method, headers: { Authorization: 'Bearer ' + runtime.config.token, 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  })).json();
+  const api = async (path, method = 'GET', body) => {
+    const startedAt = Date.now();
+    const instance = runtimeInstance;
+    const isClosing = closingAt !== null;
+    let response;
+    try {
+      response = await fetch(runtime.config.baseUrl + path, {
+        method, headers: { Authorization: 'Bearer ' + runtime.config.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    } catch (error) {
+      // 保留原始 cause，不吞错不重试，补充诊断上下文以定位 Windows CI ECONNRESET 根因。
+      const elapsedMs = Date.now() - startedAt;
+      const wrapped = new TypeError(
+        `workflow-pipeline fixture 请求失败: ${method} ${path} (elapsedMs=${elapsedMs}, runtimeInstance=${instance}, closing=${isClosing}, closingNow=${closingAt !== null}): ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      );
+      throw wrapped;
+    }
+    return response.json();
+  };
   // CI 未安装外部引擎，显式指向 Node，避免派单依赖本机 PATH 上的引擎程序。
   for (const { id } of options.externalHarnesses ?? []) {
     assert.equal((await api('/harnesses/' + id + '/config', 'PATCH', { executablePath: process.execPath })).code, 0);
@@ -132,7 +162,7 @@ export async function fixture(t, respond = () => '已完成', options = {}) {
     headers: { Authorization: 'Bearer ' + runtime.config.token }, signal: AbortSignal.timeout(60_000),
   }));
   return { root: workspaceRoot, data, workspace, api, path, workflow, configure, launch, latest, subscribe, fake, islandBridgePath,
-    restart: async prepare => { await runtime.close(); await prepare?.(); await start(); } };
+    restart: async prepare => { await closeRuntime(); await prepare?.(); await start(); } };
 }
 
 export const terminal = run => ['completed', 'halted', 'failed', 'cancelled'].includes(run.status);
