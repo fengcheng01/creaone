@@ -75,10 +75,18 @@ export function desktopRecoveryHint(code?: DesktopErrorCode | string, failureRea
       return '目标控件缺少语义能力：不要反复换参数或盲点坐标；如已授权视觉辅助可按需定位，否则请请求人工接管。';
     case 'permission_missing':
       return '缺少系统权限：已提醒一次，请等待用户在系统设置中完成授权后再继续，不要反复重试。';
+    case 'precondition_failed':
+      return '前置条件不成立，本步未发出。注意 action.expect 只校验派发前的状态；如需校验动作执行后的结果，请移除 expect 并改用顶层 waitFor。';
+    case 'verification_failed':
+      return '动作已发出，但后置验证超时或未确认生效。请先重新 desktop_observe 核对界面状态，不要盲目重复动作。';
     case 'approval_denied':
+      return '用户已拒绝该操作或同轮已拒绝：请说明原因并等待用户决定，不要更换工具或模式绕过。';
+    case 'scope_mismatch':
+      return '当前窗口授权范围不包含此操作：请通过 scope 一次申请缺少的能力/动作范围（如 read+act 或 paginate），并向用户说明新增原因。';
     case 'action_blocked':
+      return '该操作被安全规则拦截（如浏览器路由锁定、防盲点门禁、坐标越界或批次限制）：请按错误说明调整方式，不要强行重试。';
     case 'pagination_not_allowed':
-      return '当前操作未获授权或超出范围：请向用户说明原因并等待确认，不要更换工具绕过。';
+      return '当前授权未包含受控翻页范围：如需跨页请在 desktop_read 传入 scope: { capabilities: ["read", "paginate"] } 集中申请追加。';
     case 'replay_blocked':
       return '上一个相同动作结果未知：禁止直接重放或盲点坐标，请先重新 desktop_observe 核实实际效果；确认未生效后再显式传 retry: true。';
     case 'vision_unavailable':
@@ -125,9 +133,9 @@ export function desktopFailureReason(code: DesktopErrorCode): DesktopFailureReas
     case 'user_took_over': return 'user_took_over';
     case 'handoff_pending': return 'user_took_over';
     case 'cancelled': return 'cancelled';
-    case 'action_blocked':
-    case 'mode_not_granted':
-    case 'pagination_not_allowed': return 'approval_denied';
+    case 'action_blocked': return 'action_blocked';
+    case 'mode_not_granted': return 'mode_not_granted';
+    case 'pagination_not_allowed': return 'scope_mismatch';
     case 'budget_exceeded': return 'budget_exceeded';
     case 'permission_missing': return 'not_operable';
     case 'capability_insufficient': return 'unsupported_action';

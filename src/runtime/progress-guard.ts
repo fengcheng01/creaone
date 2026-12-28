@@ -43,6 +43,7 @@ export interface ToolRecordInput {
   timedOut?: boolean;
   partial?: boolean;
   uncertainWrite?: boolean;
+  failureReason?: string;
   scene?: string;
 }
 
@@ -109,10 +110,40 @@ function normalizeErrorSignature(summary: string, code?: number): string {
   return `${code ?? 'err'}:${cleaned || 'unknown'}`;
 }
 
+/** 递归剥离观察/读取结果中的易变元数据（ID、时间戳、版本、耗时），仅保留真实语义内容用于重复检查。 */
+const volatileReadKeys = new Set([
+  'observationId', 'baseObservationId', 'revision', 'baseRevision',
+  'capturedAt', 'at', 'elapsedMs', 'snapshotId', 'dataVersion', 'expiresAt',
+]);
+
+function normalizeReadOutputForDigest(value: unknown, depth = 0): unknown {
+  if (depth > 8 || value === null || value === undefined || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(item => normalizeReadOutputForDigest(item, depth + 1));
+  const record = value as Record<string, unknown>;
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(record)) {
+    if (volatileReadKeys.has(key)) continue;
+    cleaned[key] = normalizeReadOutputForDigest(item, depth + 1);
+  }
+  return cleaned;
+}
+
 /** 提取工具操作的主要目标路径/命令，用于去重与不确定写保护。 */
 export function extractToolTarget(toolName: string, input: unknown): string {
   if (!input || typeof input !== 'object') return toolName;
   const record = input as Record<string, unknown>;
+  if (toolName === 'desktop_act' && typeof record.windowBindingId === 'string') {
+    const binding = record.windowBindingId.trim();
+    const action = record.action as { kind?: unknown; elementId?: unknown } | undefined;
+    const steps = Array.isArray(record.steps) ? record.steps as Array<{ kind?: unknown; elementId?: unknown }> : undefined;
+    if (action?.kind) {
+      return `${binding}:${String(action.kind)}:${typeof action.elementId === 'string' ? action.elementId : ''}`;
+    }
+    if (steps?.length) {
+      return `${binding}:batch:${steps.map(s => `${String(s.kind ?? '')}:${typeof s.elementId === 'string' ? s.elementId : ''}`).join(',')}`.slice(0, 200);
+    }
+    return binding;
+  }
   for (const key of ['outputPath', 'path', 'sourcePath', 'target', 'command', 'url', 'windowBindingId']) {
     const val = record[key];
     if (typeof val === 'string' && val.trim()) {
@@ -155,7 +186,21 @@ export function classifyToolOutcome(record: ToolRecordInput): ClassifiedToolOutc
   }
   const summary = record.summary || '';
   const code = record.code;
-  const errorSignature = normalizeErrorSignature(summary, code);
+  const failureReason = record.failureReason;
+  const errorSignature = failureReason
+    ? `fr:${failureReason}`
+    : normalizeErrorSignature(summary, code);
+  if (failureReason === 'cancelled') {
+    return { category: 'aborted', recoverable: false, errorSignature: 'cancelled' };
+  }
+  if (failureReason === 'approval_denied') {
+    return { category: 'permission_denied', recoverable: false, errorSignature };
+  }
+  if (failureReason === 'unsupported_action' || failureReason === 'sensitive_target'
+      || failureReason === 'precondition_failed' || failureReason === 'scope_mismatch'
+      || failureReason === 'mode_not_granted') {
+    return { category: failureReason === 'scope_mismatch' || failureReason === 'mode_not_granted' ? 'permission_denied' : 'param_error', recoverable: false, errorSignature };
+  }
   if (record.timedOut || /超时|timed?\s*out/iu.test(summary)) {
     return {
       category: record.toolName === 'run_shell' || writeTools.has(record.toolName) ? 'uncertain_write' : 'model_timeout',
@@ -320,8 +365,16 @@ export class TurnProgressGuard {
       }
 
       if (readOnlyTools.has(record.toolName)) {
-        const inputDigest = stableDigest(record.input);
-        const outputDigest = stableDigest(record.output ?? record.summary);
+        const inputDigest = stableDigest(
+          record.toolName.startsWith('desktop_') || record.toolName.startsWith('browser_')
+            ? normalizeReadOutputForDigest(record.input)
+            : record.input,
+        );
+        const outputDigest = stableDigest(
+          record.toolName.startsWith('desktop_') || record.toolName.startsWith('browser_')
+            ? normalizeReadOutputForDigest(record.output ?? record.summary)
+            : (record.output ?? record.summary),
+        );
         const readKey = `${record.toolName}:${target}:${inputDigest}:${this.writeVersion}`;
         const prev = this.executedReadOutputs.get(readKey);
         if (!prev) {
@@ -401,9 +454,16 @@ export class TurnProgressGuard {
       }
     }
 
-    // 电脑操作缺系统权限时第 1 次立即收敛停止并等待用户决定，避免模型反复空转重试。
-    if (record.toolName.startsWith('desktop_') && !record.ok
-        && (outcome.category === 'permission_denied' || /缺少系统|辅助功能|屏幕录制|输入监控/u.test(record.summary))) {
+    // 电脑操作遇到明确拒绝、用户停止或缺少系统权限时第 1 次立即收敛停止并等待用户决定，避免模型空转重试或绕道。
+    if (record.toolName.startsWith('desktop_') && !record.ok) {
+      if (record.failureReason === 'approval_denied') {
+        this.interventions++;
+        return {
+          action: 'stop',
+          kind: 'repeated_failure',
+          reason: `用户已拒绝该电脑操作授权（${record.summary}），已停止继续尝试。请说明情况并等待用户决定，不要更换工具绕过。`,
+        };
+      }
       if (/缺少系统|辅助功能|屏幕录制|输入监控/u.test(record.summary)) {
         this.interventions++;
         return {

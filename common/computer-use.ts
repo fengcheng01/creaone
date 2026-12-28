@@ -204,7 +204,8 @@ export type DesktopTruncatedReason = 'node_limit' | 'byte_limit' | 'depth_limit'
 export type DesktopFailureReason =
   | 'stale_observation' | 'target_changed' | 'ambiguous_target' | 'sensitive_target' | 'not_enabled' | 'not_operable'
   | 'window_changed' | 'blocked_by_dialog' | 'budget_exceeded' | 'cancelled' | 'user_took_over' | 'replay_blocked'
-  | 'approval_denied' | 'precondition_failed' | 'driver_unavailable' | 'unsupported_action' | 'lease_lost'
+  | 'approval_denied' | 'scope_mismatch' | 'mode_not_granted' | 'action_blocked' | 'precondition_failed'
+  | 'verification_failed' | 'driver_unavailable' | 'unsupported_action' | 'lease_lost'
   | 'capability_insufficient' | 'pattern_unsupported' | 'not_dispatched';
 
 export interface DesktopBox { x: number; y: number; width: number; height: number }
@@ -885,7 +886,7 @@ export function normalizeDesktopTaskScope(input: {
 }
 
 /** 明确高后果动作关键词：命中后即便在任务级目标窗口一次授权下也必须独立审批。 */
-const DESKTOP_HIGH_IMPACT_ACTION_PATTERN = /删除|移除|彻底删除|清空|清除|重置|格式化|销毁|卸载|覆盖|丢弃|撤销全部|支付|付款|结账|购买|下单|转账|汇款|充值|提现|扣款|打款|发送|群发|发布|公开|提交订单|提交支付|推送|分享给|导出|上传|授权|允许访问|信任此|修改密码|重置密码|安全设置|安全配置|关闭应用|退出应用|注销|退出登录|关机|重启|\b(?:delete|remove|erase|purge|clear\s+all|reset|format|destroy|uninstall|wipe|overwrite|discard|drop|pay|payment|checkout|purchase|buy|place\s+order|submit\s+order|confirm\s+order|transfer|withdraw|charge|billing|send|publish|broadcast|post\s+(?:message|comment|reply|update|form)|push|export|upload|submit\s+payment|grant|authorize|trust|change\s+password|reset\s+password|security|sign\s+out|log\s+out|logout|shutdown|reboot|quit|exit)\b/iu;
+const DESKTOP_HIGH_IMPACT_ACTION_PATTERN = /删除|移除|彻底删除|清空|清除|重置|格式化|销毁|卸载|覆盖|丢弃|撤销全部|支付|付款|结账|购买|下单|转账|汇款|充值|提现|扣款|打款|发送|群发|发布|公开发布|公开分享|公开可见|设为公开|转为公开|对外公开|提交订单|提交支付|推送|分享给|导出|上传|授权|允许访问|信任此|修改密码|重置密码|安全设置|安全配置|关闭应用|退出应用|注销|退出登录|关机|重启|\b(?:delete|remove|erase|purge|clear\s+all|reset|format|destroy|uninstall|wipe|overwrite|discard|drop|pay|payment|checkout|purchase|buy|place\s+order|submit\s+order|confirm\s+order|transfer|withdraw|charge|billing|send|publish|broadcast|post\s+(?:message|comment|reply|update|form)|push|export|upload|submit\s+payment|grant|authorize|trust|change\s+password|reset\s+password|security|sign\s+out|log\s+out|logout|shutdown|reboot|quit|exit)\b/iu;
 
 /** 浏览器窗口内链接仍需拦截的高后果或下载类关键词。 */
 const DESKTOP_BROWSER_HIGH_IMPACT_LINK_PATTERN = /下载|导出|支付|付款|结账|购买|下单|删除|移除|清空|发送|发布|授权|注销|退出登录|mailto:|tel:|javascript:|\b(?:download|export|pay|payment|checkout|purchase|buy|delete|remove|send|publish|authorize|grant|logout|sign\s*out)\b/iu;
@@ -977,7 +978,7 @@ export function explainDesktopConfirmationReason(input: {
     return '涉及真实键鼠控制（按键或坐标点击），每次必须单独确认';
   }
   if (input.grantLevel !== 'window_once') {
-    return '当前授权为标准逐项确认级别，普通按钮、链接或菜单项需要单独确认';
+    return '当前绑定为逐项确认级别（标准/工作区模式，或切换完整访问前已授予的旧绑定），普通按钮、链接或菜单项需要单独确认；如需一次确认任务范围，请在完整访问模式下撤销后重新授权';
   }
   const combined = `${input.name ?? ''} ${input.purpose ?? ''}`.trim();
   const isBrowser = Boolean(input.appId && isDesktopBrowserApp(input.appId));

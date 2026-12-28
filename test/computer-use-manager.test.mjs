@@ -2736,3 +2736,160 @@ test('页面重绘控件路径偏移：同窗口安全重定位免报 target_cha
   assert.equal(res2.receipts[0].failureReason, 'stale_observation');
   assert.ok(rig.manager.publicState(rig.session.id).binding, '窗口本身未变时应保留 windowBindingId');
 });
+
+test('前置条件修复：重定位后复用最新路径、空值归一化、expect 误用脱敏提示及失败原因细化', async t => {
+  let shifted = false;
+  let fieldValue;
+  const elementsNow = () => [
+    ...(shifted ? [{ path: [0], role: 'static_text', name: '占位', enabled: true, actions: [] }] : []),
+    {
+      path: shifted ? [1] : [0],
+      role: 'text_field',
+      name: '地址栏',
+      ...(fieldValue !== undefined ? { value: fieldValue } : {}),
+      enabled: true,
+      actions: ['set_value', 'focus'],
+    },
+  ];
+  const rig = await createDesktopRig(t, {
+    config: { stage: 'm3' },
+    permissionMode: 'full',
+    bridge: {
+      respond(method, params) {
+        const edgeWin = {
+          pid: 5300, processStartTime: 2000, appId: 'msedge.exe',
+          nativeWindowId: 'edge-expect', windowEpoch: 1, title: '新标签页 - Edge', appName: 'Microsoft Edge',
+        };
+        if (method === DESKTOP_RPC_METHODS.listTargets) {
+          return {
+            targets: [{
+              appName: edgeWin.appName, appId: edgeWin.appId, pid: edgeWin.pid, processStartTime: edgeWin.processStartTime,
+              windows: [{ nativeWindowId: edgeWin.nativeWindowId, windowEpoch: edgeWin.windowEpoch, title: edgeWin.title, onScreen: true, minimized: false }],
+            }],
+            truncated: false,
+          };
+        }
+        if (method === DESKTOP_RPC_METHODS.verifyWindow) {
+          return { ok: true, window: edgeWin };
+        }
+        if (method === DESKTOP_RPC_METHODS.observe) {
+          const all = elementsNow();
+          const focus = params?.focus;
+          const elements = focus ? all.filter(item => item.path.join('/') === focus.path.join('/')) : all;
+          return {
+            capturedAt: new Date().toISOString(), dataVersion: null, completeness: 'complete',
+            truncatedReason: null, redactions: [], elements,
+            window: edgeWin,
+          };
+        }
+        if (method === DESKTOP_RPC_METHODS.act) {
+          fieldValue = params?.action?.value;
+          return { state: 'verified' };
+        }
+        return undefined;
+      },
+    },
+  });
+  const scope = userScope(rig.session.id);
+  const ref = (await rig.manager.listTargets(scope, { query: 'Edge' })).targets[0].windows[0].targetRef;
+  const bindP = rig.manager.observe(scope, { targetRef: ref, scope: { capabilities: ['read', 'act'] } });
+  rig.gate.resolve((await rig.nextApproval()).approvalId, 'allow_session');
+  const obs1 = await bindP;
+
+  // 校验 publicState 准确暴露 targetKind 与 actionGrant。
+  const bindingView = rig.manager.publicState(rig.session.id).binding;
+  assert.equal(bindingView?.targetKind, 'desktop_browser');
+  assert.equal(bindingView?.actionGrant, 'window_once');
+
+  // 1. 控件偏移后仍应以最新路径核验 valueEquals: ""（helper 省略 value 字段时归一化为空串）。
+  shifted = true;
+  const addrEl = obs1.elements.find(el => el.name === '地址栏');
+  const okRes = await rig.manager.act(scope, {
+    windowBindingId: obs1.windowBindingId,
+    observationId: obs1.observationId,
+    observeAfter: true,
+    action: {
+      actionId: 'nav-1',
+      kind: 'set_value',
+      elementId: addrEl.elementId,
+      value: 'https://example.com',
+      submit: true,
+      purpose: '导航到测试页面',
+      expect: { valueEquals: '' },
+    },
+  });
+  assert.equal(okRes.receipts[0].state, 'verified');
+
+  // 2. 模型误把 action.expect 写成动作后的目标值：返回脱敏诊断并提示改用顶层 waitFor（不泄漏输入原文）。
+  const obs2 = okRes.observation;
+  const addrEl2 = obs2.elements.find(el => el.name === '地址栏');
+  const badExpect = await rig.manager.act(scope, {
+    windowBindingId: obs1.windowBindingId,
+    observationId: obs2.observationId,
+    action: {
+      actionId: 'nav-bad-expect',
+      kind: 'set_value',
+      elementId: addrEl2.elementId,
+      value: 'https://private-token.example/secret-123',
+      purpose: '测试错误 expect',
+      expect: { valueEquals: 'https://private-token.example/secret-123' },
+    },
+  });
+  assert.equal(badExpect.receipts[0].state, 'not_dispatched');
+  assert.equal(badExpect.receipts[0].failureReason, 'precondition_failed');
+  assert.match(badExpect.next, /waitFor/u);
+  assert.doesNotMatch(badExpect.next, /secret-123/u, '诊断反馈禁止泄漏用户输入原文');
+
+  // 3. telemetry 导出脱敏失败原因计数，且只读绑定执行 desktop_act 返回 scope_mismatch。
+  const rigRo = await createDesktopRig(t, { config: { stage: 'm3' }, permissionMode: 'full' });
+  const roScope = userScope(rigRo.session.id);
+  const roRef = await rigRo.listMainTarget(roScope);
+  const roBindP = rigRo.manager.observe(roScope, { targetRef: roRef, scope: { capabilities: ['read'] } });
+  rigRo.gate.resolve((await rigRo.nextApproval()).approvalId, 'allow_once');
+  const roObs = await roBindP;
+  await assert.rejects(
+    rigRo.manager.act(roScope, {
+      windowBindingId: roObs.windowBindingId,
+      observationId: roObs.observationId,
+      action: { actionId: 'ro-act', kind: 'click', elementId: roObs.elements[0].elementId, purpose: '测试只读' },
+    }),
+    error => error.explicitFailureReason === 'scope_mismatch',
+  );
+  const failSummary = rigRo.manager.telemetryFailureSummary();
+  assert.ok((failSummary.semantic?.action_blocked ?? 0) >= 1);
+});
+
+test('授权透明度：先标准模式会话授权后切到完整访问，仍如实暴露 strict 策略而非暗中升权', async t => {
+  const rig = await createDesktopRig(t, { config: { stage: 'm3' }, permissionMode: 'standard' });
+  const scope = userScope(rig.session.id);
+  const ref = await rig.listMainTarget(scope);
+  const bindP = rig.manager.observe(scope, { targetRef: ref, scope: { capabilities: ['read', 'act'] } });
+  rig.gate.resolve((await rig.nextApproval()).approvalId, 'allow_session');
+  await bindP;
+  assert.equal(rig.manager.publicState(rig.session.id).binding?.actionGrant, 'strict');
+  rig.store.updateSession(rig.session.id, { permissionMode: 'full' });
+  assert.equal(rig.manager.publicState(rig.session.id).binding?.actionGrant, 'strict', '切到完整访问不得暗中将旧绑定升权');
+});
+
+test('高后果关键词精准匹配：导航到「公开测试页」不误触发二次审批，「公开发布/设为公开」仍强制独立确认', async () => {
+  const { classifyDesktopActionForGrant } = await import('../common/computer-use.ts');
+  assert.equal(
+    classifyDesktopActionForGrant('window_once', {
+      kind: 'set_value', role: 'text_field', name: '地址和搜索栏',
+      purpose: '导航到本地合成公开测试页', appId: 'msedge.exe', submit: true,
+    }),
+    'reversible',
+  );
+  assert.equal(
+    classifyDesktopActionForGrant('window_once', {
+      kind: 'click', role: 'button', name: '设为公开', purpose: '把文档设为公开',
+    }),
+    'impactful',
+  );
+  assert.equal(
+    classifyDesktopActionForGrant('window_once', {
+      kind: 'click', role: 'button', name: '公开发布', purpose: '公开发布内容',
+    }),
+    'impactful',
+  );
+});

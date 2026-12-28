@@ -7663,8 +7663,8 @@ html[data-reduced-motion="off"] {
 
   /* 为附件入口及间距预留空间，避免长名称把附件按钮挤到单独一行。 */
   .composer-model-wrap { max-width: min(260px, calc(100% - 38px)); }
-  .desktop-grant-bar { max-width: min(190px, 100%); }
-  .desktop-grant-badge { display: none; }
+  .desktop-grant-bar { max-width: min(210px, 100%); }
+  .desktop-grant-target { max-width: 92px; }
   .composer-model-trigger {
     max-width: 100%;
   }

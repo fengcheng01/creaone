@@ -405,7 +405,7 @@ export const desktopActionStepSchema = z.object({
   risk: z.enum(['reversible', 'impactful']).optional(),
   /** 预期效果的简短说明，用于审批卡；不得包含敏感原文。 */
   purpose: z.string().trim().min(1).max(200),
-  /** 派发前必须成立的前置条件；不成立时本步及其后步骤都不派发。 */
+  /** 派发前必须已成立的前置条件（不是动作执行后的期望结果）；不成立时本步及其后步骤都不派发。如需校验动作后结果，请改用顶层 waitFor。 */
   expect: z.object({
     elementId: id.optional(), enabled: z.boolean().optional(), checked: z.boolean().optional(),
     textContains: z.string().max(256).optional(), valueEquals: z.string().max(256).optional(),
@@ -3049,6 +3049,10 @@ export interface DesktopBindingView {
   expiresAt: string;
   /** turn 仅当前轮次有效；session 当前会话内同一窗口常规操作免重复审批。 */
   grantScope?: 'turn' | 'session';
+  /** 当前绑定实际生效的确认策略：window_once 为任务范围一次确认，strict 为逐项确认。 */
+  actionGrant?: import('../../common/computer-use.ts').DesktopActionGrantLevel;
+  /** 绑定目标分类，用于在界面上明确区分本机浏览器与普通桌面应用。 */
+  targetKind?: 'desktop_browser' | 'desktop_app';
   /** 本次授权实际绑定的任务目标与允许动作范围。 */
   taskScope?: DesktopTaskScope;
 }
@@ -3160,6 +3164,8 @@ export interface ComputerUseTelemetrySummary {
     feedbackMs: ComputerUseClockSample;
     failures: number;
     staleRefs: number;
+    /** 脱敏失败原因码计数，不含窗口标题、控件文本或用户输入。 */
+    failureReasons?: Record<string, number>;
   }>;
 }
 

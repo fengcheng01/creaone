@@ -2708,14 +2708,19 @@ export const ChatStage: React.FC = () => {
     }
   }, []);
 
+  const waitingDesktopApproval = useMemo(
+    () => pendingApprovals.some(item => item.toolName.startsWith("desktop_")),
+    [pendingApprovals],
+  );
   const desktopPillModel = useMemo(
     () => buildDesktopStatusPillModel({
       desktopState,
       missingDesktopPermission,
       readyPermissionKey,
       loadingSessionData,
+      waitingApproval: waitingDesktopApproval,
     }),
-    [desktopState, missingDesktopPermission, readyPermissionKey, loadingSessionData],
+    [desktopState, missingDesktopPermission, readyPermissionKey, loadingSessionData, waitingDesktopApproval],
   );
   const [desktopPopoverOpen, setDesktopPopoverOpen] = useState(false);
   const desktopPillWrapRef = useRef<HTMLDivElement | null>(null);
@@ -2791,13 +2796,24 @@ export const ChatStage: React.FC = () => {
     };
     window.addEventListener("resize", onResize);
     window.addEventListener("scroll", onResize, true);
+    window.visualViewport?.addEventListener("resize", onResize);
+    window.visualViewport?.addEventListener("scroll", onResize);
     document.addEventListener("click", onClickOutside);
     document.addEventListener("keydown", onKeyDown);
+    let observer: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(onResize);
+      if (desktopPillWrapRef.current) observer.observe(desktopPillWrapRef.current);
+      if (desktopPopoverRef.current) observer.observe(desktopPopoverRef.current);
+    }
     return () => {
       window.removeEventListener("resize", onResize);
       window.removeEventListener("scroll", onResize, true);
+      window.visualViewport?.removeEventListener("resize", onResize);
+      window.visualViewport?.removeEventListener("scroll", onResize);
       document.removeEventListener("click", onClickOutside);
       document.removeEventListener("keydown", onKeyDown);
+      observer?.disconnect();
     };
   }, [desktopPopoverOpen, updateDesktopPopoverPos]);
 
@@ -5304,14 +5320,19 @@ export const ChatStage: React.FC = () => {
             return (
               <div className="desktop-popover-section">
                 <div className="desktop-popover-head">
-                  <strong>真实电脑操作已授权</strong>
+                  <strong>{summary.targetKindLabel}已授权</strong>
                   <span className="desktop-grant-badge">{desktopPillModel.badge}</span>
                 </div>
                 <div className="desktop-popover-target">{summary.target}</div>
                 {summary.taskSummary && (
                   <div className="desktop-popover-meta">任务：{summary.taskSummary}</div>
                 )}
-                <div className="desktop-popover-meta">{summary.scope} · {summary.expiry}</div>
+                <div className="desktop-popover-meta">{summary.scope} · {summary.grantPolicyLabel} · {summary.expiry}</div>
+                {!readOnlyBot && activePermissionMode === "full" && desktopState.binding.actionGrant === "strict" && (
+                  <div className="desktop-popover-meta">
+                    提示：当前绑定沿用切换完整访问前的逐项确认策略；撤销后重新授权可生效一次确认任务范围。
+                  </div>
+                )}
                 <div className="desktop-permission-actions">
                   {running && (
                     <button

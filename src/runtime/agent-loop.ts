@@ -332,6 +332,67 @@ function fitHistoryToBudget(history: ReturnType<typeof uncompressedMessages>, bu
   return preservedFirst ? [{ ...preservedFirst, role: 'user' as const }, notice, ...recent] : [notice, ...recent];
 }
 
+/** 将已过期的桌面观察结果折叠为紧凑摘要（保留最近 1 次完整控件树），减少多步任务上下文膨胀。 */
+function collapseStaleDesktopObservations(messages: ModelMessage[]): void {
+  const refs: Array<{ msgIndex: number; partIndex: number }> = [];
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (msg.role !== 'tool' || !Array.isArray(msg.content)) continue;
+    for (let j = 0; j < msg.content.length; j++) {
+      const part = msg.content[j];
+      if (part.type !== 'tool-result') continue;
+      if (!['desktop_observe', 'desktop_act', 'desktop_wait'].includes(part.toolName)) continue;
+      const out = part.output as { value?: unknown } | undefined;
+      const payload = (out && typeof out === 'object' && 'value' in out ? out.value : out) as Record<string, unknown> | undefined;
+      const inner = payload && typeof payload === 'object' && 'output' in payload ? payload.output as Record<string, unknown> | undefined : payload;
+      if (!inner || typeof inner !== 'object') continue;
+      const hasElements = Array.isArray(inner.elements) && inner.elements.length > 0;
+      const obs = inner.observation as Record<string, unknown> | undefined;
+      const hasNestedElements = Boolean(obs && Array.isArray(obs.elements) && obs.elements.length > 0);
+      if (hasElements || hasNestedElements) {
+        refs.push({ msgIndex: i, partIndex: j });
+      }
+    }
+  }
+  if (refs.length <= 1) return;
+  for (let k = 0; k < refs.length - 1; k++) {
+    const { msgIndex, partIndex } = refs[k];
+    const msg = messages[msgIndex];
+    if (!Array.isArray(msg.content)) continue;
+    const part = msg.content[partIndex];
+    if (part.type !== 'tool-result') continue;
+    const out = part.output as { type?: string; value?: unknown } | undefined;
+    const isWrapped = Boolean(out && typeof out === 'object' && 'value' in out);
+    const rootVal = (isWrapped ? out!.value : out) as Record<string, unknown>;
+    const hasOuterOutput = Boolean(rootVal && typeof rootVal === 'object' && 'output' in rootVal && typeof rootVal.output === 'object' && rootVal.output !== null);
+    const inner = (hasOuterOutput ? rootVal.output : rootVal) as Record<string, unknown>;
+    const nextInner: Record<string, unknown> = { ...inner };
+    if (Array.isArray(inner.elements)) {
+      nextInner.elements = [];
+      nextInner.collapsedElementCount = inner.elements.length;
+      nextInner.collapsedNote = '较早观察的控件数组已折叠，请使用最新观察的 observationId 与 elements';
+    }
+    if (inner.observation && typeof inner.observation === 'object') {
+      const obs = inner.observation as Record<string, unknown>;
+      if (Array.isArray(obs.elements)) {
+        nextInner.observation = {
+          ...obs,
+          elements: [],
+          collapsedElementCount: obs.elements.length,
+          collapsedNote: '较早观察的控件数组已折叠，请使用最新观察的 observationId 与 elements',
+        };
+      }
+    }
+    const nextRoot = hasOuterOutput ? { ...rootVal, output: nextInner } : nextInner;
+    const nextContent = [...msg.content];
+    nextContent[partIndex] = {
+      ...part,
+      output: (isWrapped ? { type: (out?.type ?? 'json') as 'json', value: nextRoot } : nextRoot) as typeof part.output,
+    };
+    messages[msgIndex] = { ...msg, content: nextContent } as ModelMessage;
+  }
+}
+
 export class AgentLoop {
   private readonly store: Store;
   private readonly writer?: DatabaseWriter;
@@ -1084,6 +1145,10 @@ export class AgentLoop {
                 messages.push({ role: 'user', content: notice });
               }
             }
+          }
+          // 多步桌面操作循环即时折叠过期观察的控件数组（始终保留最新 1 次），不等到上下文 92% 满才裁剪。
+          if (step > 0) {
+            collapseStaleDesktopObservations(messages);
           }
           // 多步工具循环中动态监控上下文占用，接近窗口上限时裁剪较早的大工具输出，避免中途 context_overflow。
           if (step > 0 && contextWindow > 0) {
@@ -2075,6 +2140,7 @@ export class AgentLoop {
             && (summary.includes('结果未知') || summary.includes('后置条件未核实')))
             || (name === 'browser_act' && summary.includes('结果未知'));
           const timedOut = name === 'run_shell' && Boolean((output as { timedOut?: boolean } | null)?.timedOut);
+          const failureReason = desktopTrace?.failureReason;
           const progressAction = turn.progressGuard?.record({
             toolName: name,
             input: executionInput,
@@ -2085,6 +2151,7 @@ export class AgentLoop {
             aborted: signal.aborted,
             timedOut,
             uncertainWrite,
+            ...(failureReason ? { failureReason } : {}),
             scene: session.scene,
           });
           if (progressAction?.action === 'nudge') {
@@ -2202,7 +2269,11 @@ export class AgentLoop {
       });
     }
     const scope = { sessionId: session.id, turnId };
-    if (this.browser && enabledPlugins.has('work-browser')) Object.assign(tools, browserTools(define, this.browser, { ...scope, signal }));
+    const workBrowserBlockedByRoute = turn.browserRoute?.mode === 'desktop_browser'
+      || turn.browserRoute?.excludedWorkBrowser === true;
+    if (this.browser && enabledPlugins.has('work-browser') && !workBrowserBlockedByRoute) {
+      Object.assign(tools, browserTools(define, this.browser, { ...scope, signal }));
+    }
     // 电脑操作只对主动用户轮次开放：Worker、只读受限轮次及后台/定时守护 Bot 均不注册，宿主在执行时还会再核对一次身份。
     const desktop = !worker && turn.permissionCap !== 'read_only' && !(turn.botId ?? session.botId) && this.desktop?.toolsAvailable()
       ? this.desktop

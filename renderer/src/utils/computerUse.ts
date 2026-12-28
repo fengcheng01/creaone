@@ -322,9 +322,11 @@ export function diagnosticsSummary(result: ComputerUseDiagnostics) {
   return `自检未通过（${stage[result.stage]}）：${result.error ?? "未知原因"}`;
 }
 
-/** 对话输入区上方的简洁授权状态摘要：清晰展示应用、窗口、任务范围与有效期。 */
+/** 对话输入区上方的简洁授权状态摘要：清晰展示目标类型、应用、窗口、确认策略、任务范围与有效期。 */
 export function formatDesktopGrantSummary(binding: NonNullable<DesktopPublicState["binding"]>): {
   target: string;
+  targetKindLabel: string;
+  grantPolicyLabel: string;
   scope: string;
   expiry: string;
   taskSummary?: string;
@@ -354,8 +356,16 @@ export function formatDesktopGrantSummary(binding: NonNullable<DesktopPublicStat
     ? (hhmm ? `当前会话有效（至 ${hhmm}）` : "当前会话有效")
     : "仅本轮有效";
   const target = binding.title ? `${binding.appName} · ${binding.title}` : binding.appName;
+  const targetKindLabel = binding.targetKind === "desktop_browser" ? "本机浏览器" : "桌面应用";
+  const grantPolicyLabel = binding.actionGrant === "window_once"
+    ? "任务范围一次确认"
+    : binding.actionGrant === "strict"
+      ? "逐项确认"
+      : "默认确认";
   return {
     target,
+    targetKindLabel,
+    grantPolicyLabel,
     scope,
     expiry,
     ...(binding.taskScope?.summary ? { taskSummary: binding.taskScope.summary } : {}),

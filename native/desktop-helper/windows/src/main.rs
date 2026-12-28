@@ -35,10 +35,10 @@ use windows::Win32::UI::Accessibility::{
     UIA_TogglePatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
+use windows::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_VSC, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, GetWindowTextLengthW,
-    GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, PostMessageW, GWL_EXSTYLE, WM_KEYDOWN, WM_KEYUP,
+    GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, PostMessageW, GWL_EXSTYLE, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
     WS_EX_TOOLWINDOW,
 };
 
@@ -1318,6 +1318,28 @@ fn not_dispatched(reason: Option<&str>) -> Value {
     json!({ "state": "not_dispatched", "reason": reason })
 }
 
+/// 构造后台 WM_KEYDOWN / WM_CHAR / WM_KEYUP 所需的标准 lParam（含重复计数、扫描码、先前键状态与抬起标记）。
+fn return_key_lparam(scancode: u32, key_up: bool) -> isize {
+    let base = 1u32 | ((scancode & 0xFF) << 16);
+    let value = if key_up { base | (1 << 30) | (1 << 31) } else { base };
+    value as i32 as isize
+}
+
+fn post_return_key(target: &IUIAutomationElement, fallback_hwnd: HWND) {
+    let hwnd = unsafe { target.CurrentNativeWindowHandle() }
+        .ok()
+        .filter(|h| !h.is_invalid() && h.0 as isize != 0 && unsafe { IsWindow(Some(*h)).as_bool() })
+        .unwrap_or(fallback_hwnd);
+    let scancode = unsafe { MapVirtualKeyW(VK_RETURN.0 as u32, MAPVK_VK_TO_VSC) };
+    let down_lparam = LPARAM(return_key_lparam(scancode, false));
+    let up_lparam = LPARAM(return_key_lparam(scancode, true));
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(VK_RETURN.0 as usize), down_lparam);
+        let _ = PostMessageW(Some(hwnd), WM_CHAR, WPARAM(0x0D), down_lparam);
+        let _ = PostMessageW(Some(hwnd), WM_KEYUP, WPARAM(VK_RETURN.0 as usize), up_lparam);
+    }
+}
+
 fn act(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
     let identity = params.get("window").and_then(Value::as_object).ok_or_else(|| err(INVALID_REQUEST, "missing_window"))?;
     let win = resolve(identity)?;
@@ -1397,16 +1419,17 @@ fn act(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
             let value = str_of(action, "value").ok_or_else(|| err(INVALID_REQUEST, "missing_value"))?;
             let submit = action.get("submit").and_then(Value::as_bool).unwrap_or(false);
             let pattern = value_pattern(&target).ok_or_else(|| err(UNSUPPORTED, "value_unavailable"))?;
+            // 浏览器地址栏在部分版本需先聚焦再写入值，随后用完整扫描码消息提交；全流程保持后台语义，不注入全局真实键鼠。
+            if submit {
+                let _ = unsafe { target.SetFocus() };
+            }
             // 通过 COM UIA ValuePattern 直接写入 UTF-16 字符串，天然绕过中文输入法（IME）组合态拦截。
             unsafe { pattern.SetValue(&BSTR::from(value)) }.map_err(com)?;
             let read_back = unsafe { pattern.CurrentValue() }.map(|value| value.to_string()).unwrap_or_default();
             if submit {
                 let _ = unsafe { target.SetFocus() };
-                unsafe {
-                    let _ = PostMessageW(Some(win.hwnd), WM_KEYDOWN, WPARAM(VK_RETURN.0 as usize), LPARAM(0));
-                    let _ = PostMessageW(Some(win.hwnd), WM_KEYUP, WPARAM(VK_RETURN.0 as usize), LPARAM(0));
-                }
-                std::thread::sleep(Duration::from_millis(80));
+                post_return_key(&target, win.hwnd);
+                std::thread::sleep(Duration::from_millis(120));
             }
             Ok(receipt(if read_back == value { "verified" } else { "dispatched" }))
         }
@@ -1759,5 +1782,21 @@ mod tests {
         assert_eq!(pick_static_label_value("状态", Some("   ")), None);
         assert_eq!(pick_static_label_value("", Some("页面：详情页")), Some("页面：详情页".to_string()));
         assert_eq!(pick_static_label_value("状态", None), None);
+    }
+
+    #[test]
+    fn return_key_lparam_encodes_scancode_and_transition_flags() {
+        // 标准回车扫描码 0x1C：按下时 repeat=1、scan=0x1C、无抬起位。
+        let down = return_key_lparam(0x1C, false) as u32;
+        assert_eq!(down & 0xFFFF, 1);
+        assert_eq!((down >> 16) & 0xFF, 0x1C);
+        assert_eq!(down & (1 << 30), 0);
+        assert_eq!(down & (1 << 31), 0);
+        // 抬起时保留 repeat=1、scan=0x1C，且置位 previous(30) 与 transition(31)。
+        let up = return_key_lparam(0x1C, true) as u32;
+        assert_eq!(up & 0xFFFF, 1);
+        assert_eq!((up >> 16) & 0xFF, 0x1C);
+        assert_ne!(up & (1 << 30), 0);
+        assert_ne!(up & (1 << 31), 0);
     }
 }

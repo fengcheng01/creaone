@@ -107,6 +107,18 @@ export class ComputerUseTelemetry {
     };
   }
 
+  /** 按稳定原因码返回脱敏失败计数，独立于 summary() 以保持既有汇总契约不变。 */
+  failureSummary(): Record<string, Record<string, number>> {
+    const out: Record<string, Record<string, number>> = {};
+    for (const category of categories) {
+      const stats = this.stats.get(category)!;
+      if (stats.failureReasons.size > 0) {
+        out[category] = Object.fromEntries(stats.failureReasons.entries());
+      }
+    }
+    return out;
+  }
+
   reset(): void {
     for (const category of categories) this.stats.set(category, newStats());
   }

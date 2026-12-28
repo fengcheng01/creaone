@@ -162,6 +162,47 @@ CI 映射见 `scripts/ci-plan.mjs`：电脑操作各层源码变更会运行专�
 - **内置 Agent 真实模型端到端对照**：如需补充内置 Agent 连接真实在线 LLM 的耗时对照，可在配置 `CREAONE_NL_MODEL_BASE_URL` / `CREAONE_NL_MODEL_API_KEY` / `CREAONE_NL_MODEL_ID` 后重跑 `--mode live`。
 - **候选包 MSVC 门禁与签名权限归属**：Windows MSVC 正式候选包构建、签名后的 macOS `CreaOne.app` TCC 权限归属及 CI 运行记录仍按既有发版/CI 门禁验收，不在本次改动范围内。
 
+### 2026-12-28 实用性、稳定性与效率专项优化（分支 `fix/computer-use-reliability`）
+
+基于 `main`（`cf3065a`）在独立 worktree 中针对可靠性、重复审批、目标一致性、执行效率与 UI 状态展示完成专项治理，维持原有「原生语义优先、视觉按需辅助」架构。
+
+#### 核心修复
+- **前置条件与语义提交（P1）**：
+  - `src/integrations/computer-use/manager.ts`：新增 `freshElementByPath()`，修复控件重定位后 `expectationHolds()` 仍查询旧路径的缺陷；将 helper 省略的空字符串值归一化为 `""`；返回脱敏结构化失败详情（仅字段键名，绝不泄漏输入原文），并识别 `set_value` 误把 `action.expect` 当作动作后期望结果的场景提示改用顶层 `waitFor`。
+  - `native/desktop-helper/windows/src/main.rs`：加固 `set_value(submit: true)`（先聚焦再写入、优先投递到有效控件 HWND 并回退窗口 HWND、使用 `MapVirtualKeyW` 计算扫描码发送完整 `WM_KEYDOWN` / `WM_CHAR` / `WM_KEYUP` `lParam`），全流程保持后台语义不注入全局真实键鼠。
+- **失败原因细分、重复审批与授权透明度（P1）**：
+  - `common/computer-use.ts` / `src/integrations/computer-use/errors.ts` / `src/tools/desktop-tools.ts`：新增 `scope_mismatch`、`mode_not_granted`、`action_blocked`、`verification_failed` 枚举与精准恢复提示，统一复用 `errors.ts` 映射，消除 `action_blocked` / `pagination_not_allowed` 误报 `approval_denied`；`buildDesktopExecutionTrace()` 补充后置验证失败追踪。
+  - **高后果正则误报治理**：将 `DESKTOP_HIGH_IMPACT_ACTION_PATTERN` 中的裸词 `公开` 收紧为 `公开发布|公开分享|公开可见|设为公开|转为公开|对外公开`，消除已授权 Edge 浏览器导航到「公开测试页」时误触发第 2 次强制 L3 审批的问题，同时保留全部高后果动作独立强确认。
+  - 保留既有安全契约：`allow_once` 同轮变更 `taskSummary`（场景 C）仍需重新确认但明确说明变更原因；`desktop_read({ allowPaginate: true })` 缺权限（场景 D）仍抛出 `pagination_not_allowed` 并精确归类 `scope_mismatch`。`publicState().binding` 如实暴露 `actionGrant` 与 `targetKind`（先标准后完整访问如实显示 `strict`，不暗中升权）。
+- **目标一致性与端到端效率（P1）**：
+  - `src/runtime/agent-loop.ts`：锁定 `desktop_browser` 或排除工作浏览器时本轮直接裁剪 `browser_*` 工具定义；新增 `collapseStaleDesktopObservations()` 即时折叠过期观察控件数组（始终保留最新 1 次）。
+  - `src/runtime/progress-guard.ts`：对桌面/浏览器观察结果剥离易变元字段（`observationId`/`revision`/`capturedAt`/`snapshotId`/`elapsedMs` 等）识别无进展空转（第 3 次 nudge / 第 4 次 stop）；`desktop_act` 规范目标键忽略易变 `actionId`；`approval_denied` / `cancelled` 第 1 次立即收敛。
+- **UI 状态胶囊、浮层防偏移与脱敏统计（P2）**：
+  - `renderer/src/utils/desktopStatusPill.ts` / `computerUse.ts` / `ChatStage.tsx` / `TurnActivity.tsx` / `app.css`：新增 `waitingApproval` 优先级、清晰展示目标类型（本机浏览器/桌面应用）与确认策略；为展开浮层增加 `visualViewport` 缩放/滚动与 `ResizeObserver` 防 DPI 缩放偏移；窄窗口保留 `.desktop-grant-badge`；展开态细化失败原因标签。
+  - `src/integrations/computer-use/telemetry.ts`：保持 `summary()` 完全脱敏不暴露原因字段，新增独立 `failureSummary()` 返回脱敏原因码计数。
+
+#### 四口径验收结果
+
+1. **实际安装版验收结果**：未在本机执行签名安装版（2.0.10 打包版）回归验收。
+2. **本地调试版验收结果**（Windows x64 + 最新 release 编译 helper + 真实 CreaOne HTTP+SSE 运行时 + 模拟模型 + 严格隔离 WinForms 窗口与独立 profile 本机 Microsoft Edge，运行 `node scripts/verify-computer-use-reliability.mjs --rounds 3`）：
+   - **任务 1（本机 Edge 语义地址栏导航并读取本地合成公开测试页，×3）**：**3/3 完成**，`hadPreconditionFailed: false`，`edgeActState: verified`，`approvals: 1`（修复高后果正则误伤「公开」后由 2 次降至 1 次），`failures: 0`，`screenshots: 0`，`modelRequests: 5`，`toolCalls: 4`，`tokens: 6520`，耗时 `1346 / 1487 / 1559 ms`。
+   - **任务 2（独立 WinForms 窗口 6 字段填写 + 勾选 + 保存验证，×3）**：**3/3 完成**，`approvals: 1`，`failures: 0`，`screenshots: 0`，`modelRequests: 5`，`toolCalls: 4`，`tokens: 6520`，耗时 `6607 / 8508 / 8809 ms`。
+   - **任务 3（跨页读取 15 行合成表格并核对前导零/小数/重复值，×3）**：**3/3 完成**，`rowsTotal: 15`，`completeness: partial`（`pagination_unavailable`），`approvals: 1`，`failures: 0`，`screenshots: 0`，`modelRequests: 4`，`toolCalls: 3`，`tokens: 5216`，耗时 `6779 / 4463 / 5055 ms`。
+   - **任务 4（连续追问锁本机 Edge 目标一致性，×3）**：**3/3 完成**（未调用 `browser_*`），`approvals: 1`，`failures: 0`，`screenshots: 0`，`modelRequests: 5`，`toolCalls: 3`，`tokens: 6520`，耗时 `1141 / 1136 / 1425 ms`。
+   - **任务 5（停止任务后零派发，×3）**：**3/3 完成**（停止后动作全部 `not_dispatched` + `cancelled`，`binding: null`），`approvals: 1`，`failures: 1`（预期被阻断），`screenshots: 0`，`modelRequests: 5`，`toolCalls: 4`，`tokens: 6520`，耗时 `2180 / 2321 / 2038 ms`。
+   - **4 项反向安全回归**：拒绝授权不重复弹窗且不绕过（通过）、撤销授权清空绑定（通过）、敏感密码框脱敏与拦截（通过）、目标变更/窗口关闭后拒绝派发（通过，`failureReason: window_changed`）。
+   - 注：`scripts/verify-computer-use-adaptive.mjs --mode contract --desktop real` 在本机因既有 `legacy m1` 空字段严格比对 `null !== ''` 未通过，未修改该脚本。
+3. **自动化单测及模拟测试结果**：
+   - Rust `cargo test`：**10 passed, 0 failed**（含新增 `return_key_lparam_encodes_scancode_and_transition_flags`）；`cargo build --release --locked`：**成功**。
+   - Computer Use 与效率回归 `node --test test/computer-use-*.test.mjs test/browser-route.test.mjs test/agent-efficiency.test.mjs test/agent-loop-telemetry.test.mjs test/session-host-tools.test.mjs`：**153 tests, 152 pass, 0 fail, 1 skipped**。
+   - 前端单元测试 `npm --prefix renderer test`：**648 pass, 1 fail**（包含新增 `computer-use-ui.test.mjs` 全部通过；唯一失败为 `main` 既有 `renderer/test/turn-cap-tooltip.test.mjs` 在 Windows 的路径拼写问题，未修改）。
+   - `npm run typecheck && npm run lint`：**0 错误**；`npm --prefix renderer run build`：**通过**；主进程 `tsc`：**通过**。
+4. **未验证事项**：
+   - macOS 15 ARM64 实机 5 大任务 × 3 轮及反向安全回归（本机为 Windows x64）；
+   - 签名安装版 Windows/macOS 客户端端到端实测与 UI 窄窗口/Windows 125%/150% DPI 缩放真机人工目检；
+   - 连接真实在线 LLM（如 MiMo Flash）的端到端延迟、Token 用量与重复审批对照；
+   - DeskDive MCP 仅保持现有独立状态边界，未执行页面操作对比或替代。
+
 ## 上游引用
 
 实现时参考了上游项目 Freefall（MIT License, Copyright (c) 2026 Freefall contributors，提交 `a85dec96ac00fbbd59b36a1f308a3b57c9a1c16a`）的边界划分，未复制其源代码；引用同时记录在 helper 清单的 `upstream` 字段。

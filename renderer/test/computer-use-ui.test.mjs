@@ -408,4 +408,35 @@ test("紧凑桌面状态胶囊与等值比较：优先级清晰、状态未变�
   const jumpsCss = historyCss.slice(historyCss.indexOf(".history-jumps {"), historyCss.indexOf("}", historyCss.indexOf(".history-jumps {")) + 1);
   assert.match(jumpsCss, /position:\s*absolute;/u);
   assert.doesNotMatch(historyCss.slice(historyCss.indexOf(".history-jumps button {")), /backdrop-filter/u);
+
+  // 新增：待审批优先级、目标类型与确认策略透出、窄窗口保留徽标与视口缩放监听
+  const waiting = buildDesktopStatusPillModel({
+    desktopState: { ...stateA, actionPhase: "dispatching" },
+    missingDesktopPermission: null,
+    readyPermissionKey: null,
+    loadingSessionData: false,
+    waitingApproval: true,
+  });
+  assert.equal(waiting.visible, true);
+  assert.equal(waiting.tone, "warn");
+  assert.equal(waiting.badge, "待审批");
+  assert.equal(waiting.running, false);
+
+  const browserGrant = formatDesktopGrantSummary({
+    ...sampleBinding,
+    targetKind: "desktop_browser",
+    actionGrant: "window_once",
+  });
+  assert.equal(browserGrant.targetKindLabel, "本机浏览器");
+  assert.equal(browserGrant.grantPolicyLabel, "任务范围一次确认");
+  assert.equal(
+    isSameDesktopPublicState(
+      { ...stateA, binding: { ...sampleBinding, actionGrant: "strict" } },
+      { ...stateA, binding: { ...sampleBinding, actionGrant: "window_once" } },
+    ),
+    false,
+  );
+  assert.match(stage, /visualViewport\?\.addEventListener\("resize"/u);
+  assert.match(stage, /ResizeObserver/u);
+  assert.doesNotMatch(css.slice(css.indexOf(".desktop-grant-bar { max-width: min(210px")), /\.desktop-grant-badge\s*\{\s*display:\s*none;/u);
 });

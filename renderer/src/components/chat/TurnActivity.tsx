@@ -552,7 +552,17 @@ export const TurnActivity = memo(function TurnActivity({
           const stepAwaitingApproval = tool.status === "running" && approvals.pending.some(item =>
             item.callId === tool.callId ||
             ((isComputerUse || isWorkBrowser) && item.toolName === tool.toolName));
+          const cuFailureReason = tool.execution?.computerUse?.failureReason;
           const stepDispatchedOnly = tool.status === "done" && Boolean(tool.summary && /待核对|待重新观察确认/u.test(tool.summary));
+          const errorLabel = cuFailureReason === "scope_mismatch" ? "范围不匹配"
+            : cuFailureReason === "precondition_failed" ? "前置条件不成立"
+              : cuFailureReason === "unsupported_action" ? "不支持"
+                : cuFailureReason === "verification_failed" ? "验证未确认"
+                  : cuFailureReason === "approval_denied" || tool.summary?.includes("已拒绝") ? "已拒绝"
+                    : cuFailureReason === "not_dispatched" ? "未发出"
+                      : cuFailureReason === "stale_observation" ? "目标已变"
+                        : cuFailureReason === "action_blocked" ? "已拦截"
+                          : "失败";
           const badgeClass = stepAwaitingApproval ? "badge running" :
             browserOutcomeUnknown || stepDispatchedOnly || stepStopped ? "badge" :
               tool.status === "running" ? "badge running" :
@@ -561,7 +571,7 @@ export const TurnActivity = memo(function TurnActivity({
             browserOutcomeUnknown ? "待确认" :
               stepStopped ? "用户停止" :
                 tool.status === "running" ? "执行中" :
-                  tool.status === "error" ? (tool.summary?.includes("已拒绝") ? "已拒绝" : "失败") :
+                  tool.status === "error" ? errorLabel :
                     stepDispatchedOnly ? "已发出" :
                       (isComputerUse || isWorkBrowser) ? "执行成功" : tool.riskLevel;
           const argPreview = isCall ? summarizeToolArgs(tool.args) : "";

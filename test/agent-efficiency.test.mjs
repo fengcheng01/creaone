@@ -595,3 +595,37 @@ test('轮次终态不等待临时目录清理，下一轮可立即开始且关�
   assert.equal(closed, true);
   assert.equal(existsSync(cleanedDirs[0]), false);
 });
+
+test('TurnProgressGuard：忽略易变观察元字段识别无进展空转，且拒权后第 1 次立即收敛', () => {
+  const guard = new TurnProgressGuard();
+  const baseInput = { windowBindingId: 'wb-1' };
+  const obs = (id, rev, ts) => ({
+    toolName: 'desktop_observe',
+    input: baseInput,
+    ok: true,
+    summary: '操作完成',
+    output: {
+      windowBindingId: 'wb-1',
+      observationId: id,
+      revision: rev,
+      capturedAt: ts,
+      elements: [{ elementId: 'e1', role: 'button', name: '确定', actions: ['click'], enabled: true }],
+    },
+  });
+  assert.equal(guard.record(obs('obs-1', 1, '2026-12-28T06:00:01Z')).action, 'continue');
+  assert.equal(guard.record(obs('obs-2', 2, '2026-12-28T06:00:02Z')).action, 'continue');
+  const third = guard.record(obs('obs-3', 3, '2026-12-28T06:00:03Z'));
+  assert.equal(third.action, 'nudge');
+  const fourth = guard.record(obs('obs-4', 4, '2026-12-28T06:00:04Z'));
+  assert.equal(fourth.action, 'stop');
+
+  const deniedGuard = new TurnProgressGuard();
+  const denied = deniedGuard.record({
+    toolName: 'desktop_act',
+    input: { windowBindingId: 'wb-1', action: { actionId: 'a1', kind: 'click', elementId: 'e1' } },
+    ok: false,
+    summary: '动作未发出：approval_denied',
+    failureReason: 'approval_denied',
+  });
+  assert.equal(denied.action, 'stop');
+});

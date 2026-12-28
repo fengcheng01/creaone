@@ -46,6 +46,8 @@ export function isSameDesktopPublicState(
     || pb.mode !== nb.mode
     || pb.expiresAt !== nb.expiresAt
     || pb.grantScope !== nb.grantScope
+    || pb.actionGrant !== nb.actionGrant
+    || pb.targetKind !== nb.targetKind
   ) {
     return false;
   }
@@ -82,33 +84,36 @@ export interface DesktopStatusPillModel {
   label: string;
   badge: string;
   targetText?: string;
+  targetKindLabel?: string;
   running: boolean;
   hasBinding: boolean;
   hasPermissionNotice: boolean;
   hasHandoff: boolean;
+  waitingApproval?: boolean;
 }
 
 /**
  * 收敛对话输入框工具栏内的 Computer Use 紧凑状态胶囊展示模型：
- * 优先级：人工接管 > 权限异常 > 权限已就绪 > 授权窗口（运行中 / 已授权）。
+ * 优先级：人工接管 > 审批待处理 > 权限异常 > 权限已就绪 > 授权窗口（运行中 / 已授权）。
  */
 export function buildDesktopStatusPillModel(input: {
   desktopState: DesktopPublicState | null | undefined;
   missingDesktopPermission: DesktopPermissionKey | null;
   readyPermissionKey: DesktopPermissionKey | null;
   loadingSessionData: boolean;
+  waitingApproval?: boolean;
 }): DesktopStatusPillModel {
-  const { desktopState, missingDesktopPermission, readyPermissionKey, loadingSessionData } = input;
+  const { desktopState, missingDesktopPermission, readyPermissionKey, loadingSessionData, waitingApproval = false } = input;
   const hasHandoff = Boolean(desktopState?.handoffRequired);
   const hasBinding = Boolean(desktopState?.binding);
   const hasPermissionNotice = Boolean((missingDesktopPermission || readyPermissionKey) && !hasHandoff);
   const phase = desktopState?.actionPhase;
   const running = Boolean(
-    hasBinding && !hasHandoff && (phase === "observing" || phase === "reading" || phase === "dispatching"),
+    hasBinding && !hasHandoff && !waitingApproval && (phase === "observing" || phase === "reading" || phase === "dispatching"),
   );
   const summary = desktopState?.binding ? formatDesktopGrantSummary(desktopState.binding) : null;
 
-  if (loadingSessionData || (!hasHandoff && !hasPermissionNotice && !hasBinding)) {
+  if (loadingSessionData || (!hasHandoff && !waitingApproval && !hasPermissionNotice && !hasBinding)) {
     return {
       visible: false,
       tone: "active",
@@ -118,6 +123,7 @@ export function buildDesktopStatusPillModel(input: {
       hasBinding,
       hasPermissionNotice,
       hasHandoff,
+      waitingApproval: false,
     };
   }
 
@@ -127,11 +133,27 @@ export function buildDesktopStatusPillModel(input: {
       tone: "warn",
       label: summary?.target || "需要人工接管",
       badge: "需接管",
-      ...(summary?.target ? { targetText: summary.target } : {}),
+      ...(summary?.target ? { targetText: summary.target, targetKindLabel: summary.targetKindLabel } : {}),
       running: false,
       hasBinding,
       hasPermissionNotice,
       hasHandoff,
+      waitingApproval,
+    };
+  }
+
+  if (waitingApproval) {
+    return {
+      visible: true,
+      tone: "warn",
+      label: summary?.target || "电脑操作",
+      badge: "待审批",
+      ...(summary?.target ? { targetText: summary.target, targetKindLabel: summary.targetKindLabel } : {}),
+      running: false,
+      hasBinding,
+      hasPermissionNotice,
+      hasHandoff,
+      waitingApproval: true,
     };
   }
 
@@ -146,6 +168,7 @@ export function buildDesktopStatusPillModel(input: {
       hasBinding,
       hasPermissionNotice,
       hasHandoff,
+      waitingApproval: false,
     };
   }
 
@@ -160,6 +183,7 @@ export function buildDesktopStatusPillModel(input: {
       hasBinding,
       hasPermissionNotice,
       hasHandoff,
+      waitingApproval: false,
     };
   }
 
@@ -171,9 +195,11 @@ export function buildDesktopStatusPillModel(input: {
     label: targetText,
     badge: running ? (phaseBadge || "执行中") : "已授权",
     targetText,
+    ...(summary?.targetKindLabel ? { targetKindLabel: summary.targetKindLabel } : {}),
     running,
     hasBinding,
     hasPermissionNotice,
     hasHandoff,
+    waitingApproval: false,
   };
 }

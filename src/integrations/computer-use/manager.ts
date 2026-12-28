@@ -493,6 +493,10 @@ export class DesktopControlManager {
     context.turnFailureCounts.delete(turnId);
   }
 
+  telemetryFailureSummary(): Record<string, Record<string, number>> {
+    return this.telemetry.failureSummary();
+  }
+
   telemetrySummary(): ComputerUseView['telemetry'] {
     return this.telemetry.summary();
   }
@@ -510,6 +514,7 @@ export class DesktopControlManager {
           title: activeBinding.identity.title,
           windowBindingId: activeBinding.windowBindingId,
           capabilities: activeBinding.capabilities,
+          targetKind: isDesktopBrowserApp(activeBinding.identity.appId) ? 'desktop_browser' as const : 'desktop_app' as const,
         }
       : sessionGrant
         ? {
@@ -517,6 +522,7 @@ export class DesktopControlManager {
             title: sessionGrant.identity.title,
             windowBindingId: sessionGrant.windowBindingId,
             capabilities: sessionGrant.capabilities,
+            targetKind: isDesktopBrowserApp(sessionGrant.identity.appId) ? 'desktop_browser' as const : 'desktop_app' as const,
           }
         : null;
     return buildComputerUseGuidance({
@@ -615,6 +621,8 @@ export class DesktopControlManager {
           title: activeBinding.identity.title, appId: activeBinding.identity.appId, mode: activeBinding.mode,
           capabilities: [...activeBinding.capabilities], grantedAt: activeBinding.grantedAt,
           expiresAt: activeBinding.expiresAt, grantScope: activeBinding.grantScope,
+          actionGrant: this.effectiveActionGrant(activeBinding),
+          targetKind: isDesktopBrowserApp(activeBinding.identity.appId) ? 'desktop_browser' as const : 'desktop_app' as const,
           taskScope: {
             summary: activeBinding.taskScope.summary,
             allowedActions: [...activeBinding.taskScope.allowedActions],
@@ -626,6 +634,12 @@ export class DesktopControlManager {
             title: sessionGrant.identity.title, appId: sessionGrant.identity.appId, mode: sessionGrant.mode,
             capabilities: [...sessionGrant.capabilities], grantedAt: sessionGrant.grantedAt,
             expiresAt: sessionGrant.expiresAt, grantScope: 'session' as const,
+            actionGrant: sessionGrant.mode !== 'drive'
+              && sessionGrant.actionGrant === 'window_once'
+              && this.sessionPermissionMode(sessionGrant.sessionId) === 'full'
+              ? 'window_once' as const
+              : 'strict' as const,
+            targetKind: isDesktopBrowserApp(sessionGrant.identity.appId) ? 'desktop_browser' as const : 'desktop_app' as const,
             taskScope: {
               summary: sessionGrant.taskScope.summary,
               allowedActions: [...sessionGrant.taskScope.allowedActions],
@@ -1207,13 +1221,15 @@ export class DesktopControlManager {
     const missing = sortDesktopTaskActions(missingCategories);
     if (!missing.length) return;
     const missingLabels = formatDesktopTaskActions(missing);
+    const currentLabels = formatDesktopTaskActions(binding.taskScope.allowedActions);
     const target = `应用：${binding.identity.appName} ｜ 窗口：${binding.identity.title.slice(0, 120)} ｜ 追加：${missingLabels}`;
     await this.approve(scope, context, {
       toolName,
       commandOrPath: target,
       title: '允许追加本任务窗口的动作范围？',
-      detail: `当前任务「${binding.taskScope.summary}」请求集中追加以下常规动作范围：${missingLabels}`
-        + `${purposes ? `（本次涉及：${purposes}）` : ''}。`
+      detail: `当前已批准范围：${currentLabels}。\n`
+        + `本次新增范围：${missingLabels}${purposes ? `（触发操作：${purposes}）` : ''}。\n`
+        + `原因：任务「${binding.taskScope.summary}」请求超出当前已批准类别的常规动作，需集中确认一次。\n`
         + '批准后将一次性并入当前任务/本轮授权范围，本任务后续同类常规操作不再重复弹窗，不自动延续到后续新任务；支付、对外发送、删除等高后果操作仍会单独确认。',
       riskLevel: 'L2',
       allowSession: false,
@@ -1495,11 +1511,20 @@ export class DesktopControlManager {
           }
           return `${parts.join('；')}。密码框等敏感区域会自动遮罩。`;
         })();
+    const targetKindLabel = isDesktopBrowserApp(identity.appId) ? '本机浏览器' : '桌面应用';
+    const isTaskRenewal = Boolean(sameTurn && existing && sameTurnTaskChanged && !reusingSessionGrant && !expansion);
+    const previousTaskSummary = isTaskRenewal ? existing!.taskScope.summary : undefined;
+    const previousAllowedText = baseForExpansion
+      ? formatDesktopTaskActions(baseForExpansion.taskScope.allowedActions)
+      : undefined;
     const taskScopeLines = [
+      `目标类型：${targetKindLabel}`,
       `目标应用：${identity.appName}（窗口：${identity.title.slice(0, 120)}）`,
+      ...(previousTaskSummary ? [`变更原因：本轮此前已以「仅本次」授权任务「${previousTaskSummary}」，本次请求变更为新任务「${nextTaskScope.summary}」，因此需重新确认。`] : []),
+      ...(previousAllowedText ? [`当前已批准范围：${previousAllowedText}。`] : []),
       `任务目的：任务目标：${nextTaskScope.summary}`,
       `预期操作范围：允许动作范围：${formatDesktopTaskActions(nextTaskScope.allowedActions)}。${expansion ? '扩大后的能力范围：' : '能力明细：'}${caps}。模式：${desktopModeLabels[mode]}。`,
-      ...(addedActions.length > 0 ? [`本次集中追加：${formatDesktopTaskActions(addedActions)}。`] : []),
+      ...(addedActions.length > 0 ? [`本次新增范围：${formatDesktopTaskActions(addedActions)}。`] : []),
       `数据去向：${dataDestination}`,
     ];
     const target = `应用：${identity.appName} ｜ 窗口：${identity.title.slice(0, 120)}`;
@@ -1529,8 +1554,9 @@ export class DesktopControlManager {
       riskLevel: allowSession ? 'L2' : 'L3',
       allowSession,
       ...(allowSession ? { sessionGrantLabel } : {}),
-      ...(expansion ? { guardrailReason: '扩大电脑操作授权范围，需要再次确认' }
-        : isDrive ? { guardrailReason: '真实键鼠控制仅允许单次授权' } : {}),
+      ...(expansion ? { guardrailReason: '当前操作超出已批准的窗口授权范围，需要确认新增部分' }
+        : isTaskRenewal ? { guardrailReason: '本轮此前为「仅本次」单任务授权，切换为新任务目标需重新确认' }
+          : isDrive ? { guardrailReason: '真实键鼠控制仅允许单次授权' } : {}),
       targetIdentity: identity,
     });
     // 批准后、签发租约前再次核验身份：等待确认期间窗口可能已经关闭或被重建。
@@ -2140,26 +2166,84 @@ export class DesktopControlManager {
     }
   }
 
-  /** 派发前重新解析目标：读回该控件此刻的状态，核对唯一性与可操作性。 */
-  private async freshElement(binding: DesktopBinding, element: BuiltElement, signal?: AbortSignal): Promise<WireElement | undefined> {
+  /** 派发前重新解析目标：按最新路径读回该控件此刻的状态，核对唯一性与可操作性。 */
+  private async freshElementByPath(binding: DesktopBinding, path: number[], signal?: AbortSignal): Promise<WireElement | undefined> {
+    const key = pathKey(path);
     const result = wireObserveResultSchema.parse(await this.call(DESKTOP_RPC_METHODS.observe, {
-      window: binding.identity, focus: { path: element.wire.path },
-      limits: { maxDepth: element.wire.path.length, maxNodes: 4, maxStringChars: 4096 }, includeValues: true,
+      window: binding.identity, focus: { path },
+      limits: { maxDepth: path.length, maxNodes: 4, maxStringChars: 4096 }, includeValues: true,
     }, { signal, timeoutMs: 3000 }));
     if (!sameWindow(result.window, binding.identity)) throw desktopError('target_changed');
-    return result.elements.find(item => pathKey(item.path) === element.key);
+    return result.elements.find(item => pathKey(item.path) === key);
   }
 
-  private async expectationHolds(binding: DesktopBinding, context: SessionContext, element: BuiltElement | undefined, expect: NonNullable<DesktopActionStepInput['expect']>, signal?: AbortSignal): Promise<boolean> {
-    const target = expect.elementId !== undefined ? this.requireElement(context, expect.elementId) : element;
-    if (!target) return false;
-    const fresh = await this.freshElement(binding, target, signal);
-    if (!fresh || fresh.secure) return false;
-    if (expect.enabled !== undefined && fresh.enabled !== expect.enabled) return false;
-    if (expect.checked !== undefined && (fresh.checked === 'checked') !== expect.checked) return false;
-    if (expect.textContains !== undefined && !(fresh.value ?? fresh.name ?? '').includes(expect.textContains)) return false;
-    if (expect.valueEquals !== undefined && fresh.value !== expect.valueEquals) return false;
-    return true;
+  private async freshElement(binding: DesktopBinding, element: BuiltElement, signal?: AbortSignal): Promise<WireElement | undefined> {
+    return this.freshElementByPath(binding, element.wire.path, signal);
+  }
+
+  /**
+   * 校验派发前必须已成立的前置条件（绝不泄漏控件原文或用户输入内容）：
+   * - 目标与当前 step 相同且已取得 fresh/relocated 时直接复用最新控件，不再查询已偏移的旧 path；
+   * - 空值字段在 helper 序列化时可能省略 value，比较 valueEquals 时将 undefined 归一化为空串 ""；
+   * - 识别模型将 expect 误作动作后期望结果（如 set_value 同时把 expect 设为目标值）的常见错误并给出可行动提示。
+   */
+  private async expectationHolds(
+    binding: DesktopBinding,
+    context: SessionContext,
+    step: DesktopActionStepInput,
+    element: BuiltElement | undefined,
+    currentFresh: { wire?: WireElement; path?: number[]; hasValues: boolean },
+    signal?: AbortSignal,
+  ): Promise<{ ok: true } | { ok: false; detail: string; hint?: string }> {
+    const expect = step.expect!;
+    const needsValueCheck = expect.textContains !== undefined || expect.valueEquals !== undefined;
+    const isSameTarget = expect.elementId === undefined || expect.elementId === step.elementId;
+    let fresh: WireElement | undefined;
+    if (isSameTarget) {
+      if (currentFresh.wire && (!needsValueCheck || currentFresh.hasValues)) {
+        fresh = currentFresh.wire;
+      } else if (currentFresh.path) {
+        fresh = await this.freshElementByPath(binding, currentFresh.path, signal);
+      } else if (element) {
+        fresh = await this.freshElement(binding, element, signal);
+      }
+    } else {
+      const target = this.requireElement(context, expect.elementId!);
+      fresh = await this.freshElement(binding, target, signal);
+      if (!fresh || fresh.role !== target.wire.role || (target.wire.name !== undefined && fresh.name !== target.wire.name)) {
+        const relocated = await this.relocateUniqueInWindow(binding, target, signal);
+        if (relocated) {
+          fresh = needsValueCheck
+            ? await this.freshElementByPath(binding, relocated.path, signal)
+            : relocated;
+        }
+      }
+    }
+    if (!fresh) {
+      return { ok: false, detail: '前置条件目标控件当前不存在或已失效（target_missing），本步没有发出' };
+    }
+    if (fresh.secure || fresh.role === 'secure_text_field') {
+      return { ok: false, detail: '前置条件目标属于敏感控件（sensitive_target），本步没有发出' };
+    }
+    const failedFields: string[] = [];
+    if (expect.enabled !== undefined && fresh.enabled !== expect.enabled) failedFields.push('enabled');
+    if (expect.checked !== undefined && (fresh.checked === 'checked') !== expect.checked) failedFields.push('checked');
+    if (expect.textContains !== undefined && !(fresh.value ?? fresh.name ?? '').includes(expect.textContains)) {
+      failedFields.push('textContains');
+    }
+    if (expect.valueEquals !== undefined && (fresh.value ?? '') !== expect.valueEquals) {
+      failedFields.push('valueEquals');
+    }
+    if (failedFields.length === 0) return { ok: true };
+    const valueFieldFailed = failedFields.includes('valueEquals') || failedFields.includes('textContains');
+    const looksLikePostExpect = step.kind === 'set_value' && isSameTarget && valueFieldFailed && (
+      (expect.valueEquals !== undefined && expect.valueEquals === step.value)
+      || (expect.textContains !== undefined && typeof step.value === 'string' && step.value.includes(expect.textContains))
+    );
+    const detail = looksLikePostExpect
+      ? `前置条件 [${failedFields.join(', ')}] 不成立，本步没有发出。action.expect 只校验派发前已成立的状态；如需校验 set_value 执行后的结果，请移除 action.expect 并改用顶层 waitFor`
+      : `前置条件 [${failedFields.join(', ')}] 不成立，本步没有发出`;
+    return { ok: false, detail, ...(looksLikePostExpect ? { hint: detail } : {}) };
   }
 
   private receiptFor(item: PlannedStep, index: number, patch: Partial<DesktopActionReceipt>): DesktopActionReceipt {
@@ -2185,6 +2269,7 @@ export class DesktopControlManager {
     if (context.actions >= maxActionsPerBinding) return this.refused(item, index, 'budget_exceeded', 'budget_exceeded');
     // 派发前获取新鲜状态：核对窗口身份与唯一目标。
     let fresh: WireElement | undefined;
+    let freshHasValues = true;
     let targetPath: number[] | undefined = element?.wire.path;
     let targetRole: string | undefined = element?.wire.role;
     let targetName: string | undefined = element?.wire.name;
@@ -2209,6 +2294,7 @@ export class DesktopControlManager {
           );
         }
         fresh = relocated;
+        freshHasValues = false;
         targetPath = relocated.path;
         targetRole = relocated.role;
         targetName = relocated.name;
@@ -2219,8 +2305,15 @@ export class DesktopControlManager {
         return this.refused(item, index, 'capability_insufficient', 'unsupported_action');
       }
     }
-    if (step.expect && !(await this.expectationHolds(binding, context, element, step.expect, scope.signal))) {
-      return this.refused(item, index, 'action_blocked', 'precondition_failed', '前置条件不成立，本步没有发出');
+    if (step.expect) {
+      const check = await this.expectationHolds(
+        binding, context, step, element,
+        { wire: fresh, path: targetPath, hasValues: freshHasValues },
+        scope.signal,
+      );
+      if (!check.ok) {
+        return this.refused(item, index, 'action_blocked', 'precondition_failed', check.detail);
+      }
     }
     this.lock.enterFlight();
     context.actions += 1;
@@ -2357,7 +2450,10 @@ export class DesktopControlManager {
         const binding = this.assertReady(scope, context);
         if (input.windowBindingId !== binding.windowBindingId) throw desktopError('not_bound');
         if (!bindingCovers(binding, 'act')) {
-          throw desktopError('action_blocked', '当前授权只读；操作类任务请使用后台语义模式传 scope: { capabilities: ["read", "act"] }，无需升级到真实键鼠');
+          throw Object.assign(
+            desktopError('action_blocked', '当前授权范围仅包含只读，不包含操作控件；请在观察时申请 scope: { capabilities: ["read", "act"], allowedActions: [...] } 集中追加授权，无需升级到真实键鼠'),
+            { explicitFailureReason: 'scope_mismatch' as DesktopFailureReason },
+          );
         }
         const latest = context.latest;
         if (!latest || latest.observation.observationId !== input.observationId) throw desktopError('stale_observation');
@@ -2563,7 +2659,9 @@ export class DesktopControlManager {
         const submittedStep = plan.find(item => item.step.kind === 'set_value' && item.step.submit === true);
         if (postActionNote) next = postActionNote;
         else if (last.state !== 'unknown') {
-          if (last.failureReason === 'unsupported_action' || receipts[failedAt]?.failureReason === 'unsupported_action') {
+          if (last.failureReason === 'precondition_failed' && last.error) {
+            next = last.error;
+          } else if (last.failureReason === 'unsupported_action' || receipts[failedAt]?.failureReason === 'unsupported_action') {
             next = '目标控件不支持此动作，不要重复尝试同一动作或变换无效参数。请说明能力限制。';
           } else if (wait?.timedOut) {
             next = '动作已发出，但等待条件超时；请重新 desktop_observe 确认目标应用的当前状态，不要重复动作。';
