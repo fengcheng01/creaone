@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { computeFloatingTooltipPosition } from '../src/utils/floatingTooltip.ts';
 
-const root = new URL('..', import.meta.url).pathname;
+const root = fileURLToPath(new URL('..', import.meta.url));
 
 test('对话中间标签悬浮时优先向下展开', () => {
   const pos = computeFloatingTooltipPosition({
