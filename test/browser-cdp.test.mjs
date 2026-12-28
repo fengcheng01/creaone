@@ -1874,7 +1874,7 @@ test('P1-2：真实分页跨页相同内容合法记录不丢失，虚拟滚动�
   assert.equal(realPaginated.deduped, false);
   assert.equal(realPaginated.rows.length, 4);
 
-  // 真实分页若提供唯一 rowKey 且键与内容一致，可安全去重重叠行
+  // 真实分页默认全量保留：不推测 rowKey/rowIndex 全局唯一性，即便相同 rowKey 或末页仅 1 条重新编号也绝不丢行
   const keyedPaginated = mergePaginatedTableRows(
     [['华东', '100'], ['华南', '100']],
     [['华南', '100'], ['华北', '200']],
@@ -1884,9 +1884,34 @@ test('P1-2：真实分页跨页相同内容合法记录不丢失，虚拟滚动�
       incomingMeta: [{ rowKey: 'id-2' }, { rowKey: 'id-3' }],
     },
   );
-  assert.equal(keyedPaginated.deduped, true);
-  assert.equal(keyedPaginated.identityReliable, true);
-  assert.equal(keyedPaginated.rows.length, 3);
+  assert.equal(keyedPaginated.deduped, false);
+  assert.equal(keyedPaginated.identityReliable, false);
+  assert.equal(keyedPaginated.rows.length, 4);
+
+  // 集成复审边界用例：最后一页只有 1 条记录且页面重新编号为 1，应严格保留 3 行
+  const lastSingleRenumbered = mergePaginatedTableRows(
+    [['华东', '100'], ['华南', '200']],
+    [['华东', '100']],
+    {
+      mode: 'pagination',
+      existingMeta: [{ rowKey: '1' }, { rowKey: '2' }],
+      incomingMeta: [{ rowKey: '1' }],
+    },
+  );
+  assert.equal(lastSingleRenumbered.deduped, false);
+  assert.equal(lastSingleRenumbered.rows.length, 3);
+
+  const lastSingleRowIndex = mergePaginatedTableRows(
+    [['华东', '100'], ['华南', '200']],
+    [['华东', '100']],
+    {
+      mode: 'pagination',
+      existingMeta: [{ rowIndex: 1 }, { rowIndex: 2 }],
+      incomingMeta: [{ rowIndex: 1 }],
+    },
+  );
+  assert.equal(lastSingleRowIndex.deduped, false);
+  assert.equal(lastSingleRowIndex.rows.length, 3);
 
   // 真实分页跨页内容相同但 rowKey 不同（两条独立业务记录）必须保留 4 条
   const distinctKeyPaginated = mergePaginatedTableRows(

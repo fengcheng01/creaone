@@ -1205,17 +1205,16 @@ export async function collectPageSnapshot(
 function hasReliableMeta(
   meta: TableRowIdentity[] | undefined,
   length: number,
-  allowRowIndex = true,
 ): meta is TableRowIdentity[] {
   if (!meta || meta.length !== length || length === 0) return false;
   return meta.every(item => (typeof item?.rowKey === 'string' && item.rowKey.length > 0)
-    || (allowRowIndex && typeof item?.rowIndex === 'number' && Number.isInteger(item.rowIndex) && item.rowIndex > 0));
+    || (typeof item?.rowIndex === 'number' && Number.isInteger(item.rowIndex) && item.rowIndex > 0));
 }
 
-function rowIdentityToken(item: TableRowIdentity | undefined, allowRowIndex = true): string | undefined {
+function rowIdentityToken(item: TableRowIdentity | undefined): string | undefined {
   if (!item) return undefined;
   if (typeof item.rowKey === 'string' && item.rowKey.length > 0) return `k:${item.rowKey}`;
-  if (allowRowIndex && typeof item.rowIndex === 'number' && Number.isInteger(item.rowIndex) && item.rowIndex > 0) {
+  if (typeof item.rowIndex === 'number' && Number.isInteger(item.rowIndex) && item.rowIndex > 0) {
     return `i:${item.rowIndex}`;
   }
   return undefined;
@@ -1223,7 +1222,7 @@ function rowIdentityToken(item: TableRowIdentity | undefined, allowRowIndex = tr
 
 /**
  * 合并分页或虚拟滚动表格数据：
- * - mode === 'pagination'（真实分页）：严禁仅凭文本或页内 aria-rowindex 去重，仅在两页均具备全局唯一 rowKey（且首键未重置）并且键值与内容一致时去重，防止跨页相同内容或每页从 1 计数的合法记录丢失；
+ * - mode === 'pagination'（真实分页）：默认全量顺序保留全部行，不推测 rowKey/rowIndex 的全局唯一性，确保任何重编号或重复记录都不丢行；
  * - mode === 'virtual_scroll'（虚拟滚动，默认兼容）：优先按可靠 rowKey/rowIndex 精准去重；无可靠标识时仅在连续重叠 >= 2 行时合并重叠，避免单行巧合误删。
  */
 export function mergePaginatedTableRows(
@@ -1232,7 +1231,6 @@ export function mergePaginatedTableRows(
   options: MergePaginatedRowsOptions = {},
 ): { rows: string[][]; deduped: boolean; meta: TableRowIdentity[]; identityReliable: boolean } {
   const mode = options.mode ?? 'virtual_scroll';
-  const allowRowIndex = mode !== 'pagination';
   const existingMeta: TableRowIdentity[] = options.existingMeta ?? existing.map(() => ({}));
   const incomingMeta: TableRowIdentity[] = options.incomingMeta ?? incoming.map(() => ({}));
   if (!existing.length) {
@@ -1240,7 +1238,7 @@ export function mergePaginatedTableRows(
       rows: incoming.map(r => [...r]),
       deduped: false,
       meta: incomingMeta.map(m => ({ ...m })),
-      identityReliable: hasReliableMeta(options.incomingMeta, incoming.length, allowRowIndex),
+      identityReliable: mode !== 'pagination' && hasReliableMeta(options.incomingMeta, incoming.length),
     };
   }
   if (!incoming.length) {
@@ -1248,33 +1246,35 @@ export function mergePaginatedTableRows(
       rows: existing,
       deduped: false,
       meta: existingMeta.map(m => ({ ...m })),
-      identityReliable: hasReliableMeta(options.existingMeta, existing.length, allowRowIndex),
+      identityReliable: mode !== 'pagination' && hasReliableMeta(options.existingMeta, existing.length),
+    };
+  }
+
+  // 真实分页默认全量保留，绝不推测行标识全局唯一性（包括末页只有 1 条且重新编号的情况）。
+  if (mode === 'pagination') {
+    return {
+      rows: [...existing.map(r => [...r]), ...incoming.map(r => [...r])],
+      deduped: false,
+      meta: [...existingMeta.map(m => ({ ...m })), ...incomingMeta.map(m => ({ ...m }))],
+      identityReliable: false,
     };
   }
 
   const rowTextSig = (row: string[]) => JSON.stringify(row);
-  // 真实分页仅信任非页内重置的显式 rowKey；若两页多行且首行 rowKey 相同，视作页内局部编号而非全局主键。
-  const pageLocalRowKeyReset = mode === 'pagination'
-    && existing.length > 1
-    && incoming.length > 1
-    && typeof existingMeta[0]?.rowKey === 'string'
-    && existingMeta[0].rowKey.length > 0
-    && existingMeta[0].rowKey === incomingMeta[0]?.rowKey;
-  const reliableBoth = !pageLocalRowKeyReset
-    && hasReliableMeta(options.existingMeta, existing.length, allowRowIndex)
-    && hasReliableMeta(options.incomingMeta, incoming.length, allowRowIndex);
+  const reliableBoth = hasReliableMeta(options.existingMeta, existing.length)
+    && hasReliableMeta(options.incomingMeta, incoming.length);
 
   if (reliableBoth) {
     const seen = new Map<string, string>();
     for (let i = 0; i < existing.length; i++) {
-      const token = rowIdentityToken(existingMeta[i], allowRowIndex);
+      const token = rowIdentityToken(existingMeta[i]);
       if (token) seen.set(token, rowTextSig(existing[i]));
     }
     const nextRows = existing.map(r => [...r]);
     const nextMeta = existingMeta.map(m => ({ ...m }));
     let deduped = false;
     for (let i = 0; i < incoming.length; i++) {
-      const token = rowIdentityToken(incomingMeta[i], allowRowIndex);
+      const token = rowIdentityToken(incomingMeta[i]);
       const sig = rowTextSig(incoming[i]);
       if (token && seen.has(token) && seen.get(token) === sig) {
         deduped = true;
@@ -1285,16 +1285,6 @@ export function mergePaginatedTableRows(
       nextMeta.push({ ...incomingMeta[i] });
     }
     return { rows: nextRows, deduped, meta: nextMeta, identityReliable: true };
-  }
-
-  // 真实分页无可靠行标识时，直接顺序保留全部记录，绝不按纯文本去重丢行。
-  if (mode === 'pagination') {
-    return {
-      rows: [...existing.map(r => [...r]), ...incoming.map(r => [...r])],
-      deduped: false,
-      meta: [...existingMeta.map(m => ({ ...m })), ...incomingMeta.map(m => ({ ...m }))],
-      identityReliable: false,
-    };
   }
 
   // 虚拟滚动无可靠行标识时，仅合并首尾连续重叠 >= 2 行的切片，避免单行偶发文本碰撞误删合法记录。

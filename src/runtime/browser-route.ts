@@ -218,41 +218,55 @@ export function resolveTaskBrowserRoute(input: {
     };
   }
 
-  // 若未明确指定新目标且未显式重置锁定，沿用同会话上一轮显式锁定的路由（除非本轮否定了该目标）
-  const previous = input.previousRoute;
-  if (
-    !explicitReset
-    && previous
-    && previous.mode !== 'auto'
-    && (previous.source === 'user_prompt' || previous.source === 'inherited')
-    && !isRouteNegated(previous, negated)
-  ) {
+  // 若未明确指定新目标且未显式重置锁定，沿用同会话上一轮显式锁定的目标与排除约束
+  const previous = !explicitReset
+    && input.previousRoute
+    && (input.previousRoute.source === 'user_prompt' || input.previousRoute.source === 'inherited')
+    ? input.previousRoute
+    : undefined;
+  const hasNewNegation = negated.workBrowser || negated.anyDesktopBrowser || negated.brands.size > 0;
+  const currentExcludedDesktop: DesktopBrowserBrand[] = negated.anyDesktopBrowser
+    ? ['any_desktop_browser']
+    : [...negated.brands];
+  const mergedDesktopExclusionsSet = new Set<DesktopBrowserBrand>([
+    ...(previous?.excludedDesktopBrowsers ?? []),
+    ...currentExcludedDesktop,
+  ]);
+  const mergedExcludedDesktop: DesktopBrowserBrand[] = mergedDesktopExclusionsSet.has('any_desktop_browser')
+    ? ['any_desktop_browser']
+    : [...mergedDesktopExclusionsSet];
+  const mergedExcludedWork = Boolean(negated.workBrowser || previous?.excludedWorkBrowser);
+
+  if (previous && previous.mode !== 'auto' && !isRouteNegated(previous, negated)) {
     return {
       ...previous,
       source: 'inherited',
+      ...(previous.mode !== 'work_browser' && mergedExcludedWork ? { excludedWorkBrowser: true } : {}),
+      ...(mergedExcludedDesktop.length > 0 ? { excludedDesktopBrowsers: mergedExcludedDesktop } : {}),
     };
   }
 
-  if (input.preferWorkBrowser && !negated.workBrowser) {
+  const hasPreviousExclusion = Boolean(
+    previous && (previous.excludedWorkBrowser || (previous.excludedDesktopBrowsers?.length ?? 0) > 0),
+  );
+  if (hasNewNegation || hasPreviousExclusion) {
+    const excludedLabels: string[] = [];
+    if (mergedExcludedWork) excludedLabels.push('CreaOne 工作浏览器');
+    for (const brand of mergedExcludedDesktop) excludedLabels.push(brandLabels[brand]);
+    return {
+      mode: 'auto',
+      targetLabel: `自动选择（已排除 ${excludedLabels.join('、')}）`,
+      source: hasNewNegation ? 'user_prompt' : 'inherited',
+      ...(mergedExcludedWork ? { excludedWorkBrowser: true } : {}),
+      ...(mergedExcludedDesktop.length > 0 ? { excludedDesktopBrowsers: mergedExcludedDesktop } : {}),
+    };
+  }
+
+  if (input.preferWorkBrowser) {
     return {
       mode: 'work_browser',
       targetLabel: 'CreaOne 工作浏览器',
       source: 'session_preference',
-    };
-  }
-  const excludedDesktopBrowsers: DesktopBrowserBrand[] = negated.anyDesktopBrowser
-    ? ['any_desktop_browser']
-    : [...negated.brands];
-  if (negated.workBrowser || excludedDesktopBrowsers.length > 0) {
-    const excludedLabels: string[] = [];
-    if (negated.workBrowser) excludedLabels.push('CreaOne 工作浏览器');
-    for (const brand of excludedDesktopBrowsers) excludedLabels.push(brandLabels[brand]);
-    return {
-      mode: 'auto',
-      targetLabel: `自动选择（已排除 ${excludedLabels.join('、')}）`,
-      source: 'user_prompt',
-      ...(negated.workBrowser ? { excludedWorkBrowser: true } : {}),
-      ...(excludedDesktopBrowsers.length > 0 ? { excludedDesktopBrowsers } : {}),
     };
   }
   return {
@@ -281,7 +295,7 @@ export class SessionBrowserRouteStore {
   }): TaskBrowserRoute {
     const previousRoute = this.routes.get(sessionId);
     const resolved = resolveTaskBrowserRoute({ ...input, previousRoute });
-    if (resolved.mode !== 'auto' && (resolved.source === 'user_prompt' || resolved.source === 'inherited')) {
+    if (hasTaskBrowserRouteConstraint(resolved) && (resolved.source === 'user_prompt' || resolved.source === 'inherited')) {
       this.routes.delete(sessionId);
       this.routes.set(sessionId, resolved);
       if (this.routes.size > this.maxEntries) {
@@ -379,7 +393,10 @@ export function formatTaskBrowserRouteGuidance(
       const names = route.excludedDesktopBrowsers.map(brand => brandLabels[brand]).join('、');
       excludedParts.push(`禁止使用被排除的本机浏览器：${names}`);
     }
-    return `任务浏览器路由（排除约束）：用户本轮已明确指定排除范围——${excludedParts.join('；')}。`
+    const prefix = route.source === 'inherited'
+      ? '任务浏览器路由（排除约束）：沿用本会话已设置的排除范围——'
+      : '任务浏览器路由（排除约束）：用户本轮已明确指定排除范围——';
+    return `${prefix}${excludedParts.join('；')}。`
       + '若当前没有符合要求且已获授权的可用浏览途径，请如实告知用户并等待确认，不得绕过排除约束或擅自切换工具。';
   }
   if (!workBrowserAvailable) return '';

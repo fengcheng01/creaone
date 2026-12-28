@@ -131,12 +131,35 @@ test('P1-1：常用中文表达、否定语境切换与续发任务目标继承'
 
   const r5 = store.resolveAndUpdate('sess-1', { userText: '不要用工作浏览器' });
   assert.equal(r5.mode, 'auto');
-  assert.equal(store.get('sess-1'), undefined);
+  assert.equal(r5.excludedWorkBrowser, true);
+  assert.equal(store.get('sess-1')?.excludedWorkBrowser, true);
 
-  // 显式解除锁定
-  store.resolveAndUpdate('sess-2', { userText: '用 Chrome 查订单' });
+  // 集成复审边界用例：排除工作浏览器后下一轮说「继续」，必须继承排除约束（即使偏好工作浏览器也不回落）
+  const r6 = store.resolveAndUpdate('sess-1', { userText: '继续', preferWorkBrowser: true });
+  assert.equal(r6.mode, 'auto');
+  assert.equal(r6.source, 'inherited');
+  assert.equal(r6.excludedWorkBrowser, true);
+  assert.ok(checkWorkBrowserToolAllowed(r6));
+  const r6Guidance = formatTaskBrowserRouteGuidance(r6, true);
+  assert.match(r6Guidance, /沿用本会话已设置的排除范围/u);
+  assert.doesNotMatch(r6Guidance, /优先使用 CreaOne 工作浏览器/u);
+
+  // 续发叠加新排除项，同时保留已有排除约束
+  const r7 = store.resolveAndUpdate('sess-1', { userText: '也不要用 Edge 浏览器' });
+  assert.equal(r7.excludedWorkBrowser, true);
+  assert.deepEqual(r7.excludedDesktopBrowsers, ['edge']);
+
+  // 显式改用工作浏览器则更新为新锁定
+  const r8 = store.resolveAndUpdate('sess-1', { userText: '改用工作浏览器' });
+  assert.equal(r8.mode, 'work_browser');
+  assert.equal(r8.excludedWorkBrowser, undefined);
+
+  // 显式解除锁定（清除所有锁定与排除约束）
+  store.resolveAndUpdate('sess-2', { userText: '不要使用工作浏览器，帮我查下资料' });
+  assert.equal(store.resolveAndUpdate('sess-2', { userText: '继续' }).excludedWorkBrowser, true);
   const reset = store.resolveAndUpdate('sess-2', { userText: '恢复自动选择浏览器' });
   assert.equal(reset.mode, 'auto');
+  assert.equal(reset.excludedWorkBrowser, undefined);
   assert.equal(store.get('sess-2'), undefined);
 });
 
