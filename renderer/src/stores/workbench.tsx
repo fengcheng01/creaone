@@ -173,9 +173,11 @@ import {
 import {
   COMPOSER_ATTACHMENTS_STORAGE_KEY,
   NEW_SESSION_DRAFT_KEY,
-  applyUnavailableAttachments,
+  createAttachmentCheckTracker,
   draftKeyForSession,
+  draftsToCheckableAttachmentInputs,
   partitionRestoredAttachments,
+  reconcileCheckedAttachments,
   selectRetainedDraftKeys,
   type AttachmentDraftMap,
   type ComposerReplyQuote
@@ -619,8 +621,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setDeliverable(nextDeliverableSelection(sessionId, path, location, ++deliverableOpenIdRef.current, context));
     setRightCollapsed(false);
   }, []);
+  // G04：attachmentDraftsRef 作为同步权威来源，仅在初始化与 commitAttachmentDrafts/clearAllDrafts 中更新，
+  // 禁止在渲染期覆盖，避免 React 推迟执行 setState updater 时导致异步上传读回过期状态。
   const attachmentDraftsRef = useRef<AttachmentDraftMap>(attachmentDrafts);
-  attachmentDraftsRef.current = attachmentDrafts;
+  const pushToastRef = useRef<(text: string, kind?: "info" | "error") => void>(() => {});
+  const storageWarnedRef = useRef<{ text: boolean; attachments: boolean }>({ text: false, attachments: false });
   // R11：用恢复时的对应正文时间戳或当前加载时间初始化，避免首次编辑新文本误淘汰纯附件草稿。
   const attachmentUpdatedAtRef = useRef<Record<string, number> | null>(null);
   if (attachmentUpdatedAtRef.current === null) {
@@ -739,30 +744,67 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       attUpdatedAt,
     );
     const activeKey = draftKeyForSession(activeSessionIdRef.current);
-    saveAttachmentDrafts(map, {
+    const saved = saveAttachmentDrafts(map, {
       retainedKeys,
       updatedAtByKey: attUpdatedAt,
       priorityKeys: activeKey === NEW_SESSION_DRAFT_KEY ? [NEW_SESSION_DRAFT_KEY] : [activeKey, NEW_SESSION_DRAFT_KEY],
     });
+    if (!saved.ok) {
+      if (!storageWarnedRef.current.attachments) {
+        storageWarnedRef.current.attachments = true;
+        pushToastRef.current(
+          "本地存储空间不足，已保留原有已保存附件；本次变更仅在内存中，关闭前请先导出或发送",
+          "error",
+        );
+      }
+    } else {
+      storageWarnedRef.current.attachments = false;
+    }
+    return saved;
   }, []);
 
   useEffect(() => {
     composerTextStore.setRetainedKeysResolver((textUpdatedAt) =>
       selectRetainedDraftKeys(textUpdatedAt, getAttachmentUpdatedAt()),
     );
-    // F05：正文防抖落盘或关窗/切后台 flush 时，用同一份 retainedKeys 同步刷新附件持久化（不再调 flush 防止递归）。
+    // F05/G02：仅在正文成功落盘后用同一份 retainedKeys 同步刷新附件持久化（不再调 flush 防止递归）。
     composerTextStore.setAfterPersistListener((retainedKeys) => {
       const attUpdatedAt = getAttachmentUpdatedAt();
       const activeKey = draftKeyForSession(activeSessionIdRef.current);
-      saveAttachmentDrafts(attachmentDraftsRef.current, {
+      const saved = saveAttachmentDrafts(attachmentDraftsRef.current, {
         retainedKeys,
         updatedAtByKey: attUpdatedAt,
         priorityKeys: activeKey === NEW_SESSION_DRAFT_KEY ? [NEW_SESSION_DRAFT_KEY] : [activeKey, NEW_SESSION_DRAFT_KEY],
       });
+      if (!saved.ok) {
+        if (!storageWarnedRef.current.attachments) {
+          storageWarnedRef.current.attachments = true;
+          pushToastRef.current(
+            "本地存储空间不足，已保留原有已保存附件；本次变更仅在内存中，关闭前请先导出或发送",
+            "error",
+          );
+        }
+      } else {
+        storageWarnedRef.current.attachments = false;
+      }
+    });
+    composerTextStore.setPersistStatusListener((result) => {
+      if (!result.ok && result.unsavedKeys.length > 0) {
+        if (!storageWarnedRef.current.text) {
+          storageWarnedRef.current.text = true;
+          pushToastRef.current(
+            "本地存储空间不足，已保留原有已保存草稿；未落盘修改仅在内存中，关闭前请先复制或导出",
+            "error",
+          );
+        }
+      } else if (result.ok) {
+        storageWarnedRef.current.text = false;
+      }
     });
     return () => {
       composerTextStore.setRetainedKeysResolver(null);
       composerTextStore.setAfterPersistListener(null);
+      composerTextStore.setPersistStatusListener(null);
     };
   }, []);
 
@@ -782,6 +824,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     setToasts((prev) => [...prev, { id, text, kind }].slice(-3));
   }, []);
+  pushToastRef.current = pushToast;
 
   // 恢复草稿附件时校验工作区可读性/完整性；发现缺失附件立即显式提示用户重新选择。
   const checkedRestoredAttachmentsRef = useRef(false);
@@ -870,28 +913,28 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
   }, [applyQueue, pushToast, refreshQueue]);
 
-  /** 原子更新按会话键隔离的附件草稿，并与正文草稿按统一最近编辑时间共同持久化 */
+  /** 原子同步更新按会话键隔离的附件草稿：立即推进权威 ref 并持久化，避免异步上传读回过期状态（G04） */
   const commitAttachmentDrafts = useCallback(
     (updater: (prev: AttachmentDraftMap) => AttachmentDraftMap) => {
-      setAttachmentDrafts((prev) => {
-        const next = updater(prev);
-        const nowTs = Date.now();
-        const attUpdatedAt = getAttachmentUpdatedAt();
-        for (const key of Object.keys(next)) {
-          if (next[key] !== prev[key]) {
-            attUpdatedAt[key] = nowTs;
-          }
+      const prev = attachmentDraftsRef.current;
+      const next = updater(prev);
+      if (next === prev) return;
+      const nowTs = Date.now();
+      const attUpdatedAt = getAttachmentUpdatedAt();
+      for (const key of Object.keys(next)) {
+        if (next[key] !== prev[key]) {
+          attUpdatedAt[key] = nowTs;
         }
-        for (const key of Object.keys(prev)) {
-          if (!(key in next)) {
-            delete attUpdatedAt[key];
-          }
+      }
+      for (const key of Object.keys(prev)) {
+        if (!(key in next)) {
+          delete attUpdatedAt[key];
         }
-        attachmentDraftsRef.current = next;
-        persistAttachmentDrafts(next);
-        composerTextStore.flush();
-        return next;
-      });
+      }
+      attachmentDraftsRef.current = next;
+      persistAttachmentDrafts(next);
+      composerTextStore.flush();
+      setAttachmentDrafts(next);
     },
     [persistAttachmentDrafts]
   );
@@ -3283,28 +3326,38 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [activeSession?.activeHarness, draftHarnessId]
   );
 
-  // F05：联网且当前会话存在就绪草稿附件时，按会话与附件签名去重向服务端核验真实可读性，失效项标为 failed。
-  const checkedAttachmentSignaturesRef = useRef<Set<string>>(new Set());
+  // F05/G03/G05：联网且当前会话存在可定位草稿附件（含已标记失效的缺件）时向服务端复查真实可读性；
+  // 分离在途与已完成记录，切走会话取消时释放当前代次 token 并在返回时允许重查。
+  const attachmentCheckTrackerRef = useRef<ReturnType<typeof createAttachmentCheckTracker> | null>(null);
+  attachmentCheckTrackerRef.current ??= createAttachmentCheckTracker();
   useEffect(() => {
-    if (runtimeStatus !== "online" || !activeSessionId) return;
-    const readyList = (attachmentDraftsRef.current[activeSessionId] ?? EMPTY_ATTACHMENTS)
-      .filter((att) => att.status === "ready");
-    if (readyList.length === 0) return;
-    const inputs = draftsToAttachmentInputs(readyList);
+    const tracker = attachmentCheckTrackerRef.current!;
+    if (runtimeStatus !== "online") {
+      tracker.resetAll();
+      return;
+    }
+    if (!activeSessionId) return;
+    const inputs = draftsToCheckableAttachmentInputs(
+      attachmentDraftsRef.current[activeSessionId] ?? EMPTY_ATTACHMENTS,
+    );
     if (inputs.length === 0) return;
     const signature = `${activeSessionId}|${activeHarness}|${inputs.map((item) =>
       "path" in item ? `p:${item.path}` : `${item.kind}:${item.id}`
     ).sort().join(",")}`;
-    if (checkedAttachmentSignaturesRef.current.has(signature)) return;
-    checkedAttachmentSignaturesRef.current.add(signature);
+    const token = tracker.begin(signature);
+    if (token === null) return;
     let cancelled = false;
     void apiClient.checkAttachments(activeSessionId, inputs, activeHarness).then((checked) => {
-      if (cancelled || !checked?.unavailable?.length) return;
+      if (cancelled) return;
+      if (!tracker.finish(signature, token, true)) return;
+      const available = checked?.available ?? [];
+      const unavailable = checked?.unavailable ?? [];
+      if (!available.length && !unavailable.length) return;
       let missingNames: string[] = [];
       commitAttachmentDrafts((prev) => {
         const current = prev[activeSessionId];
         if (!current || current.length === 0) return prev;
-        const applied = applyUnavailableAttachments(current, checked.unavailable);
+        const applied = reconcileCheckedAttachments(current, available, unavailable);
         if (applied.next === current) return prev;
         missingNames = applied.missingNames;
         return { ...prev, [activeSessionId]: applied.next };
@@ -3316,11 +3369,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         );
       }
     }).catch(() => {
-      // 单次在线检查网络抖动时不破坏本地草稿，允许后续切换或重连重试
-      checkedAttachmentSignaturesRef.current.delete(signature);
+      // 单次在线检查网络抖动时不破坏本地草稿，释放代次允许后续切换或重连重试
+      tracker.finish(signature, token, false);
     });
     return () => {
       cancelled = true;
+      tracker.cancel(signature, token);
+      // 会话切换或卸载时使该会话已完成缓存失效，确保 A→B→A 返回时重新核验。
+      tracker.invalidateSession(activeSessionId);
     };
   }, [runtimeStatus, activeSessionId, activeHarness, attachmentDrafts, commitAttachmentDrafts, pushToast]);
 
@@ -4397,11 +4453,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   );
 
   const updateAttachmentForKey = useCallback(
-    (draftKey: string, id: string, patch: Partial<DraftAttachment>) => {
+    (draftKey: string, id: string, patch: Partial<DraftAttachment>): boolean => {
+      let touched = false;
       commitAttachmentDrafts((prev) => {
         const current = prev[draftKey];
         if (!current || current.length === 0) return prev;
-        let touched = false;
         const next = current.map((item) => {
           if (item.id !== id) return item;
           touched = true;
@@ -4409,6 +4465,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         });
         return touched ? { ...prev, [draftKey]: next } : prev;
       });
+      return touched;
     },
     [commitAttachmentDrafts]
   );
@@ -4535,7 +4592,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
 
         pendingAttachmentFilesRef.current.delete(localId);
-        updateAttachmentForKey(draftKey, localId, {
+        const applied = updateAttachmentForKey(draftKey, localId, {
           id: meta.id,
           kind: meta.kind,
           name: meta.name,
@@ -4547,6 +4604,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           status: "ready",
           error: undefined
         });
+        if (!applied) return { ok: false, draftKey };
         return { ok: true, attachmentId: meta.id, draftKey };
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : "附件上传失败";

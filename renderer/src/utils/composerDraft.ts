@@ -18,6 +18,9 @@ export const COMPOSER_ATTACHMENTS_STORAGE_KEY = "creaone.composerAttachmentDraft
 /** 最大持久化会话草稿数 */
 export const MAX_DRAFT_SESSIONS = 30;
 
+/** 恢复或校验后不可用附件的统一提示文案 */
+export const ATTACHMENT_UNAVAILABLE_ERROR = "文件已移走或不可读，请重新选择或移除";
+
 /** 单条文本草稿发送字符上限 */
 export const MAX_DRAFT_TEXT_LENGTH = 20_000;
 
@@ -46,7 +49,22 @@ export interface ComposerTextDraft {
   truncatedFromLength?: number;
 }
 
-/** 仅存储可重建的就绪附件元数据（绝不含 previewUrl / File 字节 / 密钥） */
+/** 文本草稿完整内存快照（G01：编辑历史消息进入/取消时原子保存与恢复，不丢截断锁定状态） */
+export interface ComposerDraftSnapshot {
+  text: string;
+  quotes: ComposerReplyQuote[];
+  truncatedFromLength: number | null;
+}
+
+/** 文本草稿持久化结果（G02：向调用方与监听器明确反馈是否成功及未落盘会话键） */
+export interface ComposerPersistResult {
+  ok: boolean;
+  degradedTruncation: boolean;
+  persistedKeys: ReadonlySet<string>;
+  unsavedKeys: string[];
+}
+
+/** 仅存储可重建的附件元数据（绝不含 previewUrl / File 字节 / 密钥；失效项保留 unavailable 标记） */
 export interface StoredDraftAttachment {
   id: string;
   kind: "image" | "file";
@@ -56,6 +74,9 @@ export interface StoredDraftAttachment {
   width?: number;
   height?: number;
   path?: string;
+  /** G03：已定位的附件在校验不可用后持久化为失效状态，避免重启丢失缺件提醒。 */
+  unavailable?: true;
+  error?: string;
 }
 
 /** 按会话键组织的附件草稿映射 */
@@ -164,35 +185,136 @@ export function partitionRestoredAttachments(
   return { readable, missingNames };
 }
 
-/** 将服务端校验返回不可用的恢复附件标记为 failed，保留记录供用户重新选择或移除（F05）。 */
+/** 判断草稿附件是否具有可持久化的定位信息（服务端附件 ID 或工作区相对路径） */
+export function isLocatableDraftAttachment(att: DraftAttachment): boolean {
+  if (isServerAttachmentId(att.id)) return true;
+  return att.kind === "file" && typeof att.path === "string" && att.path.trim().length > 0;
+}
+
+/** 将单个草稿附件转换为可发送/可校验的 AttachmentInput（忽略无定位信息的临时项） */
+function draftAttachmentToInput(att: DraftAttachment): AttachmentInput | null {
+  if (att.kind === "image") {
+    return att.id && isServerAttachmentId(att.id) ? { kind: "image", id: att.id } : null;
+  }
+  if (typeof att.path === "string" && att.path.trim().length > 0) {
+    return { kind: "file", path: att.path.trim() };
+  }
+  if (att.id && isServerAttachmentId(att.id)) {
+    return { kind: "file", id: att.id };
+  }
+  return null;
+}
+
+/** 提取可在线复查的所有附件输入（G03：同时包含可定位的 ready 与 failed 附件） */
+export function draftsToCheckableAttachmentInputs(
+  drafts: readonly DraftAttachment[],
+): AttachmentInput[] {
+  const result: AttachmentInput[] = [];
+  for (const att of drafts) {
+    if (att.status !== "ready" && att.status !== "failed") continue;
+    const input = draftAttachmentToInput(att);
+    if (input) result.push(input);
+  }
+  return result;
+}
+
+/** 将服务端校验返回不可用的恢复附件标记为 failed，保留记录供用户重新选择或移除（F05/G03）。 */
 export function applyUnavailableAttachments(
   list: readonly DraftAttachment[],
   unavailable: readonly AttachmentInput[],
 ): { next: DraftAttachment[]; missingNames: string[] } {
-  if (list.length === 0 || unavailable.length === 0) {
-    return { next: list as DraftAttachment[], missingNames: [] };
+  const { next, missingNames } = reconcileCheckedAttachments(list, [], unavailable);
+  return { next, missingNames };
+}
+
+/** 按服务端校验结果双向对账：不可用项标 failed，已复原的可定位 failed 项恢复 ready（G03/G05）。 */
+export function reconcileCheckedAttachments(
+  list: readonly DraftAttachment[],
+  available: readonly AttachmentInput[],
+  unavailable: readonly AttachmentInput[],
+): { next: DraftAttachment[]; missingNames: string[]; recoveredNames: string[] } {
+  if (list.length === 0 || (available.length === 0 && unavailable.length === 0)) {
+    return { next: list as DraftAttachment[], missingNames: [], recoveredNames: [] };
   }
+  const availableKeys = new Set(available.map(attachmentInputKey));
   const unavailableKeys = new Set(unavailable.map(attachmentInputKey));
   let changed = false;
   const missingNames: string[] = [];
+  const recoveredNames: string[] = [];
   const next = list.map((att) => {
-    if (att.status !== "ready") return att;
-    const input: AttachmentInput | null =
-      att.kind === "image"
-        ? (att.id && isServerAttachmentId(att.id) ? { kind: "image", id: att.id } : null)
-        : att.path
-          ? { kind: "file", path: att.path }
-          : (att.id && isServerAttachmentId(att.id) ? { kind: "file", id: att.id } : null);
-    if (!input || !unavailableKeys.has(attachmentInputKey(input))) return att;
-    changed = true;
-    missingNames.push(att.name || att.path || att.id);
-    return {
-      ...att,
-      status: "failed" as const,
-      error: "文件已移走或不可读，请重新选择或移除",
-    };
+    const input = draftAttachmentToInput(att);
+    if (!input) return att;
+    const key = attachmentInputKey(input);
+    if (unavailableKeys.has(key) && (att.status === "ready" || (att.status === "failed" && !att.error))) {
+      changed = true;
+      missingNames.push(att.name || att.path || att.id);
+      return {
+        ...att,
+        status: "failed" as const,
+        error: ATTACHMENT_UNAVAILABLE_ERROR,
+      };
+    }
+    if (availableKeys.has(key) && att.status === "failed") {
+      changed = true;
+      recoveredNames.push(att.name || att.path || att.id);
+      return {
+        ...att,
+        status: "ready" as const,
+        error: undefined,
+      };
+    }
+    return att;
   });
-  return { next: changed ? next : (list as DraftAttachment[]), missingNames };
+  return { next: changed ? next : (list as DraftAttachment[]), missingNames, recoveredNames };
+}
+
+export interface AttachmentCheckTracker {
+  /** 开始一次签名校验：已在途或已完成时返回 null，否则返回代次 token */
+  begin(signature: string): number | null;
+  /** 取消一次在途校验：仅当 token 仍匹配当前代次时释放，避免误清后续请求 */
+  cancel(signature: string, token: number): void;
+  /** 完成一次在途校验：仅当 token 匹配时移除在途状态，并在 applied=true 时记录已完成 */
+  finish(signature: string, token: number, applied: boolean): boolean;
+  /** 失效指定会话的全部已完成记录（切换会话返回时触发重查） */
+  invalidateSession(sessionId: string): void;
+  /** 清空全部在途与已完成记录（断线重连后允许全量复查） */
+  resetAll(): void;
+}
+
+/** 附件校验请求去重与生命周期追踪器（G05）：分离在途与已完成集合，防止切走会话锁死重查。 */
+export function createAttachmentCheckTracker(): AttachmentCheckTracker {
+  let seq = 0;
+  const inFlight = new Map<string, number>();
+  const completed = new Set<string>();
+  return {
+    begin(signature) {
+      if (inFlight.has(signature) || completed.has(signature)) return null;
+      seq += 1;
+      inFlight.set(signature, seq);
+      return seq;
+    },
+    cancel(signature, token) {
+      if (inFlight.get(signature) === token) {
+        inFlight.delete(signature);
+      }
+    },
+    finish(signature, token, applied) {
+      if (inFlight.get(signature) !== token) return false;
+      inFlight.delete(signature);
+      if (applied) completed.add(signature);
+      return true;
+    },
+    invalidateSession(sessionId) {
+      const prefix = `${sessionId}|`;
+      for (const sig of [...completed]) {
+        if (sig.startsWith(prefix)) completed.delete(sig);
+      }
+    },
+    resetAll() {
+      inFlight.clear();
+      completed.clear();
+    },
+  };
 }
 
 function normalizeTruncatedFromLength(raw: unknown, textLength: number): number | undefined {
@@ -287,14 +409,13 @@ export function parseTextDrafts(raw: string | null): Record<string, ComposerText
   }
 }
 
-/** 判定单个草稿附件是否满足可持久化条件（仅 ready 且含服务端 ID 或工作区路径） */
+/** 判定单个草稿附件是否满足可持久化条件（ready 或可定位的 failed 缺件；剔除 uploading 与无定位临时失败项） */
 export function isPersistableDraftAttachment(att: DraftAttachment): boolean {
-  if (att.status !== "ready") return false;
-  if (isServerAttachmentId(att.id)) return true;
-  return att.kind === "file" && typeof att.path === "string" && att.path.trim().length > 0;
+  if (att.status !== "ready" && att.status !== "failed") return false;
+  return isLocatableDraftAttachment(att);
 }
 
-/** 将草稿附件裁剪为可持久化元数据（去除 previewUrl / status / error） */
+/** 将草稿附件裁剪为可持久化元数据（去除 previewUrl，failed 项保留 unavailable 标记与错误原因） */
 function toStoredAttachment(att: DraftAttachment): StoredDraftAttachment {
   const stored: StoredDraftAttachment = {
     id: att.id,
@@ -312,10 +433,16 @@ function toStoredAttachment(att: DraftAttachment): StoredDraftAttachment {
   if (typeof att.path === "string" && att.path.trim().length > 0) {
     stored.path = att.path.trim();
   }
+  if (att.status === "failed") {
+    stored.unavailable = true;
+    stored.error = typeof att.error === "string" && att.error.trim().length > 0
+      ? att.error.trim()
+      : ATTACHMENT_UNAVAILABLE_ERROR;
+  }
   return stored;
 }
 
-/** 校验并还原单条持久化附件元数据 */
+/** 校验并还原单条持久化附件元数据（unavailable 项还原为 failed，绝不伪装为 ready） */
 function parseStoredAttachment(raw: unknown): DraftAttachment | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
@@ -335,14 +462,27 @@ function parseStoredAttachment(raw: unknown): DraftAttachment | null {
     return null;
   }
 
-  const draft: DraftAttachment = {
-    id,
-    kind,
-    name,
-    mime,
-    size,
-    status: "ready"
-  };
+  const isUnavailable = obj.unavailable === true;
+  const draft: DraftAttachment = isUnavailable
+    ? {
+        id,
+        kind,
+        name,
+        mime,
+        size,
+        status: "failed",
+        error: typeof obj.error === "string" && obj.error.trim().length > 0
+          ? obj.error.trim()
+          : ATTACHMENT_UNAVAILABLE_ERROR,
+      }
+    : {
+        id,
+        kind,
+        name,
+        mime,
+        size,
+        status: "ready"
+      };
   if (typeof obj.width === "number" && Number.isFinite(obj.width) && obj.width > 0) {
     draft.width = Math.round(obj.width);
   }
@@ -456,10 +596,14 @@ export interface ComposerTextStoreInstance {
   getQuotes(key: string): readonly ComposerReplyQuote[];
   getTruncatedFromLength(key: string): number | null;
   acknowledgeTruncation(key: string): void;
+  captureSnapshot(key: string): ComposerDraftSnapshot;
+  restoreSnapshot(key: string, snapshot: ComposerDraftSnapshot): void;
+  getUnsavedDraftKeys(): string[];
   getUpdatedAtMap(): Record<string, number>;
   isOverPersistLimit(key: string): boolean;
   setRetainedKeysResolver(resolver: ((textUpdatedAt: Record<string, number>) => ReadonlySet<string>) | null): void;
   setAfterPersistListener(listener: ((retainedKeys: ReadonlySet<string>) => void) | null): void;
+  setPersistStatusListener(listener: ((result: ComposerPersistResult) => void) | null): void;
   setText(key: string, text: string): void;
   setQuotes(key: string, quotes: readonly ComposerReplyQuote[]): void;
   addQuote(key: string, quote: ComposerReplyQuote): boolean;
@@ -470,7 +614,7 @@ export interface ComposerTextStoreInstance {
   drop(key: string): void;
   clearAll(): void;
   prune(validSessionIds: ReadonlySet<string>): void;
-  flush(): void;
+  flush(): ComposerPersistResult;
   subscribe(key: string, listener: () => void): () => void;
 }
 
@@ -508,6 +652,10 @@ export function createComposerTextStore(options?: {
   let persistTimer: ReturnType<typeof setTimeout> | null = null;
   let retainedKeysResolver: ((textUpdatedAt: Record<string, number>) => ReadonlySet<string>) | null = null;
   let afterPersistListener: ((retainedKeys: ReadonlySet<string>) => void) | null = null;
+  let persistStatusListener: ((result: ComposerPersistResult) => void) | null = null;
+  const lastPersistedKeys = new Set<string>(Object.keys(drafts));
+  const dirtyKeys = new Set<string>();
+  let unsavedKeys: string[] = [];
 
   const getUpdatedAtMap = (): Record<string, number> => {
     const result: Record<string, number> = {};
@@ -529,45 +677,79 @@ export function createComposerTextStore(options?: {
     payloadMap: Record<string, ComposerTextDraft>,
     retainedKeys: ReadonlySet<string> | undefined,
     maxTextLength: number,
-  ) => {
-    const serialized = serializeTextDrafts(payloadMap, { retainedKeys, maxTextLength });
+  ): string[] => {
+    const normalized = normalizeTextDraftMap(payloadMap, retainedKeys, maxTextLength);
+    const serialized = JSON.stringify(normalized);
     if (serialized === "{}") {
       storage!.removeItem(COMPOSER_TEXT_STORAGE_KEY);
     } else {
       storage!.setItem(COMPOSER_TEXT_STORAGE_KEY, serialized);
     }
+    return Object.keys(normalized);
   };
 
-  const writeNow = () => {
+  const writeNow = (): ComposerPersistResult => {
     if (persistTimer !== null) {
       clearTimeout(persistTimer);
       persistTimer = null;
     }
-    if (!storage) return;
+    if (!storage) {
+      const result: ComposerPersistResult = {
+        ok: true,
+        degradedTruncation: false,
+        persistedKeys: new Set(lastPersistedKeys),
+        unsavedKeys: [],
+      };
+      return result;
+    }
     const textUpdatedAt = getUpdatedAtMap();
     const retainedKeys = retainedKeysResolver ? retainedKeysResolver(textUpdatedAt) : undefined;
+    const effectiveRetainedKeys = retainedKeys ?? selectRetainedDraftKeys(textUpdatedAt, {});
+    const targetEntries = Object.entries(drafts).filter(([key]) => !retainedKeys || retainedKeys.has(key));
+    const hasOverSendLimit = targetEntries.some(([, draft]) => draft.text.length > MAX_DRAFT_TEXT_LENGTH);
+
+    let ok = false;
+    let degradedTruncation = false;
+    let writtenKeys: string[] = [];
     try {
-      writeToStorage(drafts, retainedKeys, MAX_PERSIST_DRAFT_TEXT_LENGTH);
+      writtenKeys = writeToStorage(drafts, retainedKeys, MAX_PERSIST_DRAFT_TEXT_LENGTH);
+      ok = true;
     } catch {
-      try {
-        // 配额不足时先按发送限额降级并记录 truncatedFromLength（不修改内存中的完整正文）。
-        writeToStorage(drafts, retainedKeys, MAX_DRAFT_TEXT_LENGTH);
-      } catch {
+      // G02：仅当目标集合中确实有超发送限额草稿时才尝试按 20,000 裁切重存全部会话；
+      // 绝不执行「仅保留最新一条覆盖整份存储」的破坏性兜底，确保已落盘的旧会话完整可恢复。
+      if (hasOverSendLimit) {
         try {
-          // 仍超配额时仅保留最近更新的一条草稿，并同样标记截断恢复锁。
-          const newest = Object.entries(drafts).sort((a, b) => b[1].updatedAt - a[1].updatedAt)[0];
-          if (newest) {
-            writeToStorage({ [newest[0]]: newest[1] }, undefined, MAX_DRAFT_TEXT_LENGTH);
-          }
+          writtenKeys = writeToStorage(drafts, retainedKeys, MAX_DRAFT_TEXT_LENGTH);
+          ok = true;
+          degradedTruncation = true;
         } catch {
-          // 隐私模式或完全禁写时静默降级，不影响用户输入
+          ok = false;
         }
       }
     }
-    if (afterPersistListener) {
-      const effectiveRetainedKeys = retainedKeys ?? selectRetainedDraftKeys(textUpdatedAt, {});
-      afterPersistListener(effectiveRetainedKeys);
+
+    if (ok) {
+      lastPersistedKeys.clear();
+      for (const key of writtenKeys) lastPersistedKeys.add(key);
+      dirtyKeys.clear();
+      unsavedKeys = [];
+      if (afterPersistListener) {
+        afterPersistListener(effectiveRetainedKeys);
+      }
+    } else {
+      unsavedKeys = [...dirtyKeys];
     }
+
+    const result: ComposerPersistResult = {
+      ok,
+      degradedTruncation,
+      persistedKeys: new Set(lastPersistedKeys),
+      unsavedKeys: [...unsavedKeys],
+    };
+    if (persistStatusListener) {
+      persistStatusListener(result);
+    }
+    return result;
   };
 
   const schedulePersist = () => {
@@ -605,9 +787,48 @@ export function createComposerTextStore(options?: {
       ...(current.quotes && current.quotes.length > 0 ? { quotes: current.quotes } : {}),
     };
     drafts[key] = next;
+    dirtyKeys.add(key);
     notifyKey(key);
     schedulePersist();
   };
+
+  const captureSnapshot = (key: string): ComposerDraftSnapshot => ({
+    text: getText(key),
+    quotes: [...getQuotes(key)],
+    truncatedFromLength: getTruncatedFromLength(key),
+  });
+
+  const restoreSnapshot = (key: string, snapshot: ComposerDraftSnapshot): void => {
+    const normalizedQuotes = normalizeComposerReplyQuotes(snapshot.quotes);
+    const text = snapshot.text;
+    const truncatedFromLength = normalizeTruncatedFromLength(snapshot.truncatedFromLength, text.length);
+    const previous = drafts[key];
+    const previousText = previous?.text ?? "";
+    const previousQuotes = previous?.quotes ?? EMPTY_COMPOSER_REPLY_QUOTES;
+    const previousTruncated = normalizeTruncatedFromLength(previous?.truncatedFromLength, previousText.length);
+    if (
+      previousText === text &&
+      sameComposerReplyQuotes(previousQuotes, normalizedQuotes) &&
+      previousTruncated === truncatedFromLength
+    ) {
+      return;
+    }
+    if (text.length === 0 && normalizedQuotes.length === 0) {
+      delete drafts[key];
+    } else {
+      drafts[key] = {
+        text,
+        updatedAt: Date.now(),
+        ...(normalizedQuotes.length > 0 ? { quotes: normalizedQuotes } : {}),
+        ...(truncatedFromLength !== undefined ? { truncatedFromLength } : {}),
+      };
+    }
+    dirtyKeys.add(key);
+    notifyKey(key);
+    schedulePersist();
+  };
+
+  const getUnsavedDraftKeys = (): string[] => [...unsavedKeys];
 
   const isOverPersistLimit = (key: string): boolean => {
     return (drafts[key]?.text.length ?? 0) > MAX_PERSIST_DRAFT_TEXT_LENGTH;
@@ -623,6 +844,12 @@ export function createComposerTextStore(options?: {
     listener: ((retainedKeys: ReadonlySet<string>) => void) | null,
   ): void => {
     afterPersistListener = listener;
+  };
+
+  const setPersistStatusListener = (
+    listener: ((result: ComposerPersistResult) => void) | null,
+  ): void => {
+    persistStatusListener = listener;
   };
 
   const storeDraft = (
@@ -644,10 +871,8 @@ export function createComposerTextStore(options?: {
     if (text.length === 0 && normalizedQuotes.length === 0) {
       delete drafts[key];
     } else {
-      // 用户修改正文后视为已接管内容，清除重启截断恢复锁；仅增删引用时保持原标记。
-      const truncatedFromLength = previousText === text
-        ? normalizeTruncatedFromLength(previous?.truncatedFromLength, text.length)
-        : undefined;
+      // G01：不依赖字符串变化自动清除截断锁定；仅通过 acknowledgeTruncation、清空草稿或 restoreSnapshot(null) 解除。
+      const truncatedFromLength = normalizeTruncatedFromLength(previous?.truncatedFromLength, text.length);
       drafts[key] = {
         text,
         updatedAt: Date.now(),
@@ -655,6 +880,7 @@ export function createComposerTextStore(options?: {
         ...(truncatedFromLength !== undefined ? { truncatedFromLength } : {}),
       };
     }
+    dirtyKeys.add(key);
     notifyKey(key);
     schedulePersist();
   };
@@ -724,6 +950,8 @@ export function createComposerTextStore(options?: {
       ...(truncatedFromLength !== undefined ? { truncatedFromLength } : {}),
     };
     delete drafts[from];
+    dirtyKeys.add(from);
+    dirtyKeys.add(to);
     notifyKey(from);
     notifyKey(to);
     schedulePersist();
@@ -733,6 +961,7 @@ export function createComposerTextStore(options?: {
   const clear = (key: string): void => {
     if (!(key in drafts)) return;
     delete drafts[key];
+    dirtyKeys.add(key);
     notifyKey(key);
     schedulePersist();
   };
@@ -744,6 +973,9 @@ export function createComposerTextStore(options?: {
   const clearAll = (): void => {
     const existingKeys = new Set<string>([...Object.keys(drafts), ...listeners.keys()]);
     drafts = {};
+    dirtyKeys.clear();
+    lastPersistedKeys.clear();
+    unsavedKeys = [];
     if (persistTimer !== null) {
       clearTimeout(persistTimer);
       persistTimer = null;
@@ -770,13 +1002,14 @@ export function createComposerTextStore(options?: {
     }
     if (removedKeys.length === 0) return;
     for (const key of removedKeys) {
+      dirtyKeys.add(key);
       notifyKey(key);
     }
     schedulePersist();
   };
 
-  const flush = (): void => {
-    writeNow();
+  const flush = (): ComposerPersistResult => {
+    return writeNow();
   };
 
   const subscribe = (key: string, listener: () => void): (() => void) => {
@@ -801,10 +1034,14 @@ export function createComposerTextStore(options?: {
     getQuotes,
     getTruncatedFromLength,
     acknowledgeTruncation,
+    captureSnapshot,
+    restoreSnapshot,
+    getUnsavedDraftKeys,
     getUpdatedAtMap,
     isOverPersistLimit,
     setRetainedKeysResolver,
     setAfterPersistListener,
+    setPersistStatusListener,
     setText,
     setQuotes,
     addQuote,

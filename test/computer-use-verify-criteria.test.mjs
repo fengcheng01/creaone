@@ -88,6 +88,22 @@ test('受限 partial 保留必须明确标记 partial 与原因，不能冒充�
     approvals: 1, screenshots: 0,
   }, 5, { primaryKeyCol: 0, approvals: 1, screenshots: 0 });
   assert.equal(emptyRowsPartial.ok, false);
+
+  // G06 反例集合：5 个空数组、5 行全空字符串、重复主键、未知编号、缺失金额列全部拒绝；合法 5 行通过
+  const expectedKeys = Array.from({ length: 15 }, (_, idx) => String(idx + 1).padStart(3, '0'));
+  const partialOpts = { primaryKeyCol: 0, primaryKeys: expectedKeys, requiredNonEmptyCols: [0, 1], approvals: 1, screenshots: 0 };
+  const basePartial = rows => ({
+    ok: true, completeness: 'partial', truncatedReason: 'pagination_unavailable', approvals: 1, screenshots: 0, rows,
+  });
+
+  assert.equal(evaluateTableReadPartialPreserved(basePartial([[], [], [], [], []]), 5, partialOpts).ok, false);
+  assert.equal(evaluateTableReadPartialPreserved(basePartial(Array.from({ length: 5 }, () => ['', '', ''])), 5, partialOpts).ok, false);
+  assert.equal(evaluateTableReadPartialPreserved(basePartial(Array.from({ length: 5 }, () => ['001', '1.10', '条目1'])), 5, partialOpts).ok, false);
+  assert.equal(evaluateTableReadPartialPreserved(basePartial(Array.from({ length: 5 }, (_, idx) => [`n${idx}`, '1.10', '未知'])), 5, partialOpts).ok, false);
+  assert.equal(evaluateTableReadPartialPreserved(basePartial(Array.from({ length: 5 }, (_, idx) => [String(idx + 1).padStart(3, '0'), '', '缺金额'])), 5, partialOpts).ok, false);
+
+  const validPartialRows = Array.from({ length: 5 }, (_, idx) => [String(idx + 1).padStart(3, '0'), `${idx + 1}.10`, `条目${idx + 1}`]);
+  assert.equal(evaluateTableReadPartialPreserved(basePartial(validPartialRows), 5, partialOpts).ok, true);
 });
 
 test('外部探测区分仅列举窗口与实际读取字段；对照任务强制要求 turn.completed', () => {

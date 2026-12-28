@@ -784,7 +784,13 @@ async function runContractSuite(desktopKind) {
       });
       const completeEval = env.kind === 'simulated' || readRes.completeness === 'complete'
         ? evaluateTableReadComplete(readRes, EXPECTED_ADAPTIVE_TABLE)
-        : evaluateTableReadPartialPreserved(readRes, 5, { primaryKeyCol: 0, approvals: 1, screenshots: 0 });
+        : evaluateTableReadPartialPreserved(readRes, 5, {
+          primaryKeyCol: 0,
+          primaryKeys: EXPECTED_ADAPTIVE_TABLE.primaryKeys,
+          requiredNonEmptyCols: [0, 1],
+          approvals: 1,
+          screenshots: 0,
+        });
       const conclusionLabel = completeEval.category === 'partial_preserved'
         ? '受限首屏保留（跨页未验证）'
         : '完整读取';

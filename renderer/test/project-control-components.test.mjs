@@ -994,4 +994,14 @@ test("F04 真实 ProjectTasksPane：跨页跳转到不在首屏的任务 Z 时�
   assert.ok(backBtn, "应提供返回任务列表按钮");
   backBtn.props.onClick();
   await waitFor(() => textContent(runtime.tree).includes("首屏任务 A"), "点击返回任务列表后回到首屏");
+
+  // 交互观察项：定位到第二页 Z 后主动搜索，自动退出按编号定位并切回搜索结果 A
+  window.dispatchEvent(new CustomEvent("creaone:focus-task", { detail: { taskId: "task-z" } }));
+  await waitFor(() => textContent(runtime.tree).includes("已按编号定位"), "重新按编号定位 task-z");
+  const searchInput = findElement(runtime.tree, node =>
+    node.type === "input" && node.props?.["aria-label"] === "搜索任务卡");
+  assert.ok(searchInput, "应渲染任务搜索框");
+  searchInput.props.onChange({ target: { value: "首屏任务 A" } });
+  await waitFor(() => !textContent(runtime.tree).includes("已按编号定位"), "主动搜索后退出按编号定位");
+  await waitFor(() => textContent(runtime.tree).includes("首屏任务 A"), "详情回到搜索结果 A");
 });

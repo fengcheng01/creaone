@@ -70,7 +70,7 @@ import {
 } from "../utils/harnessModelSelection";
 import { desktopPermissionMeta, formatDesktopGrantSummary, macOsUpgradePermissionHint } from "../utils/computerUse";
 import type { DesktopPermissionKey } from "../types/contract";
-import type { ComposerReplyQuote } from "../utils/composerDraft";
+import type { ComposerDraftSnapshot } from "../utils/composerDraft";
 import {
   FILE_INPUT_ACCEPT,
   MAX_ATTACHMENTS_PER_MESSAGE,
@@ -276,8 +276,7 @@ function filterSlashSkills(enabledSkills: ExtensionSkill[], scenes: SceneConfig[
 const EMPTY_TASKS: AgentTaskRecord[] = [];
 
 interface ComposerEditDraft {
-  text: string;
-  quotes: readonly ComposerReplyQuote[];
+  snapshot: ComposerDraftSnapshot;
   skillId: string | null;
 }
 
@@ -493,13 +492,19 @@ export const ChatStage: React.FC = () => {
   );
   const [pendingLongTextConvert, setPendingLongTextConvert] = useState<LongTextAttachmentConversion | null>(null);
   const [convertingLongText, setConvertingLongText] = useState(false);
+  const convertingLongTextRef = useRef(false);
+  const longTextConvertedRef = useRef<{ draftKey: string; content: string; attachmentId: string } | null>(null);
   useEffect(() => {
     setPendingLongTextConvert(null);
+    longTextConvertedRef.current = null;
   }, [activeDraftSessionId]);
   useEffect(() => {
     // 预览后用户若继续编辑正文，立即使旧快照失效，避免确认时上传过期内容或覆盖新输入。
     if (pendingLongTextConvert && pendingLongTextConvert.content !== inputText) {
       setPendingLongTextConvert(null);
+    }
+    if (longTextConvertedRef.current && longTextConvertedRef.current.content !== inputText) {
+      longTextConvertedRef.current = null;
     }
   }, [pendingLongTextConvert, inputText]);
   const { openSession, opening } = useOpenSession(activeDraftSessionId);
@@ -1902,25 +1907,25 @@ export const ChatStage: React.FC = () => {
 
   /** 将历史用户消息回填至底部输入框，支持就地修改后作为新指令发送 */
   const handleEditUserMessage = (entry: ChatEntry) => {
+    const draftKey = draftKeyForSession(activeDraftSessionId);
     if (!editingMessageMeta) {
       setDraftBeforeEdit({
-        text: inputText,
-        quotes: [...replyQuotes],
+        snapshot: composerTextStore.captureSnapshot(draftKey),
         skillId: selectedSkillId
       });
     }
     setSelectedSkillId(entry.skillIds?.[0] ?? null);
     const parsed = parseMessageQuoteBlocks(entry.content);
-    const draftKey = draftKeyForSession(activeDraftSessionId);
-    setInputText(parsed.body);
-    composerTextStore.setQuotes(
-      draftKey,
-      parsed.quotes.map((quote) => ({
+    // G01：进入编辑历史消息时原子替换正文、引用与截断锁（仅临时解除锁定以便编辑消息，取消时完整还原）。
+    composerTextStore.restoreSnapshot(draftKey, {
+      text: parsed.body,
+      quotes: parsed.quotes.map((quote) => ({
         id: createReplyQuoteId(),
         text: quote.text,
         truncated: quote.truncated
-      }))
-    );
+      })),
+      truncatedFromLength: null,
+    });
     if (entry.attachments && entry.attachments.length > 0) {
       const restoredDrafts: DraftAttachment[] = entry.attachments.map((att) => ({
         ...att,
@@ -1963,15 +1968,15 @@ export const ChatStage: React.FC = () => {
     }, 0);
   };
 
-  /** 取消编辑历史消息并按需恢复原有草稿 */
+  /** 取消编辑历史消息并按需完整恢复原有草稿（含截断锁定状态，G01） */
   const handleCancelEditMessage = () => {
     if (!editingMessageMeta) return;
     polish.cancelAll(true);
     const previous = draftBeforeEdit;
-    setInputText(previous?.text ?? "");
-    composerTextStore.setQuotes(
-      draftKeyForSession(activeDraftSessionId),
-      previous?.quotes ?? []
+    const draftKey = draftKeyForSession(activeDraftSessionId);
+    composerTextStore.restoreSnapshot(
+      draftKey,
+      previous?.snapshot ?? { text: "", quotes: [], truncatedFromLength: null },
     );
     setSelectedSkillId(previous?.skillId ?? null);
     setEditingMessageMeta(null);
@@ -3644,14 +3649,32 @@ export const ChatStage: React.FC = () => {
                         className="btn btn-primary btn-sm"
                         disabled={convertingLongText}
                         onClick={() => {
-                          if (convertingLongText) return;
+                          if (convertingLongTextRef.current || convertingLongText) return;
                           const plan = pendingLongTextConvert;
+                          const originText = plan.content;
+                          const initialDraftKey = draftKeyForSession(activeSessionIdRef.current);
+                          // G04：若同一次转换已经上传就绪且仍在当前草稿中，直接复用并替换正文，避免重复上传产生两份附件。
+                          const prior = longTextConvertedRef.current;
+                          if (
+                            prior &&
+                            prior.draftKey === initialDraftKey &&
+                            prior.content === originText &&
+                            attachments.some((item) => item.id === prior.attachmentId && item.status === "ready")
+                          ) {
+                            if (composerTextStore.getText(initialDraftKey) === originText) {
+                              setPendingLongTextConvert(null);
+                              longTextConvertedRef.current = null;
+                              composerTextStore.setText(initialDraftKey, plan.suggestedPrompt);
+                              pushToast("已将完整正文转为附件，请核对后发送");
+                            }
+                            return;
+                          }
                           if (attachments.length >= MAX_ATTACHMENTS_PER_MESSAGE) {
                             pushToast(`附件已满（最多 ${MAX_ATTACHMENTS_PER_MESSAGE} 个），请先移除一个附件再转换，正文已完整保留`, "error");
                             return;
                           }
-                          const originText = plan.content;
                           const file = new File([originText], plan.fileName, { type: "text/plain;charset=utf-8" });
+                          convertingLongTextRef.current = true;
                           setConvertingLongText(true);
                           void enqueueAttachmentFiles([file]).then((result) => {
                             if (!result.ok || result.readyIds.length !== 1) {
@@ -3663,6 +3686,11 @@ export const ChatStage: React.FC = () => {
                               );
                               return;
                             }
+                            longTextConvertedRef.current = {
+                              draftKey: result.draftKey,
+                              content: originText,
+                              attachmentId: result.readyIds[0],
+                            };
                             const currentKey = draftKeyForSession(activeSessionIdRef.current);
                             const currentText = composerTextStore.getText(result.draftKey);
                             if (currentKey !== result.draftKey || currentText !== originText) {
@@ -3670,11 +3698,13 @@ export const ChatStage: React.FC = () => {
                               return;
                             }
                             setPendingLongTextConvert(null);
+                            longTextConvertedRef.current = null;
                             composerTextStore.setText(result.draftKey, plan.suggestedPrompt);
                             pushToast("已将完整正文转为附件，请核对后发送");
                           }).catch(() => {
                             pushToast("附件转换失败，正文已完整保留", "error");
                           }).finally(() => {
+                            convertingLongTextRef.current = false;
                             setConvertingLongText(false);
                           });
                         }}

@@ -121,24 +121,86 @@ export function evaluateTableReadPartialPreserved(readResult, minRows = 5, optio
   if (options?.screenshots !== undefined && readResult?.screenshots !== options.screenshots) {
     issues.push(`截图次数=${readResult?.screenshots ?? 0}，预期 ${options.screenshots}`);
   }
-  // 仅按实际返回的唯一行计数，绝不用 rowsTotal 兜底掩盖空行集或丢失内容。
+  // 仅按实际返回的合法唯一行计数，绝不用 rowsTotal 或数组下标兜底掩盖空行/缺失主键/未知编号。
   const rows = Array.isArray(readResult?.rows) ? readResult.rows : [];
-  const uniqueRows = new Set();
   const primaryKeyCol = options?.primaryKeyCol;
+  const expectedKeysList = Array.isArray(options?.primaryKeys)
+    ? options.primaryKeys
+    : Array.isArray(options?.expectedPrimaryKeys)
+      ? options.expectedPrimaryKeys
+      : null;
+  const expectedKeySet = expectedKeysList ? new Set(expectedKeysList) : null;
+  const requiredCols = Array.isArray(options?.requiredNonEmptyCols) ? options.requiredNonEmptyCols : [];
+  const validRows = new Set();
+  const duplicateKeys = [];
+  const unknownKeys = [];
+  let emptyOrMissingKeyCount = 0;
+  let emptyRowCount = 0;
+  let missingCellRowCount = 0;
   for (let idx = 0; idx < rows.length; idx += 1) {
     const row = rows[idx];
-    if (!row || (typeof row !== 'object' && !Array.isArray(row))) continue;
+    if (!row || (typeof row !== 'object' && !Array.isArray(row))) {
+      emptyRowCount += 1;
+      continue;
+    }
     const values = Array.isArray(row) ? row : row.values;
-    if (typeof row?.id === 'string' && row.id) {
-      uniqueRows.add(`id:${row.id}`);
-    } else if (primaryKeyCol !== undefined && Array.isArray(values) && typeof values[primaryKeyCol] === 'string' && values[primaryKeyCol]) {
-      uniqueRows.add(`pk:${values[primaryKeyCol]}`);
+    const cells = Array.isArray(values) ? values : [];
+    const hasNonEmptyCell = cells.some(cell => typeof cell === 'string' && cell.trim().length > 0);
+    if (requiredCols.length > 0) {
+      const missingRequired = requiredCols.some(col => typeof cells[col] !== 'string' || !cells[col].trim());
+      if (missingRequired) {
+        missingCellRowCount += 1;
+        continue;
+      }
+    }
+    if (primaryKeyCol !== undefined) {
+      const rawKey = cells[primaryKeyCol];
+      const key = typeof rawKey === 'string' ? rawKey.trim() : '';
+      if (!key) {
+        emptyOrMissingKeyCount += 1;
+        continue;
+      }
+      if (expectedKeySet && !expectedKeySet.has(key)) {
+        unknownKeys.push(key);
+        continue;
+      }
+      const identity = `pk:${key}`;
+      if (validRows.has(identity)) {
+        duplicateKeys.push(key);
+        continue;
+      }
+      validRows.add(identity);
+    } else if (typeof row?.id === 'string' && row.id.trim()) {
+      if (!hasNonEmptyCell && cells.length === 0) {
+        emptyRowCount += 1;
+        continue;
+      }
+      validRows.add(`id:${row.id.trim()}`);
     } else {
-      uniqueRows.add(`idx:${row?.index ?? idx}:${JSON.stringify(values ?? [])}`);
+      if (!hasNonEmptyCell) {
+        emptyRowCount += 1;
+        continue;
+      }
+      validRows.add(`cells:${JSON.stringify(cells.map(cell => typeof cell === 'string' ? cell.trim() : cell))}`);
     }
   }
-  if (uniqueRows.size < minRows) {
-    issues.push(`实际保留唯一行数=${uniqueRows.size}，少于最低要求 ${minRows}`);
+  if (emptyOrMissingKeyCount > 0) {
+    issues.push(`存在 ${emptyOrMissingKeyCount} 行缺少或空白业务主键`);
+  }
+  if (emptyRowCount > 0) {
+    issues.push(`存在 ${emptyRowCount} 行空数据`);
+  }
+  if (missingCellRowCount > 0) {
+    issues.push(`存在 ${missingCellRowCount} 行缺少必需单元格内容`);
+  }
+  if (unknownKeys.length > 0) {
+    issues.push(`存在不属于预期集合的业务主键（${unknownKeys.length} 条）：${unknownKeys.slice(0, 5).join(', ')}`);
+  }
+  if (duplicateKeys.length > 0) {
+    issues.push(`存在重复业务主键：${duplicateKeys.slice(0, 5).join(', ')}`);
+  }
+  if (validRows.size < minRows) {
+    issues.push(`实际保留合法唯一行数=${validRows.size}，少于最低要求 ${minRows}`);
   }
   return {
     category: 'partial_preserved',

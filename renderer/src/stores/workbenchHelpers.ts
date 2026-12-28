@@ -179,7 +179,7 @@ export function loadSavedAttachmentDrafts(): AttachmentDraftMap {
   }
 }
 
-/** 持久化就绪附件草稿元数据（仅 ready 且含服务端 ID / 工作区路径，支持统一保留集合与配额降级） */
+/** 持久化附件草稿元数据（含 ready 与可定位 failed 缺件；G02：配额不足时绝不覆盖删除其他已保存会话的附件） */
 export function saveAttachmentDrafts(
   map: AttachmentDraftMap,
   options?: {
@@ -187,7 +187,7 @@ export function saveAttachmentDrafts(
     updatedAtByKey?: Readonly<Record<string, number>>;
     priorityKeys?: readonly string[];
   },
-): void {
+): { ok: boolean } {
   try {
     const serialized = serializeAttachmentDrafts(map, options);
     if (serialized === "{}") {
@@ -195,24 +195,10 @@ export function saveAttachmentDrafts(
     } else {
       localStorage.setItem(COMPOSER_ATTACHMENTS_STORAGE_KEY, serialized);
     }
+    return { ok: true };
   } catch {
-    // 存储配额不足时优先保留当前活跃会话与新建草稿，避免所有附件草稿一并丢失。
-    if (!options?.priorityKeys?.length) return;
-    try {
-      const prioritySet = new Set(options.priorityKeys);
-      const degraded: AttachmentDraftMap = {};
-      for (const [key, list] of Object.entries(map)) {
-        if (prioritySet.has(key)) degraded[key] = list;
-      }
-      const serialized = serializeAttachmentDrafts(degraded);
-      if (serialized === "{}") {
-        localStorage.removeItem(COMPOSER_ATTACHMENTS_STORAGE_KEY);
-      } else {
-        localStorage.setItem(COMPOSER_ATTACHMENTS_STORAGE_KEY, serialized);
-      }
-    } catch {
-      // 隐私模式或彻底无配额时静默降级
-    }
+    // G02：写入失败时完整保留 localStorage 中上一份已落盘快照，由调用方提示用户本次变更仅在内存中。
+    return { ok: false };
   }
 }
 

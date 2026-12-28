@@ -116,22 +116,25 @@ export async function fixture(t, respond = () => '已完成', options = {}) {
     const startedAt = Date.now();
     const instance = runtimeInstance;
     const isClosing = closingAt !== null;
-    let response;
+    let phase = 'fetch';
+    let status = null;
     try {
-      response = await fetch(runtime.config.baseUrl + path, {
+      const response = await fetch(runtime.config.baseUrl + path, {
         method, headers: { Authorization: 'Bearer ' + runtime.config.token, 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
+      status = response.status;
+      phase = 'json';
+      return await response.json();
     } catch (error) {
-      // 保留原始 cause，不吞错不重试，补充诊断上下文以定位 Windows CI ECONNRESET 根因。
+      // 保留原始 cause，不吞错不重试，补充阶段、状态码、耗时与实例关闭上下文以定位 Windows CI ECONNRESET 根因。
       const elapsedMs = Date.now() - startedAt;
       const wrapped = new TypeError(
-        `workflow-pipeline fixture 请求失败: ${method} ${path} (elapsedMs=${elapsedMs}, runtimeInstance=${instance}, closing=${isClosing}, closingNow=${closingAt !== null}): ${error instanceof Error ? error.message : String(error)}`,
+        `workflow-pipeline fixture 请求失败: ${method} ${path} (phase=${phase}, status=${status}, elapsedMs=${elapsedMs}, runtimeInstance=${instance}, closing=${isClosing}, closingNow=${closingAt !== null}): ${error instanceof Error ? error.message : String(error)}`,
         { cause: error },
       );
       throw wrapped;
     }
-    return response.json();
   };
   // CI 未安装外部引擎，显式指向 Node，避免派单依赖本机 PATH 上的引擎程序。
   for (const { id } of options.externalHarnesses ?? []) {

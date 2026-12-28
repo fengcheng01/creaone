@@ -13,15 +13,19 @@ import {
   MAX_PERSIST_DRAFT_TEXT_LENGTH,
   NEW_SESSION_DRAFT_KEY,
   applyUnavailableAttachments,
+  createAttachmentCheckTracker,
   createComposerTextStore,
   draftKeyForSession,
+  draftsToCheckableAttachmentInputs,
   parseAttachmentDrafts,
   parseTextDrafts,
   partitionRestoredAttachments,
+  reconcileCheckedAttachments,
   selectRetainedDraftKeys,
   serializeAttachmentDrafts,
   serializeTextDrafts
 } from "../src/utils/composerDraft.ts";
+import { evaluateComposerBudget } from "../src/utils/composerBudget.ts";
 import { MAX_ATTACHMENTS_PER_MESSAGE } from "../src/utils/attachments.ts";
 
 function makeMemoryStorage(initial = {}) {
@@ -463,4 +467,178 @@ test("F05 编辑最旧 s0 正文 flush 时同步刷新附件持久化，失效�
   assert.equal(applied.next[0].status, "ready");
   assert.equal(applied.next[1].status, "failed");
   assert.match(applied.next[1].error ?? "", /不可读/u);
+});
+
+test("G01 编辑历史消息后取消，完整快照原子恢复 truncatedFromLength 且未核对前保持 sendBlocked", () => {
+  const payload = "文".repeat(22_000) + "禁止发送";
+  const storage = makeMemoryStorage();
+  const origSetItem = storage.setItem;
+  let quotaFailOnce = true;
+  storage.setItem = (key, value) => {
+    if (quotaFailOnce && value.length > 21_000) {
+      quotaFailOnce = false;
+      throw new Error("QuotaExceededError");
+    }
+    origSetItem(key, value);
+  };
+
+  const writer = createComposerTextStore({ storage });
+  writer.setText("s1", payload);
+  const firstPersist = writer.flush();
+  assert.equal(firstPersist.ok, true);
+  assert.equal(firstPersist.degradedTruncation, true);
+
+  // 模拟重启恢复
+  const reopened = createComposerTextStore({ storage });
+  assert.equal(reopened.getText("s1").length, MAX_DRAFT_TEXT_LENGTH);
+  assert.equal(reopened.getTruncatedFromLength("s1"), 22_004);
+  assert.equal(evaluateComposerBudget(reopened.getText("s1"), [], MAX_DRAFT_TEXT_LENGTH, reopened.getTruncatedFromLength("s1")).sendBlocked, true);
+
+  // 模拟开始编辑历史消息（先捕获快照，再替换成历史消息）
+  const beforeEdit = reopened.captureSnapshot("s1");
+  reopened.restoreSnapshot("s1", { text: "昨天的消息", quotes: [], truncatedFromLength: null });
+  assert.equal(reopened.getText("s1"), "昨天的消息");
+  assert.equal(reopened.getTruncatedFromLength("s1"), null);
+
+  // 模拟取消编辑，完整原子恢复
+  reopened.restoreSnapshot("s1", beforeEdit);
+  assert.equal(reopened.getText("s1").length, MAX_DRAFT_TEXT_LENGTH);
+  assert.equal(reopened.getTruncatedFromLength("s1"), 22_004);
+
+  // 模拟普通 setText 改写正文不会静默解除锁定（保持 20,000 字符，排除 overLimit 干扰）
+  reopened.setText("s1", reopened.getText("s1").slice(0, -1) + "!");
+  assert.equal(reopened.getText("s1").length, MAX_DRAFT_TEXT_LENGTH);
+  assert.equal(reopened.getTruncatedFromLength("s1"), 22_004);
+  assert.equal(evaluateComposerBudget(reopened.getText("s1"), [], MAX_DRAFT_TEXT_LENGTH, reopened.getTruncatedFromLength("s1")).sendBlocked, true);
+
+  // 切会话、落盘并再次重启仍保留锁定
+  reopened.flush();
+  const restartedAgain = createComposerTextStore({ storage });
+  assert.equal(restartedAgain.getTruncatedFromLength("s1"), 22_004);
+  assert.equal(evaluateComposerBudget(restartedAgain.getText("s1"), [], MAX_DRAFT_TEXT_LENGTH, restartedAgain.getTruncatedFromLength("s1")).sendBlocked, true);
+
+  // 仅显式确认核对后才解除
+  restartedAgain.acknowledgeTruncation("s1");
+  assert.equal(restartedAgain.getTruncatedFromLength("s1"), null);
+  assert.equal(evaluateComposerBudget(restartedAgain.getText("s1"), [], MAX_DRAFT_TEXT_LENGTH, restartedAgain.getTruncatedFromLength("s1")).sendBlocked, false);
+});
+
+test("G02 存储空间不足时绝不静默淘汰已保存的旧会话正文或附件", () => {
+  const data = new Map();
+  let denyAll = false;
+  const storage = {
+    getItem: key => data.get(key) ?? null,
+    setItem(key, val) {
+      if (denyAll || val.length > 23_000) throw new Error("QuotaExceededError");
+      data.set(key, val);
+    },
+    removeItem: key => data.delete(key),
+  };
+  const attA = { id: "wsfile-a", kind: "file", path: "a.csv", name: "a.csv", mime: "text/csv", size: 12, status: "ready" };
+  let afterPersistCalls = 0;
+  const statuses = [];
+  const store = createComposerTextStore({ storage });
+  store.setRetainedKeysResolver(ts => selectRetainedDraftKeys(ts, { A: 1 }));
+  store.setAfterPersistListener(retainedKeys => {
+    afterPersistCalls += 1;
+    storage.setItem("files", serializeAttachmentDrafts({ A: [attA] }, { retainedKeys }));
+  });
+  store.setPersistStatusListener(res => statuses.push(res));
+
+  store.setText("A", "a".repeat(16_000));
+  const resA = store.flush();
+  assert.equal(resA.ok, true);
+  assert.equal(afterPersistCalls, 1);
+
+  // 写 B 触发配额不足（A 和 B 均未超过 20,000，不得删 A 写 B，也不得触发 afterPersistListener）
+  store.setText("B", "b".repeat(16_000));
+  const resB1 = store.flush();
+  assert.equal(resB1.ok, false);
+  assert.deepEqual(resB1.unsavedKeys, ["B"]);
+  assert.equal(afterPersistCalls, 1, "文本写失败时不得触发附件同步覆盖");
+  assert.deepEqual(Object.keys(parseTextDrafts(data.get(COMPOSER_TEXT_STORAGE_KEY))), ["A"]);
+  assert.deepEqual(Object.keys(parseAttachmentDrafts(data.get("files"))), ["A"]);
+
+  // 连续第二次失败同样完整保留 A
+  const resB2 = store.flush();
+  assert.equal(resB2.ok, false);
+  assert.deepEqual(Object.keys(parseTextDrafts(data.get(COMPOSER_TEXT_STORAGE_KEY))), ["A"]);
+
+  // 完全禁写时同样保留原有 A 快照
+  denyAll = true;
+  store.setText("A", "a-modified");
+  const resDeny = store.flush();
+  assert.equal(resDeny.ok, false);
+  assert.equal(parseTextDrafts(data.get(COMPOSER_TEXT_STORAGE_KEY)).A?.text.length, 16_000);
+  assert.ok(statuses.some(item => !item.ok && item.unsavedKeys.includes("B")));
+});
+
+test("G03 可定位的失效附件在两次重启后仍保留 failed 状态，无定位临时失败项不持久化，文件复原后可恢复 ready", () => {
+  const serverFileId = "0123456789abcdef01234567";
+  const readyFile = { id: "wsfile-ok", kind: "file", name: "ok.txt", path: "ok.txt", mime: "text/plain", size: 1, status: "ready" };
+  const goneFile = { id: "wsfile-gone", kind: "file", name: "gone.txt", path: "gone.txt", mime: "text/plain", size: 2, status: "ready" };
+  const goneServerFile = { id: serverFileId, kind: "file", name: "uploaded.pdf", mime: "application/pdf", size: 10, status: "ready" };
+  const tempFailed = { id: "img-temp-1", kind: "image", name: "tmp.png", mime: "image/png", size: 5, status: "failed", error: "network" };
+
+  // 仅一个失效工作区文件 + 1 正常 + 1 服务端附件 + 1 无定位临时失败项
+  const marked = applyUnavailableAttachments(
+    [readyFile, goneFile, goneServerFile, tempFailed],
+    [{ kind: "file", path: "gone.txt" }, { kind: "file", id: serverFileId }],
+  );
+  const pass1 = parseAttachmentDrafts(serializeAttachmentDrafts({ A: marked.next }));
+  assert.equal(pass1.A.length, 3, "无定位临时失败项不应持久化，但可定位缺件必须保留");
+  assert.equal(pass1.A[0].status, "ready");
+  assert.equal(pass1.A[1].status, "failed");
+  assert.equal(pass1.A[2].status, "failed");
+
+  // 第二次重启：再次序列化并回读，缺件记录仍完整存活
+  const pass2 = parseAttachmentDrafts(serializeAttachmentDrafts(pass1));
+  assert.equal(pass2.A[1].status, "failed");
+  assert.equal(pass2.A[1].path, "gone.txt");
+  assert.equal(pass2.A[2].status, "failed");
+  assert.equal(pass2.A[2].id, serverFileId);
+
+  // 在线复查入参必须同时覆盖 ready 与可定位 failed
+  const checkable = draftsToCheckableAttachmentInputs(pass2.A);
+  assert.equal(checkable.length, 3);
+
+  // 文件复原后经 reconcileCheckedAttachments 恢复 ready
+  const recovered = reconcileCheckedAttachments(pass2.A, [{ kind: "file", path: "gone.txt" }], []);
+  assert.deepEqual(recovered.recoveredNames, ["gone.txt"]);
+  assert.equal(recovered.next[1].status, "ready");
+  assert.equal(recovered.next[2].status, "failed");
+
+  // 仅有一个失效附件的场景
+  const singlePass1 = serializeAttachmentDrafts({ A: [pass2.A[1]] });
+  assert.ok(singlePass1.includes('"unavailable":true'));
+  const singlePass2 = parseAttachmentDrafts(singlePass1);
+  assert.equal(singlePass2.A[0].status, "failed");
+});
+
+test("G05 createAttachmentCheckTracker 分离在途与已完成状态，支持 A→B→A 重查、重连清空与代次保护", () => {
+  const tracker = createAttachmentCheckTracker();
+  const sigA = "sess-a|native|p:gone.txt";
+
+  // A 发起校验 -> 未返回时切走 B（取消释放）
+  const t1 = tracker.begin(sigA);
+  assert.ok(t1 !== null);
+  assert.equal(tracker.begin(sigA), null, "在途期间重复触发应去重");
+  tracker.cancel(sigA, t1);
+  tracker.invalidateSession("sess-a");
+
+  // 切回 A：必须能发起第二次校验，且旧 token t1 的迟到回包不得误清或误完成 t2
+  const t2 = tracker.begin(sigA);
+  assert.ok(t2 !== null && t2 !== t1);
+  assert.equal(tracker.finish(sigA, t1, true), false, "过期代次 t1 不得影响 t2");
+  tracker.cancel(sigA, t1);
+  assert.equal(tracker.begin(sigA), null, "t1 的取消不得清除 t2 的在途标记");
+
+  // t2 正常完成后进入 completed
+  assert.equal(tracker.finish(sigA, t2, true), true);
+  assert.equal(tracker.begin(sigA), null, "已完成同一签名不再重复请求");
+
+  // 断线重连清空后可再次复查
+  tracker.resetAll();
+  const t3 = tracker.begin(sigA);
+  assert.ok(t3 !== null && t3 !== t2);
 });

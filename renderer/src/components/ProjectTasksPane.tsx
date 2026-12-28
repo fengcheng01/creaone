@@ -840,8 +840,14 @@ export function ProjectTasksPane() {
           <label className="pc-search">
             <Search size={14} />
             <input type="search" value={query} maxLength={120} placeholder="搜索标题、描述或进展"
-              aria-label="搜索任务卡" onChange={event => setQuery(event.target.value)} />
-            {query && <button type="button" aria-label="清除搜索" onClick={() => setQuery("")}><X size={13} /></button>}
+              aria-label="搜索任务卡" onChange={event => {
+                clearFocusTarget();
+                setQuery(event.target.value);
+              }} />
+            {query && <button type="button" aria-label="清除搜索" onClick={() => {
+              clearFocusTarget();
+              setQuery("");
+            }}><X size={13} /></button>}
           </label>
           <select aria-label="按工作空间筛选" value={workspaceId} onChange={event => {
             clearFocusTarget();
