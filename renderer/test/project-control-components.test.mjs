@@ -1529,17 +1529,196 @@ test("F07：PersonalAssistantPage 订阅项目任务事件按 ID 刷新、防反
   assert.ok(taskStatusCalls <= 24, `首屏关联任务拉取条数应受限于 24，实际 ${taskStatusCalls}`);
   assert.ok(maxInFlight <= 4, `并发任务详情请求不得超过 4，实际 ${maxInFlight}`);
 
-  // 仅触发 project_control_updated 两次并故意让第一次（执行中）比第二次（已完成）晚返回。
+  // G07：先让 task-0 真正进入在飞状态，再触发第 2 次事件，验证同 ID 在飞去重并在结束后自动补发获取最新状态。
   releaseRace = true;
   sseHandlers.onProjectControlUpdated({ entity: "task", action: "status_changed", id: "task-0", taskId: "task-0" });
+  await waitFor(() => resolvers.length === 1, "第 1 次刷新进入在飞状态");
   sseHandlers.onProjectControlUpdated({ entity: "task", action: "status_changed", id: "task-0", taskId: "task-0" });
-  await waitFor(() => resolvers.length === 2, "两次单任务刷新请求均已发出");
-  resolvers[1]({ id: "task-0", status: "done" });
-  await waitFor(() => {
-    const t0 = textContent(runtime.tree);
-    return t0.includes("任务0") && t0.includes("已完成 · v1");
-  }, "较新响应先到后显示已完成");
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(resolvers.length, 1, "在飞期间重复事件不得并发重发");
   resolvers[0]({ id: "task-0", status: "in_progress" });
-  await new Promise((resolve) => setTimeout(resolve, 25));
-  assert.ok(!textContent(runtime.tree).includes("执行中 · v1"), "较旧响应迟到不得回滚已显示的已完成状态");
+  await waitFor(() => resolvers.length === 2, "在飞结束后自动补发第 2 次请求获取最新状态");
+  resolvers[1]({ id: "task-0", status: "done" });
+  const task0CardText = () => {
+    const card = findElement(
+      runtime.tree,
+      node => node.type === "div" && textContent(node).includes("任务 ID：task-0") && !textContent(node).includes("任务 ID：task-1"),
+    );
+    return card ? textContent(card) : "";
+  };
+  await waitFor(() => task0CardText().includes("已完成 · v1"), "task-0 最终状态收敛为已完成");
+  assert.ok(!task0CardText().includes("执行中 · v1"), "task-0 不得停留在旧的执行中状态");
+});
+
+test("G07：全页与单任务版本隔离不吞新草案、30 条分页加载更多、30 并发峰值<=4、刷新失败显过期提示", async t => {
+  const runtime = createHookRuntime();
+  globalThis.__projectControlHooks = runtime;
+  globalThis.__projectControlWorkbench = {
+    workspaces: [{ id: "ws-a", name: "Alpha", kind: "coding" }],
+    harnesses: [{ id: "creaone-native", name: "CreaOne 内置", models: [] }],
+    models: [],
+    agentModelConnections: [],
+    assistantActiveTab: "drafts",
+    selectSession: async () => {},
+    setMainView() {},
+    pushToast() {},
+  };
+
+  let sseHandlers = null;
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let draftListCalls = 0;
+  let releaseDrafts = null;
+  let failTask0 = false;
+  const makeConfirmedDraft = (idx) => ({
+    id: `g07-d-${idx}`, topicId: "h", originMessageId: null, workspaceId: "ws-a", draftKind: "project_task",
+    title: `G07任务${idx}`, summary: "s", payload: {}, status: "confirmed", revision: 1,
+    idempotencyKey: `g07-k-${idx}`, resultEntityKind: "project_task", resultEntityId: `g07-task-${idx}`,
+    executionRunId: null, outboxId: null, expiresAt: "2026-12-29T00:00:00.000Z",
+    createdAt: "2026-12-28T00:00:00.000Z", resolvedAt: "2026-12-28T00:01:00.000Z",
+  });
+  const drafts30 = Array.from({ length: 30 }, (_, idx) => makeConfirmedDraft(idx));
+
+  globalThis.__projectControlApi = {
+    async assistantProfile() {
+      return {
+        id: "default", name: "小一", avatar: "", stylePrompt: "",
+        defaultHarnessId: "creaone-native", defaultProviderId: "", defaultModelId: "", defaultModelSource: "default",
+        defaultReasoning: "auto", permissionCap: "standard", authorizedWorkspaceIds: ["ws-a"], timezone: "Asia/Shanghai",
+        dailyTokenBudget: null, dailyCallBudget: null, dailyDurationMsBudget: null, dailyCostBudgetUsd: null,
+        budgetExceededAction: "pause_proactive", proactiveDailyCap: 24, memoryUpkeepDailyCap: 2,
+        ambientMemoryEnabled: true, proactiveEnabled: true, memoryUpkeepEnabled: false,
+        lastMemoryUpkeepAt: null, nextMemoryUpkeepAt: null, revision: 1,
+        createdAt: "2026-12-28T00:00:00.000Z", updatedAt: "2026-12-28T00:00:00.000Z",
+      };
+    },
+    async assistantUsage() {
+      return {
+        day: "2026-12-28", timezone: "Asia/Shanghai", inputTokens: 0, outputTokens: 0, totalTokens: 0,
+        calls: 0, durationMs: 0, costUsd: 0, knownCostUsd: 0, costIncomplete: false,
+        proactiveRuns: 0, memoryUpkeepRuns: 0, exceeded: false, proactiveCapExceeded: false, memoryUpkeepCapExceeded: false, reasons: [],
+      };
+    },
+    async assistantTopics() { return []; },
+    async assistantMemories() { return []; },
+    async assistantWatches() { return []; },
+    async assistantDrafts() {
+      draftListCalls += 1;
+      if (draftListCalls === 1) return drafts30;
+      return await new Promise((resolve) => { releaseDrafts = resolve; });
+    },
+    async projectTask(id) {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 12));
+        if (id === "g07-task-0" && failTask0) throw new Error("network down");
+        return { id, status: "done" };
+      } finally {
+        inFlight -= 1;
+      }
+    },
+    subscribeSessionStream(_sid, handlers) {
+      sseHandlers = handlers;
+      return () => {};
+    },
+  };
+  t.after(() => {
+    runtime.unmount();
+    delete globalThis.__projectControlHooks;
+    delete globalThis.__projectControlApi;
+    delete globalThis.__projectControlWorkbench;
+  });
+  installWindow(t);
+
+  const mod = await bundleComponent(t, "PersonalAssistantPage");
+  runtime.mount(mod.PersonalAssistantPage, {});
+  await waitFor(() => textContent(runtime.tree).includes("加载更多（剩余 6 条）"), "首屏渲染 24 条并显示加载更多");
+  assert.ok(!textContent(runtime.tree).includes("G07任务29"), "第 30 条应待展开加载");
+
+  // 触发 30 个任务事件并发到达，队列并发峰值必须严格 <= 4。
+  for (let i = 0; i < 30; i += 1) {
+    sseHandlers.onProjectControlUpdated({ entity: "task", action: "status_changed", id: `g07-task-${i}`, taskId: `g07-task-${i}` });
+  }
+  await waitFor(() => inFlight === 0, "批量事件处理完成");
+  assert.ok(maxInFlight <= 4, `30 事件并发峰值必须 <= 4，实际 ${maxInFlight}`);
+
+  // 挂起一次含新草案的全页刷新，期间送入单任务更新，全页结果返回后新草案仍必须出现。
+  sseHandlers.onAssistantUpdated({});
+  await waitFor(() => Boolean(releaseDrafts), "全页刷新已挂起");
+  sseHandlers.onProjectControlUpdated({ entity: "task", action: "status_changed", id: "g07-task-1", taskId: "g07-task-1" });
+  releaseDrafts([
+    ...drafts30,
+    {
+      id: "g07-new-pending", topicId: "h", originMessageId: null, workspaceId: "ws-a", draftKind: "project_task",
+      title: "交错期间的新草案", summary: "new", payload: {}, status: "pending", revision: 1,
+      idempotencyKey: "g07-new-k", resultEntityKind: null, resultEntityId: null,
+      executionRunId: null, outboxId: null, expiresAt: "2026-12-29T00:00:00.000Z",
+      createdAt: "2026-12-28T00:02:00.000Z", resolvedAt: null,
+    },
+  ]);
+  await waitFor(() => textContent(runtime.tree).includes("交错期间的新草案"), "单任务更新不得吞掉挂起的全页新草案");
+
+  // 点击加载更多，渲染剩余 6 条。
+  const moreBtn = findElement(runtime.tree, node => node.type === "button" && textContent(node).includes("加载更多（剩余 6 条）"));
+  moreBtn.props.onClick();
+  await waitFor(() => textContent(runtime.tree).includes("G07任务29"), "点击加载更多后显示第 30 条");
+
+  // 已加载的任务后续刷新失败，必须显式标注“刷新失败，可能过期”。
+  failTask0 = true;
+  sseHandlers.onProjectControlUpdated({ entity: "task", action: "status_changed", id: "g07-task-0", taskId: "g07-task-0" });
+  await waitFor(() => textContent(runtime.tree).includes("已完成（刷新失败，可能过期）"), "刷新失败时须标注状态可能过期");
+});
+
+test("G02：AssistantChatOverlay 优先打开活跃运行的新会话而非旧 linkedSessionId", async t => {
+  const runtime = createHookRuntime();
+  globalThis.__projectControlHooks = runtime;
+  const openedSessions = [];
+  globalThis.__projectControlWorkbench = {
+    workspaces: [{ id: "ws-a", name: "Alpha", kind: "coding" }],
+    selectSession: async (id) => { openedSessions.push(id); },
+    setMainView() {},
+    pushToast() {},
+  };
+  globalThis.__projectControlApi = {
+    async assistantProfile() {
+      return { id: "default", name: "小一", authorizedWorkspaceIds: ["ws-a"], permissionCap: "standard", revision: 1 };
+    },
+    async assistantDrafts() {
+      return [{
+        id: "g02-d-1", topicId: "topic-home", originMessageId: null, workspaceId: "ws-a",
+        draftKind: "project_task", title: "G02 跳转任务", summary: "s", payload: {},
+        status: "confirmed", revision: 2, idempotencyKey: "g02-k-1",
+        resultEntityKind: "project_task", resultEntityId: "g02-task-1",
+        executionRunId: "g02-run-new", outboxId: null,
+        expiresAt: "2026-12-29T00:00:00.000Z", createdAt: "2026-12-28T00:00:00.000Z", resolvedAt: "2026-12-28T00:01:00.000Z",
+      }];
+    },
+    async assistantWatches() { return []; },
+    async projectTask() {
+      return {
+        id: "g02-task-1", workspaceId: "ws-a", workspaceName: "Alpha", title: "G02 跳转任务",
+        status: "in_progress", activeRunId: "g02-run-new", linkedSessionId: "old-session-1", revision: 3,
+        runs: [
+          { id: "g02-run-new", sessionId: "new-session-2", status: "running" },
+          { id: "g02-run-old", sessionId: "old-session-1", status: "cancelled" },
+        ],
+      };
+    },
+    subscribeSessionStream() { return () => {}; },
+  };
+  t.after(() => {
+    runtime.unmount();
+    delete globalThis.__projectControlHooks;
+    delete globalThis.__projectControlApi;
+    delete globalThis.__projectControlWorkbench;
+  });
+  installWindow(t);
+
+  const mod = await bundleComponent(t, "AssistantChatOverlay");
+  runtime.mount(mod.AssistantTopicInlineCards, { sessionId: "topic-home" });
+  await waitFor(() => textContent(runtime.tree).includes("打开执行会话"), "渲染打开执行会话按钮");
+  const openBtn = findElement(runtime.tree, node => node.type === "button" && textContent(node).includes("打开执行会话"));
+  openBtn.props.onClick();
+  assert.deepEqual(openedSessions, ["new-session-2"], "必须优先打开当前活跃运行的新会话");
 });

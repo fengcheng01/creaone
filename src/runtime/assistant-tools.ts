@@ -20,6 +20,7 @@ import {
   assistantWatchKindSchema,
 } from '../shared/personal-assistant.ts';
 import { scheduleRuleSchema } from '../shared/project-control.ts';
+import { isLegacyTitleCompatibleSummary } from '../storage/personal-assistant-repository.ts';
 import type { PersonalAssistantService } from './personal-assistant-service.ts';
 
 export interface AssistantToolContext {
@@ -319,29 +320,60 @@ export class AssistantToolController {
       modelSource: input.modelSource ?? null,
       reasoning: input.reasoning ?? null,
     })}`;
-    // P0-03/F03：默认请求键优先检查紧邻版本 e6deadd 的旧默认键（缺描述时传空串），仅完全核实等价时复用原记录避免重复建单。
+    // P0-03/F03/G03：默认请求键同时核对新版键与仅标题旧键；命中已选项目确认的旧卡时直接返回原结果，严禁再次建待确认卡。
+    const expectedDraftWsId = explicitWorkspaceId && svc.repository.isWorkspaceAuthorized(explicitWorkspaceId, profile)
+      ? explicitWorkspaceId
+      : null;
     const newKey = buildDefaultKey(effectiveTaskPrompt);
     let idempotencyKey = input.idempotencyKey ?? newKey;
-    if (!input.idempotencyKey && input.description.trim() === '') {
-      const legacyKey = buildDefaultKey(input.description);
-      if (legacyKey !== newKey) {
-        const legacyRecord = svc.repository.getDraftByIdempotencyKey(legacyKey);
-        if (
-          legacyRecord
-          && legacyRecord.draftKind === 'project_task'
-          && (legacyRecord.topicId ?? null) === context.sessionId
-          && (legacyRecord.payload.directExecute === true) === isDirect
-          && (legacyRecord.workspaceId ?? null) === (explicitWorkspaceId && svc.repository.isWorkspaceAuthorized(explicitWorkspaceId, profile) ? explicitWorkspaceId : null)
-          && legacyRecord.title === input.title
-          && (typeof legacyRecord.payload.description !== 'string' || legacyRecord.payload.description.trim() === '' || legacyRecord.payload.description === effectiveTaskPrompt)
-          && (legacyRecord.payload.harnessId ?? undefined) === (input.harnessId ?? undefined)
-          && (legacyRecord.payload.providerId ?? undefined) === (input.providerId ?? undefined)
-          && (legacyRecord.payload.modelId ?? undefined) === (input.modelId ?? undefined)
-          && (legacyRecord.payload.modelSource ?? undefined) === (input.modelSource ?? undefined)
-          && (legacyRecord.payload.reasoning ?? undefined) === (input.reasoning ?? undefined)
-        ) {
-          idempotencyKey = legacyKey;
+    if (!input.idempotencyKey) {
+      const legacyKey = input.description.trim() === '' ? buildDefaultKey(input.description) : newKey;
+      const newKeyRecord = svc.repository.getDraftByIdempotencyKey(newKey);
+      const legacyRecord = !newKeyRecord && legacyKey !== newKey
+        ? svc.repository.getDraftByIdempotencyKey(legacyKey)
+        : null;
+      const matchedRecord = newKeyRecord ?? legacyRecord;
+      const matchesCoreFields = (rec: NonNullable<typeof matchedRecord>) => (
+        rec.draftKind === 'project_task'
+        && (rec.topicId ?? null) === context.sessionId
+        && (rec.payload.directExecute === true) === isDirect
+        && rec.title === input.title
+        && (typeof rec.payload.description !== 'string' || rec.payload.description.trim() === '' || rec.payload.description === effectiveTaskPrompt)
+        && (rec.payload.harnessId ?? undefined) === (input.harnessId ?? undefined)
+        && (rec.payload.providerId ?? undefined) === (input.providerId ?? undefined)
+        && (rec.payload.modelId ?? undefined) === (input.modelId ?? undefined)
+        && (rec.payload.modelSource ?? undefined) === (input.modelSource ?? undefined)
+        && (rec.payload.reasoning ?? undefined) === (input.reasoning ?? undefined)
+      );
+      if (
+        !isDirect
+        && matchedRecord
+        && matchedRecord.status === 'confirmed'
+        && matchesCoreFields(matchedRecord)
+        && (legacyRecord !== matchedRecord || isLegacyTitleCompatibleSummary(matchedRecord.summary, matchedRecord.title))
+      ) {
+        const hasOriginWs = Object.prototype.hasOwnProperty.call(matchedRecord.payload, '_originWorkspaceId');
+        const originMatches = hasOriginWs
+          ? ((matchedRecord.payload._originWorkspaceId ?? null) === expectedDraftWsId)
+          : (expectedDraftWsId === null || (matchedRecord.workspaceId ?? null) === expectedDraftWsId);
+        if (originMatches) {
+          return {
+            status: 'started',
+            duplicate: true,
+            draft: matchedRecord,
+            taskId: matchedRecord.resultEntityKind === 'project_task' ? (matchedRecord.resultEntityId ?? undefined) : undefined,
+            runId: matchedRecord.executionRunId ?? undefined,
+            outboxId: matchedRecord.outboxId ?? undefined,
+          };
         }
+      }
+      if (
+        legacyRecord
+        && matchesCoreFields(legacyRecord)
+        && (legacyRecord.workspaceId ?? null) === expectedDraftWsId
+        && isLegacyTitleCompatibleSummary(legacyRecord.summary, legacyRecord.title)
+      ) {
+        idempotencyKey = legacyKey;
       }
     }
 

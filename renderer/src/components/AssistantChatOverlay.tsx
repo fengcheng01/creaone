@@ -753,11 +753,16 @@ export const AssistantTopicInlineCards: React.FC<{ sessionId: string }> = ({ ses
 
       {recentTaskDrafts.map((draft) => {
         const task = draft.resultEntityId ? taskById[draft.resultEntityId] : undefined;
+        const activeRun = task
+          ? (task.runs?.find((r) => r.id === task.activeRunId) ?? task.runs?.[0] ?? null)
+          : null;
+        // G02：优先跳转当前活跃运行的实际会话，避免转派未指定关联会话时误开旧会话。
+        const execSessionId = activeRun?.sessionId || task?.linkedSessionId || null;
         const taskLoadFailed = Boolean(draft.resultEntityId && taskErrorById[draft.resultEntityId]);
         const status = task?.status ?? (taskLoadFailed ? "unknown" : "queued");
         const statusLabel = status === "unknown" ? "状态未知" : (taskStatusText[status] ?? status);
         const canCancel = Boolean(task && ACTIVE_TASK_STATUSES.has(status));
-        const hasExecSession = Boolean(task?.linkedSessionId && task.linkedSessionId !== sessionId);
+        const hasExecSession = Boolean(execSessionId && execSessionId !== sessionId);
         return (
           <article key={`result-${draft.id}`} className="pa-action-card is-result">
             <div className="pa-action-card-head">
@@ -781,12 +786,12 @@ export const AssistantTopicInlineCards: React.FC<{ sessionId: string }> = ({ ses
                   停止/撤销
                 </button>
               )}
-              {hasExecSession && task?.linkedSessionId && (
+              {hasExecSession && execSessionId && (
                 <button
                   type="button"
                   className="btn btn-subtle"
                   onClick={() => {
-                    void selectSession(task.linkedSessionId!);
+                    void selectSession(execSessionId);
                     setMainView("chat");
                   }}
                 >

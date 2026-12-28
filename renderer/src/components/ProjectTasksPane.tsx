@@ -980,11 +980,16 @@ export function ProjectTasksPane() {
                         : task.assigneeName || (task.assigneeKind === "none" ? "未指派" : task.assigneeId || "—")}</dd></div>
                       <div><dt>优先级</dt><dd>{task.priority === "urgent" ? "紧急" : task.priority === "high" ? "高"
                         : task.priority === "low" ? "低" : "普通"}</dd></div>
-                      <div><dt>关联会话</dt><dd>{task.linkedSessionId
-                        ? <button type="button" className="pc-link" onClick={() => void openSession({ kind: "existing", id: task.linkedSessionId! })}>打开会话</button>
-                        : activeRun?.sessionId
-                          ? <button type="button" className="pc-link" onClick={() => void openSession({ kind: "existing", id: activeRun.sessionId! })}>打开执行会话</button>
-                          : "—"}</dd></div>
+                      <div><dt>关联会话</dt><dd>{(() => {
+                        // G02：优先打开当前活跃运行的实际会话，避免转派后仍指向旧会话。
+                        const preferredSessionId = activeRun?.sessionId || task.linkedSessionId;
+                        if (!preferredSessionId) return "—";
+                        return (
+                          <button type="button" className="pc-link" onClick={() => void openSession({ kind: "existing", id: preferredSessionId })}>
+                            {activeRun?.sessionId ? "打开执行会话" : "打开会话"}
+                          </button>
+                        );
+                      })()}</dd></div>
                       <div><dt>当前版本</dt><dd>{activeRun?.targetSha
                         ? <code title={activeRun.targetSha}>{shortSha(activeRun.targetSha)}</code> : "—"}</dd></div>
                     </dl>

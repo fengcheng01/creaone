@@ -345,6 +345,7 @@ function executeWrite(db: Store, op: DatabaseWriteOp): unknown {
     case 'abortReassign':
     case 'finishReassign':
     case 'claimOutbox':
+    case 'requeueDispatchingOutbox':
     case 'finishOutbox':
     case 'claimNotification':
     case 'deliverNotificationAtomic':

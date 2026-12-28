@@ -400,6 +400,7 @@ export function PersonalAssistantPage() {
   const [drafts, setDrafts] = useState<AssistantActionDraft[]>([]);
   const [taskById, setTaskById] = useState<Record<string, ProjectTask>>({});
   const [taskErrorById, setTaskErrorById] = useState<Record<string, boolean>>({});
+  const [visibleTaskCount, setVisibleTaskCount] = useState(24);
   const [localTab, setLocalTab] = useState<AssistantTab>(workbench.assistantActiveTab ?? "topics");
   const tab = workbench.assistantActiveTab ?? localTab;
   const setTab = useCallback((next: AssistantTab) => {
@@ -418,9 +419,19 @@ export function PersonalAssistantPage() {
   const [selectedDraftWorkspace, setSelectedDraftWorkspace] = useState<Record<string, string>>({});
   const refreshTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
+  // G07：严格分离全页刷新版本（loadAllSeqRef）与单任务刷新版本（taskSeqRef / taskVersionByIdRef），避免单任务事件吞掉全页新草案。
   const loadAllSeqRef = useRef(0);
+  const taskSeqRef = useRef(0);
   const taskVersionByIdRef = useRef<Record<string, number>>({});
   const trackedTaskIdsRef = useRef<Set<string>>(new Set());
+  const visibleTaskCountRef = useRef(24);
+  visibleTaskCountRef.current = visibleTaskCount;
+  // G07：全页批量拉取与单任务事件共享同一有界请求队列（全局并发 <= 4，同 ID 去重 + 在飞重触发合并）。
+  const taskQueueRef = useRef<string[]>([]);
+  const taskQueuedSetRef = useRef<Set<string>>(new Set());
+  const taskInFlightIdsRef = useRef<Set<string>>(new Set());
+  const taskRerunSetRef = useRef<Set<string>>(new Set());
+  const taskInFlightCountRef = useRef(0);
   const memorySearchSeqRef = useRef(0);
   const memoryQueryRef = useRef(memoryQuery);
   memoryQueryRef.current = memoryQuery;
@@ -446,70 +457,68 @@ export function PersonalAssistantPage() {
     }
   }, [pushToast]);
 
-  // F07：有界并发读取关联任务详情（最多 24 条、并发 <= 4）并按版本号拒绝旧响应回滚。
-  const fetchTaskDetailsBounded = useCallback(async (taskIds: string[], batchSeq: number, maxConcurrency = 4) => {
+  // G07：统一有界并发任务详情队列（并发 <= 4，同 ID 去重，失败标记刷新失败但保留既有状态供提示）。
+  const drainTaskQueue = useCallback(() => {
     if (typeof apiClient.projectTask !== "function") return;
-    const bounded = taskIds.slice(0, 24);
-    if (bounded.length === 0) {
-      if (mountedRef.current && batchSeq === loadAllSeqRef.current) {
-        setTaskById({});
-        setTaskErrorById({});
+    const maxConcurrency = 4;
+    while (taskInFlightCountRef.current < maxConcurrency && taskQueueRef.current.length > 0) {
+      const taskId = taskQueueRef.current.shift()!;
+      taskQueuedSetRef.current.delete(taskId);
+      if (taskInFlightIdsRef.current.has(taskId)) {
+        taskRerunSetRef.current.add(taskId);
+        continue;
       }
-      return;
-    }
-    let cursor = 0;
-    const worker = async () => {
-      while (cursor < bounded.length) {
-        const id = bounded[cursor++];
-        const prevVer = taskVersionByIdRef.current[id] ?? 0;
-        if (batchSeq < prevVer) continue;
-        taskVersionByIdRef.current[id] = batchSeq;
+      const seq = ++taskSeqRef.current;
+      taskVersionByIdRef.current[taskId] = seq;
+      taskInFlightIdsRef.current.add(taskId);
+      taskInFlightCountRef.current += 1;
+      void (async () => {
         try {
-          const detail = await apiClient.projectTask(id);
-          if (!mountedRef.current || batchSeq < (taskVersionByIdRef.current[id] ?? 0)) continue;
+          const detail = await apiClient.projectTask(taskId);
+          if (!mountedRef.current || seq < (taskVersionByIdRef.current[taskId] ?? 0)) return;
           if (detail) {
-            setTaskById((prev) => ({ ...prev, [id]: detail }));
+            setTaskById((prev) => ({ ...prev, [taskId]: detail }));
             setTaskErrorById((prev) => {
-              if (!prev[id]) return prev;
+              if (!prev[taskId]) return prev;
               const next = { ...prev };
-              delete next[id];
+              delete next[taskId];
               return next;
             });
           } else {
-            setTaskErrorById((prev) => ({ ...prev, [id]: true }));
+            setTaskErrorById((prev) => ({ ...prev, [taskId]: true }));
           }
         } catch {
-          if (!mountedRef.current || batchSeq < (taskVersionByIdRef.current[id] ?? 0)) continue;
-          setTaskErrorById((prev) => ({ ...prev, [id]: true }));
+          if (!mountedRef.current || seq < (taskVersionByIdRef.current[taskId] ?? 0)) return;
+          setTaskErrorById((prev) => ({ ...prev, [taskId]: true }));
+        } finally {
+          taskInFlightIdsRef.current.delete(taskId);
+          taskInFlightCountRef.current = Math.max(0, taskInFlightCountRef.current - 1);
+          if (taskRerunSetRef.current.delete(taskId) && !taskQueuedSetRef.current.has(taskId)) {
+            taskQueuedSetRef.current.add(taskId);
+            taskQueueRef.current.push(taskId);
+          }
+          if (mountedRef.current) drainTaskQueue();
         }
-      }
-    };
-    await Promise.all(Array.from({ length: Math.min(maxConcurrency, bounded.length) }, worker));
-  }, []);
-
-  const refreshSingleTask = useCallback(async (taskId: string) => {
-    if (!taskId || typeof apiClient.projectTask !== "function") return;
-    const seq = ++loadAllSeqRef.current;
-    taskVersionByIdRef.current[taskId] = seq;
-    try {
-      const detail = await apiClient.projectTask(taskId);
-      if (!mountedRef.current || seq < (taskVersionByIdRef.current[taskId] ?? 0)) return;
-      if (detail) {
-        setTaskById((prev) => ({ ...prev, [taskId]: detail }));
-        setTaskErrorById((prev) => {
-          if (!prev[taskId]) return prev;
-          const next = { ...prev };
-          delete next[taskId];
-          return next;
-        });
-      } else {
-        setTaskErrorById((prev) => ({ ...prev, [taskId]: true }));
-      }
-    } catch {
-      if (!mountedRef.current || seq < (taskVersionByIdRef.current[taskId] ?? 0)) return;
-      setTaskErrorById((prev) => ({ ...prev, [taskId]: true }));
+      })();
     }
   }, []);
+
+  const enqueueTaskFetch = useCallback((taskIds: string[]) => {
+    if (typeof apiClient.projectTask !== "function") return;
+    let enqueued = false;
+    for (const id of taskIds) {
+      if (!id) continue;
+      if (taskInFlightIdsRef.current.has(id)) {
+        taskRerunSetRef.current.add(id);
+        continue;
+      }
+      if (taskQueuedSetRef.current.has(id)) continue;
+      taskQueuedSetRef.current.add(id);
+      taskQueueRef.current.push(id);
+      enqueued = true;
+    }
+    if (enqueued) drainTaskQueue();
+  }, [drainTaskQueue]);
 
   const loadAll = useCallback(async () => {
     const seq = ++loadAllSeqRef.current;
@@ -529,19 +538,24 @@ export function PersonalAssistantPage() {
       setMemories(ms);
       setWatches(ws);
       setDrafts(ds);
-      // T09/F07：按关联任务的真实服务端状态渲染活动页徽标，有界并发拉取且防止旧响应覆盖。
+      // G07：trackedTaskIdsRef 保留全部关联任务 ID，首次仅按当前可见页（默认 24）入队拉取，支持“加载更多”。
       const taskIds = [...new Set(
         ds
           .filter((d) => d.status === "confirmed" && d.resultEntityKind === "project_task" && d.resultEntityId)
           .map((d) => d.resultEntityId!),
       )];
       trackedTaskIdsRef.current = new Set(taskIds);
-      await fetchTaskDetailsBounded(taskIds, seq, 4);
+      if (taskIds.length === 0) {
+        setTaskById({});
+        setTaskErrorById({});
+      } else {
+        enqueueTaskFetch(taskIds.slice(0, visibleTaskCountRef.current));
+      }
     } catch (error) {
       if (!mountedRef.current || seq !== loadAllSeqRef.current) return;
       pushToast(error instanceof Error ? error.message : "读取个人助手数据失败", "error");
     }
-  }, [pushToast, fetchTaskDetailsBounded]);
+  }, [pushToast, enqueueTaskFetch]);
 
   useEffect(() => {
     void loadAll();
@@ -585,11 +599,11 @@ export function PersonalAssistantPage() {
           void loadAll();
         }, 180);
       },
-      // F07：订阅关联项目任务事件，仅对当前已跟踪的任务 ID 精准刷新，不重拉全套助手数据。
+      // F07/G07：订阅关联项目任务事件，走统一有界并发队列精准刷新，不递增全页版本号。
       onProjectControlUpdated: (event) => {
         const targetTaskId = event?.taskId || (event?.entity === "task" ? event.id : "");
         if (targetTaskId && trackedTaskIdsRef.current.has(targetTaskId)) {
-          void refreshSingleTask(targetTaskId);
+          enqueueTaskFetch([targetTaskId]);
         }
       },
     });
@@ -597,7 +611,7 @@ export function PersonalAssistantPage() {
       unsubscribe();
       if (refreshTimerRef.current !== null) window.clearTimeout(refreshTimerRef.current);
     };
-  }, [loadAll, refreshSingleTask]);
+  }, [loadAll, enqueueTaskFetch]);
 
   const openTopic = async (sessionId: string) => {
     await selectSession(sessionId);
@@ -1047,31 +1061,54 @@ export function PersonalAssistantPage() {
               {confirmedTaskDrafts.length === 0 ? (
                 <p style={{ opacity: 0.7, margin: 0 }}>暂无已交办的项目任务记录。</p>
               ) : (
-                confirmedTaskDrafts.map((d) => {
-                  const taskId = d.resultEntityId ?? "";
-                  const task = taskId ? taskById[taskId] : undefined;
-                  const loadFailed = Boolean(taskId && taskErrorById[taskId]);
-                  const statusLabel = task
-                    ? (taskStatusLabelMap[task.status] ?? task.status)
-                    : loadFailed
-                      ? "状态未知"
-                      : "状态未知";
-                  return (
-                  <div key={d.id} style={{ padding: "10px 0", borderBottom: "1px solid var(--border, #e5e8e6)" }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                      <strong>{d.title}</strong>
-                      <span style={{ fontSize: "var(--ui-font-xs)", opacity: 0.7 }}>
-                        {statusLabel} · v{d.revision}
-                      </span>
+                <>
+                  {confirmedTaskDrafts.slice(0, visibleTaskCount).map((d) => {
+                    const taskId = d.resultEntityId ?? "";
+                    const task = taskId ? taskById[taskId] : undefined;
+                    const loadFailed = Boolean(taskId && taskErrorById[taskId]);
+                    const statusLabel = task
+                      ? `${taskStatusLabelMap[task.status] ?? task.status}${loadFailed ? "（刷新失败，可能过期）" : ""}`
+                      : loadFailed
+                        ? "状态未知"
+                        : "加载中…";
+                    return (
+                    <div key={d.id} style={{ padding: "10px 0", borderBottom: "1px solid var(--border, #e5e8e6)" }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                        <strong>{d.title}</strong>
+                        <span style={{ fontSize: "var(--ui-font-xs)", opacity: 0.7 }}>
+                          {statusLabel} · v{d.revision}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: "var(--ui-font-sm)", opacity: 0.8, marginTop: 4 }}>{d.summary}</div>
+                      <div style={{ fontSize: "var(--ui-font-xs)", opacity: 0.6, marginTop: 4 }}>
+                        项目：{d.workspaceId ? (workspaceMap.get(d.workspaceId) ?? d.workspaceId) : "未指定"}
+                        {d.resultEntityId ? ` · 任务 ID：${d.resultEntityId}` : ""}
+                      </div>
                     </div>
-                    <div style={{ fontSize: "var(--ui-font-sm)", opacity: 0.8, marginTop: 4 }}>{d.summary}</div>
-                    <div style={{ fontSize: "var(--ui-font-xs)", opacity: 0.6, marginTop: 4 }}>
-                      项目：{d.workspaceId ? (workspaceMap.get(d.workspaceId) ?? d.workspaceId) : "未指定"}
-                      {d.resultEntityId ? ` · 任务 ID：${d.resultEntityId}` : ""}
+                    );
+                  })}
+                  {confirmedTaskDrafts.length > visibleTaskCount && (
+                    <div style={{ paddingTop: 10 }}>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() => {
+                          const nextCount = visibleTaskCount + 24;
+                          setVisibleTaskCount(nextCount);
+                          const nextIds = [...new Set(
+                            confirmedTaskDrafts
+                              .slice(visibleTaskCount, nextCount)
+                              .map((d) => d.resultEntityId)
+                              .filter((id): id is string => Boolean(id)),
+                          )];
+                          enqueueTaskFetch(nextIds);
+                        }}
+                      >
+                        加载更多（剩余 {confirmedTaskDrafts.length - visibleTaskCount} 条）
+                      </button>
                     </div>
-                  </div>
-                  );
-                })
+                  )}
+                </>
               )}
             </section>
 

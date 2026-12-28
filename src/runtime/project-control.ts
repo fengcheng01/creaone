@@ -99,8 +99,22 @@ export class ProjectControlService {
   private readonly pendingFailureReasons = new Map<string, string>();
   /** 记录已发出终态事件的主轮，避开 active.delete 微任务窗口。 */
   private readonly finishedMainTurns = new Set<string>();
-  /** F05：记录每次运行启动引擎前的会话最大事件序号，防止复用会话时误把旧回答拼入当前运行通知。 */
+  /** F05/G09：仅记录需要话题回流的助手运行启动前会话最大事件序号（带 FIFO 上限），终态与异常时统一释放。 */
   private readonly runBaselineSeqs = new Map<string, number>();
+  /** G01：记录引擎已返回 turnId 且尚未确认收尾的任务活跃轮次，即使回执/绑定写入异常也阻止双活启动。 */
+  private readonly activeStartedRunByTask = new Map<string, { runId: string; sessionId: string; turnId: string }>();
+  /** G05：记录派发前读取状态失败（unknown）而暂时滞留 dispatching 的投递，待后续周期自动核验并恢复。 */
+  private readonly stuckDispatchingOutboxIds = new Map<string, {
+    runId: string;
+    reason: string;
+    pendingWorktree?: {
+      worktreePath: string;
+      worktreeBranch?: string | null;
+      baseSha?: string | null;
+      initialHeadSha?: string | null;
+      initialStatusSnapshot?: string | null;
+    };
+  }>();
   private delivering = false;
   private deliverAgain = false;
   private readonly deliveringIds = new Set<string>();
@@ -445,12 +459,46 @@ export class ProjectControlService {
     };
   }
 
+  /** G01：硬拦截已有活跃轮次尚未退出（含回执写入失败后残留）的任务，避免同一任务出现双活执行。 */
+  private assertNoActiveStartedRunForTask(taskId: string) {
+    const tracked = this.activeStartedRunByTask.get(taskId);
+    if (tracked) {
+      const { masterActive, workersActive } = this.hasPendingExecution(tracked.sessionId, tracked.turnId);
+      if (masterActive || workersActive || this.pendingTurnOutcomes.has(tracked.turnId)) {
+        throw new ApiError(40901, '该任务仍有活跃执行轮次尚未退出，已阻止重复启动');
+      }
+      this.activeStartedRunByTask.delete(taskId);
+    }
+    const candidate = this.store.get<{ id: string; sessionId: string | null; turnId: string | null }>(
+      `SELECT id, session_id AS sessionId, turn_id AS turnId FROM execution_runs
+       WHERE task_id=? AND session_id IS NOT NULL AND turn_id IS NOT NULL
+         AND status NOT IN ('succeeded','failed','cancelled','skipped','interrupted')
+       ORDER BY updated_at DESC LIMIT 1`,
+      taskId,
+    );
+    if (candidate?.sessionId && candidate.turnId) {
+      const { masterActive, workersActive } = this.hasPendingExecution(candidate.sessionId, candidate.turnId);
+      if (masterActive || workersActive || this.pendingTurnOutcomes.has(candidate.turnId)) {
+        throw new ApiError(40901, '该任务仍有活跃执行轮次尚未退出，已阻止重复启动');
+      }
+    }
+  }
+
+  private clearActiveStartedRunForTask(taskId: string | null | undefined, runId?: string) {
+    if (!taskId) return;
+    const tracked = this.activeStartedRunByTask.get(taskId);
+    if (tracked && (!runId || tracked.runId === runId)) {
+      this.activeStartedRunByTask.delete(taskId);
+    }
+  }
+
   async assignTask(taskId: string, input: AssignProjectTaskInput): Promise<ProjectTask> {
     const existingOutbox = this.repository.outboxByRequest(input.requestId);
     if (existingOutbox) return this.repository.taskDetail(taskId);
     const task = this.repository.task(taskId);
     if (task.revision !== input.expectedRevision) throw new ApiError(40901, '任务卡已变化，请刷新后重试');
     if (task.activeRunId) return this.reassignTask(taskId, { ...input, stopTimeoutMs: 15_000 });
+    this.assertNoActiveStartedRunForTask(taskId);
     const harnessId = this.validateAssignee(input);
     const spec = await this.prepareTaskExecutionSpec(task, input, harnessId, {
       sessionTitle: `${task.title} · 执行`,
@@ -510,6 +558,7 @@ export class ProjectControlService {
     const previousStatus = task.status;
     if (!currentRunId) {
       if (!['todo', 'failed'].includes(task.status)) throw new ApiError(40901, '当前状态不能直接指派');
+      this.assertNoActiveStartedRunForTask(taskId);
       return this.assignTask(taskId, input);
     }
     const oldRun = this.repository.run(currentRunId);
@@ -556,6 +605,8 @@ export class ProjectControlService {
       throw error;
     }
     // 仅在 finishReassign 成功提交后移除旧队列项，防止转派失败丢失原排队项。
+    this.runBaselineSeqs.delete(freshOldRun.id);
+    this.clearActiveStartedRunForTask(updated.id, freshOldRun.id);
     if (freshOldRun.sessionId) {
       this.queues.removeExecutionRun?.(freshOldRun.sessionId, freshOldRun.id, freshOldRun.queueItemId);
     }
@@ -694,6 +745,7 @@ export class ProjectControlService {
 
   /** 队列项被用户手动撤回时同步取消对应执行记录并释放任务卡。 */
   cancelQueuedExecutionRun(runId: string, reason = '已在会话队列中手动撤回') {
+    this.runBaselineSeqs.delete(runId);
     const cancelled = this.repository.finishRun({
       type: 'finishRun',
       runId,
@@ -701,6 +753,7 @@ export class ProjectControlService {
       reason,
       eventMessage: '已在会话队列中手动撤回，任务已取消',
     });
+    this.clearActiveStartedRunForTask(cancelled?.taskId, runId);
     if (cancelled?.worktreeEphemeral && cancelled.worktreePath) {
       void this.releaseEphemeralWorktree(cancelled).catch(() => {});
     }
@@ -742,6 +795,8 @@ export class ProjectControlService {
     await this.write({
       type: 'finishRun', runId: run.id, status: 'cancelled', reason, eventMessage: '任务已取消',
     });
+    this.runBaselineSeqs.delete(run.id);
+    this.clearActiveStartedRunForTask(taskId, run.id);
     if (run.sessionId) {
       this.queues.removeExecutionRun?.(run.sessionId, run.id, run.queueItemId);
     }
@@ -771,6 +826,7 @@ export class ProjectControlService {
     try {
       do {
         this.deliverAgain = false;
+        await this.recoverStuckDispatchingOutboxes();
         await this.deliverDueNotifications();
         let after: { createdAt: string; id: string } | undefined;
         while (!this.signal.aborted) {
@@ -918,12 +974,18 @@ export class ProjectControlService {
   }
 
   /**
-   * F02/F08：仅在正面证明工作树未被接管、未启动轮次且零改动/零新提交时安全清理，任何无法确认的场景一律保留现场。
+   * F02/F08/G06：仅在正面证明工作树未被接管、未启动轮次且零改动（含被 Git 忽略文件）/零新提交时安全清理，任何无法确认的场景一律保留现场。
    */
   private async safeCleanupUnusedWorktree(
     runId: string,
     workspaceId: string,
-    meta?: { worktreePath: string; worktreeBranch?: string | null; baseSha?: string | null; initialHeadSha?: string | null },
+    meta?: {
+      worktreePath: string;
+      worktreeBranch?: string | null;
+      baseSha?: string | null;
+      initialHeadSha?: string | null;
+      initialStatusSnapshot?: string | null;
+    },
   ): Promise<boolean> {
     if (!meta?.worktreePath) return false;
     try {
@@ -940,8 +1002,10 @@ export class ProjectControlService {
       );
       if (latestOutbox?.state === 'dispatched') return false;
       if (existsSync(meta.worktreePath)) {
-        const statusOut = (await git(meta.worktreePath, ['status', '--porcelain'])).toString('utf8').trim();
-        if (statusOut.length > 0) return false;
+        // G06：缺少建树初始快照时无法证明未新增忽略文件，一律保留现场。
+        if (meta.initialStatusSnapshot === null || meta.initialStatusSnapshot === undefined) return false;
+        const statusOut = (await git(meta.worktreePath, ['status', '--porcelain', '--ignored', '-uall'])).toString('utf8');
+        if (statusOut !== meta.initialStatusSnapshot) return false;
         // 隔离工作树创建时会生成初始快照提交，必须与建树瞬间的 initialHeadSha（而非原仓库 baseSha）对比。
         const expectedHead = meta.initialHeadSha ?? meta.baseSha;
         if (expectedHead) {
@@ -957,7 +1021,80 @@ export class ProjectControlService {
     return true;
   }
 
+  /** G05：登记或立即尝试恢复派发前读状态失败而滞留 dispatching 的投递记录。 */
+  private async recoverPreDispatchUnknown(
+    outboxId: string,
+    runId: string,
+    reason: string,
+    pendingWorktree?: {
+      worktreePath: string;
+      worktreeBranch?: string | null;
+      baseSha?: string | null;
+      initialHeadSha?: string | null;
+      initialStatusSnapshot?: string | null;
+    },
+  ): Promise<void> {
+    this.stuckDispatchingOutboxIds.set(outboxId, { runId, reason, ...(pendingWorktree ? { pendingWorktree } : {}) });
+    this.runBaselineSeqs.delete(runId);
+    await this.attemptRecoverStuckOutbox(outboxId, false);
+  }
+
+  private async attemptRecoverStuckOutbox(outboxId: string, insideDeliverPending: boolean): Promise<void> {
+    const entry = this.stuckDispatchingOutboxIds.get(outboxId);
+    if (!entry) return;
+    if (insideDeliverPending && this.deliveringIds.has(entry.runId)) return;
+    const state = this.inspectOutboxState(outboxId, entry.runId);
+    if (state.kind === 'unknown') return;
+    if (state.kind === 'dispatched' || state.kind === 'failed_or_terminal') {
+      this.stuckDispatchingOutboxIds.delete(outboxId);
+      return;
+    }
+    if (state.kind === 'cancelled') {
+      this.stuckDispatchingOutboxIds.delete(outboxId);
+      if (entry.pendingWorktree) {
+        await this.safeCleanupUnusedWorktree(entry.runId, state.run.workspaceId, entry.pendingWorktree);
+      }
+      return;
+    }
+    if (state.kind === 'revoked') {
+      this.stuckDispatchingOutboxIds.delete(outboxId);
+      if (entry.pendingWorktree) {
+        await this.safeCleanupUnusedWorktree(entry.runId, state.run.workspaceId, entry.pendingWorktree);
+      }
+      await this.failOutbox(outboxId, entry.runId, state.reason).catch(() => {});
+      return;
+    }
+    // state.kind === 'active'
+    if (state.run.turnId || state.run.queueItemId || state.run.status !== 'pending') {
+      this.stuckDispatchingOutboxIds.delete(outboxId);
+      return;
+    }
+    if (entry.pendingWorktree && !state.run.worktreePath) {
+      await this.safeCleanupUnusedWorktree(entry.runId, state.run.workspaceId, entry.pendingWorktree);
+    }
+    try {
+      const requeued = await this.write<boolean>({
+        type: 'requeueDispatchingOutbox',
+        id: outboxId,
+        reason: entry.reason,
+      });
+      this.stuckDispatchingOutboxIds.delete(outboxId);
+      if (requeued && !insideDeliverPending) this.wakePending();
+    } catch {
+      // 若写线程仍暂时不可用，保留在恢复清单中待下一次扫描继续处理。
+    }
+  }
+
+  private async recoverStuckDispatchingOutboxes(): Promise<void> {
+    if (this.stuckDispatchingOutboxIds.size === 0) return;
+    for (const outboxId of [...this.stuckDispatchingOutboxIds.keys()]) {
+      if (this.signal.aborted) return;
+      await this.attemptRecoverStuckOutbox(outboxId, true);
+    }
+  }
+
   private async failOutbox(outboxId: string, runId: string, reason: string) {
+    this.runBaselineSeqs.delete(runId);
     try {
       await this.write({
         type: 'finishOutbox',
@@ -972,6 +1109,7 @@ export class ProjectControlService {
       throw error;
     }
     const run = this.repository.run(runId);
+    this.clearActiveStartedRunForTask(run.taskId, runId);
     this.notifyRun(run);
     await this.releaseEphemeralWorktree(run);
     this.wakePending();
@@ -988,7 +1126,20 @@ export class ProjectControlService {
     sessionId: string,
     prompt: string,
   ): Promise<
-    | { ok: true; worktreeMeta?: { worktreeId: string; worktreePath: string; worktreeBranch: string; worktreeBaseTree: string; baseSha: string | null; initialHeadSha?: string | null }; repo?: string; promptToSend: string }
+    | {
+        ok: true;
+        worktreeMeta?: {
+          worktreeId: string;
+          worktreePath: string;
+          worktreeBranch: string;
+          worktreeBaseTree: string;
+          baseSha: string | null;
+          initialHeadSha?: string | null;
+          initialStatusSnapshot?: string | null;
+        };
+        repo?: string;
+        promptToSend: string;
+      }
     | { ok: false }
   > {
     let repo: string | null = null;
@@ -996,7 +1147,11 @@ export class ProjectControlService {
       repo = await this.detectGitRepoStrict(wsRoot, this.signal);
     } catch (error) {
       const state = this.inspectOutboxState(claimedId, runId);
-      if (state.kind === 'cancelled' || state.kind === 'dispatched' || state.kind === 'failed_or_terminal' || state.kind === 'unknown') {
+      if (state.kind === 'unknown') {
+        await this.recoverPreDispatchUnknown(claimedId, runId, state.reason);
+        return { ok: false };
+      }
+      if (state.kind === 'cancelled' || state.kind === 'dispatched' || state.kind === 'failed_or_terminal') {
         return { ok: false };
       }
       await this.failOutbox(claimedId, runId, `探测项目 Git 仓库失败，已阻断派发以保护工作区：${error instanceof Error ? error.message : String(error)}`);
@@ -1004,6 +1159,7 @@ export class ProjectControlService {
     }
     const afterProbe = this.inspectOutboxState(claimedId, runId);
     if (afterProbe.kind !== 'active') {
+      if (afterProbe.kind === 'unknown') await this.recoverPreDispatchUnknown(claimedId, runId, afterProbe.reason);
       if (afterProbe.kind === 'revoked') await this.failOutbox(claimedId, runId, afterProbe.reason);
       return { ok: false };
     }
@@ -1014,25 +1170,39 @@ export class ProjectControlService {
       };
     }
     let createdWorktree: { worktreePath: string; worktreeBranch: string; baseTree: string } | undefined;
+    let baseSha: string | null = null;
+    let initialHeadSha: string | null = null;
+    let initialStatusSnapshot: string | null = null;
     try {
-      const baseSha = await this.resolveCommit(repo, 'HEAD').catch(() => null);
+      baseSha = await this.resolveCommit(repo, 'HEAD').catch(() => null);
       const beforeCreate = this.inspectOutboxState(claimedId, runId);
       if (beforeCreate.kind !== 'active') {
+        if (beforeCreate.kind === 'unknown') await this.recoverPreDispatchUnknown(claimedId, runId, beforeCreate.reason);
         if (beforeCreate.kind === 'revoked') await this.failOutbox(claimedId, runId, beforeCreate.reason);
         return { ok: false };
       }
       const worktreeId = randomUUID();
       createdWorktree = await this.worktrees.createWorktree(repo, sessionId, worktreeId);
-      const initialHeadSha = await this.resolveCommit(createdWorktree.worktreePath, 'HEAD').catch(() => null);
+      initialHeadSha = await this.resolveCommit(createdWorktree.worktreePath, 'HEAD').catch(() => null);
+      // G06：建树完成瞬间采样含忽略文件（--ignored -uall）的工作树状态快照；采样失败记为 null，后续拒绝自动删目录。
+      initialStatusSnapshot = await git(createdWorktree.worktreePath, ['status', '--porcelain', '--ignored', '-uall'])
+        .then(buf => buf.toString('utf8'))
+        .catch(() => null);
+      const wtMeta = {
+        worktreePath: createdWorktree.worktreePath,
+        worktreeBranch: createdWorktree.worktreeBranch,
+        baseSha,
+        initialHeadSha,
+        initialStatusSnapshot,
+      };
       const afterCreate = this.inspectOutboxState(claimedId, runId);
       if (afterCreate.kind !== 'active') {
+        if (afterCreate.kind === 'unknown') {
+          await this.recoverPreDispatchUnknown(claimedId, runId, afterCreate.reason, wtMeta);
+          return { ok: false };
+        }
         if (afterCreate.kind === 'cancelled' || afterCreate.kind === 'revoked') {
-          await this.safeCleanupUnusedWorktree(runId, afterCreate.run.workspaceId, {
-            worktreePath: createdWorktree.worktreePath,
-            worktreeBranch: createdWorktree.worktreeBranch,
-            baseSha,
-            initialHeadSha,
-          });
+          await this.safeCleanupUnusedWorktree(runId, afterCreate.run.workspaceId, wtMeta);
         }
         if (afterCreate.kind === 'revoked') await this.failOutbox(claimedId, runId, afterCreate.reason);
         return { ok: false };
@@ -1047,14 +1217,31 @@ export class ProjectControlService {
           worktreeBaseTree: createdWorktree.baseTree,
           baseSha,
           initialHeadSha,
+          initialStatusSnapshot,
         },
         promptToSend: prompt,
       };
     } catch (error) {
-      if (createdWorktree) {
-        await this.worktrees.removeWorktree(repo, createdWorktree.worktreePath, createdWorktree.worktreeBranch).catch(() => {});
-      }
       const state = this.inspectOutboxState(claimedId, runId);
+      if (createdWorktree) {
+        const wtMeta = {
+          worktreePath: createdWorktree.worktreePath,
+          worktreeBranch: createdWorktree.worktreeBranch,
+          baseSha,
+          initialHeadSha,
+          initialStatusSnapshot,
+        };
+        if (state.kind === 'unknown') {
+          await this.recoverPreDispatchUnknown(claimedId, runId, state.reason, wtMeta);
+          return { ok: false };
+        }
+        if (state.kind === 'active' || state.kind === 'revoked' || state.kind === 'cancelled') {
+          await this.safeCleanupUnusedWorktree(runId, state.run.workspaceId, wtMeta);
+        }
+      } else if (state.kind === 'unknown') {
+        await this.recoverPreDispatchUnknown(claimedId, runId, state.reason);
+        return { ok: false };
+      }
       if (state.kind !== 'active' && state.kind !== 'revoked') return { ok: false };
       await this.failOutbox(claimedId, runId, `创建任务隔离工作树失败，已阻断派发以保护原工作区：${error instanceof Error ? error.message : String(error)}`);
       return { ok: false };
@@ -1122,6 +1309,7 @@ export class ProjectControlService {
       worktreeBaseTree: string;
       baseSha: string | null;
       initialHeadSha?: string | null;
+      initialStatusSnapshot?: string | null;
     } | undefined;
     const cleanupCreatedWorktree = async () => {
       if (!createdWorktreeMeta) return;
@@ -1162,9 +1350,15 @@ export class ProjectControlService {
         await this.write({ type: 'bindRunSession', runId: run.id, sessionId, taskId: run.taskId, worktree: createdWorktreeMeta });
       } catch (error) {
         const state = this.inspectOutboxState(claimed.id, runId);
+        if (state.kind === 'unknown') {
+          await this.recoverPreDispatchUnknown(claimed.id, runId, state.reason, createdWorktreeMeta);
+          return;
+        }
         if (state.kind === 'cancelled' || state.kind === 'revoked') await cleanupCreatedWorktree();
         if (state.kind !== 'active' && state.kind !== 'revoked') return;
         await this.failOutbox(claimed.id, runId, `绑定项目执行会话失败：${error instanceof Error ? error.message : String(error)}`);
+        // G06：绑定失败且确认从未启动、无任何新增内容时，清理本次创建的隔离目录和分支。
+        await cleanupCreatedWorktree();
         return;
       }
     } else if (run.trigger === 'assistant' && !currentWorktreePath) {
@@ -1179,9 +1373,15 @@ export class ProjectControlService {
             currentWorktreePath = createdWorktreeMeta.worktreePath;
           } catch (error) {
             const state = this.inspectOutboxState(claimed.id, runId);
+            if (state.kind === 'unknown') {
+              await this.recoverPreDispatchUnknown(claimed.id, runId, state.reason, createdWorktreeMeta);
+              return;
+            }
             if (state.kind === 'cancelled' || state.kind === 'revoked') await cleanupCreatedWorktree();
             if (state.kind !== 'active' && state.kind !== 'revoked') return;
             await this.failOutbox(claimed.id, runId, `绑定任务隔离工作树失败，已阻断派发以保护原工作区：${error instanceof Error ? error.message : String(error)}`);
+            // G06：绑定失败且确认从未启动、无任何新增内容时，清理本次创建的隔离目录和分支。
+            await cleanupCreatedWorktree();
             return;
           }
         } else {
@@ -1190,9 +1390,13 @@ export class ProjectControlService {
       }
     }
 
-    // T04/F02：在入队或启动引擎前最后一次复核运行未取消且授权仍有效。
+    // T04/F02/G05：在入队或启动引擎前最后一次复核运行未取消且授权仍有效；遇 unknown 登记可恢复。
     const beforeDispatch = this.inspectOutboxState(claimed.id, runId);
     if (beforeDispatch.kind !== 'active') {
+      if (beforeDispatch.kind === 'unknown') {
+        await this.recoverPreDispatchUnknown(claimed.id, runId, beforeDispatch.reason, createdWorktreeMeta);
+        return;
+      }
       if (beforeDispatch.kind === 'cancelled' || beforeDispatch.kind === 'revoked') {
         await cleanupCreatedWorktree();
       }
@@ -1242,18 +1446,31 @@ export class ProjectControlService {
         this.notifyRun(run);
         return;
       }
-      // F05：记录启动前的会话最大事件序号，供本轮无 turnId 事件兜底判定。
-      try {
-        const seqRow = this.store.get<{ seq: number }>(
-          'SELECT coalesce(max(seq), 0) AS seq FROM events WHERE session_id=?',
-          sessionId,
-        );
-        this.runBaselineSeqs.set(run.id, seqRow?.seq ?? 0);
-      } catch {
-        // 读取基线失败时保持缺省，结算逻辑会严格拒收旧回答。
+      // F05/G09：仅为存在发起话题、需要结果回流的助手运行记录启动前事件序号（带 FIFO 上限），避免无话题任务泄漏缓存。
+      const originTopicId = typeof snapshot.originTopicId === 'string' && snapshot.originTopicId.trim()
+        ? snapshot.originTopicId.trim()
+        : null;
+      if (run.trigger === 'assistant' && originTopicId) {
+        try {
+          const seqRow = this.store.get<{ seq: number }>(
+            'SELECT coalesce(max(seq), 0) AS seq FROM events WHERE session_id=?',
+            sessionId,
+          );
+          this.runBaselineSeqs.set(run.id, seqRow?.seq ?? 0);
+          if (this.runBaselineSeqs.size > 1024) {
+            const oldest = this.runBaselineSeqs.keys().next().value;
+            if (oldest !== undefined) this.runBaselineSeqs.delete(oldest);
+          }
+        } catch {
+          // 读取基线失败时保持缺省，结算逻辑会严格拒收旧回答。
+        }
       }
       const started = this.agent.start(sessionId, message, undefined, undefined, undefined, { executionRunId: run.id });
       startedTurnId = started.turnId;
+      // G01：在 await ready 与写回执之前先登记内存活跃轮次，防止后续任意写入异常导致双活启动。
+      if (run.taskId) {
+        this.activeStartedRunByTask.set(run.taskId, { runId: run.id, sessionId, turnId: started.turnId });
+      }
       await started.ready;
       await this.write({
         type: 'finishOutbox',
@@ -1264,22 +1481,35 @@ export class ProjectControlService {
       });
       this.notifyRun(run);
     } catch (error) {
-      // F02：先读取持久状态再决定如何收尾！已成功提交（dispatched）或读状态失败（unknown）时绝不删工作树、队列项或产物。
+      // F02/G01：先读取持久状态再决定如何收尾！已成功提交（dispatched）或读状态失败（unknown）时绝不删工作树、队列项或产物。
       const latest = this.inspectOutboxState(claimed.id, runId);
       if (latest.kind === 'dispatched') {
         this.notifyRun(latest.run);
         return;
       }
       if (latest.kind === 'unknown') {
-        await this.write({
+        const stillActive = startedTurnId
+          ? (() => {
+              const exec = this.hasPendingExecution(sessionId, startedTurnId);
+              return exec.masterActive || exec.workersActive || this.pendingTurnOutcomes.has(startedTurnId);
+            })()
+          : false;
+        const wroteAmbiguous = await this.write({
           type: 'finishOutbox',
           id: claimed.id,
           state: 'ambiguous',
+          keepActive: stillActive,
           error: `派发后状态无法确认，已保留现场：${latest.reason}`,
-        }).catch(() => {});
+          ...(startedTurnId ? { run: { sessionId, turnId: startedTurnId } } : {}),
+        }).then(() => true).catch(() => false);
+        if (!wroteAmbiguous && startedTurnId) {
+          await this.write({ type: 'bindRunTurn', runId, turnId: startedTurnId, sessionId }).catch(() => {});
+        }
+        if (!startedTurnId) this.runBaselineSeqs.delete(run.id);
         return;
       }
       if (latest.kind === 'cancelled') {
+        this.runBaselineSeqs.delete(run.id);
         if (insertedQueueItemId) {
           this.queues.removeExecutionRun(sessionId, run.id, insertedQueueItemId);
         }
@@ -1290,6 +1520,8 @@ export class ProjectControlService {
         return;
       }
       if (latest.kind === 'failed_or_terminal') {
+        this.runBaselineSeqs.delete(run.id);
+        this.clearActiveStartedRunForTask(run.taskId, run.id);
         return;
       }
       // latest.kind === 'active' || 'revoked'
@@ -1297,16 +1529,28 @@ export class ProjectControlService {
         this.queues.removeExecutionRun(sessionId, run.id, insertedQueueItemId);
       }
       if (startedTurnId) {
-        // 引擎已启动但 finishOutbox 未成功落库：无法证明零执行，保留工作树与现场并标为待人工核对。
+        // G01：引擎已启动但 finishOutbox 未成功落库：若主轮或后台执行者仍活跃，保留任务占用与绑定，禁止重复启动。
         const failure = apiError(error);
-        await this.write({
+        const exec = this.hasPendingExecution(sessionId, startedTurnId);
+        const stillActive = exec.masterActive || exec.workersActive || this.pendingTurnOutcomes.has(startedTurnId);
+        const wroteAmbiguous = await this.write({
           type: 'finishOutbox',
           id: claimed.id,
           state: 'ambiguous',
-          error: `引擎已启动但派发回执写入失败，已保留现场待核对：${failure.message}`,
+          keepActive: stillActive,
+          error: stillActive
+            ? `引擎已启动但派发回执写入失败，轮次仍在运行，已保留占用并禁止重复启动：${failure.message}`
+            : `引擎已启动但派发回执写入失败，已保留现场待核对：${failure.message}`,
           run: { sessionId, turnId: startedTurnId },
-        }).catch(() => {});
-        this.notifyRun(this.repository.run(runId));
+        }).then(() => true).catch(() => false);
+        if (!wroteAmbiguous) {
+          await this.write({ type: 'bindRunTurn', runId, turnId: startedTurnId, sessionId }).catch(() => {});
+        }
+        if (!stillActive) {
+          this.runBaselineSeqs.delete(run.id);
+          this.clearActiveStartedRunForTask(run.taskId, run.id);
+        }
+        try { this.notifyRun(this.repository.run(runId)); } catch { /* 忽略通知读取异常 */ }
         return;
       }
       // F08：明确在启动引擎前失败（无 turnId 且 outbox 未 dispatched），先失败收尾释放占用，再安全清理空工作树及分支。
@@ -1362,6 +1606,8 @@ export class ProjectControlService {
         await this.reconcileTurn(run.turnId, 'cancelled', run.reason ?? '用户已停止后台执行');
       } else {
         if (this.agent.isActive(sessionId) || this.agent.hasBackgroundTasks(sessionId)) continue;
+        this.runBaselineSeqs.delete(run.id);
+        this.clearActiveStartedRunForTask(run.taskId, run.id);
         await this.write({
           type: 'finishRun',
           runId: run.id,
@@ -1520,10 +1766,14 @@ export class ProjectControlService {
        WHERE session_id=? AND type='assistant_message'
          AND json_valid(payload_json)
          AND json_extract(payload_json, '$.turnId')=?
+         AND coalesce(json_extract(payload_json, '$.imported'), 0) <> 1
        ORDER BY seq DESC LIMIT 1`,
       sessionId, turnId,
     );
     if (exact) return extract(exact);
+
+    // G08：失败和取消终态仅接收精确 turnId 匹配，严禁夹带无轮次 ID 的历史或导入回答。
+    if (outcome !== 'succeeded') return '';
 
     const started = this.store.get<{ seq: number }>(
       `SELECT seq FROM events
@@ -1534,40 +1784,65 @@ export class ProjectControlService {
       sessionId, turnId,
     );
     if (started) {
-      const nextStarted = this.store.get<{ seq: number }>(
-        `SELECT seq FROM events
-         WHERE session_id=? AND type='turn_started' AND seq>?
-         ORDER BY seq ASC LIMIT 1`,
+      const boundary = this.store.get<{ seq: number }>(
+        `SELECT min(seq) AS seq FROM events
+         WHERE session_id=? AND seq>? AND type IN ('turn_started', 'turn_completed')`,
         sessionId, started.seq,
       );
-      const between = nextStarted
+      const upperSeq = boundary?.seq ?? null;
+      const between = upperSeq !== null
         ? this.store.get<{ payloadJson: string }>(
             `SELECT payload_json AS payloadJson FROM events
              WHERE session_id=? AND type='assistant_message' AND seq>? AND seq<?
-               AND (NOT json_valid(payload_json) OR json_extract(payload_json, '$.turnId') IS NULL)
+               AND (NOT json_valid(payload_json) OR (
+                 json_extract(payload_json, '$.turnId') IS NULL
+                 AND coalesce(json_extract(payload_json, '$.imported'), 0) <> 1
+               ))
              ORDER BY seq DESC LIMIT 1`,
-            sessionId, started.seq, nextStarted.seq,
+            sessionId, started.seq, upperSeq,
           )
         : this.store.get<{ payloadJson: string }>(
             `SELECT payload_json AS payloadJson FROM events
              WHERE session_id=? AND type='assistant_message' AND seq>?
-               AND (NOT json_valid(payload_json) OR json_extract(payload_json, '$.turnId') IS NULL)
+               AND (NOT json_valid(payload_json) OR (
+                 json_extract(payload_json, '$.turnId') IS NULL
+                 AND coalesce(json_extract(payload_json, '$.imported'), 0) <> 1
+               ))
              ORDER BY seq DESC LIMIT 1`,
             sessionId, started.seq,
           );
       return extract(between);
     }
 
-    if (outcome !== 'succeeded') return '';
     const baselineSeq = this.runBaselineSeqs.get(run.id);
     if (baselineSeq !== undefined) {
-      const afterBaseline = this.store.get<{ payloadJson: string }>(
-        `SELECT payload_json AS payloadJson FROM events
-         WHERE session_id=? AND type='assistant_message' AND seq>?
-           AND (NOT json_valid(payload_json) OR json_extract(payload_json, '$.turnId') IS NULL)
-         ORDER BY seq DESC LIMIT 1`,
+      const boundary = this.store.get<{ seq: number }>(
+        `SELECT min(seq) AS seq FROM events
+         WHERE session_id=? AND seq>? AND type='turn_completed'`,
         sessionId, baselineSeq,
       );
+      const upperSeq = boundary?.seq ?? null;
+      const afterBaseline = upperSeq !== null
+        ? this.store.get<{ payloadJson: string }>(
+            `SELECT payload_json AS payloadJson FROM events
+             WHERE session_id=? AND type='assistant_message' AND seq>? AND seq<?
+               AND (NOT json_valid(payload_json) OR (
+                 json_extract(payload_json, '$.turnId') IS NULL
+                 AND coalesce(json_extract(payload_json, '$.imported'), 0) <> 1
+               ))
+             ORDER BY seq DESC LIMIT 1`,
+            sessionId, baselineSeq, upperSeq,
+          )
+        : this.store.get<{ payloadJson: string }>(
+            `SELECT payload_json AS payloadJson FROM events
+             WHERE session_id=? AND type='assistant_message' AND seq>?
+               AND (NOT json_valid(payload_json) OR (
+                 json_extract(payload_json, '$.turnId') IS NULL
+                 AND coalesce(json_extract(payload_json, '$.imported'), 0) <> 1
+               ))
+             ORDER BY seq DESC LIMIT 1`,
+            sessionId, baselineSeq,
+          );
       return extract(afterBaseline);
     }
     return '';
@@ -1611,7 +1886,6 @@ export class ProjectControlService {
       const outcomeLabel = outcome === 'succeeded' ? '已完成，等待验收'
         : outcome === 'cancelled' ? '已取消' : '执行失败';
       const answer = this.latestAssistantMessage(run, turnId, outcome);
-      this.runBaselineSeqs.delete(run.id);
       const summary = [
         `状态：${outcomeLabel}${reason ? `（${reason}）` : ''}`,
         answer ? `结果摘要：\n${answer}` : '',
@@ -1629,6 +1903,10 @@ export class ProjectControlService {
         },
       };
     }
+
+    // G09/G01：无论是否存在发起话题，终态收尾前统一释放基线序号与内存活跃轮次登记。
+    this.runBaselineSeqs.delete(run.id);
+    this.clearActiveStartedRunForTask(run.taskId, run.id);
 
     await this.write({
       type: 'finishRun',

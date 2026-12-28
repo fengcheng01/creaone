@@ -43,11 +43,19 @@ function stableJson(value: unknown): string {
 }
 
 /** F04：已知旧版个人助手工具生成的界面引导提示，严禁在确认时误作任务指令发给引擎。 */
-const LEGACY_TOOL_CONFIRMATION_HINTS = new Set([
+export const LEGACY_TOOL_CONFIRMATION_HINTS = new Set([
   '请选择要执行的目标已授权项目（系统不会默认选第一个项目）',
   '当前权限上限为只读保护，请调整权限后再确认执行',
   '目标项目未获授权，请先核对授权范围',
 ]);
+
+/** G04：判定旧记录的摘要是否语义可证明等价于“未填写独立正文（仅标题型）”。 */
+export function isLegacyTitleCompatibleSummary(summary: string, title: string): boolean {
+  const trimmedSummary = summary.trim();
+  return trimmedSummary === ''
+    || trimmedSummary === title.trim()
+    || LEGACY_TOOL_CONFIRMATION_HINTS.has(trimmedSummary);
+}
 
 /** 解析项目任务草案/直接执行的有效描述（优先级：非空 payload.description → 非旧版 UI 提示的非空 summary → title）。 */
 function resolveEffectiveProjectTaskDescription(
@@ -1728,6 +1736,7 @@ export class PersonalAssistantRepository {
       payload: mapped.payload,
       directExecute,
     });
+    let matchedLegacyV1 = false;
     let matchedLegacyE6 = false;
     if (stored) {
       const storedV1 = computeAssistantDraftFingerprintV1({
@@ -1747,22 +1756,23 @@ export class PersonalAssistantRepository {
         payload: mapped.payload,
         directExecute,
       });
+      matchedLegacyV1 = storedV1 === stored;
       matchedLegacyE6 = storedE6 === stored;
-      if (storedV1 !== stored && !matchedLegacyE6) {
+      if (!matchedLegacyV1 && !matchedLegacyE6) {
         throw new ApiError(40901, conflictMessage);
       }
     }
     if (storedV2 !== requestV2) {
-      // F03：兼容 e6deadd 标题型旧记录（payload.description 为空、summary 为标题或已知 UI 提示）对新版显式填入 title 的等价重放。
+      // F03/G04：仅兼容语义可证明等价的标题型旧记录（64880c9/e6deadd/NULL）；若旧摘要为独立正文，严禁误判等价。
       const isEquivalentLegacyTitleTransition = Boolean(
         incoming
-        && (matchedLegacyE6 || !stored)
+        && (matchedLegacyV1 || matchedLegacyE6 || !stored)
         && mapped.draftKind === 'project_task'
         && incoming.draftKind === 'project_task'
         && (mapped.topicId ?? null) === incoming.topicId
         && (mapped.workspaceId ?? null) === incoming.workspaceId
         && mapped.title === incoming.title
-        && (mapped.summary === incoming.summary || mapped.summary === mapped.title || LEGACY_TOOL_CONFIRMATION_HINTS.has(mapped.summary.trim()))
+        && isLegacyTitleCompatibleSummary(mapped.summary, mapped.title)
         && (typeof mapped.payload.description !== 'string' || mapped.payload.description.trim() === '')
         && incoming.payload.description === incoming.title
         && stableJson({ ...mapped.payload, description: incoming.title }) === stableJson(incoming.payload),
@@ -1887,7 +1897,14 @@ export class PersonalAssistantRepository {
 
       const profile = this.getProfile();
       const targetWorkspaceId = input.workspaceId !== undefined ? input.workspaceId : draft.workspaceId;
-      const mergedPayload = { ...draft.payload, ...(input.payloadOverride ?? {}) };
+      // G03：保存确认前的不可变初始项目归属，供升级重放核验（不修改创建时的 request_fingerprint）。
+      const mergedPayload: Record<string, unknown> = {
+        ...draft.payload,
+        ...(input.payloadOverride ?? {}),
+        ...(Object.prototype.hasOwnProperty.call(draft.payload, '_originWorkspaceId')
+          ? {}
+          : { _originWorkspaceId: draft.workspaceId ?? null }),
+      };
       const now = nowDate.toISOString();
 
       if (draft.draftKind === 'project_task') {

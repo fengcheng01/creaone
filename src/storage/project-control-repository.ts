@@ -76,8 +76,9 @@ export type ProjectControlWriteOp =
       assigneeKind?: 'agent'; assigneeId?: string | null; linkedSessionId?: string | null;
       outboxRequestId: string; payload: Record<string, unknown> }
   | { type: 'claimOutbox'; id: string }
+  | { type: 'requeueDispatchingOutbox'; id: string; reason: string }
   | { type: 'finishOutbox'; id: string; state: 'dispatched' | 'failed' | 'ambiguous'; receipt?: Record<string, unknown>;
-      error?: string; run?: Partial<ExecutionRun>; eventMessage?: string }
+      error?: string; run?: Partial<ExecutionRun>; eventMessage?: string; keepActive?: boolean }
   | { type: 'claimNotification'; id: string }
   | { type: 'deliverNotificationAtomic'; id: string; eventId: string; createdAt: string }
   | { type: 'retryNotification'; id: string; error: string; nextAttemptAt: string }
@@ -163,6 +164,7 @@ export class ProjectControlRepository {
       case 'abortReassign': return this.abortReassign(op.taskId, op.revision, op.previousStatus, op.reason, op.previousRunId);
       case 'finishReassign': return this.finishReassign(op);
       case 'claimOutbox': return this.claimOutbox(op.id);
+      case 'requeueDispatchingOutbox': return this.requeueDispatchingOutbox(op.id, op.reason);
       case 'finishOutbox': return this.finishOutbox(op);
       case 'claimNotification': return this.claimNotification(op.id);
       case 'deliverNotificationAtomic': return this.deliverNotificationAtomic(op.id, op.eventId, op.createdAt);
@@ -544,8 +546,9 @@ export class ProjectControlRepository {
         );
       }
       if (taskId) {
+        // G02：仅在当前运行仍是任务 active_run_id 时写入新绑定的执行会话，避免旧绑定迟到覆盖或长期残留旧会话。
         this.store.run(
-          `UPDATE project_tasks SET linked_session_id=coalesce(linked_session_id, ?), updated_at=?
+          `UPDATE project_tasks SET linked_session_id=?, updated_at=?
            WHERE id=? AND active_run_id=?`,
           sessionId, timestamp, taskId, runId,
         );
@@ -613,13 +616,14 @@ export class ProjectControlRepository {
             status=?, active_run_id=?,
             assignee_kind=COALESCE(?, assignee_kind),
             assignee_id=COALESCE(?, assignee_id),
-            linked_session_id=COALESCE(?, linked_session_id),
+            linked_session_id=CASE WHEN ? THEN ? ELSE linked_session_id END,
             revision=revision+1, updated_at=?
            WHERE id=? AND revision=?`,
           op.taskStatus ?? 'queued',
           op.taskActiveRunId !== undefined ? op.taskActiveRunId : r.id,
           op.assigneeKind ?? null,
           op.assigneeId !== undefined ? op.assigneeId : null,
+          op.linkedSessionId !== undefined ? 1 : 0,
           op.linkedSessionId !== undefined ? op.linkedSessionId : null,
           timestamp, r.taskId, op.expectedTaskRevision,
         );
@@ -760,6 +764,26 @@ export class ProjectControlRepository {
       );
       if (Number(info.changes) !== 1) throw new ApiError(40901, '投递记录已被领取或状态已变化');
       return this.outbox(id);
+    });
+  }
+
+  /** G05：仅在正面证明运行尚未启动且未入队时，将因读取失败滞留的 dispatching 投递安全退回 pending。 */
+  requeueDispatchingOutbox(id: string, reason: string): boolean {
+    return this.store.transaction(() => {
+      const timestamp = now();
+      const row = this.store.get<{ runId: string; state: string }>(
+        'SELECT run_id AS runId, state FROM execution_outbox WHERE id=? LIMIT 1',
+        id,
+      );
+      if (!row || row.state !== 'dispatching') return false;
+      const run = this.run(row.runId);
+      if (run.turnId || run.queueItemId || run.status !== 'pending') return false;
+      const info = this.store.run(
+        `UPDATE execution_outbox SET state='pending', last_error=?, next_attempt_at=?, updated_at=?
+         WHERE id=? AND state='dispatching'`,
+        reason, timestamp, timestamp, id,
+      );
+      return Number(info.changes) === 1;
     });
   }
 
@@ -963,11 +987,49 @@ export class ProjectControlRepository {
       }
       if (op.state === 'ambiguous') {
         if (!TERMINAL_RUN_STATUSES.has(current.status)) {
+          // G01：若引擎轮次已启动且仍在运行或无法确认退出，保留任务占用与运行绑定，阻止重复启动双活执行。
+          if (op.keepActive && (op.run?.turnId || current.turnId)) {
+            this.store.run(
+              `UPDATE execution_runs SET
+                session_id=coalesce(session_id, ?),
+                turn_id=coalesce(turn_id, ?),
+                status=CASE WHEN status IN ('pending','queued') THEN 'running' ELSE status END,
+                started_at=coalesce(started_at, ?),
+                reason=?,
+                updated_at=?
+               WHERE id=? AND status NOT IN ('succeeded','failed','cancelled','skipped','interrupted','needs_review')`,
+              op.run?.sessionId ?? null,
+              op.run?.turnId ?? null,
+              timestamp,
+              op.error ?? '派发回执写入失败，轮次仍在运行，已保留占用',
+              timestamp,
+              item.runId,
+            );
+            if (current.taskId && current.trigger !== 'watch') {
+              this.store.run(
+                `UPDATE project_tasks SET
+                  status=CASE WHEN status='queued' THEN 'in_progress' ELSE status END,
+                  revision=CASE WHEN status='queued' THEN revision+1 ELSE revision END,
+                  updated_at=?
+                 WHERE id=? AND active_run_id=?`,
+                timestamp, current.taskId, item.runId,
+              );
+              this.event(
+                current.taskId,
+                'progress',
+                op.eventMessage ?? '引擎已启动但派发回执写入失败，已保留运行占用并禁止重复启动',
+                { runId: item.runId, ambiguous: true },
+              );
+            }
+            return;
+          }
           this.finishRun({
             type: 'finishRun',
             runId: item.runId,
             status: 'needs_review',
             reason: op.error ?? '派发状态无法确认，已停止自动重试',
+            ...(op.run?.sessionId ? { sessionId: op.run.sessionId } : {}),
+            ...(op.run?.turnId ? { turnId: op.run.turnId } : {}),
             eventMessage: op.eventMessage ?? '执行投递状态无法确认，已停止自动重试，请人工核对',
           });
         }
