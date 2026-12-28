@@ -80,7 +80,19 @@ export type ProjectControlWriteOp =
   | { type: 'retryNotification'; id: string; error: string; nextAttemptAt: string }
   | { type: 'completeNotification'; id: string; runId: string }
   | { type: 'failNotification'; id: string; runId: string; error: string }
-  | { type: 'bindRunSession'; runId: string; sessionId: string; taskId?: string | null }
+  | {
+      type: 'bindRunSession';
+      runId: string;
+      sessionId: string;
+      taskId?: string | null;
+      worktree?: {
+        worktreeId: string;
+        worktreePath: string;
+        worktreeBranch: string;
+        worktreeBaseTree: string;
+        baseSha: string | null;
+      };
+    }
   | { type: 'finishRun'; runId: string; status: ExecutionRunStatus; reason?: string; evidenceRefs?: string[];
       turnId?: string; sessionId?: string; eventMessage?: string; notifyState?: ExecutionRun['notifyState'];
       notification?: { requestId: string; payload: Record<string, unknown> } }
@@ -113,7 +125,9 @@ const RUN_SELECT = `SELECT
   workspace_id AS workspaceId, session_id AS sessionId, turn_id AS turnId,
   queue_item_id AS queueItemId, stop_requested_at AS stopRequestedAt,
   workflow_run_id AS workflowRunId, dag_run_id AS dagRunId,
-  worktree_id AS worktreeId, worktree_path AS worktreePath, worktree_ephemeral AS worktreeEphemeral,
+  worktree_id AS worktreeId, worktree_path AS worktreePath,
+  worktree_branch AS worktreeBranch, worktree_base_tree AS worktreeBaseTree,
+  worktree_ephemeral AS worktreeEphemeral,
   base_sha AS baseSha, target_sha AS targetSha,
   updates_schedule_cursor AS updatesScheduleCursor,
   schedule_target_ref AS scheduleTargetRef, schedule_cursor_generation AS scheduleCursorGeneration,
@@ -151,7 +165,7 @@ export class ProjectControlRepository {
       case 'retryNotification': return this.retryNotification(op.id, op.error, op.nextAttemptAt);
       case 'completeNotification': return this.completeNotification(op.id, op.runId);
       case 'failNotification': return this.failNotification(op.id, op.runId, op.error);
-      case 'bindRunSession': return this.bindRunSession(op.runId, op.sessionId, op.taskId);
+      case 'bindRunSession': return this.bindRunSession(op.runId, op.sessionId, op.taskId, op.worktree);
       case 'finishRun': return this.finishRun(op);
       case 'bindRunTurn': return this.bindRunTurn(op.runId, op.turnId, op.sessionId, op.queueItemId);
       case 'cancelQueuedRun': return this.cancelQueuedRun(op.runId, op.reason);
@@ -472,13 +486,46 @@ export class ProjectControlRepository {
     ).map(runValue);
   }
 
-  bindRunSession(runId: string, sessionId: string, taskId?: string | null): ExecutionRun {
+  bindRunSession(
+    runId: string,
+    sessionId: string,
+    taskId?: string | null,
+    worktree?: {
+      worktreeId: string;
+      worktreePath: string;
+      worktreeBranch: string;
+      worktreeBaseTree: string;
+      baseSha: string | null;
+    },
+  ): ExecutionRun {
     return this.store.transaction(() => {
       const timestamp = now();
-      this.store.run(
-        'UPDATE execution_runs SET session_id=coalesce(session_id, ?), updated_at=? WHERE id=?',
-        sessionId, timestamp, runId,
-      );
+      if (worktree) {
+        this.store.run(
+          `UPDATE execution_runs SET
+            session_id=coalesce(session_id, ?),
+            worktree_id=coalesce(worktree_id, ?),
+            worktree_path=coalesce(worktree_path, ?),
+            worktree_branch=coalesce(worktree_branch, ?),
+            worktree_base_tree=coalesce(worktree_base_tree, ?),
+            base_sha=coalesce(base_sha, ?),
+            updated_at=?
+           WHERE id=?`,
+          sessionId,
+          worktree.worktreeId,
+          worktree.worktreePath,
+          worktree.worktreeBranch,
+          worktree.worktreeBaseTree,
+          worktree.baseSha,
+          timestamp,
+          runId,
+        );
+      } else {
+        this.store.run(
+          'UPDATE execution_runs SET session_id=coalesce(session_id, ?), updated_at=? WHERE id=?',
+          sessionId, timestamp, runId,
+        );
+      }
       if (taskId) {
         this.store.run(
           'UPDATE project_tasks SET linked_session_id=coalesce(linked_session_id, ?), updated_at=? WHERE id=?',
@@ -524,13 +571,15 @@ export class ProjectControlRepository {
         `INSERT INTO execution_runs(
           id, task_id, watch_id, scheduled_for, trigger, job_kind, idempotency_key,
           assignment_revision, config_snapshot_json, workspace_id, session_id, turn_id,
-          queue_item_id, workflow_run_id, dag_run_id, worktree_id, worktree_path, worktree_ephemeral,
+          queue_item_id, workflow_run_id, dag_run_id, worktree_id, worktree_path,
+          worktree_branch, worktree_base_tree, worktree_ephemeral,
           base_sha, target_sha, updates_schedule_cursor, schedule_target_ref, schedule_cursor_generation,
           status, reason, evidence_refs_json, notify_state, started_at, ended_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         r.id, r.taskId, r.watchId, r.scheduledFor, r.trigger, r.jobKind, r.idempotencyKey,
         r.assignmentRevision, JSON.stringify(r.configSnapshot), r.workspaceId, r.sessionId, r.turnId,
-        r.queueItemId ?? null, r.workflowRunId, r.dagRunId, r.worktreeId, r.worktreePath, r.worktreeEphemeral ? 1 : 0,
+        r.queueItemId ?? null, r.workflowRunId, r.dagRunId, r.worktreeId, r.worktreePath,
+        r.worktreeBranch ?? null, r.worktreeBaseTree ?? null, r.worktreeEphemeral ? 1 : 0,
         r.baseSha, r.targetSha, r.updatesScheduleCursor ? 1 : 0, r.scheduleTargetRef ?? null, r.scheduleCursorGeneration ?? 0,
         r.status, r.reason, JSON.stringify(r.evidenceRefs), r.notifyState, r.startedAt, r.endedAt, timestamp, timestamp,
       );

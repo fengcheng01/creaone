@@ -124,15 +124,24 @@ test('P1-1 持久化确认卡：单事务幂等闭环、双击不重复、过期
     });
     assert.equal(duplicate, false);
 
-    // 重复 createDraft 返回同一条草案。
+    // 语义一致的重复 createDraft 返回同一条草案；同键不同内容必须抛出 40901 冲突。
     const dupCreate = svc.createDraft({
       topicId: homeTopic.sessionId,
       draftKind: 'project_task',
       title: '排查超时用例',
+      summary: '请在多授权项目中显式选定目标',
+      payload: { description: '只读排查并给出修复方案' },
       idempotencyKey: 'idem-task-001',
     });
     assert.equal(dupCreate.duplicate, true);
     assert.equal(dupCreate.draft.id, draft.id);
+    assert.throws(() => svc.createDraft({
+      topicId: homeTopic.sessionId,
+      draftKind: 'project_task',
+      title: '排查超时用例',
+      payload: { description: '被篡改的不同正文' },
+      idempotencyKey: 'idem-task-001',
+    }), /相同请求键已被不同内容/);
 
     // 未指定 workspaceId 时拒绝确认（禁止盲猜首个已授权项目）。
     assert.throws(() => svc.confirmDraft(draft.id), /显式选定目标项目/);
@@ -670,13 +679,14 @@ test('P1-3 真实预算事件流汇总、记忆整理记账、重启保持、门
   assert.equal(assistant.getUsage().totalTokens, 700);
   assert.equal(assistant.getUsage().calls, 1);
 
-  // 真实执行记忆整理（清理过期与同 scope+title 重复记忆）并计入 memoryUpkeepRuns。
+  // 真实执行安全记忆整理：清理过期与完全等价非固定重复记忆，保留同标题不同内容。
   assistant.createMemory({
     kind: 'fact', scope: 'personal', title: '过期记忆', content: 'old',
     expiresAt: '2026-12-27T00:00:00.000Z',
   });
-  assistant.createMemory({ kind: 'rule', scope: 'personal', title: '重复规则', content: 'v1', pinned: false });
-  assistant.createMemory({ kind: 'rule', scope: 'personal', title: '重复规则', content: 'v2', pinned: true });
+  assistant.createMemory({ kind: 'rule', scope: 'personal', title: '重复规则', content: '完全相同正文', pinned: false });
+  assistant.createMemory({ kind: 'rule', scope: 'personal', title: '重复规则', content: '完全相同正文', pinned: true });
+  assistant.createMemory({ kind: 'rule', scope: 'personal', title: '重复规则', content: '同标题不同正文必须保留', pinned: false });
   const upkeep1 = assistant.runMemoryUpkeep();
   assert.equal(upkeep1.ran, true);
   assert.equal(upkeep1.expiredDeleted, 1);
@@ -999,27 +1009,29 @@ test('真实 startRuntime 自动记忆整理：定期触发、有界、可暂停
     return json.data;
   };
 
-  // 写入过期记忆与重复记忆，开启自动整理。
+  // 写入过期记忆、完全等价重复记忆与同标题不同正文记忆，开启自动整理。
   await api('/assistant/memories', 'POST', {
     kind: 'fact', scope: 'personal', title: '过期事实', content: 'old',
     expiresAt: '2026-12-27T00:00:00.000Z',
   });
-  await api('/assistant/memories', 'POST', { kind: 'rule', scope: 'personal', title: '同名规则', content: 'v1', pinned: false });
-  await api('/assistant/memories', 'POST', { kind: 'rule', scope: 'personal', title: '同名规则', content: 'v2', pinned: true });
+  await api('/assistant/memories', 'POST', { kind: 'rule', scope: 'personal', title: '同名规则', content: '相同正文', pinned: false });
+  await api('/assistant/memories', 'POST', { kind: 'rule', scope: 'personal', title: '同名规则', content: '相同正文', pinned: true });
+  await api('/assistant/memories', 'POST', { kind: 'rule', scope: 'personal', title: '同名规则', content: '不同正文必须保留', pinned: false });
   const enabledProfile = await api('/assistant/profile', 'PATCH', {
     memoryUpkeepEnabled: true, memoryUpkeepDailyCap: 1,
   });
   assert.ok(enabledProfile.nextMemoryUpkeepAt, '开启自动整理后应持久化下次整理槽位');
 
-  // 推进时钟越过槽位并重启 runtime：自动触发有界整理，清理过期与重复记忆。
+  // 推进时钟越过槽位并重启 runtime：自动触发有界整理，清理过期与等价非固定重复，保留同标题不同内容。
   fakeNow = new Date('2026-12-28T10:02:00.000Z');
   await runtime.close();
   runtime = await startRuntime({
     host: createKeychain(), home, assistantNow: now, memoryUpkeepIntervalMs: 60_000,
   });
   const memories = await api('/assistant/memories?includeExpired=1');
-  assert.equal(memories.length, 1, '过期与重复低优先级记忆应已被自动整理清理');
-  assert.equal(memories[0].content, 'v2');
+  assert.equal(memories.length, 2, '过期与等价非固定重复记忆应被清理，同标题不同内容必须保留');
+  assert.ok(memories.some(m => m.content === '相同正文' && m.pinned === true));
+  assert.ok(memories.some(m => m.content === '不同正文必须保留'));
 
   const afterUpkeep = await api('/assistant/profile');
   assert.equal(afterUpkeep.lastMemoryUpkeepAt, fakeNow.toISOString());
@@ -1710,4 +1722,378 @@ test('P1 单一权威底座路由：带旧 composer 参数的 A → B → 恢复
   await waitFor(() => hits.length >= 6, '普通项目会话执行到 B');
   assert.equal(hits[5].target, 'B');
   assert.equal(hits[5].model, 'model-b');
+});
+
+test('P0-01 含圆桌发言/产物外键、dispatching outbox、active_run_id 与仅剩旧记忆表的老库安全切库与一致备份', async t => {
+  const { existsSync, writeFileSync } = await import('node:fs');
+  const { DatabaseConnection } = await import('../src/storage/database-connection.ts');
+  const { migrate } = await import('../src/storage/schema.ts');
+
+  // 样本 A：带真实圆桌发言外键引用、产物、dispatching outbox 与旧任务 active_run_id。
+  const homeA = makeTempDir();
+  t.after(() => rmSync(homeA, { recursive: true, force: true }));
+  const rawA = new DatabaseSync(join(homeA, 'creaone.sqlite'));
+  rawA.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE workspaces (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, root_path TEXT, last_opened_at TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE sessions (id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id), title TEXT NOT NULL, scene TEXT NOT NULL DEFAULT 'coding', permission_mode TEXT NOT NULL DEFAULT 'standard', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE TABLE bot_profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+    CREATE TABLE bot_sessions (session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, bot_id TEXT, kind TEXT NOT NULL);
+    CREATE TABLE bot_roundtables (id TEXT PRIMARY KEY, title TEXT NOT NULL);
+    CREATE TABLE bot_roundtable_rounds (id TEXT PRIMARY KEY, roundtable_id TEXT NOT NULL REFERENCES bot_roundtables(id) ON DELETE CASCADE);
+    CREATE TABLE bot_roundtable_turns (id TEXT PRIMARY KEY, round_id TEXT NOT NULL REFERENCES bot_roundtable_rounds(id) ON DELETE CASCADE, member_session_id TEXT NOT NULL REFERENCES sessions(id));
+    CREATE TABLE bot_roundtable_artifacts (id TEXT PRIMARY KEY, roundtable_id TEXT NOT NULL REFERENCES bot_roundtables(id) ON DELETE CASCADE, content TEXT NOT NULL);
+    CREATE TABLE project_tasks (id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id), title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', priority TEXT NOT NULL DEFAULT 'normal', due_at TEXT, status TEXT NOT NULL, assignee_kind TEXT NOT NULL DEFAULT 'none', assignee_id TEXT, active_run_id TEXT, linked_session_id TEXT, acceptance_criteria_json TEXT NOT NULL DEFAULT '[]', has_waivers INTEGER NOT NULL DEFAULT 0, source_kind TEXT NOT NULL DEFAULT 'manual', source_ref TEXT NOT NULL DEFAULT '', parent_id TEXT, dedupe_key TEXT, revision INTEGER NOT NULL DEFAULT 1, archived_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE TABLE execution_runs (id TEXT PRIMARY KEY, task_id TEXT, bot_id TEXT REFERENCES bot_profiles(id), schedule_id TEXT, trigger TEXT NOT NULL, job_kind TEXT NOT NULL, idempotency_key TEXT NOT NULL UNIQUE, assignment_revision INTEGER NOT NULL DEFAULT 0, config_snapshot_json TEXT NOT NULL DEFAULT '{}', workspace_id TEXT NOT NULL REFERENCES workspaces(id), session_id TEXT REFERENCES sessions(id), turn_id TEXT, workflow_run_id TEXT, dag_run_id TEXT, worktree_id TEXT, worktree_path TEXT, worktree_ephemeral INTEGER NOT NULL DEFAULT 0, base_sha TEXT, target_sha TEXT, updates_schedule_cursor INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, reason TEXT, evidence_refs_json TEXT NOT NULL DEFAULT '[]', notify_state TEXT NOT NULL DEFAULT 'pending', started_at TEXT, ended_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE TABLE execution_outbox (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES execution_runs(id) ON DELETE CASCADE, request_id TEXT NOT NULL UNIQUE, payload_json TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, receipt_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    INSERT INTO workspaces VALUES ('ws-keep', '普通项目', 'coding', NULL, '2026-12-01T00:00:00.000Z', 1);
+    INSERT INTO sessions VALUES ('sess-keep', 'ws-keep', '普通会话', 'coding', 'standard', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+    INSERT INTO sessions VALUES ('sess-rt', 'ws-keep', '圆桌会话', 'coding', 'standard', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+    INSERT INTO bot_profiles VALUES ('bot-old', '旧Bot');
+    INSERT INTO bot_sessions VALUES ('sess-rt', 'bot-old', 'roundtable');
+    INSERT INTO bot_roundtables VALUES ('rt-1', '旧圆桌');
+    INSERT INTO bot_roundtable_rounds VALUES ('rd-1', 'rt-1');
+    INSERT INTO bot_roundtable_turns VALUES ('turn-1', 'rd-1', 'sess-rt');
+    INSERT INTO bot_roundtable_artifacts VALUES ('art-1', 'rt-1', '历史产物');
+    INSERT INTO project_tasks(id,workspace_id,title,status,assignee_kind,assignee_id,active_run_id,revision,updated_at,created_at) VALUES ('task-legacy', 'ws-keep', '旧Bot任务', 'in_progress', 'bot', 'bot-old', 'run-legacy', 1, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+    INSERT INTO project_tasks(id,workspace_id,title,status,assignee_kind,assignee_id,active_run_id,revision,updated_at,created_at) VALUES ('task-normal', 'ws-keep', '普通任务', 'in_progress', 'agent', 'creaone-native', 'run-normal', 1, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+    INSERT INTO execution_runs VALUES ('run-legacy', 'task-legacy', 'bot-old', NULL, 'task', 'general', 'k-legacy', 1, '{}', 'ws-keep', NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, 0, 'running', NULL, '[]', 'pending', NULL, NULL, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+    INSERT INTO execution_runs VALUES ('run-normal', 'task-normal', NULL, NULL, 'task', 'general', 'k-normal', 1, '{}', 'ws-keep', 'sess-keep', NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, 0, 'running', NULL, '[]', 'pending', NULL, NULL, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+    INSERT INTO execution_outbox VALUES ('out-disp', 'run-legacy', 'req-disp', '{}', 'dispatching', 1, NULL, '{}', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+  `);
+  rawA.close();
+
+  const conn = new DatabaseConnection(homeA, migrate);
+  assert.ok(conn.preCutoverBackupPath && existsSync(conn.preCutoverBackupPath), '必须生成一致私有备份');
+  const backupVerify = new DatabaseSync(conn.preCutoverBackupPath, { readOnly: true });
+  assert.equal(backupVerify.prepare('PRAGMA quick_check').get().quick_check, 'ok');
+  assert.equal(backupVerify.prepare('SELECT count(*) AS c FROM bot_roundtable_turns').get().c, 1);
+  backupVerify.close();
+
+  assert.deepEqual(conn.db.prepare('PRAGMA foreign_key_check').all(), [], '切库后外键检查必须零违规');
+  assert.equal(conn.get("SELECT count(*) AS c FROM sessions WHERE id='sess-keep'").c, 1);
+  assert.equal(conn.get("SELECT count(*) AS c FROM sessions WHERE id='sess-rt'").c, 0);
+  const taskLegacy = conn.get("SELECT status, active_run_id AS activeRunId, assignee_kind AS assigneeKind FROM project_tasks WHERE id='task-legacy'");
+  assert.equal(taskLegacy.activeRunId, null, '被取消旧 run 关联的 active_run_id 必须释放');
+  assert.equal(taskLegacy.status, 'todo');
+  assert.equal(taskLegacy.assigneeKind, 'none');
+  const taskNormal = conn.get("SELECT status, active_run_id AS activeRunId FROM project_tasks WHERE id='task-normal'");
+  assert.equal(taskNormal.activeRunId, 'run-normal', '普通项目活动任务不得被误改');
+  assert.equal(conn.get("SELECT state FROM execution_outbox WHERE id='out-disp'").state, 'cancelled');
+  conn.close();
+
+  // 二次启动不得重复切库备份。
+  const conn2 = new DatabaseConnection(homeA, migrate);
+  assert.equal(conn2.preCutoverBackupPath, undefined);
+  conn2.close();
+
+  // 样本 B：仅剩 bot_memories 残余旧表时仍须触发一致备份与清理。
+  const homeB = makeTempDir();
+  t.after(() => rmSync(homeB, { recursive: true, force: true }));
+  const rawB = new DatabaseSync(join(homeB, 'creaone.sqlite'));
+  rawB.exec('CREATE TABLE bot_memories (id TEXT PRIMARY KEY, content TEXT NOT NULL); INSERT INTO bot_memories VALUES (\'m1\', \'old\');');
+  rawB.close();
+  const connB = new DatabaseConnection(homeB, migrate);
+  assert.ok(connB.preCutoverBackupPath && existsSync(connB.preCutoverBackupPath));
+  assert.equal(connB.get("SELECT count(*) AS c FROM sqlite_master WHERE type='table' AND name='bot_memories'").c, 0);
+  connB.close();
+
+  // 样本 C：注入 backups 路径为文件（阻止建目录/备份）时必须立即中止切库，原旧表不被修改。
+  const homeC = makeTempDir();
+  t.after(() => rmSync(homeC, { recursive: true, force: true }));
+  const rawC = new DatabaseSync(join(homeC, 'creaone.sqlite'));
+  rawC.exec('CREATE TABLE bot_profiles (id TEXT PRIMARY KEY); INSERT INTO bot_profiles VALUES (\'keep-me\');');
+  rawC.close();
+  writeFileSync(join(homeC, 'backups'), 'not-a-dir');
+  assert.throws(() => new DatabaseConnection(homeC, migrate), /备份|backups|EEXIST/i);
+  const checkC = new DatabaseSync(join(homeC, 'creaone.sqlite'), { readOnly: true });
+  assert.equal(checkC.prepare('SELECT count(*) AS c FROM bot_profiles').get().c, 1);
+  checkC.close();
+});
+
+test('P0-02 助手交办 Git 任务使用独立可写工作树隔离执行（保留未提交改动与 AGENTS.md），目录缺失阻断派发', async t => {
+  const { execFileSync } = await import('node:child_process');
+  const { existsSync, readFileSync, writeFileSync } = await import('node:fs');
+  const { ProjectControlService } = await import('../src/runtime/project-control.ts');
+  const { MessageQueues } = await import('../src/runtime/message-queue.ts');
+  const { SessionRouter } = await import('../src/runtime/harnesses/session-router.ts');
+  const { GitCheckpoints } = await import('../src/storage/git-checkpoints.ts');
+  const { Snapshots } = await import('../src/storage/snapshots.ts');
+  const { PermissionGate } = await import('../src/runtime/permission-gate.ts');
+  const { NativeAdapter } = await import('../src/runtime/harnesses/native-adapter.ts');
+  const { HarnessRegistry } = await import('../src/runtime/harnesses/registry.ts');
+
+  const home = makeTempDir();
+  const repoDir = makeTempDir();
+  t.after(() => {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  // 初始化真实 Git 仓库，含初始提交、AGENTS.md 与未提交本地修改。
+  execFileSync('git', ['init'], { cwd: repoDir });
+  execFileSync('git', ['config', 'user.email', 'test@creaone.local'], { cwd: repoDir });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir });
+  writeFileSync(join(repoDir, 'AGENTS.md'), '# Project Rules\n');
+  writeFileSync(join(repoDir, 'app.txt'), 'v1\n');
+  execFileSync('git', ['add', '.'], { cwd: repoDir });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir });
+  writeFileSync(join(repoDir, 'app.txt'), 'dirty-local\n');
+
+  const store = new Store(home);
+  t.after(() => store.close());
+  const ws = store.createWorkspace({ name: '隔离仓库', kind: 'coding', rootPath: repoDir });
+  const assistant = new PersonalAssistantService({ store });
+  assistant.updateProfile({ authorizedWorkspaceIds: [ws.id], permissionCap: 'standard' });
+
+  const capturedCwds = [];
+  const fakeLoop = {
+    isActive: () => false,
+    run: () => {},
+  };
+  const fakeNative = {
+    id: 'creaone-native',
+    loop: fakeLoop,
+    select: () => ({ id: 'm1', provider: { id: 'p1', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1:1', models: ['m1'] } }),
+    run: (req) => {
+      capturedCwds.push(req.cwd);
+      return Promise.resolve();
+    },
+  };
+  const registry = new HarnessRegistry([new NativeAdapter(fakeNative.loop, store, { select: fakeNative.select })], () => ({}));
+  const router = new SessionRouter({
+    store,
+    native: fakeNative,
+    registry,
+    checkpoints: new GitCheckpoints(home),
+    snapshots: new Snapshots(home),
+    gate: new PermissionGate(store, () => {}),
+    publish: () => {},
+  });
+  const queues = new MessageQueues({
+    store, agent: router, publish: () => {},
+    hasPending: () => false, isBusy: () => false, checkAvailable: () => {},
+    startWorkflow: async () => {},
+  });
+  const pc = new ProjectControlService({
+    store, agent: router, queues, registry, publish: () => {},
+    isBusy: () => false, signal: new AbortController().signal, home, assistant,
+  });
+
+  const direct = assistant.createProjectTaskDirect({
+    workspaceId: ws.id, title: '隔离执行测试', description: '请只在工作树内修改', idempotencyKey: 'wt-iso-1',
+  });
+  await pc.deliverPending();
+  const run = pc.repository.run(direct.runId);
+  const outboxErr = store.get('SELECT state, last_error FROM execution_outbox WHERE run_id=?', direct.runId);
+  assert.ok(run.worktreeId && run.worktreePath && run.worktreeBranch && run.worktreeBaseTree,
+    `必须持久化完整工作树信息，实际 run=${JSON.stringify({ status: run.status, reason: run.reason, worktreeId: run.worktreeId, worktreePath: run.worktreePath })}, outbox=${JSON.stringify(outboxErr)}`);
+  assert.ok(existsSync(run.worktreePath));
+  assert.ok(existsSync(join(run.worktreePath, 'AGENTS.md')), '隔离工作树应保留项目 AGENTS.md');
+  assert.equal(readFileSync(join(repoDir, 'app.txt'), 'utf8'), 'dirty-local\n', '原工作区内容不得被改动');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(capturedCwds.length, 1, '实际启动次数应为 1');
+  assert.equal(capturedCwds[0], run.worktreePath, `实际执行 cwd 必须为隔离工作树，实际=${capturedCwds[0]}，预期=${run.worktreePath}`);
+
+  // 验证工作树目录被意外删除时阻断启动，绝不回退直接修改原目录。
+  const run2 = assistant.createProjectTaskDirect({
+    workspaceId: ws.id, title: '缺失工作树阻断', description: 'test', idempotencyKey: 'wt-iso-2',
+  });
+  const fakeMissing = join(home, 'nonexistent-wt');
+  store.run('UPDATE execution_runs SET worktree_path=? WHERE id=?', fakeMissing, run2.runId);
+  await pc.deliverPending();
+  assert.equal(pc.repository.run(run2.runId).status, 'failed');
+  assert.equal(capturedCwds.length, 1, '工作树目录消失时不得启动执行');
+});
+
+test('P0-03、P1-01、P1-02、P1-05、P1-06、P1-07、P1-08 综合复现回归', async t => {
+  const { AssistantToolController } = await import('../src/runtime/assistant-tools.ts');
+  const { EventStreams } = await import('../src/runtime/event-stream.ts');
+  const { ProjectControlService } = await import('../src/runtime/project-control.ts');
+
+  const home = makeTempDir();
+  const wsARoot = makeTempDir();
+  const wsBRoot = makeTempDir();
+  let fakeNow = new Date('2026-12-28T10:00:00.000Z');
+  const now = () => new Date(fakeNow.getTime());
+  const store = new Store(home);
+  t.after(() => {
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+    rmSync(wsARoot, { recursive: true, force: true });
+    rmSync(wsBRoot, { recursive: true, force: true });
+  });
+  const wsA = store.createWorkspace({ name: '项目A', kind: 'coding', rootPath: wsARoot });
+  const wsB = store.createWorkspace({ name: '项目B', kind: 'coding', rootPath: wsBRoot });
+  const assistant = new PersonalAssistantService({ store, now });
+  const tools = new AssistantToolController(() => assistant);
+  const homeTopic = assistant.ensureHomeTopic();
+  assistant.updateProfile({ authorizedWorkspaceIds: [wsA.id, wsB.id], permissionCap: 'standard', proactiveEnabled: false });
+
+  // P0-03：同键先建待确认草案，再调直接执行必须抛 40901 且旧草案与任务数不变；支持长标题与长正文。
+  const oldDraft = assistant.createDraft({
+    topicId: homeTopic.sessionId, draftKind: 'project_task',
+    title: 'old', summary: 'old body', payload: { description: 'old body' },
+    idempotencyKey: 'conflict-key-1',
+  });
+  assert.throws(() => assistant.createProjectTaskDirect({
+    workspaceId: wsA.id, title: 'new', description: 'new body', idempotencyKey: 'conflict-key-1',
+  }), /待确认草案/);
+  assert.equal(assistant.repository.getDraft(oldDraft.draft.id).status, 'pending');
+  assert.equal(store.get('SELECT count(*) AS c FROM project_tasks').c, 0);
+
+  const longTitle = '标'.repeat(220);
+  const longDesc = '正'.repeat(3000);
+  const longRes = assistant.createProjectTaskDirect({
+    workspaceId: wsA.id, title: longTitle, description: longDesc, idempotencyKey: 'long-key-1',
+  });
+  assert.equal(longRes.draft.title.length, 220);
+  assert.equal(longRes.draft.summary.length, 2000, '摘要应独立截断至 2000 字符');
+  assert.equal(store.get('SELECT description FROM project_tasks WHERE id=?', longRes.taskId).description.length, 3000, '执行正文必须完整保留');
+
+  // 同轮同名跨项目请求不碰撞。
+  const crossA = tools.requestProjectTask({ sessionId: homeTopic.sessionId, turnId: 't-same' }, { title: '同名任务', workspaceId: wsA.id, description: 'A' });
+  const crossB = tools.requestProjectTask({ sessionId: homeTopic.sessionId, turnId: 't-same' }, { title: '同名任务', workspaceId: wsB.id, description: 'B' });
+  assert.notEqual(crossA.taskId, crossB.taskId);
+
+  // P1-02：强制 expectedRevision；双固定及同标题不同内容不被整理误删。
+  const m1 = assistant.createMemory({ kind: 'fact', scope: 'personal', title: '偏好', content: '内容1', pinned: true });
+  assistant.createMemory({ kind: 'fact', scope: 'personal', title: '偏好', content: '内容2', pinned: true });
+  assert.throws(() => assistant.updateMemory(m1.id, { title: '无版本更新' }), /expectedRevision|invalid_type|Required/i);
+  assistant.runMemoryUpkeep();
+  assert.equal(assistant.listMemories().filter(m => m.title === '偏好').length, 2, '同标题不同内容双固定记忆必须全部保留');
+
+  // P1-01：撤权隐藏管理列表、禁洗白为 personal、阻止未投递通知回流、重授后恢复。
+  const memA = assistant.createMemory({ kind: 'fact', scope: wsA.id, title: 'A内部', content: 'secretA' });
+  const wA = assistant.createWatch({
+    kind: 'periodic', title: 'A提醒', prompt: 'p', workspaceId: wsA.id, originTopicId: homeTopic.sessionId,
+    rule: { scheduleType: 'interval', everyMinutes: 60 }, notifyPolicy: 'always', idempotencyKey: 'w-a-revoke',
+  }).watch;
+  const triggered = assistant.repository.triggerWatchAtomic(wA.id, { occurrenceKey: 'occ-rev-1', summary: '应被撤权拦截' }, fakeNow);
+  assert.equal(triggered.triggered, true);
+
+  assistant.updateProfile({ authorizedWorkspaceIds: [wsB.id] });
+  assert.equal(assistant.listMemories({ scope: wsA.id }).length, 0, '撤权后管理列表不得暴露 A 记忆');
+  assert.equal(assistant.listMemories().some(m => m.id === memA.id), false);
+  assert.throws(() => assistant.updateMemory(memA.id, { scope: 'personal', expectedRevision: memA.revision }), /撤销/);
+
+  // P1-01 & P1-04：投递器拦截已撤权通知；合法通知走 session 级 assistant_message。
+  const streams = new EventStreams();
+  const capturedSSE = [];
+  const pc = new ProjectControlService({
+    store, agent: { isActive: () => false }, queues: { get: () => ({ items: [] }) },
+    registry: { has: () => true },
+    publish: (type, data, replayTurnId, eventId, createdAt) => {
+      capturedSSE.push({ type, data, eventId });
+      streams.publish(type, data, replayTurnId, eventId, createdAt);
+    },
+    isBusy: () => false, signal: new AbortController().signal, home, assistant,
+  });
+  await pc.deliverPending();
+  assert.equal(store.get('SELECT state FROM execution_outbox WHERE id=?', triggered.outboxId).state, 'failed', '撤权项目通知不得投递');
+
+  // 重新授权 A -> 原记忆恢复可见。
+  assistant.updateProfile({ authorizedWorkspaceIds: [wsA.id, wsB.id] });
+  assert.equal(assistant.listMemories({ scope: wsA.id }).length, 1);
+
+  // P1-04：合法通知精准推给 homeTopic 的 assistant_message。
+  const wOk = assistant.createWatch({
+    kind: 'periodic', title: 'B提醒', prompt: 'p', workspaceId: wsB.id, originTopicId: homeTopic.sessionId,
+    rule: { scheduleType: 'interval', everyMinutes: 60 }, notifyPolicy: 'always', idempotencyKey: 'w-b-sse',
+  }).watch;
+  const trigOk = assistant.repository.triggerWatchAtomic(wOk.id, { occurrenceKey: 'occ-ok-1', summary: '正常回流' }, fakeNow);
+  await pc.deliverPending();
+  assert.equal(store.get('SELECT state FROM execution_outbox WHERE id=?', trigOk.outboxId).state, 'dispatched');
+  assert.ok(capturedSSE.some(ev => ev.type === 'assistant_message' && ev.data.sessionId === homeTopic.sessionId));
+
+  // P1-05：全局暂停下工具诚实返回 globalPaused；同轮等价单次提醒幂等去重；单次触发后 enabled=false。
+  assistant.updateProfile({ proactiveEnabled: false });
+  const r1 = tools.manageWatch(
+    { sessionId: homeTopic.sessionId, turnId: 't-once' },
+    { action: 'create', reminderOnly: true, title: '单次闹钟', prompt: '喝水', rule: { scheduleType: 'once', runAt: '2026-12-28T11:00:00.000Z' } },
+  );
+  const r2 = tools.manageWatch(
+    { sessionId: homeTopic.sessionId, turnId: 't-once' },
+    { action: 'create', reminderOnly: true, title: '单次闹钟', prompt: '喝水', rule: { scheduleType: 'once', runAt: '2026-12-28T11:00:00.000Z' } },
+  );
+  assert.equal(r1.globalPaused, true);
+  assert.equal(r2.duplicate, true, '同轮等价提醒必须幂等去重');
+
+  // 全局关闭时推进时间不推进 next_due_at。
+  const beforeDue = r1.watch.nextDueAt;
+  fakeNow = new Date('2026-12-28T11:05:00.000Z');
+  await assistant.tickWatches();
+  assert.equal(assistant.repository.getWatch(r1.watch.id).nextDueAt, beforeDue);
+
+  // 开启全局开关触发单次提醒后，enabled=false 且 nextDueAt=null。
+  assistant.updateProfile({ proactiveEnabled: true });
+  await assistant.tickWatches();
+  const endedOnce = assistant.repository.getWatch(r1.watch.id);
+  assert.equal(endedOnce.enabled, false);
+  assert.equal(endedOnce.nextDueAt, null);
+
+  // P1-06：同批两项，挂起第一项期间暂停第二项，第二项探针调用次数为 0。
+  let probe2Calls = 0;
+  let releaseFirstProbe;
+  const firstEntered = new Promise(resolve => {
+    const svcBatch = new PersonalAssistantService({
+      store, now,
+      probeRunner: async (w) => {
+        if (w.id === wBatch1.id) {
+          resolve();
+          await new Promise(r => { releaseFirstProbe = r; });
+          return { status: 'normal', matched: false, summary: 'ok1' };
+        }
+        probe2Calls += 1;
+        return { status: 'normal', matched: false, summary: 'ok2' };
+      },
+    });
+    t.mock.method(globalThis, 'setTimeout', globalThis.setTimeout);
+    Object.assign(globalThis, { __paBatchSvc: svcBatch });
+  });
+  const wBatch1 = assistant.createWatch({
+    kind: 'watch', title: '批1', prompt: 'p', workspaceId: wsA.id, originTopicId: homeTopic.sessionId,
+    rule: { scheduleType: 'interval', everyMinutes: 10 }, watchCondition: { probeType: 'file_exists', path: 'a' },
+    idempotencyKey: 'batch-1',
+  }).watch;
+  const wBatch2 = assistant.createWatch({
+    kind: 'watch', title: '批2', prompt: 'p', workspaceId: wsA.id, originTopicId: homeTopic.sessionId,
+    rule: { scheduleType: 'interval', everyMinutes: 10 }, watchCondition: { probeType: 'file_exists', path: 'b' },
+    idempotencyKey: 'batch-2',
+  }).watch;
+  store.run('UPDATE assistant_watches SET next_due_at=? WHERE id=?', '2026-12-28T10:59:00.000Z', wBatch1.id);
+  store.run('UPDATE assistant_watches SET next_due_at=? WHERE id=?', '2026-12-28T11:00:00.000Z', wBatch2.id);
+  const batchSvc = globalThis.__paBatchSvc;
+  delete globalThis.__paBatchSvc;
+  const tickPromise = batchSvc.tickWatches();
+  await firstEntered;
+  batchSvc.updateWatch(wBatch2.id, { enabled: false });
+  releaseFirstProbe();
+  await tickPromise;
+  assert.equal(probe2Calls, 0, '同批等待期间已暂停的第二项不得再启动探针');
+
+  // P1-07：已知成本 2 美元混入未知成本记录时 costUsd=null, costIncomplete=true, knownCostUsd=2, exceeded=true；confirmDraft 抛 42901。
+  assistant.updateProfile({ dailyCostBudgetUsd: 1, budgetExceededAction: 'block_new' });
+  assistant.repository.recordUsageTurn({ sessionId: homeTopic.sessionId, turnId: 'u-cost-1', usage: { calls: 1, costUsd: 2 } }, fakeNow);
+  assistant.repository.recordUsageTurn({ sessionId: homeTopic.sessionId, turnId: 'u-cost-2', usage: { calls: 1, costUsd: null } }, fakeNow);
+  const sum = assistant.getUsage(fakeNow);
+  assert.equal(sum.costUsd, null);
+  assert.equal(sum.costIncomplete, true);
+  assert.equal(sum.knownCostUsd, 2);
+  assert.equal(sum.exceeded, true);
+  const draftOver = assistant.createDraft({
+    topicId: homeTopic.sessionId, workspaceId: wsA.id, draftKind: 'project_task',
+    title: '超限确认拦截', payload: { description: 'd' }, idempotencyKey: 'over-budget-1',
+  }).draft;
+  assert.throws(() => assistant.confirmDraft(draftOver.id, { workspaceId: wsA.id }), /预算上限/);
+
+  // P1-08：过期草案确认抛 40901 后持久落库为 expired（绝不回滚回 pending）。
+  const expiredDraft = assistant.createDraft({
+    topicId: homeTopic.sessionId, workspaceId: wsA.id, draftKind: 'project_task',
+    title: '过期持久落库', payload: { description: 'd' }, idempotencyKey: 'exp-persist-1',
+    expiresAt: '2026-12-28T10:00:00.000Z',
+  }).draft;
+  assert.throws(() => assistant.confirmDraft(expiredDraft.id, { workspaceId: wsA.id }), /过期/);
+  assert.equal(assistant.repository.getDraft(expiredDraft.id).status, 'expired', '过期状态必须已持久化不得回滚');
 });

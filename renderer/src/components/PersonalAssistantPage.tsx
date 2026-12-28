@@ -79,13 +79,55 @@ function AssistantSettingsDialog({
     models,
     connections,
   });
+  const initialSnapshotRef = useRef({
+    revision: profile.revision,
+    name: profile.name,
+    stylePrompt: profile.stylePrompt,
+    permissionCap: profile.permissionCap,
+    authorizedWorkspaceIds: profile.authorizedWorkspaceIds,
+    defaultHarnessId: profile.defaultHarnessId,
+    defaultProviderId: profile.defaultProviderId,
+    defaultModelId: profile.defaultModelId,
+    defaultModelSource: profile.defaultModelSource,
+    dailyTokenBudget: String(profile.dailyTokenBudget ?? ""),
+    dailyCallBudget: String(profile.dailyCallBudget ?? ""),
+    dailyDurationMin: profile.dailyDurationMsBudget ? String(Math.round(profile.dailyDurationMsBudget / 60_000)) : "",
+    dailyCostBudgetUsd: String(profile.dailyCostBudgetUsd ?? ""),
+    proactiveDailyCap: String(profile.proactiveDailyCap),
+    budgetExceededAction: profile.budgetExceededAction,
+    ambientMemoryEnabled: profile.ambientMemoryEnabled,
+    proactiveEnabled: profile.proactiveEnabled,
+    memoryUpkeepEnabled: profile.memoryUpkeepEnabled,
+  });
   const [defaultModelValue, setDefaultModelValue] = useState(
-    findAssistantEngineChoice(initialChoices, initialDefaultSpec)?.value ?? initialChoices[0]?.value ?? "",
+    findAssistantEngineChoice(initialChoices, initialDefaultSpec)?.value
+      ?? (initialDefaultSpec.modelId ? `__unavailable__::${initialDefaultSpec.harnessId}::${initialDefaultSpec.modelSource}::${initialDefaultSpec.providerId}::${initialDefaultSpec.modelId}` : (initialChoices[0]?.value ?? "")),
   );
-  const modelChoices = useMemo(
-    () => buildAssistantModelChoices({ harnessId: defaultHarnessId, harnesses, models, connections }),
-    [defaultHarnessId, harnesses, models, connections],
-  );
+  const modelChoices = useMemo(() => {
+    const base = buildAssistantModelChoices({ harnessId: defaultHarnessId, harnesses, models, connections });
+    // P1-09：若原配置模型暂不可用且引擎未变，保留原配置占位项，防止保存其他字段时静默更换模型。
+    if (defaultHarnessId === initialSnapshotRef.current.defaultHarnessId
+      && initialSnapshotRef.current.defaultModelId
+      && !findAssistantEngineChoice(base, initialDefaultSpec)) {
+      const value = `__unavailable__::${initialSnapshotRef.current.defaultHarnessId}::${initialSnapshotRef.current.defaultModelSource}::${initialSnapshotRef.current.defaultProviderId}::${initialSnapshotRef.current.defaultModelId}`;
+      return [
+        {
+          value,
+          label: `${initialSnapshotRef.current.defaultModelId}（当前配置，暂不可用）`,
+          group: "当前配置",
+          spec: {
+            harnessId: initialSnapshotRef.current.defaultHarnessId,
+            providerId: initialSnapshotRef.current.defaultProviderId,
+            modelId: initialSnapshotRef.current.defaultModelId,
+            modelSource: initialSnapshotRef.current.defaultModelSource,
+          },
+        },
+        ...base,
+      ];
+    }
+    return base;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [defaultHarnessId, harnesses, models, connections]);
   const groupedModelChoices = useMemo(() => {
     const groups: Array<{ group: string; items: typeof modelChoices }> = [];
     const map = new Map<string, typeof modelChoices>();
@@ -138,6 +180,16 @@ function AssistantSettingsDialog({
     }
     setSaving(true);
     try {
+      // P1-09：仅提交打开弹窗后实际改动的脏字段 + 冻结 revision，避免覆盖其他窗口并发变更。
+      const snap = initialSnapshotRef.current;
+      const patch: Record<string, unknown> = { expectedRevision: snap.revision };
+      if (name.trim() !== snap.name) patch.name = name.trim();
+      if (stylePrompt.trim() !== snap.stylePrompt) patch.stylePrompt = stylePrompt.trim();
+      if (permissionCap !== snap.permissionCap) patch.permissionCap = permissionCap;
+      const authChanged = authorizedIds.length !== snap.authorizedWorkspaceIds.length
+        || authorizedIds.some((id) => !snap.authorizedWorkspaceIds.includes(id));
+      if (authChanged) patch.authorizedWorkspaceIds = authorizedIds;
+
       const chosen = modelChoices.find((item) => item.value === defaultModelValue) ?? modelChoices[0];
       const chosenSpec: AssistantEngineSpec = chosen?.spec ?? {
         harnessId: defaultHarnessId.trim() || "creaone-native",
@@ -145,26 +197,41 @@ function AssistantSettingsDialog({
         modelId: "",
         modelSource: "default",
       };
-      const updated = await apiClient.updateAssistantProfile({
-        expectedRevision: profile.revision,
-        name: name.trim(),
-        stylePrompt: stylePrompt.trim(),
-        permissionCap,
-        authorizedWorkspaceIds: authorizedIds,
-        defaultHarnessId: chosenSpec.harnessId,
-        defaultProviderId: chosenSpec.providerId,
-        defaultModelId: chosenSpec.modelId,
-        defaultModelSource: chosenSpec.modelSource,
-        dailyTokenBudget: dailyTokenBudget.trim() ? Number(dailyTokenBudget) : null,
-        dailyCallBudget: dailyCallBudget.trim() ? Number(dailyCallBudget) : null,
-        dailyDurationMsBudget: dailyDurationMin.trim() ? Number(dailyDurationMin) * 60_000 : null,
-        dailyCostBudgetUsd: dailyCostBudgetUsd.trim() ? Number(dailyCostBudgetUsd) : null,
-        proactiveDailyCap: Number(proactiveDailyCap) || 0,
-        budgetExceededAction,
-        ambientMemoryEnabled,
-        proactiveEnabled,
-        memoryUpkeepEnabled,
-      });
+      const engineChanged = chosenSpec.harnessId !== snap.defaultHarnessId
+        || chosenSpec.providerId !== snap.defaultProviderId
+        || chosenSpec.modelId !== snap.defaultModelId
+        || chosenSpec.modelSource !== snap.defaultModelSource;
+      if (engineChanged) {
+        patch.defaultHarnessId = chosenSpec.harnessId;
+        patch.defaultProviderId = chosenSpec.providerId;
+        patch.defaultModelId = chosenSpec.modelId;
+        patch.defaultModelSource = chosenSpec.modelSource;
+      }
+      if (dailyTokenBudget.trim() !== snap.dailyTokenBudget) {
+        patch.dailyTokenBudget = dailyTokenBudget.trim() ? Number(dailyTokenBudget) : null;
+      }
+      if (dailyCallBudget.trim() !== snap.dailyCallBudget) {
+        patch.dailyCallBudget = dailyCallBudget.trim() ? Number(dailyCallBudget) : null;
+      }
+      if (dailyDurationMin.trim() !== snap.dailyDurationMin) {
+        patch.dailyDurationMsBudget = dailyDurationMin.trim() ? Number(dailyDurationMin) * 60_000 : null;
+      }
+      if (dailyCostBudgetUsd.trim() !== snap.dailyCostBudgetUsd) {
+        patch.dailyCostBudgetUsd = dailyCostBudgetUsd.trim() ? Number(dailyCostBudgetUsd) : null;
+      }
+      if (proactiveDailyCap !== snap.proactiveDailyCap) {
+        patch.proactiveDailyCap = Number(proactiveDailyCap) || 0;
+      }
+      if (budgetExceededAction !== snap.budgetExceededAction) patch.budgetExceededAction = budgetExceededAction;
+      if (ambientMemoryEnabled !== snap.ambientMemoryEnabled) patch.ambientMemoryEnabled = ambientMemoryEnabled;
+      if (proactiveEnabled !== snap.proactiveEnabled) patch.proactiveEnabled = proactiveEnabled;
+      if (memoryUpkeepEnabled !== snap.memoryUpkeepEnabled) patch.memoryUpkeepEnabled = memoryUpkeepEnabled;
+
+      if (Object.keys(patch).length === 1) {
+        onClose();
+        return;
+      }
+      const updated = await apiClient.updateAssistantProfile(patch);
       pushToast("个人助手设置已保存");
       onSaved(updated);
       onClose();
@@ -264,7 +331,7 @@ function AssistantSettingsDialog({
             </label>
             <label>
               <span>每日成本上限（USD）</span>
-              <input type="number" min={0.01} step={0.1} value={dailyCostBudgetUsd} onChange={(e) => setDailyCostBudgetUsd(e.target.value)} />
+              <input type="number" min={0.01} step={0.01} value={dailyCostBudgetUsd} onChange={(e) => setDailyCostBudgetUsd(e.target.value)} />
             </label>
             <label>
               <span>主动守望每日最高次数</span>
@@ -317,9 +384,15 @@ export function PersonalAssistantPage() {
   const [memories, setMemories] = useState<AssistantMemory[]>([]);
   const [watches, setWatches] = useState<AssistantWatch[]>([]);
   const [drafts, setDrafts] = useState<AssistantActionDraft[]>([]);
-  const [tab, setTab] = useState<AssistantTab>("topics");
+  const [localTab, setLocalTab] = useState<AssistantTab>(workbench.assistantActiveTab ?? "topics");
+  const tab = workbench.assistantActiveTab ?? localTab;
+  const setTab = useCallback((next: AssistantTab) => {
+    setLocalTab(next);
+    workbench.setAssistantActiveTab?.(next);
+  }, [workbench]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [memoryQuery, setMemoryQuery] = useState("");
+  const [editingMemory, setEditingMemory] = useState<{ id: string; title: string; content: string; kind: AssistantMemoryKind; revision: number } | null>(null);
   const [newMemoryTitle, setNewMemoryTitle] = useState("");
   const [newMemoryContent, setNewMemoryContent] = useState("");
   const [newMemoryKind, setNewMemoryKind] = useState<AssistantMemoryKind>("rule");
@@ -328,8 +401,23 @@ export function PersonalAssistantPage() {
   const [newTopicWorkspaceId, setNewTopicWorkspaceId] = useState("");
   const [selectedDraftWorkspace, setSelectedDraftWorkspace] = useState<Record<string, string>>({});
   const refreshTimerRef = useRef<number | null>(null);
+  const memorySearchSeqRef = useRef(0);
+  const memoryQueryRef = useRef(memoryQuery);
+  memoryQueryRef.current = memoryQuery;
 
   const workspaceMap = useMemo(() => new Map(workspaces.map((w) => [w.id, w.name])), [workspaces]);
+
+  const loadMemoriesOnly = useCallback(async (query: string) => {
+    const seq = ++memorySearchSeqRef.current;
+    try {
+      const ms = await apiClient.assistantMemories(query ? { q: query } : {});
+      if (seq !== memorySearchSeqRef.current) return;
+      setMemories(ms);
+    } catch (error) {
+      if (seq !== memorySearchSeqRef.current) return;
+      pushToast(error instanceof Error ? error.message : "检索记忆失败", "error");
+    }
+  }, [pushToast]);
 
   const loadAll = useCallback(async () => {
     try {
@@ -337,7 +425,7 @@ export function PersonalAssistantPage() {
         apiClient.assistantProfile(),
         apiClient.assistantUsage(),
         apiClient.assistantTopics(),
-        apiClient.assistantMemories(memoryQuery ? { q: memoryQuery } : {}),
+        apiClient.assistantMemories(memoryQueryRef.current ? { q: memoryQueryRef.current } : {}),
         apiClient.assistantWatches(),
         apiClient.assistantDrafts(),
       ]);
@@ -350,11 +438,24 @@ export function PersonalAssistantPage() {
     } catch (error) {
       pushToast(error instanceof Error ? error.message : "读取个人助手数据失败", "error");
     }
-  }, [memoryQuery, pushToast]);
+  }, [pushToast]);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  // P2：记忆搜索独立防抖与乱序保护，不再随每次输入重拉六类数据或重建 SSE 订阅。
+  const firstSearchMountRef = useRef(true);
+  useEffect(() => {
+    if (firstSearchMountRef.current) {
+      firstSearchMountRef.current = false;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void loadMemoriesOnly(memoryQuery);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [memoryQuery, loadMemoriesOnly]);
 
   useEffect(() => {
     const onSwitchTab = (event: Event) => {
@@ -365,7 +466,7 @@ export function PersonalAssistantPage() {
     };
     window.addEventListener("creaone:assistant-tab", onSwitchTab);
     return () => window.removeEventListener("creaone:assistant-tab", onSwitchTab);
-  }, []);
+  }, [setTab]);
 
   // 订阅全局 SSE assistant_updated，防抖刷新避免抖动，并在重连后兜底刷新一次。
   useEffect(() => {
@@ -442,10 +543,36 @@ export function PersonalAssistantPage() {
     }
   };
 
+  const handleSaveEditMemory = async () => {
+    if (!editingMemory) return;
+    if (!editingMemory.title.trim() || !editingMemory.content.trim()) {
+      pushToast("记忆标题与内容不能为空", "error");
+      return;
+    }
+    try {
+      await apiClient.updateAssistantMemory(editingMemory.id, {
+        expectedRevision: editingMemory.revision,
+        kind: editingMemory.kind,
+        title: editingMemory.title.trim(),
+        content: editingMemory.content.trim(),
+      });
+      setEditingMemory(null);
+      pushToast("记忆已更新");
+      await loadMemoriesOnly(memoryQuery);
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : "更新记忆失败，请刷新核对版本", "error");
+    }
+  };
+
   const handleConfirmDraft = async (draft: AssistantActionDraft) => {
-    const wsId = selectedDraftWorkspace[draft.id] || draft.workspaceId || null;
+    // P1-08：与聊天内联卡片保持一致，使用 ?? 而不是 ||，显式清空不得回退原项目。
+    const wsId = (selectedDraftWorkspace[draft.id] ?? draft.workspaceId ?? "").trim() || null;
     if (draft.draftKind === "project_task" && !wsId) {
       pushToast("请先显式选定目标项目（系统不会默认选择第一个已授权项目）", "error");
+      return;
+    }
+    if (wsId && profile && !profile.authorizedWorkspaceIds.includes(wsId)) {
+      pushToast("所选项目已不在当前授权列表中，请重新选择", "error");
       return;
     }
     try {
@@ -502,7 +629,9 @@ export function PersonalAssistantPage() {
           <span>今日 Token：{usage.totalTokens}{profile?.dailyTokenBudget ? ` / ${profile.dailyTokenBudget}` : ""}</span>
           <span>调用：{usage.calls}{profile?.dailyCallBudget ? ` / ${profile.dailyCallBudget}` : ""}</span>
           <span>主动守望：{usage.proactiveRuns}{profile ? ` / ${profile.proactiveDailyCap}` : ""}</span>
-          {usage.costUsd !== null && <span>成本：${usage.costUsd.toFixed(2)}{profile?.dailyCostBudgetUsd ? ` / $${profile.dailyCostBudgetUsd.toFixed(2)}` : ""}</span>}
+          {usage.costIncomplete
+            ? <span>已知成本：≥ ${(usage.knownCostUsd ?? 0).toFixed(2)}（部分未知）{profile?.dailyCostBudgetUsd ? ` / $${profile.dailyCostBudgetUsd.toFixed(2)}` : ""}</span>
+            : usage.costUsd !== null && <span>成本：${usage.costUsd.toFixed(2)}{profile?.dailyCostBudgetUsd ? ` / $${profile.dailyCostBudgetUsd.toFixed(2)}` : ""}</span>}
           {usage.exceeded && <span style={{ color: "var(--danger, #c43e3b)" }}>已达预算上限</span>}
         </div>
       )}
@@ -629,31 +758,79 @@ export function PersonalAssistantPage() {
             {memories.length === 0 ? (
               <p style={{ opacity: 0.7 }}>暂无匹配记忆。</p>
             ) : (
-              memories.map((mem) => (
+              memories.map((mem) => {
+                const isEditing = editingMemory?.id === mem.id;
+                return (
                 <div key={mem.id} style={{ display: "flex", gap: 10, padding: "10px 0", borderBottom: "1px solid var(--border, #e5e8e6)" }}>
                   <div style={{ flex: 1, minWidth: 0 }}>
-                    <strong>{mem.pinned ? "⌖ " : ""}{mem.title}</strong>
-                    <div style={{ fontSize: "var(--ui-font-md)", opacity: 0.85 }}>{mem.content}</div>
-                    <div style={{ fontSize: "var(--ui-font-xs)", opacity: 0.6 }}>
-                      {mem.kind} · {mem.scope === "personal" ? "个人" : `项目：${workspaceMap.get(mem.scope) ?? mem.scope}`} · v{mem.revision}
-                    </div>
+                    {isEditing ? (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                        <div style={{ display: "flex", gap: 6 }}>
+                          <select
+                            aria-label="编辑记忆类型"
+                            value={editingMemory.kind}
+                            onChange={(e) => setEditingMemory({ ...editingMemory, kind: e.target.value as AssistantMemoryKind })}
+                          >
+                            <option value="rule">规则</option>
+                            <option value="fact">事实</option>
+                            <option value="experience">项目经验</option>
+                          </select>
+                          <input
+                            aria-label="编辑记忆标题"
+                            value={editingMemory.title}
+                            onChange={(e) => setEditingMemory({ ...editingMemory, title: e.target.value })}
+                            style={{ flex: 1 }}
+                          />
+                        </div>
+                        <textarea
+                          aria-label="编辑记忆内容"
+                          rows={2}
+                          value={editingMemory.content}
+                          onChange={(e) => setEditingMemory({ ...editingMemory, content: e.target.value })}
+                        />
+                        <div style={{ display: "flex", gap: 6 }}>
+                          <button type="button" className="btn-primary" onClick={() => void handleSaveEditMemory()}>保存</button>
+                          <button type="button" className="btn-secondary" onClick={() => setEditingMemory(null)}>取消</button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <strong>{mem.pinned ? "⌖ " : ""}{mem.title}</strong>
+                        <div style={{ fontSize: "var(--ui-font-md)", opacity: 0.85 }}>{mem.content}</div>
+                        <div style={{ fontSize: "var(--ui-font-xs)", opacity: 0.6 }}>
+                          {mem.kind} · {mem.scope === "personal" ? "个人" : `项目：${workspaceMap.get(mem.scope) ?? mem.scope}`} · v{mem.revision}
+                        </div>
+                      </>
+                    )}
                   </div>
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    onClick={() => void apiClient.updateAssistantMemory(mem.id, { pinned: !mem.pinned, expectedRevision: mem.revision }).then(loadAll)}
-                  >
-                    <Pin size={13} /> {mem.pinned ? "取消固定" : "固定"}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    onClick={() => void apiClient.deleteAssistantMemory(mem.id).then(loadAll)}
-                  >
-                    <Trash2 size={13} /> 删除
-                  </button>
+                  {!isEditing && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() => setEditingMemory({ id: mem.id, title: mem.title, content: mem.content, kind: mem.kind, revision: mem.revision })}
+                      >
+                        编辑
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() => void apiClient.updateAssistantMemory(mem.id, { pinned: !mem.pinned, expectedRevision: mem.revision }).then(() => loadMemoriesOnly(memoryQuery)).catch((err) => pushToast(err instanceof Error ? err.message : "固定状态更新失败", "error"))}
+                      >
+                        <Pin size={13} /> {mem.pinned ? "取消固定" : "固定"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() => void apiClient.deleteAssistantMemory(mem.id).then(() => loadMemoriesOnly(memoryQuery)).catch((err) => pushToast(err instanceof Error ? err.message : "删除记忆失败", "error"))}
+                      >
+                        <Trash2 size={13} /> 删除
+                      </button>
+                    </>
+                  )}
                 </div>
-              ))
+                );
+              })
             )}
           </div>
         )}
@@ -719,7 +896,12 @@ export function PersonalAssistantPage() {
                           ))}
                         </select>
                       )}
-                      <button type="button" className="btn-primary" onClick={() => void handleConfirmDraft(d)}>
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        disabled={d.draftKind === "project_task" && !(selectedDraftWorkspace[d.id] ?? d.workspaceId ?? "").trim()}
+                        onClick={() => void handleConfirmDraft(d)}
+                      >
                         {d.draftKind === "project_task" ? "确认并执行" : "确认并启用"}
                       </button>
                       <button type="button" className="btn-secondary" onClick={() => void handleCancelDraft(d)}>

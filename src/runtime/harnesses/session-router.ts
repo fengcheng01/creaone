@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 import {
   canonicalDirectory, expandHostPath, fileInfo, hostHomeDirectory, hostPathProtection, realHostPath, resolveHostPath, within,
@@ -800,7 +801,11 @@ export class SessionRouter {
     };
     verifyRoute?.();
     const workspaceRoot = this.store.workspace(session.workspaceId).rootPath;
-    // 仅当精确绑定到某个 executionRunId 时才映射其临时 worktree，防止无关普通轮次误用其他任务的 worktree。
+    // 仅当精确绑定到某个 executionRunId 时才映射其隔离 worktree，防止无关普通轮次误用其他任务的 worktree；
+    // 若已绑定 worktreePath 但目录不存在，立即阻断启动，绝不静默回退直接修改原工作区。
+    if (exactRun?.worktreePath && !existsSync(exactRun.worktreePath)) {
+      throw new ApiError(40901, '任务隔离工作树目录已不存在，已阻断启动以保护原工作区');
+    }
     const executionRun = exactRun?.worktreePath ? { worktreePath: exactRun.worktreePath } : undefined;
     let rootPath = executionRun?.worktreePath ?? workspaceRoot;
     if (executionRun?.worktreePath && workspaceRoot) {

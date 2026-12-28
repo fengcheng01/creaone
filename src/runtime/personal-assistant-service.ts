@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
-import { ApiError } from '../shared/errors.ts';
 import {
   resolveAssistantAuthoritativeEngine,
   type AssistantActionDraft,
@@ -331,6 +330,11 @@ export class PersonalAssistantService {
     this.emit({ entity: 'topic', action: 'updated', id: sessionId, topicId: sessionId });
   }
 
+  /** 对外广播全局轻量元数据更新事件（复用 streams.broadcastGlobal）。 */
+  emitGlobalEvent(payload: Omit<AssistantUpdatedPayload, 'at'>): void {
+    this.emit(payload);
+  }
+
   /** 注册正在执行完整轮次守望检查的隔离会话 ID。 */
   registerWatchCheckSession(sessionId: string): void {
     this.watchCheckSessions.add(sessionId);
@@ -423,13 +427,10 @@ export class PersonalAssistantService {
     }
     const result = this.repository.updateProfile(nextPatch, this.now(), this.memoryUpkeepIntervalMs);
     if (result.revokedWorkspaceIds.length > 0 || result.permissionDowngraded) {
-      const invalidated = this.repository.invalidateRevokedWorkspaceAccess(
-        result.revokedWorkspaceIds,
-        result.permissionDowngraded,
-      );
+      // 数据库撤权清理已在 updateProfile 单事务内完成；此处仅通知内存队列层。
       this.onWorkspaceRevoked?.(result.revokedWorkspaceIds, {
-        clearedBindingSessionIds: invalidated.clearedBindingSessionIds,
-        cancelledRuns: invalidated.cancelledRuns,
+        clearedBindingSessionIds: result.invalidated.clearedBindingSessionIds,
+        cancelledRuns: result.invalidated.cancelledRuns,
       });
       this.emit({
         entity: 'profile',
@@ -1024,10 +1025,19 @@ export class PersonalAssistantService {
     try {
       do {
         this.tickAgain = false;
-        const now = this.now();
-        const due = this.repository.dueWatches(now.toISOString());
-        for (const watch of due) {
+        // P1-05：全局主动提醒关闭时，不启动也不推进任何计划的 next_due_at。
+        if (!this.getProfile().proactiveEnabled) break;
+        const snapshotDue = this.repository.dueWatches(this.now().toISOString());
+        for (const candidate of snapshotDue) {
           if (this.disposed || this.signal?.aborted) break;
+          // P1-06：每条执行前重新读取最新全局开关、时钟与该守望记录，防止批次内旧快照误执行。
+          if (!this.getProfile().proactiveEnabled) break;
+          const now = this.now();
+          const watch = this.repository.getWatch(candidate.id);
+          if (!watch || !watch.enabled || !watch.nextDueAt || Date.parse(watch.nextDueAt) > now.getTime()) {
+            skipped += 1;
+            continue;
+          }
           checked += 1;
           const scheduledFor = watch.nextDueAt ?? now.toISOString();
           const occurrenceKey = `watch:${watch.id}:${scheduledFor}:gen${watch.cursorGeneration}`;
@@ -1070,23 +1080,7 @@ export class PersonalAssistantService {
             continue;
           }
 
-          // 3. 主动开关关闭：推进到未来避免空转。
-          const profile = this.getProfile();
-          if (!profile.proactiveEnabled) {
-            try {
-              this.repository.advanceWatchAfterCheck(watch.id, {
-                expectedRevision: watch.revision,
-                requireEnabled: true,
-                nextDueAt: nextFutureDue,
-                lastResult: { at: now.toISOString(), status: 'paused_global', summary: '全局主动提醒已暂停' },
-                nowDate: now,
-              });
-            } catch { /* 并发已变更则放弃 */ }
-            skipped += 1;
-            continue;
-          }
-
-          // 4. 补偿策略：skip 跨周期直接跳过；latest 最多补跑 1 次并推进到未来。
+          // 3. 补偿策略：skip 跨周期直接跳过；latest 最多补跑 1 次并推进到未来。
           const nextAfterScheduled = nextScheduleDue(watch.rule, watch.timezone, new Date(scheduledFor));
           const missedMultiple = Boolean(nextAfterScheduled && Date.parse(nextAfterScheduled) <= now.getTime());
           if (watch.catchUpPolicy === 'skip' && missedMultiple) {
@@ -1181,7 +1175,11 @@ export class PersonalAssistantService {
             }, this.now());
           }
 
-          // 8. 以检查结束时刻为准并发重检（版本/启用态/截止/授权），绝不发送过期通知或覆盖用户新配置。
+          // 8. 以检查结束时刻为准并发重检（全局开关/停止信号/版本/启用态/截止/授权），绝不发送过期通知或覆盖用户新配置。
+          if (this.disposed || this.signal?.aborted || !this.getProfile().proactiveEnabled) {
+            skipped += 1;
+            continue;
+          }
           const settleNow = this.now();
           const settleNextDue = nextScheduleDue(watch.rule, watch.timezone, settleNow);
           if (outcome.status === 'failed') {
@@ -1260,7 +1258,7 @@ export class PersonalAssistantService {
   }
 
   listDrafts(topicId?: string): AssistantActionDraft[] {
-    return this.repository.listDrafts(topicId);
+    return this.repository.listDrafts(topicId, this.now());
   }
 
   createDraft(input: AssistantDraftCreate): { draft: AssistantActionDraft; duplicate: boolean } {
@@ -1278,7 +1276,7 @@ export class PersonalAssistantService {
   }
 
   confirmDraft(draftId: string, input?: AssistantDraftConfirm): AssistantDraftConfirmResult {
-    const result = this.repository.confirmDraftAtomic(draftId, input);
+    const result = this.repository.confirmDraftAtomic(draftId, input, this.now());
     if (!result.duplicate) {
       this.emit({
         entity: 'draft',
@@ -1310,49 +1308,18 @@ export class PersonalAssistantService {
    * 目标项目必须显式传入且位于 authorizedWorkspaceIds 内，permissionCap 须为 standard。
    */
   createProjectTaskDirect(input: AssistantProjectTaskCreate): AssistantDraftConfirmResult {
-    const profile = this.getProfile();
-    const usage = this.repository.getDailyUsageSummary(this.now());
-    if (usage.exceeded && profile.budgetExceededAction === 'block_new') {
-      throw new ApiError(42901, `已达今日预算上限：${usage.reasons.join('；')}`);
+    const result = this.repository.createProjectTaskDirectAtomic(input, this.now());
+    if (!result.duplicate) {
+      this.emit({
+        entity: 'draft',
+        action: 'confirmed',
+        id: result.draft.id,
+        topicId: result.draft.topicId ?? undefined,
+        workspaceId: input.workspaceId,
+        revision: result.draft.revision,
+      });
+      if (result.outboxId) this.onOutboxCreated?.();
     }
-    if (!this.repository.isWorkspaceAuthorized(input.workspaceId, profile)) {
-      throw new ApiError(40301, '目标项目未获授权，请先在授权范围中启用');
-    }
-    if (profile.permissionCap === 'read_only') {
-      throw new ApiError(40301, '当前权限上限为只读保护，无法启动项目写入任务');
-    }
-    // 复用同一单事务幂等闭环创建任务与执行记录（独立项目执行会话在派发时创建）。
-    const { draft, duplicate } = this.repository.createDraft({
-      topicId: input.topicId ?? null,
-      workspaceId: input.workspaceId,
-      draftKind: 'project_task',
-      title: input.title,
-      summary: input.description || input.title,
-      payload: {
-        description: input.description,
-        autoStart: input.autoStart,
-        directExecute: true,
-        ...(input.harnessId ? { harnessId: input.harnessId } : {}),
-        ...(input.providerId ? { providerId: input.providerId } : {}),
-        ...(input.modelId ? { modelId: input.modelId } : {}),
-        ...(input.modelSource ? { modelSource: input.modelSource } : {}),
-        ...(input.reasoning ? { reasoning: input.reasoning } : {}),
-      },
-      idempotencyKey: input.idempotencyKey,
-    });
-    if (duplicate && draft.status === 'confirmed') {
-      return this.repository.confirmDraftAtomic(draft.id);
-    }
-    const result = this.repository.confirmDraftAtomic(draft.id, { workspaceId: input.workspaceId });
-    this.emit({
-      entity: 'draft',
-      action: 'confirmed',
-      id: result.draft.id,
-      topicId: result.draft.topicId ?? undefined,
-      workspaceId: input.workspaceId,
-      revision: result.draft.revision,
-    });
-    if (result.outboxId) this.onOutboxCreated?.();
     return result;
   }
 

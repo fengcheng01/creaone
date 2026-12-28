@@ -357,6 +357,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return /mac|iphone|ipad|ipod/iu.test(platform) ? "mac" : "win";
   });
   const [mainView, setMainView] = useState<"chat" | "studio" | "tasks" | "assistant">("chat");
+  const [assistantActiveTab, setAssistantActiveTab] = useState<"topics" | "memory" | "watches" | "drafts">("topics");
+  const openAssistantSpace = useCallback((tab: "topics" | "memory" | "watches" | "drafts") => {
+    setAssistantActiveTab(tab);
+    setMainView("assistant");
+  }, []);
+  const selectRequestRef = useRef(0);
   const [studioMode, setStudioMode] = useState<"design" | "runtime">("design");
   const [studioSelectedNodeId, setStudioSelectedNodeId] = useState<string | null>(null);
   const [studioSelectedRunId, setStudioSelectedRunId] = useState<string | null>(null);
@@ -1967,7 +1973,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           } else clearTraySnapshot();
         }
         const firstSession = restoredSession
-          ?? sessList.find(session => !session.assistantTopicKind && (!restoredWorkspace || session.workspaceId === restoredWorkspace.id))
+          ?? (restoredWorkspace
+            ? sessList.find(session => !session.assistantTopicKind && session.workspaceId === restoredWorkspace.id)
+            : sessList.find(session => session.assistantTopicKind === "home")
+              ?? sessList.find(session => !session.assistantTopicKind))
           ?? null;
         const targetWorkspaceId = firstSession?.workspaceId ?? restoredWorkspace?.id ?? wsList[0]?.id ?? null;
         setActiveWorkspaceId(targetWorkspaceId);
@@ -2062,9 +2071,26 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     let connected = false;
     let harnessUpdateTimer: number | null = null;
     const unsubscribe = apiClient.subscribeSessionStream(sid, {
+      onAssistantMessage: (p) => {
+        if (activeSessionIdRef.current !== p.sessionId) return;
+        setChatEntries((prev) => {
+          if (prev.some((e) => e.id === p.id)) return prev;
+          return [
+            ...prev,
+            {
+              id: p.id,
+              role: "assistant",
+              content: p.content,
+              createdAt: p.createdAt,
+              toolCalls: [],
+              approvals: [],
+              isStreaming: false,
+            },
+          ];
+        });
+      },
       onAssistantUpdated: () => {
-        if (activeSessionIdRef.current !== sid) return;
-        void loadSessionDetail(sid, { preserveHistory: true });
+        // P1-04：全局轻量元数据事件不再触发当前会话整页重载，避免打断流式回复或波及普通项目会话。
       },
       onOpen: () => {
         if (activeSessionIdRef.current !== sid) return;
@@ -3606,12 +3632,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [loadSessionDetail, resetActiveSessionData, switchActiveSessionId]
   );
 
-  const selectSession = useCallback(async (id: string) => {
-    const target = sessionsRef.current.find(item => item.id === id);
-    if (target) await activateSession(target);
-  }, [activateSession]);
-
-  /** 直接接收服务端会话，激活时不回查旧列表。迟到的创建响应只补入缺失历史。 */
   const receiveSession = useCallback(async (target: Session, options: { activate: boolean; focus?: RunFocus }) => {
     if (!options.activate && sessionsRef.current.some(item => item.id === target.id)) return;
     sessionListRevision.current++;
@@ -3621,6 +3641,24 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     mergeSessionsStats([target]);
     if (options.activate) await activateSession(target, options.focus);
   }, [activateSession, mergeSessionsStats]);
+
+  const selectSession = useCallback(async (id: string) => {
+    const reqId = ++selectRequestRef.current;
+    const target = sessionsRef.current.find(item => item.id === id);
+    if (target) {
+      await activateSession(target);
+      return;
+    }
+    // P1-03：缓存未命中（如刚新建的助手话题或独立执行会话）时按需拉取并防乱序接入。
+    try {
+      const fetched = await apiClient.getSession(id);
+      if (reqId !== selectRequestRef.current || !fetched) return;
+      await receiveSession(fetched, { activate: true });
+    } catch (error) {
+      if (reqId !== selectRequestRef.current) return;
+      pushToast(error instanceof Error ? error.message : "打开目标会话失败", "error");
+    }
+  }, [activateSession, receiveSession, pushToast]);
 
   const consumeStorageRequest = useCallback((sessionId: string) => {
     setStorageRequest(previous => previous?.sessionId === sessionId ? null : previous);
@@ -8135,6 +8173,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     settingsTab,
     toggleOsStyle,
     setMainView,
+    assistantActiveTab,
+    setAssistantActiveTab,
+    openAssistantSpace,
     setStudioMode,
     setStudioSelectedNodeId,
     setStudioSelectedRunId,

@@ -2115,6 +2115,7 @@ class CreaOneApiClient {
       onHarnessesUpdated?: (p: StreamEvents["harnesses_updated"]) => void;
       onProjectControlUpdated?: (p: StreamEvents["project_control_updated"]) => void;
       onAssistantUpdated?: (p: StreamEvents["assistant_updated"]) => void;
+      onAssistantMessage?: (p: StreamEvents["assistant_message"]) => void;
       onTurnCompleted?: (p: SseTurnCompletedPayload) => void;
       onTurnError?: (p: SseTurnErrorPayload) => void;
       onHeartbeat?: (p: SseHeartbeatPayload) => void;
@@ -2186,6 +2187,7 @@ class CreaOneApiClient {
     bind("harnesses_updated", handlers.onHarnessesUpdated);
     bind("project_control_updated", handlers.onProjectControlUpdated);
     bind("assistant_updated", handlers.onAssistantUpdated);
+    bind("assistant_message", handlers.onAssistantMessage);
     bind("turn_completed", handlers.onTurnCompleted);
     bind("turn_error", handlers.onTurnError);
     bind("task_usage", handlers.onTaskUsage);

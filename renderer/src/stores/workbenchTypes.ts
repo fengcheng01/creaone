@@ -165,6 +165,9 @@ export interface WorkbenchContextValue extends ReturnType<typeof useAppearance> 
   settingsTab: SettingsTabType;
   toggleOsStyle: () => void;
   setMainView: (view: "chat" | "studio" | "tasks" | "assistant") => void;
+  assistantActiveTab?: "topics" | "memory" | "watches" | "drafts";
+  setAssistantActiveTab?: (tab: "topics" | "memory" | "watches" | "drafts") => void;
+  openAssistantSpace?: (tab: "topics" | "memory" | "watches" | "drafts") => void;
   setStudioMode: (mode: "design" | "runtime") => void;
   setStudioSelectedNodeId: (nodeId: string | null) => void;
   setStudioSelectedRunId: (runId: string | null) => void;

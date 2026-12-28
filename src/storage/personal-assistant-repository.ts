@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { SQLInputValue } from 'node:sqlite';
 import { PERSONAL_WORKSPACE_ID } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
@@ -8,6 +8,7 @@ import {
   assistantMemoryCreateSchema,
   assistantMemoryPatchSchema,
   assistantProfilePatchSchema,
+  assistantProjectTaskCreateSchema,
   assistantWatchCreateSchema,
   assistantWatchPatchSchema,
   type AssistantActionDraft,
@@ -20,6 +21,7 @@ import {
   type AssistantMemoryPatch,
   type AssistantProfile,
   type AssistantProfilePatch,
+  type AssistantProjectTaskCreate,
   type AssistantTopic,
   type AssistantUsageSummary,
   type AssistantWatch,
@@ -31,6 +33,43 @@ import { nextScheduleDue, type ScheduleRule } from '../shared/project-control.ts
 import type { Store } from './db.ts';
 
 const nowIso = () => new Date().toISOString();
+
+function stableJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map(k => `${JSON.stringify(k)}:${stableJson(obj[k])}`).join(',')}}`;
+}
+
+/** 计算草案或直接执行请求的语义指纹（绑定话题、类型、项目、标题、载荷与执行通道）。 */
+export function computeAssistantDraftFingerprint(input: {
+  topicId?: string | null;
+  draftKind: 'watch' | 'periodic' | 'project_task';
+  workspaceId?: string | null;
+  title: string;
+  payload?: Record<string, unknown>;
+  directExecute?: boolean;
+}): string {
+  const payload = input.payload ?? {};
+  const canonical = stableJson({
+    topicId: input.topicId ?? null,
+    draftKind: input.draftKind,
+    workspaceId: input.workspaceId ?? null,
+    title: input.title,
+    directExecute: input.directExecute === true,
+    payload,
+  });
+  return createHash('sha256').update(canonical).digest('hex');
+}
+
+function normalizeMemoryContent(content: string): string {
+  return content.trim().replaceAll(/\s+/gu, ' ');
+}
+
+function truncateSummary(text: string, maxChars = 2000): string {
+  return text.length > maxChars ? text.slice(0, maxChars) : text;
+}
 
 function safeJson<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
@@ -177,6 +216,7 @@ type DraftRow = {
   title: string;
   summary: string;
   payloadJson: string;
+  requestFingerprint?: string | null;
   status: 'pending' | 'confirmed' | 'cancelled' | 'expired';
   revision: number;
   idempotencyKey: string;
@@ -371,7 +411,8 @@ const WATCH_SELECT = `SELECT
 const DRAFT_SELECT = `SELECT
   id, topic_id AS topicId, origin_message_id AS originMessageId,
   workspace_id AS workspaceId, draft_kind AS draftKind, title, summary,
-  payload_json AS payloadJson, status, revision, idempotency_key AS idempotencyKey,
+  payload_json AS payloadJson, request_fingerprint AS requestFingerprint,
+  status, revision, idempotency_key AS idempotencyKey,
   result_entity_kind AS resultEntityKind, result_entity_id AS resultEntityId,
   execution_run_id AS executionRunId, outbox_id AS outboxId,
   expires_at AS expiresAt, created_at AS createdAt, resolved_at AS resolvedAt
@@ -418,6 +459,12 @@ export class PersonalAssistantRepository {
     profile: AssistantProfile;
     revokedWorkspaceIds: string[];
     permissionDowngraded: boolean;
+    invalidated: {
+      pausedWatchIds: string[];
+      cancelledRunIds: string[];
+      clearedBindingSessionIds: string[];
+      cancelledRuns: Array<{ runId: string; taskId: string | null; sessionId: string | null; queueItemId: string | null }>;
+    };
   } {
     const input = assistantProfilePatchSchema.parse(raw);
     return this.store.transaction(() => {
@@ -485,10 +532,15 @@ export class PersonalAssistantRepository {
         now,
         current.revision,
       );
+      // P1-01：与授权变更同一数据库事务完成守望暂停、助手排队取消与绑定清理，失败整笔回滚。
+      const invalidated = (revokedWorkspaceIds.length > 0 || permissionDowngraded)
+        ? this.invalidateRevokedWorkspaceAccess(revokedWorkspaceIds, permissionDowngraded)
+        : { pausedWatchIds: [], cancelledRunIds: [], clearedBindingSessionIds: [], cancelledRuns: [] };
       return {
         profile: this.getProfile(),
         revokedWorkspaceIds,
         permissionDowngraded,
+        invalidated,
       };
     });
   }
@@ -752,11 +804,19 @@ export class PersonalAssistantRepository {
   }
 
   listMemories(filters: { scope?: string; query?: string; includeExpired?: boolean } = {}): AssistantMemory[] {
+    const profile = this.getProfile();
+    const allowedScopes = ['personal', ...profile.authorizedWorkspaceIds];
     const conditions: string[] = [];
     const params: SQLInputValue[] = [];
     if (filters.scope) {
+      // P1-01：撤权项目记忆隐藏（保留记录，重新授权即可恢复）。
+      if (!allowedScopes.includes(filters.scope)) return [];
       conditions.push('scope=?');
       params.push(filters.scope);
+    } else {
+      const placeholders = allowedScopes.map(() => '?').join(',');
+      conditions.push(`scope IN (${placeholders})`);
+      params.push(...allowedScopes);
     }
     if (!filters.includeExpired) {
       conditions.push('(expires_at IS NULL OR expires_at > ?)');
@@ -838,9 +898,15 @@ export class PersonalAssistantRepository {
   updateMemory(id: string, raw: AssistantMemoryPatch): AssistantMemory {
     const input = assistantMemoryPatchSchema.parse(raw);
     return this.store.transaction(() => {
+      const profile = this.getProfile();
       const existing = this.store.get<MemoryRow>(`${MEMORY_SELECT} WHERE id=?`, id);
       if (!existing) throw new ApiError(40401, '记忆条目不存在');
-      if (input.expectedRevision !== undefined && existing.revision !== input.expectedRevision) {
+      // P1-01：同时核验源 scope 与目标 scope，禁止改写已撤权项目记忆（防洗白为 personal）。
+      if (existing.scope !== 'personal' && !this.isWorkspaceAuthorized(existing.scope, profile)) {
+        throw new ApiError(40301, '该记忆所属项目授权已被撤销，请重新授权后再编辑');
+      }
+      // P1-02：强制 expectedRevision 乐观锁校验。
+      if (existing.revision !== input.expectedRevision) {
         throw new ApiError(40901, '该记忆已被并发更新，请刷新后重试');
       }
       const nextTitle = input.title ?? existing.title;
@@ -849,11 +915,11 @@ export class PersonalAssistantRepository {
         throw new ApiError(40001, '检测到疑似密钥、Token 或私钥内容，已拒绝写入长期记忆');
       }
       const nextScope = input.scope ?? existing.scope;
-      if (nextScope !== 'personal' && !this.isWorkspaceAuthorized(nextScope)) {
+      if (nextScope !== 'personal' && !this.isWorkspaceAuthorized(nextScope, profile)) {
         throw new ApiError(40301, '不能将记忆转移至未授权项目');
       }
       const now = nowIso();
-      this.store.run(
+      const info = this.store.run(
         `UPDATE assistant_memories SET
           kind=?, scope=?, title=?, content=?, pinned=?, expires_at=?,
           revision=revision+1, updated_at=?
@@ -866,14 +932,23 @@ export class PersonalAssistantRepository {
         input.expiresAt !== undefined ? input.expiresAt : existing.expiresAt,
         now, id, existing.revision,
       );
+      if (Number(info.changes) !== 1) {
+        throw new ApiError(40901, '该记忆已被并发更新，请刷新后重试');
+      }
       return mapMemory(this.store.get<MemoryRow>(`${MEMORY_SELECT} WHERE id=?`, id)!);
     });
   }
 
   deleteMemory(id: string): { id: string } {
-    const info = this.store.run('DELETE FROM assistant_memories WHERE id=?', id);
-    if (Number(info.changes) === 0) throw new ApiError(40401, '记忆条目不存在');
-    return { id };
+    return this.store.transaction(() => {
+      const existing = this.store.get<MemoryRow>(`${MEMORY_SELECT} WHERE id=?`, id);
+      if (!existing) throw new ApiError(40401, '记忆条目不存在');
+      if (existing.scope !== 'personal' && !this.isWorkspaceAuthorized(existing.scope)) {
+        throw new ApiError(40301, '该记忆所属项目授权已被撤销，请重新授权后再操作');
+      }
+      this.store.run('DELETE FROM assistant_memories WHERE id=?', id);
+      return { id };
+    });
   }
 
   touchMemoryUsage(ids: string[]): void {
@@ -935,7 +1010,9 @@ export class PersonalAssistantRepository {
         throw new ApiError(40901, '该守望或计划已暂停，放弃写回旧检查结果');
       }
       const now = (input.nowDate ?? new Date()).toISOString();
-      const nextEnabled = input.enabled !== undefined ? input.enabled : existing.enabled;
+      // P1-05：单次计划或无后续槽位时统一收敛为停用终态。
+      const isOnceEnded = existing.rule.scheduleType === 'once' || !input.nextDueAt;
+      const nextEnabled = isOnceEnded ? false : (input.enabled !== undefined ? input.enabled : existing.enabled);
       const nextCondition = input.newCondition ?? existing.watchCondition;
       if (input.skipRun) {
         this.store.run(
@@ -1024,8 +1101,8 @@ export class PersonalAssistantRepository {
         `UPDATE assistant_watches SET
           enabled=?, next_due_at=?, last_result_json=?, revision=revision+1, updated_at=?
          WHERE id=? AND revision=? AND enabled=1`,
-        expired ? 0 : 1,
-        expired ? null : input.nextDueAt,
+        (expired || existing.rule.scheduleType === 'once' || !input.nextDueAt) ? 0 : 1,
+        (expired || existing.rule.scheduleType === 'once' || !input.nextDueAt) ? null : input.nextDueAt,
         JSON.stringify(lastResult),
         now, existing.id, existing.revision,
       );
@@ -1034,7 +1111,12 @@ export class PersonalAssistantRepository {
     });
   }
 
-  /** 执行一次有界、可持久化的真实记忆整理：单批上限控制，清理过期记忆与同 scope+title 低优先级旧重复条目。 */
+  /**
+   * P1-02 安全有界记忆整理：
+   * - 清理已过期记忆；
+   * - 仅对 (scope, kind, title, 规范化正文) 完全等价的重复组去重，保留优先级最高的一条，
+   *   绝不删除 pinned=1 固定记录，绝不删除同标题不同内容的记忆。
+   */
   runMemoryUpkeepAtomic(
     nowDate = new Date(),
     options?: { maxBatch?: number; nextAt?: string | null },
@@ -1050,21 +1132,29 @@ export class PersonalAssistantRepository {
       for (const row of expiredIds) {
         expiredDeleted += Number(this.store.run('DELETE FROM assistant_memories WHERE id=?', row.id).changes);
       }
-      const dupGroups = this.store.all<{ scope: string; title: string; cnt: number }>(
-        `SELECT scope, title, COUNT(*) AS cnt FROM assistant_memories
-         GROUP BY scope, title HAVING COUNT(*) > 1 LIMIT ?`,
+      const dupGroups = this.store.all<{ scope: string; kind: string; title: string; cnt: number }>(
+        `SELECT scope, kind, title, COUNT(*) AS cnt FROM assistant_memories
+         GROUP BY scope, kind, title HAVING COUNT(*) > 1 LIMIT ?`,
         maxBatch,
       );
       let deduplicated = 0;
       for (const group of dupGroups) {
-        const rows = this.store.all<{ id: string }>(
-          `SELECT id FROM assistant_memories WHERE scope=? AND title=?
+        const rows = this.store.all<{ id: string; content: string; pinned: number }>(
+          `SELECT id, content, pinned FROM assistant_memories WHERE scope=? AND kind=? AND title=?
            ORDER BY pinned DESC, confidence DESC, updated_at DESC, id DESC`,
-          group.scope, group.title,
+          group.scope, group.kind, group.title,
         );
-        for (const stale of rows.slice(1)) {
+        const keptByContent = new Map<string, string>();
+        for (const row of rows) {
+          const normContent = normalizeMemoryContent(row.content);
+          if (!keptByContent.has(normContent)) {
+            keptByContent.set(normContent, row.id);
+            continue;
+          }
+          // 用户显式固定的记忆绝不自动删除。
+          if (row.pinned === 1) continue;
           if (deduplicated >= maxBatch) break;
-          deduplicated += Number(this.store.run('DELETE FROM assistant_memories WHERE id=?', stale.id).changes);
+          deduplicated += Number(this.store.run('DELETE FROM assistant_memories WHERE id=? AND pinned=0', row.id).changes);
         }
         if (deduplicated >= maxBatch) break;
       }
@@ -1100,6 +1190,9 @@ export class PersonalAssistantRepository {
       const id = `watch-${randomUUID()}`;
       const now = nowDate.toISOString();
       const nextDueAt = input.enabled ? nextScheduleDue(input.rule, input.timezone, nowDate) : null;
+      if (input.enabled && input.rule.scheduleType === 'once' && !nextDueAt) {
+        throw new ApiError(40001, '单次提醒时间已过，请重新选择未来时间');
+      }
       this.store.run(
         `INSERT INTO assistant_watches(
           id, kind, title, prompt, workspace_id, origin_topic_id, rule_json, timezone,
@@ -1131,6 +1224,9 @@ export class PersonalAssistantRepository {
       const nextTz = input.timezone ?? existing.timezone;
       const nextEnabled = input.enabled ?? existing.enabled;
       const nextDueAt = nextEnabled ? nextScheduleDue(nextRule, nextTz, nowDate) : null;
+      if (nextEnabled && nextRule.scheduleType === 'once' && !nextDueAt && (input.rule !== undefined || input.enabled === true || input.timezone !== undefined)) {
+        throw new ApiError(40001, '单次提醒时间已过，请重新选择未来时间');
+      }
       const now = nowDate.toISOString();
       this.store.run(
         `UPDATE assistant_watches SET
@@ -1213,6 +1309,17 @@ export class PersonalAssistantRepository {
           stale: true,
           stopped: true,
           reason: 'watch_paused',
+        };
+      }
+      // P1-06：异步检查结束落通知前重检全局主动开关，暂停后绝不再发出通知。
+      if (isScheduled && !this.getProfile().proactiveEnabled) {
+        return {
+          watch,
+          triggered: false,
+          duplicate: false,
+          stale: true,
+          stopped: false,
+          reason: 'proactive_disabled',
         };
       }
       const currentUntilRaw = typeof watch.watchCondition.untilAt === 'string' ? watch.watchCondition.untilAt : '';
@@ -1313,7 +1420,9 @@ export class PersonalAssistantRepository {
       const candidateNextDue = nextScheduleDue(watch.rule, watch.timezone, nowDate);
       const reachedUntilAt = watch.stopPolicy === 'until_at' && Number.isFinite(untilAtMs)
         && (nowDate.getTime() >= untilAtMs || (candidateNextDue ? Date.parse(candidateNextDue) > untilAtMs : true));
-      const shouldStop = watch.stopPolicy === 'once_on_trigger' || reachedUntilAt;
+      // P1-05：单次提醒或无后续槽位时统一收敛为停用终态。
+      const isOnceEnded = watch.rule.scheduleType === 'once' || !candidateNextDue;
+      const shouldStop = watch.stopPolicy === 'once_on_trigger' || reachedUntilAt || isOnceEnded;
       const nextEnabled = shouldStop ? false : watch.enabled;
       const nextDueAt = nextEnabled ? candidateNextDue : null;
       const lastResult = { at: now, summary: input.summary, runId, outboxId, evidence: input.evidence ?? null };
@@ -1342,7 +1451,19 @@ export class PersonalAssistantRepository {
     });
   }
 
-  listDrafts(topicId?: string): AssistantActionDraft[] {
+  /** 批量将已过期的 pending 草案持久落库为 expired（每个条目 revision 仅加 1 次）。 */
+  expireStaleDrafts(nowDate = new Date()): number {
+    const now = nowDate.toISOString();
+    const info = this.store.run(
+      `UPDATE assistant_action_drafts SET status='expired', revision=revision+1, resolved_at=?
+       WHERE status='pending' AND expires_at <= ?`,
+      now, now,
+    );
+    return Number(info.changes);
+  }
+
+  listDrafts(topicId?: string, nowDate = new Date()): AssistantActionDraft[] {
+    this.expireStaleDrafts(nowDate);
     if (topicId) {
       return this.store.all<DraftRow>(
         `${DRAFT_SELECT} WHERE topic_id=? ORDER BY created_at DESC`, topicId,
@@ -1356,30 +1477,53 @@ export class PersonalAssistantRepository {
     return row ? mapDraft(row) : null;
   }
 
-  /** 按 idempotencyKey 幂等创建持久化待确认草案。 */
+  /** 按 idempotencyKey + 语义指纹幂等创建持久化待确认草案（P0-03：同键不同内容返回 40901）。 */
   createDraft(raw: AssistantDraftCreate): { draft: AssistantActionDraft; duplicate: boolean } {
     const input = assistantDraftCreateSchema.parse(raw);
+    const fingerprint = computeAssistantDraftFingerprint({
+      topicId: input.topicId ?? null,
+      draftKind: input.draftKind,
+      workspaceId: input.workspaceId ?? null,
+      title: input.title,
+      payload: input.payload,
+      directExecute: input.payload.directExecute === true,
+    });
     return this.store.transaction(() => {
       const existing = this.store.get<DraftRow>(
         `${DRAFT_SELECT} WHERE idempotency_key=? LIMIT 1`, input.idempotencyKey,
       );
-      if (existing) return { draft: mapDraft(existing), duplicate: true };
+      if (existing) {
+        const mapped = mapDraft(existing);
+        const existingFp = existing.requestFingerprint ?? computeAssistantDraftFingerprint({
+          topicId: mapped.topicId,
+          draftKind: mapped.draftKind,
+          workspaceId: mapped.workspaceId,
+          title: mapped.title,
+          payload: mapped.payload,
+          directExecute: mapped.payload.directExecute === true,
+        });
+        if (existingFp !== fingerprint) {
+          throw new ApiError(40901, '相同请求键已被不同内容的请求占用，请使用新的请求键');
+        }
+        return { draft: mapped, duplicate: true };
+      }
       const id = `draft-${randomUUID()}`;
       const now = nowIso();
       const expiresAt = input.expiresAt ?? new Date(Date.now() + 24 * 60 * 60_000).toISOString();
       this.store.run(
         `INSERT INTO assistant_action_drafts(
           id, topic_id, origin_message_id, workspace_id, draft_kind, title, summary,
-          payload_json, status, revision, idempotency_key, expires_at, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 1, ?, ?, ?)`,
+          payload_json, request_fingerprint, status, revision, idempotency_key, expires_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 1, ?, ?, ?)`,
         id,
         input.topicId ?? null,
         input.originMessageId ?? null,
         input.workspaceId ?? null,
         input.draftKind,
         input.title,
-        input.summary,
+        truncateSummary(input.summary),
         JSON.stringify(input.payload),
+        fingerprint,
         input.idempotencyKey,
         expiresAt,
         now,
@@ -1389,12 +1533,23 @@ export class PersonalAssistantRepository {
   }
 
   /**
-   * 持久化确认卡单事务幂等闭环（P1-1）：
-   * 在同一事务内核验 status/revision/expires_at 与最新授权，
-   * 确认并创建唯一 watch 或 project_task + execution_run + execution_outbox。
-   * 快速双击、重启恢复或重复提交统一幂等返回既有结果。
+   * 持久化确认卡单事务幂等闭环（P1-1 / P1-07 / P1-08）：
+   * - 过期草案先在独立事务中持久置为 expired，再抛出业务错误（绝不回滚回 pending）；
+   * - 确认前实时校验 budget_exceeded_action === 'block_new' 预算门禁；
+   * - 在同一事务内核验 status/revision 与最新授权，创建唯一实体。
    */
-  confirmDraftAtomic(draftId: string, input: AssistantDraftConfirm = {}): AssistantDraftConfirmResult {
+  confirmDraftAtomic(draftId: string, input: AssistantDraftConfirm = {}, nowDate = new Date()): AssistantDraftConfirmResult {
+    // P1-08：先独立检查并持久化过期状态，确保后续抛出 40901 时不会被事务回滚回 pending。
+    const precheck = this.getDraft(draftId);
+    if (!precheck) throw new ApiError(40401, '待确认草案不存在');
+    if (precheck.status === 'pending' && Date.parse(precheck.expiresAt) <= nowDate.getTime()) {
+      this.store.run(
+        `UPDATE assistant_action_drafts SET status='expired', revision=revision+1, resolved_at=?
+         WHERE id=? AND status='pending'`,
+        nowDate.toISOString(), precheck.id,
+      );
+      throw new ApiError(40901, '该草案已过期，请重新发起');
+    }
     return this.store.transaction(() => {
       const draft = this.getDraft(draftId);
       if (!draft) throw new ApiError(40401, '待确认草案不存在');
@@ -1413,11 +1568,7 @@ export class PersonalAssistantRepository {
       if (draft.status === 'cancelled') {
         throw new ApiError(40901, '该草案已被取消，无法确认');
       }
-      if (draft.status === 'expired' || Date.parse(draft.expiresAt) <= Date.now()) {
-        this.store.run(
-          `UPDATE assistant_action_drafts SET status='expired', revision=revision+1, resolved_at=? WHERE id=? AND status='pending'`,
-          nowIso(), draft.id,
-        );
+      if (draft.status === 'expired') {
         throw new ApiError(40901, '该草案已过期，请重新发起');
       }
       if (input.expectedRevision !== undefined && draft.revision !== input.expectedRevision) {
@@ -1427,7 +1578,7 @@ export class PersonalAssistantRepository {
       const profile = this.getProfile();
       const targetWorkspaceId = input.workspaceId !== undefined ? input.workspaceId : draft.workspaceId;
       const mergedPayload = { ...draft.payload, ...(input.payloadOverride ?? {}) };
-      const now = nowIso();
+      const now = nowDate.toISOString();
 
       if (draft.draftKind === 'project_task') {
         // 多授权项目严禁默认盲猜首个项目。
@@ -1440,94 +1591,12 @@ export class PersonalAssistantRepository {
         if (profile.permissionCap === 'read_only') {
           throw new ApiError(40301, '当前助手权限上限为只读保护，无法启动项目写入任务');
         }
-        const taskId = `task-${randomUUID()}`;
-        const runId = `run-${randomUUID()}`;
-        const outboxId = `outbox-${randomUUID()}`;
-        const description = typeof mergedPayload.description === 'string' ? mergedPayload.description : draft.summary;
-        const harnessId = typeof mergedPayload.harnessId === 'string' && mergedPayload.harnessId.trim()
-          ? mergedPayload.harnessId.trim() : profile.defaultHarnessId;
-        const modelId = typeof mergedPayload.modelId === 'string' ? mergedPayload.modelId : profile.defaultModelId;
-        const providerId = typeof mergedPayload.providerId === 'string' ? mergedPayload.providerId : profile.defaultProviderId;
-        const modelSource = mergedPayload.modelSource === 'default' || mergedPayload.modelSource === 'native'
-          || mergedPayload.modelSource === 'creaone'
-          ? mergedPayload.modelSource : profile.defaultModelSource;
-        const reasoning = mergedPayload.reasoning === 'auto' || mergedPayload.reasoning === 'low'
-          || mergedPayload.reasoning === 'medium' || mergedPayload.reasoning === 'high'
-          ? mergedPayload.reasoning : profile.defaultReasoning;
-        // 幂等创建唯一项目任务与运行记录：绝不把发起话题 draft.topicId 当作项目执行会话；
-        // linked_session_id 与 execution_runs.session_id 保持 NULL，由 ProjectControlService 在目标授权项目下创建独立执行会话后回写。
-        this.store.run(
-          `INSERT INTO project_tasks(
-            id, workspace_id, title, description, priority, status, assignee_kind, assignee_id,
-            active_run_id, linked_session_id, acceptance_criteria_json, source_kind, source_ref,
-            dedupe_key, revision, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, 'normal', 'queued', 'agent', ?, ?, NULL, '[]', 'assistant', ?, ?, 1, ?, ?)`,
-          taskId, targetWorkspaceId, draft.title, description,
-          harnessId, runId, draft.id, draft.idempotencyKey, now, now,
-        );
-        this.store.run(
-          `INSERT INTO project_task_events(id, task_id, kind, message, metadata_json, created_at)
-           VALUES (?, ?, 'created', ?, ?, ?)`,
-          randomUUID(), taskId, `个人助手已交办任务给 Agent（${harnessId}）`,
-          JSON.stringify({ draftId: draft.id, originTopicId: draft.topicId, runId }), now,
-        );
-        this.store.run(
-          `INSERT INTO execution_runs(
-            id, task_id, watch_id, trigger, job_kind, idempotency_key,
-            assignment_revision, config_snapshot_json, workspace_id, session_id,
-            status, notify_state, created_at, updated_at
-          ) VALUES (?, ?, NULL, 'assistant', 'general', ?, 1, ?, ?, NULL, 'pending', 'pending', ?, ?)`,
-          runId, taskId, draft.idempotencyKey,
-          JSON.stringify({
-            approvedByDraftId: draft.id,
-            skipDuplicatePermissionGate: true,
-            originTopicId: draft.topicId,
-            workspaceId: targetWorkspaceId,
-            permissionCap: profile.permissionCap,
-            harnessId,
-            modelId,
-            providerId,
-            modelSource,
-            reasoning,
-          }),
-          targetWorkspaceId, now, now,
-        );
-        this.store.run(
-          `INSERT INTO execution_outbox(
-            id, run_id, request_id, delivery_kind, payload_json, state, attempts, created_at, updated_at
-          ) VALUES (?, ?, ?, 'execution', ?, 'pending', 0, ?, ?)`,
-          outboxId, runId, `exec:${draft.idempotencyKey}`,
-          JSON.stringify({
-            taskId,
-            runId,
-            workspaceId: targetWorkspaceId,
-            prompt: description || draft.title,
-            harnessId,
-            modelId: modelId || undefined,
-            providerId: providerId || undefined,
-            modelSource,
-            reasoning,
-            skipDuplicatePermissionGate: true,
-            originTopicId: draft.topicId,
-          }),
-          now, now,
-        );
-        this.store.run(
-          `UPDATE assistant_action_drafts SET
-            status='confirmed', workspace_id=?, payload_json=?,
-            result_entity_kind='project_task', result_entity_id=?,
-            execution_run_id=?, outbox_id=?,
-            revision=revision+1, resolved_at=?
-           WHERE id=? AND status='pending'`,
-          targetWorkspaceId, JSON.stringify(mergedPayload), taskId, runId, outboxId, now, draft.id,
-        );
-        return {
-          draft: this.getDraft(draft.id)!,
-          duplicate: false,
-          taskId,
-          runId,
-          outboxId,
-        };
+        // P1-07：确认项目任务草案同样受 block_new 预算门禁约束。
+        const usage = this.getDailyUsageSummary(nowDate);
+        if (usage.exceeded && profile.budgetExceededAction === 'block_new') {
+          throw new ApiError(42901, `已达今日预算上限：${usage.reasons.join('；')}`);
+        }
+        return this.insertProjectTaskEntities(draft, targetWorkspaceId, mergedPayload, profile, now);
       }
 
       // 守望 / 周期计划草案确认分支。
@@ -1552,7 +1621,7 @@ export class PersonalAssistantRepository {
         catchUpPolicy: mergedPayload.catchUpPolicy === 'skip' ? 'skip' : 'latest',
         enabled: true,
         idempotencyKey: draft.idempotencyKey,
-      });
+      }, nowDate);
       this.store.run(
         `UPDATE assistant_action_drafts SET
           status='confirmed', workspace_id=?, payload_json=?,
@@ -1566,6 +1635,193 @@ export class PersonalAssistantRepository {
         duplicate: false,
         watch,
       };
+    });
+  }
+
+  /** 在当前事务内写入唯一 project_task + execution_run + execution_outbox 并推进草案为 confirmed。 */
+  private insertProjectTaskEntities(
+    draft: AssistantActionDraft,
+    targetWorkspaceId: string,
+    mergedPayload: Record<string, unknown>,
+    profile: AssistantProfile,
+    now: string,
+  ): AssistantDraftConfirmResult {
+    const taskId = `task-${randomUUID()}`;
+    const runId = `run-${randomUUID()}`;
+    const outboxId = `outbox-${randomUUID()}`;
+    const description = typeof mergedPayload.description === 'string' ? mergedPayload.description : draft.summary;
+    const harnessId = typeof mergedPayload.harnessId === 'string' && mergedPayload.harnessId.trim()
+      ? mergedPayload.harnessId.trim() : profile.defaultHarnessId;
+    const modelId = typeof mergedPayload.modelId === 'string' ? mergedPayload.modelId : profile.defaultModelId;
+    const providerId = typeof mergedPayload.providerId === 'string' ? mergedPayload.providerId : profile.defaultProviderId;
+    const modelSource = mergedPayload.modelSource === 'default' || mergedPayload.modelSource === 'native'
+      || mergedPayload.modelSource === 'creaone'
+      ? mergedPayload.modelSource : profile.defaultModelSource;
+    const reasoning = mergedPayload.reasoning === 'auto' || mergedPayload.reasoning === 'low'
+      || mergedPayload.reasoning === 'medium' || mergedPayload.reasoning === 'high'
+      ? mergedPayload.reasoning : profile.defaultReasoning;
+    this.store.run(
+      `INSERT INTO project_tasks(
+        id, workspace_id, title, description, priority, status, assignee_kind, assignee_id,
+        active_run_id, linked_session_id, acceptance_criteria_json, source_kind, source_ref,
+        dedupe_key, revision, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 'normal', 'queued', 'agent', ?, ?, NULL, '[]', 'assistant', ?, ?, 1, ?, ?)`,
+      taskId, targetWorkspaceId, draft.title, description,
+      harnessId, runId, draft.id, draft.idempotencyKey, now, now,
+    );
+    this.store.run(
+      `INSERT INTO project_task_events(id, task_id, kind, message, metadata_json, created_at)
+       VALUES (?, ?, 'created', ?, ?, ?)`,
+      randomUUID(), taskId, `个人助手已交办任务给 Agent（${harnessId}）`,
+      JSON.stringify({ draftId: draft.id, originTopicId: draft.topicId, runId }), now,
+    );
+    this.store.run(
+      `INSERT INTO execution_runs(
+        id, task_id, watch_id, trigger, job_kind, idempotency_key,
+        assignment_revision, config_snapshot_json, workspace_id, session_id,
+        status, notify_state, created_at, updated_at
+      ) VALUES (?, ?, NULL, 'assistant', 'general', ?, 1, ?, ?, NULL, 'pending', 'pending', ?, ?)`,
+      runId, taskId, draft.idempotencyKey,
+      JSON.stringify({
+        approvedByDraftId: draft.id,
+        skipDuplicatePermissionGate: true,
+        originTopicId: draft.topicId,
+        workspaceId: targetWorkspaceId,
+        permissionCap: profile.permissionCap,
+        harnessId,
+        modelId,
+        providerId,
+        modelSource,
+        reasoning,
+      }),
+      targetWorkspaceId, now, now,
+    );
+    this.store.run(
+      `INSERT INTO execution_outbox(
+        id, run_id, request_id, delivery_kind, payload_json, state, attempts, created_at, updated_at
+      ) VALUES (?, ?, ?, 'execution', ?, 'pending', 0, ?, ?)`,
+      outboxId, runId, `exec:${draft.idempotencyKey}`,
+      JSON.stringify({
+        taskId,
+        runId,
+        workspaceId: targetWorkspaceId,
+        prompt: description || draft.title,
+        harnessId,
+        modelId: modelId || undefined,
+        providerId: providerId || undefined,
+        modelSource,
+        reasoning,
+        skipDuplicatePermissionGate: true,
+        originTopicId: draft.topicId,
+      }),
+      now, now,
+    );
+    this.store.run(
+      `UPDATE assistant_action_drafts SET
+        status='confirmed', workspace_id=?, payload_json=?,
+        result_entity_kind='project_task', result_entity_id=?,
+        execution_run_id=?, outbox_id=?,
+        revision=revision+1, resolved_at=?
+       WHERE id=? AND status='pending'`,
+      targetWorkspaceId, JSON.stringify(mergedPayload), taskId, runId, outboxId, now, draft.id,
+    );
+    return {
+      draft: this.getDraft(draft.id)!,
+      duplicate: false,
+      taskId,
+      runId,
+      outboxId,
+    };
+  }
+
+  /**
+   * P0-03 直接执行单事务闭环：
+   * 创建记录与确认执行严格共用同一写事务；禁止复用待确认草案或语义冲突的请求键。
+   */
+  createProjectTaskDirectAtomic(raw: AssistantProjectTaskCreate, nowDate = new Date()): AssistantDraftConfirmResult {
+    const input = assistantProjectTaskCreateSchema.parse(raw);
+    const payload: Record<string, unknown> = {
+      description: input.description,
+      autoStart: input.autoStart,
+      directExecute: true,
+      ...(input.harnessId ? { harnessId: input.harnessId } : {}),
+      ...(input.providerId ? { providerId: input.providerId } : {}),
+      ...(input.modelId ? { modelId: input.modelId } : {}),
+      ...(input.modelSource ? { modelSource: input.modelSource } : {}),
+      ...(input.reasoning ? { reasoning: input.reasoning } : {}),
+    };
+    const fingerprint = computeAssistantDraftFingerprint({
+      topicId: input.topicId ?? null,
+      draftKind: 'project_task',
+      workspaceId: input.workspaceId,
+      title: input.title,
+      payload,
+      directExecute: true,
+    });
+    return this.store.transaction(() => {
+      const existing = this.store.get<DraftRow>(
+        `${DRAFT_SELECT} WHERE idempotency_key=? LIMIT 1`, input.idempotencyKey,
+      );
+      if (existing) {
+        const mapped = mapDraft(existing);
+        if (mapped.payload.directExecute !== true) {
+          throw new ApiError(40901, '该请求键对应待确认草案，不能通过直接执行接口推进，请由确认入口操作');
+        }
+        const existingFp = existing.requestFingerprint ?? computeAssistantDraftFingerprint({
+          topicId: mapped.topicId,
+          draftKind: mapped.draftKind,
+          workspaceId: mapped.workspaceId,
+          title: mapped.title,
+          payload: mapped.payload,
+          directExecute: true,
+        });
+        if (existingFp !== fingerprint) {
+          throw new ApiError(40901, '相同请求键已被不同内容的任务请求占用，请使用新的请求键');
+        }
+        if (mapped.status === 'confirmed') {
+          return {
+            draft: mapped,
+            duplicate: true,
+            taskId: mapped.resultEntityKind === 'project_task' ? (mapped.resultEntityId ?? undefined) : undefined,
+            runId: mapped.executionRunId ?? undefined,
+            outboxId: mapped.outboxId ?? undefined,
+          };
+        }
+        throw new ApiError(40901, `该请求键已处于「${mapped.status}」状态，无法直接执行`);
+      }
+
+      const profile = this.getProfile();
+      const usage = this.getDailyUsageSummary(nowDate);
+      if (usage.exceeded && profile.budgetExceededAction === 'block_new') {
+        throw new ApiError(42901, `已达今日预算上限：${usage.reasons.join('；')}`);
+      }
+      if (!this.isWorkspaceAuthorized(input.workspaceId, profile)) {
+        throw new ApiError(40301, '目标项目未获授权，请先在授权范围中启用');
+      }
+      if (profile.permissionCap === 'read_only') {
+        throw new ApiError(40301, '当前权限上限为只读保护，无法启动项目写入任务');
+      }
+      const id = `draft-${randomUUID()}`;
+      const now = nowDate.toISOString();
+      const expiresAt = new Date(nowDate.getTime() + 24 * 60 * 60_000).toISOString();
+      this.store.run(
+        `INSERT INTO assistant_action_drafts(
+          id, topic_id, origin_message_id, workspace_id, draft_kind, title, summary,
+          payload_json, request_fingerprint, status, revision, idempotency_key, expires_at, created_at
+        ) VALUES (?, ?, NULL, ?, 'project_task', ?, ?, ?, ?, 'pending', 1, ?, ?, ?)`,
+        id,
+        input.topicId ?? null,
+        input.workspaceId,
+        input.title,
+        truncateSummary(input.description || input.title),
+        JSON.stringify(payload),
+        fingerprint,
+        input.idempotencyKey,
+        expiresAt,
+        now,
+      );
+      const created = this.getDraft(id)!;
+      return this.insertProjectTaskEntities(created, input.workspaceId, payload, profile, now);
     });
   }
 
@@ -1645,6 +1901,7 @@ export class PersonalAssistantRepository {
     }
 
     const totalTokens = inputTokens + outputTokens;
+    const costIncomplete = !costKnown;
     const reasons: string[] = [];
     if (profile.dailyTokenBudget !== null && totalTokens >= profile.dailyTokenBudget) {
       reasons.push(`每日 Token 已达上限（${totalTokens}/${profile.dailyTokenBudget}）`);
@@ -1655,8 +1912,13 @@ export class PersonalAssistantRepository {
     if (profile.dailyDurationMsBudget !== null && durationMs >= profile.dailyDurationMsBudget) {
       reasons.push('每日执行时长已达上限');
     }
-    if (profile.dailyCostBudgetUsd !== null && costKnown && costTotal >= profile.dailyCostBudgetUsd) {
-      reasons.push(`每日成本已达上限（$${costTotal.toFixed(2)}/$${profile.dailyCostBudgetUsd.toFixed(2)}）`);
+    // P1-07：已知成本下界已超限时立即阻断，不被其他未知成本记录掩盖。
+    if (profile.dailyCostBudgetUsd !== null && costTotal >= profile.dailyCostBudgetUsd) {
+      reasons.push(
+        costIncomplete
+          ? `每日已知成本已达上限（≥$${costTotal.toFixed(2)}/$${profile.dailyCostBudgetUsd.toFixed(2)}）`
+          : `每日成本已达上限（$${costTotal.toFixed(2)}/$${profile.dailyCostBudgetUsd.toFixed(2)}）`,
+      );
     }
     const proactiveCapExceeded = proactiveRuns >= profile.proactiveDailyCap;
     const memoryUpkeepCapExceeded = memoryUpkeepRuns >= profile.memoryUpkeepDailyCap;
@@ -1669,6 +1931,8 @@ export class PersonalAssistantRepository {
       calls,
       durationMs,
       costUsd: costKnown ? Number(costTotal.toFixed(4)) : null,
+      knownCostUsd: Number(costTotal.toFixed(4)),
+      costIncomplete,
       proactiveRuns,
       memoryUpkeepRuns,
       exceeded: reasons.length > 0,

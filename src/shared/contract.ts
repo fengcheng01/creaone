@@ -4010,6 +4010,16 @@ export interface StreamEvents {
   project_control_updated: import('./project-control.ts').ProjectControlUpdatedPayload;
   /** 个人助手配置、话题、记忆、守望与草案的轻量变更通知。 */
   assistant_updated: import('./personal-assistant.ts').AssistantUpdatedPayload;
+  assistant_message: {
+    sessionId: string;
+    id: string;
+    content: string;
+    watchId?: string | null;
+    taskId?: string | null;
+    runId?: string | null;
+    evidence?: unknown;
+    createdAt: string;
+  };
   heartbeat: { ts: number; replayGap?: boolean };
 }
 

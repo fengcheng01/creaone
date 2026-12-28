@@ -314,6 +314,8 @@ export interface ExecutionRun {
   dagRunId: string | null;
   worktreeId: string | null;
   worktreePath: string | null;
+  worktreeBranch?: string | null;
+  worktreeBaseTree?: string | null;
   worktreeEphemeral: boolean;
   baseSha: string | null;
   targetSha: string | null;

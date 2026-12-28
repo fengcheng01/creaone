@@ -10,13 +10,21 @@ import { useWorkbench } from "../stores/workbench";
 import type { AssistantProfile, AssistantTopic } from "../types/contract";
 import { createLiveOpenHandler } from "../utils/projectControlLive";
 
-function openAssistantTab(tab: "topics" | "memory" | "watches" | "drafts", setMainView: (view: "chat" | "studio" | "tasks" | "assistant") => void) {
-  setMainView("assistant");
-  window.dispatchEvent(new CustomEvent("creaone:assistant-tab", { detail: { tab } }));
+function openAssistantTab(
+  tab: "topics" | "memory" | "watches" | "drafts",
+  setMainView: (view: "chat" | "studio" | "tasks" | "assistant") => void,
+  openAssistantSpace?: (tab: "topics" | "memory" | "watches" | "drafts") => void,
+) {
+  if (openAssistantSpace) {
+    openAssistantSpace(tab);
+  } else {
+    setMainView("assistant");
+    window.dispatchEvent(new CustomEvent("creaone:assistant-tab", { detail: { tab } }));
+  }
 }
 
 export const AssistantSidebarSection: React.FC = () => {
-  const { activeSession, selectSession, setMainView, pushToast, runtimeStatus } = useWorkbench();
+  const { activeSession, selectSession, setMainView, openAssistantSpace, pushToast, runtimeStatus } = useWorkbench();
   const [profile, setProfile] = useState<AssistantProfile | null>(null);
   const [topics, setTopics] = useState<AssistantTopic[]>([]);
   const [pendingCount, setPendingCount] = useState(0);
@@ -120,7 +128,7 @@ export const AssistantSidebarSection: React.FC = () => {
           className="pa-icon-btn"
           title="助手空间与设置"
           aria-label="打开助手空间"
-          onClick={() => openAssistantTab("topics", setMainView)}
+          onClick={() => openAssistantTab("topics", setMainView, openAssistantSpace)}
         >
           <Settings2 size={14} />
         </button>
@@ -173,7 +181,7 @@ export const AssistantSidebarSection: React.FC = () => {
         <button
           type="button"
           className="pa-sidebar-space-btn"
-          onClick={() => openAssistantTab("memory", setMainView)}
+          onClick={() => openAssistantTab("memory", setMainView, openAssistantSpace)}
         >
           <Sparkles size={13} aria-hidden="true" />
           <span>记忆</span>
@@ -181,7 +189,7 @@ export const AssistantSidebarSection: React.FC = () => {
         <button
           type="button"
           className="pa-sidebar-space-btn"
-          onClick={() => openAssistantTab("watches", setMainView)}
+          onClick={() => openAssistantTab("watches", setMainView, openAssistantSpace)}
         >
           <Clock3 size={13} aria-hidden="true" />
           <span>提醒</span>
@@ -189,7 +197,7 @@ export const AssistantSidebarSection: React.FC = () => {
         <button
           type="button"
           className="pa-sidebar-space-btn"
-          onClick={() => openAssistantTab("drafts", setMainView)}
+          onClick={() => openAssistantTab("drafts", setMainView, openAssistantSpace)}
         >
           <CheckCircle2 size={13} aria-hidden="true" />
           <span>活动{pendingCount > 0 ? ` (${pendingCount})` : ""}</span>

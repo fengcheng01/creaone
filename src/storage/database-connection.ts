@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, mkdirSync } from 'node:fs';
+import { chmodSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
+import { needsAssistantV2Cutover } from './schema.ts';
 
 export interface DatabaseConnectionOptions {
   /** SQLite 内部忙等待毫秒数；专用写入 Worker 可设短超时并配合异步退避，避免长时阻塞。 */
@@ -69,43 +70,28 @@ export async function runWithBusyRetry<T>(work: () => T | Promise<T>, options: B
   }
 }
 
-/** 检测老库是否仍包含旧多 Bot 或圆桌表且尚未执行 V2.1 切库。 */
-function needsAssistantV2Backup(db: DatabaseSync): boolean {
-  const hasLegacyTable = db.prepare(
-    "SELECT 1 AS found FROM sqlite_master WHERE type='table' AND name IN ('bot_profiles','bot_roundtables') LIMIT 1",
-  ).get() as { found?: number } | undefined;
-  if (!hasLegacyTable) return false;
-  const hasSettings = db.prepare(
-    "SELECT 1 AS found FROM sqlite_master WHERE type='table' AND name='app_settings' LIMIT 1",
-  ).get() as { found?: number } | undefined;
-  if (!hasSettings) return true;
-  const done = db.prepare(
-    "SELECT 1 AS found FROM app_settings WHERE key='personal-assistant-v2-cutover' LIMIT 1",
-  ).get() as { found?: number } | undefined;
-  return !done;
-}
-
-/** 切库前生成完整私有本地备份（非脱敏，0600 权限），供迁移失败时完整回滚。 */
+/** 切库前生成一致可读的完整私有本地备份（非脱敏，0600 权限）；验证失败立即中止切库。 */
 function createPrivatePreCutoverBackup(db: DatabaseSync, home: string): string {
   const backupDir = join(home, 'backups');
   mkdirSync(backupDir, { recursive: true, mode: 0o700 });
   const stamp = new Date().toISOString().replaceAll(/[:.]/g, '-');
   const backupPath = join(backupDir, `pre-assistant-v2-${stamp}.sqlite`);
-  const sourcePath = join(home, 'creaone.sqlite');
+  const escaped = backupPath.replaceAll("'", "''");
   try {
-    db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
-  } catch {
-    // 忽略 checkpoint 失败，继续尝试一致快照备份。
-  }
-  try {
-    const escaped = backupPath.replaceAll("'", "''");
     db.exec(`VACUUM INTO '${escaped}'`);
-  } catch {
-    if (existsSync(sourcePath)) {
-      copyFileSync(sourcePath, backupPath);
-    } else {
-      throw new Error(`无法创建 V2.1 切库前完整私有备份：${backupPath}`);
+    const verify = new DatabaseSync(backupPath, { readOnly: true });
+    try {
+      const check = verify.prepare('PRAGMA quick_check').all() as Array<{ quick_check?: string }>;
+      if (check.length !== 1 || check[0]?.quick_check !== 'ok') {
+        throw new Error(`备份一致性校验未通过：${JSON.stringify(check)}`);
+      }
+    } finally {
+      verify.close();
     }
+  } catch (error) {
+    try { rmSync(backupPath, { force: true }); } catch { /* 忽略清理错误 */ }
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`无法创建并验证 V2.1 切库前完整私有备份（已中止切库）：${detail}`, { cause: error });
   }
   try {
     chmodSync(backupPath, 0o600);
@@ -139,7 +125,7 @@ export class DatabaseConnection {
       if (!migrate) {
         this.db.exec(`PRAGMA foreign_keys=ON; PRAGMA busy_timeout=${busyTimeoutMs}; PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=8388608`);
       } else {
-        if (needsAssistantV2Backup(this.db)) {
+        if (needsAssistantV2Cutover(this.db)) {
           this.preCutoverBackupPath = createPrivatePreCutoverBackup(this.db, home);
         }
         try {

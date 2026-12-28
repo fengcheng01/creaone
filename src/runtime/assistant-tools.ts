@@ -1,6 +1,17 @@
-import { randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { ApiError } from '../shared/errors.ts';
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  const obj = value as Record<string, unknown>;
+  return `{${Object.keys(obj).sort().map(k => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(',')}}`;
+}
+
+function stableDigest(value: unknown): string {
+  return createHash('sha256').update(canonicalJson(value)).digest('hex').slice(0, 24);
+}
 import {
   assistantCheckModeSchema,
   assistantMemoryKindSchema,
@@ -102,10 +113,21 @@ export class AssistantToolController {
     if (!profile.ambientMemoryEnabled) {
       return { saved: false, reason: '用户已关闭自动/隐式记忆，未写入长期记忆' };
     }
-    const scope = input.scope === 'personal' ? 'personal' : (topic.workspaceId ?? input.scope);
+    // P1-01：严禁将跨项目请求静默改写为话题绑定项目，未绑定话题禁止写入项目范围记忆。
+    if (input.scope !== 'personal') {
+      if (!svc.repository.isWorkspaceAuthorized(input.scope, profile)) {
+        throw new ApiError(40301, '不能为未授权项目写入记忆');
+      }
+      if (!topic.workspaceId) {
+        throw new ApiError(40301, '当前话题未绑定项目，仅可写入 personal 个人记忆');
+      }
+      if (topic.workspaceId !== input.scope) {
+        throw new ApiError(40301, '当前话题绑定项目与目标记忆范围不一致，已拒绝写入');
+      }
+    }
     const memory = svc.createMemory({
       kind: input.kind,
-      scope,
+      scope: input.scope,
       title: input.title,
       content: input.content,
       pinned: input.pinned,
@@ -128,8 +150,14 @@ export class AssistantToolController {
   }
 
   listWatches(context: AssistantToolContext) {
-    const { svc } = this.assertAssistantTopic(context);
-    return svc.listWatches();
+    const { svc, topic } = this.assertAssistantTopic(context);
+    const profile = svc.getProfile();
+    // P1-01：模型工具仅可见当前话题或已授权范围内的守望，禁止暴露撤权项目守望。
+    return svc.listWatches().filter(w => {
+      if (w.workspaceId && !svc.repository.isWorkspaceAuthorized(w.workspaceId, profile)) return false;
+      if (topic.workspaceId && w.workspaceId && w.workspaceId !== topic.workspaceId) return false;
+      return true;
+    });
   }
 
   manageWatch(context: AssistantToolContext, raw: z.infer<typeof watchManageSchema>) {
@@ -137,11 +165,27 @@ export class AssistantToolController {
     const { svc, topic } = this.assertAssistantTopic(context);
     if (input.action === 'pause' || input.action === 'resume') {
       if (!input.watchId) throw new ApiError(40001, '必须指定 watchId');
+      const existing = svc.repository.getWatch(input.watchId);
+      if (!existing) throw new ApiError(40401, '守望或计划不存在');
+      if (existing.workspaceId && !svc.repository.isWorkspaceAuthorized(existing.workspaceId)) {
+        throw new ApiError(40301, '目标守望关联项目未获授权');
+      }
+      if (topic.workspaceId && existing.workspaceId && existing.workspaceId !== topic.workspaceId) {
+        throw new ApiError(40301, '当前话题不能修改其他项目的守望或计划');
+      }
       const watch = svc.updateWatch(input.watchId, { enabled: input.action === 'resume' });
       return { applied: true, action: input.action, watch };
     }
     if (input.action === 'delete') {
       if (!input.watchId) throw new ApiError(40001, '必须指定 watchId');
+      const existing = svc.repository.getWatch(input.watchId);
+      if (!existing) throw new ApiError(40401, '守望或计划不存在');
+      if (existing.workspaceId && !svc.repository.isWorkspaceAuthorized(existing.workspaceId)) {
+        throw new ApiError(40301, '目标守望关联项目未获授权');
+      }
+      if (topic.workspaceId && existing.workspaceId && existing.workspaceId !== topic.workspaceId) {
+        throw new ApiError(40301, '当前话题不能删除其他项目的守望或计划');
+      }
       return { applied: true, action: 'delete', ...svc.deleteWatch(input.watchId) };
     }
     if (!input.title || !input.prompt || !input.rule) {
@@ -202,7 +246,22 @@ export class AssistantToolController {
       }
     }
 
-    // 低风险只读守望/计划直接幂等生效并附暂停/撤销出口。
+    // P1-05：默认幂等键覆盖完整规范化条件，同轮等价重复创建自动去重，不同条件可并存。
+    const effectiveTimezone = input.timezone ?? profile.timezone;
+    const defaultWatchKey = `watch:${context.turnId}:${stableDigest({
+      topicId: context.sessionId,
+      kind,
+      title: input.title,
+      prompt: input.prompt,
+      workspaceId: targetWorkspaceId,
+      rule: input.rule,
+      timezone: effectiveTimezone,
+      stopPolicy,
+      checkMode,
+      notifyPolicy,
+      catchUpPolicy,
+      watchCondition,
+    })}`;
     const { watch, duplicate } = svc.createWatch({
       kind,
       title: input.title,
@@ -210,16 +269,25 @@ export class AssistantToolController {
       workspaceId: targetWorkspaceId,
       originTopicId: context.sessionId,
       rule: input.rule,
-      timezone: input.timezone ?? profile.timezone,
+      timezone: effectiveTimezone,
       stopPolicy,
       watchCondition,
       checkMode,
       notifyPolicy,
       catchUpPolicy,
       enabled: true,
-      idempotencyKey: input.idempotencyKey ?? `watch:${context.turnId}:${randomUUID()}`,
+      idempotencyKey: input.idempotencyKey ?? defaultWatchKey,
     });
-    return { applied: true, action: 'create', duplicate, watch };
+    const globalPaused = !profile.proactiveEnabled;
+    return {
+      applied: true,
+      activeNow: !globalPaused,
+      globalPaused,
+      ...(globalPaused ? { notice: '已保存，尚未启用：请先在个人助手设置中开启主动提醒开关' } : {}),
+      action: 'create',
+      duplicate,
+      watch,
+    };
   }
 
   requestProjectTask(context: AssistantToolContext, raw: z.infer<typeof projectTaskToolSchema>) {
@@ -227,11 +295,26 @@ export class AssistantToolController {
     const { svc, topic } = this.assertAssistantTopic(context);
     const profile = svc.getProfile();
     const explicitWorkspaceId = input.workspaceId ?? topic.workspaceId ?? null;
-    const idempotencyKey = input.idempotencyKey ?? `proj:${context.turnId}:${input.title}`;
+    const isDirect = Boolean(
+      explicitWorkspaceId
+      && svc.repository.isWorkspaceAuthorized(explicitWorkspaceId, profile)
+      && profile.permissionCap !== 'read_only',
+    );
+    // P0-03：默认请求键绑定轮次、模式、目标项目、标题、完整描述与引擎参数，防止同轮同名跨项目碰撞。
+    const idempotencyKey = input.idempotencyKey ?? `proj:${context.turnId}:${isDirect ? 'direct' : 'confirm'}:${stableDigest({
+      topicId: context.sessionId,
+      workspaceId: explicitWorkspaceId,
+      title: input.title,
+      description: input.description,
+      harnessId: input.harnessId ?? null,
+      providerId: input.providerId ?? null,
+      modelId: input.modelId ?? null,
+      modelSource: input.modelSource ?? null,
+      reasoning: input.reasoning ?? null,
+    })}`;
 
     // 多授权项目且未明确指定目标时：生成持久化待确认草案供用户在卡片内显式选定，严禁盲猜第一个项目。
-    if (!explicitWorkspaceId || !svc.repository.isWorkspaceAuthorized(explicitWorkspaceId, profile)
-        || profile.permissionCap === 'read_only') {
+    if (!isDirect || !explicitWorkspaceId) {
       const { draft, duplicate } = svc.createDraft({
         topicId: context.sessionId,
         workspaceId: explicitWorkspaceId && svc.repository.isWorkspaceAuthorized(explicitWorkspaceId, profile)

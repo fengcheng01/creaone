@@ -109,7 +109,7 @@ export type AssistantMemoryCreate = z.infer<typeof assistantMemoryCreateSchema>;
 
 /** 更新记忆入参（强制 expectedRevision CAS）。 */
 export const assistantMemoryPatchSchema = z.object({
-  expectedRevision: z.number().int().min(1).optional(),
+  expectedRevision: z.number().int().min(1),
   kind: assistantMemoryKindSchema.optional(),
   scope: z.string().trim().min(1).max(256).optional(),
   title: z.string().trim().min(1).max(200).optional(),
@@ -161,7 +161,7 @@ export const assistantDraftCreateSchema = z.object({
   originMessageId: z.string().trim().min(1).max(256).nullable().optional(),
   workspaceId: z.string().trim().min(1).max(256).nullable().optional(),
   draftKind: assistantDraftKindSchema,
-  title: z.string().trim().min(1).max(200),
+  title: z.string().trim().min(1).max(256),
   summary: z.string().trim().max(2000).default(''),
   payload: z.record(z.string(), z.unknown()).default({}),
   idempotencyKey: z.string().trim().min(1).max(256),
@@ -364,6 +364,10 @@ export interface AssistantUsageSummary {
   calls: number;
   durationMs: number;
   costUsd: number | null;
+  /** 已知部分累计成本下界（不含缺失价格的轮次）。 */
+  knownCostUsd?: number;
+  /** 是否存在成本未知的轮次；为 true 时 costUsd 保持 null，但 knownCostUsd 仍参与预算超限阻断。 */
+  costIncomplete?: boolean;
   proactiveRuns: number;
   memoryUpkeepRuns: number;
   exceeded: boolean;

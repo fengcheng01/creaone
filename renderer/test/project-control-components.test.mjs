@@ -884,6 +884,160 @@ test("assistantRouting 纯工具：助手话题剥离旧 composer 字段、普�
   assert.ok(choices.some(item => item.spec.modelSource === "native" && item.spec.modelId === "opus"));
 });
 
+test("P1-03 竞态与导航：AssistantTopicInlineCards A 慢 B 快丢弃迟到响应，侧栏优先调用 openAssistantSpace", async t => {
+  const runtime = createHookRuntime();
+  globalThis.__projectControlHooks = runtime;
+  let resolveSlowA;
+  const openedSpaces = [];
+  globalThis.__projectControlWorkbench = {
+    workspaces: [{ id: "ws-a", name: "Alpha", kind: "coding" }],
+    activeSession: { id: "topic-a" },
+    runtimeStatus: "online",
+    selectSession: async () => {},
+    setMainView() {},
+    openAssistantSpace: (tab) => openedSpaces.push(tab),
+    pushToast() {},
+  };
+  globalThis.__projectControlApi = {
+    async assistantProfile() { return { id: "default", name: "小一", authorizedWorkspaceIds: ["ws-a"], permissionCap: "standard", revision: 1 }; },
+    async assistantDrafts(topicId) {
+      if (topicId === "topic-a") {
+        await new Promise(resolve => { resolveSlowA = resolve; });
+        return [{
+          id: "d-old-a", topicId: "topic-a", draftKind: "project_task", title: "来自A的旧草案", summary: "A",
+          payload: {}, status: "pending", revision: 1, idempotencyKey: "ka", workspaceId: "ws-a",
+          resultEntityKind: null, resultEntityId: null, executionRunId: null, outboxId: null,
+          expiresAt: "2026-12-29T00:00:00.000Z", createdAt: "2026-12-28T00:00:00.000Z", resolvedAt: null,
+        }];
+      }
+      return [{
+        id: "d-new-b", topicId: "topic-b", draftKind: "project_task", title: "来自B的新草案", summary: "B",
+        payload: {}, status: "pending", revision: 1, idempotencyKey: "kb", workspaceId: "ws-a",
+        resultEntityKind: null, resultEntityId: null, executionRunId: null, outboxId: null,
+        expiresAt: "2026-12-29T00:00:00.000Z", createdAt: "2026-12-28T00:00:00.000Z", resolvedAt: null,
+      }];
+    },
+    async assistantTopics() { return []; },
+    async assistantWatches() { return []; },
+    subscribeSessionStream() { return () => {}; },
+  };
+  t.after(() => {
+    runtime.unmount();
+    delete globalThis.__projectControlHooks;
+    delete globalThis.__projectControlApi;
+    delete globalThis.__projectControlWorkbench;
+  });
+  installWindow(t);
+
+  const mod = await bundleComponent(t, "AssistantChatOverlay");
+  runtime.mount(mod.AssistantTopicInlineCards, { sessionId: "topic-a" });
+  runtime.mount(mod.AssistantTopicInlineCards, { sessionId: "topic-b" });
+  await waitFor(() => textContent(runtime.tree).includes("来自B的新草案"), "先渲染 B 草案");
+  resolveSlowA?.();
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.ok(!textContent(runtime.tree).includes("来自A的旧草案"), "A 迟到响应不得覆盖 B 卡片");
+
+  const sideMod = await bundleComponent(t, "AssistantSidebarSection");
+  const sideRuntime = createHookRuntime();
+  globalThis.__projectControlHooks = sideRuntime;
+  sideRuntime.mount(sideMod.AssistantSidebarSection, {});
+  const memBtn = findElement(sideRuntime.tree, node => node.type === "button" && textContent(node).includes("记忆"));
+  memBtn.props.onClick();
+  sideRuntime.unmount();
+  assert.deepEqual(openedSpaces, ["memory"], "侧栏应通过工作台导航状态直接打开目标标签");
+});
+
+test("P1-08 & P1-09 PersonalAssistantPage：清空项目禁用确认禁回退、成本 step=0.01 与记忆搜索不重建 SSE", async t => {
+  const runtime = createHookRuntime();
+  globalThis.__projectControlHooks = runtime;
+  let sseSubCount = 0;
+  let memoryListCalls = 0;
+  globalThis.__projectControlWorkbench = {
+    workspaces: [{ id: "ws-a", name: "Alpha", kind: "coding" }],
+    harnesses: [{ id: "creaone-native", name: "内置", models: [] }],
+    models: [],
+    agentModelConnections: [],
+    assistantActiveTab: "drafts",
+    setAssistantActiveTab(next) { globalThis.__projectControlWorkbench.assistantActiveTab = next; },
+    selectSession: async () => {},
+    setMainView() {},
+    pushToast() {},
+  };
+  globalThis.__projectControlApi = {
+    async assistantProfile() {
+      return {
+        id: "default", name: "小一", avatar: "", stylePrompt: "",
+        defaultHarnessId: "creaone-native", defaultProviderId: "", defaultModelId: "",
+        defaultModelSource: "default", defaultReasoning: "auto", permissionCap: "standard",
+        authorizedWorkspaceIds: ["ws-a"], timezone: "Asia/Shanghai",
+        dailyTokenBudget: 200000, dailyCallBudget: 120, dailyDurationMsBudget: 3600000, dailyCostBudgetUsd: 2.0,
+        budgetExceededAction: "pause_proactive", proactiveDailyCap: 24, memoryUpkeepDailyCap: 2,
+        ambientMemoryEnabled: true, proactiveEnabled: false, memoryUpkeepEnabled: false,
+        lastMemoryUpkeepAt: null, nextMemoryUpkeepAt: null, revision: 3,
+        createdAt: "2026-12-28T00:00:00.000Z", updatedAt: "2026-12-28T00:00:00.000Z",
+      };
+    },
+    async assistantUsage() {
+      return {
+        day: "2026-12-28", timezone: "Asia/Shanghai", inputTokens: 0, outputTokens: 0, totalTokens: 0,
+        calls: 0, durationMs: 0, costUsd: null, knownCostUsd: 1.5, costIncomplete: true,
+        proactiveRuns: 0, memoryUpkeepRuns: 0, exceeded: false, proactiveCapExceeded: false, memoryUpkeepCapExceeded: false, reasons: [],
+      };
+    },
+    async assistantTopics() { return []; },
+    async assistantMemories() { memoryListCalls += 1; return []; },
+    async assistantWatches() { return []; },
+    async assistantDrafts() {
+      return [{
+        id: "d-clear-1", topicId: "home", originMessageId: null, workspaceId: "ws-a",
+        draftKind: "project_task", title: "测试清空项目", summary: "s", payload: {},
+        status: "pending", revision: 1, idempotencyKey: "k-clr",
+        resultEntityKind: null, resultEntityId: null, executionRunId: null, outboxId: null,
+        expiresAt: "2026-12-29T00:00:00.000Z", createdAt: "2026-12-28T00:00:00.000Z", resolvedAt: null,
+      }];
+    },
+    subscribeSessionStream() { sseSubCount += 1; return () => {}; },
+  };
+  t.after(() => {
+    runtime.unmount();
+    delete globalThis.__projectControlHooks;
+    delete globalThis.__projectControlApi;
+    delete globalThis.__projectControlWorkbench;
+  });
+  installWindow(t);
+
+  const mod = await bundleComponent(t, "PersonalAssistantPage");
+  runtime.mount(mod.PersonalAssistantPage, {});
+  await waitFor(() => textContent(runtime.tree).includes("测试清空项目"), "渲染活动页草案");
+  assert.ok(textContent(runtime.tree).includes("已知成本：≥ $1.50（部分未知）"), "不完整成本应诚实显示下界");
+
+  // 清空项目选择器后，确认按钮必须禁用（不会回退原 workspaceId）。
+  const sel = findElement(runtime.tree, node => node.type === "select" && node.props?.["aria-label"] === "选择目标项目");
+  sel.props.onChange({ target: { value: "" } });
+  await waitFor(() => {
+    const btn = findElement(runtime.tree, node => node.type === "button" && textContent(node).includes("确认并执行"));
+    return Boolean(btn?.props?.disabled);
+  }, "清空项目后确认按钮必须禁用");
+
+  // 打开设置弹窗（轻量 hooks 运行时不自动递归子组件，需挂载返回的 AssistantSettingsDialog 元素检查）。
+  const settingsBtn = findElement(runtime.tree, node => node.type === "button" && textContent(node).includes("助手设置"));
+  settingsBtn.props.onClick();
+  await waitFor(() => Boolean(findElement(runtime.tree, node => typeof node.type === "function" && node.type.name === "AssistantSettingsDialog")), "打开设置弹窗");
+  const dialogEl = findElement(runtime.tree, node => typeof node.type === "function" && node.type.name === "AssistantSettingsDialog");
+  const dialogRuntime = createHookRuntime();
+  globalThis.__projectControlHooks = dialogRuntime;
+  dialogRuntime.mount(dialogEl.type, dialogEl.props);
+  const costInput = findElement(dialogRuntime.tree, node => node.type === "input" && node.props?.min === 0.01);
+  assert.ok(costInput, "应渲染每日成本上限输入框");
+  assert.equal(costInput.props.step, 0.01, "成本输入框步长必须支持分位精度 0.01");
+  dialogRuntime.unmount();
+  globalThis.__projectControlHooks = runtime;
+
+  // 搜索记忆不应重建 SSE 订阅。
+  assert.equal(sseSubCount, 1);
+  assert.equal(memoryListCalls, 1);
+});
+
 test("真实 AssistantTopicInlineCards（A08）：对话内未选项目拦确认、选项目确认后展示结果卡并支持停止/撤销", async t => {
   const runtime = createHookRuntime();
   globalThis.__projectControlHooks = runtime;

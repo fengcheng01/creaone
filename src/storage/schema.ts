@@ -696,6 +696,7 @@ const schema = /* sql */ `
     title TEXT NOT NULL,
     summary TEXT NOT NULL DEFAULT '',
     payload_json TEXT NOT NULL,
+    request_fingerprint TEXT,
     status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','confirmed','cancelled','expired')),
     revision INTEGER NOT NULL DEFAULT 1,
     idempotency_key TEXT NOT NULL UNIQUE,
@@ -770,6 +771,8 @@ const schema = /* sql */ `
     dag_run_id TEXT,
     worktree_id TEXT,
     worktree_path TEXT,
+    worktree_branch TEXT,
+    worktree_base_tree TEXT,
     worktree_ephemeral INTEGER NOT NULL DEFAULT 0,
     base_sha TEXT,
     target_sha TEXT,
@@ -905,6 +908,37 @@ function removeImportedClaudeTaskNotifications(db: DatabaseSync): void {
   }
 }
 
+/** 个人助手 V2.1 切库需检测和清理的全部旧版圆桌与多 Bot 表。 */
+export const LEGACY_ASSISTANT_TABLES = [
+  'bot_roundtable_artifacts',
+  'bot_roundtable_turns',
+  'bot_roundtable_rounds',
+  'bot_roundtable_members',
+  'bot_roundtables',
+  'bot_consultations',
+  'bot_usage_turns',
+  'bot_memories',
+  'bot_schedules',
+  'bot_sessions',
+  'bot_profiles',
+] as const;
+
+/** 统一判定数据库是否仍包含旧版多 Bot/圆桌表且尚未完成 V2.1 切库（供备份与迁移共用）。 */
+export function needsAssistantV2Cutover(db: DatabaseSync): boolean {
+  const names = LEGACY_ASSISTANT_TABLES.map(name => `'${name}'`).join(',');
+  const hasLegacy = Boolean(db.prepare(
+    `SELECT 1 AS found FROM sqlite_master WHERE type='table' AND name IN (${names}) LIMIT 1`,
+  ).get());
+  if (!hasLegacy) return false;
+  const hasSettings = Boolean(db.prepare(
+    "SELECT 1 AS found FROM sqlite_master WHERE type='table' AND name='app_settings' LIMIT 1",
+  ).get());
+  if (!hasSettings) return true;
+  return !db.prepare(
+    "SELECT 1 AS found FROM app_settings WHERE key='personal-assistant-v2-cutover' LIMIT 1",
+  ).get();
+}
+
 export function migrate(db: DatabaseSync): void {
   db.exec('PRAGMA journal_size_limit=8388608; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE');
   try {
@@ -915,30 +949,19 @@ export function migrate(db: DatabaseSync): void {
     const upgradeSearch = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='log_search'").get();
     const upgradeFiles = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_checkpoint_pending'").get();
     // 兼容旧版 execution_runs 与 V2.1 切库：先处理旧外键、待执行队列与旧表，再应用新 schema。
-    const hasLegacyBotTables = Boolean(db.prepare(
-      "SELECT 1 AS found FROM sqlite_master WHERE type='table' AND name IN ('bot_profiles','bot_sessions','bot_roundtables','bot_schedules','bot_memories','bot_consultations','bot_usage_turns') LIMIT 1",
-    ).get());
-    const v2CutoverDone = Boolean(db.prepare(
-      "SELECT 1 AS found FROM sqlite_master WHERE type='table' AND name='app_settings' LIMIT 1",
-    ).get()) && Boolean(db.prepare(
-      "SELECT 1 AS found FROM app_settings WHERE key='personal-assistant-v2-cutover' LIMIT 1",
-    ).get());
+    const shouldCutover = needsAssistantV2Cutover(db);
     const cutoverNow = new Date().toISOString();
-    if (!v2CutoverDone && hasLegacyBotTables) {
-      // 1. 先解除 project_tasks 对旧 Bot 的指派引用（保留普通项目任务本体）。
+    if (shouldCutover) {
       const hasProjectTasks = Boolean(db.prepare(
         "SELECT 1 AS found FROM sqlite_master WHERE type='table' AND name='project_tasks' LIMIT 1",
       ).get());
-      if (hasProjectTasks) {
-        db.prepare("UPDATE project_tasks SET assignee_kind='none', assignee_id=NULL WHERE assignee_kind='bot'").run();
-      }
-      // 2. 取消旧 Bot/定时计划关联的活跃执行与待投递 outbox 队列。
       const hasExecRuns = Boolean(db.prepare(
         "SELECT 1 AS found FROM sqlite_master WHERE type='table' AND name='execution_runs' LIMIT 1",
       ).get());
       const hasExecOutbox = Boolean(db.prepare(
         "SELECT 1 AS found FROM sqlite_master WHERE type='table' AND name='execution_outbox' LIMIT 1",
       ).get());
+      // 1. 取消旧 Bot/定时计划关联的活跃执行与全部未完成投递（含 dispatching），并精准释放受影响任务的 active_run_id。
       if (hasExecRuns) {
         const execCols = new Set(db.prepare('PRAGMA table_info(execution_runs)').all().map(c => String(c.name)));
         const legacyCond = [
@@ -946,6 +969,10 @@ export function migrate(db: DatabaseSync): void {
           execCols.has('schedule_id') ? 'schedule_id IS NOT NULL' : '',
         ].filter(Boolean).join(' OR ');
         if (legacyCond) {
+          const cancelledRunIds = (db.prepare(
+            `SELECT id FROM execution_runs
+             WHERE (${legacyCond}) AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')`,
+          ).all() as Array<{ id: string }>).map(row => row.id);
           db.prepare(
             `UPDATE execution_runs SET status='cancelled', reason='assistant_v2_reset', ended_at=?, updated_at=?
              WHERE (${legacyCond}) AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')`,
@@ -953,18 +980,34 @@ export function migrate(db: DatabaseSync): void {
           if (hasExecOutbox) {
             db.prepare(
               `UPDATE execution_outbox SET state='cancelled', last_error='assistant_v2_reset', updated_at=?
-               WHERE state IN ('pending','sending','retry_wait')
+               WHERE state IN ('pending','sending','dispatching','retry_wait')
                  AND run_id IN (SELECT id FROM execution_runs WHERE ${legacyCond})`,
             ).run(cutoverNow);
           }
+          if (hasProjectTasks && cancelledRunIds.length > 0) {
+            const placeholders = cancelledRunIds.map(() => '?').join(',');
+            db.prepare(
+              `UPDATE project_tasks SET
+                 active_run_id=NULL,
+                 status=CASE WHEN status IN ('queued','in_progress','waiting_approval','stopping_for_reassign') THEN 'todo' ELSE status END,
+                 revision=revision+1,
+                 updated_at=?
+               WHERE active_run_id IN (${placeholders})`,
+            ).run(cutoverNow, ...cancelledRunIds);
+          }
         }
       }
-      // 3. 清理旧圆桌关联会话（保留全部普通项目会话与自由编排数据）。
+      // 2. 解除 project_tasks 对旧 Bot 的指派引用（保留普通项目任务本体与无关待办/已结束记录）。
+      if (hasProjectTasks) {
+        db.prepare("UPDATE project_tasks SET assignee_kind='none', assignee_id=NULL WHERE assignee_kind='bot'").run();
+      }
+      // 3. 暂存旧圆桌专属会话 ID，待子表全部移除后再删除 sessions，避免触发 bot_roundtable_turns 外键约束错误（保持 foreign_keys=ON）。
       const hasBotSessions = Boolean(db.prepare(
         "SELECT 1 AS found FROM sqlite_master WHERE type='table' AND name='bot_sessions' LIMIT 1",
       ).get());
+      db.exec('DROP TABLE IF EXISTS temp._v2_roundtable_sessions');
       if (hasBotSessions) {
-        db.exec("DELETE FROM sessions WHERE id IN (SELECT session_id FROM bot_sessions WHERE kind='roundtable')");
+        db.exec("CREATE TEMP TABLE _v2_roundtable_sessions AS SELECT DISTINCT session_id FROM bot_sessions WHERE kind='roundtable'");
       }
       // 4. 若旧 execution_runs 带有对 bot_profiles/bot_schedules 的外键，无损重建去掉旧 FK 并增加 watch_id。
       if (hasExecRuns) {
@@ -1019,6 +1062,8 @@ export function migrate(db: DatabaseSync): void {
               dag_run_id TEXT,
               worktree_id TEXT,
               worktree_path TEXT,
+              worktree_branch TEXT,
+              worktree_base_tree TEXT,
               worktree_ephemeral INTEGER NOT NULL DEFAULT 0,
               base_sha TEXT,
               target_sha TEXT,
@@ -1042,7 +1087,7 @@ export function migrate(db: DatabaseSync): void {
               evidence_refs_json,notify_state,started_at,ended_at,created_at,updated_at
             )
             SELECT
-              id,task_id,NULL,scheduled_for,trigger,job_kind,idempotency_key,assignment_revision,
+              id,task_id,NULL,${colOr('scheduled_for', 'NULL')},trigger,job_kind,idempotency_key,assignment_revision,
               config_snapshot_json,workspace_id,session_id,turn_id,
               ${colOr('queue_item_id', 'NULL')},${colOr('stop_requested_at', 'NULL')},
               workflow_run_id,dag_run_id,worktree_id,worktree_path,worktree_ephemeral,base_sha,target_sha,
@@ -1080,26 +1125,21 @@ export function migrate(db: DatabaseSync): void {
           }
         }
       }
-      // 5. 按外键逆序彻底删除全部旧圆桌与多 Bot 表。
-      db.exec(`
-        DROP TABLE IF EXISTS bot_roundtable_artifacts;
-        DROP TABLE IF EXISTS bot_roundtable_turns;
-        DROP TABLE IF EXISTS bot_roundtable_rounds;
-        DROP TABLE IF EXISTS bot_roundtable_members;
-        DROP TABLE IF EXISTS bot_roundtables;
-        DROP TABLE IF EXISTS bot_consultations;
-        DROP TABLE IF EXISTS bot_usage_turns;
-        DROP TABLE IF EXISTS bot_memories;
-        DROP TABLE IF EXISTS bot_schedules;
-        DROP TABLE IF EXISTS bot_sessions;
-        DROP TABLE IF EXISTS bot_profiles;
-      `);
+      // 5. 按外键逆序彻底删除全部旧圆桌与多 Bot 表，随后清理已暂存的专属圆桌会话。
+      for (const table of LEGACY_ASSISTANT_TABLES) {
+        db.exec(`DROP TABLE IF EXISTS ${table}`);
+      }
+      if (hasBotSessions) {
+        db.exec('DELETE FROM sessions WHERE id IN (SELECT session_id FROM temp._v2_roundtable_sessions)');
+      }
+      db.exec('DROP TABLE IF EXISTS temp._v2_roundtable_sessions');
     }
     // 已有库若缺 watch_id 或新增列，先补齐再执行 schema 索引创建。
     if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_runs'").get()) {
       addMissingColumns(db, 'execution_runs', {
         watch_id: 'TEXT',
         queue_item_id: 'TEXT', stop_requested_at: 'TEXT',
+        worktree_branch: 'TEXT', worktree_base_tree: 'TEXT',
         schedule_target_ref: 'TEXT', schedule_cursor_generation: 'INTEGER NOT NULL DEFAULT 0',
       });
     }
@@ -1110,10 +1150,13 @@ export function migrate(db: DatabaseSync): void {
       });
     }
     db.exec(schema);
-    // 已有库若缺自动记忆整理调度列则按需补齐。
+    // 已有库若缺自动记忆整理调度列或草案指纹列则按需补齐。
     addMissingColumns(db, 'assistant_profile', {
       last_memory_upkeep_at: 'TEXT',
       next_memory_upkeep_at: 'TEXT',
+    });
+    addMissingColumns(db, 'assistant_action_drafts', {
+      request_fingerprint: 'TEXT',
     });
     db.exec(`CREATE INDEX IF NOT EXISTS execution_runs_queue_item ON execution_runs(queue_item_id) WHERE queue_item_id IS NOT NULL;`);
     db.prepare(`INSERT OR IGNORE INTO assistant_profile(

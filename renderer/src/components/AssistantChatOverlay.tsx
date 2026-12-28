@@ -73,12 +73,20 @@ export const AssistantChatHeader: React.FC<{
   const [engineOpen, setEngineOpen] = useState(false);
   const [draftAuthIds, setDraftAuthIds] = useState<string[]>([]);
   const [draftPermCap, setDraftPermCap] = useState<AssistantPermissionCap>("standard");
+  const [authSnapshot, setAuthSnapshot] = useState<{
+    revision: number;
+    authorizedWorkspaceIds: string[];
+    permissionCap: AssistantPermissionCap;
+  } | null>(null);
   const [targetHarnessId, setTargetHarnessId] = useState("creaone-native");
   const [targetModelValue, setTargetModelValue] = useState("");
   const [engineScope, setEngineScope] = useState<"topic" | "default">("topic");
   const [saving, setSaving] = useState(false);
   const refreshTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
+  const headerLoadSeqRef = useRef(0);
+  const headerSessionRef = useRef(sessionId);
+  headerSessionRef.current = sessionId;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -93,14 +101,17 @@ export const AssistantChatHeader: React.FC<{
   );
 
   const loadHeader = useCallback(async () => {
+    const seq = ++headerLoadSeqRef.current;
+    const reqSessionId = sessionId;
     try {
       const [p, ts] = await Promise.all([
         apiClient.assistantProfile(),
         apiClient.assistantTopics(),
       ]);
-      if (!mountedRef.current) return;
+      // P1-03：仅接受当前会话的最新请求结果，丢弃切换前迟到响应。
+      if (!mountedRef.current || seq !== headerLoadSeqRef.current || headerSessionRef.current !== reqSessionId) return;
       setProfile(p);
-      setTopic(ts.find((item) => item.sessionId === sessionId) ?? null);
+      setTopic(ts.find((item) => item.sessionId === reqSessionId) ?? null);
     } catch {
       // 顶栏状态刷新失败不打断对话主流程。
     }
@@ -109,6 +120,8 @@ export const AssistantChatHeader: React.FC<{
   useEffect(() => {
     setAuthOpen(false);
     setEngineOpen(false);
+    setAuthSnapshot(null);
+    setTopic(null);
     void loadHeader();
   }, [loadHeader]);
 
@@ -187,6 +200,12 @@ export const AssistantChatHeader: React.FC<{
     if (profile) {
       setDraftAuthIds(profile.authorizedWorkspaceIds);
       setDraftPermCap(profile.permissionCap);
+      // P1-09：冻结打开授权浮层时的 revision 与原始值，避免后台刷新后覆写并发修改。
+      setAuthSnapshot({
+        revision: profile.revision,
+        authorizedWorkspaceIds: profile.authorizedWorkspaceIds,
+        permissionCap: profile.permissionCap,
+      });
     }
     setEngineOpen(false);
     setAuthOpen((prev) => !prev);
@@ -220,15 +239,30 @@ export const AssistantChatHeader: React.FC<{
 
   const handleSaveAuth = async () => {
     if (!profile || saving) return;
+    const base = authSnapshot ?? {
+      revision: profile.revision,
+      authorizedWorkspaceIds: profile.authorizedWorkspaceIds,
+      permissionCap: profile.permissionCap,
+    };
+    const patch: {
+      expectedRevision: number;
+      authorizedWorkspaceIds?: string[];
+      permissionCap?: AssistantPermissionCap;
+    } = { expectedRevision: base.revision };
+    const authChanged = draftAuthIds.length !== base.authorizedWorkspaceIds.length
+      || draftAuthIds.some((id) => !base.authorizedWorkspaceIds.includes(id));
+    if (authChanged) patch.authorizedWorkspaceIds = draftAuthIds;
+    if (draftPermCap !== base.permissionCap) patch.permissionCap = draftPermCap;
+    if (!authChanged && draftPermCap === base.permissionCap) {
+      setAuthOpen(false);
+      return;
+    }
     setSaving(true);
     try {
-      const updated = await apiClient.updateAssistantProfile({
-        expectedRevision: profile.revision,
-        authorizedWorkspaceIds: draftAuthIds,
-        permissionCap: draftPermCap,
-      });
+      const updated = await apiClient.updateAssistantProfile(patch);
       if (!mountedRef.current) return;
       setProfile(updated);
+      setAuthSnapshot(null);
       setAuthOpen(false);
       pushToast("授权范围已更新");
     } catch (error) {
@@ -461,10 +495,14 @@ export const AssistantTopicInlineCards: React.FC<{ sessionId: string }> = ({ ses
   const [drafts, setDrafts] = useState<AssistantActionDraft[]>([]);
   const [watches, setWatches] = useState<AssistantWatch[]>([]);
   const [taskById, setTaskById] = useState<Record<string, ProjectTask>>({});
+  const [taskErrorById, setTaskErrorById] = useState<Record<string, boolean>>({});
   const [selectedWsByDraft, setSelectedWsByDraft] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
   const refreshTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
+  const cardsLoadSeqRef = useRef(0);
+  const cardsSessionRef = useRef(sessionId);
+  cardsSessionRef.current = sessionId;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -476,16 +514,19 @@ export const AssistantTopicInlineCards: React.FC<{ sessionId: string }> = ({ ses
   const workspaceMap = useMemo(() => new Map(workspaces.map((w) => [w.id, w.name])), [workspaces]);
 
   const loadCards = useCallback(async () => {
+    const seq = ++cardsLoadSeqRef.current;
+    const reqSessionId = sessionId;
     try {
       const [p, ds, ws] = await Promise.all([
         apiClient.assistantProfile(),
-        apiClient.assistantDrafts(sessionId),
+        apiClient.assistantDrafts(reqSessionId),
         apiClient.assistantWatches(),
       ]);
-      if (!mountedRef.current) return;
+      // P1-03：仅接收当前会话最新请求序号的响应，丢弃切换前的迟到结果。
+      if (!mountedRef.current || seq !== cardsLoadSeqRef.current || cardsSessionRef.current !== reqSessionId) return;
       setProfile(p);
       setDrafts(ds);
-      setWatches(ws.filter((w) => w.originTopicId === sessionId));
+      setWatches(ws.filter((w) => w.originTopicId === reqSessionId));
 
       const taskIds = [...new Set(
         ds
@@ -494,14 +535,19 @@ export const AssistantTopicInlineCards: React.FC<{ sessionId: string }> = ({ ses
       )].slice(0, 6);
       if (taskIds.length > 0) {
         const fetched = await Promise.allSettled(taskIds.map((id) => apiClient.projectTask(id)));
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || seq !== cardsLoadSeqRef.current || cardsSessionRef.current !== reqSessionId) return;
         const nextMap: Record<string, ProjectTask> = {};
-        for (const item of fetched) {
+        const nextErrors: Record<string, boolean> = {};
+        fetched.forEach((item, index) => {
+          const id = taskIds[index];
           if (item.status === "fulfilled" && item.value) nextMap[item.value.id] = item.value;
-        }
+          else nextErrors[id] = true;
+        });
         setTaskById(nextMap);
+        setTaskErrorById(nextErrors);
       } else {
         setTaskById({});
+        setTaskErrorById({});
       }
     } catch {
       // 内联卡片读取失败不影响聊天主输入。
@@ -509,6 +555,11 @@ export const AssistantTopicInlineCards: React.FC<{ sessionId: string }> = ({ ses
   }, [sessionId]);
 
   useEffect(() => {
+    // 切换话题时立即清空旧卡片状态，防止误操作上一话题的草案。
+    setDrafts([]);
+    setWatches([]);
+    setTaskById({});
+    setTaskErrorById({});
     setSelectedWsByDraft({});
     void loadCards();
   }, [loadCards]);
@@ -553,6 +604,10 @@ export const AssistantTopicInlineCards: React.FC<{ sessionId: string }> = ({ ses
     const chosenWs = (selectedWsByDraft[draft.id] ?? draft.workspaceId ?? "").trim();
     if (draft.draftKind === "project_task" && !chosenWs) {
       pushToast("请先显式选定目标项目（系统不会默认选第一个已授权项目）", "error");
+      return;
+    }
+    if (chosenWs && profile && !profile.authorizedWorkspaceIds.includes(chosenWs)) {
+      pushToast("所选项目已不在当前授权列表中，请重新选择", "error");
       return;
     }
     setBusyId(draft.id);
@@ -697,13 +752,15 @@ export const AssistantTopicInlineCards: React.FC<{ sessionId: string }> = ({ ses
 
       {recentTaskDrafts.map((draft) => {
         const task = draft.resultEntityId ? taskById[draft.resultEntityId] : undefined;
-        const status = task?.status ?? "queued";
+        const taskLoadFailed = Boolean(draft.resultEntityId && taskErrorById[draft.resultEntityId]);
+        const status = task?.status ?? (taskLoadFailed ? "unknown" : "queued");
+        const statusLabel = status === "unknown" ? "状态未知" : (taskStatusText[status] ?? status);
         const canCancel = Boolean(task && ACTIVE_TASK_STATUSES.has(status));
         const hasExecSession = Boolean(task?.linkedSessionId && task.linkedSessionId !== sessionId);
         return (
           <article key={`result-${draft.id}`} className="pa-action-card is-result">
             <div className="pa-action-card-head">
-              <span className="pa-card-badge is-result">{taskStatusText[status] ?? status}</span>
+              <span className="pa-card-badge is-result">{statusLabel}</span>
               <strong>{task?.title ?? draft.title}</strong>
               {(task?.workspaceName || draft.workspaceId) && (
                 <span className="pa-card-meta">
@@ -754,15 +811,23 @@ export const AssistantTopicInlineCards: React.FC<{ sessionId: string }> = ({ ses
         );
       })}
 
-      {recentWatches.map((watch) => (
+      {recentWatches.map((watch) => {
+        const lastFail = watch.lastResult && watch.lastResult.status === "failed"
+          ? String(watch.lastResult.error ?? watch.lastResult.summary ?? "")
+          : "";
+        return (
         <article key={`watch-${watch.id}`} className="pa-action-card is-watch">
           <div className="pa-action-card-head">
             <Clock3 size={13} aria-hidden="true" />
             <strong>{watch.title}</strong>
             <span className="pa-card-meta">
-              {watch.enabled ? "运行中" : "已暂停"} · {watch.notifyPolicy === "always" ? "每次通知" : "异常通知"}
+              {watch.enabled ? "运行中" : "已暂停"} · {watch.notifyPolicy === "always" ? "每次通知" : "异常通知"} · 停止：{watch.stopPolicy}
+              {watch.nextDueAt ? ` · 下次：${watch.nextDueAt.slice(0, 16).replace("T", " ")}` : ""}
             </span>
           </div>
+          {lastFail && (
+            <p className="pa-action-card-desc">最近失败：{lastFail}</p>
+          )}
           <div className="pa-action-card-actions">
             <button
               type="button"
@@ -784,7 +849,8 @@ export const AssistantTopicInlineCards: React.FC<{ sessionId: string }> = ({ ses
             </button>
           </div>
         </article>
-      ))}
+        );
+      })}
     </section>
   );
 };
