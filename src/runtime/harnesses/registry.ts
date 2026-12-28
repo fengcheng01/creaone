@@ -136,7 +136,14 @@ export class HarnessRegistry {
     return this.adapters.has(id);
   }
 
+  isInstalling(id: HarnessId) {
+    return this.installing.has(id);
+  }
+
   async withInstallation<T>(id: HarnessId, work: () => Promise<T>): Promise<T> {
+    if (this.installing.has(id)) {
+      throw new ApiError(40901, '该引擎正在安装或升级中，请等待当前操作完成');
+    }
     this.get(id);
     this.installing.add(id);
     try {

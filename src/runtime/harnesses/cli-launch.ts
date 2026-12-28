@@ -123,6 +123,14 @@ export function classifyCliLaunchFailure(
   const detail = conciseDetail(text);
   const code = errorCode(input.error);
   if (!input.timedOut && input.exitCode === 0 && !input.signal && !input.error) return null;
+  if (/claude native binary not installed|claude code's install script didn't run/iu.test(text)) {
+    return {
+      kind: 'environment',
+      detail: 'Claude Code 原生二进制未就绪（postinstall 未完成），请按原渠道完成安装脚本或升级修复',
+      exitCode: input.exitCode,
+      signal: input.signal,
+    };
+  }
   if (securityPattern.test(text)) {
     return { kind: 'security', detail, exitCode: input.exitCode, signal: input.signal };
   }

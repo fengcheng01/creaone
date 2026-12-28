@@ -7,6 +7,7 @@ import { ApiError } from '../../shared/errors.ts';
 import type { DatabaseWriter } from '../../storage/database-writer.ts';
 import type { Store, StoredAcpHarness } from '../../storage/db.ts';
 import type { ExternalSessions } from '../external-sessions.ts';
+import type { RuntimeDiagnosticsStore } from '../runtime-diagnostics.ts';
 import { ACP_HARNESS_PRESETS } from '../harnesses/acp-adapter.ts';
 import type { AcpAdapter } from '../harnesses/acp-adapter.ts';
 import { installHarness } from '../harnesses/install.ts';
@@ -52,6 +53,7 @@ export interface HarnessesRouteContext {
   shutdownSignal: AbortSignal;
   acpAdapter: (stored: StoredAcpHarness) => AcpAdapter;
   isHarnessActive: (harnessId: string) => boolean;
+  diagnostics?: RuntimeDiagnosticsStore;
 }
 
 /** 处理外部会话导入/预览与多引擎（含自定义 ACP）配置、探测、安装与升级路由。 */
@@ -132,13 +134,15 @@ export async function handleHarnessesRoutes(ctx: HarnessesRouteContext): Promise
     if (count === 3 && id && (action === 'install' || action === 'upgrade') && method === 'POST') {
       await readBody(req, emptyBodySchema);
       if (!registry.has(id)) throw new ApiError(40401, '引擎不存在');
-      if (isHarnessActive(id) || orchestrator.usesHarness(id) || pipeline.usesHarness(id) || dag?.usesHarness(id)) {
+      if (registry.isInstalling(id) || isHarnessActive(id) || orchestrator.usesHarness(id) || pipeline.usesHarness(id) || dag?.usesHarness(id)) {
         throw new ApiError(40301, '该引擎正在执行任务或安装更新，请稍后再试');
       }
       await registry.withInstallation(id, async () => {
         if (action === 'upgrade') {
           const current = await registry.version(id);
-          const upgraded = await upgradeHarness(current, shutdownSignal, () => registry.probe(id, true));
+          const upgraded = await upgradeHarness(current, shutdownSignal, () => registry.probe(id, true), {
+            onDiagnostic: record => ctx.diagnostics?.recordHarnessUpdate(record),
+          });
           // 只有实际启动与目标版本都验证通过后才更新自动入口。Homebrew 等版本目录渠道
           // 保存稳定链接；缺少稳定链接时清掉旧版本钉死路径，交回自动渠道解析。
           // 手动路径优先级更高，不改写它；升级失败会在落盘前抛出，原入口和用户配置保持不变。

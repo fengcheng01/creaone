@@ -10,6 +10,7 @@ import {
 import type { HarnessInstallResult } from '../../shared/contract.ts';
 import { ApiError } from '../../shared/errors.ts';
 import { cliVersion } from './cli-version.ts';
+import { runOfficialClaudePostinstall, verifyExecutableBinary } from './install-channel.ts';
 
 type InstallSpec = { packages: string[]; bin: string; label: string; ignoreScripts?: boolean };
 
@@ -185,9 +186,26 @@ export async function installHarness(
       commandOutput(prefixResult.stdout, prefixResult.stderr, '空输出'));
   }
   rememberAgentNpmPrefix(prefix);
+  // Claude Code 官方 npm 安装在 --ignore-scripts 后仍需安全执行其官方 install.cjs 以就绪原生二进制。
+  if (id === 'claude-code') {
+    const modulesBase = process.platform === 'win32' ? win32.join(prefix, 'node_modules') : posix.join(prefix, 'lib', 'node_modules');
+    const pkgDir = process.platform === 'win32'
+      ? win32.join(modulesBase, '@anthropic-ai', 'claude-code')
+      : posix.join(modulesBase, '@anthropic-ai', 'claude-code');
+    const postinstall = await runOfficialClaudePostinstall(pkgDir, signal);
+    if (postinstall.reason) {
+      throw new ApiError(50001, `Claude Code 原生二进制准备失败：${postinstall.reason}`);
+    }
+  }
   const candidates = npmGlobalExecutableCandidates(prefix, spec.bin);
   const executablePath = candidates.map(candidate => resolveCliExecutable(spec.bin, candidate)).find(Boolean) ?? null;
   if (!executablePath) return { installed: false, command, output: output.slice(-2000), executablePath };
+  if (id === 'claude-code') {
+    const check = verifyExecutableBinary(executablePath, { packageName: spec.packages[0] });
+    if (!check.valid) {
+      throw new ApiError(50001, `Claude Code 安装校验失败：${check.reason || '二进制不可用'}`);
+    }
+  }
   if (id === 'mimo-code') {
     await validateMimoFirstRun(executablePath, signal, options.mimoFirstRunTimeoutMs ?? MIMO_FIRST_RUN_TIMEOUT_MS);
   }
