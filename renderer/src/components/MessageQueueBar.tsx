@@ -2,9 +2,10 @@ import { useState } from "react";
 import { ArrowDown, ArrowUp, ChevronDown, ChevronUp, ListOrdered, Pause, Pencil, Play, X } from "lucide-react";
 import type { Input, MessageQueue } from "../types/contract";
 import {
-  queueItemAttachmentCount,
+  canQueueItemSupplementTurn,
   queueItemEditText,
   queueItemMeta,
+  queueItemSourceBadge,
   queueItemTitle,
   queueMessageInstruction,
 } from "../utils/messageQueue";
@@ -19,9 +20,11 @@ type Props = {
   /** 主 Agent 已结束而后台子 Agent 仍在运行：服务端暂不推进队列，这里如实说明原因。 */
   waiting?: string;
   edit: (sid: string, change: Input<"queueEdit">) => Promise<boolean>;
+  /** 队列项绑定项目任务时提供跳转任务卡的入口。 */
+  onOpenTask?: (taskId: string) => void;
 };
 
-export function MessageQueueBar({ queue, pending, turnId, priorityPending = false, waiting, edit }: Props) {
+export function MessageQueueBar({ queue, pending, turnId, priorityPending = false, waiting, edit, onOpenTask }: Props) {
   const [expanded, setExpanded] = useState(false);
   const [editing, setEditing] = useState<{ id: string; content: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -63,9 +66,15 @@ export function MessageQueueBar({ queue, pending, turnId, priorityPending = fals
         {items.map((item, index) => {
           const { id } = item;
           const workflow = item.kind === "workflow";
-          const input = item.kind === "message" ? item.input : undefined;
           const targetTurnId = item.kind === "message" ? item.targetTurnId : undefined;
-          const count = queueItemAttachmentCount(item);
+          const sourceBadge = queueItemSourceBadge(item);
+          const taskId = item.kind === "message" ? item.executionSource?.taskId : undefined;
+          const canSupplement = canQueueItemSupplementTurn(item, {
+            turnId,
+            hasInstruction: Boolean(instruction),
+            paused,
+            pending,
+          });
           return (
             <li key={id}>
               <span>{index + 1}</span>
@@ -86,6 +95,7 @@ export function MessageQueueBar({ queue, pending, turnId, priorityPending = fals
                   <div className="queue-content">
                     <p title={queueItemTitle(item)}>
                       {workflow && <span className="queue-kind">编排</span>}
+                      {sourceBadge && <span className="queue-kind">{sourceBadge}</span>}
                       {queueItemTitle(item)}
                     </p>
                     <small>{queueItemMeta(item, paused)}</small>
@@ -93,8 +103,10 @@ export function MessageQueueBar({ queue, pending, turnId, priorityPending = fals
                   {!workflow && targetTurnId ? (
                     <button type="button" className="queue-switch" disabled={busy || !!draft}
                       onClick={() => void change({ op: "requeue", id, revision })}>转为排队</button>
-                  ) : !workflow && input && turnId && !instruction && !paused && !pending && !count && !input.skillIds?.length &&
-                    (!input.harnessId || input.harnessId === "creaone-native") && (
+                  ) : taskId && onOpenTask ? (
+                    <button type="button" className="queue-switch" disabled={busy || !!draft}
+                      onClick={() => onOpenTask(taskId)}>查看任务卡</button>
+                  ) : canSupplement && turnId && (
                     <button type="button" className="queue-switch" disabled={busy || !!draft}
                       title="在下次工具返回后补充给当前模型。若本轮结束，将暂停队列等待确认"
                       onClick={() => void change({ op: "supplement", id, revision, turnId })}>用于本轮</button>

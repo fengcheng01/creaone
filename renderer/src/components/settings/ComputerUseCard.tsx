@@ -27,6 +27,7 @@ export const ComputerUseCard: React.FC = () => {
   const [diagnostics, setDiagnostics] = useState<ComputerUseDiagnostics | null>(null);
   const [visionCheckReport, setVisionCheckReport] = useState<VisionCheckReport | null>(null);
   const [busy, setBusy] = useState<Busy>("load");
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState("");
   const [probeChecking, setProbeChecking] = useState(false);
   const [probeFailed, setProbeFailed] = useState(false);
@@ -38,19 +39,40 @@ export const ComputerUseCard: React.FC = () => {
   // 记录用户是否刚从本卡片跳转到某一项系统设置，返回窗口时按需安全重启 helper 重测。
   const pendingSystemReturnRef = useRef<DesktopPermissionKey | null>(null);
   const lastAutoRefreshRef = useRef(0);
+  const loadRequestRef = useRef(0);
+  const mountedRef = useRef(true);
   const viewRef = useRef<ComputerUseView | null>(null);
   viewRef.current = view;
+  const loadErrorRef = useRef<string | null>(null);
+  loadErrorRef.current = loadError;
+  const loadingRef = useRef(false);
+  loadingRef.current = busy === "load";
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (isInitialOrRetry = false) => {
+    const requestId = ++loadRequestRef.current;
+    if (isInitialOrRetry || !viewRef.current) {
+      setBusy("load");
+      setLoadError(null);
+    }
     try {
       const loaded = await apiClient.getComputerUse();
+      if (!mountedRef.current || requestId !== loadRequestRef.current) return null;
       setView(loaded);
+      setLoadError(null);
       return loaded;
     } catch (error) {
-      setActionError(error instanceof Error && error.message ? error.message : "读取电脑操作设置失败");
+      if (!mountedRef.current || requestId !== loadRequestRef.current) return null;
+      const message = error instanceof Error && error.message ? error.message : "读取电脑操作设置失败";
+      if (!viewRef.current) {
+        setLoadError(message);
+      } else {
+        setActionError(message);
+      }
       return null;
     } finally {
-      setBusy(current => current === "load" ? null : current);
+      if (mountedRef.current && requestId === loadRequestRef.current) {
+        setBusy(current => current === "load" ? null : current);
+      }
     }
   }, []);
 
@@ -105,29 +127,41 @@ export const ComputerUseCard: React.FC = () => {
 
   // 首次进入设置页（以及应用升级重启后首次进入）立即重测真实系统权限。
   useEffect(() => {
+    mountedRef.current = true;
     let cancelled = false;
     void (async () => {
-      const loaded = await refresh();
+      const loaded = await refresh(true);
       if (!cancelled && loaded?.config.enabled && loaded.host?.available) {
         void refreshPermissions(false, true);
       }
     })();
     // 视觉模型从全局辅助模型的候选里选择，沿用同一套连接与校验。
     apiClient.getUtilityModelState().then(state => {
-      if (!cancelled) setCandidates(state.candidates);
+      if (!cancelled && mountedRef.current) setCandidates(state.candidates);
     }, () => {
-      if (!cancelled) setCandidates([]);
+      if (!cancelled && mountedRef.current) setCandidates([]);
     });
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      mountedRef.current = false;
+    };
   }, [refresh, refreshPermissions]);
 
-  // 返回 CreaOne 或设置窗口重新获得焦点时，自动刷新实际系统权限状态（带节流）。
+  // 返回 CreaOne 或设置窗口重新获得焦点时，自动刷新实际系统权限状态（带节流）；
+  // 首次读取失败且当前无配置时，返回窗口可安全重试只读 getComputerUse。
   useEffect(() => {
     const onResume = () => {
       const current = viewRef.current;
-      if (!current?.config.enabled || !current.host?.available) return;
       const now = Date.now();
       if (now - lastAutoRefreshRef.current < 1200) return;
+      if (!current) {
+        if (loadErrorRef.current && !loadingRef.current) {
+          lastAutoRefreshRef.current = now;
+          void refresh(true);
+        }
+        return;
+      }
+      if (!current.config.enabled || !current.host?.available) return;
       lastAutoRefreshRef.current = now;
       const pendingPane = pendingSystemReturnRef.current;
       const pendingGranted = pendingPane ? current.host.permissions[pendingPane] === true : false;
@@ -156,7 +190,7 @@ export const ComputerUseCard: React.FC = () => {
       document.removeEventListener("visibilitychange", onVisibility);
       unsubscribeWindow?.();
     };
-  }, [refreshPermissions]);
+  }, [refresh, refreshPermissions]);
 
   const run = async (kind: Busy, action: () => Promise<void>, fallback: string) => {
     if (busy) return;
@@ -280,10 +314,13 @@ export const ComputerUseCard: React.FC = () => {
           {state && (
             <span className={`idea-state idea-state-${state.tone}`} role="status">{state.label}</span>
           )}
+          {!view && loadError && (
+            <span className="idea-state idea-state-warn" role="status">状态未知</span>
+          )}
         </div>
         <Switch
           checked={enabled}
-          label={enabled ? "关闭电脑操作" : "开启电脑操作"}
+          label={!view ? "电脑操作状态未知" : enabled ? "关闭电脑操作" : "开启电脑操作"}
           disabled={visual}
           onClick={() => void patch({ enabled: !enabled })}
         />
@@ -294,6 +331,24 @@ export const ComputerUseCard: React.FC = () => {
         完整访问模式不会自动放行未授权的真实窗口。
       </p>
 
+      {!view && loadError && (
+        <div className="mcp-inline-error computer-use-load-error" role="alert">
+          <span>暂时无法读取设置。当前配置未变更。（{loadError}）</span>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            disabled={busy === "load"}
+            onClick={() => void refresh(true).then(loaded => {
+              if (loaded?.config.enabled && loaded.host?.available) {
+                void refreshPermissions(false, true);
+              }
+            })}
+          >
+            <RefreshCw size={12} className={busy === "load" ? "idea-spin" : ""} aria-hidden="true" />
+            {busy === "load" ? "正在读取…" : "重新读取"}
+          </button>
+        </div>
+      )}
       {actionError && (
         <div className="mcp-inline-error" role="alert">
           <span>{actionError}</span>

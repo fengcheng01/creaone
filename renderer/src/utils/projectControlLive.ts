@@ -21,9 +21,66 @@ export type ProjectTaskPage<T> = {
   nextBefore?: string;
 };
 
+export type TaskDetailSlot = {
+  status: "loading" | "ready" | "error";
+  task: ProjectTask | null;
+  error?: string;
+};
+
+/** 仅当当前选中 ID 与已就绪详情 ID 严格一致时，才开放写操作按钮。 */
+export function isTaskDetailActionable(
+  selectedId: string | null,
+  slot: TaskDetailSlot | undefined,
+): slot is { status: "ready"; task: ProjectTask } {
+  return Boolean(
+    selectedId !== null
+    && slot
+    && slot.status === "ready"
+    && slot.task
+    && slot.task.id === selectedId,
+  );
+}
+
+export type BotSectionState<T> = {
+  data: T;
+  loading: boolean;
+  error: string;
+};
+
+export type BotDetailBucket = {
+  schedules: BotSectionState<BotSchedule[]>;
+  memories: BotSectionState<import("../types/contract").BotMemory[]>;
+  suggestions: BotSectionState<import("../types/contract").BotMemorySuggestion[]>;
+  runs: BotSectionState<import("../types/contract").ExecutionRun[]>;
+  usage: BotSectionState<import("../types/contract").BotUsageSummary | null>;
+};
+
+export function createEmptyBotDetailBucket(): BotDetailBucket {
+  return {
+    schedules: { data: [], loading: false, error: "" },
+    memories: { data: [], loading: false, error: "" },
+    suggestions: { data: [], loading: false, error: "" },
+    runs: { data: [], loading: false, error: "" },
+    usage: { data: null, loading: false, error: "" },
+  };
+}
+
+/** 按 Bot ID 单独更新详情分区，确保迟到回执与失败只影响对应 Bot，绝不串到新页面。 */
+export function updateBotDetailBucket(
+  buckets: Record<string, BotDetailBucket>,
+  botId: string,
+  updater: (current: BotDetailBucket) => BotDetailBucket,
+): Record<string, BotDetailBucket> {
+  const current = buckets[botId] ?? createEmptyBotDetailBucket();
+  const next = updater(current);
+  if (next === current) return buckets;
+  return { ...buckets, [botId]: next };
+}
+
 /**
  * 实时刷新已加载多页任务时使用同一筛选条件重走游标：
- * 从最新首页开始补到原有的已加载条数，既保留第 2、3 页，也让已归档或状态变化的任务自然退出。
+ * - 总数固定沿用首屏返回的 total，避免后续页或游标影响导致缩水；
+ * - 若游标重复或某页没有新增唯一项，立即终止并清除 nextBefore，防止死循环。
  */
 export async function collectProjectTaskPages<T extends { id: string }>(
   fetchPage: (before?: string) => Promise<ProjectTaskPage<T>>,
@@ -34,21 +91,30 @@ export async function collectProjectTaskPages<T extends { id: string }>(
   const seen = new Set<string>();
   const cursors = new Set<string>();
   const append = (page: ProjectTaskPage<T>) => {
+    let added = 0;
     for (const item of page.items) {
       if (seen.has(item.id)) continue;
       seen.add(item.id);
       collected.push(item);
+      added += 1;
     }
+    return added;
   };
   append(first);
   const target = Math.max(minimumCount, first.items.length);
   let current = first;
-  while (collected.length < target && current.nextBefore && !cursors.has(current.nextBefore)) {
-    cursors.add(current.nextBefore);
-    current = await fetchPage(current.nextBefore);
-    append(current);
+  let nextBefore = first.nextBefore;
+  while (collected.length < target && nextBefore && !cursors.has(nextBefore)) {
+    cursors.add(nextBefore);
+    current = await fetchPage(nextBefore);
+    const added = append(current);
+    if (added === 0) {
+      nextBefore = undefined;
+      break;
+    }
+    nextBefore = current.nextBefore && !cursors.has(current.nextBefore) ? current.nextBefore : undefined;
   }
-  return { items: collected, total: current.total, nextBefore: current.nextBefore };
+  return { items: collected, total: first.total, nextBefore };
 }
 
 /** 列表刷新后确定 Bot 选中项：优先保留仍存在的旧选中，归档项被移除时回退到首项或空。 */

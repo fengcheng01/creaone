@@ -6,18 +6,19 @@ import { useOpenSession } from "../hooks/useOpenSession";
 import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
 import type {
-  BotConsultation, BotMemory, BotMemorySuggestion, BotProfile, BotSchedule, BotUsageSummary,
+  BotConsultation, BotMemory, BotMemorySuggestion, BotProfile, BotSchedule,
   CreateBotInput, ExecutionRun, MemoryBudgetSnapshot, ScheduleRule, UpdateBotInput,
 } from "../types/contract";
-import { nextScheduleDuePreview } from "../utils/schedulePreview";
+import { resolveScheduleNextDuePreview } from "../utils/schedulePreview";
 import { chooseOption, confirmAction } from "../utils/appDialog";
 import "../styles/project-control.css";
 import "../styles/bot-roundtable.css";
 import { clearBotFocus, peekBotFocus, peekBotFocusTab, type BotFocusTab } from "../utils/botFocus";
 import { BotRoundtableView } from "./BotRoundtableView";
 import {
-  PROJECT_CONTROL_LIVE_DEBOUNCE_MS, createLiveOpenHandler, isCurrentLiveResponse, memoryBudgetPercent,
-  resolveBotSelection, scheduleCatchUpPolicy, scheduleCursorSensitiveChange,
+  PROJECT_CONTROL_LIVE_DEBOUNCE_MS, createEmptyBotDetailBucket, createLiveOpenHandler, isCurrentLiveResponse,
+  memoryBudgetPercent, resolveBotSelection, scheduleCatchUpPolicy, scheduleCursorSensitiveChange,
+  updateBotDetailBucket, type BotDetailBucket,
 } from "../utils/projectControlLive";
 
 const jobKindLabel: Record<string, string> = {
@@ -404,6 +405,10 @@ function ScheduleEditor({ bot, schedule, onClose, onSaved }: {
   const [everyMinutes, setEveryMinutes] = useState(
     initialRule?.scheduleType === "interval" ? initialRule.everyMinutes : 60,
   );
+  // R09：保留既有间隔计划的 startAt 锚点，避免编辑文案时丢弃起始时刻。
+  const [intervalStartAt] = useState<string | undefined>(
+    initialRule?.scheduleType === "interval" ? initialRule.startAt : undefined,
+  );
   const [weekdays, setWeekdays] = useState<number[]>(
     initialRule?.scheduleType === "weekly" ? initialRule.weekdays : [1, 2, 3, 4, 5],
   );
@@ -435,17 +440,30 @@ function ScheduleEditor({ bot, schedule, onClose, onSaved }: {
       : scheduleType === "once"
         ? { scheduleType: "once", runAt }
         : scheduleType === "interval"
-          ? { scheduleType: "interval", everyMinutes }
+          ? { scheduleType: "interval", everyMinutes, ...(intervalStartAt ? { startAt: intervalStartAt } : {}) }
           : { scheduleType, time };
-  const nextRunPreview = (() => {
-    if (!previewRule) return runAtInvalid ? "请填写有效的 ISO 日期时间" : intervalInvalid
-      ? "间隔必须为正整数分钟" : "请至少选择一个运行日";
+  const previewMeta = (() => {
+    if (!previewRule) {
+      return {
+        text: runAtInvalid ? "请填写有效的 ISO 日期时间" : intervalInvalid
+          ? "间隔必须为正整数分钟" : "请至少选择一个运行日",
+        preserved: false,
+      };
+    }
     try {
-      return timeLabel(nextScheduleDuePreview(previewRule, timezone.trim() || "Asia/Shanghai", new Date()));
+      const resolved = resolveScheduleNextDuePreview(
+        schedule,
+        previewRule,
+        timezone.trim() || "Asia/Shanghai",
+        enabled,
+        new Date(),
+      );
+      return { text: timeLabel(resolved.nextDueAt), preserved: resolved.preserved };
     } catch {
-      return "时区或时间无效，无法计算";
+      return { text: "时区或时间无效，无法计算", preserved: false };
     }
   })();
+  const nextRunPreview = previewMeta.text;
 
   useEffect(() => {
     if (deliveryMode !== "origin_chat") return;
@@ -495,7 +513,7 @@ function ScheduleEditor({ bot, schedule, onClose, onSaved }: {
         : scheduleType === "once"
           ? { scheduleType: "once", runAt }
           : scheduleType === "interval"
-            ? { scheduleType: "interval", everyMinutes }
+            ? { scheduleType: "interval", everyMinutes, ...(intervalStartAt ? { startAt: intervalStartAt } : {}) }
             : { scheduleType, time };
       const input = {
         jobKind: jobKind as BotSchedule["jobKind"], enabled, prompt: prompt.trim(),
@@ -667,7 +685,10 @@ function ScheduleEditor({ bot, schedule, onClose, onSaved }: {
           <label><input type="checkbox" checked={enabled} onChange={event => setEnabled(event.target.checked)} />{schedule ? "保存后立即开启" : "创建后立即开启"}</label>
           <label><input type="checkbox" checked={fetchBeforeRun} onChange={event => setFetchBeforeRun(event.target.checked)} />运行前自动 fetch（无交互、超时保护）</label>
         </div>
-        <p className="pc-hint" role="status">下次运行预览：<strong>{nextRunPreview}</strong>{enabled ? "" : "（保持暂停）"}</p>
+        <p className="pc-hint" role="status">
+          下次运行预览：<strong>{nextRunPreview}</strong>
+          {!enabled ? "（保持暂停）" : previewMeta.preserved ? "（未修改调度规则，原定运行时间保持不变）" : ""}
+        </p>
         {targetMissing && <p className="pc-hint pc-hint-error">增量代码审查必须填写目标分支 / ref。</p>}
         {weekdaysMissing && <p className="pc-hint pc-hint-error">每周计划至少选择一个运行日。</p>}
         {runAtInvalid && <p className="pc-hint pc-hint-error">一次性计划必须填写带时区的有效 ISO 日期时间。</p>}
@@ -954,12 +975,19 @@ export function BotsPage() {
     (session.botSessionKind === "home" || session.botSessionKind === "extra"))
     .sort((a, b) => Number(b.botSessionKind === "home") - Number(a.botSessionKind === "home")
       || b.updatedAt.localeCompare(a.updatedAt)), [sessions, selectedId]);
-  const [schedules, setSchedules] = useState<BotSchedule[]>([]);
-  const [memories, setMemories] = useState<BotMemory[]>([]);
-  const [memorySuggestions, setMemorySuggestions] = useState<BotMemorySuggestion[]>([]);
-  const [runs, setRuns] = useState<ExecutionRun[]>([]);
-  const [memoryBudget, setMemoryBudget] = useState<MemoryBudgetSnapshot | null>(null);
-  const [usage, setUsage] = useState<BotUsageSummary | null>(null);
+  // R08：按 Bot ID 独立保存所有详情分区与错误状态，防止切换后上一位的用量或运行记录串页。
+  const [detailByBotId, setDetailByBotId] = useState<Record<string, BotDetailBucket>>({});
+  const [memoryBudgetByBotId, setMemoryBudgetByBotId] = useState<Record<string, MemoryBudgetSnapshot | null>>({});
+  const currentBucket = useMemo(
+    () => (selectedId ? detailByBotId[selectedId] ?? createEmptyBotDetailBucket() : createEmptyBotDetailBucket()),
+    [detailByBotId, selectedId],
+  );
+  const schedules = currentBucket.schedules.data;
+  const memories = currentBucket.memories.data;
+  const memorySuggestions = currentBucket.suggestions.data;
+  const runs = currentBucket.runs.data;
+  const usage = currentBucket.usage.data;
+  const memoryBudget = selectedId ? memoryBudgetByBotId[selectedId] ?? null : null;
   const [loading, setLoading] = useState(false);
   const [editing, setEditing] = useState<BotProfile | "new" | null>(null);
   const [scheduleOpen, setScheduleOpen] = useState(false);
@@ -1024,38 +1052,70 @@ export function BotsPage() {
 
   const selected = useMemo(() => bots.find(bot => bot.id === selectedId) ?? null, [bots, selectedId]);
 
+  const loadUsageSection = useCallback(async (botId: string) => {
+    setDetailByBotId(prev => updateBotDetailBucket(prev, botId, cur => ({
+      ...cur,
+      usage: { ...cur.usage, loading: true, error: "" },
+    })));
+    try {
+      const nextUsage = await apiClient.botUsage(botId);
+      setDetailByBotId(prev => updateBotDetailBucket(prev, botId, cur => ({
+        ...cur,
+        usage: { data: nextUsage, loading: false, error: "" },
+      })));
+    } catch (error) {
+      const message = error instanceof Error && error.message ? error.message : "读取今日用量失败";
+      setDetailByBotId(prev => updateBotDetailBucket(prev, botId, cur => ({
+        ...cur,
+        usage: { data: null, loading: false, error: message },
+      })));
+    }
+  }, []);
+
   const loadDetail = useCallback(async (botId: string) => {
     const request = ++detailRequestRef.current;
-    try {
-      const [nextSchedules, nextMemories, nextSuggestions, nextRuns, nextUsage] = await Promise.all([
-        apiClient.botSchedules(botId),
-        apiClient.botMemories(botId, undefined, true),
-        apiClient.botMemorySuggestions(botId),
-        apiClient.executionRuns({ botId, limit: 20 }),
-        apiClient.botUsage(botId),
-      ]);
-      // 切换 Bot 或已有更新请求时，迟到的旧详情不得覆盖当前选中项。
-      if (!isCurrentLiveResponse(botId, selectedIdRef.current, request, detailRequestRef.current)) return;
-      setSchedules(nextSchedules);
-      setMemories(nextMemories);
-      setMemorySuggestions(nextSuggestions);
-      setRuns(nextRuns.items);
-      setUsage(nextUsage);
-    } catch (error) {
-      if (!isCurrentLiveResponse(botId, selectedIdRef.current, request, detailRequestRef.current)) return;
-      pushToast(error instanceof Error ? error.message : "读取 Bot 详情失败", "error");
-    }
-  }, [pushToast]);
+    setDetailByBotId(prev => updateBotDetailBucket(prev, botId, cur => ({
+      schedules: { ...cur.schedules, loading: true, error: "" },
+      memories: { ...cur.memories, loading: true, error: "" },
+      suggestions: { ...cur.suggestions, loading: true, error: "" },
+      runs: { ...cur.runs, loading: true, error: "" },
+      usage: { ...cur.usage, loading: true, error: "" },
+    })));
+    const [schedulesRes, memoriesRes, suggestionsRes, runsRes, usageRes] = await Promise.allSettled([
+      apiClient.botSchedules(botId),
+      apiClient.botMemories(botId, undefined, true),
+      apiClient.botMemorySuggestions(botId),
+      apiClient.executionRuns({ botId, limit: 20 }),
+      apiClient.botUsage(botId),
+    ]);
+    // 切换 Bot 或已有更新请求时，迟到的旧详情不得覆盖当前分区状态。
+    if (!isCurrentLiveResponse(botId, selectedIdRef.current, request, detailRequestRef.current)) return;
+    const errorOf = (reason: unknown, fallback: string) =>
+      reason instanceof Error && reason.message ? reason.message : fallback;
+    setDetailByBotId(prev => updateBotDetailBucket(prev, botId, cur => ({
+      schedules: schedulesRes.status === "fulfilled"
+        ? { data: schedulesRes.value, loading: false, error: "" }
+        : { ...cur.schedules, loading: false, error: errorOf(schedulesRes.reason, "读取定时计划失败") },
+      memories: memoriesRes.status === "fulfilled"
+        ? { data: memoriesRes.value, loading: false, error: "" }
+        : { ...cur.memories, loading: false, error: errorOf(memoriesRes.reason, "读取记忆失败") },
+      suggestions: suggestionsRes.status === "fulfilled"
+        ? { data: suggestionsRes.value, loading: false, error: "" }
+        : { ...cur.suggestions, loading: false, error: errorOf(suggestionsRes.reason, "读取整理建议失败") },
+      runs: runsRes.status === "fulfilled"
+        ? { data: runsRes.value.items, loading: false, error: "" }
+        : { ...cur.runs, loading: false, error: errorOf(runsRes.reason, "读取运行历史失败") },
+      usage: usageRes.status === "fulfilled"
+        ? { data: usageRes.value, loading: false, error: "" }
+        : { data: null, loading: false, error: errorOf(usageRes.reason, "读取今日用量失败") },
+    })));
+  }, []);
   loadDetailRef.current = loadDetail;
 
   useEffect(() => {
     if (!selectedId) {
       detailRequestRef.current += 1;
       budgetRequestRef.current += 1;
-      setSchedules([]); setMemories([]); setRuns([]);
-      setMemorySuggestions([]);
-      setMemoryBudget(null);
-      setUsage(null);
       setScheduleOpen(false);
       setEditingSchedule(null);
       setMemoryOpen(false);
@@ -1064,17 +1124,12 @@ export function BotsPage() {
       return;
     }
     setFocusRun(null);
-    setRuns([]);
-    setSchedules([]);
-    setMemories([]);
-    setMemorySuggestions([]);
     setScheduleOpen(false);
     setEditingSchedule(null);
     setMemoryOpen(false);
     setEditingMemory(null);
     setCollaborationOpen(false);
     budgetRequestRef.current += 1;
-    setMemoryBudget(null);
     void loadDetail(selectedId);
   }, [selectedId, loadDetail]);
 
@@ -1084,11 +1139,11 @@ export function BotsPage() {
 
   // 记忆预算快照与后端注入使用同一计算口径；记忆编辑/SSE 刷新后重新读取实际注入量。
   useEffect(() => {
-    if (!selectedId) { setMemoryBudget(null); return; }
+    if (!selectedId) return;
     const request = ++budgetRequestRef.current;
     void apiClient.botMemoryBudget(selectedId).then(snapshot => {
       if (request !== budgetRequestRef.current || selectedIdRef.current !== selectedId) return;
-      setMemoryBudget(snapshot);
+      setMemoryBudgetByBotId(prev => ({ ...prev, [selectedId]: snapshot }));
     }).catch(() => {});
   }, [selectedId, memories]);
 
@@ -1142,10 +1197,14 @@ export function BotsPage() {
 
   const patchSchedule = async (schedule: BotSchedule, input: Record<string, unknown>, message: string) => {
     if (!selected) return;
+    const targetBotId = selected.id;
     setBusy(true);
     try {
-      const saved = await apiClient.updateBotSchedule(selected.id, schedule.id, input);
-      setSchedules(prev => prev.map(item => item.id === saved.id ? saved : item));
+      const saved = await apiClient.updateBotSchedule(targetBotId, schedule.id, input);
+      setDetailByBotId(prev => updateBotDetailBucket(prev, targetBotId, cur => ({
+        ...cur,
+        schedules: { ...cur.schedules, data: cur.schedules.data.map(item => item.id === saved.id ? saved : item) },
+      })));
       pushToast(message);
       void loadBots();
     } catch (error) {
@@ -1157,10 +1216,16 @@ export function BotsPage() {
 
   const runScheduleNow = async (schedule: BotSchedule) => {
     if (!selected) return;
+    const targetBotId = selected.id;
     setBusy(true);
     try {
-      const run = await apiClient.runBotScheduleNow(selected.id, schedule.id);
-      setRuns(prev => [run, ...prev.filter(item => item.id !== run.id)]);
+      const run = await apiClient.runBotScheduleNow(targetBotId, schedule.id);
+      const ownerBotId = run.botId || targetBotId;
+      // R08：按回执所属 Bot ID 写回，绝不把旧 Bot 的迟到回执插入当前选中 Bot 列表。
+      setDetailByBotId(prev => updateBotDetailBucket(prev, ownerBotId, cur => ({
+        ...cur,
+        runs: { ...cur.runs, data: [run, ...cur.runs.data.filter(item => item.id !== run.id)] },
+      })));
       pushToast("已手动触发一次执行（不推进定时计划游标）");
     } catch (error) {
       pushToast(error instanceof Error ? error.message : "手动执行失败", "error");
@@ -1190,13 +1255,17 @@ export function BotsPage() {
 
   const deleteSchedule = async (schedule: BotSchedule) => {
     if (!selected || busy) return;
+    const targetBotId = selected.id;
     if (!(await confirmAction({
       title: "删除该定时计划？", description: "已有活跃执行时会被拒绝。", confirmLabel: "删除", tone: "danger",
     }))) return;
     setBusy(true);
     try {
-      await apiClient.deleteBotSchedule(selected.id, schedule.id);
-      setSchedules(prev => prev.filter(item => item.id !== schedule.id));
+      await apiClient.deleteBotSchedule(targetBotId, schedule.id);
+      setDetailByBotId(prev => updateBotDetailBucket(prev, targetBotId, cur => ({
+        ...cur,
+        schedules: { ...cur.schedules, data: cur.schedules.data.filter(item => item.id !== schedule.id) },
+      })));
       pushToast("定时计划已删除");
       void loadBots();
     } catch (error) {
@@ -1208,13 +1277,17 @@ export function BotsPage() {
 
   const deleteMemory = async (memory: BotMemory) => {
     if (!selected || busy) return;
+    const targetBotId = selected.id;
     if (!(await confirmAction({
       title: "永久删除这条 Bot 记忆？", confirmLabel: "删除", tone: "danger",
     }))) return;
     setBusy(true);
     try {
-      await apiClient.deleteBotMemory(selected.id, memory.id);
-      setMemories(prev => prev.filter(item => item.id !== memory.id));
+      await apiClient.deleteBotMemory(targetBotId, memory.id);
+      setDetailByBotId(prev => updateBotDetailBucket(prev, targetBotId, cur => ({
+        ...cur,
+        memories: { ...cur.memories, data: cur.memories.data.filter(item => item.id !== memory.id) },
+      })));
       pushToast("记忆已删除");
     } catch (error) {
       pushToast(error instanceof Error ? error.message : "删除记忆失败", "error");
@@ -1225,6 +1298,7 @@ export function BotsPage() {
 
   const applyMemorySuggestion = async (suggestion: BotMemorySuggestion) => {
     if (!selected || suggestion.kind !== "obsolete" || busy) return;
+    const targetBotId = selected.id;
     if (!(await confirmAction({
       title: "按建议归档这条记忆？",
       description: "归档只会停止注入并保留正文，之后可以恢复；不会永久删除。",
@@ -1233,9 +1307,12 @@ export function BotsPage() {
     setBusy(true);
     try {
       const memoryId = suggestion.memoryIds[0];
-      const saved = await apiClient.updateBotMemory(selected.id, memoryId, { archived: true });
-      setMemories(previous => previous.map(item => item.id === saved.id ? saved : item));
-      setMemorySuggestions(previous => previous.filter(item => item !== suggestion));
+      const saved = await apiClient.updateBotMemory(targetBotId, memoryId, { archived: true });
+      setDetailByBotId(prev => updateBotDetailBucket(prev, targetBotId, cur => ({
+        ...cur,
+        memories: { ...cur.memories, data: cur.memories.data.map(item => item.id === saved.id ? saved : item) },
+        suggestions: { ...cur.suggestions, data: cur.suggestions.data.filter(item => item !== suggestion) },
+      })));
       pushToast("过时记忆已归档，可随时恢复");
     } catch (error) {
       pushToast(error instanceof Error ? error.message : "归档记忆失败", "error");
@@ -1402,7 +1479,12 @@ export function BotsPage() {
                 </section>
                 <section className={`bot-box ${tab === "overview" ? "" : "pc-tab-hidden"}`}>
                   <h4><ShieldCheck size={15} />今日用量与预算</h4>
-                  {usage ? (
+                  {currentBucket.usage.error ? (
+                    <div className="pc-error" role="alert">
+                      <span>暂时无法读取「{selected.name}」的用量：{currentBucket.usage.error}</span>
+                      <button type="button" onClick={() => void loadUsageSection(selected.id)}>重新读取用量</button>
+                    </div>
+                  ) : usage ? (
                     <>
                       <dl className="pc-meta-grid">
                         <div><dt>日期与时区</dt><dd>{usage.day} · {usage.timezone}</dd></div>
@@ -1420,7 +1502,7 @@ export function BotsPage() {
                         {usage.action === "pause_schedules" ? "超限时暂停定时计划" : "超限时仅阻止新执行"}
                       </p>
                     </>
-                  ) : <p className="pc-muted">尚未读取今日用量。</p>}
+                  ) : <p className="pc-muted">{currentBucket.usage.loading ? "正在读取今日用量…" : "尚未读取今日用量。"}</p>}
                 </section>
                 <section className={`bot-box ${tab === "overview" ? "" : "pc-tab-hidden"}`}>
                   <h4><Clock3 size={15} />定时与运行规则
@@ -1569,23 +1651,38 @@ export function BotsPage() {
                           {" · "}最近使用 {memory.lastUsedAt ? timeLabel(memory.lastUsedAt) : "尚未使用"}
                         </small>
                         <div className="pc-schedule-actions">
-                          <button type="button" disabled={busy} onClick={() => void apiClient.updateBotMemory(selected.id, memory.id,
-                            { enabled: !memory.enabled }).then(saved => {
-                              setMemories(prev => prev.map(item => item.id === saved.id ? saved : item));
-                            }).catch(error => pushToast(error instanceof Error ? error.message : "更新记忆失败", "error"))}>
+                          <button type="button" disabled={busy} onClick={() => {
+                            const targetBotId = selected.id;
+                            void apiClient.updateBotMemory(targetBotId, memory.id, { enabled: !memory.enabled }).then(saved => {
+                              setDetailByBotId(prev => updateBotDetailBucket(prev, targetBotId, cur => ({
+                                ...cur,
+                                memories: { ...cur.memories, data: cur.memories.data.map(item => item.id === saved.id ? saved : item) },
+                              })));
+                            }).catch(error => pushToast(error instanceof Error ? error.message : "更新记忆失败", "error"));
+                          }}>
                             {memory.enabled ? "停用" : "启用"}
                           </button>
-                          <button type="button" disabled={busy} onClick={() => void apiClient.updateBotMemory(selected.id, memory.id,
-                            { obsolete: !memory.obsolete }).then(saved => {
-                              setMemories(prev => prev.map(item => item.id === saved.id ? saved : item));
-                            }).catch(error => pushToast(error instanceof Error ? error.message : "更新记忆失败", "error"))}>
+                          <button type="button" disabled={busy} onClick={() => {
+                            const targetBotId = selected.id;
+                            void apiClient.updateBotMemory(targetBotId, memory.id, { obsolete: !memory.obsolete }).then(saved => {
+                              setDetailByBotId(prev => updateBotDetailBucket(prev, targetBotId, cur => ({
+                                ...cur,
+                                memories: { ...cur.memories, data: cur.memories.data.map(item => item.id === saved.id ? saved : item) },
+                              })));
+                            }).catch(error => pushToast(error instanceof Error ? error.message : "更新记忆失败", "error"));
+                          }}>
                             {memory.obsolete ? "恢复" : "标记过时"}
                           </button>
-                          <button type="button" disabled={busy} onClick={() => void apiClient.updateBotMemory(selected.id, memory.id,
-                            { archived: !memory.archivedAt }).then(saved => {
-                              setMemories(prev => prev.map(item => item.id === saved.id ? saved : item));
+                          <button type="button" disabled={busy} onClick={() => {
+                            const targetBotId = selected.id;
+                            void apiClient.updateBotMemory(targetBotId, memory.id, { archived: !memory.archivedAt }).then(saved => {
+                              setDetailByBotId(prev => updateBotDetailBucket(prev, targetBotId, cur => ({
+                                ...cur,
+                                memories: { ...cur.memories, data: cur.memories.data.map(item => item.id === saved.id ? saved : item) },
+                              })));
                               pushToast(saved.archivedAt ? "记忆已归档，不再注入或执行" : "记忆已恢复");
-                            }).catch(error => pushToast(error instanceof Error ? error.message : "更新记忆失败", "error"))}>
+                            }).catch(error => pushToast(error instanceof Error ? error.message : "更新记忆失败", "error"));
+                          }}>
                             {memory.archivedAt ? "恢复归档" : "归档"}
                           </button>
                           <button type="button" disabled={busy} onClick={() => { setEditingMemory(memory); setMemoryOpen(true); }}>编辑</button>
@@ -1637,18 +1734,29 @@ export function BotsPage() {
       {scheduleOpen && selected && <ScheduleEditor bot={selected} schedule={editingSchedule}
         onClose={() => { setScheduleOpen(false); setEditingSchedule(null); }}
         onSaved={schedule => {
-          if (selectedIdRef.current === schedule.botId) {
-            setSchedules(prev => prev.some(item => item.id === schedule.id)
-              ? prev.map(item => item.id === schedule.id ? schedule : item) : [schedule, ...prev]);
-          }
+          setDetailByBotId(prev => updateBotDetailBucket(prev, schedule.botId, cur => ({
+            ...cur,
+            schedules: {
+              ...cur.schedules,
+              data: cur.schedules.data.some(item => item.id === schedule.id)
+                ? cur.schedules.data.map(item => item.id === schedule.id ? schedule : item)
+                : [schedule, ...cur.schedules.data],
+            },
+          })));
           void loadBots();
         }} />}
       {memoryOpen && selected && <MemoryEditor key={`${selected.id}:${editingMemory?.id ?? "new"}`} bot={selected} memory={editingMemory}
         onClose={() => { setMemoryOpen(false); setEditingMemory(null); }}
         onSaved={memory => {
-          if (selectedIdRef.current !== memory.botId) return;
-          setMemories(prev => prev.some(item => item.id === memory.id)
-            ? prev.map(item => item.id === memory.id ? memory : item) : [memory, ...prev]);
+          setDetailByBotId(prev => updateBotDetailBucket(prev, memory.botId, cur => ({
+            ...cur,
+            memories: {
+              ...cur.memories,
+              data: cur.memories.data.some(item => item.id === memory.id)
+                ? cur.memories.data.map(item => item.id === memory.id ? memory : item)
+                : [memory, ...cur.memories.data],
+            },
+          })));
         }} />}
       {collaborationOpen && selected && <BotCollaborationDialog bots={bots} caller={selected}
         onClose={() => setCollaborationOpen(false)} />}

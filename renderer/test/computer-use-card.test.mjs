@@ -790,3 +790,72 @@ test("窄窗与统一设置行 CSS 约束存在且不回退", () => {
   assert.match(css, /\.computer-use-toggle-row > \.u433-sw\s*\{[^}]*flex:\s*none;/u);
   assert.match(css, /@media \(max-width:\s*720px\)\s*\{[\s\S]*\.computer-use-perm-row\s*\{[\s\S]*flex-direction:\s*column;/u);
 });
+
+test("R13 真实 ComputerUseCard：首次读取失败显示状态未知与原位重试，重试只读不发 patch，卸载忽略晚到响应", async t => {
+  const ComputerUseCard = await loadCardComponent(t);
+  const dom = installDomGlobals(t);
+  const runtime = createHookRuntime();
+  globalThis.__computerUseCardHooks = runtime;
+  let getCalls = 0;
+  let patchCalls = 0;
+  let shouldFail = true;
+  const loadedState = makeView({
+    config: { enabled: true },
+    host: {
+      available: true, helperVersion: "0.1.0", protocolVersion: 1, arch: "arm64",
+      running: false, driverGeneration: 0,
+      permissions: { accessibility: true, screenRecording: true, inputObservation: true },
+    },
+  });
+  globalThis.__computerUseCardApi = {
+    async getComputerUse() {
+      getCalls += 1;
+      if (shouldFail) throw new Error("连接中断");
+      return structuredClone(loadedState);
+    },
+    async getUtilityModelState() { return { candidates: [] }; },
+    async patchComputerUse() {
+      patchCalls += 1;
+      throw new Error("只读重试绝不应调用 patchComputerUse");
+    },
+    async refreshComputerUsePermissions() {
+      return {
+        view: structuredClone(loadedState),
+        permissions: loadedState.host.permissions,
+        restarted: false, restartNeeded: false, restartBlockedReason: null,
+        restartTarget: null, probeStatus: "ok", probeError: null,
+      };
+    },
+    async runComputerUseDiagnostics() { throw new Error("unused"); },
+    async stopComputerUse() { return {}; },
+    async clearComputerUseGrants() { return structuredClone(loadedState); },
+    async acknowledgeComputerUseQuarantine() { return { acknowledged: true }; },
+  };
+  t.after(() => {
+    runtime.unmount();
+    dom.cleanup();
+    delete globalThis.__computerUseCardHooks;
+    delete globalThis.__computerUseCardApi;
+  });
+
+  runtime.mount(ComputerUseCard, {});
+  await waitFor(() => textContent(expand(runtime.tree)).includes("状态未知"), "首次失败显示状态未知");
+  const errorRoot = expand(runtime.tree);
+  assert.match(textContent(errorRoot), /暂时无法读取设置。当前配置未变更。/u);
+  const sw = findAll(errorRoot, node => node.props?.role === "switch")[0];
+  assert.equal(sw.props.disabled, true);
+  assert.equal(sw.props["aria-label"], "电脑操作状态未知");
+
+  // 恢复接口后点击「重新读取」，只读恢复真实开启状态
+  shouldFail = false;
+  const retryBtn = findAll(errorRoot, node => node.type === "button" && textContent(node).includes("重新读取"))[0];
+  assert.ok(retryBtn, "首次读取失败必须保留重新读取按钮");
+  retryBtn.props.onClick();
+  await waitFor(() => {
+    const root = expand(runtime.tree);
+    const nextSw = findAll(root, node => node.props?.role === "switch")[0];
+    return nextSw?.props?.disabled === false && nextSw?.props?.["aria-checked"] === true;
+  }, "重试成功后恢复真实开启状态");
+  assert.equal(getCalls, 2);
+  assert.equal(patchCalls, 0, "重新读取只能发只读请求");
+});

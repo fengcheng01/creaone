@@ -271,6 +271,92 @@ export function zonedDateTimeToIso(
   return zonedDate(year, month, day, time, timeZone).toISOString();
 }
 
+/** 判断两条调度规则在语义上是否等价（周几去重排序后比较，时间按绝对毫秒比较）。 */
+export function isSameScheduleRule(left: ScheduleRule, right: ScheduleRule): boolean {
+  if (left.scheduleType !== right.scheduleType) return false;
+  switch (left.scheduleType) {
+    case 'daily':
+    case 'weekdays':
+      return left.time === (right as typeof left).time;
+    case 'weekly': {
+      const other = right as typeof left;
+      if (left.time !== other.time) return false;
+      const a = [...new Set(left.weekdays)].sort((x, y) => x - y);
+      const b = [...new Set(other.weekdays)].sort((x, y) => x - y);
+      return a.length === b.length && a.every((day, idx) => day === b[idx]);
+    }
+    case 'once':
+      return Date.parse(left.runAt) === Date.parse((right as typeof left).runAt);
+    case 'interval': {
+      const other = right as typeof left;
+      if (left.everyMinutes !== other.everyMinutes) return false;
+      const leftStart = left.startAt ? Date.parse(left.startAt) : null;
+      const rightStart = other.startAt ? Date.parse(other.startAt) : null;
+      return leftStart === rightStart;
+    }
+  }
+}
+
+/**
+ * 更新定时计划时决定新的 nextDueAt：
+ * 仅修改文案、通知等非调度字段且计划仍保持启用时，保留原定触发锚点，不因保存时刻推迟计划。
+ */
+export function resolveUpdatedScheduleNextDue(
+  current: Pick<BotSchedule, 'enabled' | 'timezone' | 'normalizedRule' | 'nextDueAt'>,
+  next: { enabled: boolean; timezone: string; rule: ScheduleRule },
+  nowDate: Date,
+): string | null {
+  if (!next.enabled) return null;
+  if (
+    current.enabled
+    && current.nextDueAt
+    && current.timezone === next.timezone
+    && isSameScheduleRule(current.normalizedRule, next.rule)
+  ) {
+    return current.nextDueAt;
+  }
+  return nextScheduleDue(next.rule, next.timezone, nowDate);
+}
+
+const CURSOR_PREFIX = 'v1:';
+
+/** 将时间与记录 ID 编码为版本化复合分页游标，避免同毫秒记录漏项或重复。 */
+export function encodeProjectControlCursor(timestamp: string, idValue: string): string {
+  const payload = Buffer.from(JSON.stringify([timestamp, idValue]), 'utf8').toString('base64url');
+  return `${CURSOR_PREFIX}${payload}`;
+}
+
+/**
+ * 解码版本化复合游标：
+ * - 非法 `v1:` 游标抛错，供上层返回 40001；
+ * - 旧版非 `v1:` 纯时间游标无法还原 ID，返回 null 让旧列表安全回退首屏。
+ */
+export function decodeProjectControlCursor(before: string): { timestamp: string; id: string } | null {
+  if (!before.startsWith(CURSOR_PREFIX)) return null;
+  const raw = before.slice(CURSOR_PREFIX.length);
+  if (!raw) throw new Error('无效的分页游标');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
+  } catch {
+    throw new Error('无效的分页游标');
+  }
+  if (
+    !Array.isArray(parsed)
+    || parsed.length !== 2
+    || typeof parsed[0] !== 'string'
+    || typeof parsed[1] !== 'string'
+    || !parsed[0]
+    || !parsed[1]
+  ) {
+    throw new Error('无效的分页游标');
+  }
+  return { timestamp: parsed[0], id: parsed[1] };
+}
+
+const uniqueById = <T extends { id: string }>(items: T[]) =>
+  new Set(items.map(item => item.id)).size === items.length;
+
 /** 计算下一次计划时间；日历计划按 IANA 时区解释，间隔与一次性计划按绝对时间计算。 */
 export function nextScheduleDue(rule: ScheduleRule, timeZone: string, after: Date): string | null {
   if (rule.scheduleType === 'once') {
@@ -348,7 +434,8 @@ export const projectTaskCreateSchema = z.object({
   description: z.string().trim().max(100_000).default(''),
   priority: z.enum(['low', 'normal', 'high', 'urgent']).default('normal'),
   dueAt: isoDate.optional(),
-  acceptanceCriteria: z.array(acceptanceCriterionSchema).max(100).default([]),
+  acceptanceCriteria: z.array(acceptanceCriterionSchema).max(100)
+    .refine(uniqueById, '验收条件编号不能重复').default([]),
   sourceKind: z.string().trim().max(64).default('manual'),
   sourceRef: z.string().trim().max(512).default(''),
   parentId: id.nullable().optional(),
@@ -368,7 +455,8 @@ export const projectTaskPatchSchema = z.object({
   description: z.string().trim().max(100_000).optional(),
   priority: z.enum(['low', 'normal', 'high', 'urgent']).optional(),
   dueAt: isoDate.nullable().optional(),
-  acceptanceCriteria: z.array(acceptanceCriterionSchema).max(100).optional(),
+  acceptanceCriteria: z.array(acceptanceCriterionSchema).max(100)
+    .refine(uniqueById, '验收条件编号不能重复').optional(),
 }).refine(value => Object.values(value).some(item => item !== undefined), '至少提供一个待更新字段');
 
 const requestFields = {
@@ -421,7 +509,7 @@ export const projectTaskAcceptSchema = z.object({
     evidenceRefs: z.array(text(2_048)).max(64).default([]),
     waivedReason: text(2_000).optional(),
     waivedBy: text(256).optional(),
-  })).max(100).default([]),
+  })).max(100).refine(uniqueById, '验收决议编号不能重复').default([]),
 });
 export type AcceptProjectTaskInput = z.input<typeof projectTaskAcceptSchema>;
 

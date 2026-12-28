@@ -15,6 +15,8 @@ import {
   draftKeyForSession,
   parseAttachmentDrafts,
   parseTextDrafts,
+  partitionRestoredAttachments,
+  selectRetainedDraftKeys,
   serializeAttachmentDrafts,
   serializeTextDrafts
 } from "../src/utils/composerDraft.ts";
@@ -313,4 +315,69 @@ test("回复引用与正文保持同键生命周期，迁移和失败恢复都�
   rehydrated.setText("sess-b", "");
   rehydrated.flush();
   assert.equal(storage.getItem(COMPOSER_TEXT_STORAGE_KEY), null);
+});
+
+test("R04 内存草稿完整保留超长正文与 emoji，序列化按完整 Unicode 字符边界裁切", () => {
+  const payload = "A".repeat(MAX_DRAFT_TEXT_LENGTH - 1) + "📎请只输出摘要";
+  const store = createComposerTextStore({ storage: null });
+  store.setText("sess-long", payload);
+  assert.equal(store.getText("sess-long"), payload, "内存中绝不得静默截断用户输入");
+  assert.equal(store.isOverPersistLimit("sess-long"), true);
+
+  const serialized = serializeTextDrafts({
+    "sess-long": { text: payload, updatedAt: 100 },
+  });
+  const parsed = parseTextDrafts(serialized);
+  assert.equal(parsed["sess-long"].text.isWellFormed(), true, "持久化裁切不得切断代理对");
+  assert.equal(parsed["sess-long"].text.length, MAX_DRAFT_TEXT_LENGTH - 1);
+});
+
+test("R11 正文与附件按统一最近编辑时间保留，避免 __new__ 正文在而附件丢", () => {
+  const textDrafts = {};
+  const attDrafts = {};
+  const textUpdatedAt = {};
+  const attUpdatedAt = {};
+
+  // 先创建 __new__，再创建 30 个会话
+  textDrafts[NEW_SESSION_DRAFT_KEY] = { text: "新对话正文", updatedAt: 5000 };
+  textUpdatedAt[NEW_SESSION_DRAFT_KEY] = 5000;
+  attDrafts[NEW_SESSION_DRAFT_KEY] = [{
+    id: "wsfile-new", kind: "file", name: "财务明细.xlsx", path: "财务明细.xlsx",
+    mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", size: 128, status: "ready",
+  }];
+  attUpdatedAt[NEW_SESSION_DRAFT_KEY] = 1000;
+
+  for (let i = 1; i <= MAX_DRAFT_SESSIONS; i += 1) {
+    const key = `sess-${i}`;
+    textDrafts[key] = { text: `正文-${i}`, updatedAt: 1000 + i };
+    textUpdatedAt[key] = 1000 + i;
+    attDrafts[key] = [{
+      id: `wsfile-${i}`, kind: "file", name: `f-${i}.txt`, path: `f-${i}.txt`,
+      mime: "text/plain", size: 64, status: "ready",
+    }];
+    attUpdatedAt[key] = 1000 + i;
+  }
+
+  const retained = selectRetainedDraftKeys(textUpdatedAt, attUpdatedAt, MAX_DRAFT_SESSIONS);
+  assert.equal(retained.size, MAX_DRAFT_SESSIONS);
+  assert.equal(retained.has(NEW_SESSION_DRAFT_KEY), true, "最近编辑的 __new__ 必须保留");
+  assert.equal(retained.has("sess-1"), false, "最早未编辑的会话应同时淘汰");
+
+  const keptText = parseTextDrafts(serializeTextDrafts(textDrafts, { retainedKeys: retained }));
+  const keptAtt = parseAttachmentDrafts(serializeAttachmentDrafts(attDrafts, { retainedKeys: retained }));
+  assert.equal(keptText[NEW_SESSION_DRAFT_KEY]?.text, "新对话正文");
+  assert.equal(keptAtt[NEW_SESSION_DRAFT_KEY]?.[0]?.name, "财务明细.xlsx");
+  assert.equal("sess-1" in keptText, false);
+  assert.equal("sess-1" in keptAtt, false);
+
+  // 缺失附件分离提示
+  const partitioned = partitionRestoredAttachments(
+    [
+      { id: "wsfile-ok", kind: "file", name: "ok.txt", path: "ok.txt", mime: "text/plain", size: 1, status: "ready" },
+      { id: "wsfile-bad", kind: "file", name: "missing.xlsx", path: "", mime: "text/plain", size: 1, status: "ready" },
+    ],
+    att => Boolean(att.path),
+  );
+  assert.equal(partitioned.readable.length, 1);
+  assert.deepEqual(partitioned.missingNames, ["missing.xlsx"]);
 });

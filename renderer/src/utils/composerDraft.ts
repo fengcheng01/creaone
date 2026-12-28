@@ -62,6 +62,7 @@ export function draftKeyForSession(sessionId: string | null | undefined): string
   return trimmed ? trimmed : NEW_SESSION_DRAFT_KEY;
 }
 
+/** 安全的 Unicode 切片，避免按 UTF-16 长度截断时把 emoji 等代理对切成非法字符。 */
 function safeQuoteSlice(text: string, end: number): string {
   let safeEnd = Math.max(0, Math.min(text.length, Math.floor(end)));
   if (safeEnd > 0 && safeEnd < text.length) {
@@ -69,6 +70,37 @@ function safeQuoteSlice(text: string, end: number): string {
     if (previous >= 0xd800 && previous <= 0xdbff) safeEnd -= 1;
   }
   return text.slice(0, safeEnd);
+}
+
+/**
+ * 根据正文与附件各自的最近更新时间，计算统一的保留会话键集合（R11）。
+ * 同一时间戳下优先保留 `__new__`，避免重启后正文存在而附件丢失。
+ */
+export function selectRetainedDraftKeys(
+  textUpdatedAt: Readonly<Record<string, number>>,
+  attachmentUpdatedAt: Readonly<Record<string, number>>,
+  limit = MAX_DRAFT_SESSIONS,
+): Set<string> {
+  const merged = new Map<string, number>();
+  for (const [rawKey, ts] of Object.entries(textUpdatedAt)) {
+    const key = rawKey.trim();
+    if (!key) continue;
+    const safeTs = typeof ts === "number" && Number.isFinite(ts) && ts >= 0 ? Math.floor(ts) : 0;
+    merged.set(key, Math.max(merged.get(key) ?? 0, safeTs));
+  }
+  for (const [rawKey, ts] of Object.entries(attachmentUpdatedAt)) {
+    const key = rawKey.trim();
+    if (!key) continue;
+    const safeTs = typeof ts === "number" && Number.isFinite(ts) && ts >= 0 ? Math.floor(ts) : 0;
+    merged.set(key, Math.max(merged.get(key) ?? 0, safeTs));
+  }
+  const ranked = [...merged.entries()].sort((a, b) => {
+    if (b[1] !== a[1]) return b[1] - a[1];
+    if (a[0] === NEW_SESSION_DRAFT_KEY) return -1;
+    if (b[0] === NEW_SESSION_DRAFT_KEY) return 1;
+    return 0;
+  });
+  return new Set(ranked.slice(0, Math.max(0, limit)).map(([key]) => key));
 }
 
 /** 规范化持久化引用，拒绝空 ID、空正文和重复项，并限制数量与正文长度。 */
@@ -113,9 +145,24 @@ function sameComposerReplyQuotes(
   });
 }
 
+/** 将恢复出的附件拆分为可用项与缺失项，供界面显式提示用户重新选择（R11）。 */
+export function partitionRestoredAttachments(
+  list: readonly DraftAttachment[],
+  isReadable: (att: DraftAttachment) => boolean,
+): { readable: DraftAttachment[]; missingNames: string[] } {
+  const readable: DraftAttachment[] = [];
+  const missingNames: string[] = [];
+  for (const att of list) {
+    if (isReadable(att)) readable.push(att);
+    else missingNames.push(att.name || att.path || att.id);
+  }
+  return { readable, missingNames };
+}
+
 /** 规范化并限额裁剪文本草稿映射 */
 export function normalizeTextDraftMap(
-  input: Record<string, ComposerTextDraft>
+  input: Record<string, ComposerTextDraft>,
+  retainedKeys?: ReadonlySet<string>,
 ): Record<string, ComposerTextDraft> {
   const entries: Array<[string, ComposerTextDraft]> = [];
   for (const [rawKey, draft] of Object.entries(input)) {
@@ -123,9 +170,10 @@ export function normalizeTextDraftMap(
     if (!key || !draft) {
       continue;
     }
+    if (retainedKeys && !retainedKeys.has(key)) continue;
     const sourceText = typeof draft.text === "string" ? draft.text : "";
     const text = sourceText.length > MAX_DRAFT_TEXT_LENGTH
-      ? sourceText.slice(0, MAX_DRAFT_TEXT_LENGTH)
+      ? safeQuoteSlice(sourceText, MAX_DRAFT_TEXT_LENGTH)
       : sourceText;
     const quotes = normalizeComposerReplyQuotes(draft.quotes);
     if (text.length === 0 && quotes.length === 0) continue;
@@ -141,9 +189,14 @@ export function normalizeTextDraftMap(
     ]);
   }
 
-  // 按最近更新时间降序保留最多 MAX_DRAFT_SESSIONS 条
-  entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
-  const limited = entries.slice(0, MAX_DRAFT_SESSIONS);
+  // 按最近更新时间降序保留最多 MAX_DRAFT_SESSIONS 条（同时间优先 __new__）
+  entries.sort((a, b) => {
+    if (b[1].updatedAt !== a[1].updatedAt) return b[1].updatedAt - a[1].updatedAt;
+    if (a[0] === NEW_SESSION_DRAFT_KEY) return -1;
+    if (b[0] === NEW_SESSION_DRAFT_KEY) return 1;
+    return 0;
+  });
+  const limited = retainedKeys ? entries : entries.slice(0, MAX_DRAFT_SESSIONS);
   const result: Record<string, ComposerTextDraft> = {};
   for (const [key, draft] of limited) {
     result[key] = draft;
@@ -152,8 +205,11 @@ export function normalizeTextDraftMap(
 }
 
 /** 序列化文本草稿映射 */
-export function serializeTextDrafts(map: Record<string, ComposerTextDraft>): string {
-  return JSON.stringify(normalizeTextDraftMap(map));
+export function serializeTextDrafts(
+  map: Record<string, ComposerTextDraft>,
+  options?: { retainedKeys?: ReadonlySet<string> },
+): string {
+  return JSON.stringify(normalizeTextDraftMap(map, options?.retainedKeys));
 }
 
 /** 反序列化文本草稿映射（非法 JSON、类型错误与超限自动容错） */
@@ -253,8 +309,14 @@ function parseStoredAttachment(raw: unknown): DraftAttachment | null {
   return draft;
 }
 
-/** 序列化附件草稿映射（仅保留 ready 元数据，限额 30 会话 × 12 附件） */
-export function serializeAttachmentDrafts(map: AttachmentDraftMap): string {
+/** 序列化附件草稿映射（仅保留 ready 元数据，限额 30 会话 × 12 附件，支持按统一保留集合淘汰） */
+export function serializeAttachmentDrafts(
+  map: AttachmentDraftMap,
+  options?: {
+    retainedKeys?: ReadonlySet<string>;
+    updatedAtByKey?: Readonly<Record<string, number>>;
+  },
+): string {
   const result: Record<string, StoredDraftAttachment[]> = {};
   const entries = Object.entries(map);
   const kept: Array<[string, StoredDraftAttachment[]]> = [];
@@ -262,6 +324,7 @@ export function serializeAttachmentDrafts(map: AttachmentDraftMap): string {
   for (const [rawKey, list] of entries) {
     const key = rawKey.trim();
     if (!key || !Array.isArray(list) || list.length === 0) continue;
+    if (options?.retainedKeys && !options.retainedKeys.has(key)) continue;
     const stored: StoredDraftAttachment[] = [];
     const seenIds = new Set<string>();
     for (const att of list) {
@@ -276,9 +339,21 @@ export function serializeAttachmentDrafts(map: AttachmentDraftMap): string {
     }
   }
 
-  // 超过 MAX_DRAFT_SESSIONS 时优先保留最新加入的键（同时保留 __new__ 若存在）
-  const trimmed =
-    kept.length > MAX_DRAFT_SESSIONS ? kept.slice(kept.length - MAX_DRAFT_SESSIONS) : kept;
+  let trimmed = kept;
+  if (!options?.retainedKeys) {
+    if (options?.updatedAtByKey) {
+      const updatedAt = options.updatedAtByKey;
+      trimmed = [...kept].sort((a, b) => {
+        const diff = (updatedAt[b[0]] ?? 0) - (updatedAt[a[0]] ?? 0);
+        if (diff !== 0) return diff;
+        if (a[0] === NEW_SESSION_DRAFT_KEY) return -1;
+        if (b[0] === NEW_SESSION_DRAFT_KEY) return 1;
+        return 0;
+      }).slice(0, MAX_DRAFT_SESSIONS);
+    } else if (kept.length > MAX_DRAFT_SESSIONS) {
+      trimmed = kept.slice(kept.length - MAX_DRAFT_SESSIONS);
+    }
+  }
   for (const [key, list] of trimmed) {
     result[key] = list;
   }
@@ -333,6 +408,9 @@ export interface ComposerDraftRestoreInput {
 export interface ComposerTextStoreInstance {
   getText(key: string): string;
   getQuotes(key: string): readonly ComposerReplyQuote[];
+  getUpdatedAtMap(): Record<string, number>;
+  isOverPersistLimit(key: string): boolean;
+  setRetainedKeysResolver(resolver: ((textUpdatedAt: Record<string, number>) => ReadonlySet<string>) | null): void;
   setText(key: string, text: string): void;
   setQuotes(key: string, quotes: readonly ComposerReplyQuote[]): void;
   addQuote(key: string, quote: ComposerReplyQuote): boolean;
@@ -379,6 +457,15 @@ export function createComposerTextStore(options?: {
 
   const listeners = new Map<string, Set<() => void>>();
   let persistTimer: ReturnType<typeof setTimeout> | null = null;
+  let retainedKeysResolver: ((textUpdatedAt: Record<string, number>) => ReadonlySet<string>) | null = null;
+
+  const getUpdatedAtMap = (): Record<string, number> => {
+    const result: Record<string, number> = {};
+    for (const [key, draft] of Object.entries(drafts)) {
+      result[key] = draft.updatedAt;
+    }
+    return result;
+  };
 
   const notifyKey = (key: string) => {
     const subs = listeners.get(key);
@@ -395,7 +482,8 @@ export function createComposerTextStore(options?: {
     }
     if (!storage) return;
     try {
-      const serialized = serializeTextDrafts(drafts);
+      const retainedKeys = retainedKeysResolver ? retainedKeysResolver(getUpdatedAtMap()) : undefined;
+      const serialized = serializeTextDrafts(drafts, retainedKeys ? { retainedKeys } : undefined);
       if (serialized === "{}") {
         storage.removeItem(COMPOSER_TEXT_STORAGE_KEY);
       } else {
@@ -425,28 +513,37 @@ export function createComposerTextStore(options?: {
     return drafts[key]?.quotes ?? EMPTY_COMPOSER_REPLY_QUOTES;
   };
 
+  const isOverPersistLimit = (key: string): boolean => {
+    return (drafts[key]?.text.length ?? 0) > MAX_DRAFT_TEXT_LENGTH;
+  };
+
+  const setRetainedKeysResolver = (
+    resolver: ((textUpdatedAt: Record<string, number>) => ReadonlySet<string>) | null,
+  ): void => {
+    retainedKeysResolver = resolver;
+  };
+
   const storeDraft = (
     key: string,
     text: string,
     quotes: readonly ComposerReplyQuote[]
   ): void => {
-    const normalizedText =
-      text.length > MAX_DRAFT_TEXT_LENGTH ? text.slice(0, MAX_DRAFT_TEXT_LENGTH) : text;
+    // R04：编辑缓冲完整保留用户输入，不在内存中静默截断或切坏 Unicode 字符。
     const normalizedQuotes = normalizeComposerReplyQuotes(quotes);
     const previous = drafts[key];
     const previousText = previous?.text ?? "";
     const previousQuotes = previous?.quotes ?? EMPTY_COMPOSER_REPLY_QUOTES;
     if (
-      previousText === normalizedText &&
+      previousText === text &&
       sameComposerReplyQuotes(previousQuotes, normalizedQuotes)
     ) {
       return;
     }
-    if (normalizedText.length === 0 && normalizedQuotes.length === 0) {
+    if (text.length === 0 && normalizedQuotes.length === 0) {
       delete drafts[key];
     } else {
       drafts[key] = {
-        text: normalizedText,
+        text,
         updatedAt: Date.now(),
         ...(normalizedQuotes.length > 0 ? { quotes: normalizedQuotes } : {})
       };
@@ -589,6 +686,9 @@ export function createComposerTextStore(options?: {
   return {
     getText,
     getQuotes,
+    getUpdatedAtMap,
+    isOverPersistLimit,
+    setRetainedKeysResolver,
     setText,
     setQuotes,
     addQuote,

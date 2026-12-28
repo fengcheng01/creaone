@@ -13,6 +13,12 @@ import { createSimulatedDesktop, sampleDesktop } from '../src/integrations/compu
 import { startRuntime } from '../src/runtime/server.ts';
 import { startFakeModel, writeToolCalls } from '../test/fixtures/fake-model.mjs';
 import { stream } from './verify-smoke.mjs';
+import {
+  evaluateExternalCompareTask,
+  evaluateExternalProbe,
+  evaluateTableReadComplete,
+  evaluateTableReadPartialPreserved,
+} from './computer-use-verify-criteria.mjs';
 
 /**
  * CreaOne Computer Use 易用性与效率优化端到端验收脚本：
@@ -435,7 +441,9 @@ function createAdaptiveSimulatedDesktop() {
   };
   let simSaveCount = 0;
   const pngBytes = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
-  const bridge = createSimulatedDesktop({
+  let bridge;
+  const liveWin = () => bridge.simulate.apps[0].windows[0];
+  bridge = createSimulatedDesktop({
     apps: [
       ...apps,
       {
@@ -456,10 +464,12 @@ function createAdaptiveSimulatedDesktop() {
         };
       }
       if (method === 'window/act' && params?.element?.name === '保存' && params?.action?.kind === 'click') {
+        const currentWin = liveWin();
         simSaveCount += 1;
-        const statusEl = win.elements.find(el => el.name === '状态');
+        const statusEl = currentWin.elements.find(el => el.name === '状态');
         if (statusEl) statusEl.value = `已保存 ${simSaveCount} 次`;
-        return { state: 'verified', reason: 'clicked' };
+        const saveEl = currentWin.elements.find(el => el.name === '保存');
+        return { state: 'verified', ...(saveEl ? { after: structuredClone(saveEl) } : {}) };
       }
       return undefined;
     },
@@ -469,23 +479,31 @@ function createAdaptiveSimulatedDesktop() {
     canvasQuery: 'CanvasApp',
     bridge,
     readWindowState: async () => {
+      const currentWin = liveWin();
       const fields = {};
       for (const name of Object.keys(FORM_VALUES)) {
-        fields[name] = win.elements.find(el => el.name === name)?.value ?? null;
+        fields[name] = currentWin.elements.find(el => el.name === name)?.value ?? null;
       }
-      const statusText = win.elements.find(el => el.name === '状态')?.value ?? '';
+      const statusText = currentWin.elements.find(el => el.name === '状态')?.value ?? '';
       return {
         fields,
-        autoSaveChecked: win.elements.find(el => el.name === '自动保存')?.checked === 'checked',
+        autoSaveChecked: currentWin.elements.find(el => el.name === '自动保存')?.checked === 'checked',
         statusText,
         saveCount: parseSaveCount(statusText),
       };
     },
     resetWindow: async () => {
+      const currentWin = liveWin();
+      simSaveCount = 0;
       for (const name of Object.keys(FORM_VALUES)) {
-        const el = win.elements.find(item => item.name === name);
+        const el = currentWin.elements.find(item => item.name === name);
         if (el) el.value = '';
       }
+      const autoSaveEl = currentWin.elements.find(item => item.name === '自动保存');
+      if (autoSaveEl) autoSaveEl.checked = 'unchecked';
+      const statusEl = currentWin.elements.find(item => item.name === '状态');
+      if (statusEl) statusEl.value = '未保存';
+      if (currentWin.tables?.['9']) currentWin.tables['9'].page = 0;
     },
     close: async () => {},
   };
@@ -580,6 +598,9 @@ async function runContractSuite(desktopKind) {
       const formSteps = Object.entries(FORM_VALUES);
       let obsCache = null;
       const beforeState = await env.readWindowState();
+      for (const name of Object.keys(FORM_VALUES)) {
+        assert.equal(beforeState.fields[name], '', `${modeLabel} 开始前字段「${name}」应为空`);
+      }
       return runWithRuntime(env.bridge, ({ body, toolCount, write }) => {
         if (patchConfig.stagePolicy === 'legacy') {
           // 旧 M1：无微批、无默认 observeAfter、无受控翻页，需逐步 observe -> act -> observe。
@@ -664,17 +685,27 @@ async function runContractSuite(desktopKind) {
           }
         });
         const winState = await env.readWindowState();
-        const correct = Object.entries(FORM_VALUES).every(([k, v]) => winState.fields[k] === v)
-          && winState.saveCount > beforeState.saveCount;
+        const retries = (res.telemetry?.retries ?? 0) + (res.telemetry?.toolFailures ?? 0);
+        const evalResult = evaluateExternalCompareTask({
+          completed: res.completed,
+          beforeState,
+          afterState: winState,
+          expectedValues: FORM_VALUES,
+          desktopKind: env.kind,
+          requireRealDesktop: desktopKind === 'real',
+        });
         return {
           mode: modeLabel,
           totalElapsedMs: res.telemetry?.totalElapsedMs ?? res.wallMs,
           modelRequests: res.telemetry?.modelRequests ?? 0,
           toolCalls: res.telemetry?.toolCalls ?? 0,
-          retries: (res.telemetry?.retries ?? 0) + (res.telemetry?.toolFailures ?? 0),
+          retries,
           approvals: approvals.length,
           screenshots: res.telemetry?.desktopScreenshots ?? 0,
-          correct,
+          completed: evalResult.completed,
+          saveDelta: evalResult.saveDelta,
+          correct: evalResult.correct && retries === 0,
+          issues: evalResult.issues,
         };
       });
     };
@@ -685,7 +716,7 @@ async function runContractSuite(desktopKind) {
     results.push({
       scene: '1. 表单填写（6字段+保存）',
       ok: adaptiveRes.correct && legacyRes.correct && adaptiveRes.approvals === 1 && adaptiveRes.screenshots === 0,
-      detail: `确认 ${adaptiveRes.approvals} 次，截图 ${adaptiveRes.screenshots} 次，工具 ${adaptiveRes.toolCalls} 次（旧 M1: ${legacyRes.toolCalls} 次），模型往返 ${adaptiveRes.modelRequests} 次（旧 M1: ${legacyRes.modelRequests} 次）`,
+      detail: `确认 ${adaptiveRes.approvals} 次，截图 ${adaptiveRes.screenshots} 次，工具 ${adaptiveRes.toolCalls} 次（旧 M1: ${legacyRes.toolCalls} 次），模型往返 ${adaptiveRes.modelRequests} 次（旧 M1: ${legacyRes.modelRequests} 次），retries=${adaptiveRes.retries}/${legacyRes.retries}`,
     });
 
     console.log('\n--- 改造前后同任务端到端对照（表单 6 字段填写 + 保存）---');
@@ -723,21 +754,44 @@ async function runContractSuite(desktopKind) {
         return {
           ok: Boolean(readEv?.ok),
           approvals,
+          rows: Array.isArray(readOut?.rows) ? readOut.rows : [],
           rowsTotal: readOut?.rowsTotal ?? 0,
+          expectedTotal: readOut?.expectedTotal ?? null,
+          ambiguousIdentity: Boolean(readOut?.ambiguousIdentity),
           pagesRead: readOut?.pagesRead ?? 0,
           completeness: readOut?.completeness ?? 'missing',
+          endReached: readOut?.endReached ?? null,
           truncatedReason: readOut?.truncatedReason ?? null,
           screenshots: turn.telemetry?.desktopScreenshots ?? 0,
           error: readEv?.ok ? null : readEv?.summary,
         };
       });
-      const expectedOk = env.kind === 'simulated'
-        ? readRes.rowsTotal === 15 && readRes.approvals === 1 && readRes.screenshots === 0
-        : readRes.ok && readRes.rowsTotal >= 5 && readRes.approvals === 1 && readRes.screenshots === 0;
+      const completeEval = env.kind === 'simulated'
+        ? evaluateTableReadComplete(readRes, {
+          rowsTotal: 15,
+          expectedTotal: 15,
+          requirePagination: true,
+          approvals: 1,
+          screenshots: 0,
+          primaryKeyCol: 0,
+          primaryKeys: Array.from({ length: 15 }, (_, idx) => String(idx + 1).padStart(3, '0')),
+          rowIds: Array.from({ length: 15 }, (_, idx) => `row-${idx + 1}`),
+          keyCells: [
+            { rowId: 'row-1', matchCol: 0, matchValue: '001', col: 0, value: '001' },
+            { rowId: 'row-7', matchCol: 0, matchValue: '007', col: 1, value: '12.50' },
+            { rowId: 'row-15', matchCol: 0, matchValue: '015', col: 1, value: '99.90' },
+          ],
+        })
+        : readRes.completeness === 'complete'
+          ? evaluateTableReadComplete(readRes, { approvals: 1, screenshots: 0 })
+          : evaluateTableReadPartialPreserved(readRes, 5);
+      const conclusionLabel = completeEval.category === 'partial_preserved'
+        ? '受限首屏保留（未验证跨页完整）'
+        : '完整读取';
       results.push({
         scene: '2. 跨页表格读取',
-        ok: expectedOk,
-        detail: `读取 ${readRes.rowsTotal} 行/${readRes.pagesRead} 页，completeness=${readRes.completeness}${readRes.truncatedReason ? `(${readRes.truncatedReason})` : ''}，确认 ${readRes.approvals} 次，截图 ${readRes.screenshots} 次${readRes.error ? `，错误：${readRes.error}` : ''}`,
+        ok: completeEval.ok,
+        detail: `[${conclusionLabel}] 读取 ${readRes.rowsTotal} 行/${readRes.pagesRead} 页，completeness=${readRes.completeness}${readRes.truncatedReason ? `(${readRes.truncatedReason})` : ''}，确认 ${readRes.approvals} 次，截图 ${readRes.screenshots} 次${completeEval.issues.length ? `，问题：${completeEval.issues.join('；')}` : ''}${readRes.error ? `，错误：${readRes.error}` : ''}`,
       });
     }
 
@@ -893,6 +947,8 @@ async function runSingleExternalTurn({ baseUrl, headers, api, harnessId, content
   let approvals = 0;
   let desktopToolCalls = 0;
   let cuTraceEvents = 0;
+  const toolNames = [];
+  let assistantText = '';
   let lastError = null;
   const startedAt = performance.now();
   let sessionId = null;
@@ -915,8 +971,11 @@ async function runSingleExternalTurn({ baseUrl, headers, api, harnessId, content
         await api('/approvals/' + event.data.approvalId + '/resolve', 'POST', { decision: 'allow_once' }).catch(() => {});
       } else if (event.type === 'tool_result') {
         const name = String(event.data?.toolName ?? '');
+        if (name) toolNames.push(name);
         if (/(?:^|__)desktop_/u.test(name)) desktopToolCalls += 1;
         if (event.data?.execution?.computerUse) cuTraceEvents += 1;
+      } else if (event.type === 'text_delta' && typeof event.data?.delta === 'string') {
+        assistantText += event.data.delta;
       } else if (event.type === 'turn_error') {
         lastError = String(event.data?.message ?? 'turn_error');
         console.log(`  [${harnessId} | ${label}] 错误: ${lastError}`);
@@ -939,6 +998,8 @@ async function runSingleExternalTurn({ baseUrl, headers, api, harnessId, content
       toolCalls,
       desktopToolCalls,
       cuTraceEvents,
+      toolNames,
+      assistantText,
       retries: (telemetry?.retries ?? 0) + (telemetry?.toolFailures ?? 0),
       approvals,
       screenshots: telemetry?.desktopScreenshots ?? 0,
@@ -955,6 +1016,8 @@ async function runSingleExternalTurn({ baseUrl, headers, api, harnessId, content
       toolCalls: desktopToolCalls || cuTraceEvents,
       desktopToolCalls,
       cuTraceEvents,
+      toolNames,
+      assistantText,
       retries: 0,
       approvals,
       screenshots: 0,
@@ -980,12 +1043,25 @@ async function runLiveExternalAgents(requestedAgents, timeoutMs, desktopKind, co
   }
 
   let env;
-  try {
-    env = desktopKind === 'real' && process.platform === 'win32'
-      ? await createRealWindowsAdaptiveDesktop()
-      : createAdaptiveSimulatedDesktop();
-  } catch (error) {
-    console.warn(`真实桌面不可用，回退模拟桌面探测外部 Agent：${error instanceof Error ? error.message : String(error)}`);
+  if (desktopKind === 'real') {
+    if (process.platform !== 'win32') {
+      throw new Error('真机未验证：要求 --desktop real 但当前平台自动真机窗口仅实现 win32，请改用对应平台脚本或显式传 --desktop simulated');
+    }
+    try {
+      env = await createRealWindowsAdaptiveDesktop();
+    } catch (error) {
+      throw new Error(`真机未验证：真实桌面启动失败（禁止将模拟桌面计为真机通过）：${error instanceof Error ? error.message : String(error)}`);
+    }
+  } else if (desktopKind === 'auto') {
+    try {
+      env = process.platform === 'win32'
+        ? await createRealWindowsAdaptiveDesktop()
+        : createAdaptiveSimulatedDesktop();
+    } catch (error) {
+      console.warn(`真实桌面不可用，按 --desktop auto 降级为模拟桌面：${error instanceof Error ? error.message : String(error)}`);
+      env = { ...createAdaptiveSimulatedDesktop(), kind: 'simulated (fallback)' };
+    }
+  } else {
     env = createAdaptiveSimulatedDesktop();
   }
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-adaptive-live-')));
@@ -1045,22 +1121,36 @@ async function runLiveExternalAgents(requestedAgents, timeoutMs, desktopKind, co
           timeoutMs,
           content: '请查看当前打开的 DesktopAdaptiveTest 窗口，只读取并列出可见的字段名称，不要修改任何内容。必须使用 desktop_* 工具，不要运行脚本或命令。',
         });
-        const ok = Boolean(turn.completed && turn.toolCalls > 0);
+        const probeEval = evaluateExternalProbe({
+          completed: turn.completed,
+          desktopToolCalls: turn.desktopToolCalls,
+          cuTraceEvents: turn.cuTraceEvents,
+          toolNames: turn.toolNames,
+          assistantText: turn.assistantText,
+          expectedFields: Object.keys(FORM_VALUES),
+        });
+        const ok = probeEval.ok;
         if (ok) passedAgents.push(h);
         probeReport.push({
           agent: h.id,
           name: h.name,
+          desktopKind: env.kind,
+          channelConnected: probeEval.channelConnected,
+          fieldsObserved: probeEval.fieldsObserved,
           ok,
           totalElapsedMs: turn.totalElapsedMs,
           modelRequests: turn.modelRequests,
           toolCalls: `${turn.desktopToolCalls}/${turn.cuTraceEvents}`,
           approvals: turn.approvals,
           screenshots: turn.screenshots,
-          note: turn.error ? turn.error.slice(0, 80) : (turn.completed ? (turn.toolCalls > 0 ? '通过' : '完成但未调 desktop 工具') : '超时或中止'),
+          note: turn.error ? turn.error.slice(0, 80) : (ok ? '通过' : probeEval.issues.join('；')),
         });
       }
       console.log('\n--- 外部 Agent 轻量只读探测结果（toolCalls=desktop_*/trace）---');
       console.table(probeReport);
+      if (probeReport.some(item => !item.ok)) {
+        process.exitCode = 1;
+      }
     }
 
     if (!compare) return;
@@ -1090,11 +1180,21 @@ async function runLiveExternalAgents(requestedAgents, timeoutMs, desktopKind, co
           content: comparePrompt,
         });
         const afterState = await env.readWindowState();
-        const correct = Object.entries(FORM_VALUES).every(([k, v]) => afterState.fields[k] === v)
-          && afterState.saveCount > beforeState.saveCount;
+        const evalResult = evaluateExternalCompareTask({
+          completed: turn.completed,
+          beforeState,
+          afterState,
+          expectedValues: FORM_VALUES,
+          desktopKind: env.kind,
+          requireRealDesktop: desktopKind === 'real',
+        });
         compareReport.push({
           agent: h.id,
           mode: modeLabel,
+          desktopKind: evalResult.desktopKind,
+          completed: evalResult.completed,
+          fieldsMatched: evalResult.fieldsMatched,
+          saveDelta: evalResult.saveDelta,
           totalElapsedMs: turn.totalElapsedMs,
           modelRequests: turn.modelRequests,
           toolCalls: turn.toolCalls,
@@ -1103,13 +1203,16 @@ async function runLiveExternalAgents(requestedAgents, timeoutMs, desktopKind, co
           retries: turn.retries,
           approvals: turn.approvals,
           screenshots: turn.screenshots,
-          correct,
-          note: turn.error ? turn.error.slice(0, 80) : (correct ? '通过' : `字段/保存未全匹配（save:${beforeState.saveCount}->${afterState.saveCount}）`),
+          correct: evalResult.correct,
+          note: turn.error ? turn.error.slice(0, 80) : (evalResult.correct ? '通过' : evalResult.issues.join('；')),
         });
       }
     }
     console.log('\n--- 外部 Agent 同任务改造前后实机对照（表单 6 字段 + 保存）---');
     console.table(compareReport);
+    if (compareReport.some(item => !item.correct)) {
+      process.exitCode = 1;
+    }
   } finally {
     await runtime.close();
     await env.close();

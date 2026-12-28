@@ -174,6 +174,8 @@ import {
   COMPOSER_ATTACHMENTS_STORAGE_KEY,
   NEW_SESSION_DRAFT_KEY,
   draftKeyForSession,
+  partitionRestoredAttachments,
+  selectRetainedDraftKeys,
   type AttachmentDraftMap,
   type ComposerReplyQuote
 } from "../utils/composerDraft";
@@ -618,6 +620,20 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, []);
   const attachmentDraftsRef = useRef<AttachmentDraftMap>(attachmentDrafts);
   attachmentDraftsRef.current = attachmentDrafts;
+  // R11：用恢复时的对应正文时间戳或当前加载时间初始化，避免首次编辑新文本误淘汰纯附件草稿。
+  const attachmentUpdatedAtRef = useRef<Record<string, number> | null>(null);
+  if (attachmentUpdatedAtRef.current === null) {
+    const initial: Record<string, number> = {};
+    const textUpdatedAt = composerTextStore.getUpdatedAtMap();
+    const baseTs = Date.now();
+    for (const [key, list] of Object.entries(attachmentDrafts)) {
+      if (list.length > 0) {
+        initial[key] = textUpdatedAt[key] ?? baseTs;
+      }
+    }
+    attachmentUpdatedAtRef.current = initial;
+  }
+  const getAttachmentUpdatedAt = () => attachmentUpdatedAtRef.current ?? (attachmentUpdatedAtRef.current = {});
   const pendingAttachmentFilesRef = useRef<Map<string, File>>(new Map());
   const ensuringSessionPromiseRef = useRef<Promise<string | null> | null>(null);
   const runtimeStatusRef = useRef(runtimeStatus);
@@ -715,21 +731,65 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   /** 卸载时取消未执行的审批自动重试，避免定时器在 Provider 销毁后触发 setState。 */
   useEffect(() => () => clearApprovalResync(), [clearApprovalResync]);
 
+  const persistAttachmentDrafts = useCallback((map: AttachmentDraftMap) => {
+    const attUpdatedAt = getAttachmentUpdatedAt();
+    const retainedKeys = selectRetainedDraftKeys(
+      composerTextStore.getUpdatedAtMap(),
+      attUpdatedAt,
+    );
+    const activeKey = draftKeyForSession(activeSessionIdRef.current);
+    saveAttachmentDrafts(map, {
+      retainedKeys,
+      updatedAtByKey: attUpdatedAt,
+      priorityKeys: activeKey === NEW_SESSION_DRAFT_KEY ? [NEW_SESSION_DRAFT_KEY] : [activeKey, NEW_SESSION_DRAFT_KEY],
+    });
+  }, []);
+
+  useEffect(() => {
+    composerTextStore.setRetainedKeysResolver((textUpdatedAt) =>
+      selectRetainedDraftKeys(textUpdatedAt, getAttachmentUpdatedAt()),
+    );
+    return () => {
+      composerTextStore.setRetainedKeysResolver(null);
+    };
+  }, []);
+
   useEffect(() => {
     return window.creaoneHost?.onTraySleepPrepare?.(() => {
       composerTextStore.flush();
+      persistAttachmentDrafts(attachmentDraftsRef.current);
       patchTraySnapshot({
         activeSessionId: activeSessionIdRef.current ?? undefined,
         activeWorkspaceId: activeWorkspaceIdRef.current ?? undefined
       });
     });
-  }, []);
+  }, [persistAttachmentDrafts]);
 
   /** 发送全局 Toast；计时与悬停暂停由 ToastContainer 管理。 */
   const pushToast = useCallback((text: string, kind: "info" | "error" = "info") => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     setToasts((prev) => [...prev, { id, text, kind }].slice(-3));
   }, []);
+
+  // 恢复草稿附件时校验工作区可读性/完整性；发现缺失附件立即显式提示用户重新选择。
+  const checkedRestoredAttachmentsRef = useRef(false);
+  useEffect(() => {
+    if (checkedRestoredAttachmentsRef.current) return;
+    checkedRestoredAttachmentsRef.current = true;
+    const rawEntries = attachmentDraftsRef.current;
+    const missing: string[] = [];
+    for (const list of Object.values(rawEntries)) {
+      const { missingNames } = partitionRestoredAttachments(list, (att) => {
+        if (att.status !== "ready") return false;
+        if (att.kind === "file" && att.path) return Boolean(att.path.trim());
+        return Boolean(att.id && att.name);
+      });
+      missing.push(...missingNames);
+    }
+    if (missing.length > 0) {
+      pushToast(`部分恢复的草稿附件已不可用，请重新选择：${[...new Set(missing)].slice(0, 3).join("、")}`, "error");
+    }
+  }, [pushToast]);
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((item) => item.id !== id));
   }, []);
@@ -798,17 +858,30 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
   }, [applyQueue, pushToast, refreshQueue]);
 
-  /** 原子更新按会话键隔离的附件草稿并持久化就绪元数据 */
+  /** 原子更新按会话键隔离的附件草稿，并与正文草稿按统一最近编辑时间共同持久化 */
   const commitAttachmentDrafts = useCallback(
     (updater: (prev: AttachmentDraftMap) => AttachmentDraftMap) => {
       setAttachmentDrafts((prev) => {
         const next = updater(prev);
+        const nowTs = Date.now();
+        const attUpdatedAt = getAttachmentUpdatedAt();
+        for (const key of Object.keys(next)) {
+          if (next[key] !== prev[key]) {
+            attUpdatedAt[key] = nowTs;
+          }
+        }
+        for (const key of Object.keys(prev)) {
+          if (!(key in next)) {
+            delete attUpdatedAt[key];
+          }
+        }
         attachmentDraftsRef.current = next;
-        saveAttachmentDrafts(next);
+        persistAttachmentDrafts(next);
+        composerTextStore.flush();
         return next;
       });
     },
-    []
+    [persistAttachmentDrafts]
   );
 
   /** 将新建前草稿（文本 + 附件 + Skill 选择）迁移至新创建的会话 ID */
@@ -904,6 +977,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       revokeAttachmentPreviewUrls(list);
     }
     pendingAttachmentFilesRef.current.clear();
+    attachmentUpdatedAtRef.current = {};
     attachmentDraftsRef.current = {};
     setAttachmentDrafts({});
     selectedSkillDraftsRef.current = {};

@@ -1,0 +1,111 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  evaluateExternalCompareTask,
+  evaluateExternalProbe,
+  evaluateTableReadComplete,
+  evaluateTableReadPartialPreserved,
+} from '../scripts/computer-use-verify-criteria.mjs';
+
+test('完整表格读取校验全量唯一行 ID、关键单元格与真实跨页', () => {
+  const rows15 = Array.from({ length: 15 }, (_, idx) => {
+    const n = idx + 1;
+    return { id: `row-${n}`, index: idx, values: [String(n).padStart(3, '0'), n === 7 ? '12.50' : n === 15 ? '99.90' : `${n}.10`] };
+  });
+  const ok = evaluateTableReadComplete({
+    ok: true, completeness: 'complete', endReached: true, pagesRead: 3, rowsTotal: 15, approvals: 1, screenshots: 0, rows: rows15,
+  }, {
+    rowsTotal: 15,
+    requirePagination: true,
+    approvals: 1,
+    screenshots: 0,
+    rowIds: rows15.map(row => row.id),
+    keyCells: [{ rowId: 'row-1', col: 0, value: '001' }, { rowId: 'row-7', col: 1, value: '12.50' }, { rowId: 'row-15', col: 1, value: '99.90' }],
+  });
+  assert.equal(ok.ok, true, ok.issues.join('; '));
+
+  // 重复页
+  const dup = evaluateTableReadComplete({
+    ok: true, completeness: 'complete', endReached: true, pagesRead: 2, rowsTotal: 15, approvals: 1, screenshots: 0,
+    rows: [...rows15, rows15[0]],
+  }, { rowsTotal: 15, requirePagination: true, rowIds: rows15.map(row => row.id) });
+  assert.equal(dup.ok, false);
+  assert.ok(dup.issues.some(item => item.includes('重复行')));
+
+  // 缺末行
+  const missingLast = evaluateTableReadComplete({
+    ok: true, completeness: 'complete', endReached: true, pagesRead: 2, rowsTotal: 14, approvals: 1, screenshots: 0,
+    rows: rows15.slice(0, 14),
+  }, { rowsTotal: 15, requirePagination: true, rowIds: rows15.map(row => row.id) });
+  assert.equal(missingLast.ok, false);
+  assert.ok(missingLast.issues.some(item => item.includes('row-15')));
+
+  // 5 行单页完整
+  const rows5 = rows15.slice(0, 5);
+  const ok5 = evaluateTableReadComplete({
+    ok: true, completeness: 'complete', endReached: true, pagesRead: 1, rowsTotal: 5, approvals: 1, screenshots: 0, rows: rows5,
+  }, { rowsTotal: 5, requirePagination: false, rowIds: rows5.map(row => row.id) });
+  assert.equal(ok5.ok, true);
+});
+
+test('受限 partial 保留必须明确标记 partial 与原因，不能冒充完整跨页通过', () => {
+  const rows5 = Array.from({ length: 5 }, (_, idx) => ({ id: `r-${idx}`, index: idx, values: [String(idx)] }));
+  const partialOk = evaluateTableReadPartialPreserved({
+    ok: true, completeness: 'partial', truncatedReason: 'pagination_unavailable', rowsTotal: 5, rows: rows5,
+  }, 5);
+  assert.equal(partialOk.ok, true);
+  assert.equal(partialOk.category, 'partial_preserved');
+
+  const completeRejectsPartial = evaluateTableReadComplete({
+    ok: true, completeness: 'partial', endReached: false, pagesRead: 1, rowsTotal: 15, rows: rows5,
+  }, { rowsTotal: 15, requirePagination: true });
+  assert.equal(completeRejectsPartial.ok, false);
+
+  const missingReason = evaluateTableReadPartialPreserved({
+    ok: true, completeness: 'partial', truncatedReason: '', rowsTotal: 5, rows: rows5,
+  }, 5);
+  assert.equal(missingReason.ok, false);
+});
+
+test('外部探测区分仅列举窗口与实际读取字段；对照任务强制要求 turn.completed', () => {
+  const listOnly = evaluateExternalProbe({
+    completed: true,
+    desktopToolCalls: 1,
+    toolNames: ['desktop_list_targets'],
+    assistantText: '姓名、部门、项目、预算、负责人、备注',
+    expectedFields: ['姓名', '部门'],
+  });
+  assert.equal(listOnly.channelConnected, true);
+  assert.equal(listOnly.ok, false);
+
+  const observed = evaluateExternalProbe({
+    completed: true,
+    desktopToolCalls: 2,
+    toolNames: ['desktop_list_targets', 'desktop_observe'],
+    assistantText: '可见字段：姓名、部门、项目、预算、负责人、备注',
+    expectedFields: ['姓名', '部门', '项目', '预算', '负责人', '备注'],
+  });
+  assert.equal(observed.ok, true);
+
+  const expectedValues = { 姓名: '张三', 部门: '研发部' };
+  const abortedAfterSave = evaluateExternalCompareTask({
+    completed: false,
+    beforeState: { saveCount: 0, fields: { 姓名: '', 部门: '' } },
+    afterState: { saveCount: 1, fields: { 姓名: '张三', 部门: '研发部' } },
+    expectedValues,
+    desktopKind: 'simulated',
+  });
+  assert.equal(abortedAfterSave.fieldsMatched, true);
+  assert.equal(abortedAfterSave.saveDelta, 1);
+  assert.equal(abortedAfterSave.correct, false, '保存后轮次中止不得判为通过');
+
+  const realRequiredGotSim = evaluateExternalCompareTask({
+    completed: true,
+    beforeState: { saveCount: 0, fields: { 姓名: '', 部门: '' } },
+    afterState: { saveCount: 1, fields: { 姓名: '张三', 部门: '研发部' } },
+    expectedValues,
+    desktopKind: 'simulated (fallback)',
+    requireRealDesktop: true,
+  });
+  assert.equal(realRequiredGotSim.correct, false, '要求真机时模拟结果不得计为真机通过');
+});

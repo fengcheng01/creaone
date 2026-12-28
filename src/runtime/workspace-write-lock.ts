@@ -9,7 +9,7 @@ type Waiter = {
   token: string;
   resolve: (release: () => void) => void;
   reject: (error: unknown) => void;
-  cleanup: () => void;
+  detachAbort: () => void;
 };
 
 type State = {
@@ -44,8 +44,13 @@ export class WorkspaceWriteLock {
       holders.every(holder => holder.sessionId === sessionId);
   }
 
-  private hold(key: string, sessionId: string, token: string, kind: Holder['kind']) {
-    const state = this.state(key);
+  private pruneState(key: string, state: State) {
+    if (this.states.get(key) === state && !state.holders.size && !state.waiters.length) {
+      this.states.delete(key);
+    }
+  }
+
+  private holdInState(key: string, state: State, sessionId: string, token: string, kind: Holder['kind']) {
     if (!this.canAcquire(state, sessionId, kind)) throw busy();
     if (state.holders.has(token)) throw new ApiError(40301, '该工作区写入请求已在执行');
     state.holders.set(token, { sessionId, token, kind });
@@ -54,9 +59,14 @@ export class WorkspaceWriteLock {
       if (released) return;
       released = true;
       state.holders.delete(token);
-      this.pump(key);
-      if (!state.holders.size && !state.waiters.length) this.states.delete(key);
+      this.pump(key, state);
+      this.pruneState(key, state);
     };
+  }
+
+  private hold(key: string, sessionId: string, token: string, kind: Holder['kind']) {
+    const state = this.state(key);
+    return this.holdInState(key, state, sessionId, token, kind);
   }
 
   /** 普通会话轮次和检查点操作不排队，遇到占用立即返回，保持现有交互反馈。 */
@@ -68,37 +78,41 @@ export class WorkspaceWriteLock {
   acquireWorker(key: string, sessionId: string, token: string, signal?: AbortSignal): Promise<() => void> {
     if (signal?.aborted) return Promise.reject(signal.reason ?? new ApiError(40301, '等待工作区写入权已取消'));
     const state = this.state(key);
-    if (this.canAcquire(state, sessionId, 'worker')) return Promise.resolve(this.hold(key, sessionId, token, 'worker'));
+    if (this.canAcquire(state, sessionId, 'worker')) return Promise.resolve(this.holdInState(key, state, sessionId, token, 'worker'));
     return new Promise((resolve, reject) => {
-      const remove = () => {
-        const index = state.waiters.indexOf(waiter);
-        if (index >= 0) state.waiters.splice(index, 1);
+      const detachAbort = () => {
         signal?.removeEventListener('abort', onAbort);
-        if (!state.holders.size && !state.waiters.length) this.states.delete(key);
       };
       const onAbort = () => {
-        remove();
+        const index = state.waiters.indexOf(waiter);
+        if (index >= 0) state.waiters.splice(index, 1);
+        detachAbort();
+        this.pruneState(key, state);
         reject(signal?.reason ?? new ApiError(40301, '等待工作区写入权已取消'));
       };
-      const waiter: Waiter = { sessionId, token, resolve, reject, cleanup: remove };
+      const waiter: Waiter = { sessionId, token, resolve, reject, detachAbort };
       state.waiters.push(waiter);
       signal?.addEventListener('abort', onAbort, { once: true });
       if (signal?.aborted) onAbort();
     });
   }
 
-  private pump(key: string) {
-    const state = this.states.get(key);
-    if (!state) return;
+  private pump(key: string, expectedState?: State) {
+    const state = expectedState ?? this.states.get(key);
+    if (!state || this.states.get(key) !== state) return;
     const index = state.waiters.findIndex(waiter => this.canAcquire(state, waiter.sessionId, 'worker'));
-    if (index < 0) return;
+    if (index < 0) {
+      this.pruneState(key, state);
+      return;
+    }
     const [waiter] = state.waiters.splice(index, 1);
-    waiter.cleanup();
+    waiter.detachAbort();
     try {
-      waiter.resolve(this.hold(key, waiter.sessionId, waiter.token, 'worker'));
+      // 交接期间复用同一个 state，避免末位等待者被移出时删除映射导致第三方并发进入。
+      waiter.resolve(this.holdInState(key, state, waiter.sessionId, waiter.token, 'worker'));
     } catch (error) {
       waiter.reject(error);
-      this.pump(key);
+      this.pump(key, state);
     }
   }
 }

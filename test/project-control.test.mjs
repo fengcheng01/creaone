@@ -3003,3 +3003,201 @@ test('定时计划同事务提交后投递异常直接返回，不重复清理�
     '提交后异常不得再写一条重复的 skip 记录');
   service.deliverOutbox = originalDeliver;
 });
+
+test('R03 同名验收条件保持独立 ID，拒绝重复 ID，且存量重复 ID 不可批量结单', t => {
+  const { repository, store, workspace } = setup(t);
+  const { projectTaskCreateSchema, projectTaskPatchSchema, projectTaskAcceptSchema } = store
+    ? { projectTaskCreateSchema: null, projectTaskPatchSchema: null, projectTaskAcceptSchema: null }
+    : {};
+  void projectTaskCreateSchema; void projectTaskPatchSchema; void projectTaskAcceptSchema;
+
+  const task = repository.createProjectTask(crypto.randomUUID(), {
+    workspaceId: workspace.id,
+    title: '同名条件任务',
+    acceptanceCriteria: [
+      { id: 'c1', text: '检查导出', required: true, status: 'unverified', evidenceRefs: [] },
+      { id: 'c2', text: '检查导出', required: true, status: 'unverified', evidenceRefs: [] },
+    ],
+  });
+  const run = createRun(repository, runFor({ taskId: task.id, workspaceId: workspace.id }));
+  repository.finishRun({ type: 'finishRun', runId: run.id, status: 'succeeded' });
+  const pending = repository.taskDetail(task.id);
+
+  // 仅提交 c2 的证据，c1 仍未验证，必须阻止结单。
+  assert.throws(() => repository.acceptTask(task.id, {
+    requestId: 'r03-partial',
+    expectedRevision: pending.revision,
+    resolutions: [{ id: 'c2', status: 'verified', evidenceRefs: ['test:export-2'] }],
+  }), /仍有 1 项必需验收未验证/u);
+
+  // 更新时拒绝重复 ID。
+  assert.throws(() => repository.updateProjectTask(task.id, {
+    acceptanceCriteria: [
+      { id: 'c2', text: '检查导出', required: true, status: 'unverified', evidenceRefs: [] },
+      { id: 'c2', text: '检查导出', required: true, status: 'unverified', evidenceRefs: [] },
+    ],
+  }, pending.revision), /不能重复/u);
+
+  // 存量重复 ID 脏数据：验收时必须拒绝批量放行。
+  store.run(
+    'UPDATE project_tasks SET acceptance_criteria_json=? WHERE id=?',
+    JSON.stringify([
+      { id: 'dup', text: '检查导出', required: true, status: 'unverified', evidenceRefs: [] },
+      { id: 'dup', text: '检查导出', required: true, status: 'unverified', evidenceRefs: [] },
+    ]),
+    task.id,
+  );
+  const dirty = repository.task(task.id);
+  assert.throws(() => repository.acceptTask(task.id, {
+    requestId: 'r03-dirty',
+    expectedRevision: dirty.revision,
+    resolutions: [{ id: 'dup', status: 'verified', evidenceRefs: ['test:one'] }],
+  }), error => error?.code === 40901 && /重复编号/u.test(error.message));
+});
+
+test('R06 已完成任务锁定验收清单但仍可更正标题，原验收记录保留', t => {
+  const { repository, workspace } = setup(t);
+  const task = repository.createProjectTask(crypto.randomUUID(), {
+    workspaceId: workspace.id,
+    title: '报表导出回归',
+    acceptanceCriteria: [
+      { id: 'c1', text: '核对列顺序', required: true, status: 'unverified', evidenceRefs: [] },
+    ],
+  });
+  const run = createRun(repository, runFor({ taskId: task.id, workspaceId: workspace.id }));
+  repository.finishRun({ type: 'finishRun', runId: run.id, status: 'succeeded' });
+  const pending = repository.taskDetail(task.id);
+  const done = repository.acceptTask(task.id, {
+    requestId: 'r06-accept',
+    expectedRevision: pending.revision,
+    resolutions: [{ id: 'c1', status: 'verified', evidenceRefs: ['test:columns'] }],
+  });
+  assert.equal(done.status, 'done');
+
+  assert.throws(() => repository.updateProjectTask(task.id, {
+    acceptanceCriteria: [
+      ...done.acceptanceCriteria,
+      { id: 'c2', text: '验证 macOS 导出', required: true, status: 'unverified', evidenceRefs: [] },
+    ],
+  }, done.revision), error => error?.code === 40901 && /已锁定/u.test(error.message));
+
+  const renamed = repository.updateProjectTask(task.id, { title: '报表导出回归（更正标题）' }, done.revision);
+  assert.equal(renamed.title, '报表导出回归（更正标题）');
+  assert.equal(renamed.status, 'done');
+  assert.equal(renamed.acceptanceCriteria.length, 1);
+  assert.equal(renamed.acceptanceCriteria[0].status, 'verified');
+  assert.ok(renamed.events.some(event => event.kind === 'completed'));
+});
+
+test('R07 复合游标分页在同毫秒、不同时间与执行记录下无漏项无重复且总数恒定', t => {
+  const { repository, store, workspace } = setup(t);
+  const insertTask = (id, updatedAt, status = 'todo') => {
+    store.run(
+      `INSERT INTO project_tasks(id,workspace_id,title,description,priority,status,assignee_kind,acceptance_criteria_json,
+        has_waivers,source_kind,source_ref,revision,created_at,updated_at)
+       VALUES(?,?,?,'','normal',?,'none','[]',0,'manual','',1,?,?)`,
+      id, workspace.id, `任务 ${id}`, status, updatedAt, updatedAt,
+    );
+  };
+  const collectAll = (filters, limit) => {
+    const collected = [];
+    const totals = new Set();
+    let before;
+    for (let i = 0; i < 20; i += 1) {
+      const page = repository.tasks({ ...filters, limit, ...(before ? { before } : {}) });
+      totals.add(page.total);
+      collected.push(...page.items);
+      if (!page.nextBefore) break;
+      before = page.nextBefore;
+    }
+    return { ids: collected.map(item => item.id), totals: [...totals] };
+  };
+
+  // 同毫秒 35 张 f-00..f-34
+  const sameTs = '2026-12-27T10:00:00.000Z';
+  for (let i = 0; i < 35; i += 1) insertTask(`f-${String(i).padStart(2, '0')}`, sameTs);
+  const resF = collectAll({ workspaceId: workspace.id }, 30);
+  assert.equal(resF.ids.length, 35);
+  assert.equal(new Set(resF.ids).size, 35);
+  assert.deepEqual(resF.totals, [35]);
+
+  // 旧版纯时间游标安全降级回首屏
+  const legacyFallback = repository.tasks({ workspaceId: workspace.id, limit: 30, before: sameTs });
+  assert.equal(legacyFallback.items.length, 30);
+  assert.equal(legacyFallback.total, 35);
+
+  // 非法 v1: 游标拒绝
+  assert.throws(() => repository.tasks({ workspaceId: workspace.id, before: 'v1:invalid!!!' }), error => error?.code === 40001);
+
+  // 清空后测试 0-00..0-34 同毫秒
+  store.run('DELETE FROM project_tasks');
+  for (let i = 0; i < 35; i += 1) insertTask(`0-${String(i).padStart(2, '0')}`, sameTs);
+  const res0 = collectAll({ workspaceId: workspace.id }, 30);
+  assert.equal(res0.ids.length, 35);
+  assert.equal(new Set(res0.ids).size, 35);
+  assert.deepEqual(res0.totals, [35]);
+
+  // 不同时间 35 张
+  store.run('DELETE FROM project_tasks');
+  for (let i = 0; i < 35; i += 1) {
+    insertTask(`0-diff-${String(i).padStart(2, '0')}`, new Date(Date.parse(sameTs) - i * 1000).toISOString());
+  }
+  const resDiff = collectAll({ workspaceId: workspace.id }, 30);
+  assert.equal(resDiff.ids.length, 35);
+  assert.equal(new Set(resDiff.ids).size, 35);
+  assert.deepEqual(resDiff.totals, [35]);
+
+  // 4 条同毫秒执行记录，每页 2 条
+  for (let i = 0; i < 4; i += 1) {
+    const run = runFor({ workspaceId: workspace.id, idempotencyKey: `r07-run-${i}` });
+    run.id = `r07-run-${i}`;
+    run.createdAt = sameTs;
+    run.updatedAt = sameTs;
+    createRun(repository, run, `r07-out-${i}`);
+  }
+  const page1 = repository.runs({ workspaceId: workspace.id, limit: 2 });
+  assert.equal(page1.items.length, 2);
+  assert.ok(page1.nextBefore);
+  const page2 = repository.runs({ workspaceId: workspace.id, limit: 2, before: page1.nextBefore });
+  assert.equal(page2.items.length, 2);
+  assert.equal(page2.nextBefore, undefined);
+  assert.equal(new Set([...page1.items, ...page2.items].map(item => item.id)).size, 4);
+});
+
+test('R09 更新定时计划文案保留原间隔触发锚点，改周期/启停/时区则重算', t => {
+  const { repository, workspace } = setup(t);
+  const bot = repository.createBot(crypto.randomUUID(), {
+    name: '间隔锚点Bot', kind: 'project', workspaceId: workspace.id,
+    preferredHarnessId: 'creaone-native', allowedHarnesses: ['creaone-native'], permissionCap: 'read_only',
+  });
+  const base = new Date('2026-12-27T01:00:00.000Z'); // 上海时间 09:00
+  const schedule = repository.createSchedule(crypto.randomUUID(), bot.id, {
+    jobKind: 'general', enabled: true, prompt: '原提示词', timezone: 'Asia/Shanghai',
+    rule: { scheduleType: 'interval', everyMinutes: 60 },
+  });
+  // 固定锚点为 10:00（02:00Z）
+  const anchor = new Date(base.getTime() + 60 * 60_000).toISOString();
+  repository.advanceSchedule(schedule.id, schedule.revision, null, anchor);
+
+  // 在 09:55 仅修改提示词 -> 必须保留 10:00（02:00Z）
+  const at0955 = new Date('2026-12-27T01:55:00.000Z');
+  const updatedPrompt = repository.updateSchedule(schedule.id, { prompt: '新提示词' }, bot.id, at0955);
+  assert.equal(updatedPrompt.nextDueAt, anchor, '仅改提示词不得推迟间隔计划');
+
+  // 已过到期点 10:01 仅修改提示词 -> 仍保留 10:00 交由调度器按策略处理，不吞槽
+  const at1001 = new Date('2026-12-27T02:01:00.000Z');
+  const updatedAfterDue = repository.updateSchedule(schedule.id, { prompt: '再次改文案' }, bot.id, at1001);
+  assert.equal(updatedAfterDue.nextDueAt, anchor);
+
+  // 显式修改间隔 -> 重算
+  const changedInterval = repository.updateSchedule(schedule.id, {
+    rule: { scheduleType: 'interval', everyMinutes: 30 },
+  }, bot.id, at0955);
+  assert.equal(changedInterval.nextDueAt, new Date(at0955.getTime() + 30 * 60_000).toISOString());
+
+  // 显式暂停 -> 清空 nextDueAt，再启用 -> 重算
+  const paused = repository.updateSchedule(schedule.id, { enabled: false }, bot.id, at0955);
+  assert.equal(paused.nextDueAt, null);
+  const resumed = repository.updateSchedule(schedule.id, { enabled: true }, bot.id, at0955);
+  assert.equal(resumed.nextDueAt, new Date(at0955.getTime() + 30 * 60_000).toISOString());
+});

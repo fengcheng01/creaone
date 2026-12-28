@@ -2,7 +2,10 @@ import { randomUUID } from 'node:crypto';
 import type { SQLInputValue } from 'node:sqlite';
 import { ApiError } from '../shared/errors.ts';
 import {
+  decodeProjectControlCursor,
+  encodeProjectControlCursor,
   nextScheduleDue,
+  resolveUpdatedScheduleNextDue,
   type AcceptanceCriterion,
   type AcceptProjectTaskInput,
   type BotMemory,
@@ -663,7 +666,7 @@ export class ProjectControlRepository {
     return this.schedule(id);
   }
 
-  updateSchedule(id: string, raw: Record<string, unknown>, expectedBotId?: string): BotSchedule {
+  updateSchedule(id: string, raw: Record<string, unknown>, expectedBotId?: string, nowDate = new Date()): BotSchedule {
     const input = botSchedulePatchSchema.parse(raw);
     const current = this.schedule(id);
     if (expectedBotId && current.botId !== expectedBotId) {
@@ -693,7 +696,7 @@ export class ProjectControlRepository {
     if (enabled && jobKind === 'incremental_review' && !targetRef) {
       throw new ApiError(40001, '增量审查必须指定目标分支');
     }
-    const nextDueAt = enabled ? nextScheduleDue(rule, timezone, new Date()) : null;
+    const nextDueAt = resolveUpdatedScheduleNextDue(current, { enabled, timezone, rule }, nowDate);
     if (enabled && !nextDueAt) {
       throw new ApiError(40001, '一次性计划的执行时间已经过去，请先修改为未来时间');
     }
@@ -737,16 +740,29 @@ export class ProjectControlRepository {
   tasks(filters: { workspaceId?: string; status?: string; query?: string; limit?: number; before?: string } = {}): {
     items: ProjectTask[]; total: number; nextBefore?: string;
   } {
-    const where = ['t.archived_at IS NULL'];
-    const values: SQLInputValue[] = [];
-    if (filters.workspaceId) { where.push('t.workspace_id=?'); values.push(filters.workspaceId); }
-    if (filters.status) { where.push('t.status=?'); values.push(filters.status); }
+    const filterWhere = ['t.archived_at IS NULL'];
+    const filterValues: SQLInputValue[] = [];
+    if (filters.workspaceId) { filterWhere.push('t.workspace_id=?'); filterValues.push(filters.workspaceId); }
+    if (filters.status) { filterWhere.push('t.status=?'); filterValues.push(filters.status); }
     if (filters.query?.trim()) {
-      where.push('(t.title LIKE ? ESCAPE \'\\\' OR t.description LIKE ? ESCAPE \'\\\')');
+      filterWhere.push('(t.title LIKE ? ESCAPE \'\\\' OR t.description LIKE ? ESCAPE \'\\\')');
       const escaped = filters.query.trim().replace(/[\\%_]/gu, '\\$&');
-      values.push(`%${escaped}%`, `%${escaped}%`);
+      filterValues.push(`%${escaped}%`, `%${escaped}%`);
     }
-    if (filters.before) { where.push('(t.updated_at < ? OR (t.updated_at = ? AND t.id < ?))'); values.push(filters.before, filters.before, filters.before); }
+    const pageWhere = [...filterWhere];
+    const pageValues = [...filterValues];
+    if (filters.before) {
+      let cursor: { timestamp: string; id: string } | null;
+      try {
+        cursor = decodeProjectControlCursor(filters.before);
+      } catch {
+        throw new ApiError(40001, '无效的分页游标');
+      }
+      if (cursor) {
+        pageWhere.push('(t.updated_at < ? OR (t.updated_at = ? AND t.id < ?))');
+        pageValues.push(cursor.timestamp, cursor.timestamp, cursor.id);
+      }
+    }
     const limit = Math.max(1, Math.min(100, filters.limit ?? 50));
     const rows = this.store.all<TaskRow>(
       `SELECT t.id, t.workspace_id AS workspaceId, w.name AS workspaceName, t.title, t.description, t.priority,
@@ -757,13 +773,20 @@ export class ProjectControlRepository {
         t.source_kind AS sourceKind, t.source_ref AS sourceRef, t.parent_id AS parentId, t.dedupe_key AS dedupeKey,
         t.revision, t.archived_at AS archivedAt, t.created_at AS createdAt, t.updated_at AS updatedAt
        FROM project_tasks t JOIN workspaces w ON w.id=t.workspace_id
-       WHERE ${where.join(' AND ')} ORDER BY t.updated_at DESC, t.id DESC LIMIT ?`,
-      ...values, limit + 1,
+       WHERE ${pageWhere.join(' AND ')} ORDER BY t.updated_at DESC, t.id DESC LIMIT ?`,
+      ...pageValues, limit + 1,
     );
     const items = rows.slice(0, limit).map(taskValue);
-    const total = this.store.get<{ total: number }>(`SELECT count(*) AS total FROM project_tasks t WHERE ${where.join(' AND ')}`,
-      ...values)?.total ?? 0;
-    return { items, total, ...(rows.length > limit ? { nextBefore: items.at(-1)!.updatedAt } : {}) };
+    const total = this.store.get<{ total: number }>(
+      `SELECT count(*) AS total FROM project_tasks t WHERE ${filterWhere.join(' AND ')}`,
+      ...filterValues,
+    )?.total ?? 0;
+    const last = items.at(-1);
+    return {
+      items,
+      total,
+      ...(rows.length > limit && last ? { nextBefore: encodeProjectControlCursor(last.updatedAt, last.id) } : {}),
+    };
   }
 
   task(id: string): ProjectTask {
@@ -836,6 +859,9 @@ export class ProjectControlRepository {
     const input = projectTaskPatchSchema.parse(raw);
     const current = this.task(id);
     if (current.revision !== expectedRevision) throw new ApiError(40901, '任务卡已变化，请刷新后重试');
+    if (current.status === 'done' && input.acceptanceCriteria !== undefined) {
+      throw new ApiError(40901, '已完成任务的验收清单已锁定，不能修改；请新建关联任务跟进新增要求');
+    }
     const columns: string[] = [];
     const values: SQLInputValue[] = [];
     const add = (column: string, value: SQLInputValue) => { columns.push(column + '=?'); values.push(value); };
@@ -843,15 +869,40 @@ export class ProjectControlRepository {
     if (input.description !== undefined) add('description', input.description);
     if (input.priority !== undefined) add('priority', input.priority);
     if (input.dueAt !== undefined) add('due_at', input.dueAt);
+    const rewrittenHistoryNotes: string[] = [];
     if (input.acceptanceCriteria !== undefined) {
-      add('acceptance_criteria_json', JSON.stringify(input.acceptanceCriteria));
-      add('has_waivers', input.acceptanceCriteria.some(item => item.status === 'waived') ? 1 : 0);
+      const existingById = new Map<string, AcceptanceCriterion>();
+      for (const item of current.acceptanceCriteria) {
+        if (!existingById.has(item.id)) existingById.set(item.id, item);
+      }
+      const normalizedCriteria = input.acceptanceCriteria.map(item => {
+        const previous = existingById.get(item.id);
+        if (previous && previous.text !== item.text && previous.status !== 'unverified') {
+          rewrittenHistoryNotes.push(
+            `验收条件「${previous.text}」已改写为「${item.text}」，原结论（${previous.status}）已重置为未验证`,
+          );
+          return {
+            ...item,
+            status: 'unverified' as const,
+            evidenceRefs: [],
+            verifiedAt: undefined,
+            waivedReason: undefined,
+            waivedBy: undefined,
+          };
+        }
+        return item;
+      });
+      add('acceptance_criteria_json', JSON.stringify(normalizedCriteria));
+      add('has_waivers', normalizedCriteria.some(item => item.status === 'waived') ? 1 : 0);
     }
     columns.push('revision=revision+1', 'updated_at=?');
     values.push(now(), id, expectedRevision);
     this.store.transaction(() => {
       const result = this.store.run(`UPDATE project_tasks SET ${columns.join(', ')} WHERE id=? AND revision=?`, ...values);
       if (Number(result.changes) !== 1) throw new ApiError(40901, '任务卡已变化，请刷新后重试');
+      for (const note of rewrittenHistoryNotes) {
+        this.event(id, 'comment', note);
+      }
     });
     return this.taskDetail(id);
   }
@@ -883,7 +934,18 @@ export class ProjectControlRepository {
     if (filters.sessionId) { where.push('session_id=?'); values.push(filters.sessionId); }
     if (filters.status) { where.push('status=?'); values.push(filters.status); }
     if (filters.workspaceId) { where.push('workspace_id=?'); values.push(filters.workspaceId); }
-    if (filters.before) { where.push('created_at < ?'); values.push(filters.before); }
+    if (filters.before) {
+      let cursor: { timestamp: string; id: string } | null;
+      try {
+        cursor = decodeProjectControlCursor(filters.before);
+      } catch {
+        throw new ApiError(40001, '无效的分页游标');
+      }
+      if (cursor) {
+        where.push('(created_at < ? OR (created_at = ? AND id < ?))');
+        values.push(cursor.timestamp, cursor.timestamp, cursor.id);
+      }
+    }
     const limit = Math.max(1, Math.min(200, filters.limit ?? 50));
     const rows = this.store.all<RunRow>(
       `SELECT id, task_id AS taskId, bot_id AS botId, schedule_id AS scheduleId, scheduled_for AS scheduledFor,
@@ -899,7 +961,11 @@ export class ProjectControlRepository {
        ORDER BY created_at DESC, id DESC LIMIT ?`, ...values, limit + 1,
     );
     const items = rows.slice(0, limit).map(runValue);
-    return { items, ...(rows.length > limit ? { nextBefore: items.at(-1)!.createdAt } : {}) };
+    const last = items.at(-1);
+    return {
+      items,
+      ...(rows.length > limit && last ? { nextBefore: encodeProjectControlCursor(last.createdAt, last.id) } : {}),
+    };
   }
 
   run(id: string): ExecutionRun {
@@ -1737,8 +1803,16 @@ export class ProjectControlRepository {
     const task = this.task(taskId);
     if (task.revision !== input.expectedRevision) throw new ApiError(40901, '任务卡已变化，请刷新后重试');
     if (task.status !== 'pending_acceptance') throw new ApiError(40901, '只有待验收任务可以确认完成');
-    const resolutions = new Map((input.resolutions ?? []).map(item => [item.id, item]));
-    const currentIds = new Set(task.acceptanceCriteria.map(item => item.id));
+    const criterionIds = task.acceptanceCriteria.map(item => item.id);
+    if (new Set(criterionIds).size !== criterionIds.length) {
+      throw new ApiError(40901, '任务存在重复编号的验收条件，请先在编辑中核对区分后再验收');
+    }
+    const rawResolutions = input.resolutions ?? [];
+    if (new Set(rawResolutions.map(item => item.id)).size !== rawResolutions.length) {
+      throw new ApiError(40001, '验收决议编号不能重复');
+    }
+    const resolutions = new Map(rawResolutions.map(item => [item.id, item]));
+    const currentIds = new Set(criterionIds);
     if ([...resolutions.keys()].some(id => !currentIds.has(id))) throw new ApiError(40001, '验收项不属于当前任务');
     const criteria = task.acceptanceCriteria.map(item => {
       const resolution = resolutions.get(item.id);

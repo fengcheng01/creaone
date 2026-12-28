@@ -24,7 +24,8 @@ interface Options {
   startDag: (runId: string, consumeQueueItem: () => void) => Promise<void>;
   /** 在当前事务内同步 DAG 需求与历史正文；返回的函数在事务提交后广播运行变更。 */
   editDagPrompt?: (runId: string, prompt: string) => (() => void) | void;
-  cancelQueuedDag?: (runId: string) => void;
+  /** 在当前事务内取消尚未出队的自由编排运行；返回的函数在事务提交后清理资源并广播。 */
+  cancelQueuedDag?: (runId: string) => (() => void) | void;
   /** 手动撤回队列中绑定了执行记录的任务卡/Bot 消息时同步取消对应 Run 并释放任务卡。 */
   cancelQueuedExecutionRun?: (runId: string, reason: string) => void;
   /** 已登记未了结的「停止当前轮并发送」时由优先操作接管推进，普通队列保持暂停。 */
@@ -114,7 +115,10 @@ export class MessageQueues {
     return this.starting.has(id) || this.options.isBusy(id);
   }
 
-  add(id: string, input: MessageInput, options?: { executionRunId?: string }) {
+  add(id: string, input: MessageInput, options?: {
+    executionRunId?: string;
+    executionSource?: MessageQueueMessageItem['executionSource'];
+  }) {
     const q = this.get(id);
     const { store, hasPending } = this.options;
     if (hasPending(id)) q.paused = approval;
@@ -122,6 +126,7 @@ export class MessageQueues {
     q.items.push({
       id: randomUUID(), kind: 'message', queuedAt: new Date().toISOString(),
       ...(options?.executionRunId ? { executionRunId: options.executionRunId } : {}),
+      ...(options?.executionSource ? { executionSource: options.executionSource } : {}),
       // 入队瞬间冻结协同快照：之后改设置只影响后续新提交的消息；队列文本编辑只改正文，不替换快照。
       // 已带快照的输入（如从“停止当前轮并发送”转为排队）沿用原快照。
       input: {
@@ -346,6 +351,7 @@ export class MessageQueues {
     }
     let retiredStep: { id: string; message: string } | undefined;
     let dagEdit: { runId: string; content: string } | null = null;
+    let removedDagRunId: string | null = null;
     let removedExecutionRunId: string | null = null;
     if (change.op === 'pause') q.paused = '已手动暂停';
     else {
@@ -390,7 +396,7 @@ export class MessageQueues {
         }
       }
       if (change.op === 'remove') {
-        if (item.kind === 'dag') this.options.cancelQueuedDag?.(item.runId);
+        if (item.kind === 'dag') removedDagRunId = item.runId;
         if (item.kind === 'message' && item.executionRunId) removedExecutionRunId = item.executionRunId;
         q.items.splice(i, 1);
       }
@@ -400,15 +406,21 @@ export class MessageQueues {
         [q.items[i], q.items[j]] = [q.items[j], q.items[i]];
       }
     }
-    // 先完成容量预检，再让队列、DAG 需求、入队历史及关联执行取消在同一事务里一起生效。
+    // 先完成容量预检，再让队列、DAG 需求/取消、入队历史及关联执行取消在同一事务里一起生效。
     this.checkCapacity(q);
-    if (dagEdit || retiredStep || removedExecutionRunId) {
-      const notifyChange = this.options.store.transaction(() => {
+    if (dagEdit || retiredStep || removedExecutionRunId || removedDagRunId) {
+      const callbacks = this.options.store.transaction(() => {
+        const list: Array<() => void> = [];
         const notify = dagEdit
           ? this.options.editDagPrompt?.(dagEdit.runId, dagEdit.content)
           : retiredStep
             ? this.options.guidance?.retireStep(id, retiredStep.id, retiredStep.message)
             : undefined;
+        if (notify) list.push(notify);
+        if (removedDagRunId) {
+          const finalizeDag = this.options.cancelQueuedDag?.(removedDagRunId);
+          if (finalizeDag) list.push(finalizeDag);
+        }
         if (removedExecutionRunId) {
           const reason = '已在会话队列中手动撤回';
           if (this.options.cancelQueuedExecutionRun) {
@@ -424,9 +436,9 @@ export class MessageQueues {
           }
         }
         this.save(q, false);
-        return notify;
+        return list;
       });
-      notifyChange?.();
+      for (const callback of callbacks) callback();
       this.notify(q);
       return q;
     }

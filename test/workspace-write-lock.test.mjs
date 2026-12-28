@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
+import { SessionRouter } from '../src/runtime/harnesses/session-router.ts';
 import { WorkspaceWriteLock } from '../src/runtime/workspace-write-lock.ts';
+import { Store } from '../src/storage/db.ts';
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
@@ -73,4 +78,120 @@ test('不同工作区可以并行，取消等待不会遗留占用', async () =>
   const releaseRetry = await lock.acquireWorker('/repo-a', 'session-b', 'worker-retry');
   releaseRetry();
   releaseB();
+});
+
+test('末位等待者交接后第三方会话被拒绝、其他 Worker 必须串行等待', async () => {
+  const lock = new WorkspaceWriteLock();
+  const releaseA = lock.acquireSession('/repo', 'A', 'turn-A');
+  const waitingB = lock.acquireWorker('/repo', 'B', 'worker-B');
+  releaseA();
+  // 重复释放旧持有者必须保持幂等，不能误释放新持有者 B。
+  releaseA();
+  const releaseB = await waitingB;
+
+  assert.throws(() => lock.acquireSession('/repo', 'C', 'turn-C'), { code: 40301 },
+    'B 已通过末位交接获锁后，C 会话必须被拒绝');
+
+  let dEntries = 0;
+  const waitingD = lock.acquireWorker('/repo', 'D', 'worker-D').then(release => {
+    dEntries += 1;
+    return release;
+  });
+  await tick();
+  assert.equal(dEntries, 0, 'B 持有期间 D Worker 必须等待');
+
+  releaseB();
+  releaseB();
+  const releaseD = await waitingD;
+  assert.equal(dEntries, 1, 'B 释放后 D 只能进入一次');
+  assert.throws(() => lock.acquireSession('/repo', 'C', 'turn-C-during-D'), { code: 40301 });
+
+  releaseD();
+  const releaseC = lock.acquireSession('/repo', 'C', 'turn-C-after-D');
+  releaseC();
+});
+
+test('多等待者交接与取消最后等待者后均不破坏互斥状态', async () => {
+  const lock = new WorkspaceWriteLock();
+  const releaseA = lock.acquireSession('/repo', 'A', 'turn-A');
+  const controllerB = new AbortController();
+  const waitingB = lock.acquireWorker('/repo', 'B', 'worker-B', controllerB.signal);
+  const waitingC = lock.acquireWorker('/repo', 'C', 'worker-C');
+  controllerB.abort(new Error('B 取消'));
+  await assert.rejects(waitingB, /B 取消/);
+
+  releaseA();
+  const releaseC = await waitingC;
+  assert.throws(() => lock.acquireSession('/repo', 'D', 'turn-D'), { code: 40301 });
+
+  const waitingE = lock.acquireWorker('/repo', 'E', 'worker-E');
+  releaseC();
+  const releaseE = await waitingE;
+  assert.throws(() => lock.acquireSession('/repo', 'F', 'turn-F'), { code: 40301 });
+  releaseE();
+
+  // 最后等待者取消并释放后，可正常重新获取。
+  const releaseG = lock.acquireSession('/repo', 'G', 'turn-G');
+  const controllerH = new AbortController();
+  const waitingH = lock.acquireWorker('/repo', 'H', 'worker-H', controllerH.signal);
+  controllerH.abort(new Error('H 取消'));
+  await assert.rejects(waitingH, /H 取消/);
+  releaseG();
+  const releaseI = lock.acquireSession('/repo', 'I', 'turn-I');
+  releaseI();
+});
+
+test('R00 SessionRouter 路由层：withCheckpointLock 交接给末位等待 Worker 后，第三方检查点回调不得进入', async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-router-lock-')));
+  const repoDir = join(home, 'repo');
+  mkdirSync(repoDir);
+  const store = new Store(home);
+  t.after(() => {
+    store.close();
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+  const ws = store.createWorkspace({ name: '锁测试空间', kind: 'coding', rootPath: repoDir });
+  const sA = store.createSession({ workspaceId: ws.id, title: 'A' });
+  const sB = store.createSession({ workspaceId: ws.id, title: 'B' });
+  const sC = store.createSession({ workspaceId: ws.id, title: 'C' });
+
+  const router = new SessionRouter({
+    store,
+    native: { loop: { active: () => false, isActive: () => false, forget() {} } },
+    registry: { has: () => false, get: () => { throw new Error('unused'); } },
+    checkpoints: {},
+    snapshots: {},
+    gate: { hasPending: () => false },
+    publish() {},
+  });
+
+  const holdA = Promise.withResolvers();
+  const enteredA = Promise.withResolvers();
+  const checkpointA = router.withCheckpointLock(sA.id, repoDir, async () => {
+    enteredA.resolve();
+    await holdA.promise;
+  });
+  await enteredA.promise;
+
+  const controllerB = new AbortController();
+  const waitingB = router.acquireWorkspaceWriteLock(sB.id, repoDir, 'worker-B', controllerB.signal);
+  holdA.resolve();
+  await checkpointA;
+  const releaseB = await waitingB;
+
+  let cEntered = 0;
+  await assert.rejects(
+    router.withCheckpointLock(sC.id, repoDir, async () => {
+      cEntered += 1;
+    }),
+    error => error?.code === 40301,
+    'Worker B 持有写锁期间，检查点 C 必须被拒绝',
+  );
+  assert.equal(cEntered, 0, '检查点 C 回调绝不得进入');
+
+  releaseB();
+  await router.withCheckpointLock(sC.id, repoDir, async () => {
+    cEntered += 1;
+  });
+  assert.equal(cEntered, 1, 'Worker B 释放后检查点 C 可正常进入一次');
 });

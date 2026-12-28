@@ -6,6 +6,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createKeychain } from '../electron/keychain.ts';
 import { MessageQueues } from '../src/runtime/message-queue.ts';
+import { WorkspaceWriteLock } from '../src/runtime/workspace-write-lock.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { WorkflowPipelineEngine } from '../src/runtime/workflow-pipeline.ts';
 import { Store } from '../src/storage/db.ts';
@@ -404,6 +405,30 @@ test('编排创建运行记录与消费队首同事务，提交失败不会留�
   assert.deepEqual(queues.get(session.id).items, []);
   assert.equal(pipeline.hasActiveRun(session.id), true);
   await pipeline.abort(run.id);
+});
+
+test('编排创建运行记录与工作区写锁交接互斥', async () => {
+  const lock = new WorkspaceWriteLock();
+  const releaseA = lock.acquireSession('/repo-stability', 'session-a', 'turn-a');
+  const waitingB = lock.acquireWorker('/repo-stability', 'session-b', 'worker-b');
+  releaseA();
+  releaseA();
+  const releaseB = await waitingB;
+  assert.throws(() => lock.acquireSession('/repo-stability', 'session-c', 'turn-c'), { code: 40301 },
+    '末位等待者获锁后第三方会话必须被拒绝');
+  let dAcquired = false;
+  const waitingD = lock.acquireWorker('/repo-stability', 'session-d', 'worker-d').then(release => {
+    dAcquired = true;
+    return release;
+  });
+  await delay(0);
+  assert.equal(dAcquired, false, 'B 持有期间 D Worker 必须等待');
+  releaseB();
+  const releaseD = await waitingD;
+  assert.equal(dAcquired, true);
+  releaseD();
+  const releaseC = lock.acquireSession('/repo-stability', 'session-c', 'turn-c-after');
+  releaseC();
 });
 
 test('异步探测期间暂停流水线，显式继续前不创建运行或消费队首', { timeout: 20000 }, async t => {

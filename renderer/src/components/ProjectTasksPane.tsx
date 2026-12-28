@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle, Archive, Bot, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Pencil, Play, Plus,
-  RefreshCw, RotateCcw, Search, Send, ShieldCheck, Square, User, X,
+  AlertTriangle, Archive, ArrowDown, ArrowUp, Bot, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Pencil, Play, Plus,
+  RefreshCw, RotateCcw, Search, Send, ShieldCheck, Square, Trash2, User, X,
 } from "lucide-react";
 import { useOpenSession } from "../hooks/useOpenSession";
 import { apiClient } from "../api/client";
@@ -12,8 +12,15 @@ import { clearTaskFocus, peekTaskFocus } from "../utils/taskFocus";
 import { confirmAction } from "../utils/appDialog";
 import {
   PROJECT_CONTROL_LIVE_DEBOUNCE_MS, collectProjectTaskPages, createLiveOpenHandler, isCurrentLiveResponse,
-  pickLiveTaskDetail, resolveTaskSelection, updateEntityDraft,
+  isTaskDetailActionable, pickLiveTaskDetail, resolveTaskSelection, updateEntityDraft,
+  type TaskDetailSlot,
 } from "../utils/projectControlLive";
+import {
+  addCriterionRow, buildProjectTaskPatch, formatLocalDateTimeInput, getLocalTimeZoneDisplay,
+  initCriterionRows, moveCriterionRow, parseLocalDateTimeToIso, removeCriterionRow,
+  serializeCriterionRows, toggleCriterionRowRequired, updateCriterionRowText,
+  type EditableCriterionRow,
+} from "../utils/projectTaskEditor";
 import { rememberBotFocus } from "../utils/botFocus";
 
 const statusLabel: Record<ProjectTaskStatus, string> = {
@@ -138,35 +145,116 @@ function AssignDialog({ task, bots, busy, onClose, onSubmit }: {
   );
 }
 
-function CreateTaskDialog({ defaultWorkspaceId, onClose, onCreated }: {
+function CriteriaRowEditor({
+  rows,
+  originalById,
+  disabled,
+  onChange,
+}: {
+  rows: EditableCriterionRow[];
+  originalById?: ReadonlyMap<string, AcceptanceCriterion>;
+  disabled?: boolean;
+  onChange: (next: EditableCriterionRow[]) => void;
+}) {
+  return (
+    <div className="pc-criteria-editor">
+      {rows.map((row, index) => (
+        <div key={row.id} className="pc-criterion-edit-row">
+          <div className="pc-criterion-edit-main">
+            <input
+              type="text"
+              value={row.text}
+              disabled={disabled}
+              placeholder={`验收条件 ${index + 1}`}
+              aria-label={`验收条件 ${index + 1}`}
+              onChange={event => onChange(updateCriterionRowText(rows, row.id, event.target.value, originalById))}
+            />
+            <div className="pc-criterion-edit-meta">
+              <code title={row.id}>{String(index + 1).padStart(2, "0")}</code>
+              {row.textModified
+                ? <span className="pc-chip pc-chip-amber">已改写·将重置为未验证</span>
+                : row.status === "verified"
+                  ? <span className="pc-chip pc-chip-green">实测通过</span>
+                  : row.status === "waived"
+                    ? <span className="pc-chip pc-chip-amber">显式豁免</span>
+                    : <span className="pc-chip pc-chip-muted">未验证</span>}
+              <label className="pc-checkbox-inline">
+                <input
+                  type="checkbox"
+                  checked={row.required}
+                  disabled={disabled}
+                  onChange={() => onChange(toggleCriterionRowRequired(rows, row.id))}
+                />
+                必需
+              </label>
+            </div>
+          </div>
+          <div className="pc-criterion-edit-ops">
+            <button type="button" className="icon-btn" aria-label={`上移验收条件 ${index + 1}`}
+              disabled={disabled || index === 0}
+              onClick={() => onChange(moveCriterionRow(rows, row.id, "up"))}>
+              <ArrowUp size={13} />
+            </button>
+            <button type="button" className="icon-btn" aria-label={`下移验收条件 ${index + 1}`}
+              disabled={disabled || index === rows.length - 1}
+              onClick={() => onChange(moveCriterionRow(rows, row.id, "down"))}>
+              <ArrowDown size={13} />
+            </button>
+            <button type="button" className="icon-btn" aria-label={`删除验收条件 ${index + 1}`}
+              disabled={disabled}
+              onClick={() => onChange(removeCriterionRow(rows, row.id))}>
+              <Trash2 size={13} />
+            </button>
+          </div>
+        </div>
+      ))}
+      <button type="button" className="pc-ghost pc-add-criterion" disabled={disabled}
+        onClick={() => onChange(addCriterionRow(rows))}>
+        <Plus size={13} />添加验收条件
+      </button>
+    </div>
+  );
+}
+
+function CreateTaskDialog({ defaultWorkspaceId, parentTask, onClose, onCreated }: {
   defaultWorkspaceId: string;
+  parentTask?: ProjectTask | null;
   onClose: () => void;
   onCreated: (task: ProjectTask) => void;
 }) {
   const { workspaces, pushToast } = useWorkbench();
+  const localTz = useMemo(() => getLocalTimeZoneDisplay(), []);
   const [title, setTitle] = useState("");
-  const [description, setDescription] = useState("");
-  const [workspaceId, setWorkspaceId] = useState(defaultWorkspaceId || workspaces[0]?.id || "");
+  const [description, setDescription] = useState(
+    parentTask ? `关联自已完成任务「${parentTask.title}」（${parentTask.id}）的新增要求：` : "",
+  );
+  const [workspaceId, setWorkspaceId] = useState(parentTask?.workspaceId || defaultWorkspaceId || workspaces[0]?.id || "");
   const [priority, setPriority] = useState<"low" | "normal" | "high" | "urgent">("normal");
   const [dueAt, setDueAt] = useState("");
-  const [criteriaText, setCriteriaText] = useState("");
+  const [criteriaRows, setCriteriaRows] = useState<EditableCriterionRow[]>([]);
   const [busy, setBusy] = useState(false);
   const submit = async () => {
     if (!title.trim() || !workspaceId || busy) return;
+    let dueAtIso: string | undefined;
+    if (dueAt.trim()) {
+      const parsed = parseLocalDateTimeToIso(dueAt);
+      if (!parsed.ok) {
+        pushToast(parsed.error, "error");
+        return;
+      }
+      dueAtIso = parsed.iso;
+    }
     setBusy(true);
     try {
-      const criteria = criteriaText.split(/\r?\n/u).map(line => line.trim()).filter(Boolean)
-        .map((line, index) => ({
-          id: `criterion-${index + 1}-${Date.now().toString(36)}`,
-          text: line, required: true, status: "unverified" as const, evidenceRefs: [],
-        }));
+      const criteria = serializeCriterionRows(criteriaRows);
       const task = await apiClient.createProjectTask({
         workspaceId, title: title.trim(), description: description.trim(), priority,
-        ...(dueAt ? { dueAt: new Date(dueAt).toISOString() } : {}),
+        ...(dueAtIso ? { dueAt: dueAtIso } : {}),
+        ...(parentTask ? { parentId: parentTask.id, sourceKind: "followup", sourceRef: parentTask.id } : {}),
         acceptanceCriteria: criteria,
       });
       onCreated(task);
-      pushToast("任务卡已创建");
+      pushToast(parentTask ? "已创建关联任务卡" : "任务卡已创建");
       onClose();
     } catch (error) {
       pushToast(error instanceof Error ? error.message : "创建任务失败", "error");
@@ -178,11 +266,14 @@ function CreateTaskDialog({ defaultWorkspaceId, onClose, onCreated }: {
     <div className="pc-modal-backdrop" role="presentation" onMouseDown={event => {
       if (event.target === event.currentTarget && !busy) onClose();
     }}>
-      <div className="pc-modal pc-modal-wide" role="dialog" aria-modal="true" aria-label="新建任务卡">
+      <div className="pc-modal pc-modal-wide" role="dialog" aria-modal="true" aria-label={parentTask ? "创建关联任务卡" : "新建任务卡"}>
         <header>
-          <h3>新建任务卡</h3>
+          <h3>{parentTask ? "创建关联任务卡" : "新建任务卡"}</h3>
           <button type="button" className="icon-btn" aria-label="关闭" disabled={busy} onClick={onClose}><X size={16} /></button>
         </header>
+        {parentTask && (
+          <p className="pc-hint">关联自已完成任务「{parentTask.title}」，原任务的验收清单保持锁定留档。</p>
+        )}
         <label className="pc-field">
           <span>标题 <em>*</em></span>
           <input autoFocus maxLength={256} value={title} placeholder="例如：修复登录页在 Windows 上闪退"
@@ -209,19 +300,18 @@ function CreateTaskDialog({ defaultWorkspaceId, onClose, onCreated }: {
             </select>
           </label>
           <label className="pc-field">
-            <span>截止时间（可选）</span>
+            <span>截止时间 · {localTz}</span>
             <input type="datetime-local" value={dueAt} onChange={event => setDueAt(event.target.value)} />
           </label>
         </div>
-        <label className="pc-field">
-          <span>验收条件（每行一条，创建后也可补充证据或显式豁免）</span>
-          <textarea rows={3} value={criteriaText} placeholder={"例如：Windows 11 实机完成登录回归\n单元测试全部通过"}
-            onChange={event => setCriteriaText(event.target.value)} />
-        </label>
+        <div className="pc-field">
+          <span>验收条件（每条独立编号，同名条件也可分别验收）</span>
+          <CriteriaRowEditor rows={criteriaRows} disabled={busy} onChange={setCriteriaRows} />
+        </div>
         <footer>
           <button type="button" disabled={busy} onClick={onClose}>取消</button>
           <button type="button" className="primary" disabled={busy || !title.trim() || !workspaceId} onClick={() => void submit()}>
-            {busy ? "正在创建…" : "创建任务卡"}
+            {busy ? "正在创建…" : parentTask ? "创建关联任务" : "创建任务卡"}
           </button>
         </footer>
       </div>
@@ -235,29 +325,40 @@ function EditTaskDialog({ task, onClose, onSaved }: {
   onSaved: (task: ProjectTask) => void;
 }) {
   const { pushToast } = useWorkbench();
+  const localTz = useMemo(() => getLocalTimeZoneDisplay(), []);
+  const initialDueAtInput = useMemo(() => formatLocalDateTimeInput(task.dueAt), [task.dueAt]);
+  const originalById = useMemo(
+    () => new Map(task.acceptanceCriteria.map(item => [item.id, item] as const)),
+    [task.acceptanceCriteria],
+  );
   const [title, setTitle] = useState(task.title);
   const [description, setDescription] = useState(task.description);
   const [priority, setPriority] = useState(task.priority);
-  const [dueAt, setDueAt] = useState(task.dueAt ? task.dueAt.slice(0, 16) : "");
-  const [criteriaText, setCriteriaText] = useState(task.acceptanceCriteria.map(item => item.text).join("\n"));
+  const [dueAt, setDueAt] = useState(initialDueAtInput);
+  const [criteriaRows, setCriteriaRows] = useState<EditableCriterionRow[]>(() => initCriterionRows(task.acceptanceCriteria));
   const [busy, setBusy] = useState(false);
+  const lockedDone = task.status === "done";
   const submit = async () => {
     if (!title.trim() || busy) return;
+    const built = buildProjectTaskPatch(task, {
+      title,
+      description,
+      priority,
+      dueAtInput: dueAt,
+      initialDueAtInput,
+      criteriaRows,
+    });
+    if (!built.ok) {
+      pushToast(built.error, "error");
+      return;
+    }
+    if (Object.keys(built.patch).length === 0) {
+      onClose();
+      return;
+    }
     setBusy(true);
     try {
-      const existing = new Map(task.acceptanceCriteria.map(item => [item.text, item] as const));
-      const criteria = criteriaText.split(/\r?\n/u).map(line => line.trim()).filter(Boolean).map((line, index) => {
-        const previous = existing.get(line);
-        return previous ?? {
-          id: `criterion-${index + 1}-${Date.now().toString(36)}`, text: line, required: true,
-          status: "unverified" as const, evidenceRefs: [],
-        };
-      });
-      const saved = await apiClient.updateProjectTask(task.id, {
-        title: title.trim(), description: description.trim(), priority,
-        dueAt: dueAt ? new Date(dueAt).toISOString() : null,
-        acceptanceCriteria: criteria,
-      }, task.revision);
+      const saved = await apiClient.updateProjectTask(task.id, built.patch, task.revision);
       onSaved(saved);
       pushToast("任务卡已更新");
       onClose();
@@ -293,14 +394,30 @@ function EditTaskDialog({ task, onClose, onSaved }: {
             </select>
           </label>
           <label className="pc-field">
-            <span>截止时间（可选）</span>
+            <span>截止时间 · {localTz}</span>
             <input type="datetime-local" value={dueAt} onChange={event => setDueAt(event.target.value)} />
           </label>
         </div>
-        <label className="pc-field">
-          <span>验收条件（每行一条；保留原文本的条目会保留既有证据状态）</span>
-          <textarea rows={3} value={criteriaText} onChange={event => setCriteriaText(event.target.value)} />
-        </label>
+        <div className="pc-field">
+          <span>
+            验收条件（{lockedDone ? "已完成任务已锁定验收清单，仅可修改标题、描述、优先级或截止时间" : "每条独立编号；改写已验证文本将重置为未验证"}）
+          </span>
+          {lockedDone ? (
+            <div className="pc-criteria-locked">
+              {task.acceptanceCriteria.length === 0
+                ? <small className="pc-muted">未设置验收条件。</small>
+                : task.acceptanceCriteria.map((item, idx) => (
+                  <div key={item.id} className="pc-criterion-locked-row">
+                    <code>{String(idx + 1).padStart(2, "0")}</code>
+                    <span>{item.text}</span>
+                    {criterionBadge(item)}
+                  </div>
+                ))}
+            </div>
+          ) : (
+            <CriteriaRowEditor rows={criteriaRows} originalById={originalById} disabled={busy} onChange={setCriteriaRows} />
+          )}
+        </div>
         <footer>
           <button type="button" disabled={busy} onClick={onClose}>取消</button>
           <button type="button" className="primary" disabled={busy || !title.trim()} onClick={() => void submit()}>
@@ -332,11 +449,12 @@ export function ProjectTasksPane() {
   const [error, setError] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(() => peekTaskFocus());
   const { openSession } = useOpenSession(selectedId);
-  const [detail, setDetail] = useState<ProjectTask | null>(null);
-  const [detailLoading, setDetailLoading] = useState(false);
+  // R01：按任务 ID 隔离详情快照、加载与错误态，杜绝切换失败或慢响应时把操作指向旧任务。
+  const [detailById, setDetailById] = useState<Record<string, TaskDetailSlot>>({});
   const [busy, setBusy] = useState(false);
   const [bots, setBots] = useState<BotProfile[]>([]);
   const [createOpen, setCreateOpen] = useState(false);
+  const [followupParent, setFollowupParent] = useState<ProjectTask | null>(null);
   const [editTask, setEditTask] = useState<ProjectTask | null>(null);
   const [live, setLive] = useState(true);
   const [assignTask, setAssignTask] = useState<ProjectTask | null>(null);
@@ -347,10 +465,14 @@ export function ProjectTasksPane() {
   const detailRequestRef = useRef(0);
   const selectedIdRef = useRef<string | null>(selectedId);
   selectedIdRef.current = selectedId;
+  const workspaceIdRef = useRef(workspaceId);
+  workspaceIdRef.current = workspaceId;
   const itemsRef = useRef<ProjectTask[]>(items);
   itemsRef.current = items;
   const refreshRef = useRef<(append?: boolean, preserveLoaded?: boolean) => Promise<void>>(async () => {});
   const pendingFocusRef = useRef<string | null>(peekTaskFocus());
+  const currentDetailSlot = selectedId ? detailById[selectedId] : undefined;
+  const detailLoading = Boolean(selectedId && currentDetailSlot?.status === "loading");
   const resolutions = selectedId ? resolutionsByTask[selectedId] ?? EMPTY_RESOLUTIONS : EMPTY_RESOLUTIONS;
   const setResolutions = useCallback((updater: CriterionResolutionMap | ((prev: CriterionResolutionMap) => CriterionResolutionMap)) => {
     const taskId = selectedId;
@@ -412,58 +534,92 @@ export function ProjectTasksPane() {
     }
   }, [items, selectedId, loading]);
 
-  useEffect(() => {
+  const fetchTaskDetail = useCallback((taskId: string, silentError = false) => {
     const request = ++detailRequestRef.current;
-    if (!selectedId) { setDetail(null); setDetailLoading(false); return; }
-    let cancelled = false;
-    setDetailLoading(true);
-    apiClient.projectTask(selectedId).then(task => {
-      if (cancelled || !isCurrentLiveResponse(task.id, selectedIdRef.current, request, detailRequestRef.current)) return;
-      setDetail(previous => pickLiveTaskDetail(previous, task));
-    }).catch(err => {
-      if (!cancelled) pushToast(err instanceof Error ? err.message : "读取任务详情失败", "error");
-    }).finally(() => {
-      if (!cancelled) setDetailLoading(false);
+    setDetailById(prev => {
+      const existing = prev[taskId];
+      if (silentError && existing?.status === "ready") return prev;
+      return {
+        ...prev,
+        [taskId]: {
+          status: "loading",
+          task: existing?.task?.id === taskId ? existing.task : null,
+        },
+      };
     });
-    return () => { cancelled = true; };
-  }, [selectedId, pushToast]);
+    return apiClient.projectTask(taskId).then(task => {
+      if (!isCurrentLiveResponse(task.id, selectedIdRef.current, request, detailRequestRef.current)) return null;
+      setDetailById(prev => ({
+        ...prev,
+        [task.id]: {
+          status: "ready",
+          task: pickLiveTaskDetail(prev[task.id]?.task ?? null, task),
+        },
+      }));
+      return task;
+    }).catch(err => {
+      if (!isCurrentLiveResponse(taskId, selectedIdRef.current, request, detailRequestRef.current)) return null;
+      const message = err instanceof Error && err.message ? err.message : "读取任务详情失败";
+      if (!silentError) {
+        setDetailById(prev => ({
+          ...prev,
+          [taskId]: {
+            status: "error",
+            task: null,
+            error: message,
+          },
+        }));
+        pushToast(message, "error");
+      }
+      return null;
+    });
+  }, [pushToast]);
+
+  useEffect(() => {
+    if (!selectedId) {
+      detailRequestRef.current += 1;
+      setEditTask(null);
+      setAssignTask(null);
+      setReassignTask(null);
+      return;
+    }
+    setEditTask(prev => (prev && prev.id !== selectedId ? null : prev));
+    setAssignTask(prev => (prev && prev.id !== selectedId ? null : prev));
+    setReassignTask(prev => (prev && prev.id !== selectedId ? null : prev));
+    void fetchTaskDetail(selectedId, false);
+  }, [selectedId, fetchTaskDetail]);
 
   useEffect(() => {
     void apiClient.bots().then(setBots).catch(() => {});
   }, []);
 
-  // 全局 SSE：150ms 防抖局部刷新列表与当前详情；不清空验收草稿（resolutions），
-  // 避免实时更新覆盖用户尚未提交的编辑；重连后由 onOpen 兜底刷新一次。
-  // 每次详情请求带请求代次，响应必须仍对应当前选中任务且未被更新请求取代。
+  // 全局 SSE：150ms 防抖局部刷新列表与当前详情；按工作空间过滤无关事件（缺少 workspaceId 时兜底刷新）。
   useEffect(() => {
     let timer: number | null = null;
-    const schedule = () => {
+    const schedule = (eventWorkspaceId?: string) => {
+      const currentWorkspace = workspaceIdRef.current;
+      if (currentWorkspace && eventWorkspaceId && eventWorkspaceId !== currentWorkspace) return;
       if (timer !== null) window.clearTimeout(timer);
       timer = window.setTimeout(() => {
         timer = null;
         void refreshRef.current(false, true);
         const requestedId = selectedIdRef.current;
         if (requestedId) {
-          const request = ++detailRequestRef.current;
-          void apiClient.projectTask(requestedId).then(task => {
-            if (!isCurrentLiveResponse(task.id, selectedIdRef.current, request, detailRequestRef.current)) return;
-            setDetail(previous => pickLiveTaskDetail(previous, task));
-            setDetailLoading(false);
-          }).catch(() => {});
+          void fetchTaskDetail(requestedId, true);
         }
       }, PROJECT_CONTROL_LIVE_DEBOUNCE_MS);
     };
-    const handleOpen = createLiveOpenHandler(schedule);
+    const handleOpen = createLiveOpenHandler(() => schedule());
     const unsubscribe = apiClient.subscribeSessionStream(null, {
       onOpen: () => { setLive(true); handleOpen(); },
       onReconnect: () => setLive(false),
-      onProjectControlUpdated: () => schedule(),
+      onProjectControlUpdated: payload => schedule(payload?.workspaceId),
     });
     return () => {
       unsubscribe();
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, []);
+  }, [fetchTaskDetail]);
 
   useEffect(() => {
     const focus = (event: Event) => {
@@ -480,16 +636,36 @@ export function ProjectTasksPane() {
 
   const applyTaskSnapshot = useCallback((task: ProjectTask) => {
     setItems(prev => prev.map(item => item.id === task.id ? { ...item, ...task } : item));
-    if (task.id !== selectedIdRef.current) return;
-    setDetail(previous => pickLiveTaskDetail(previous, task));
+    setDetailById(prev => ({
+      ...prev,
+      [task.id]: {
+        status: "ready",
+        task: pickLiveTaskDetail(prev[task.id]?.task ?? null, task),
+      },
+    }));
   }, []);
 
   const reloadDetail = useCallback(async (id: string) => {
     const request = ++detailRequestRef.current;
-    const task = await apiClient.projectTask(id);
-    setItems(prev => prev.map(item => item.id === id ? { ...item, ...task } : item));
-    if (!isCurrentLiveResponse(task.id, selectedIdRef.current, request, detailRequestRef.current)) return;
-    setDetail(previous => pickLiveTaskDetail(previous, task));
+    try {
+      const task = await apiClient.projectTask(id);
+      setItems(prev => prev.map(item => item.id === id ? { ...item, ...task } : item));
+      if (!isCurrentLiveResponse(task.id, selectedIdRef.current, request, detailRequestRef.current)) return;
+      setDetailById(prev => ({
+        ...prev,
+        [task.id]: {
+          status: "ready",
+          task: pickLiveTaskDetail(prev[task.id]?.task ?? null, task),
+        },
+      }));
+    } catch (err) {
+      if (!isCurrentLiveResponse(id, selectedIdRef.current, request, detailRequestRef.current)) return;
+      const message = err instanceof Error && err.message ? err.message : "读取任务详情失败";
+      setDetailById(prev => ({
+        ...prev,
+        [id]: { status: "error", task: null, error: message },
+      }));
+    }
   }, []);
 
   const groupedItems = useMemo(() => {
@@ -502,9 +678,15 @@ export function ProjectTasksPane() {
     return [...groups.entries()];
   }, [items]);
 
-  const selectedSummary = detail ?? items.find(item => item.id === selectedId) ?? null;
+  const selectedSummary = useMemo(
+    () => (selectedId ? items.find(item => item.id === selectedId) ?? (currentDetailSlot?.task?.id === selectedId ? currentDetailSlot.task : null) : null),
+    [items, selectedId, currentDetailSlot],
+  );
+  const detailActionable = isTaskDetailActionable(selectedId, currentDetailSlot);
+  const readyDetail = detailActionable ? currentDetailSlot.task : null;
 
   const assign = async (task: ProjectTask, draft: AssignDraft, reassign: boolean) => {
+    if (task.id !== selectedIdRef.current) return;
     setBusy(true);
     try {
       const input = {
@@ -527,8 +709,8 @@ export function ProjectTasksPane() {
     }
   };
 
-  const runAction = async (label: string, action: () => Promise<ProjectTask>) => {
-    if (busy) return;
+  const runAction = async (targetTaskId: string, label: string, action: () => Promise<ProjectTask>) => {
+    if (busy || targetTaskId !== selectedIdRef.current) return;
     setBusy(true);
     try {
       const updated = await action();
@@ -543,7 +725,7 @@ export function ProjectTasksPane() {
   };
 
   const archiveTask = async (task: ProjectTask) => {
-    if (busy) return;
+    if (busy || task.id !== selectedIdRef.current) return;
     if (!(await confirmAction({
       title: `归档任务卡「${task.title}」？`, description: "归档后不再出现在任务清单中。",
       confirmLabel: "归档", tone: "danger",
@@ -552,7 +734,13 @@ export function ProjectTasksPane() {
     try {
       await apiClient.archiveProjectTask(task.id, task.revision);
       setItems(prev => prev.filter(item => item.id !== task.id));
-      if (selectedId === task.id) { setSelectedId(null); setDetail(null); }
+      setDetailById(prev => {
+        if (!(task.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[task.id];
+        return next;
+      });
+      if (selectedId === task.id) setSelectedId(null);
       pushToast("任务卡已归档");
       await refresh(false);
     } catch (err) {
@@ -563,6 +751,7 @@ export function ProjectTasksPane() {
   };
 
   const accept = (task: ProjectTask) => {
+    if (task.id !== selectedIdRef.current) return;
     const unresolved = task.acceptanceCriteria.filter(item => item.required && item.status === "unverified"
       && !resolutions[item.id]);
     if (unresolved.length) {
@@ -577,7 +766,7 @@ export function ProjectTasksPane() {
       pushToast("实测通过需要填写证据引用；显式豁免需要填写豁免理由与操作人", "error");
       return;
     }
-    void runAction("任务已确认完成", async () => {
+    void runAction(task.id, "任务已确认完成", async () => {
       const updated = await apiClient.acceptProjectTask(task.id, {
         requestId: crypto.randomUUID(), expectedRevision: task.revision,
         resolutions: Object.entries(resolutions).map(([id, value]) => ({
@@ -686,17 +875,19 @@ export function ProjectTasksPane() {
           ))}
           {nextBefore && <button type="button" className="pc-load-more" disabled={loading}
             onClick={() => void refresh(true)}>{loading ? "正在加载…" : "加载更多任务卡"}</button>}
-          {total > 0 && <small className="pc-count">共 {total} 张任务卡</small>}
+          {total > 0 && <small className="pc-count">已加载 {items.length} / {total}</small>}
         </div>
         <aside className="pc-detail" aria-label="任务详情" aria-busy={detailLoading}>
           {!selectedSummary ? (
             <div className="pc-empty pc-detail-empty"><ClipboardListIcon /><strong>选择左侧任务卡查看详情</strong>
               <span>筛选切换后，详情会同步到首个可见任务或显示空状态。</span></div>
           ) : (() => {
-            const task = detail && detail.id === selectedSummary.id ? detail : selectedSummary;
-            const activeRun = task.runs?.find(run => run.id === task.activeRunId)
-              ?? task.runs?.[0] ?? null;
-            const awaiting = task.status === "pending_acceptance";
+            const task = readyDetail ?? selectedSummary;
+            const activeRun = readyDetail
+              ? (readyDetail.runs?.find(run => run.id === readyDetail.activeRunId) ?? readyDetail.runs?.[0] ?? null)
+              : null;
+            const awaiting = Boolean(readyDetail && readyDetail.status === "pending_acceptance");
+            const actionDisabled = busy || !detailActionable;
             return (
               <>
                 <header className="pc-detail-head">
@@ -706,39 +897,47 @@ export function ProjectTasksPane() {
                     <small>{task.workspaceName ?? ""} · 更新于 {timeLabel(task.updatedAt)}</small>
                   </div>
                   <div className="pc-detail-actions">
-                    <button type="button" disabled={busy} onClick={() => setEditTask(task)}>
+                    <button type="button" disabled={actionDisabled} onClick={() => readyDetail && setEditTask(readyDetail)}>
                       <Pencil size={13} />编辑
                     </button>
                     {!task.activeRunId && task.status !== "stopping_for_reassign" && (
-                      <button type="button" disabled={busy} onClick={() => void archiveTask(task)}>
+                      <button type="button" disabled={actionDisabled} onClick={() => readyDetail && void archiveTask(readyDetail)}>
                         <Archive size={13} />归档
                       </button>
                     )}
                     {["todo", "failed", "cancelled"].includes(task.status) && (
-                      <button type="button" className="primary" disabled={busy} onClick={() => setAssignTask(task)}>
+                      <button type="button" className="primary" disabled={actionDisabled} onClick={() => readyDetail && setAssignTask(readyDetail)}>
                         <Send size={14} />{task.assigneeId ? "指派 / 开始执行" : "指派 Agent / Bot"}
                       </button>
                     )}
                     {task.activeRunId && task.status !== "stopping_for_reassign" && (
                       <>
-                        <button type="button" disabled={busy} onClick={() => setReassignTask(task)}>
+                        <button type="button" disabled={actionDisabled} onClick={() => readyDetail && setReassignTask(readyDetail)}>
                           <RotateCcw size={14} />转派
                         </button>
-                        <button type="button" disabled={busy} onClick={() => void runAction("已停止并取消任务",
-                          () => apiClient.cancelProjectTask(task.id, task.revision, "用户取消", crypto.randomUUID()))}>
+                        <button type="button" disabled={actionDisabled} onClick={() => readyDetail && void runAction(readyDetail.id, "已停止并取消任务",
+                          () => apiClient.cancelProjectTask(readyDetail.id, readyDetail.revision, "用户取消", crypto.randomUUID()))}>
                           <Square size={13} />停止
                         </button>
                       </>
                     )}
                     {task.status === "todo" && task.assigneeId && !task.activeRunId && (
-                      <button type="button" disabled={busy} onClick={() => void runAction("已开始执行",
-                        () => apiClient.startProjectTask(task.id, crypto.randomUUID(), task.revision))}>
+                      <button type="button" disabled={actionDisabled} onClick={() => readyDetail && void runAction(readyDetail.id, "已开始执行",
+                        () => apiClient.startProjectTask(readyDetail.id, crypto.randomUUID(), readyDetail.revision))}>
                         <Play size={14} />开始
                       </button>
                     )}
                   </div>
                 </header>
                 <div className="pc-detail-scroll">
+                  {currentDetailSlot?.status === "error" && (
+                    <div className="pc-error" role="alert">
+                      <span>暂时无法读取「{selectedSummary.title}」的详情：{currentDetailSlot.error || "请稍后重试"}。请重试后再编辑、转派或停止。</span>
+                      <button type="button" onClick={() => void fetchTaskDetail(selectedSummary.id, false)}>
+                        <RefreshCw size={13} />重新加载详情
+                      </button>
+                    </div>
+                  )}
                   {task.description && <section className="pc-detail-section">
                     <h4>需求与约束</h4><p>{task.description}</p>
                   </section>}
@@ -761,7 +960,16 @@ export function ProjectTasksPane() {
                     </dl>
                   </section>
                   <section className="pc-detail-section">
-                    <h4>验收清单 <small>{task.hasWaivers ? "含豁免项" : ""}</small></h4>
+                    <h4>验收清单 <small>{task.hasWaivers ? "含豁免项" : ""}</small>
+                      {task.status === "done" && detailActionable && (
+                        <button type="button" className="pc-ghost" onClick={() => { setFollowupParent(task); setCreateOpen(true); }}>
+                          <Plus size={13} />创建关联任务
+                        </button>
+                      )}
+                    </h4>
+                    {task.status === "done" && (
+                      <p className="pc-hint">原验收清单已锁定留档。如需追加新要求，请创建关联任务跟进。</p>
+                    )}
                     {!task.acceptanceCriteria.length && <p className="pc-muted">未设置验收条件。</p>}
                     {task.acceptanceCriteria.map(criterion => {
                       const resolution = resolutions[criterion.id];
@@ -842,13 +1050,13 @@ export function ProjectTasksPane() {
                       </button>
                       <details>
                         <summary><RefreshCw size={14} />发起复验（不推进定时计划）</summary>
-                        <VerifyForm task={task} busy={busy} onSubmit={input => void runAction("已发起复验（不推进定时计划）", () => apiClient.verifyProjectTask(task.id, {
+                        <VerifyForm task={task} busy={busy} onSubmit={input => void runAction(task.id, "已发起复验（不推进定时计划）", () => apiClient.verifyProjectTask(task.id, {
                           requestId: crypto.randomUUID(), expectedRevision: task.revision, ...input,
                         }).then(updated => { applyTaskSnapshot(updated); return updated; }))} />
                       </details>
                       <details>
                         <summary><AlertTriangle size={14} />退回返工</summary>
-                        <ReworkForm task={task} busy={busy} onSubmit={reason => void runAction("已退回返工",
+                        <ReworkForm task={task} busy={busy} onSubmit={reason => void runAction(task.id, "已退回返工",
                           () => apiClient.reworkProjectTask(task.id, task.revision, reason, crypto.randomUUID()))} />
                       </details>
                     </section>
@@ -899,11 +1107,12 @@ export function ProjectTasksPane() {
       </div>
       {createOpen && <CreateTaskDialog
         defaultWorkspaceId={workspaceId || activeWorkspace?.id || ""}
-        onClose={() => setCreateOpen(false)}
+        parentTask={followupParent}
+        onClose={() => { setCreateOpen(false); setFollowupParent(null); }}
         onCreated={task => {
           setItems(prev => [task, ...prev.filter(item => item.id !== task.id)]);
+          setDetailById(prev => ({ ...prev, [task.id]: { status: "ready", task } }));
           setSelectedId(task.id);
-          setDetail(task);
           void refresh(false);
         }} />}
       {assignTask && <AssignDialog task={assignTask} bots={bots} busy={busy}

@@ -1178,3 +1178,89 @@ test('自由编排队列编辑在历史正文损坏时整体回滚且不广播�
   assert.equal(publishes.some(entry => entry.type === 'dag_workflow_updated'), false);
   assert.equal(publishes.some(entry => entry.type === 'queue_changed'), false);
 });
+
+test('自由编排队列撤回在队列写入失败或运行写入失败时整体回滚，正常撤回重启后两侧一致', t => {
+  const publishes = [];
+  const { engine, store, home } = engineFixture(t, undefined, {
+    publish: (type, payload) => publishes.push({ type, payload }),
+  });
+  const saved = engine.createTemplate(workflow([node('a', 'A')]));
+  const queued = engine.queue('session', {
+    graphId: saved.graphId, revision: saved.revision, prompt: '撤回事务测试',
+    triggerSource: 'manual', triggerReason: '事务回滚测试',
+  });
+  const queues = new MessageQueues({
+    store,
+    publish: (type, payload) => publishes.push({ type, payload }),
+    agent: {},
+    hasPending: () => false,
+    acceptsInstruction: () => false,
+    checkAvailable() {},
+    isBusy: () => true,
+    async startWorkflow() {},
+    async startDag() {},
+    editDagPrompt: (runId, prompt) => engine.editQueuedPrompt(runId, prompt),
+    cancelQueuedDag: runId => engine.cancelQueuedInTransaction(runId),
+  });
+  const added = queues.addDag('session', queued.id, {
+    title: saved.graphId, prompt: '撤回事务测试', attachmentCount: 0,
+  }, true);
+  // 模拟运行挂载了临时校验资源，断言回滚期间不会提前清理。
+  const sentinelGrant = { nodeId: 'a' };
+  engine.validationGrants.set(queued.id, sentinelGrant);
+
+  // 1. 注入队列写入失败触发器。
+  const beforeQueue1 = queues.get('session');
+  const beforeRun1 = engine.run(queued.id);
+  publishes.length = 0;
+  store.run(`CREATE TEMP TRIGGER reject_queue_remove BEFORE UPDATE ON session_queues
+    BEGIN SELECT RAISE(ABORT, 'queue save failed'); END;`);
+  assert.throws(() => queues.edit('session', {
+    revision: beforeQueue1.revision, op: 'remove', id: added.items[0].id,
+  }), /queue save failed/u);
+  store.run('DROP TRIGGER reject_queue_remove');
+  assert.equal(engine.run(queued.id).status, 'queued');
+  assert.equal(engine.run(queued.id).revision, beforeRun1.revision);
+  assert.equal(queues.get('session').items.length, 1);
+  assert.equal(queues.get('session').revision, beforeQueue1.revision);
+  assert.equal(engine.validationGrants.get(queued.id), sentinelGrant, '回滚期间不得清理运行资源');
+  assert.equal(publishes.some(entry => entry.type === 'dag_workflow_updated'), false);
+  assert.equal(publishes.some(entry => entry.type === 'queue_changed'), false);
+
+  // 2. 注入运行写入失败触发器。
+  publishes.length = 0;
+  store.run(`CREATE TEMP TRIGGER reject_dag_cancel BEFORE UPDATE ON dag_workflow_runs
+    BEGIN SELECT RAISE(ABORT, 'dag cancel failed'); END;`);
+  assert.throws(() => queues.edit('session', {
+    revision: beforeQueue1.revision, op: 'remove', id: added.items[0].id,
+  }), /dag cancel failed/u);
+  store.run('DROP TRIGGER reject_dag_cancel');
+  assert.equal(engine.run(queued.id).status, 'queued');
+  assert.equal(engine.run(queued.id).revision, beforeRun1.revision);
+  assert.equal(queues.get('session').items.length, 1);
+  assert.equal(queues.get('session').revision, beforeQueue1.revision);
+  assert.equal(engine.validationGrants.get(queued.id), sentinelGrant);
+  assert.equal(publishes.some(entry => entry.type === 'dag_workflow_updated'), false);
+  assert.equal(publishes.some(entry => entry.type === 'queue_changed'), false);
+
+  // 3. 正常撤回：两边提交成功且各广播一次，重新打开库后状态一致。
+  publishes.length = 0;
+  queues.edit('session', {
+    revision: beforeQueue1.revision, op: 'remove', id: added.items[0].id,
+  });
+  assert.equal(engine.run(queued.id).status, 'cancelled');
+  assert.equal(queues.get('session').items.length, 0);
+  assert.equal(engine.validationGrants.has(queued.id), false);
+  assert.equal(publishes.filter(entry => entry.type === 'dag_workflow_updated').length, 1);
+  assert.equal(publishes.filter(entry => entry.type === 'queue_changed').length, 1);
+
+  const reopenedStore = new Store(home);
+  try {
+    const runRow = reopenedStore.get('SELECT status FROM dag_workflow_runs WHERE id=?', queued.id);
+    const queueRow = reopenedStore.get('SELECT item_count FROM session_queues WHERE session_id=?', 'session');
+    assert.equal(runRow?.status, 'cancelled');
+    assert.equal(queueRow?.item_count, 0);
+  } finally {
+    reopenedStore.close();
+  }
+});

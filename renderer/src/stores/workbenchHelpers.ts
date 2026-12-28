@@ -179,17 +179,40 @@ export function loadSavedAttachmentDrafts(): AttachmentDraftMap {
   }
 }
 
-/** 持久化就绪附件草稿元数据（仅 ready 且含服务端 ID / 工作区路径） */
-export function saveAttachmentDrafts(map: AttachmentDraftMap): void {
+/** 持久化就绪附件草稿元数据（仅 ready 且含服务端 ID / 工作区路径，支持统一保留集合与配额降级） */
+export function saveAttachmentDrafts(
+  map: AttachmentDraftMap,
+  options?: {
+    retainedKeys?: ReadonlySet<string>;
+    updatedAtByKey?: Readonly<Record<string, number>>;
+    priorityKeys?: readonly string[];
+  },
+): void {
   try {
-    const serialized = serializeAttachmentDrafts(map);
+    const serialized = serializeAttachmentDrafts(map, options);
     if (serialized === "{}") {
       localStorage.removeItem(COMPOSER_ATTACHMENTS_STORAGE_KEY);
     } else {
       localStorage.setItem(COMPOSER_ATTACHMENTS_STORAGE_KEY, serialized);
     }
   } catch {
-    // 忽略存储配额或隐私模式异常
+    // 存储配额不足时优先保留当前活跃会话与新建草稿，避免所有附件草稿一并丢失。
+    if (!options?.priorityKeys?.length) return;
+    try {
+      const prioritySet = new Set(options.priorityKeys);
+      const degraded: AttachmentDraftMap = {};
+      for (const [key, list] of Object.entries(map)) {
+        if (prioritySet.has(key)) degraded[key] = list;
+      }
+      const serialized = serializeAttachmentDrafts(degraded);
+      if (serialized === "{}") {
+        localStorage.removeItem(COMPOSER_ATTACHMENTS_STORAGE_KEY);
+      } else {
+        localStorage.setItem(COMPOSER_ATTACHMENTS_STORAGE_KEY, serialized);
+      }
+    } catch {
+      // 隐私模式或彻底无配额时静默降级
+    }
   }
 }
 

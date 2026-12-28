@@ -127,6 +127,8 @@ const ICONS_MODULE = `
 const Icon = () => null;
 export const AlertTriangle = Icon;
 export const Archive = Icon;
+export const ArrowDown = Icon;
+export const ArrowUp = Icon;
 export const Bot = Icon;
 export const Check = Icon;
 export const CheckCircle2 = Icon;
@@ -150,6 +152,7 @@ export const Send = Icon;
 export const Settings2 = Icon;
 export const ShieldCheck = Icon;
 export const Square = Icon;
+export const Trash2 = Icon;
 export const User = Icon;
 export const Users = Icon;
 export const X = Icon;
@@ -165,7 +168,7 @@ const VIRTUAL_MODULES = {
   "../utils/botFocus": "export const peekBotFocus = () => null; export const peekBotFocusTab = () => null; export const clearBotFocus = () => {}; export const rememberBotFocus = () => {};",
   "../utils/chatUi": "export const copyTextToClipboard = async () => true;",
   "../utils/appDialog": "export const confirmAction = async () => true; export const chooseOption = async () => 'keep';",
-  "../utils/schedulePreview": "export const nextScheduleDuePreview = () => '预览';",
+  "../utils/schedulePreview": "export const nextScheduleDuePreview = () => '预览'; export const resolveScheduleNextDuePreview = () => ({ nextDueAt: null, preserved: false });",
   "../styles/project-control.css": "",
   "../styles/bot-roundtable.css": "",
 };
@@ -633,4 +636,218 @@ test("真实 BotRoundtableView：切换圆桌时旧请求不覆盖当前详情�
   await waitFor(() => textContent(runtime.tree).includes("圆桌 A 的问题"), "切回圆桌 A");
   assert.equal(findElement(runtime.tree, node => node.type === "textarea")?.props?.value,
     "只属于圆桌 A 的草稿", "切回圆桌 A 后应完整保留其专属草稿");
+});
+
+test("R01 真实 ProjectTasksPane：切换到 B 后详情失败或慢响应时绝不能停止 A，重试后仅操作 B", async t => {
+  const runtime = createHookRuntime();
+  t.after(() => {
+    runtime.unmount();
+    delete globalThis.__projectControlHooks;
+    delete globalThis.__projectControlApi;
+    delete globalThis.__projectControlWorkbench;
+  });
+  installWindow(t);
+  globalThis.__projectControlHooks = runtime;
+  const cancelCalls = [];
+  const taskA = {
+    id: "task-a", workspaceId: "ws-1", workspaceName: "财务空间", title: "核对报表",
+    description: "A 的描述", priority: "normal", dueAt: null, status: "in_progress",
+    assigneeKind: "agent", assigneeId: "creaone-native", assigneeName: "内置 Agent",
+    activeRunId: "run-a", linkedSessionId: null, acceptanceCriteria: [],
+    sourceKind: "manual", sourceRef: "", parentId: null, dedupeKey: null,
+    hasWaivers: false, revision: 1, archivedAt: null,
+    createdAt: "2026-12-27T01:00:00.000Z", updatedAt: "2026-12-27T02:00:00.000Z",
+    runs: [], events: [],
+  };
+  const taskB = {
+    ...taskA, id: "task-b", title: "检查导出", description: "B 的描述", activeRunId: "run-b",
+    updatedAt: "2026-12-27T01:59:00.000Z",
+  };
+  let failB = true;
+  globalThis.__projectControlWorkbench = {
+    workspaces: [{ id: "ws-1", name: "财务空间" }],
+    activeWorkspace: { id: "ws-1", name: "财务空间" },
+    sessions: [],
+    setMainView() {},
+    pushToast() {},
+  };
+  globalThis.__projectControlApi = {
+    async projectTasks() { return { items: [taskA, taskB], total: 2 }; },
+    async projectTask(id) {
+      if (id === "task-b") {
+        if (failB) throw new Error("读取 B 失败");
+        return taskB;
+      }
+      return taskA;
+    },
+    async bots() { return []; },
+    async cancelProjectTask(id) {
+      cancelCalls.push(id);
+      return { ...(id === "task-b" ? taskB : taskA), status: "cancelled", activeRunId: null };
+    },
+    subscribeSessionStream() { return () => {}; },
+  };
+
+  const mod = await bundleComponent(t, "ProjectTasksPane");
+  runtime.mount(mod.ProjectTasksPane, {});
+  await waitFor(() => textContent(runtime.tree).includes("A 的描述"), "初始加载任务 A 详情");
+
+  // 切换到任务 B，B 详情失败：右侧必须显示 B 标题与重试入口，且停止按钮禁用不可点。
+  const rowB = findElement(runtime.tree, node =>
+    node.type === "button" && String(node.props?.className ?? "").includes("pc-task-row")
+      && textContent(node).includes("检查导出"));
+  assert.ok(rowB, "应渲染任务 B 行");
+  rowB.props.onClick();
+  await waitFor(() => textContent(runtime.tree).includes("暂时无法读取「检查导出」"), "显示 B 失败与重试");
+  const stopBtnDisabled = findElement(runtime.tree, node =>
+    node.type === "button" && textContent(node).includes("停止"));
+  assert.equal(stopBtnDisabled?.props?.disabled, true, "B 未就绪时停止按钮必须禁用");
+  stopBtnDisabled?.props?.onClick?.();
+  assert.deepEqual(cancelCalls, [], "B 失败期间绝不得对 A 发起任何停止请求");
+
+  // 允许 B 重试成功，点击「重新加载详情」后再停止，目标必须是 task-b
+  failB = false;
+  const retryBtn = findElement(runtime.tree, node =>
+    node.type === "button" && textContent(node).includes("重新加载详情"));
+  assert.ok(retryBtn, "应提供重新加载详情按钮");
+  retryBtn.props.onClick();
+  await waitFor(() => {
+    const btn = findElement(runtime.tree, node =>
+      node.type === "button" && textContent(node).includes("停止"));
+    return Boolean(btn && btn.props.disabled === false);
+  }, "B 详情重试成功并恢复可操作");
+  const stopBtnEnabled = findElement(runtime.tree, node =>
+    node.type === "button" && textContent(node).includes("停止"));
+  assert.equal(stopBtnEnabled?.props?.disabled, false);
+  stopBtnEnabled.props.onClick();
+  await waitFor(() => cancelCalls.length === 1, "停止请求发出");
+  assert.deepEqual(cancelCalls, ["task-b"], "停止请求必须指向 task-b");
+});
+
+test("R08 真实 BotsPage：切换 Bot 后用量失败与迟到运行回执均不得串到新 Bot 页面", async t => {
+  const runtime = createHookRuntime();
+  t.after(() => {
+    runtime.unmount();
+    delete globalThis.__projectControlHooks;
+    delete globalThis.__projectControlApi;
+    delete globalThis.__projectControlWorkbench;
+  });
+  installWindow(t);
+  globalThis.__projectControlHooks = runtime;
+  const botA = {
+    id: "bot-a", kind: "project", name: "日报助手", avatar: "", purpose: "日报",
+    workspaceId: "ws-1", workspaceName: "默认空间", authorizedWorkspaceIds: [],
+    preferredHarnessId: "creaone-native", providerId: "", modelId: "", modelSource: "default",
+    reasoning: "auto", skillIds: [], collaborationMode: "auto", allowedHarnesses: ["creaone-native"],
+    maxConcurrency: 1, permissionCap: "read_only", autoCreateTaskCards: false, toolPolicyId: "",
+    timezone: "Asia/Shanghai", budgetExceededAction: "block_new", enabled: true, revision: 1,
+    scheduleState: "enabled", activeRunCount: 0,
+    createdAt: "2026-12-27T00:00:00.000Z", updatedAt: "2026-12-27T00:00:00.000Z",
+  };
+  const botB = { ...botA, id: "bot-b", name: "发布检查", purpose: "检查发布" };
+  const schedA = {
+    id: "sched-a", botId: "bot-a", jobKind: "weekly_report", enabled: true, prompt: "日报",
+    template: "", targetRef: "", fetchBeforeRun: false, workspaceId: "ws-1",
+    deliveryMode: "run_record", originSessionId: null, notifyPolicy: "always",
+    timezone: "Asia/Shanghai", catchUpPolicy: "latest",
+    normalizedRule: { scheduleType: "daily", time: "09:00" },
+    nextDueAt: "2026-12-28T01:00:00.000Z", lastSuccessfulCursor: null, cursorGeneration: 0,
+    revision: 1, createdAt: "2026-12-27T00:00:00.000Z", updatedAt: "2026-12-27T00:00:00.000Z",
+  };
+  let resolveRunA;
+  let failUsageB = true;
+  const serverRuns = { "bot-a": [], "bot-b": [] };
+  globalThis.__projectControlWorkbench = {
+    workspaces: [{ id: "ws-1", name: "默认空间" }],
+    sessions: [],
+    activeSession: null,
+    pushToast() {},
+  };
+  globalThis.__projectControlApi = {
+    async bots() { return [botA, botB]; },
+    async botSchedules(id) { return id === "bot-a" ? [schedA] : []; },
+    async botMemories() { return []; },
+    async botMemorySuggestions() { return []; },
+    async botMemoryBudget() { return null; },
+    async executionRuns(query) { return { items: serverRuns[query?.botId] ?? [] }; },
+    async botUsage(id) {
+      if (id === "bot-a") {
+        return {
+          botId: "bot-a", day: "2026-12-27", timezone: "Asia/Shanghai",
+          calls: 78, inputTokens: 100, outputTokens: 50, durationMs: 75_000,
+          cost: { amountUsd: null, status: "unknown", unknownRecords: 0 },
+          budgets: {
+            tokens: { used: 150, limit: null, exceeded: false },
+            calls: { used: 78, limit: null, exceeded: false },
+            durationMs: { used: 75_000, limit: null, exceeded: false },
+            costUsd: { used: null, limit: null, exceeded: null },
+          },
+          exceeded: false, action: "block_new",
+        };
+      }
+      if (failUsageB) throw new Error("用量服务暂不可用");
+      return {
+        botId: "bot-b", day: "2026-12-27", timezone: "Asia/Shanghai",
+        calls: 6, inputTokens: 10, outputTokens: 5, durationMs: 12_000,
+        cost: { amountUsd: null, status: "unknown", unknownRecords: 0 },
+        budgets: {
+          tokens: { used: 15, limit: null, exceeded: false },
+          calls: { used: 6, limit: null, exceeded: false },
+          durationMs: { used: 12_000, limit: null, exceeded: false },
+          costUsd: { used: null, limit: null, exceeded: null },
+        },
+        exceeded: false, action: "block_new",
+      };
+    },
+    runBotScheduleNow() {
+      return new Promise(resolve => { resolveRunA = resolve; });
+    },
+    subscribeSessionStream() { return () => {}; },
+  };
+
+  const mod = await bundleComponent(t, "BotsPage");
+  runtime.mount(mod.BotsPage, {});
+  await waitFor(() => textContent(runtime.tree).includes("78 次"), "初始显示 Bot A 用量");
+
+  // 点击 A 的「立即运行」，响应挂起
+  const runNowBtn = findElement(runtime.tree, node =>
+    node.type === "button" && textContent(node).includes("立即运行"));
+  assert.ok(runNowBtn);
+  runNowBtn.props.onClick();
+  await waitFor(() => typeof resolveRunA === "function", "A 的立即运行请求已发出");
+
+  // 切换到 B（用量请求失败）
+  const rowB = findElement(runtime.tree, node =>
+    node.type === "button" && String(node.props?.className ?? "").includes("bot-row")
+      && textContent(node).includes("发布检查"));
+  assert.ok(rowB);
+  rowB.props.onClick();
+  await waitFor(() => textContent(runtime.tree).includes("暂时无法读取「发布检查」的用量"), "B 显示独立用量失败提示");
+  assert.equal(textContent(runtime.tree).includes("78 次"), false, "B 页面绝不能残留 A 的用量");
+
+  // 放行 A 的运行回执，B 的运行列表绝不能出现 A 的记录
+  const lateRunA = {
+    id: "run-a-late", botId: "bot-a", taskId: null, scheduleId: "sched-a",
+    jobKind: "weekly_report", status: "running", reason: "A 的执行",
+    createdAt: "2026-12-27T02:24:00.000Z", updatedAt: "2026-12-27T02:24:00.000Z",
+    evidenceRefs: [],
+  };
+  serverRuns["bot-a"].push(lateRunA);
+  resolveRunA(lateRunA);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(textContent(runtime.tree).includes("A 的执行"), false, "B 页面绝不能混入 A 的迟到执行记录");
+
+  // 单独重试 B 用量
+  failUsageB = false;
+  const retryUsage = findElement(runtime.tree, node =>
+    node.type === "button" && textContent(node).includes("重新读取用量"));
+  retryUsage.props.onClick();
+  await waitFor(() => textContent(runtime.tree).includes("6 次"), "B 重试成功显示自己的用量");
+
+  // 切回 A，应看到 A 的迟到运行记录恰好落位在 A
+  const rowA = findElement(runtime.tree, node =>
+    node.type === "button" && String(node.props?.className ?? "").includes("bot-row")
+      && textContent(node).includes("日报助手"));
+  rowA.props.onClick();
+  await waitFor(() => textContent(runtime.tree).includes("A 的执行"), "A 保留了自己的迟到运行记录");
 });

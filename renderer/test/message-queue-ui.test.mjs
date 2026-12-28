@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  canQueueItemSupplementTurn,
+  isIndependentExecutionItem,
   queueItemAttachmentCount,
   queueItemEditText,
   queueItemKindLabel,
   queueItemMeta,
+  queueItemSourceBadge,
   queueItemTitle,
+  queueItemWaitingReason,
   queueMessageInstruction,
   resolveOutgoingMessageMode,
 } from "../src/utils/messageQueue.ts";
@@ -92,4 +96,33 @@ test("暂停队列不会再劫持空闲会话的新消息，并明确提供仅�
     queueItems: 0,
     queuePaused: false,
   }), "direct");
+});
+
+test("R12 独立执行消息禁止转为本轮补充，并展示来源标签与等待原因", () => {
+  const ctx = { turnId: "turn-1", hasInstruction: false, paused: null, pending: false };
+  const plain = { id: "m-plain", kind: "message", input: { content: "补充一句" } };
+  const taskItem = {
+    id: "m-task",
+    kind: "message",
+    executionRunId: "run-1",
+    executionSource: { kind: "task", taskId: "task-123" },
+    input: { content: "生成差异汇总" },
+  };
+  const botItem = {
+    id: "m-bot",
+    kind: "message",
+    executionRunId: "run-2",
+    input: { content: "独立运行" },
+  };
+  const withSkill = { id: "m-skill", kind: "message", input: { content: "用技能", skillIds: ["s1"] } };
+
+  assert.equal(canQueueItemSupplementTurn(plain, ctx), true);
+  assert.equal(canQueueItemSupplementTurn(withSkill, ctx), false);
+  assert.equal(isIndependentExecutionItem(taskItem), true);
+  assert.equal(canQueueItemSupplementTurn(taskItem, ctx), false);
+  assert.equal(canQueueItemSupplementTurn(botItem, ctx), false);
+  assert.equal(queueItemSourceBadge(taskItem), "独立任务");
+  assert.match(queueItemWaitingReason(taskItem) ?? "", /来自项目任务/u);
+  assert.equal(queueItemSourceBadge(botItem), "独立执行");
+  assert.match(queueItemMeta(taskItem, null), /当前轮结束后独立执行/u);
 });

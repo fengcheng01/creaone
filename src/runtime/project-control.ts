@@ -1348,7 +1348,25 @@ export class ProjectControlService {
     };
     try {
       if (this.isBusy(run.sessionId) || this.queues.get(run.sessionId).items.length || this.agent.isActive(run.sessionId)) {
-        const queue = this.queues.add(run.sessionId, message, { executionRunId: run.id });
+        const executionSource = run.taskId
+          ? {
+            kind: 'task' as const,
+            taskId: run.taskId,
+            ...(run.botId ? { botId: run.botId } : {}),
+            ...(bot?.name ? { label: bot.name } : {}),
+          }
+          : run.scheduleId
+            ? {
+              kind: 'schedule' as const,
+              ...(run.botId ? { botId: run.botId } : {}),
+              ...(bot?.name ? { label: bot.name } : {}),
+            }
+            : {
+              kind: 'bot' as const,
+              ...(run.botId ? { botId: run.botId } : {}),
+              ...(bot?.name ? { label: bot.name } : {}),
+            };
+        const queue = this.queues.add(run.sessionId, message, { executionRunId: run.id, executionSource });
         const queueItem = queue.items?.find(item => item.kind === 'message' && item.executionRunId === run.id);
         await this.write({
           type: 'finishOutbox', id: claimed.id, state: 'dispatched',

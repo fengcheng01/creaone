@@ -122,6 +122,11 @@ import {
   useComposerQuotes,
   useComposerText
 } from "../stores/composerDrafts";
+import {
+  buildLongTextAttachmentConversion,
+  evaluateComposerBudget,
+  type LongTextAttachmentConversion,
+} from "../utils/composerBudget";
 import { rememberBotFocus } from "../utils/botFocus";
 import { rememberTaskFocus } from "../utils/taskFocus";
 import { useComposerPolish } from "../hooks/useComposerPolish";
@@ -480,6 +485,14 @@ export const ChatStage: React.FC = () => {
   const replyQuotes = useComposerQuotes(activeDraftSessionId);
   const hasReplyQuotes = replyQuotes.length > 0;
   const hasComposerContent = Boolean(inputText.trim() || hasReplyQuotes || attachments.length > 0);
+  const composerBudget = useMemo(
+    () => evaluateComposerBudget(inputText, replyQuotes),
+    [inputText, replyQuotes],
+  );
+  const [pendingLongTextConvert, setPendingLongTextConvert] = useState<LongTextAttachmentConversion | null>(null);
+  useEffect(() => {
+    setPendingLongTextConvert(null);
+  }, [activeDraftSessionId]);
   const { openSession, opening } = useOpenSession(activeDraftSessionId);
   const [botTask, setBotTask] = useState<{ sessionId: string; taskId: string } | null>(null);
   const boundBot = activeSession?.botId ? {
@@ -1472,6 +1485,10 @@ export const ChatStage: React.FC = () => {
       textareaRef.current?.focus();
       return false;
     }
+    if (composerBudget.overLimit) {
+      pushToast(`正文超出 ${composerBudget.overflow} 个字符单位，已保留完整内容；请缩短或转为附件后再发送`, "error");
+      return false;
+    }
     if (hasUploadingAttachments) {
       pushToast("附件正在上传，请稍候再发起编排", "info");
       return false;
@@ -1662,6 +1679,10 @@ export const ChatStage: React.FC = () => {
       pushToast("实时引导仅支持纯文本，附件和技能请排到下一轮", "info");
       return;
     }
+    if (composerBudget.overLimit) {
+      pushToast(`正文超出 ${composerBudget.overflow} 个字符单位，已保留完整内容；请缩短或转为附件后再引导`, "error");
+      return;
+    }
     if (!guidanceReady) return;
     const content = composeMessageWithQuotes(inputText, replyQuotes);
     const restoredText = inputText;
@@ -1717,6 +1738,10 @@ export const ChatStage: React.FC = () => {
   const handleStopAndSend = async () => {
     setMoreMenuOpen(false);
     polish.cancelAll(true);
+    if (composerBudget.overLimit) {
+      pushToast(`正文超出 ${composerBudget.overflow} 个字符单位，已保留完整内容；请缩短或转为附件后再发送`, "error");
+      return;
+    }
     if (!stopAndSendGate.allowed) {
       pushToast(stopAndSendHint, "info");
       return;
@@ -1769,6 +1794,10 @@ export const ChatStage: React.FC = () => {
       return;
     }
 
+    if (composerBudget.overLimit) {
+      pushToast(`正文超出 ${composerBudget.overflow} 个字符单位，已保留完整内容；请缩短或转为附件后再发送`, "error");
+      return;
+    }
     if (hasUploadingAttachments) {
       pushToast("附件正在上传，请稍候再发送", "info");
       return;
@@ -2206,6 +2235,10 @@ export const ChatStage: React.FC = () => {
   const needsModel = runtimeStatus === "online" && activeHarness === "creaone-native" && !selectedModelMeta;
   const handleSubmit = () => {
     if (runtimeStatus !== "online" || sessionInteractionBlocked || composerDraftOnly) return;
+    if (composerBudget.overLimit) {
+      pushToast(`正文超出 ${composerBudget.overflow} 个字符单位，已保留完整内容；请缩短或转为附件后再发送`, "error");
+      return;
+    }
     if (needsModel && !orchestrateBarOpen && !parseOrchestrateCommand(inputText).matched) {
       openSettings("models");
       return;
@@ -2824,6 +2857,11 @@ export const ChatStage: React.FC = () => {
             waiting={backgroundWorkers.awaitingWorkers
               ? `等待 ${backgroundWorkers.activeCount} 个后台子 Agent 结束后发送`
               : undefined}
+            onOpenTask={taskId => {
+              rememberTaskFocus(taskId);
+              window.dispatchEvent(new CustomEvent("creaone:focus-task", { detail: { taskId } }));
+              setMainView("tasks");
+            }}
             edit={editQueue} />
         )}
         {(missingDesktopPermission || readyPermissionKey) && !desktopState?.handoffRequired && !loadingSessionData && (() => {
@@ -3531,6 +3569,51 @@ export const ChatStage: React.FC = () => {
               }
             />
           </div>
+
+          {composerBudget.overLimit && (
+            <div className="composer-budget-warning" role="alert">
+              <span>
+                正文超出 {composerBudget.overflow.toLocaleString()} 个字符单位（当前 {Math.max(composerBudget.bodyLength, composerBudget.composedLength).toLocaleString()} / {composerBudget.limit.toLocaleString()}），已保留完整内容
+                {composerBudget.memoryOnly ? "（当前仅保存在内存中，关闭窗口前请缩短或转为附件）" : ""}。
+              </span>
+              {!pendingLongTextConvert ? (
+                <button
+                  type="button"
+                  className="btn btn-subtle btn-sm"
+                  onClick={() => setPendingLongTextConvert(buildLongTextAttachmentConversion(inputText))}
+                >
+                  长文转附件
+                </button>
+              ) : (
+                <span className="composer-budget-confirm">
+                  <span>
+                    将完整正文保存为 <code>{pendingLongTextConvert.fileName}</code>（{Math.max(1, Math.round(pendingLongTextConvert.byteSize / 1024))} KB），并保留提示：{pendingLongTextConvert.suggestedPrompt.slice(0, 48)}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => {
+                      const plan = pendingLongTextConvert;
+                      setPendingLongTextConvert(null);
+                      const file = new File([plan.content], plan.fileName, { type: "text/plain;charset=utf-8" });
+                      void enqueueAttachmentFiles([file]);
+                      setInputText(plan.suggestedPrompt);
+                      pushToast("已将完整正文转为附件，请核对后发送");
+                    }}
+                  >
+                    确认转附件
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-subtle btn-sm"
+                    onClick={() => setPendingLongTextConvert(null)}
+                  >
+                    取消
+                  </button>
+                </span>
+              )}
+            </div>
+          )}
 
           {isStreaming && !isStopping && shouldQueue && (
             <div className="composer-key-hint">
@@ -4535,7 +4618,7 @@ export const ChatStage: React.FC = () => {
                         ? `Pi 先受理排队，本轮下个步骤送达后才显示在对话里${guideShortcutSuffix}`
                         : `立即向当前轮次插入引导${guideShortcutSuffix}`
                   }
-                  disabled={!canGuide}
+                  disabled={!canGuide || composerBudget.overLimit}
                   onClick={() => void handleGuide()}
                 >
                   <CornerDownRight size={14} />
@@ -4552,6 +4635,7 @@ export const ChatStage: React.FC = () => {
                     runtimeStatus !== "online" ||
                     sessionInteractionBlocked ||
                     composerDraftOnly ||
+                    composerBudget.overLimit ||
                     sending ||
                     orchestrating ||
                     hasUploadingAttachments ||

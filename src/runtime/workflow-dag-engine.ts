@@ -765,12 +765,32 @@ export class DagWorkflowEngine {
     this.runControllers.delete(runId);
   }
 
-  cancelQueued(runId: string) {
+  /** 在调用方事务内将尚未出队的自由编排标记为 cancelled；提交后再执行返回回调清理资源并广播。 */
+  cancelQueuedInTransaction(runId: string): (() => void) | undefined {
     const run = this.run(runId);
-    if (run.status !== 'queued') return run;
+    if (run.status !== 'queued') return undefined;
+    const nextRevision = run.revision + 1;
+    const updatedAt = now();
+    const result = this.store.run(
+      `UPDATE dag_workflow_runs SET status='cancelled',revision=?,updated_at=? WHERE id=? AND revision=? AND status='queued'`,
+      nextRevision, updatedAt, run.id, run.revision,
+    );
+    if (Number(result.changes) !== 1) {
+      throw new ApiError(40901, '自由编排运行状态已变化，请刷新后重试');
+    }
     run.status = 'cancelled';
-    this.cleanupRunResources(runId);
-    return this.save(run);
+    run.revision = nextRevision;
+    run.updatedAt = updatedAt;
+    return () => {
+      this.cleanupRunResources(runId);
+      this.publishRun(run);
+    };
+  }
+
+  cancelQueued(runId: string) {
+    const finalize = this.store.transaction(() => this.cancelQueuedInTransaction(runId));
+    finalize?.();
+    return this.run(runId);
   }
 
   activeTurnId(sessionId: string) {

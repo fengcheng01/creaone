@@ -776,3 +776,70 @@ button.primary:disabled { opacity: 0.5; cursor: default; }
   font-weight: 600;
 }
 .pc-criterion-resolve { flex-wrap: wrap; }
+
+/* 验收条件结构化行编辑与已完成锁定清单 */
+.pc-criteria-editor {
+  display: grid;
+  gap: 8px;
+}
+.pc-criterion-edit-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  background: var(--bg-panel);
+}
+.pc-criterion-edit-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+}
+.pc-criterion-edit-main input[type="text"] {
+  width: 100%;
+}
+.pc-criterion-edit-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: var(--ui-font-xs);
+  color: var(--text-muted);
+}
+.pc-criterion-edit-ops {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.pc-checkbox-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+.pc-add-criterion {
+  justify-self: start;
+}
+.pc-criteria-locked {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  background: var(--bg-shell);
+}
+.pc-criterion-locked-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--ui-font-detail);
+}
+.pc-criterion-locked-row span:nth-child(2) {
+  flex: 1 1 auto;
+  min-width: 0;
+}

@@ -16891,3 +16891,32 @@ html[data-theme="dark"] .trace-step .badge.cap-cu-drive {
   flex-wrap: wrap;
   gap: 6px;
 }
+
+/* 长文本超限告警与转附件确认条 */
+.composer-budget-warning {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--amber) 38%, var(--border-hairline));
+  background: color-mix(in srgb, var(--amber-soft) 78%, var(--bg-panel));
+  color: var(--text-primary);
+  font-size: var(--ui-font-xs);
+  line-height: 1.5;
+}
+.composer-budget-confirm {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.computer-use-load-error {
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}

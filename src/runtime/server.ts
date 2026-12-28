@@ -892,7 +892,7 @@ export async function startRuntime({
       dag?.startQueued(runId, consumeQueueItem);
     },
     editDagPrompt: (runId, prompt) => dag?.editQueuedPrompt(runId, prompt),
-    cancelQueuedDag: runId => { dag?.cancelQueued(runId); },
+    cancelQueuedDag: runId => dag?.cancelQueuedInTransaction(runId),
     cancelQueuedExecutionRun: (runId, reason) => { projectControl?.cancelQueuedExecutionRun(runId, reason); },
     priority: { pending: id => turnInput.hasPending(id), settle: id => { turnInput.advance(id); } },
     guidance,

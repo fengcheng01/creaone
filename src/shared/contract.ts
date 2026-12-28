@@ -3137,6 +3137,13 @@ export interface MessageQueueMessageItem {
   targetTurnId?: string;
   /** 仅服务端内部绑定：该队列项对应的执行记录 ID，绝不接受外部客户端传入。 */
   executionRunId?: string;
+  /** 仅服务端内部填充的独立执行来源信息，供前端明确展示任务/Bot 来源与跳转入口。 */
+  executionSource?: {
+    kind: 'task' | 'bot' | 'schedule';
+    taskId?: string;
+    botId?: string;
+    label?: string;
+  };
 }
 
 export interface MessageQueueWorkflowItem {
