@@ -762,7 +762,7 @@ export interface ComposerTextStoreInstance {
   drop(key: string): void;
   clearAll(): void;
   prune(validSessionIds: ReadonlySet<string>): void;
-  flush(): ComposerPersistResult;
+  flush(extraDirtyKeys?: readonly string[]): ComposerPersistResult;
   subscribe(key: string, listener: () => void): () => void;
 }
 
@@ -1349,7 +1349,13 @@ export function createComposerTextStore(options?: {
     schedulePersist();
   };
 
-  const flush = (): ComposerPersistResult => {
+  const flush = (extraDirtyKeys?: readonly string[]): ComposerPersistResult => {
+    if (extraDirtyKeys && extraDirtyKeys.length > 0) {
+      for (const rawKey of extraDirtyKeys) {
+        const key = rawKey.trim();
+        if (key) dirtyKeys.add(key);
+      }
+    }
     return writeNow();
   };
 

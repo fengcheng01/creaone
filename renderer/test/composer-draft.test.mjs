@@ -844,4 +844,36 @@ test("P2 单快照原子持久化：单次 setItem 提交正文与附件，物�
   assert.equal(migrated.source, "legacy");
   assert.equal(migrated.texts.S?.text, "旧正文");
   assert.equal(migrated.attachments.S?.[0]?.name, "old.csv");
+
+  // 仅修改附件且配额不足：flush(["A"]) 失败时 unsavedKeys 含 "A"，监听器收到 !result.ok，旧快照完好
+  const attStatuses = [];
+  const attOnlyStore = createComposerTextStore({ storage });
+  attOnlyStore.setRetainedKeysResolver(ts => selectRetainedDraftKeys(ts, attUpdatedAt));
+  attOnlyStore.setAttachmentSnapshotProvider(() => ({ map: attState, updatedAtByKey: attUpdatedAt }));
+  attOnlyStore.setPersistStatusListener(res => attStatuses.push(res));
+  maxLen = 50_000;
+  attState = {
+    A: [{ id: "wsfile-base", kind: "file", path: "base.csv", name: "base.csv", mime: "text/csv", size: 10, status: "ready" }],
+  };
+  attOnlyStore.setText("A", "稳定正文");
+  assert.equal(attOnlyStore.flush().ok, true);
+
+  maxLen = 100;
+  attState = {
+    A: [
+      { id: "wsfile-base", kind: "file", path: "base.csv", name: "base.csv", mime: "text/csv", size: 10, status: "ready" },
+      { id: "wsfile-extra", kind: "file", path: "extra.csv", name: "extra.csv", mime: "text/csv", size: 10, status: "ready" },
+    ],
+  };
+  const attOnlyFail = attOnlyStore.flush(["A"]);
+  assert.equal(attOnlyFail.ok, false);
+  assert.deepEqual(attOnlyFail.unsavedKeys, ["A"]);
+  assert.equal(attStatuses.at(-1)?.ok, false);
+  assert.equal(loadAtomicDraftSnapshot(storage).attachments.A?.length, 1);
+  assert.equal(loadAtomicDraftSnapshot(storage).attachments.A?.[0]?.name, "base.csv");
+
+  // 无参 flush() 失败时 persistStatusListener 同样收到 !result.ok
+  const plainFail = attOnlyStore.flush();
+  assert.equal(plainFail.ok, false);
+  assert.equal(attStatuses.at(-1)?.ok, false);
 });

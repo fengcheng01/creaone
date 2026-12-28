@@ -749,7 +749,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       updatedAtByKey: getAttachmentUpdatedAt(),
     }));
     composerTextStore.setPersistStatusListener((result) => {
-      if (!result.ok && result.unsavedKeys.length > 0) {
+      if (!result.ok) {
         if (!storageWarnedRef.current.text) {
           storageWarnedRef.current.text = true;
           pushToastRef.current(
@@ -886,18 +886,21 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       if (next === prev) return;
       const nowTs = Date.now();
       const attUpdatedAt = getAttachmentUpdatedAt();
+      const changedKeys: string[] = [];
       for (const key of Object.keys(next)) {
         if (next[key] !== prev[key]) {
           attUpdatedAt[key] = nowTs;
+          changedKeys.push(key);
         }
       }
       for (const key of Object.keys(prev)) {
         if (!(key in next)) {
           delete attUpdatedAt[key];
+          changedKeys.push(key);
         }
       }
       attachmentDraftsRef.current = next;
-      composerTextStore.flush();
+      composerTextStore.flush(changedKeys);
       setAttachmentDrafts(next);
     },
     []
