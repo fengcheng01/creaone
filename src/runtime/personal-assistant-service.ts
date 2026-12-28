@@ -1152,6 +1152,7 @@ export class PersonalAssistantService {
 
           const shouldNotify = outcome.status === 'reminder'
             || outcome.status === 'anomaly'
+            || (watch.notifyPolicy === 'always' && outcome.status === 'normal')
             || (outcome.matched && (watch.notifyPolicy === 'always' || outcome.anomaly === true || watch.kind === 'watch'));
           if (shouldNotify) {
             const res = this.repository.triggerWatchAtomic(watch.id, {

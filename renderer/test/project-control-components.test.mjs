@@ -22,8 +22,10 @@ function createHookRuntime() {
   let tree = null;
   let pendingEffects = [];
   let scheduled = false;
+  let unmounted = false;
 
   const render = () => {
+    if (unmounted) return;
     cursor = 0;
     pendingEffects = [];
     tree = component(props);
@@ -34,10 +36,11 @@ function createHookRuntime() {
     }
   };
   const scheduleRender = () => {
-    if (scheduled) return;
+    if (unmounted || scheduled) return;
     scheduled = true;
     queueMicrotask(() => {
       scheduled = false;
+      if (unmounted) return;
       render();
     });
   };
@@ -48,12 +51,14 @@ function createHookRuntime() {
     slots,
     get tree() { return tree; },
     mount(Component, initialProps) {
+      unmounted = false;
       component = Component;
       props = initialProps;
       render();
       return runtime;
     },
     unmount() {
+      unmounted = true;
       for (const slot of slots) slot?.cleanup?.();
     },
     useState(initial) {
@@ -137,7 +142,9 @@ export const ChevronRight = Icon;
 export const CircleDashed = Icon;
 export const Clock3 = Icon;
 export const Copy = Icon;
+export const Cpu = Icon;
 export const Download = Icon;
+export const ExternalLink = Icon;
 export const History = Icon;
 export const MessageSquare = Icon;
 export const Pin = Icon;
@@ -167,7 +174,7 @@ const VIRTUAL_MODULES = {
   "lucide-react": ICONS_MODULE,
   "../api/client": "export const apiClient = globalThis.__projectControlApi;",
   "../stores/workbench": "export const useWorkbench = () => globalThis.__projectControlWorkbench;",
-  "../utils/taskFocus": "export const peekTaskFocus = () => null; export const clearTaskFocus = () => {};",
+  "../utils/taskFocus": "export const peekTaskFocus = () => null; export const clearTaskFocus = () => {}; export const rememberTaskFocus = () => {};",
   "../utils/chatUi": "export const copyTextToClipboard = async () => true;",
   "../utils/appDialog": "export const confirmAction = async () => true; export const chooseOption = async () => 'keep';",
   "../styles/project-control.css": "",
@@ -694,4 +701,257 @@ test("真实 PersonalAssistantPage：初始化加载唯一助手数据、SSE 仅
 
   handlers.onOpen();
   await waitFor(() => profileLoads >= 3, "重连 onOpen 兜底刷新");
+});
+
+test("真实 AssistantChatHeader（A04）：双态显示当前与待生效底座、一键恢复默认与快捷修改授权", async t => {
+  const runtime = createHookRuntime();
+  globalThis.__projectControlHooks = runtime;
+  let clearedSessionId = null;
+  let updatedProfilePatch = null;
+  let profile = {
+    id: "default", name: "小一", avatar: "", stylePrompt: "",
+    defaultHarnessId: "creaone-native", defaultProviderId: "", defaultModelId: "primary",
+    defaultModelSource: "default", defaultReasoning: "auto", permissionCap: "standard",
+    authorizedWorkspaceIds: ["ws-a"], timezone: "Asia/Shanghai",
+    dailyTokenBudget: 100000, dailyCallBudget: 50, dailyDurationMsBudget: null, dailyCostBudgetUsd: null,
+    budgetExceededAction: "pause_proactive", proactiveDailyCap: 10, memoryUpkeepDailyCap: 2,
+    ambientMemoryEnabled: true, proactiveEnabled: true, memoryUpkeepEnabled: false,
+    lastMemoryUpkeepAt: null, nextMemoryUpkeepAt: null, revision: 2,
+    createdAt: "2026-12-28T00:00:00.000Z", updatedAt: "2026-12-28T00:00:00.000Z",
+  };
+  let topic = {
+    sessionId: "topic-home", topicKind: "home", title: "主对话", workspaceId: null,
+    overrideEngine: { harnessId: "creaone-native", providerId: "", modelId: "primary", modelSource: "default" },
+    queuedEngine: { harnessId: "claude-code", providerId: "", modelId: "sonnet", modelSource: "native" },
+    createdAt: "2026-12-28T00:00:00.000Z", updatedAt: "2026-12-28T00:00:00.000Z",
+  };
+  globalThis.__projectControlWorkbench = {
+    workspaces: [
+      { id: "ws-a", name: "Alpha", kind: "coding" },
+      { id: "ws-b", name: "Beta", kind: "coding" },
+    ],
+    harnesses: [
+      { id: "creaone-native", name: "CreaOne 内置" },
+      { id: "claude-code", name: "Claude Code" },
+    ],
+    setMainView() {}, toggleRightPanel() {}, rightCollapsed: false, pushToast() {},
+  };
+  globalThis.__projectControlApi = {
+    async assistantProfile() { return profile; },
+    async assistantTopics() { return [topic]; },
+    async clearAssistantTopicEngine(sid) {
+      clearedSessionId = sid;
+      topic = { ...topic, overrideEngine: null, queuedEngine: null };
+      return topic;
+    },
+    async updateAssistantProfile(patch) {
+      updatedProfilePatch = patch;
+      profile = { ...profile, ...patch, revision: profile.revision + 1 };
+      return profile;
+    },
+    subscribeSessionStream() { return () => {}; },
+  };
+  t.after(() => {
+    runtime.unmount();
+    delete globalThis.__projectControlHooks;
+    delete globalThis.__projectControlApi;
+    delete globalThis.__projectControlWorkbench;
+  });
+  installWindow(t);
+
+  const mod = await bundleComponent(t, "AssistantChatOverlay");
+  runtime.mount(mod.AssistantChatHeader, { sessionId: "topic-home", topicKind: "home", sessionTitle: "日常协作" });
+  await waitFor(() => textContent(runtime.tree).includes("待生效"), "同时展示当前与待生效底座");
+  assert.ok(textContent(runtime.tree).includes("当前：primary · 内置"));
+  assert.ok(textContent(runtime.tree).includes("待生效：sonnet · claude-code"));
+
+  // 点击授权胶囊，展开后勾选 ws-b 并保存。
+  const authBtn = findElement(runtime.tree, node => node.type === "button" && node.props?.["aria-label"] === "调整授权范围");
+  assert.ok(authBtn);
+  authBtn.props.onClick();
+  await waitFor(() => textContent(runtime.tree).includes("授权范围与权限上限"), "展开授权浮层");
+  const betaCheckbox = findElement(runtime.tree, node => node.type === "input" && node.props?.type === "checkbox" && !node.props?.checked);
+  assert.ok(betaCheckbox);
+  betaCheckbox.props.onChange();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  const saveAuthBtn = findElement(runtime.tree, node => node.type === "button" && textContent(node).includes("保存授权"));
+  saveAuthBtn.props.onClick();
+  await waitFor(() => Boolean(updatedProfilePatch) && !textContent(runtime.tree).includes("授权范围与权限上限"), "提交保存授权并关闭浮层");
+  assert.deepEqual(updatedProfilePatch.authorizedWorkspaceIds, ["ws-a", "ws-b"]);
+
+  // 等 saving 状态释放后点击「恢复默认」清除临时覆盖与待生效切换。
+  await waitFor(() => {
+    const btn = findElement(runtime.tree, node => node.type === "button" && textContent(node).includes("恢复默认"));
+    return Boolean(btn && !btn.props?.disabled);
+  }, "恢复默认按钮可点击");
+  const resetBtn = findElement(runtime.tree, node => node.type === "button" && textContent(node).includes("恢复默认"));
+  assert.ok(resetBtn, "存在临时或待生效底座时必须显示恢复默认按钮");
+  resetBtn.props.onClick();
+  await waitFor(() => clearedSessionId === "topic-home" && !textContent(runtime.tree).includes("待生效"), "恢复助手默认底座");
+});
+
+test("真实 AssistantTopicInlineCards（A08）：对话内未选项目拦确认、选项目确认后展示结果卡并支持停止/撤销", async t => {
+  const runtime = createHookRuntime();
+  globalThis.__projectControlHooks = runtime;
+  const toasts = [];
+  const confirmCalls = [];
+  const cancelCalls = [];
+  const watchPatches = [];
+  let drafts = [{
+    id: "draft-inline-1", topicId: "topic-home", originMessageId: null, workspaceId: null,
+    draftKind: "project_task", title: "修复路径编码", summary: "请选择目标已授权项目",
+    payload: {}, status: "pending", revision: 1, idempotencyKey: "k-inline-1",
+    resultEntityKind: null, resultEntityId: null, executionRunId: null, outboxId: null,
+    expiresAt: "2026-12-29T00:00:00.000Z", createdAt: "2026-12-28T00:00:00.000Z", resolvedAt: null,
+  }];
+  let tasks = {};
+  let watches = [{
+    id: "w-inline-1", kind: "periodic", title: "每日站会提醒", prompt: "开会",
+    workspaceId: "ws-a", originTopicId: "topic-home",
+    rule: { scheduleType: "daily", time: "09:00" }, timezone: "Asia/Shanghai",
+    stopPolicy: "manual", watchCondition: { reminderOnly: true }, checkMode: "lightweight_probe",
+    notifyPolicy: "always", catchUpPolicy: "latest", enabled: true, nextDueAt: null,
+    cursorGeneration: 0, lastResult: null, idempotencyKey: "w-k-1", revision: 1,
+    createdAt: "2026-12-28T00:00:00.000Z", updatedAt: "2026-12-28T00:00:00.000Z",
+  }];
+  globalThis.__projectControlWorkbench = {
+    workspaces: [
+      { id: "ws-a", name: "Alpha", kind: "coding" },
+      { id: "ws-b", name: "Beta", kind: "coding" },
+    ],
+    selectSession: async () => {},
+    setMainView() {},
+    pushToast(msg, level) { toasts.push({ msg, level }); },
+  };
+  globalThis.__projectControlApi = {
+    async assistantProfile() {
+      return { id: "default", name: "小一", authorizedWorkspaceIds: ["ws-a", "ws-b"], permissionCap: "standard", revision: 1 };
+    },
+    async assistantDrafts() { return drafts; },
+    async assistantWatches() { return watches; },
+    async projectTask(id) { return tasks[id]; },
+    async confirmAssistantDraft(id, payload) {
+      confirmCalls.push({ id, payload });
+      drafts = [{
+        ...drafts[0], status: "confirmed", workspaceId: payload.workspaceId,
+        resultEntityKind: "project_task", resultEntityId: "task-created-1", revision: 2,
+      }];
+      tasks["task-created-1"] = {
+        id: "task-created-1", workspaceId: payload.workspaceId, workspaceName: "Beta",
+        title: "修复路径编码", status: "in_progress", linkedSessionId: "exec-session-9", revision: 2,
+      };
+      return { draft: drafts[0], duplicate: false, taskId: "task-created-1" };
+    },
+    async cancelProjectTask(id, rev, reason) {
+      cancelCalls.push({ id, rev, reason });
+      tasks[id] = { ...tasks[id], status: "cancelled", revision: rev + 1 };
+      return tasks[id];
+    },
+    async updateAssistantWatch(id, patch) {
+      watchPatches.push({ id, patch });
+      watches = watches.map(w => w.id === id ? { ...w, ...patch, revision: w.revision + 1 } : w);
+      return watches[0];
+    },
+    async deleteAssistantWatch() { watches = []; return { id: "w-inline-1" }; },
+    subscribeSessionStream() { return () => {}; },
+  };
+  t.after(() => {
+    runtime.unmount();
+    delete globalThis.__projectControlHooks;
+    delete globalThis.__projectControlApi;
+    delete globalThis.__projectControlWorkbench;
+  });
+  installWindow(t);
+
+  const mod = await bundleComponent(t, "AssistantChatOverlay");
+  runtime.mount(mod.AssistantTopicInlineCards, { sessionId: "topic-home" });
+  await waitFor(() => textContent(runtime.tree).includes("修复路径编码"), "渲染待确认草案卡");
+
+  // 未选项目直接点确认 -> 必须拦截并提示，不发请求。
+  const confirmBtn = findElement(runtime.tree, node => node.type === "button" && textContent(node).includes("确认并执行"));
+  assert.ok(confirmBtn);
+  confirmBtn.props.onClick();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(confirmCalls.length, 0, "未选目标项目不得提交确认");
+  assert.ok(toasts.some(item => item.msg.includes("显式选定目标项目")));
+
+  // 选择 Beta 后确认 -> 渲染结果卡（进行中 + 停止/撤销 + 打开执行会话）。
+  const wsSelect = findElement(runtime.tree, node => node.type === "select" && node.props?.["aria-label"] === "选择目标项目");
+  assert.ok(wsSelect);
+  wsSelect.props.onChange({ target: { value: "ws-b" } });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  const confirmBtn2 = findElement(runtime.tree, node => node.type === "button" && textContent(node).includes("确认并执行"));
+  confirmBtn2.props.onClick();
+  await waitFor(() => textContent(runtime.tree).includes("停止/撤销") && textContent(runtime.tree).includes("打开执行会话"), "显示结果与停止/撤销卡");
+  assert.equal(confirmCalls[0].payload.workspaceId, "ws-b");
+
+  // 点击停止/撤销。
+  const stopBtn = findElement(runtime.tree, node => node.type === "button" && textContent(node).includes("停止/撤销"));
+  stopBtn.props.onClick();
+  await waitFor(() => cancelCalls.length === 1 && textContent(runtime.tree).includes("已取消"), "停止/撤销任务");
+  assert.equal(cancelCalls[0].id, "task-created-1");
+
+  // 点击守望暂停。
+  const pauseWatchBtn = findElement(runtime.tree, node => node.type === "button" && textContent(node).includes("暂停"));
+  pauseWatchBtn.props.onClick();
+  await waitFor(() => watchPatches.length === 1 && watchPatches[0].patch.enabled === false, "暂停提醒/守望");
+});
+
+test("真实 AssistantSidebarSection（A10）：唯一助手身份卡、新建话题、助手空间 tab 跳转且无多 Bot/圆桌", async t => {
+  const runtime = createHookRuntime();
+  globalThis.__projectControlHooks = runtime;
+  const views = [];
+  const selectedSessions = [];
+  const createdTopics = [];
+  const switchedTabs = [];
+  const onTabEvent = (e) => switchedTabs.push(e.detail?.tab);
+  installWindow(t);
+  window.addEventListener("creaone:assistant-tab", onTabEvent);
+  t.after(() => {
+    globalThis.window?.removeEventListener("creaone:assistant-tab", onTabEvent);
+    runtime.unmount();
+    delete globalThis.__projectControlHooks;
+    delete globalThis.__projectControlApi;
+    delete globalThis.__projectControlWorkbench;
+  });
+
+  let topics = [
+    { sessionId: "home-1", topicKind: "home", title: "主对话", workspaceId: null, overrideEngine: null, queuedEngine: null },
+    { sessionId: "extra-1", topicKind: "extra", title: "发布跟进", workspaceId: null, overrideEngine: null, queuedEngine: { harnessId: "claude-code" } },
+  ];
+  globalThis.__projectControlWorkbench = {
+    activeSession: { id: "home-1" },
+    runtimeStatus: "online",
+    selectSession: async (id) => { selectedSessions.push(id); },
+    setMainView: (view) => { views.push(view); },
+    pushToast() {},
+  };
+  globalThis.__projectControlApi = {
+    async assistantProfile() { return { id: "default", name: "小一" }; },
+    async assistantTopics() { return topics; },
+    async assistantDrafts() { return [{ id: "d1", status: "pending" }]; },
+    async createAssistantTopic(input) {
+      createdTopics.push(input);
+      const next = { sessionId: "extra-2", topicKind: "extra", title: input.title, workspaceId: null, overrideEngine: null, queuedEngine: null };
+      topics = [...topics, next];
+      return next;
+    },
+    subscribeSessionStream() { return () => {}; },
+  };
+
+  const mod = await bundleComponent(t, "AssistantSidebarSection");
+  runtime.mount(mod.AssistantSidebarSection, {});
+  await waitFor(() => textContent(runtime.tree).includes("小一") && textContent(runtime.tree).includes("发布跟进"), "渲染助手身份与话题");
+  assert.ok(!textContent(runtime.tree).includes("圆桌"), "不得恢复圆桌入口");
+  assert.ok(!textContent(runtime.tree).includes("新建 Bot"), "不得恢复多 Bot 入口");
+  assert.ok(textContent(runtime.tree).includes("活动 (1)"), "应显示待确认角标");
+
+  const newTopicBtn = findElement(runtime.tree, node => node.type === "button" && node.props?.["aria-label"] === "新建助手话题");
+  newTopicBtn.props.onClick();
+  await waitFor(() => createdTopics.length === 1 && selectedSessions.includes("extra-2"), "新建并打开话题");
+
+  const memBtn = findElement(runtime.tree, node => node.type === "button" && textContent(node).includes("记忆"));
+  memBtn.props.onClick();
+  assert.equal(views.at(-1), "assistant");
+  assert.equal(switchedTabs.at(-1), "memory");
 });

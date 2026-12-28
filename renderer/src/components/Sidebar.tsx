@@ -7,10 +7,11 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { resolveSceneMeta, type PendingApprovalTarget, type Session, type Workspace, type WorkspaceKind } from "../types/contract";
 import {
-  ArrowDownWideNarrow, Bot, ChevronDown, ChevronRight, Folder, FolderPlus, Folders, GripVertical, Pencil, Pin, PinOff, Plus,
+  ArrowDownWideNarrow, ChevronDown, ChevronRight, Folder, FolderPlus, Folders, GripVertical, Pencil, Pin, PinOff, Plus,
   History, Search, Settings2, ShieldAlert, Trash2, UserRound, X
 } from "lucide-react";
 
+import { AssistantSidebarSection } from "./AssistantSidebarSection";
 import { TaskButton, SessionStatus, useTaskActivityState } from "./TaskCenter";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { apiClient } from "../api/client";
@@ -289,7 +290,6 @@ export const Sidebar: React.FC = () => {
     deleteSession,
     openSettings,
     pushToast,
-    setMainView,
     updateCheckResult,
     updateBannerDismissed,
     dismissUpdateBanner,
@@ -861,10 +861,7 @@ export const Sidebar: React.FC = () => {
           </button>
         </div>
         <TaskButton />
-        <button className="task-open" onClick={() => setMainView("assistant")}
-          aria-label="个人助手" title="个人助手">
-          <Bot size={16} />个人助手
-        </button>
+        <AssistantSidebarSection />
         <div className="sidebar-scroll" ref={sidebarScrollRef}>
           <span className="sidebar-order-status" role="status" aria-live="polite">
             {workspaceOrderAnnouncement}

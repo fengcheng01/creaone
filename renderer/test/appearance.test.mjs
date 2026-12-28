@@ -190,3 +190,23 @@ test("字体搜索框等容器统一使用 focus-within 高亮", () => {
     /\.pc-search:focus-within\s*\{[^}]*border-color:\s*var\(--accent\);[^}]*box-shadow:\s*0 0 0 2px var\(--accent-soft\);/u,
   );
 });
+
+test("个人助手三栏内嵌样式使用排版变量与浅深色语义色，并包含窄窗防溢出规则", () => {
+  const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
+  const css = read("../src/styles/project-control.css");
+  const paStart = css.indexOf(".pa-chat-header");
+  assert.ok(paStart >= 0, "应包含 .pa-* 个人助手样式");
+  const paCss = css.slice(paStart);
+  const hardCodedFonts = paCss.match(/font-size\s*:\s*\d+(?:\.\d+)?px\s*;/gu) ?? [];
+  assert.deepEqual(hardCodedFonts, [], `.pa-* 样式不得硬编码 px 字号：${hardCodedFonts.join(", ")}`);
+  assert.match(paCss, /var\(--bg-elevated\)/u);
+  assert.match(paCss, /var\(--text-primary\)/u);
+  assert.match(paCss, /var\(--accent-soft\)/u);
+  assert.match(paCss, /flex-wrap:\s*wrap/u);
+  assert.match(paCss, /@media\s*\(max-width:\s*980px\)/u);
+
+  for (const file of ["../src/components/AssistantChatOverlay.tsx", "../src/components/AssistantSidebarSection.tsx"]) {
+    const src = read(file);
+    assert.doesNotMatch(src, /\bfontSize\s*:\s*["']?\d/u, `${file} 不得硬编码数字 fontSize`);
+  }
+});

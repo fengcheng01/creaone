@@ -6,6 +6,7 @@
  */
 
 import { TaskReturn, TaskSourceReturn } from "./TaskCenter";
+import { AssistantChatHeader, AssistantTopicInlineCards } from "./AssistantChatOverlay";
 import { WorkflowIcon } from "./ui/WorkflowIcon";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -2822,12 +2823,11 @@ export const ChatStage: React.FC = () => {
         </div>
       )}
       {activeSession?.assistantTopicKind && (
-        <div className="run-focus-banner" role="status">
-          <span>当前为个人助手{activeSession.assistantTopicKind === "home" ? "主对话" : "话题会话"}</span>
-          <button type="button" className="btn btn-subtle" onClick={() => setMainView("assistant")}>
-            打开个人助手
-          </button>
-        </div>
+        <AssistantChatHeader
+          sessionId={activeSession.id}
+          topicKind={activeSession.assistantTopicKind}
+          sessionTitle={activeSession.title}
+        />
       )}
       {runFocus && (
         <div className="run-focus-banner" role="status">
@@ -3017,6 +3017,10 @@ export const ChatStage: React.FC = () => {
               重新检查
             </button>
           </div>
+        )}
+
+        {!sourceTask && activeSession?.assistantTopicKind && (
+          <AssistantTopicInlineCards sessionId={activeSession.id} />
         )}
 
         {/* 单一审批停靠区：同一 approvalId 在整个应用中只挂载这一张可提交卡片 */}

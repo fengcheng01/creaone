@@ -1247,3 +1247,249 @@ test('真实 startRuntime 下普通项目任务独立性、记忆与双态底座
   const fetchedTopic = topics.find(item => item.sessionId === topic.sessionId);
   assert.equal(fetchedTopic.queuedEngine.harnessId, 'claude-code');
 });
+
+test('P1 自然语言提醒工具 manageWatch 契约推导、矛盾拦截与 normal + always 真实通知', { timeout: 60_000 }, async t => {
+  const { createKeychain } = await import('../electron/keychain.ts');
+  const { startRuntime } = await import('../src/runtime/server.ts');
+  const { startFakeModel } = await import('./fixtures/fake-model.mjs');
+
+  const home = makeTempDir();
+  const wsRoot = makeTempDir();
+  let fakeNow = new Date('2026-12-28T08:00:00.000Z');
+  const now = () => new Date(fakeNow.getTime());
+
+  // 1. 先验证工具推导与规则冲突校验（纯提醒不拉模型、重复提醒不首次即停）。
+  const store = new Store(home);
+  const ws = store.createWorkspace({ name: '提醒项目', kind: 'coding', rootPath: wsRoot });
+  const svc = new PersonalAssistantService({
+    store, now,
+    fullTurnRunner: async () => { throw new Error('纯提醒绝不能拉起完整检查模型'); },
+  });
+  const topic = svc.ensureHomeTopic();
+  svc.updateProfile({ authorizedWorkspaceIds: [ws.id], proactiveEnabled: true, proactiveDailyCap: 20 });
+  const tools = new AssistantToolController(() => svc);
+
+  // 普通重复每天提醒（不传 checkMode/notifyPolicy/stopPolicy）。
+  const daily = tools.manageWatch(
+    { sessionId: topic.sessionId, turnId: 't-daily' },
+    {
+      action: 'create', kind: 'periodic', title: '每日站会提醒', prompt: '上午 9 点开站会',
+      timezone: 'UTC', rule: { scheduleType: 'daily', time: '09:00' },
+    },
+  );
+  assert.equal(daily.watch.checkMode, 'lightweight_probe');
+  assert.equal(daily.watch.notifyPolicy, 'always');
+  assert.equal(daily.watch.stopPolicy, 'manual');
+  assert.equal(daily.watch.watchCondition.reminderOnly, true);
+
+  // 假时钟连跑两天，均成功触发提醒、不拉模型、且不首次即停。
+  fakeNow = new Date('2026-12-28T09:00:00.000Z');
+  const day1 = await svc.tickWatches();
+  assert.equal(day1.triggered, 1);
+  assert.equal(svc.repository.getWatch(daily.watch.id).enabled, true, '每天重复提醒不得首次即停');
+  fakeNow = new Date('2026-12-29T09:00:00.000Z');
+  const day2 = await svc.tickWatches();
+  assert.equal(day2.triggered, 1);
+  assert.equal(svc.repository.getWatch(daily.watch.id).enabled, true);
+
+  // 条件守望默认 once_on_trigger + on_anomaly。
+  const condWatch = tools.manageWatch(
+    { sessionId: topic.sessionId, turnId: 't-cond' },
+    {
+      action: 'create', kind: 'watch', title: '文件守望', prompt: '检查标记',
+      workspaceId: ws.id, rule: { scheduleType: 'interval', everyMinutes: 30 },
+      watchCondition: { probeType: 'file_exists', path: 'flag.txt' },
+    },
+  );
+  assert.equal(condWatch.watch.checkMode, 'lightweight_probe');
+  assert.equal(condWatch.watch.notifyPolicy, 'on_anomaly');
+  assert.equal(condWatch.watch.stopPolicy, 'once_on_trigger');
+
+  // 矛盾意图必须 40001 拦截。
+  assert.throws(() => tools.manageWatch(
+    { sessionId: topic.sessionId, turnId: 't-bad-1' },
+    {
+      action: 'create', kind: 'periodic', title: '矛盾纯提醒', prompt: 'x',
+      reminderOnly: true, checkMode: 'full_turn', rule: { scheduleType: 'daily', time: '09:00' },
+    },
+  ), { code: 40001 });
+  assert.throws(() => tools.manageWatch(
+    { sessionId: topic.sessionId, turnId: 't-bad-2' },
+    {
+      action: 'create', kind: 'periodic', title: '缺探针异常通知', prompt: 'x',
+      checkMode: 'lightweight_probe', notifyPolicy: 'on_anomaly', rule: { scheduleType: 'daily', time: '09:00' },
+    },
+  ), { code: 40001 });
+  assert.throws(() => tools.manageWatch(
+    { sessionId: topic.sessionId, turnId: 't-bad-3' },
+    {
+      action: 'create', kind: 'watch', title: '缺截止时间', prompt: 'x',
+      stopPolicy: 'until_at', rule: { scheduleType: 'interval', everyMinutes: 30 },
+    },
+  ), { code: 40001 });
+  store.close();
+
+  // 2. 真实 startRuntime 验证 normal + always 必通知，而 normal + on_anomaly 静默。
+  const fake = await startFakeModel({
+    respond: async ({ write }) => {
+      write({ content: '```json\n{"status":"normal","summary":"今日全部指标正常"}\n```' }, 'stop');
+      return true;
+    },
+  });
+  let runtime;
+  t.after(async () => {
+    await runtime?.close();
+    await fake.close();
+    rmSync(home, { recursive: true, force: true });
+    rmSync(wsRoot, { recursive: true, force: true });
+  });
+  runtime = await startRuntime({ host: createKeychain(), home });
+  const api = async (path, method = 'GET', body) => {
+    const res = await fetch(runtime.config.baseUrl + path, {
+      method,
+      headers: { Authorization: `Bearer ${runtime.config.token}`, 'Content-Type': 'application/json' },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const json = await res.json();
+    assert.equal(json.code, 0, json.message);
+    return json.data;
+  };
+  await api('/models', 'POST', {
+    apiType: 'openai-compatible', baseUrl: fake.baseUrl, apiKey: 'smoke-secret',
+    name: '测试模型', models: ['primary'], isDefault: true,
+  });
+  await api('/assistant/profile', 'PATCH', {
+    authorizedWorkspaceIds: [ws.id], proactiveEnabled: true, proactiveDailyCap: 20,
+    defaultHarnessId: 'creaone-native', defaultModelId: 'primary',
+  });
+  const topics = await api('/assistant/topics');
+  const homeTopicId = topics.find(item => item.topicKind === 'home').sessionId;
+  const alwaysCheck = await api('/assistant/watches', 'POST', {
+    kind: 'periodic', title: '每日正常汇报', prompt: '汇报当前状态',
+    workspaceId: ws.id, originTopicId: homeTopicId,
+    rule: { scheduleType: 'interval', everyMinutes: 60 },
+    stopPolicy: 'manual', checkMode: 'full_turn', notifyPolicy: 'always',
+    idempotencyKey: 'ft-normal-always',
+  });
+  const db = new DatabaseSync(join(home, 'creaone.sqlite'));
+  t.after(() => { try { db.close(); } catch { /* 已关闭 */ } });
+  db.prepare('UPDATE assistant_watches SET next_due_at=? WHERE id=?')
+    .run(new Date(Date.now() - 5_000).toISOString(), alwaysCheck.watch.id);
+  await runtime.close();
+  runtime = await startRuntime({ host: createKeychain(), home });
+
+  const deadline = Date.now() + 15_000;
+  let notified = false;
+  while (Date.now() < deadline) {
+    const msgs = db.prepare("SELECT payload_json FROM events WHERE session_id=? AND type='assistant_message'").all(homeTopicId);
+    if (msgs.some(m => String(m.payload_json).includes('今日全部指标正常'))) {
+      notified = true;
+      break;
+    }
+    await new Promise(resolve => setTimeout(resolve, 60));
+  }
+  assert.equal(notified, true, 'full_turn 返回 normal 且 notifyPolicy=always 时必须如实发送通知');
+});
+
+test('A08 完整链路：工具创建草案 → 原话题内确认 → 独立项目执行 → 停止/撤销与回流闭环', async t => {
+  const home = makeTempDir();
+  const wsARoot = makeTempDir();
+  const wsBRoot = makeTempDir();
+  const ac = new AbortController();
+  const store = new Store(home);
+  const wsA = store.createWorkspace({ name: 'Alpha', kind: 'coding', rootPath: wsARoot });
+  const wsB = store.createWorkspace({ name: 'Beta', kind: 'coding', rootPath: wsBRoot });
+  const { ProjectControlService } = await import('../src/runtime/project-control.ts');
+  const { MessageQueues } = await import('../src/runtime/message-queue.ts');
+  const { TaskResultTracker } = await import('../src/runtime/activity-results.ts');
+  t.after(() => {
+    ac.abort();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+    rmSync(wsARoot, { recursive: true, force: true });
+    rmSync(wsBRoot, { recursive: true, force: true });
+  });
+
+  const started = [];
+  const active = new Set();
+  const tracker = new TaskResultTracker();
+  let pc;
+  const agent = {
+    isActive: id => active.has(id), activeTurnId: () => undefined, hasBackgroundTasks: () => false,
+    abort: async id => { active.delete(id); return true; }, acceptsInstruction: () => false,
+    start: (sessionId, input, _a, _b, _c, execution) => {
+      started.push({ sessionId, input, execution });
+      active.add(sessionId);
+      const turnId = `flow-turn-${started.length}`;
+      pc.repository.bindRunTurn(execution.executionRunId, turnId, sessionId, null);
+      return { turnId, ready: Promise.resolve() };
+    },
+  };
+  const publish = (type, data) => {
+    const signal = tracker.accept(type, data);
+    if (type === 'turn_completed' || type === 'turn_error' || type === 'task_dispatched' || type === 'task_completed') {
+      pc.observeEvent(type, data, { authoritative: true, taskResult: signal });
+    } else {
+      pc.observeEvent(type, data);
+    }
+  };
+  const queues = new MessageQueues({
+    store, agent, publish, hasPending: () => false, acceptsInstruction: () => false,
+    isBusy: id => active.has(id), checkAvailable: () => {}, startWorkflow: async () => {},
+    startDag: async () => {}, editDagPrompt: () => {}, cancelQueuedDag: () => {},
+    cancelQueuedExecutionRun: () => {},
+  });
+  const assistant = new PersonalAssistantService({ store, signal: ac.signal });
+  pc = new ProjectControlService({
+    home, store, agent, queues, assistant,
+    registry: { has: () => true, get: () => undefined, cachedInfo: () => undefined },
+    publish, isBusy: id => active.has(id), signal: ac.signal,
+  });
+  const tools = new AssistantToolController(() => assistant);
+  const homeTopic = assistant.ensureHomeTopic();
+  assistant.updateProfile({ authorizedWorkspaceIds: [wsA.id, wsB.id], permissionCap: 'standard' });
+
+  // 分支 1：多项目未指明目标 -> 工具创建待确认草案 -> 话题内确认 -> 中途停止/撤销。
+  const d1 = tools.requestProjectTask(
+    { sessionId: homeTopic.sessionId, turnId: 'flow-1' },
+    { title: '可撤销任务', description: '测试中途停止', idempotencyKey: 'flow-cancel-1' },
+  );
+  assert.equal(d1.status, 'awaiting_confirmation');
+  assert.equal(assistant.listDrafts(homeTopic.sessionId)[0].status, 'pending');
+  const confirmed1 = assistant.confirmDraft(d1.draft.id, { expectedRevision: d1.draft.revision, workspaceId: wsA.id });
+  await pc.deliverPending();
+  assert.notEqual(started[0].sessionId, homeTopic.sessionId);
+  assert.equal(store.session(started[0].sessionId).workspaceId, wsA.id);
+  const cancelled = await pc.cancelTask(confirmed1.taskId, pc.repository.task(confirmed1.taskId).revision, '用户在对话中停止/撤销');
+  assert.equal(cancelled.status, 'cancelled');
+  assert.equal(cancelled.activeRunId, null);
+
+  // 分支 2：工具创建草案 -> 话题内选 wsB 确认 -> 独立会话完成 -> 回流结果摘要到发起话题。
+  const d2 = tools.requestProjectTask(
+    { sessionId: homeTopic.sessionId, turnId: 'flow-2' },
+    { title: '交付回流任务', description: '执行并回流', idempotencyKey: 'flow-done-1' },
+  );
+  const confirmed2 = assistant.confirmDraft(d2.draft.id, { expectedRevision: d2.draft.revision, workspaceId: wsB.id });
+  for (let i = 0; i < 20 && started.length < 2; i += 1) {
+    await pc.deliverPending();
+    if (started.length < 2) await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(started.length, 2, '第二个草案确认后应在 wsB 创建独立执行会话启动');
+  const execSession2 = started[1].sessionId;
+  assert.equal(store.session(execSession2).workspaceId, wsB.id);
+  store.append(execSession2, 'assistant', 'assistant_message', { content: 'Beta 项目交付已完成。' });
+  const turn2 = pc.repository.run(confirmed2.runId).turnId;
+  active.delete(execSession2);
+  publish('turn_completed', { sessionId: execSession2, turnId: turn2, finishReason: 'stop' });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  await pc.deliverPending();
+
+  assert.equal(pc.repository.task(confirmed2.taskId).status, 'pending_acceptance');
+  const feedback = store.all(
+    "SELECT payload_json FROM events WHERE session_id=? AND type='assistant_message'",
+    homeTopic.sessionId,
+  );
+  assert.ok(feedback.some(e => String(e.payload_json).includes('Beta 项目交付已完成')));
+});

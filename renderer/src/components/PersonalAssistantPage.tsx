@@ -274,6 +274,17 @@ export function PersonalAssistantPage() {
     void loadAll();
   }, [loadAll]);
 
+  useEffect(() => {
+    const onSwitchTab = (event: Event) => {
+      const target = (event as CustomEvent<{ tab?: AssistantTab }>).detail?.tab;
+      if (target === "topics" || target === "memory" || target === "watches" || target === "drafts") {
+        setTab(target);
+      }
+    };
+    window.addEventListener("creaone:assistant-tab", onSwitchTab);
+    return () => window.removeEventListener("creaone:assistant-tab", onSwitchTab);
+  }, []);
+
   // 订阅全局 SSE assistant_updated，防抖刷新避免抖动，并在重连后兜底刷新一次。
   useEffect(() => {
     const handleOpen = createLiveOpenHandler(() => {
@@ -425,7 +436,7 @@ export function PersonalAssistantPage() {
           <Clock3 size={14} /> 跟进与提醒 ({watches.length})
         </button>
         <button type="button" role="tab" aria-selected={tab === "drafts"} onClick={() => setTab("drafts")}>
-          <CheckCircle2 size={14} /> 待确认草案 {pendingDraftCount > 0 ? `(${pendingDraftCount})` : ""}
+          <CheckCircle2 size={14} /> 活动与待确认 {pendingDraftCount > 0 ? `(${pendingDraftCount})` : ""}
         </button>
       </div>
 

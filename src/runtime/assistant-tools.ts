@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { ApiError } from '../shared/errors.ts';
 import {
+  assistantCheckModeSchema,
   assistantMemoryKindSchema,
+  assistantNotifyPolicySchema,
   assistantStopPolicySchema,
   assistantWatchKindSchema,
 } from '../shared/personal-assistant.ts';
@@ -41,7 +43,16 @@ const watchManageSchema = z.object({
   workspaceId: z.string().trim().min(1).max(256).nullable().optional(),
   rule: scheduleRuleSchema.optional(),
   timezone: z.string().trim().min(1).max(80).optional(),
-  stopPolicy: assistantStopPolicySchema.default('once_on_trigger'),
+  /** 停止策略：未传时周期提醒/计划默认 manual（重复运行不首次即停），条件守望默认 once_on_trigger。 */
+  stopPolicy: assistantStopPolicySchema.optional(),
+  /** 检查模式：lightweight_probe（纯提醒或轻量探针）或 full_turn（受限只读完整检查轮次）。 */
+  checkMode: assistantCheckModeSchema.optional(),
+  /** 通知策略：always（每次通知）或 on_anomaly（仅异常通知）。 */
+  notifyPolicy: assistantNotifyPolicySchema.optional(),
+  /** 补偿策略：skip（错过周期跳过）或 latest（最多补跑一次）。 */
+  catchUpPolicy: z.enum(['skip', 'latest']).optional(),
+  /** 显式声明为纯定时提醒（不拉起模型，默认每次通知、重复执行）。 */
+  reminderOnly: z.boolean().optional(),
   watchCondition: z.record(z.string(), z.unknown()).default({}),
   idempotencyKey: z.string().trim().min(1).max(256).optional(),
 });
@@ -138,20 +149,73 @@ export class AssistantToolController {
     }
     const profile = svc.getProfile();
     const targetWorkspaceId = input.workspaceId ?? topic.workspaceId ?? null;
+    const hasProbe = typeof input.watchCondition.probeType === 'string' && input.watchCondition.probeType.trim().length > 0;
+    let kind = input.kind;
+    let checkMode: 'lightweight_probe' | 'full_turn';
+    let notifyPolicy: 'always' | 'on_anomaly';
+    const watchCondition: Record<string, unknown> = { ...input.watchCondition };
+
+    if (input.reminderOnly === true) {
+      if (input.checkMode === 'full_turn' || input.notifyPolicy === 'on_anomaly') {
+        throw new ApiError(40001, '纯提醒不能同时要求完整轮次检查或仅异常通知');
+      }
+      kind = 'periodic';
+      checkMode = 'lightweight_probe';
+      notifyPolicy = 'always';
+      watchCondition.reminderOnly = true;
+    } else if (kind === 'periodic') {
+      if (input.checkMode) {
+        checkMode = input.checkMode;
+        if (!hasProbe && checkMode === 'lightweight_probe' && input.notifyPolicy !== 'on_anomaly') {
+          notifyPolicy = 'always';
+          watchCondition.reminderOnly = true;
+        } else {
+          notifyPolicy = input.notifyPolicy ?? 'on_anomaly';
+        }
+      } else if (hasProbe) {
+        checkMode = 'lightweight_probe';
+        notifyPolicy = input.notifyPolicy ?? 'on_anomaly';
+      } else if (input.notifyPolicy === 'on_anomaly') {
+        checkMode = 'full_turn';
+        notifyPolicy = 'on_anomaly';
+      } else {
+        // 未提供探针且未要求仅异常通知的周期提醒：按纯定时提醒执行，绝不错误拉起模型。
+        checkMode = 'lightweight_probe';
+        notifyPolicy = 'always';
+        watchCondition.reminderOnly = true;
+      }
+    } else {
+      checkMode = input.checkMode ?? (hasProbe ? 'lightweight_probe' : 'full_turn');
+      notifyPolicy = input.notifyPolicy ?? 'on_anomaly';
+    }
+
+    const stopPolicy = input.stopPolicy ?? (kind === 'periodic' ? 'manual' : 'once_on_trigger');
+    const catchUpPolicy = input.catchUpPolicy ?? 'latest';
+
+    if (checkMode === 'lightweight_probe' && !hasProbe && notifyPolicy === 'on_anomaly') {
+      throw new ApiError(40001, '仅异常通知必须配置条件探针或使用完整检查（full_turn）');
+    }
+    if (stopPolicy === 'until_at') {
+      const untilRaw = typeof watchCondition.untilAt === 'string' ? watchCondition.untilAt.trim() : '';
+      if (!untilRaw || !Number.isFinite(Date.parse(untilRaw))) {
+        throw new ApiError(40001, '按截止时间停用必须提供有效的 watchCondition.untilAt');
+      }
+    }
+
     // 低风险只读守望/计划直接幂等生效并附暂停/撤销出口。
     const { watch, duplicate } = svc.createWatch({
-      kind: input.kind,
+      kind,
       title: input.title,
       prompt: input.prompt,
       workspaceId: targetWorkspaceId,
       originTopicId: context.sessionId,
       rule: input.rule,
       timezone: input.timezone ?? profile.timezone,
-      stopPolicy: input.stopPolicy,
-      watchCondition: input.watchCondition,
-      checkMode: input.kind === 'watch' ? 'lightweight_probe' : 'full_turn',
-      notifyPolicy: 'on_anomaly',
-      catchUpPolicy: 'latest',
+      stopPolicy,
+      watchCondition,
+      checkMode,
+      notifyPolicy,
+      catchUpPolicy,
       enabled: true,
       idempotencyKey: input.idempotencyKey ?? `watch:${context.turnId}:${randomUUID()}`,
     });
@@ -231,7 +295,7 @@ export function assistantToolSpecs(
       run: () => controller.listWatches(context),
     },
     creaone_assistant_watch_manage: {
-      description: '创建（低风险只读直接幂等生效并可暂停/撤销）、暂停、恢复或删除条件守望与周期检查计划。',
+      description: '创建、暂停、恢复或删除提醒/守望/周期检查。纯重复提醒传 reminderOnly:true 或 kind:"periodic"（不拉模型、默认 manual+always）；条件守望传 kind:"watch" 与 watchCondition.probeType（默认 once_on_trigger+on_anomaly）；需要模型实际检查时传 checkMode:"full_turn" 并明确 notifyPolicy（"on_anomaly" 仅异常通知，"always" 每次通知）。',
       schema: watchManageSchema,
       run: (input: z.infer<typeof watchManageSchema>) => controller.manageWatch(context, input),
     },
