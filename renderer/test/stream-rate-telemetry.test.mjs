@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { describeStreamRate, resolveSessionRateTelemetry } from "../src/utils/telemetry.ts";
+import { describeCacheTelemetry, describeStreamRate, resolveSessionRateTelemetry } from "../src/utils/telemetry.ts";
 import {
   clearLocalStreamRate,
   getSessionTelemetry,
@@ -125,6 +125,28 @@ test("新一轮等待态保留累计统计，并允许紧随其后的实时指�
     Date.now = originalNow;
     clearLocalStreamRate();
   }
+});
+
+test("等待新轮与仅有速度事件时保留会话80%但不冒充本轮缓存用量", () => {
+  clearLocalStreamRate();
+  try {
+    const cache = { coverage: "complete", totalInputTokens: 1000, reportedInputTokens: 1000, unreportedInputTokens: 0, cacheReadTokens: 800, cacheCreationTokens: 0, uncachedInputTokens: 200, hitRate: 80, reportedRequests: 1, unreportedRequests: 0 };
+    const stats = { inputTokens: 1000, outputTokens: 100, cachedInputTokens: 800, cacheReported: true, cacheHitRate: 80, cache, lastTurnTelemetry: { tokens: { inputTokens: 1000, outputTokens: 100, cachedInputTokens: 800, cache } } };
+    const read = () => {
+      const live = getSessionTelemetry("cache-wait");
+      return describeCacheTelemetry({ stats: live.stats, isStreaming: true, harness: "claude-code", currentTurnStatsAvailable: live.currentTurnStatsAvailable });
+    };
+    setSessionTelemetry("cache-wait", exact, { stats, force: true });
+    markSessionTurnWaiting("cache-wait");
+    assert.equal(read().compactLabel, "缓存命中 80%");
+    assert.match(read().turnLine, /当前轮：统计中/u);
+    setSessionTelemetry("cache-wait", { phase: "decoding" }, { force: true });
+    assert.match(read().turnLine, /当前轮：统计中/u);
+    const current = { ...stats, inputTokens: 1200, outputTokens: 130, lastTurnTelemetry: { tokens: { inputTokens: 200, outputTokens: 30, cachedInputTokens: 100, cache: { ...cache, totalInputTokens: 200, reportedInputTokens: 200, cacheReadTokens: 100, hitRate: 50 } } } };
+    setSessionTelemetry("cache-wait", { phase: "decoding" }, { stats: current, force: true });
+    assert.ok(read().turnLine.includes("当前轮：输入 200") && read().turnLine.includes("缓存读取 100 (50%)"));
+    assert.doesNotMatch(read().turnLine, /1,000/u);
+  } finally { clearLocalStreamRate(); }
 });
 
 test("遥测 store 按会话隔离并限制到 250ms 一次，终态可强制校正", () => {

@@ -2309,9 +2309,10 @@ export const ChatStage: React.FC = () => {
   const contextRatio = safeContextBudget > 0 ? contextTokens / safeContextBudget : 0;
   const isContextHigh = safeContextBudget > 0 && contextRatio >= 0.75;
   const isContextCritical = safeContextBudget > 0 && contextRatio >= 0.9;
+  // 上下文提示使用落定统计，实时轮次详情由底栏独立订阅，不把上一轮标为当前轮。
   const cacheDisplay = describeCacheTelemetry({
     stats: sessionStats,
-    isStreaming,
+    isStreaming: false,
     harness: activeHarness
   });
   const usageEstimated = sessionStats.usageEstimated;

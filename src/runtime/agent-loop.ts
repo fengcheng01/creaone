@@ -825,7 +825,8 @@ export class AgentLoop {
       });
     }
     this.publish('session_compacted', event, autoTurnId, eventId);
-    this.publish('turn_metrics', { sessionId, turnId: autoTurnId ?? history.at(-1)!.turnId, stats });
+    this.publish('turn_metrics', { sessionId, turnId: autoTurnId ?? history.at(-1)!.turnId,
+      stats: autoTurnId ? { ...stats, lastTurnTelemetry: undefined } : stats });
     // 游标已经前移：取消仍在途的旧后台摘要并清空缓存，防止旧游标结果迟到回写。
     this.backgroundSummaries.cancelInFlight(sessionId);
     this.backgroundSummaries.invalidate(sessionId);
@@ -925,8 +926,9 @@ export class AgentLoop {
     // 文本在轮次结束时合并落库，工具位置只保存两个 UTF-16 偏移，供历史视图还原顺序。
     turn.outputPosition = () => text || reasoning ? { textOffset: text.length, reasoningOffset: reasoning.length } : undefined;
     const windowResolution = this.models.resolveContextWindow?.(selection);
-    let stats = {
+    let stats: SessionStats = {
       ...session.stats,
+      lastTurnTelemetry: undefined,
       contextWindow: windowResolution?.tokens ?? this.models.contextWindow(selection),
       ...(windowResolution ? {
         contextInputLimit: windowResolution.effectiveInputLimit
@@ -974,7 +976,7 @@ export class AgentLoop {
           cursor = applied.compactedBeforeSeq;
           summary = applied.summaryText ? redactSensitiveText(applied.summaryText) : null;
           stats = {
-            ...applied.stats, contextWindow: stats.contextWindow,
+            ...applied.stats, lastTurnTelemetry: undefined, contextWindow: stats.contextWindow,
             ...(stats.contextInputLimit !== undefined ? { contextInputLimit: stats.contextInputLimit } : {}),
           };
         } else {
@@ -985,7 +987,7 @@ export class AgentLoop {
             cursor = compacted.compactedBeforeSeq;
             summary = compacted.summaryText ? redactSensitiveText(compacted.summaryText) : null;
             stats = {
-              ...compacted.stats, contextWindow: stats.contextWindow,
+              ...compacted.stats, lastTurnTelemetry: undefined, contextWindow: stats.contextWindow,
               ...(stats.contextInputLimit !== undefined ? { contextInputLimit: stats.contextInputLimit } : {}),
             };
           } catch {
@@ -1389,6 +1391,13 @@ export class AgentLoop {
             stats = await collectStepStats(stats, result, generatedCharacters, generationMs, finishedStats.throughput,
               stepTokens => diagnostics.recordStepTokens(stepTokens),
               { ...(modelRequestId ? { requestId: modelRequestId } : {}), source: 'provider' });
+            // 当前轮首个模型用量取得后才提供本轮明细，避免流式快照沿用上一轮。
+            stats = { ...stats, lastTurnTelemetry: diagnostics.snapshot({
+              progressInterventions: progressGuard.interventionCount,
+              lastContextTokens: stats.lastContextTokens,
+              model: stats.throughput?.model,
+              ...(firstOutputAt !== undefined ? { firstOutputAt } : {}),
+            }) };
             const finish = await result.finishReason;
             if (this.gate.hasPendingTurn(sessionId, turnId)) throw new ApiError(50001, '仍有未处理的工具审批');
             if (finish === 'error' || finish === 'content-filter') throw new ApiError(50001, '模型未能返回可用响应');

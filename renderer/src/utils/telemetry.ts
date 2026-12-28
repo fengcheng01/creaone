@@ -221,14 +221,16 @@ export interface CacheTelemetryDisplay {
 export function describeCacheTelemetry({
   stats,
   isStreaming,
-  harness
+  harness,
+  currentTurnStatsAvailable = true
 }: {
   stats: SessionStats;
   isStreaming: boolean;
   harness: string;
+  currentTurnStatsAvailable?: boolean;
 }): CacheTelemetryDisplay {
   const sessionCache = resolveSessionCacheBreakdown(stats);
-  const turnTokens = stats.lastTurnTelemetry?.tokens;
+  const turnTokens = isStreaming && !currentTurnStatsAvailable ? undefined : stats.lastTurnTelemetry?.tokens;
   const turnCache = turnTokens?.cache;
   const sourceLabel = cacheSourceLabel(sessionCache.source ?? turnCache?.source, harness);
 

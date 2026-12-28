@@ -110,7 +110,10 @@ export const SessionStatsReadout = memo(function SessionStatsReadout({
   const live = useSessionTelemetry(isStreaming ? sessionId : null);
   const stats = live?.stats ?? fallbackStats;
   const rateTelemetry = resolveSessionRateTelemetry({ isStreaming, live, fallback: stats });
-  const cacheDisplay = describeCacheTelemetry({ stats, isStreaming, harness });
+  const cacheDisplay = describeCacheTelemetry({
+    stats, isStreaming, harness,
+    currentTurnStatsAvailable: live?.currentTurnStatsAvailable === true
+  });
   return (
     <>
       <div className="telemetry-item" title="本轮/会话轮次、工具或推理步数，以及按单次模型请求计算的生成速度">

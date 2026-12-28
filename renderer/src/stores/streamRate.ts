@@ -4,6 +4,8 @@ import type { SessionStats, SessionThroughputStats } from "../types/contract";
 export interface SessionTelemetrySnapshot {
   throughput?: SessionThroughputStats;
   stats?: SessionStats;
+  /** 指示快照的用量来自当前轮，而不只是等待态保留的会话累计。 */
+  currentTurnStatsAvailable: boolean;
   updatedAt: number;
 }
 
@@ -44,11 +46,13 @@ export function setSessionTelemetry(
   const next: SessionTelemetrySnapshot = {
     ...(throughput ? { throughput } : {}),
     ...(options.stats ? { stats: options.stats } : previous?.stats ? { stats: previous.stats } : {}),
+    currentTurnStatsAvailable: options.stats !== undefined || previous?.currentTurnStatsAvailable === true,
     updatedAt: now
   };
   if (
     sameThroughput(previous?.throughput, next.throughput) &&
-    previous?.stats === next.stats
+    previous?.stats === next.stats &&
+    previous?.currentTurnStatsAvailable === next.currentTurnStatsAvailable
   ) return;
   snapshots.set(sessionId, next);
   lastPublishedAt.set(sessionId, now);
@@ -98,10 +102,12 @@ export function markSessionTurnWaiting(sessionId: string): void {
   const next: SessionTelemetrySnapshot = {
     throughput,
     ...(previous?.stats ? { stats: previous.stats } : {}),
+    currentTurnStatsAvailable: false,
     updatedAt: Date.now()
   };
   lastPublishedAt.delete(sessionId);
-  if (sameThroughput(previous?.throughput, next.throughput) && previous?.stats === next.stats) return;
+  if (sameThroughput(previous?.throughput, next.throughput) && previous?.stats === next.stats &&
+    previous?.currentTurnStatsAvailable === next.currentTurnStatsAvailable) return;
   snapshots.set(sessionId, next);
   emit();
 }
