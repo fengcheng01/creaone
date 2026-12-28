@@ -2513,3 +2513,623 @@ test('R08：createPrivatePreCutoverBackup 唯一随机命名且冲突时绝不�
     db.close();
   }
 });
+
+test('T01：助手待办 autoStart=false 重启后手动启动恢复助手语义（授权/权限/预算复核、独立工作树隔离与单次回流）', async t => {
+  const { ProjectControlService } = await import('../src/runtime/project-control.ts');
+  const { MessageQueues } = await import('../src/runtime/message-queue.ts');
+  const { TaskResultTracker } = await import('../src/runtime/activity-results.ts');
+  const { execFileSync } = await import('node:child_process');
+  const { writeFileSync } = await import('node:fs');
+  const { join } = await import('node:path');
+
+  const home = makeTempDir();
+  const repoDir = makeTempDir();
+  const ac = new AbortController();
+  let store = new Store(home);
+  t.after(() => {
+    ac.abort();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  writeFileSync(join(repoDir, 'README.md'), 'hello\n');
+  execFileSync('git', ['-C', repoDir, 'init', '-q']);
+  execFileSync('git', ['-C', repoDir, 'add', '.']);
+  execFileSync('git', ['-C', repoDir, '-c', 'user.name=T', '-c', 'user.email=t@t.local', 'commit', '-qm', 'init']);
+
+  const ws = store.createWorkspace({ name: 'T01Repo', kind: 'coding', rootPath: repoDir });
+  let assistant = new PersonalAssistantService({ store, signal: ac.signal });
+  const homeTopic = assistant.ensureHomeTopic();
+  assistant.updateProfile({ authorizedWorkspaceIds: [ws.id], permissionCap: 'standard' });
+
+  const created = assistant.createProjectTaskDirect({
+    workspaceId: ws.id,
+    topicId: homeTopic.sessionId,
+    title: 'T01 待办手动启动',
+    description: '在隔离工作树检查构建',
+    autoStart: false,
+    idempotencyKey: 't01-todo-1',
+  });
+  assert.equal(created.runId, undefined);
+  assert.equal(created.outboxId, undefined);
+
+  // 模拟进程重启：重新打开 SQLite 并重建服务实例。
+  assistant.dispose();
+  store.close();
+  store = new Store(home);
+  const started = [];
+  const active = new Set();
+  const tracker = new TaskResultTracker();
+  let pc;
+  const agent = {
+    isActive: id => active.has(id), activeTurnId: () => undefined, hasBackgroundTasks: () => false,
+    abort: async id => { active.delete(id); return true; }, acceptsInstruction: () => false,
+    start: (sessionId, input, _a, _b, _c, execution) => {
+      const run = pc.repository.run(execution.executionRunId);
+      started.push({ sessionId, input, run });
+      active.add(sessionId);
+      const turnId = `t01-turn-${started.length}`;
+      pc.repository.bindRunTurn(execution.executionRunId, turnId, sessionId, null);
+      return { turnId, ready: Promise.resolve() };
+    },
+  };
+  const publish = (type, data) => {
+    const signal = tracker.accept(type, data);
+    if (type === 'turn_completed' || type === 'turn_error' || type === 'task_dispatched' || type === 'task_completed') {
+      pc.observeEvent(type, data, { authoritative: true, taskResult: signal });
+    }
+  };
+  const queues = new MessageQueues({
+    store, agent, publish, hasPending: () => false, acceptsInstruction: () => false,
+    isBusy: id => active.has(id), checkAvailable: () => {}, startWorkflow: async () => {},
+    startDag: async () => {}, editDagPrompt: () => {}, cancelQueuedDag: () => {},
+    cancelQueuedExecutionRun: () => {},
+  });
+  assistant = new PersonalAssistantService({ store, signal: ac.signal });
+  pc = new ProjectControlService({
+    home, store, agent, queues, assistant,
+    registry: { has: () => true, get: () => undefined, cachedInfo: () => undefined },
+    publish, isBusy: id => active.has(id), signal: ac.signal,
+  });
+
+  // 启动前撤权：拒绝启动（40301）。
+  const todoTask = pc.repository.task(created.taskId);
+  assistant.updateProfile({ authorizedWorkspaceIds: [] });
+  await assert.rejects(
+    () => pc.assignTask(todoTask.id, {
+      expectedRevision: todoTask.revision, requestId: 't01-start-revoked', assigneeKind: 'agent', assigneeId: 'creaone-native',
+    }),
+    err => err.code === 40301,
+  );
+  // 恢复授权后降级只读：拒绝启动（40301）。
+  assistant.updateProfile({ authorizedWorkspaceIds: [ws.id], permissionCap: 'read_only' });
+  await assert.rejects(
+    () => pc.assignTask(todoTask.id, {
+      expectedRevision: todoTask.revision, requestId: 't01-start-ro', assigneeKind: 'agent', assigneeId: 'creaone-native',
+    }),
+    err => err.code === 40301,
+  );
+
+  // 恢复标准权限并按 /project-tasks/:id/start 参数手动启动：必须走助手语义 + 独立工作树 + 重复请求幂等。
+  assistant.updateProfile({ permissionCap: 'standard' });
+  await pc.assignTask(todoTask.id, {
+    expectedRevision: todoTask.revision, requestId: 't01-start-ok', assigneeKind: 'agent', assigneeId: 'creaone-native',
+  });
+  await pc.assignTask(todoTask.id, {
+    expectedRevision: todoTask.revision, requestId: 't01-start-ok', assigneeKind: 'agent', assigneeId: 'creaone-native',
+  });
+  assert.equal(started.length, 1, '相同 requestId 重复手动启动必须幂等');
+  const execRun = pc.repository.run(started[0].run.id);
+  assert.equal(execRun.trigger, 'assistant');
+  assert.equal(execRun.notifyState, 'pending');
+  assert.equal(execRun.configSnapshot.originTopicId, homeTopic.sessionId);
+  assert.ok(execRun.worktreePath, '正常 Git 仓库手动启动必须创建独立工作树');
+  assert.notEqual(execRun.worktreePath, ws.rootPath);
+
+  // 终态完成后结果回流到原发起话题，且只收到一次通知。
+  store.append(execRun.sessionId, 'assistant', 'assistant_message', { content: 'T01 已在隔离工作树完成检查。' });
+  active.delete(execRun.sessionId);
+  publish('turn_completed', { sessionId: execRun.sessionId, turnId: execRun.turnId, finishReason: 'stop' });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  await pc.deliverPending();
+  await pc.deliverPending();
+  const feedback = store.all(
+    "SELECT payload_json FROM events WHERE session_id=? AND type='assistant_message'",
+    homeTopic.sessionId,
+  );
+  assert.equal(feedback.length, 1, '发起话题必须且仅收到 1 次结果回流');
+  assert.match(String(feedback[0].payload_json), /T01 已在隔离工作树完成检查/);
+
+  // 普通项目任务对照：trigger 仍为 'task'，不受助手授权影响。
+  assistant.updateProfile({ authorizedWorkspaceIds: [] });
+  const normalTask = pc.repository.createProjectTask('t01-normal-task', {
+    workspaceId: ws.id, title: '普通项目任务对照', description: 'ordinary',
+  });
+  await pc.assignTask(normalTask.id, {
+    expectedRevision: normalTask.revision, requestId: 't01-normal-start', assigneeKind: 'agent', assigneeId: 'creaone-native',
+  });
+  assert.equal(started.length, 2);
+  assert.equal(started[1].run.trigger, 'task');
+  assert.equal(started[1].run.notifyState, 'silent');
+});
+
+test('T02：主仓库移动导致 Git 工作树失联时（根目录与子目录、新建与补绑），严格探测必须阻断派发', async t => {
+  const { ProjectControlService } = await import('../src/runtime/project-control.ts');
+  const { MessageQueues } = await import('../src/runtime/message-queue.ts');
+  const { execFileSync } = await import('node:child_process');
+  const { mkdirSync, renameSync, writeFileSync, readdirSync } = await import('node:fs');
+  const { join } = await import('node:path');
+
+  const home = makeTempDir();
+  const base = makeTempDir();
+  const mainRepo = join(base, 'main');
+  const detachedWt = join(base, 'detached-wt');
+  const detachedSub = join(detachedWt, 'packages/app');
+  const plainDir = makeTempDir();
+  const ac = new AbortController();
+  const store = new Store(home);
+  t.after(() => {
+    ac.abort();
+    store.close();
+    for (const d of [home, base, plainDir]) rmSync(d, { recursive: true, force: true });
+  });
+
+  mkdirSync(mainRepo, { recursive: true });
+  writeFileSync(join(mainRepo, 'index.ts'), 'export const a = 1;\n');
+  execFileSync('git', ['-C', mainRepo, 'init', '-q']);
+  execFileSync('git', ['-C', mainRepo, 'add', '.']);
+  execFileSync('git', ['-C', mainRepo, '-c', 'user.name=T', '-c', 'user.email=t@t.local', 'commit', '-qm', 'init']);
+  execFileSync('git', ['-C', mainRepo, 'worktree', 'add', '--detach', detachedWt]);
+  mkdirSync(detachedSub, { recursive: true });
+  writeFileSync(join(detachedSub, 'keep.txt'), 'ok');
+  // 移动主仓库，使 detachedWt/.git 指向的管理目录失联。
+  renameSync(mainRepo, join(base, 'main-moved'));
+  writeFileSync(join(plainDir, 'notes.txt'), 'plain');
+
+  const wsWtRoot = store.createWorkspace({ name: 'DetachedWtRoot', kind: 'coding', rootPath: detachedWt });
+  const wsWtSub = store.createWorkspace({ name: 'DetachedWtSub', kind: 'coding', rootPath: detachedSub });
+  const wsPlain = store.createWorkspace({ name: 'Plain', kind: 'coding', rootPath: plainDir });
+
+  const started = [];
+  let pc;
+  const agent = {
+    isActive: () => false, activeTurnId: () => undefined, hasBackgroundTasks: () => false,
+    abort: async () => true, acceptsInstruction: () => false,
+    start: (sessionId, input, _a, _b, _c, execution) => {
+      started.push({ sessionId, input, runId: execution.executionRunId });
+      return { turnId: `t02-${started.length}`, ready: Promise.resolve() };
+    },
+  };
+  const queues = new MessageQueues({
+    store, agent, publish() {}, hasPending: () => false, acceptsInstruction: () => false,
+    isBusy: () => false, checkAvailable: () => {}, startWorkflow: async () => {},
+    startDag: async () => {}, editDagPrompt: () => {}, cancelQueuedDag: () => {},
+    cancelQueuedExecutionRun: () => {},
+  });
+  const assistant = new PersonalAssistantService({ store, signal: ac.signal });
+  pc = new ProjectControlService({
+    home, store, agent, queues, assistant,
+    registry: { has: () => true, get: () => undefined, cachedInfo: () => undefined },
+    publish() {}, isBusy: () => false, signal: ac.signal,
+  });
+  const homeTopic = assistant.ensureHomeTopic();
+  assistant.updateProfile({ authorizedWorkspaceIds: [wsWtRoot.id, wsWtSub.id, wsPlain.id], permissionCap: 'standard' });
+
+  const cases = [
+    [wsWtRoot.id, 'root-new', false],
+    [wsWtRoot.id, 'root-rebind', true],
+    [wsWtSub.id, 'sub-new', false],
+    [wsWtSub.id, 'sub-rebind', true],
+  ];
+  const results = [];
+  for (const [wsId, key, prebind] of cases) {
+    const res = assistant.createProjectTaskDirect({
+      workspaceId: wsId, topicId: homeTopic.sessionId, title: `T02-${key}`, description: '执行', idempotencyKey: `t02-${key}`,
+    });
+    if (prebind) {
+      const s = store.createSession({ workspaceId: wsId, title: `pre-${key}`, harnessId: 'creaone-native', permissionMode: 'standard' });
+      pc.repository.bindRunSession(res.runId, s.id, res.taskId);
+    }
+    await pc.deliverPending();
+    results.push(res);
+  }
+  assert.equal(started.length, 0, '失联工作树根目录与子目录严禁启动引擎');
+  for (const res of results) {
+    const r = pc.repository.run(res.runId);
+    const task = pc.repository.task(res.taskId);
+    assert.equal(r.status, 'failed');
+    assert.equal(task.status, 'failed');
+    assert.equal(task.activeRunId, null);
+    assert.match(r.reason, /失联的 Git 工作树/);
+  }
+  assert.deepEqual(readdirSync(detachedSub), ['keep.txt']);
+
+  // 普通非 Git 目录对照仍正常执行。
+  assistant.createProjectTaskDirect({
+    workspaceId: wsPlain.id, topicId: homeTopic.sessionId, title: 'T02-plain', description: 'ok', idempotencyKey: 't02-plain',
+  });
+  await pc.deliverPending();
+  assert.equal(started.length, 1);
+  assert.match(started[0].input.content, /非 Git 目录/);
+});
+
+test('T03：待确认草案分离界面提示与任务执行正文（仅标题/纯空格/明确描述/手工摘要型/只读恢复/补授权）', async t => {
+  const home = makeTempDir();
+  const wsARoot = makeTempDir();
+  const wsBRoot = makeTempDir();
+  const ac = new AbortController();
+  const store = new Store(home);
+  const wsA = store.createWorkspace({ name: 'Alpha', kind: 'coding', rootPath: wsARoot });
+  const wsB = store.createWorkspace({ name: 'Beta', kind: 'coding', rootPath: wsBRoot });
+  t.after(() => {
+    ac.abort();
+    store.close();
+    for (const d of [home, wsARoot, wsBRoot]) rmSync(d, { recursive: true, force: true });
+  });
+
+  const assistant = new PersonalAssistantService({ store, signal: ac.signal });
+  const tools = new AssistantToolController(() => assistant);
+  const homeTopic = assistant.ensureHomeTopic();
+  assistant.updateProfile({ authorizedWorkspaceIds: [wsA.id, wsB.id], permissionCap: 'standard' });
+
+  // 1. 仅传标题（无描述）
+  const d1 = tools.requestProjectTask({ sessionId: homeTopic.sessionId, turnId: 't03-1' }, { title: '检查项目中的构建错误' });
+  assert.equal(d1.status, 'awaiting_confirmation');
+  assert.match(d1.draft.summary, /请选择要执行的目标已授权项目/);
+  assert.equal(d1.draft.payload.description, '检查项目中的构建错误');
+  const c1 = assistant.confirmDraft(d1.draft.id, { expectedRevision: d1.draft.revision, workspaceId: wsA.id });
+  assert.equal(store.get('SELECT description FROM project_tasks WHERE id=?', c1.taskId).description, '检查项目中的构建错误');
+  const outbox1 = store.get('SELECT payload_json FROM execution_outbox WHERE id=?', c1.outboxId);
+  assert.equal(JSON.parse(outbox1.payload_json).prompt, '检查项目中的构建错误');
+
+  // 2. 纯空格描述
+  const d2 = tools.requestProjectTask({ sessionId: homeTopic.sessionId, turnId: 't03-2' }, { title: '清理无用依赖', description: '   ' });
+  const c2 = assistant.confirmDraft(d2.draft.id, { expectedRevision: d2.draft.revision, workspaceId: wsB.id });
+  assert.equal(store.get('SELECT description FROM project_tasks WHERE id=?', c2.taskId).description, '清理无用依赖');
+
+  // 3. 明确描述
+  const d3 = tools.requestProjectTask({ sessionId: homeTopic.sessionId, turnId: 't03-3' }, { title: '修复测试', description: '定位并修复 auth.spec.ts 超时' });
+  const c3 = assistant.confirmDraft(d3.draft.id, { expectedRevision: d3.draft.revision, workspaceId: wsA.id });
+  assert.equal(store.get('SELECT description FROM project_tasks WHERE id=?', c3.taskId).description, '定位并修复 auth.spec.ts 超时');
+
+  // 4. 手工空载荷摘要型草案（保留 R04 兼容语义）
+  const d4 = assistant.createDraft({
+    topicId: homeTopic.sessionId, workspaceId: wsA.id, draftKind: 'project_task',
+    title: '手工任务', summary: '执行手工摘要指令', payload: {}, idempotencyKey: 't03-manual',
+  }).draft;
+  const c4 = assistant.confirmDraft(d4.id, { expectedRevision: d4.revision, workspaceId: wsA.id });
+  assert.equal(store.get('SELECT description FROM project_tasks WHERE id=?', c4.taskId).description, '执行手工摘要指令');
+
+  // 5. 只读恢复后确认
+  assistant.updateProfile({ permissionCap: 'read_only' });
+  const d5 = tools.requestProjectTask({ sessionId: homeTopic.sessionId, turnId: 't03-5' }, { title: '生成周报摘要', workspaceId: wsA.id });
+  assert.match(d5.draft.summary, /只读保护/);
+  assistant.updateProfile({ permissionCap: 'standard' });
+  const c5 = assistant.confirmDraft(d5.draft.id, { expectedRevision: d5.draft.revision, workspaceId: wsA.id });
+  assert.equal(store.get('SELECT description FROM project_tasks WHERE id=?', c5.taskId).description, '生成周报摘要');
+
+  // 6. 未授权项目补授权后确认
+  const unauthRoot = makeTempDir();
+  t.after(() => rmSync(unauthRoot, { recursive: true, force: true }));
+  const wsC = store.createWorkspace({ name: 'Gamma', kind: 'coding', rootPath: unauthRoot });
+  const d6 = tools.requestProjectTask({ sessionId: homeTopic.sessionId, turnId: 't03-6' }, { title: '补授权检查', workspaceId: wsC.id });
+  assert.match(d6.draft.summary, /未获授权/);
+  assistant.updateProfile({ authorizedWorkspaceIds: [wsA.id, wsB.id, wsC.id] });
+  const c6 = assistant.confirmDraft(d6.draft.id, { expectedRevision: d6.draft.revision, workspaceId: wsC.id });
+  assert.equal(store.get('SELECT description FROM project_tasks WHERE id=?', c6.taskId).description, '补授权检查');
+});
+
+test('T04：异步探测期间撤权/取消（含已绑忙碌会话）不留孤立工作树与队列项，且不覆盖 cancelled 终态', async t => {
+  const { ProjectControlService } = await import('../src/runtime/project-control.ts');
+  const { MessageQueues } = await import('../src/runtime/message-queue.ts');
+  const { detectGitRepoStrictAsync } = await import('../src/storage/git-checkpoints.ts');
+  const { execFileSync } = await import('node:child_process');
+  const { writeFileSync, existsSync } = await import('node:fs');
+  const { join } = await import('node:path');
+
+  const home = makeTempDir();
+  const repoDir = makeTempDir();
+  const ac = new AbortController();
+  const store = new Store(home);
+  t.after(() => {
+    ac.abort();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  writeFileSync(join(repoDir, 'a.txt'), 'hi\n');
+  execFileSync('git', ['-C', repoDir, 'init', '-q']);
+  execFileSync('git', ['-C', repoDir, 'add', '.']);
+  execFileSync('git', ['-C', repoDir, '-c', 'user.name=T', '-c', 'user.email=t@t.local', 'commit', '-qm', 'init']);
+
+  const ws = store.createWorkspace({ name: 'T04Repo', kind: 'coding', rootPath: repoDir });
+  let probeStartedResolve;
+  let releaseProbe;
+  const probeStarted = new Promise(resolve => { probeStartedResolve = resolve; });
+  const probeGate = new Promise(resolve => { releaseProbe = resolve; });
+  let pauseProbe = false;
+
+  const busySessions = new Set();
+  let pc;
+  const agent = {
+    isActive: id => busySessions.has(id), activeTurnId: () => undefined, hasBackgroundTasks: () => false,
+    abort: async () => true, acceptsInstruction: () => false,
+    start: () => { throw new Error('撤权取消后不应启动引擎'); },
+  };
+  const queues = new MessageQueues({
+    store, agent, publish() {}, hasPending: () => false, acceptsInstruction: () => false,
+    isBusy: id => busySessions.has(id), checkAvailable: () => {}, startWorkflow: async () => {},
+    startDag: async () => {}, editDagPrompt: () => {}, cancelQueuedDag: () => {},
+    cancelQueuedExecutionRun: () => {},
+  });
+  const assistant = new PersonalAssistantService({
+    store, signal: ac.signal,
+    onWorkspaceRevoked: (_ids, info) => {
+      for (const item of info?.cancelledRuns ?? []) {
+        if (item.sessionId) queues.removeExecutionRun(item.sessionId, item.runId, item.queueItemId);
+      }
+    },
+  });
+  pc = new ProjectControlService({
+    home, store, agent, queues, assistant,
+    registry: { has: () => true, get: () => undefined, cachedInfo: () => undefined },
+    publish() {}, isBusy: id => busySessions.has(id), signal: ac.signal,
+    detectGitRepoStrict: async (root, signal) => {
+      if (pauseProbe) {
+        pauseProbe = false;
+        probeStartedResolve();
+        await probeGate;
+      }
+      return detectGitRepoStrictAsync(root, signal);
+    },
+  });
+  const homeTopic = assistant.ensureHomeTopic();
+  assistant.updateProfile({ authorizedWorkspaceIds: [ws.id], permissionCap: 'standard' });
+
+  const busySession = store.createSession({ workspaceId: ws.id, title: '忙碌会话', harnessId: 'creaone-native', permissionMode: 'standard' });
+  busySessions.add(busySession.id);
+  const created = assistant.createProjectTaskDirect({
+    workspaceId: ws.id, topicId: homeTopic.sessionId, title: 'T04 撤权竞态', description: 'test', idempotencyKey: 't04-1',
+  });
+  pc.repository.bindRunSession(created.runId, busySession.id, created.taskId);
+
+  // 暂停在异步探测阶段，期间撤销项目授权。
+  pauseProbe = true;
+  const deliverPromise = pc.deliverPending();
+  await probeStarted;
+  assistant.updateProfile({ authorizedWorkspaceIds: [] });
+  assert.equal(pc.repository.run(created.runId).status, 'cancelled');
+  assert.equal(pc.repository.outbox(created.outboxId).state, 'cancelled');
+  releaseProbe();
+  await deliverPromise;
+
+  assert.equal(pc.repository.run(created.runId).status, 'cancelled');
+  assert.equal(pc.repository.task(created.taskId).status, 'cancelled');
+  assert.equal(pc.repository.outbox(created.outboxId).state, 'cancelled');
+  assert.equal(queues.get(busySession.id).items.length, 0, '撤权取消后不得留下任何迟到队列项');
+  assert.equal(pc.repository.run(created.runId).worktreePath, null, '撤权取消后不得绑定工作树');
+
+  // 仓储条件写直接测试：bindRunSession 与 finishOutbox 拒绝已取消运行。
+  assert.throws(
+    () => pc.repository.bindRunSession(created.runId, busySession.id, created.taskId),
+    err => err.code === 40901,
+  );
+  assert.throws(
+    () => pc.repository.finishOutbox({
+      type: 'finishOutbox', id: created.outboxId, state: 'dispatched', receipt: { mode: 'queued' },
+    }),
+    err => err.code === 40901,
+  );
+  assert.equal(existsSync(join(home, 'worktrees')), false, '取消后不应在磁盘遗留孤立工作树目录');
+});
+
+test('T06：兼容 64880c9 旧版 v1 非空指纹并安全升级为 v2，篡改或无法还原的旧记录仍报 40901', async t => {
+  const { computeAssistantDraftFingerprintV1 } = await import('../src/storage/personal-assistant-repository.ts');
+  const home = makeTempDir();
+  const wsRoot = makeTempDir();
+  const ac = new AbortController();
+  const store = new Store(home);
+  const ws = store.createWorkspace({ name: 'T06', kind: 'coding', rootPath: wsRoot });
+  t.after(() => {
+    ac.abort();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+    rmSync(wsRoot, { recursive: true, force: true });
+  });
+  const assistant = new PersonalAssistantService({ store, signal: ac.signal });
+  const homeTopic = assistant.ensureHomeTopic();
+  assistant.updateProfile({ authorizedWorkspaceIds: [ws.id], permissionCap: 'standard' });
+
+  // 1. 模拟 64880c9 写入的 v1 非空指纹待确认草案。
+  const draft = assistant.createDraft({
+    topicId: homeTopic.sessionId, workspaceId: ws.id, draftKind: 'project_task',
+    title: '旧版草案', summary: '执行旧摘要', payload: { description: '旧描述' }, idempotencyKey: 't06-v1-draft',
+  }).draft;
+  const v1DraftFp = computeAssistantDraftFingerprintV1({
+    topicId: draft.topicId, draftKind: draft.draftKind, workspaceId: draft.workspaceId,
+    title: draft.title, payload: draft.payload, directExecute: false,
+  });
+  store.run('UPDATE assistant_action_drafts SET request_fingerprint=? WHERE id=?', v1DraftFp, draft.id);
+
+  // 等价重放应返回原 ID 并自动升级为 v2: 指纹。
+  const replayedDraft = assistant.createDraft({
+    topicId: homeTopic.sessionId, workspaceId: ws.id, draftKind: 'project_task',
+    title: '旧版草案', summary: '执行旧摘要', payload: { description: '旧描述' }, idempotencyKey: 't06-v1-draft',
+  });
+  assert.equal(replayedDraft.duplicate, true);
+  assert.equal(replayedDraft.draft.id, draft.id);
+  const upgradedFp = store.get('SELECT request_fingerprint AS fp FROM assistant_action_drafts WHERE id=?', draft.id).fp;
+  assert.ok(String(upgradedFp).startsWith('v2:'));
+
+  // 2. 模拟 64880c9 写入的 v1 非空指纹直连任务记录，改摘要报 40901，等价重放返回原任务并升级。
+  const direct = assistant.createProjectTaskDirect({
+    workspaceId: ws.id, topicId: homeTopic.sessionId, title: '旧版直连', description: '旧正文', idempotencyKey: 't06-v1-direct',
+  });
+  const storedDirect = assistant.repository.getDraft(direct.draft.id);
+  const v1DirectFp = computeAssistantDraftFingerprintV1({
+    topicId: storedDirect.topicId, draftKind: 'project_task', workspaceId: storedDirect.workspaceId,
+    title: storedDirect.title, payload: storedDirect.payload, directExecute: true,
+  });
+  store.run('UPDATE assistant_action_drafts SET request_fingerprint=? WHERE id=?', v1DirectFp, direct.draft.id);
+  assert.throws(
+    () => assistant.createProjectTaskDirect({
+      workspaceId: ws.id, topicId: homeTopic.sessionId, title: '旧版直连', description: '改过正文', idempotencyKey: 't06-v1-direct',
+    }),
+    err => err.code === 40901,
+  );
+  const replayedDirect = assistant.createProjectTaskDirect({
+    workspaceId: ws.id, topicId: homeTopic.sessionId, title: '旧版直连', description: '旧正文', idempotencyKey: 't06-v1-direct',
+  });
+  assert.equal(replayedDirect.duplicate, true);
+  assert.equal(replayedDirect.taskId, direct.taskId);
+
+  // 3. 模拟确认后被覆盖参数的旧记录（当前记录无法还原旧 v1 指纹）必须拒绝放行。
+  const tampered = assistant.createDraft({
+    topicId: homeTopic.sessionId, workspaceId: ws.id, draftKind: 'project_task',
+    title: '覆盖参数旧记录', summary: 's', payload: { description: 'orig' }, idempotencyKey: 't06-v1-tampered',
+  }).draft;
+  store.run(
+    'UPDATE assistant_action_drafts SET request_fingerprint=? WHERE id=?',
+    computeAssistantDraftFingerprintV1({
+      topicId: tampered.topicId, draftKind: 'project_task', workspaceId: null,
+      title: tampered.title, payload: { description: 'before-override' }, directExecute: false,
+    }),
+    tampered.id,
+  );
+  assert.throws(
+    () => assistant.createDraft({
+      topicId: homeTopic.sessionId, workspaceId: ws.id, draftKind: 'project_task',
+      title: '覆盖参数旧记录', summary: 's', payload: { description: 'orig' }, idempotencyKey: 't06-v1-tampered',
+    }),
+    err => err.code === 40901,
+  );
+});
+
+test('T07：file_mtime / git_head / git_tag 守望建立基线及重启后等价重放返回原 ID，改条件仍报 40901', async t => {
+  const { execFileSync } = await import('node:child_process');
+  const { writeFileSync } = await import('node:fs');
+  const { join } = await import('node:path');
+
+  const home = makeTempDir();
+  const repoDir = makeTempDir();
+  const ac = new AbortController();
+  const store = new Store(home);
+  t.after(() => {
+    ac.abort();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  writeFileSync(join(repoDir, 'watch.txt'), 'v1');
+  execFileSync('git', ['-C', repoDir, 'init', '-q']);
+  execFileSync('git', ['-C', repoDir, 'add', '.']);
+  execFileSync('git', ['-C', repoDir, '-c', 'user.name=T', '-c', 'user.email=t@t.local', 'commit', '-qm', 'init']);
+  execFileSync('git', ['-C', repoDir, 'tag', 'v1.0.0']);
+
+  const ws = store.createWorkspace({ name: 'T07Repo', kind: 'coding', rootPath: repoDir });
+  let fixedNow = new Date('2026-12-28T12:00:00.000Z');
+  const assistant = new PersonalAssistantService({ store, signal: ac.signal, now: () => fixedNow });
+  const homeTopic = assistant.ensureHomeTopic();
+  assistant.updateProfile({ authorizedWorkspaceIds: [ws.id], proactiveEnabled: true });
+
+  const defs = [
+    { key: 't07-mtime', title: '文件时间守望', watchCondition: { probeType: 'file_mtime', path: 'watch.txt' } },
+    { key: 't07-head', title: 'HEAD守望', watchCondition: { probeType: 'git_head', ref: 'HEAD' } },
+    { key: 't07-tag', title: 'Tag守望', watchCondition: { probeType: 'git_tag' } },
+  ];
+  const created = [];
+  for (const def of defs) {
+    const w = assistant.createWatch({
+      kind: 'watch', title: def.title, prompt: '检查变更', workspaceId: ws.id, originTopicId: homeTopic.sessionId,
+      rule: { scheduleType: 'interval', everyMinutes: 10 }, watchCondition: def.watchCondition,
+      idempotencyKey: def.key,
+    }).watch;
+    store.run('UPDATE assistant_watches SET next_due_at=? WHERE id=?', '2026-12-28T11:59:00.000Z', w.id);
+    created.push({ def, watch: w });
+  }
+  const tickRes = await assistant.tickWatches();
+  assert.equal(tickRes.checked, 3);
+  assert.equal(tickRes.triggered, 0);
+
+  // 基线写入后用原创建参数重放必须返回原 ID，修改目标条件仍报 40901。
+  for (const { def, watch } of created) {
+    const replay = assistant.createWatch({
+      kind: 'watch', title: def.title, prompt: '检查变更', workspaceId: ws.id, originTopicId: homeTopic.sessionId,
+      rule: { scheduleType: 'interval', everyMinutes: 10 }, watchCondition: def.watchCondition,
+      idempotencyKey: def.key,
+    });
+    assert.equal(replay.duplicate, true);
+    assert.equal(replay.watch.id, watch.id);
+    assert.throws(
+      () => assistant.createWatch({
+        kind: 'watch', title: def.title + '改', prompt: '检查变更', workspaceId: ws.id, originTopicId: homeTopic.sessionId,
+        rule: { scheduleType: 'interval', everyMinutes: 10 }, watchCondition: def.watchCondition,
+        idempotencyKey: def.key,
+      }),
+      err => err.code === 40901,
+    );
+  }
+  void fixedNow;
+});
+
+test('T08：通知事务提交后广播抛错不得回退 outbox 或重复投递，retryNotification 守卫已终态记录', async t => {
+  const { ProjectControlService } = await import('../src/runtime/project-control.ts');
+  const { MessageQueues } = await import('../src/runtime/message-queue.ts');
+  const home = makeTempDir();
+  const wsRoot = makeTempDir();
+  const ac = new AbortController();
+  const store = new Store(home);
+  const ws = store.createWorkspace({ name: 'T08', kind: 'coding', rootPath: wsRoot });
+  t.after(() => {
+    ac.abort();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+    rmSync(wsRoot, { recursive: true, force: true });
+  });
+
+  let publishCalls = 0;
+  const assistant = new PersonalAssistantService({ store, signal: ac.signal });
+  const queues = new MessageQueues({
+    store, agent: { isActive: () => false }, publish() {}, hasPending: () => false, acceptsInstruction: () => false,
+    isBusy: () => false, checkAvailable: () => {}, startWorkflow: async () => {},
+    startDag: async () => {}, editDagPrompt: () => {}, cancelQueuedDag: () => {},
+    cancelQueuedExecutionRun: () => {},
+  });
+  const pc = new ProjectControlService({
+    home, store, queues, assistant,
+    agent: { isActive: () => false, activeTurnId: () => undefined, hasBackgroundTasks: () => false, abort: async () => true, acceptsInstruction: () => false, start: () => { throw new Error('不应启动'); } },
+    registry: { has: () => true, get: () => undefined, cachedInfo: () => undefined },
+    publish: (type) => {
+      if (type === 'assistant_message') {
+        publishCalls += 1;
+        if (publishCalls === 1) throw new Error('模拟 SSE 广播异常');
+      }
+    },
+    isBusy: () => false, signal: ac.signal,
+  });
+  const homeTopic = assistant.ensureHomeTopic();
+  assistant.updateProfile({ authorizedWorkspaceIds: [ws.id], proactiveEnabled: true });
+  const w = assistant.createWatch({
+    kind: 'watch', title: 'T08守望', prompt: 'p', workspaceId: ws.id, originTopicId: homeTopic.sessionId,
+    rule: { scheduleType: 'interval', everyMinutes: 10 }, idempotencyKey: 't08-w',
+  }).watch;
+  const trig = assistant.repository.triggerWatchAtomic(w.id, { occurrenceKey: 't08-occ', summary: '提交成功摘要' });
+
+  await pc.deliverPending();
+  assert.equal(publishCalls, 1);
+  assert.equal(pc.repository.outbox(trig.outboxId).state, 'dispatched', '广播异常不得把已提交 outbox 回退为 retry_wait');
+  assert.equal(pc.repository.run(trig.runId).notifyState, 'notified');
+  assert.equal(store.all("SELECT id FROM events WHERE session_id=? AND type='assistant_message'", homeTopic.sessionId).length, 1);
+
+  // 再次扫描不得重新广播。
+  await pc.deliverPending();
+  assert.equal(publishCalls, 1);
+
+  // 直接调用 retryNotification 不得回退已 dispatched 通知。
+  const afterRetry = pc.repository.retryNotification(trig.outboxId, 'bad', new Date().toISOString());
+  assert.equal(afterRetry.state, 'dispatched');
+});

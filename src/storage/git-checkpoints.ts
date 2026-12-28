@@ -1,6 +1,6 @@
 import { execFile, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { copyFileSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, utimesSync } from 'node:fs';
+import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileInfo, hostPathProtection, isPortablePathSegment, within } from '../platform/paths.ts';
@@ -61,8 +61,43 @@ export type GitRepoProbeResult = {
 };
 
 /**
+ * T02：当 `git rev-parse --show-toplevel` 返回退出码 128 时，沿父目录核查是否存在失联或损坏的 `.git` 标记。
+ * 区分「真正无仓库的普通目录」与「主仓库被移动导致 worktree `.git` 失联 / 格式无效 / 悬空链接」。
+ */
+function findBrokenGitMarker(root: string): string | null {
+  let dir = resolve(root);
+  while (true) {
+    const candidate = join(dir, '.git');
+    try {
+      const stat = lstatSync(candidate);
+      if (stat.isFile()) {
+        let head = '';
+        try {
+          head = readFileSync(candidate, 'utf8').slice(0, 512);
+        } catch {
+          return `发现无法读取的 .git 文件（${candidate}），请先修复仓库元数据`;
+        }
+        if (/^\s*gitdir\s*:/iu.test(head)) {
+          return `发现失联的 Git 工作树元数据（${candidate}），其指向的主仓库目录不存在或不可访问，请先修复该工作树`;
+        }
+        return `发现格式无效的 .git 文件（${candidate}），请先修复仓库元数据`;
+      }
+      return `发现损坏或不完整的 .git 元数据（${candidate}），无法确认仓库状态，请先修复后再执行`;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        return `无法检查 .git 元数据（${candidate}：${code ?? '权限或文件系统异常'}），已阻断派发以保护工作区`;
+      }
+    }
+    const parent = dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+/**
  * 写入链路使用严格探测：只有确认不在 Git 工作区时才返回 null，
- * 超时、子进程异常或无法规范化仓库路径必须显式失败，不能伪装成“无改动”。
+ * 超时、子进程异常、失联工作树、损坏元数据或无法规范化仓库路径必须显式失败，不能伪装成“普通目录”。
  */
 export function resolveGitRepoProbe(root: string | null, result: GitRepoProbeResult): string | null {
   if (!root) return null;
@@ -70,7 +105,16 @@ export function resolveGitRepoProbe(root: string | null, result: GitRepoProbeRes
   if (result.status !== 0) {
     const stderr = String(result.stderr ?? '');
     if (result.status === 128 &&
-        /not a git repository|must be run in a work tree|not a git work tree/iu.test(stderr)) return null;
+        /not a git repository|must be run in a work tree|not a git work tree/iu.test(stderr)) {
+      const broken = findBrokenGitMarker(root);
+      if (broken) {
+        throw new Error(`Git 仓库探测失败：${broken}`);
+      }
+      if (/not a git repository:\s*\(null\)/iu.test(stderr)) {
+        throw new Error('Git 仓库探测失败：检测到失联的 Git 工作树元数据（gitdir 无效），请先修复后再执行');
+      }
+      return null;
+    }
     throw gitFailure(result.status === null ? undefined : { code: result.status }, 'Git 仓库探测');
   }
   try {

@@ -41,7 +41,7 @@ export function formatWatchNextDue(nextDueAt: string | null | undefined, timeZon
   return `${pick("year")}-${pick("month")}-${pick("day")} ${pick("hour")}:${pick("minute")} (${effectiveTz})`;
 }
 
-/** 结合单条启用态、停止策略与全局 proactiveEnabled 开关判定展示状态。 */
+/** 结合单条启用态、真实命中/到期记录与全局 proactiveEnabled 开关判定展示状态（T09）。 */
 export function resolveWatchStatusLabel(
   watch: Pick<AssistantWatch, "enabled" | "stopPolicy" | "rule" | "watchCondition" | "cursorGeneration" | "lastResult">,
   proactiveEnabled: boolean,
@@ -51,10 +51,18 @@ export function resolveWatchStatusLabel(
     const untilRaw = typeof watch.watchCondition?.untilAt === "string" ? watch.watchCondition.untilAt : "";
     const untilMs = untilRaw ? Date.parse(untilRaw) : NaN;
     const isEndedByUntilAt = watch.stopPolicy === "until_at" && Number.isFinite(untilMs) && nowMs >= untilMs;
-    const isEndedByOnce =
-      (watch.stopPolicy === "once_on_trigger" || watch.rule?.scheduleType === "once")
-      && (watch.cursorGeneration > 0 || Boolean(watch.lastResult));
-    return isEndedByOnce || isEndedByUntilAt ? "已结束" : "已暂停";
+    const hasTriggeredHit = watch.cursorGeneration > 0
+      || Boolean(watch.lastResult && typeof watch.lastResult.outboxId === "string" && watch.lastResult.outboxId.length > 0);
+    // 仅建立基线（未命中）后手动暂停应显示「已暂停」，真实命中过才视为「已结束」。
+    const isEndedByOnceOnTrigger = watch.stopPolicy === "once_on_trigger" && hasTriggeredHit;
+    const runAtRaw = watch.rule && "runAt" in watch.rule && typeof watch.rule.runAt === "string" ? watch.rule.runAt : "";
+    const runAtMs = runAtRaw ? Date.parse(runAtRaw) : NaN;
+    const isEndedByOnceSchedule = watch.rule?.scheduleType === "once" && (
+      hasTriggeredHit
+      || watch.lastResult?.status === "failed"
+      || (Number.isFinite(runAtMs) && nowMs >= runAtMs)
+    );
+    return isEndedByOnceOnTrigger || isEndedByOnceSchedule || isEndedByUntilAt ? "已结束" : "已暂停";
   }
   return proactiveEnabled ? "运行中" : "全局已暂停";
 }

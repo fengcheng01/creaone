@@ -679,6 +679,7 @@ const schema = /* sql */ `
     next_due_at TEXT,
     cursor_generation INTEGER NOT NULL DEFAULT 0,
     last_result_json TEXT,
+    request_fingerprint TEXT,
     idempotency_key TEXT UNIQUE,
     revision INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
@@ -1156,6 +1157,9 @@ export function migrate(db: DatabaseSync): void {
       next_memory_upkeep_at: 'TEXT',
     });
     addMissingColumns(db, 'assistant_action_drafts', {
+      request_fingerprint: 'TEXT',
+    });
+    addMissingColumns(db, 'assistant_watches', {
       request_fingerprint: 'TEXT',
     });
     db.exec(`CREATE INDEX IF NOT EXISTS execution_runs_queue_item ON execution_runs(queue_item_id) WHERE queue_item_id IS NOT NULL;`);

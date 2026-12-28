@@ -31,6 +31,7 @@ import type {
   AssistantTopic,
   AssistantUsageSummary,
   AssistantWatch,
+  ProjectTask,
 } from "../types/contract";
 import {
   buildAssistantModelChoices,
@@ -41,6 +42,18 @@ import {
 import { formatWatchNextDue, resolveWatchStatusLabel } from "../utils/assistantWatchFormat";
 
 type AssistantTab = "topics" | "memory" | "watches" | "drafts";
+
+const taskStatusLabelMap: Record<string, string> = {
+  todo: "待办",
+  queued: "排队中",
+  in_progress: "执行中",
+  waiting_approval: "待审批",
+  pending_acceptance: "待验收",
+  done: "已完成",
+  failed: "执行失败",
+  cancelled: "已取消",
+  needs_review: "待核对",
+};
 
 /** 个人助手设置弹窗（包含权限上限、已授权项目、每日预算与主动频率上限）。 */
 function AssistantSettingsDialog({
@@ -385,6 +398,8 @@ export function PersonalAssistantPage() {
   const [memories, setMemories] = useState<AssistantMemory[]>([]);
   const [watches, setWatches] = useState<AssistantWatch[]>([]);
   const [drafts, setDrafts] = useState<AssistantActionDraft[]>([]);
+  const [taskById, setTaskById] = useState<Record<string, ProjectTask>>({});
+  const [taskErrorById, setTaskErrorById] = useState<Record<string, boolean>>({});
   const [localTab, setLocalTab] = useState<AssistantTab>(workbench.assistantActiveTab ?? "topics");
   const tab = workbench.assistantActiveTab ?? localTab;
   const setTab = useCallback((next: AssistantTab) => {
@@ -436,6 +451,27 @@ export function PersonalAssistantPage() {
       setMemories(ms);
       setWatches(ws);
       setDrafts(ds);
+      // T09：按关联任务的真实服务端状态渲染活动页徽标，不再按 outboxId 推断状态。
+      const taskIds = [...new Set(
+        ds
+          .filter((d) => d.status === "confirmed" && d.resultEntityKind === "project_task" && d.resultEntityId)
+          .map((d) => d.resultEntityId!),
+      )];
+      if (taskIds.length > 0 && typeof apiClient.projectTask === "function") {
+        const fetched = await Promise.allSettled(taskIds.map((id) => apiClient.projectTask(id)));
+        const nextMap: Record<string, ProjectTask> = {};
+        const nextErrors: Record<string, boolean> = {};
+        fetched.forEach((item, index) => {
+          const id = taskIds[index];
+          if (item.status === "fulfilled" && item.value) nextMap[id] = item.value;
+          else nextErrors[id] = true;
+        });
+        setTaskById(nextMap);
+        setTaskErrorById(nextErrors);
+      } else {
+        setTaskById({});
+        setTaskErrorById({});
+      }
     } catch (error) {
       pushToast(error instanceof Error ? error.message : "读取个人助手数据失败", "error");
     }
@@ -938,12 +974,21 @@ export function PersonalAssistantPage() {
               {confirmedTaskDrafts.length === 0 ? (
                 <p style={{ opacity: 0.7, margin: 0 }}>暂无已交办的项目任务记录。</p>
               ) : (
-                confirmedTaskDrafts.map((d) => (
+                confirmedTaskDrafts.map((d) => {
+                  const taskId = d.resultEntityId ?? "";
+                  const task = taskId ? taskById[taskId] : undefined;
+                  const loadFailed = Boolean(taskId && taskErrorById[taskId]);
+                  const statusLabel = task
+                    ? (taskStatusLabelMap[task.status] ?? task.status)
+                    : loadFailed
+                      ? "状态未知"
+                      : "状态未知";
+                  return (
                   <div key={d.id} style={{ padding: "10px 0", borderBottom: "1px solid var(--border, #e5e8e6)" }}>
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                       <strong>{d.title}</strong>
                       <span style={{ fontSize: "var(--ui-font-xs)", opacity: 0.7 }}>
-                        {d.outboxId ? "已排队/执行" : "待办（未自动启动）"} · v{d.revision}
+                        {statusLabel} · v{d.revision}
                       </span>
                     </div>
                     <div style={{ fontSize: "var(--ui-font-sm)", opacity: 0.8, marginTop: 4 }}>{d.summary}</div>
@@ -952,7 +997,8 @@ export function PersonalAssistantPage() {
                       {d.resultEntityId ? ` · 任务 ID：${d.resultEntityId}` : ""}
                     </div>
                   </div>
-                ))
+                  );
+                })
               )}
             </section>
 

@@ -1647,6 +1647,38 @@ export function projectEventsToChatEntries(
         }
         continue;
       }
+      // T05：独立个人助手通知/交付消息不得并入上一条未结束的助手条目或流式模型回答，按事件 ID 独立成卡并去重。
+      const isStandaloneNotification = ev.type === "assistant_message" && !turnId && (
+        p.watchId != null || p.taskId != null || p.runId != null || p.evidence != null || ev.id.startsWith("notify-")
+      );
+      if (isStandaloneNotification) {
+        if (entries.some((item) => item.id === ev.id || item.messageEventId === ev.id)) continue;
+        const content = typeof p.content === "string"
+          ? p.content
+          : typeof p.text === "string"
+            ? p.text
+            : "";
+        entries.push({
+          id: ev.id,
+          messageEventId: ev.id,
+          role: "assistant",
+          content,
+          toolCalls: [],
+          approvals: [],
+          isStreaming: false,
+          finishReason: "stop",
+          createdAt: ev.createdAt,
+          eventSeq: ev.seq,
+          assistantMeta: {
+            watchId: typeof p.watchId === "string" ? p.watchId : null,
+            taskId: typeof p.taskId === "string" ? p.taskId : null,
+            runId: typeof p.runId === "string" ? p.runId : null,
+            workspaceId: typeof p.workspaceId === "string" ? p.workspaceId : null,
+            evidence: p.evidence ?? null,
+          },
+        });
+        continue;
+      }
       const entry = ensureAssistantEntry(turnId, ev.createdAt, ev.seq);
       if (ev.type === "assistant_message") {
         entry.messageEventId = ev.id;

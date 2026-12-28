@@ -1238,9 +1238,20 @@ test("R09：守望时区格式化（上海/夏令时切换）与四态徽标（�
     }, true, Date.parse("2026-12-28T12:00:00.000Z")),
     "已结束",
   );
+  // T09：once_on_trigger 仅建立基线（有 lastResult、无 outboxId、cursorGeneration=0）后手动暂停必须显示「已暂停」。
+  assert.equal(
+    mod.resolveWatchStatusLabel({
+      ...baseWatch,
+      enabled: false,
+      stopPolicy: "once_on_trigger",
+      cursorGeneration: 0,
+      lastResult: { at: "2026-12-28T12:00:00.000Z", summary: "已建立文件修改时间基线" },
+    }, true),
+    "已暂停",
+  );
 });
 
-test("实时 assistant_message 与历史事件还原均保留 taskId/evidence 关联", async t => {
+test("T05：连续多条通知与流式回答中途通知刷新后各自独立，证据与任务入口互不串扰且同 ID 去重", async t => {
   const dir = mkdtempSync(join(tmpdir(), "creaone-pa-harness-meta-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const outfile = join(dir, "harness.mjs");
@@ -1257,18 +1268,178 @@ test("实时 assistant_message 与历史事件还原均保留 taskId/evidence �
       type: "assistant_message",
       createdAt: "2026-12-28T12:00:00.000Z",
       payload: {
-        content: "**构建告警**\n\n发现失败",
-        watchId: "watch-1",
-        taskId: "task-9",
-        runId: "run-9",
+        content: "**项目A构建告警**",
+        watchId: "watch-a",
+        taskId: "task-a",
+        runId: "run-a",
         workspaceId: "ws-a",
-        evidence: { exitCode: 1, path: "ci.log" },
+        evidence: { project: "A", exitCode: 1 },
       },
     },
+    {
+      id: "notify-2",
+      sessionId: "topic-home",
+      seq: 2,
+      role: "assistant",
+      type: "assistant_message",
+      createdAt: "2026-12-28T12:00:01.000Z",
+      payload: {
+        content: "**项目B发布完成**",
+        watchId: "watch-b",
+        taskId: "task-b",
+        runId: "run-b",
+        workspaceId: "ws-b",
+        evidence: { project: "B", tag: "v2.0" },
+      },
+    },
+    // 同 ID 重放必须去重。
+    {
+      id: "notify-2",
+      sessionId: "topic-home",
+      seq: 3,
+      role: "assistant",
+      type: "assistant_message",
+      createdAt: "2026-12-28T12:00:01.000Z",
+      payload: {
+        content: "**项目B发布完成**",
+        watchId: "watch-b",
+        taskId: "task-b",
+        runId: "run-b",
+        workspaceId: "ws-b",
+        evidence: { project: "B", tag: "v2.0" },
+      },
+    },
+    // 流式回答中途插入通知：通知独立成卡，普通分片仍正常合并。
+    {
+      id: "ts-1", sessionId: "topic-home", seq: 4, role: "system", type: "turn_started",
+      createdAt: "2026-12-28T12:00:02.000Z", payload: { turnId: "t-stream" },
+    },
+    {
+      id: "notify-3",
+      sessionId: "topic-home",
+      seq: 5,
+      role: "assistant",
+      type: "assistant_message",
+      createdAt: "2026-12-28T12:00:03.000Z",
+      payload: { content: "**中途通知**", watchId: "watch-c", workspaceId: "ws-a" },
+    },
+    {
+      id: "td-1", sessionId: "topic-home", seq: 6, role: "assistant", type: "text_delta",
+      createdAt: "2026-12-28T12:00:04.000Z", payload: { turnId: "t-stream", delta: "模型回答" },
+    },
+    {
+      id: "td-2", sessionId: "topic-home", seq: 7, role: "assistant", type: "text_delta",
+      createdAt: "2026-12-28T12:00:05.000Z", payload: { turnId: "t-stream", delta: "前半+后半" },
+    },
   ]);
-  assert.equal(entries.length, 1);
-  assert.equal(entries[0].assistantMeta?.taskId, "task-9");
-  assert.equal(entries[0].assistantMeta?.watchId, "watch-1");
+
+  assert.equal(entries.length, 4, "两条独立通知 + 中途通知 + 一条完整合并的流式回答");
+  assert.equal(entries[0].id, "notify-1");
+  assert.equal(entries[0].content, "**项目A构建告警**");
+  assert.equal(entries[0].assistantMeta?.taskId, "task-a");
   assert.equal(entries[0].assistantMeta?.workspaceId, "ws-a");
-  assert.deepEqual(entries[0].assistantMeta?.evidence, { exitCode: 1, path: "ci.log" });
+  assert.deepEqual(entries[0].assistantMeta?.evidence, { project: "A", exitCode: 1 });
+
+  assert.equal(entries[1].id, "notify-2");
+  assert.equal(entries[1].content, "**项目B发布完成**");
+  assert.equal(entries[1].assistantMeta?.taskId, "task-b");
+  assert.equal(entries[1].assistantMeta?.workspaceId, "ws-b");
+  assert.deepEqual(entries[1].assistantMeta?.evidence, { project: "B", tag: "v2.0" });
+
+  const streamEntry = entries.find(item => item.turnId === "t-stream");
+  assert.ok(streamEntry);
+  assert.equal(streamEntry.content, "模型回答前半+后半");
+  assert.equal(entries.find(item => item.id === "notify-3")?.content, "**中途通知**");
+});
+
+test("T09：PersonalAssistantPage 活动页按真实关联任务状态显示徽标，读取失败显示状态未知", async t => {
+  const runtime = createHookRuntime();
+  globalThis.__projectControlHooks = runtime;
+  globalThis.__projectControlWorkbench = {
+    workspaces: [{ id: "ws-a", name: "Alpha", kind: "coding" }],
+    harnesses: [{ id: "creaone-native", name: "CreaOne 内置", models: [] }],
+    models: [],
+    agentModelConnections: [],
+    assistantActiveTab: "drafts",
+    selectSession: async () => {},
+    setMainView() {},
+    pushToast() {},
+  };
+  const taskFixtures = {
+    "task-todo": { id: "task-todo", status: "todo" },
+    "task-failed": { id: "task-failed", status: "failed" },
+  };
+  globalThis.__projectControlApi = {
+    async assistantProfile() {
+      return {
+        id: "default", name: "小一", avatar: "", stylePrompt: "",
+        defaultHarnessId: "creaone-native", defaultProviderId: "", defaultModelId: "", defaultModelSource: "default",
+        defaultReasoning: "auto", permissionCap: "standard", authorizedWorkspaceIds: ["ws-a"], timezone: "Asia/Shanghai",
+        dailyTokenBudget: null, dailyCallBudget: null, dailyDurationMsBudget: null, dailyCostBudgetUsd: null,
+        budgetExceededAction: "pause_proactive", proactiveDailyCap: 24, memoryUpkeepDailyCap: 2,
+        ambientMemoryEnabled: true, proactiveEnabled: true, memoryUpkeepEnabled: false,
+        lastMemoryUpkeepAt: null, nextMemoryUpkeepAt: null, revision: 1,
+        createdAt: "2026-12-28T00:00:00.000Z", updatedAt: "2026-12-28T00:00:00.000Z",
+      };
+    },
+    async assistantUsage() {
+      return {
+        day: "2026-12-28", timezone: "Asia/Shanghai", inputTokens: 0, outputTokens: 0, totalTokens: 0,
+        calls: 0, durationMs: 0, costUsd: 0, knownCostUsd: 0, costIncomplete: false,
+        proactiveRuns: 0, memoryUpkeepRuns: 0, exceeded: false, proactiveCapExceeded: false, memoryUpkeepCapExceeded: false, reasons: [],
+      };
+    },
+    async assistantTopics() { return []; },
+    async assistantMemories() { return []; },
+    async assistantWatches() { return []; },
+    async assistantDrafts() {
+      return [
+        {
+          id: "d-todo", topicId: "h", originMessageId: null, workspaceId: "ws-a", draftKind: "project_task",
+          title: "手动待办任务", summary: "s", payload: {}, status: "confirmed", revision: 2,
+          idempotencyKey: "k1", resultEntityKind: "project_task", resultEntityId: "task-todo",
+          executionRunId: null, outboxId: null, expiresAt: "2026-12-29T00:00:00.000Z",
+          createdAt: "2026-12-28T00:00:00.000Z", resolvedAt: "2026-12-28T00:01:00.000Z",
+        },
+        {
+          id: "d-failed", topicId: "h", originMessageId: null, workspaceId: "ws-a", draftKind: "project_task",
+          title: "已失败自动任务", summary: "s", payload: {}, status: "confirmed", revision: 2,
+          idempotencyKey: "k2", resultEntityKind: "project_task", resultEntityId: "task-failed",
+          executionRunId: "r-2", outboxId: "o-2", expiresAt: "2026-12-29T00:00:00.000Z",
+          createdAt: "2026-12-28T00:00:00.000Z", resolvedAt: "2026-12-28T00:01:00.000Z",
+        },
+        {
+          id: "d-missing", topicId: "h", originMessageId: null, workspaceId: "ws-a", draftKind: "project_task",
+          title: "读取失败任务", summary: "s", payload: {}, status: "confirmed", revision: 2,
+          idempotencyKey: "k3", resultEntityKind: "project_task", resultEntityId: "task-missing",
+          executionRunId: "r-3", outboxId: "o-3", expiresAt: "2026-12-29T00:00:00.000Z",
+          createdAt: "2026-12-28T00:00:00.000Z", resolvedAt: "2026-12-28T00:01:00.000Z",
+        },
+      ];
+    },
+    async projectTask(id) {
+      if (taskFixtures[id]) return taskFixtures[id];
+      throw new Error("not found");
+    },
+    subscribeSessionStream() { return () => {}; },
+  };
+  t.after(() => {
+    runtime.unmount();
+    delete globalThis.__projectControlHooks;
+    delete globalThis.__projectControlApi;
+    delete globalThis.__projectControlWorkbench;
+  });
+  installWindow(t);
+
+  const mod = await bundleComponent(t, "PersonalAssistantPage");
+  runtime.mount(mod.PersonalAssistantPage, {});
+  await waitFor(() => {
+    const txt = textContent(runtime.tree);
+    return txt.includes("手动待办任务") && txt.includes("执行失败") && txt.includes("状态未知");
+  }, "展示真实任务状态与读取失败未知态");
+  const txt = textContent(runtime.tree);
+  assert.ok(txt.includes("待办 · v2"));
+  assert.ok(txt.includes("执行失败 · v2"));
+  assert.ok(txt.includes("状态未知 · v2"));
+  assert.ok(!txt.includes("已排队/执行"), "不再使用 outboxId 推断任务状态");
 });

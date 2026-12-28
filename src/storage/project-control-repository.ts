@@ -503,6 +503,18 @@ export class ProjectControlRepository {
     },
   ): ExecutionRun {
     return this.store.transaction(() => {
+      const current = this.run(runId);
+      // T04：异步准备期间若运行已取消/终态或正在转派，严禁继续绑定会话或孤立工作树。
+      if (TERMINAL_RUN_STATUSES.has(current.status) || current.status === 'stopping_for_reassign') {
+        throw new ApiError(40901, '执行已取消或已进入终态，拒绝绑定会话与工作树');
+      }
+      const outbox = this.store.get<{ state: string }>(
+        `SELECT state FROM execution_outbox WHERE run_id=? AND delivery_kind='execution' ORDER BY created_at DESC LIMIT 1`,
+        runId,
+      );
+      if (outbox && outbox.state !== 'pending' && outbox.state !== 'dispatching') {
+        throw new ApiError(40901, '执行投递已取消或状态已变化，拒绝绑定会话与工作树');
+      }
       const timestamp = now();
       if (worktree) {
         this.store.run(
@@ -514,7 +526,7 @@ export class ProjectControlRepository {
             worktree_base_tree=coalesce(worktree_base_tree, ?),
             base_sha=coalesce(base_sha, ?),
             updated_at=?
-           WHERE id=?`,
+           WHERE id=? AND status NOT IN ('succeeded','failed','cancelled','skipped','interrupted','needs_review','stopping_for_reassign')`,
           sessionId,
           worktree.worktreeId,
           worktree.worktreePath,
@@ -526,14 +538,16 @@ export class ProjectControlRepository {
         );
       } else {
         this.store.run(
-          'UPDATE execution_runs SET session_id=coalesce(session_id, ?), updated_at=? WHERE id=?',
+          `UPDATE execution_runs SET session_id=coalesce(session_id, ?), updated_at=?
+           WHERE id=? AND status NOT IN ('succeeded','failed','cancelled','skipped','interrupted','needs_review','stopping_for_reassign')`,
           sessionId, timestamp, runId,
         );
       }
       if (taskId) {
         this.store.run(
-          'UPDATE project_tasks SET linked_session_id=coalesce(linked_session_id, ?), updated_at=? WHERE id=?',
-          sessionId, timestamp, taskId,
+          `UPDATE project_tasks SET linked_session_id=coalesce(linked_session_id, ?), updated_at=?
+           WHERE id=? AND active_run_id=?`,
+          sessionId, timestamp, taskId, runId,
         );
       }
       return this.run(runId);
@@ -874,9 +888,10 @@ export class ProjectControlRepository {
   }
 
   retryNotification(id: string, error: string, nextAttemptAt: string): ExecutionOutboxItem {
+    // T08：限制允许的前态，绝不把已 dispatched / failed / cancelled 的通知回退回 retry_wait。
     this.store.run(
       `UPDATE execution_outbox SET state='retry_wait', last_error=?, next_attempt_at=?, updated_at=?
-       WHERE id=? AND delivery_kind='notification'`,
+       WHERE id=? AND delivery_kind='notification' AND state IN ('pending','dispatching','retry_wait')`,
       error, nextAttemptAt, now(), id,
     );
     return this.outbox(id);
@@ -917,12 +932,22 @@ export class ProjectControlRepository {
   finishOutbox(op: Extract<ProjectControlWriteOp, { type: 'finishOutbox' }>): ExecutionOutboxItem {
     const timestamp = now();
     this.store.transaction(() => {
-      this.store.run(
-        `UPDATE execution_outbox SET state=?, last_error=?, receipt_json=?, updated_at=? WHERE id=?`,
+      const existingOutbox = this.outbox(op.id);
+      const current = this.run(existingOutbox.runId);
+      // T04：条件写守卫——已被撤权/取消、正在转派或离开 dispatching 的投递记录绝不允许被迟到回执改写为 dispatched。
+      // 注意：极快启动并已完成（succeeded/failed 等）的运行允许迟到回执安全收口 outbox，第二步仍保证终态不被回退（回归 8）。
+      if (op.state === 'dispatched' && (current.status === 'cancelled' || current.status === 'stopping_for_reassign')) {
+        throw new ApiError(40901, '执行已取消或正在转派，拒绝置为已派发');
+      }
+      const info = this.store.run(
+        `UPDATE execution_outbox SET state=?, last_error=?, receipt_json=?, updated_at=?
+         WHERE id=? AND state='dispatching'`,
         op.state, op.error ?? null, JSON.stringify(op.receipt ?? {}), timestamp, op.id,
       );
+      if (Number(info.changes) !== 1) {
+        throw new ApiError(40901, '投递记录状态已变更或已取消，拒绝写回派发回执');
+      }
       const item = this.outbox(op.id);
-      const current = this.run(item.runId);
       if (op.state === 'failed') {
         if (!TERMINAL_RUN_STATUSES.has(current.status)) {
           this.finishRun({

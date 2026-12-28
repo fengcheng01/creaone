@@ -42,15 +42,41 @@ function stableJson(value: unknown): string {
   return `{${keys.map(k => `${JSON.stringify(k)}:${stableJson(obj[k])}`).join(',')}}`;
 }
 
-/** 解析项目任务草案/直接执行的有效描述（缺失有效 payload.description 时回退 summary）。 */
-function resolveEffectiveProjectTaskDescription(payload: Record<string, unknown>, summary: string): string {
+/** 解析项目任务草案/直接执行的有效描述（优先级：非空 payload.description → 非空 summary → title）。 */
+function resolveEffectiveProjectTaskDescription(
+  payload: Record<string, unknown>,
+  summary: string,
+  title = '',
+): string {
   if (typeof payload.description === 'string' && payload.description.trim().length > 0) {
     return payload.description;
   }
-  return truncateSummary(summary);
+  if (summary.trim().length > 0) return truncateSummary(summary);
+  return title;
 }
 
-/** 计算草案或直接执行请求的语义指纹（绑定话题、类型、项目、标题、有效执行摘要、载荷与执行通道）。 */
+/** 计算 64880c9 版本的旧版 v1 草案指纹（无前缀 hex，仅用于安全兼容验证旧库记录）。 */
+export function computeAssistantDraftFingerprintV1(input: {
+  topicId?: string | null;
+  draftKind: 'watch' | 'periodic' | 'project_task';
+  workspaceId?: string | null;
+  title: string;
+  payload?: Record<string, unknown>;
+  directExecute?: boolean;
+}): string {
+  const payload = input.payload ?? {};
+  const canonical = stableJson({
+    topicId: input.topicId ?? null,
+    draftKind: input.draftKind,
+    workspaceId: input.workspaceId ?? null,
+    title: input.title,
+    directExecute: input.directExecute === true,
+    payload,
+  });
+  return createHash('sha256').update(canonical).digest('hex');
+}
+
+/** 计算草案或直接执行请求的语义指纹（v2 带显式前缀，绑定话题、类型、项目、标题、有效执行摘要、载荷与执行通道）。 */
 export function computeAssistantDraftFingerprint(input: {
   topicId?: string | null;
   draftKind: 'watch' | 'periodic' | 'project_task';
@@ -69,15 +95,28 @@ export function computeAssistantDraftFingerprint(input: {
     title: input.title,
     summary: normalizedSummary,
     ...(input.draftKind === 'project_task'
-      ? { effectiveDescription: resolveEffectiveProjectTaskDescription(payload, normalizedSummary) }
+      ? { effectiveDescription: resolveEffectiveProjectTaskDescription(payload, normalizedSummary, input.title) }
       : {}),
     directExecute: input.directExecute === true,
     payload,
   });
-  return createHash('sha256').update(canonical).digest('hex');
+  return `v2:${createHash('sha256').update(canonical).digest('hex')}`;
 }
 
-/** 计算守望/周期计划的规范化创建指纹（R03：用于幂等重放与冲突检测，严禁跨条件/跨项目泄露旧守望）。 */
+/** 剥离守望条件里的运行期基线游标字段，确保基线建立与游标推进不影响不可变创建条件语义。 */
+const WATCH_RUNTIME_BASELINE_KEYS = new Set(['baselineMtimeMs', 'lastSha', 'lastTag', 'knownTags']);
+
+function stripWatchRuntimeBaseline(condition?: Record<string, unknown>): Record<string, unknown> {
+  if (!condition) return {};
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(condition)) {
+    if (WATCH_RUNTIME_BASELINE_KEYS.has(key)) continue;
+    cleaned[key] = value;
+  }
+  return cleaned;
+}
+
+/** 计算守望/周期计划的规范化创建指纹（R03/T07：剥离运行基线字段，严禁跨条件/跨项目泄露旧守望）。 */
 export function computeWatchCreateFingerprint(input: {
   kind: 'watch' | 'periodic';
   title: string;
@@ -101,7 +140,7 @@ export function computeWatchCreateFingerprint(input: {
     rule: input.rule,
     timezone: input.timezone,
     stopPolicy: input.stopPolicy,
-    watchCondition: input.watchCondition ?? {},
+    watchCondition: stripWatchRuntimeBaseline(input.watchCondition),
     checkMode: input.checkMode,
     notifyPolicy: input.notifyPolicy,
     catchUpPolicy: input.catchUpPolicy,
@@ -247,6 +286,7 @@ type WatchRow = {
   nextDueAt: string | null;
   cursorGeneration: number;
   lastResultJson: string | null;
+  requestFingerprint: string | null;
   idempotencyKey: string | null;
   revision: number;
   createdAt: string;
@@ -450,7 +490,8 @@ const WATCH_SELECT = `SELECT
   watch_condition_json AS watchConditionJson, check_mode AS checkMode,
   notify_policy AS notifyPolicy, catch_up_policy AS catchUpPolicy,
   enabled, next_due_at AS nextDueAt, cursor_generation AS cursorGeneration,
-  last_result_json AS lastResultJson, idempotency_key AS idempotencyKey,
+  last_result_json AS lastResultJson, request_fingerprint AS requestFingerprint,
+  idempotency_key AS idempotencyKey,
   revision, created_at AS createdAt, updated_at AS updatedAt
   FROM assistant_watches`;
 
@@ -1247,7 +1288,8 @@ export class PersonalAssistantRepository {
         );
         if (existing) {
           const mapped = mapWatch(existing);
-          const existingFp = computeWatchCreateFingerprint({
+          // T07：优先使用不可变的创建指纹；无指纹旧行按剥离运行期基线后的字段重算并回填。
+          const storedFp = existing.requestFingerprint ?? computeWatchCreateFingerprint({
             kind: mapped.kind,
             title: mapped.title,
             prompt: mapped.prompt,
@@ -1261,8 +1303,11 @@ export class PersonalAssistantRepository {
             notifyPolicy: mapped.notifyPolicy,
             catchUpPolicy: mapped.catchUpPolicy,
           });
-          if (existingFp !== requestFp) {
+          if (storedFp !== requestFp) {
             throw new ApiError(40901, '相同请求键已被不同条件的守望或计划占用，请使用新的请求键');
+          }
+          if (!existing.requestFingerprint) {
+            this.store.run('UPDATE assistant_watches SET request_fingerprint=? WHERE id=?', storedFp, mapped.id);
           }
           if (mapped.workspaceId && !this.isWorkspaceAuthorized(mapped.workspaceId)) {
             throw new ApiError(40301, '该守望关联的项目授权已撤销');
@@ -1280,12 +1325,12 @@ export class PersonalAssistantRepository {
         `INSERT INTO assistant_watches(
           id, kind, title, prompt, workspace_id, origin_topic_id, rule_json, timezone,
           stop_policy, watch_condition_json, check_mode, notify_policy, catch_up_policy,
-          enabled, next_due_at, cursor_generation, idempotency_key, revision, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?)`,
+          enabled, next_due_at, cursor_generation, request_fingerprint, idempotency_key, revision, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 1, ?, ?)`,
         id, input.kind, input.title, input.prompt, input.workspaceId ?? null, input.originTopicId ?? null,
         JSON.stringify(input.rule), input.timezone, input.stopPolicy, JSON.stringify(input.watchCondition),
         input.checkMode, input.notifyPolicy, input.catchUpPolicy, input.enabled ? 1 : 0, nextDueAt,
-        input.idempotencyKey ?? null, now, now,
+        requestFp, input.idempotencyKey ?? null, now, now,
       );
       return { watch: this.getWatch(id)!, duplicate: false };
     });
@@ -1574,7 +1619,55 @@ export class PersonalAssistantRepository {
     return row ? mapDraft(row) : null;
   }
 
-  /** 按 idempotencyKey + 语义指纹幂等创建持久化待确认草案（P0-03/R04/R07：纳入有效摘要并统一归一 UTC 过期时间）。 */
+  /**
+   * T06：版本化草案指纹核验与安全升级（兼容 64880c9 的旧版 v1 非空指纹及 NULL 老行）。
+   * - 已是 v2: 指纹 → 精确对比；
+   * - NULL 老行 → 用当前记录重算 v2 并比对，一致则升级存储；
+   * - 旧版 v1 非空指纹 → 必须先验证当前记录仍能还原旧 v1 指纹（排除确认时被覆写参数的记录），
+   *   再验证完整 v2 指纹（含 summary / 有效描述），双匹配才允许放行并升级为 v2。
+   */
+  private verifyAndUpgradeDraftFingerprint(
+    existing: DraftRow,
+    mapped: AssistantActionDraft,
+    requestV2: string,
+    directExecute: boolean,
+    conflictMessage: string,
+  ): void {
+    const stored = existing.requestFingerprint;
+    if (stored && stored.startsWith('v2:')) {
+      if (stored !== requestV2) throw new ApiError(40901, conflictMessage);
+      return;
+    }
+    const storedV2 = computeAssistantDraftFingerprint({
+      topicId: mapped.topicId,
+      draftKind: mapped.draftKind,
+      workspaceId: mapped.workspaceId,
+      title: mapped.title,
+      summary: mapped.summary,
+      payload: mapped.payload,
+      directExecute,
+    });
+    if (stored) {
+      // 旧版 v1 非空指纹：若当前记录无法还原旧 v1（例如确认后被改写过 workspaceId/payload），严禁放行。
+      const storedV1 = computeAssistantDraftFingerprintV1({
+        topicId: mapped.topicId,
+        draftKind: mapped.draftKind,
+        workspaceId: mapped.workspaceId,
+        title: mapped.title,
+        payload: mapped.payload,
+        directExecute,
+      });
+      if (storedV1 !== stored) {
+        throw new ApiError(40901, conflictMessage);
+      }
+    }
+    if (storedV2 !== requestV2) {
+      throw new ApiError(40901, conflictMessage);
+    }
+    this.store.run('UPDATE assistant_action_drafts SET request_fingerprint=? WHERE id=?', requestV2, mapped.id);
+  }
+
+  /** 按 idempotencyKey + 语义指纹幂等创建持久化待确认草案（P0-03/R04/R07/T06：兼容旧版 v1 非空指纹与 NULL 老行）。 */
   createDraft(raw: AssistantDraftCreate): { draft: AssistantActionDraft; duplicate: boolean } {
     const input = assistantDraftCreateSchema.parse(raw);
     const normalizedSummary = truncateSummary(input.summary);
@@ -1593,18 +1686,13 @@ export class PersonalAssistantRepository {
       );
       if (existing) {
         const mapped = mapDraft(existing);
-        const existingFp = existing.requestFingerprint ?? computeAssistantDraftFingerprint({
-          topicId: mapped.topicId,
-          draftKind: mapped.draftKind,
-          workspaceId: mapped.workspaceId,
-          title: mapped.title,
-          summary: mapped.summary,
-          payload: mapped.payload,
-          directExecute: mapped.payload.directExecute === true,
-        });
-        if (existingFp !== fingerprint) {
-          throw new ApiError(40901, '相同请求键已被不同内容的请求占用，请使用新的请求键');
-        }
+        this.verifyAndUpgradeDraftFingerprint(
+          existing,
+          mapped,
+          fingerprint,
+          input.payload.directExecute === true,
+          '相同请求键已被不同内容的请求占用，请使用新的请求键',
+        );
         return { draft: mapped, duplicate: true };
       }
       const id = `draft-${randomUUID()}`;
@@ -1755,7 +1843,7 @@ export class PersonalAssistantRepository {
   ): AssistantDraftConfirmResult {
     const taskId = `task-${randomUUID()}`;
     const shouldAutoStart = mergedPayload.autoStart !== false;
-    const description = resolveEffectiveProjectTaskDescription(mergedPayload, draft.summary);
+    const description = resolveEffectiveProjectTaskDescription(mergedPayload, draft.summary, draft.title);
     const harnessId = typeof mergedPayload.harnessId === 'string' && mergedPayload.harnessId.trim()
       ? mergedPayload.harnessId.trim() : profile.defaultHarnessId;
     const modelId = typeof mergedPayload.modelId === 'string' ? mergedPayload.modelId : profile.defaultModelId;
@@ -1909,18 +1997,13 @@ export class PersonalAssistantRepository {
         if (mapped.payload.directExecute !== true) {
           throw new ApiError(40901, '该请求键对应待确认草案，不能通过直接执行接口推进，请由确认入口操作');
         }
-        const existingFp = existing.requestFingerprint ?? computeAssistantDraftFingerprint({
-          topicId: mapped.topicId,
-          draftKind: mapped.draftKind,
-          workspaceId: mapped.workspaceId,
-          title: mapped.title,
-          summary: mapped.summary,
-          payload: mapped.payload,
-          directExecute: true,
-        });
-        if (existingFp !== fingerprint) {
-          throw new ApiError(40901, '相同请求键已被不同内容的任务请求占用，请使用新的请求键');
-        }
+        this.verifyAndUpgradeDraftFingerprint(
+          existing,
+          mapped,
+          fingerprint,
+          true,
+          '相同请求键已被不同内容的任务请求占用，请使用新的请求键',
+        );
         if (mapped.status === 'confirmed') {
           return {
             draft: mapped,

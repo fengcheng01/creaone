@@ -306,12 +306,14 @@ export class AssistantToolController {
       && svc.repository.isWorkspaceAuthorized(explicitWorkspaceId, profile)
       && profile.permissionCap !== 'read_only',
     );
-    // P0-03：默认请求键绑定轮次、模式、目标项目、标题、完整描述与引擎参数，防止同轮同名跨项目碰撞。
+    // T03：分离面向用户的界面提示与任务执行正文；未填描述或纯空格时使用任务标题。
+    const effectiveTaskPrompt = input.description.trim() ? input.description.trim() : input.title.trim();
+    // P0-03：默认请求键绑定轮次、模式、目标项目、标题、完整有效描述与引擎参数，防止同轮同名跨项目碰撞。
     const idempotencyKey = input.idempotencyKey ?? `proj:${context.turnId}:${isDirect ? 'direct' : 'confirm'}:${stableDigest({
       topicId: context.sessionId,
       workspaceId: explicitWorkspaceId,
       title: input.title,
-      description: input.description,
+      description: effectiveTaskPrompt,
       harnessId: input.harnessId ?? null,
       providerId: input.providerId ?? null,
       modelId: input.modelId ?? null,
@@ -333,7 +335,7 @@ export class AssistantToolController {
             ? '当前权限上限为只读保护，请调整权限后再确认执行'
             : '目标项目未获授权，请先核对授权范围',
         payload: {
-          description: input.description,
+          description: effectiveTaskPrompt,
           ...(input.harnessId ? { harnessId: input.harnessId } : {}),
           ...(input.providerId ? { providerId: input.providerId } : {}),
           ...(input.modelId ? { modelId: input.modelId } : {}),
@@ -350,7 +352,7 @@ export class AssistantToolController {
       workspaceId: explicitWorkspaceId,
       topicId: context.sessionId,
       title: input.title,
-      description: input.description,
+      description: effectiveTaskPrompt,
       idempotencyKey,
       autoStart: true,
       ...(input.harnessId ? { harnessId: input.harnessId } : {}),
