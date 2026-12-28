@@ -15,7 +15,7 @@ export type {
   AssistantDraftConfirmResult, AssistantDraftCreate, AssistantDraftKind, AssistantDraftStatus,
   AssistantEngineSpec, AssistantMemory, AssistantMemoryCreate, AssistantMemoryKind, AssistantMemoryPatch,
   AssistantNotifyPolicy, AssistantPermissionCap, AssistantProfile, AssistantProfilePatch,
-  AssistantProjectTaskCreate, AssistantStopPolicy, AssistantTopic, AssistantTopicCreate,
+  AssistantProjectTaskCreate, AssistantRunningEngine, AssistantStopPolicy, AssistantTopic, AssistantTopicCreate,
   AssistantTopicEnginePatch, AssistantTopicKind, AssistantUpdatedPayload, AssistantUsageSummary,
   AssistantWatch, AssistantWatchCreate, AssistantWatchKind, AssistantWatchPatch,
   AssistantWatchTriggerResult,

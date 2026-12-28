@@ -703,15 +703,16 @@ test("真实 PersonalAssistantPage：初始化加载唯一助手数据、SSE 仅
   await waitFor(() => profileLoads >= 3, "重连 onOpen 兜底刷新");
 });
 
-test("真实 AssistantChatHeader（A04）：双态显示当前与待生效底座、一键恢复默认与快捷修改授权", async t => {
+test("真实 AssistantChatHeader（A04）：基于运行中/下一轮双态显示、真实模型下拉（无自由文本）与恢复默认", async t => {
   const runtime = createHookRuntime();
   globalThis.__projectControlHooks = runtime;
   let clearedSessionId = null;
   let updatedProfilePatch = null;
+  let switchCalls = [];
   let profile = {
     id: "default", name: "小一", avatar: "", stylePrompt: "",
-    defaultHarnessId: "creaone-native", defaultProviderId: "", defaultModelId: "primary",
-    defaultModelSource: "default", defaultReasoning: "auto", permissionCap: "standard",
+    defaultHarnessId: "creaone-native", defaultProviderId: "prov-a", defaultModelId: "model-a",
+    defaultModelSource: "native", defaultReasoning: "auto", permissionCap: "standard",
     authorizedWorkspaceIds: ["ws-a"], timezone: "Asia/Shanghai",
     dailyTokenBudget: 100000, dailyCallBudget: 50, dailyDurationMsBudget: null, dailyCostBudgetUsd: null,
     budgetExceededAction: "pause_proactive", proactiveDailyCap: 10, memoryUpkeepDailyCap: 2,
@@ -721,27 +722,58 @@ test("真实 AssistantChatHeader（A04）：双态显示当前与待生效底座
   };
   let topic = {
     sessionId: "topic-home", topicKind: "home", title: "主对话", workspaceId: null,
-    overrideEngine: { harnessId: "creaone-native", providerId: "", modelId: "primary", modelSource: "default" },
-    queuedEngine: { harnessId: "claude-code", providerId: "", modelId: "sonnet", modelSource: "native" },
+    overrideEngine: { harnessId: "creaone-native", providerId: "prov-a", modelId: "model-a", modelSource: "native" },
+    queuedEngine: { harnessId: "claude-code", providerId: "conn-shared", modelId: "sonnet-shared", modelSource: "creaone" },
+    runningEngine: { turnId: "turn-live-1", harnessId: "creaone-native", providerId: "prov-a", modelId: "model-a", modelSource: "native" },
+    lastExecutedEngine: { harnessId: "creaone-native", providerId: "prov-a", modelId: "model-a", modelSource: "native" },
+    nextEngine: { harnessId: "claude-code", providerId: "conn-shared", modelId: "sonnet-shared", modelSource: "creaone" },
     createdAt: "2026-12-28T00:00:00.000Z", updatedAt: "2026-12-28T00:00:00.000Z",
   };
+  const mockConnections = [
+    {
+      id: "conn-shared",
+      name: "团队共享网关",
+      providerName: "Anthropic",
+      automatic: false,
+      protocol: "anthropic",
+      supportedHarnesses: ["claude-code"],
+      models: ["sonnet-shared"],
+    },
+  ];
   globalThis.__projectControlWorkbench = {
     workspaces: [
       { id: "ws-a", name: "Alpha", kind: "coding" },
       { id: "ws-b", name: "Beta", kind: "coding" },
     ],
     harnesses: [
-      { id: "creaone-native", name: "CreaOne 内置" },
-      { id: "claude-code", name: "Claude Code" },
+      { id: "creaone-native", name: "CreaOne 内置", models: [] },
+      { id: "claude-code", name: "Claude Code", models: [{ id: "native-opus", label: "Opus" }] },
     ],
+    models: [
+      { id: "prov-a", name: "供应商A", models: ["model-a"] },
+      { id: "prov-b", name: "供应商B", models: ["model-b"] },
+    ],
+    agentModelConnections: mockConnections,
     setMainView() {}, toggleRightPanel() {}, rightCollapsed: false, pushToast() {},
   };
   globalThis.__projectControlApi = {
     async assistantProfile() { return profile; },
     async assistantTopics() { return [topic]; },
+    async listAgentModelConnections() { return mockConnections; },
+    async switchAssistantEngine(sid, scope, spec) {
+      switchCalls.push({ sid, scope, spec });
+      topic = { ...topic, queuedEngine: spec, nextEngine: spec };
+      return { topic };
+    },
     async clearAssistantTopicEngine(sid) {
       clearedSessionId = sid;
-      topic = { ...topic, overrideEngine: null, queuedEngine: null };
+      topic = {
+        ...topic,
+        overrideEngine: null,
+        queuedEngine: null,
+        runningEngine: null,
+        nextEngine: { harnessId: "creaone-native", providerId: "prov-a", modelId: "model-a", modelSource: "native" },
+      };
       return topic;
     },
     async updateAssistantProfile(patch) {
@@ -761,9 +793,29 @@ test("真实 AssistantChatHeader（A04）：双态显示当前与待生效底座
 
   const mod = await bundleComponent(t, "AssistantChatOverlay");
   runtime.mount(mod.AssistantChatHeader, { sessionId: "topic-home", topicKind: "home", sessionTitle: "日常协作" });
-  await waitFor(() => textContent(runtime.tree).includes("待生效"), "同时展示当前与待生效底座");
-  assert.ok(textContent(runtime.tree).includes("当前：primary · 内置"));
-  assert.ok(textContent(runtime.tree).includes("待生效：sonnet · claude-code"));
+  await waitFor(() => textContent(runtime.tree).includes("运行中：") && textContent(runtime.tree).includes("下一轮："), "同时展示真实运行中与下一轮底座");
+  assert.ok(textContent(runtime.tree).includes("运行中：model-a · 供应商A（内置）"));
+  assert.ok(textContent(runtime.tree).includes("下一轮：sonnet-shared · 团队共享网关 → Claude Code"));
+
+  // 打开底座切换浮层：不得存在自由文本模型 <input>，必须通过真实 <select> 选择并提交真实 providerId。
+  const engineBtn = findElement(runtime.tree, node => node.type === "button" && node.props?.["aria-label"] === "切换助手底座");
+  engineBtn.props.onClick();
+  await waitFor(() => textContent(runtime.tree).includes("切换执行底座"), "展开底座浮层");
+  const freeTextInput = findElement(runtime.tree, node => node.type === "input");
+  assert.equal(freeTextInput, null, "底座切换浮层严禁保留自由文本模型输入框");
+  const modelSelect = findElement(runtime.tree, node => node.type === "select" && node.props?.["aria-label"] === "选择模型");
+  assert.ok(modelSelect, "必须提供真实模型下拉框");
+  modelSelect.props.onChange({ target: { value: "claude-code::creaone::conn-shared::sonnet-shared" } });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  const applyBtn = findElement(runtime.tree, node => node.type === "button" && textContent(node).includes("应用切换"));
+  applyBtn.props.onClick();
+  await waitFor(() => switchCalls.length === 1 && !textContent(runtime.tree).includes("切换执行底座"), "提交真实共享连接底座");
+  assert.deepEqual(switchCalls[0].spec, {
+    harnessId: "claude-code",
+    providerId: "conn-shared",
+    modelId: "sonnet-shared",
+    modelSource: "creaone",
+  });
 
   // 点击授权胶囊，展开后勾选 ws-b 并保存。
   const authBtn = findElement(runtime.tree, node => node.type === "button" && node.props?.["aria-label"] === "调整授权范围");
@@ -787,7 +839,49 @@ test("真实 AssistantChatHeader（A04）：双态显示当前与待生效底座
   const resetBtn = findElement(runtime.tree, node => node.type === "button" && textContent(node).includes("恢复默认"));
   assert.ok(resetBtn, "存在临时或待生效底座时必须显示恢复默认按钮");
   resetBtn.props.onClick();
-  await waitFor(() => clearedSessionId === "topic-home" && !textContent(runtime.tree).includes("待生效"), "恢复助手默认底座");
+  await waitFor(() => clearedSessionId === "topic-home" && !textContent(runtime.tree).includes("运行中："), "恢复助手默认底座");
+});
+
+test("assistantRouting 纯工具：助手话题剥离旧 composer 字段、普通项目原样保留、共享连接不生成空厂商项", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "creaone-pa-route-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const outfile = join(dir, "assistantRouting.mjs");
+  const entry = join(fileURLToPath(new URL("../src/utils/", import.meta.url)), "assistantRouting.ts");
+  await esbuild.build({ entryPoints: [entry], bundle: true, format: "esm", platform: "browser", outfile });
+  const mod = await import(pathToFileURL(outfile).href);
+
+  const rawPayload = {
+    content: "hello",
+    scene: "default",
+    harnessId: "claude-code",
+    providerId: "old-prov",
+    modelId: "old-model",
+    modelSource: "creaone",
+  };
+  const sanitized = mod.sanitizeOutgoingEngineFields(true, rawPayload);
+  assert.equal("harnessId" in sanitized, false);
+  assert.equal("providerId" in sanitized, false);
+  assert.equal("modelId" in sanitized, false);
+  assert.equal("modelSource" in sanitized, false);
+  assert.equal(sanitized.content, "hello");
+  assert.equal(sanitized.scene, "default");
+
+  const normalPayload = mod.sanitizeOutgoingEngineFields(false, rawPayload);
+  assert.deepEqual(normalPayload, rawPayload);
+
+  const choices = mod.buildAssistantModelChoices({
+    harnessId: "claude-code",
+    harnesses: [{ id: "claude-code", name: "Claude Code", models: [{ id: "opus", label: "Opus" }] }],
+    connections: [
+      { id: "", name: "空ID连接", providerName: "Bad", supportedHarnesses: ["claude-code"], models: ["x"] },
+      { id: "conn-1", name: "有效连接", providerName: "Anthropic", supportedHarnesses: ["claude-code"], models: ["sonnet-4"] },
+      { id: "conn-other", name: "不兼容连接", providerName: "Other", supportedHarnesses: ["codex"], models: ["gpt-x"] },
+    ],
+  });
+  assert.ok(choices.every(item => item.spec.modelSource !== "creaone" || Boolean(item.spec.providerId)));
+  assert.ok(choices.some(item => item.spec.providerId === "conn-1" && item.spec.modelId === "sonnet-4"));
+  assert.ok(!choices.some(item => item.spec.providerId === "conn-other"));
+  assert.ok(choices.some(item => item.spec.modelSource === "native" && item.spec.modelId === "opus"));
 });
 
 test("真实 AssistantTopicInlineCards（A08）：对话内未选项目拦确认、选项目确认后展示结果卡并支持停止/撤销", async t => {

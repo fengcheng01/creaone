@@ -17,6 +17,11 @@ import { resolveToolMcpMeta } from '../../shared/mcp-tool-meta.ts';
 import { freezeAutonomousSnapshot, resolveAutonomousConfig } from '../../shared/orchestration-profile.ts';
 import { normalizeReasoningForTarget, resolveSupportedReasoningLevels } from '../../shared/reasoning-capabilities.ts';
 import { ApiError, apiError, routeChanged } from '../../shared/errors.ts';
+import {
+  resolveAssistantAuthoritativeEngine,
+  type AssistantProfile,
+  type AssistantRunningEngine,
+} from '../../shared/personal-assistant.ts';
 import type { CheckpointRecord, Store, StoredHandoffSelection } from '../../storage/db.ts';
 import type { CommitTurnEventItem, CommitTurnExternalSync } from '../../storage/database-write-worker.ts';
 import type { DatabaseWriter } from '../../storage/database-writer.ts';
@@ -81,6 +86,9 @@ const singleAgentInstructions = '可通过 read_session_history 按序号回查�
 type Active = {
   turnId: string;
   harnessId: HarnessId;
+  modelId: string;
+  providerId?: string;
+  modelSource: SessionModelSource;
   controller: AbortController;
   task: Promise<void>;
   supportsSteering: boolean;
@@ -160,6 +168,8 @@ export class SessionRouter {
   private readonly onSettled?: (id: string) => void;
   /** 停止整个会话而后台 Worker 仍在：先于取消 Worker 调用，用于登记停止意图；主 Agent 已结束时还要暂停队列。 */
   private readonly onBackgroundStop?: (id: string, masterRunning: boolean, turnId?: string) => void;
+  /** 个人助手话题在安全轮次边界把待生效底座推进为当前覆盖后回调通知。 */
+  private readonly onAssistantTopicEnginePromoted?: (sessionId: string) => void;
   private readonly browserRoutes = new SessionBrowserRouteStore();
   private readonly diagnostics?: RuntimeDiagnosticsStore;
   readonly gate: PermissionGate;
@@ -174,6 +184,7 @@ export class SessionRouter {
     onCapabilitiesChanged?: (id: string, turnId: string) => void;
     titles?: SessionTitleService; onSettled?: (id: string) => void;
     onBackgroundStop?: (id: string, masterRunning: boolean, turnId?: string) => void;
+    onAssistantTopicEnginePromoted?: (sessionId: string) => void;
     sharedModels?: SharedModelRouter;
     externalSessionContinuity?: ExternalSessionContinuity;
     diagnostics?: RuntimeDiagnosticsStore;
@@ -181,6 +192,7 @@ export class SessionRouter {
     this.diagnostics = options.diagnostics;
     this.onSettled = options.onSettled;
     this.onBackgroundStop = options.onBackgroundStop;
+    this.onAssistantTopicEnginePromoted = options.onAssistantTopicEnginePromoted;
     this.onCapabilitiesChanged = options.onCapabilitiesChanged;
     this.store = options.store;
     this.writer = options.writer;
@@ -217,6 +229,19 @@ export class SessionRouter {
 
   activeTurnId(id: string) {
     return this.active.get(id)?.turnId;
+  }
+
+  /** 读取指定会话当前运行中轮次的真实执行底座快照（未运行返回 null）。 */
+  activeTurnEngine(id: string): AssistantRunningEngine | null {
+    const active = this.active.get(id);
+    if (!active) return null;
+    return {
+      turnId: active.turnId,
+      harnessId: active.harnessId,
+      providerId: active.providerId ?? '',
+      modelId: active.modelId,
+      modelSource: active.modelSource,
+    };
   }
 
   /** 接收来自 SessionHostTools 的外部 Agent 桌面操作遥测（与内置 Agent 同口径统计）。 */
@@ -449,6 +474,9 @@ export class SessionRouter {
   switchHarness(id: string, input: SwitchSessionHarnessInput): SwitchSessionHarnessResult {
     this.ensureIdle(id);
     const session = this.store.session(id);
+    if (session.assistantTopicKind) {
+      throw new ApiError(40001, '个人助手话题请通过助手底座切换接口调整执行引擎与模型');
+    }
     this.registry.get(input.harnessId);
     const config = this.store.harnessConfig(input.harnessId);
     const same = input.harnessId === session.activeHarness;
@@ -484,21 +512,69 @@ export class SessionRouter {
     return { session: next, switched: Boolean(event), fromHarness: session.activeHarness ?? NATIVE_HARNESS, toHarness: input.harnessId };
   }
 
+  /** 解析个人助手话题的单一权威输入：彻底忽略调用方携带的旧 composer 或重试底座字段。 */
+  private resolveAssistantEffectiveInput(session: Session, rawInput: MessageInput): {
+    input: MessageInput;
+    isAssistantTopic: boolean;
+    assistantRepo?: PersonalAssistantRepository;
+    assistantProfile?: AssistantProfile;
+    hasQueuedEngine: boolean;
+  } {
+    if (!session.assistantTopicKind) {
+      return { input: rawInput, isAssistantTopic: false, hasQueuedEngine: false };
+    }
+    const assistantRepo = new PersonalAssistantRepository(this.store);
+    const assistantProfile = assistantRepo.getProfile();
+    const topic = assistantRepo.getTopic(session.id);
+    const spec = resolveAssistantAuthoritativeEngine(assistantProfile, topic);
+    const input: MessageInput = {
+      ...rawInput,
+      harnessId: spec.harnessId,
+      modelId: spec.modelId || undefined,
+      providerId: spec.providerId || undefined,
+      modelSource: spec.harnessId === NATIVE_HARNESS ? 'native' : spec.modelSource,
+    };
+    return {
+      input,
+      isAssistantTopic: true,
+      assistantRepo,
+      assistantProfile,
+      hasQueuedEngine: Boolean(topic?.queuedEngine),
+    };
+  }
+
   /** 解析一条输入实际会走到的引擎、模型与供应商。冻结路由身份与正式启动共用同一份解析，避免两处口径不一。 */
-  private resolveRoute(session: Session, input: Input<'message'>): {
+  private resolveRoute(
+    session: Session,
+    input: Input<'message'>,
+    options?: { ignoreSessionSelection?: boolean },
+  ): {
     target: HarnessId; config: ReturnType<Store['harnessConfig']>; modelId: string; providerId: string | undefined;
     modelSource: SessionModelSource; provider?: ModelProvider;
   } {
     const id = session.id;
-    const target = input.harnessId ?? session.activeHarness ?? NATIVE_HARNESS;
-    const same = target === session.activeHarness;
+    const ignoreSession = options?.ignoreSessionSelection === true;
+    const target = input.harnessId ?? (ignoreSession ? NATIVE_HARNESS : session.activeHarness ?? NATIVE_HARNESS);
+    const same = !ignoreSession && target === session.activeHarness;
     const config = this.store.harnessConfig(target);
     if (target === NATIVE_HARNESS) {
-      const selected = this.native.select(
-        input.providerId ?? (same && !input.modelId ? this.store.sessionProvider(id) : undefined),
-        input.modelId || (same && !input.providerId ? session.activeModel : undefined) || config?.defaultModel,
-      );
+      const selected = ignoreSession
+        ? this.native.select(input.providerId || undefined, input.modelId || config?.defaultModel || undefined)
+        : this.native.select(
+          input.providerId ?? (same && !input.modelId ? this.store.sessionProvider(id) : undefined),
+          input.modelId || (same && !input.providerId ? session.activeModel : undefined) || config?.defaultModel,
+        );
       return { target, config, modelId: selected.id, providerId: selected.provider.id, modelSource: 'native', provider: selected.provider };
+    }
+    if (ignoreSession) {
+      const source: SessionModelSource = input.modelSource ??
+        (input.providerId ? 'creaone' : input.modelId ? 'native' : 'default');
+      if (source === 'default') return { target, config, modelId: '', providerId: undefined, modelSource: 'default' };
+      if (source === 'creaone') {
+        if (!input.providerId) throw new ApiError(40001, '请选择 CreaOne 模型连接后再发送');
+        return { target, config, modelId: input.modelId ?? '', providerId: input.providerId, modelSource: 'creaone' };
+      }
+      return { target, config, modelId: input.modelId || config?.defaultModel || '', providerId: undefined, modelSource: 'native' };
     }
     const selection = externalModelSelection(session, target, input, config);
     return { target, config, modelId: selection.modelId, providerId: selection.providerId, modelSource: selection.source };
@@ -543,21 +619,8 @@ export class SessionRouter {
    */
   routeIdentity(id: string, input: Input<'message'>): string {
     const session = this.store.session(id);
-    const assistantRepo = session.assistantTopicKind ? new PersonalAssistantRepository(this.store) : undefined;
-    const assistantTopic = assistantRepo ? assistantRepo.getTopic(id) : null;
-    const assistantProfile = assistantRepo ? assistantRepo.getProfile() : null;
-    const effectiveEngine = assistantTopic?.queuedEngine ?? assistantTopic?.overrideEngine;
-    const effectiveInput: Input<'message'> = assistantProfile
-      ? {
-          ...input,
-          ...(!input.harnessId ? { harnessId: effectiveEngine?.harnessId ?? assistantProfile.defaultHarnessId } : {}),
-          ...(!input.modelId && (effectiveEngine?.modelId || assistantProfile.defaultModelId)
-            ? { modelId: effectiveEngine?.modelId || assistantProfile.defaultModelId } : {}),
-          ...(!input.providerId && (effectiveEngine?.providerId || assistantProfile.defaultProviderId)
-            ? { providerId: effectiveEngine?.providerId || assistantProfile.defaultProviderId } : {}),
-        }
-      : input;
-    const route = this.resolveRoute(session, effectiveInput);
+    const { input: effectiveInput, isAssistantTopic, assistantProfile } = this.resolveAssistantEffectiveInput(session, input);
+    const route = this.resolveRoute(session, effectiveInput, { ignoreSessionSelection: isAssistantTopic });
     const { target, modelId, providerId } = route;
     let connection: string;
     if (target === NATIVE_HARNESS) {
@@ -598,11 +661,10 @@ export class SessionRouter {
     this.ensureIdle(id);
     const session = this.store.session(id);
     // 协同配置在受理瞬间冻结：已随队列项或“停止当前轮并发送”记录持久化的快照原样回读，运行期改设置不影响本轮。
-    let input: MessageInput = rawInput;
-    const isAssistantTopic = Boolean(session.assistantTopicKind);
-    const assistantRepo = isAssistantTopic ? new PersonalAssistantRepository(this.store) : undefined;
+    const assistantResolved = this.resolveAssistantEffectiveInput(session, rawInput);
+    const { isAssistantTopic, assistantRepo, assistantProfile, hasQueuedEngine } = assistantResolved;
+    const input: MessageInput = assistantResolved.input;
     const assistantWorkspaceId: string | null = session.assistantWorkspaceId ?? null;
-    const assistantProfile = assistantRepo ? assistantRepo.getProfile() : null;
     if (assistantRepo && assistantProfile) {
       // 撤销授权全链路重检：若话题绑定项目已不在白名单，立即清理外部原生会话绑定并阻断越权恢复。
       if (assistantWorkspaceId && !assistantRepo.isWorkspaceAuthorized(assistantWorkspaceId, assistantProfile)) {
@@ -613,19 +675,6 @@ export class SessionRouter {
       if (usage.exceeded && assistantProfile.budgetExceededAction === 'block_new') {
         throw new ApiError(42901, `个人助手今日用量已达预算上限：${usage.reasons.join('；')}`);
       }
-      // 在安全轮次边界推进本话题待生效底座。
-      const topic = assistantRepo.promoteQueuedTopicEngine(id);
-      const eng = topic?.overrideEngine;
-      input = {
-        ...input,
-        ...(!input.harnessId ? { harnessId: eng?.harnessId ?? assistantProfile.defaultHarnessId } : {}),
-        ...(!input.modelId && (eng?.modelId || assistantProfile.defaultModelId)
-          ? { modelId: eng?.modelId || assistantProfile.defaultModelId } : {}),
-        ...(!input.providerId && (eng?.providerId || assistantProfile.defaultProviderId)
-          ? { providerId: eng?.providerId || assistantProfile.defaultProviderId } : {}),
-        ...(!input.modelSource && (eng?.modelSource || assistantProfile.defaultModelSource)
-          ? { modelSource: eng?.modelSource ?? assistantProfile.defaultModelSource } : {}),
-      };
     }
     // 按需加载的工具组在受理前核对：不可用的直接拒绝，不让轮次开始后才发现。
     const toolGroups = [...resolveToolGroups(this.store.extensions().plugins, input.toolGroups)];
@@ -740,12 +789,12 @@ export class SessionRouter {
     const adapter = this.registry.get(target);
     const importedHarness = adapter.id === 'claude-code' ? 'claude-code' as const
       : adapter.id === 'codex' ? 'codex' as const : undefined;
-    const route = this.resolveRoute(session, input);
+    const route = this.resolveRoute(session, input, { ignoreSessionSelection: isAssistantTopic });
     const { config, modelId, providerId, modelSource } = route;
     const effectiveReasoning = this.resolveEffectiveReasoning(route, input.reasoning);
     // 调用方已冻结路由身份时（停止当前轮并发送），解析结果与冻结值不一致就不发：用户看到的那条连接才是要发往的地方。
     const verifyRoute = expectedRoute === undefined ? undefined : () => {
-      if (this.routeIdentity(id, input) !== expectedRoute) {
+      if (this.routeIdentity(id, rawInput) !== expectedRoute) {
         throw routeChanged('发送前执行配置、模型连接或权限已变化，没有发送这条消息。请核对后重试、转为排队或撤回');
       }
     };
@@ -1035,6 +1084,7 @@ export class SessionRouter {
     };
 
     let queuedMessage: StreamEvents['user_message'] | undefined;
+    let promotedAssistantEngine = false;
     const onAccept = (message: Omit<StreamEvents['user_message'], 'sessionId'>) => {
       if (exactRun) {
         // 在写入 user_message 的同一事务内绑定 turnId/queueItemId（覆盖内置与外部引擎），保证 turn_started 前归属已落库。
@@ -1050,8 +1100,13 @@ export class SessionRouter {
         acceptQueued(turnId);
         queuedMessage = { sessionId: id, ...message };
       }
+      // 个人助手话题仅在确认提交本轮时推进待生效底座，前置校验失败绝不误消费。
+      if (isAssistantTopic && hasQueuedEngine && assistantRepo) {
+        assistantRepo.promoteQueuedTopicEngine(id);
+        promotedAssistantEngine = true;
+      }
       // 旧消息接口只为本轮选择供应商。显式切换和带引擎的模型选择才更新会话选项。
-      if (!external && same && (!input.harnessId || (!input.modelId && !input.providerId))) return;
+      if (!isAssistantTopic && !external && same && (!input.harnessId || (!input.modelId && !input.providerId))) return;
       const saved = this.saveSelection(session, target, modelId, providerId, event, modelSource);
       if (event && saved.eventId) {
         selectedEvent = event;
@@ -1137,7 +1192,7 @@ export class SessionRouter {
       (!next.permissionMode || next.permissionMode === effectivePermissionMode);
     const selectedIds = pendingSelections.map(selection => selection.id);
     const active: Active = {
-      turnId, harnessId: target, controller, task: Promise.resolve(),
+      turnId, harnessId: target, modelId, providerId, modelSource, controller, task: Promise.resolve(),
       supportsSteering: target === NATIVE_HARNESS || adapter.capabilities?.supportsSteering === true,
       delivered: false, steerQueue: Promise.resolve(),
       ...(external ? { acceptsInstruction: acceptsExternalInstruction } : {}),
@@ -1155,6 +1210,7 @@ export class SessionRouter {
       adapter, next, request, beforeTurn, afterTurn, synchronize,
       path => Boolean(checkpoint && rootPath && this.checkpoints.coversPath(checkpoint, rootPath, path)), active, {
         selectedIds, declaredWrites, localTurn: local, turnStartSeq, routeId, verifyRoute, contextMode: actualMode, toolGroups,
+        modelSource,
         onDelivered: emitHandoffResult, autonomy, autonomyPrompt,
         startedAt: executionStartedAt, systemTiming: externalPrompt.timing,
         skillUnavailable: externalPrompt.unavailable,
@@ -1204,7 +1260,7 @@ export class SessionRouter {
       };
       const userEventId = randomUUID();
       const createdAt = new Date().toISOString();
-      const shouldSaveSelection = !(!external && same && (!input.harnessId || (!input.modelId && !input.providerId)));
+      const shouldSaveSelection = isAssistantTopic || !(!external && same && (!input.harnessId || (!input.modelId && !input.providerId)));
       const from = session.activeHarness ?? NATIVE_HARNESS;
       const switchedEventIdCandidate = shouldSaveSelection && event ? randomUUID() : undefined;
       const result = await this.writer!.run<{ session: Session; userEventId: string; switchedEventId?: string }>({
@@ -1231,6 +1287,10 @@ export class SessionRouter {
         } : {}),
       });
       localUserEventId = result.userEventId;
+      if (isAssistantTopic && hasQueuedEngine && assistantRepo) {
+        assistantRepo.promoteQueuedTopicEngine(id);
+        promotedAssistantEngine = true;
+      }
       if (event && result.switchedEventId) {
         selectedEvent = event;
         selectedEventId = result.switchedEventId;
@@ -1279,6 +1339,7 @@ export class SessionRouter {
                   id, importedHarness, importedSessionId, cwd, controller.signal);
               }
               const next = useAsyncUserCommit ? await commitUserMessageAsync() : commitUserMessage();
+              if (promotedAssistantEngine) this.onAssistantTopicEnginePromoted?.(id);
               readiness.resolve();
               if (queuedMessage) this.publish('user_message', queuedMessage);
               if (event) this.publish('harness_switched', event, turnId, selectedEventId);
@@ -1395,6 +1456,7 @@ export class SessionRouter {
       if (this.active.get(id) === active) this.onCapabilitiesChanged?.(id, turnId);
     }, { once: true });
     if (queuedMessage) this.publish('user_message', queuedMessage);
+    if (promotedAssistantEngine) this.onAssistantTopicEnginePromoted?.(id);
     if (event && !publishedSwitchInTask) {
       this.publish('harness_switched', event, turnId);
     }
@@ -1485,6 +1547,8 @@ export class SessionRouter {
       systemTiming: { skillMatchMs: number; memoryQueryMs: number };
       /** 本轮按需加载的工具组：只影响 CreaOne 提供给引擎的 MCP 工具，引擎自带工具不受约束。 */
       toolGroups: readonly ToolGroupId[];
+      /** 本轮实际生效的模型来源。 */
+      modelSource: SessionModelSource;
       /** 目标适配器确认收到本轮输入后，写入实际的 Agent 交接结果。 */
       onDelivered?: (fallbackReason?: HandoffFallbackReason) => void;
       /** 调用方冻结的路由身份：向共享连接正式派发前再核对，期间改过连接就不发。 */
@@ -1501,7 +1565,14 @@ export class SessionRouter {
       : adapter.id === 'codex' ? 'codex' as const : undefined;
     const scope = { sessionId, turnId: request.turnId };
     const { signal } = request;
-    const started = { ...scope, scene: session.scene, modelId: request.modelId ?? '', harnessId: adapter.id };
+    const started = {
+      ...scope,
+      scene: session.scene,
+      modelId: request.modelId ?? '',
+      harnessId: adapter.id,
+      ...(request.providerId ? { providerId: request.providerId } : {}),
+      modelSource: options.modelSource,
+    };
     let text = '';
     let reasoning = '';
     let externalId = '';

@@ -24,20 +24,22 @@ import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
 import type {
   AssistantActionDraft,
+  AssistantEngineSpec,
   AssistantPermissionCap,
   AssistantProfile,
   AssistantTopic,
   AssistantWatch,
   ProjectTask,
+  PublicAgentModelConnection,
 } from "../types/contract";
+import {
+  buildAssistantModelChoices,
+  findAssistantEngineChoice,
+  formatAssistantEngineDisplay,
+  isSameAssistantEngineSpec,
+} from "../utils/assistantRouting";
 import { createLiveOpenHandler } from "../utils/projectControlLive";
 import { rememberTaskFocus } from "../utils/taskFocus";
-
-function formatEngineLabel(spec: { harnessId: string; modelId?: string } | null | undefined): string {
-  if (!spec) return "未指定";
-  const base = spec.harnessId === "creaone-native" ? "内置" : spec.harnessId;
-  return spec.modelId ? `${spec.modelId} · ${base}` : base;
-}
 
 const taskStatusText: Record<string, string> = {
   todo: "待处理",
@@ -59,7 +61,12 @@ export const AssistantChatHeader: React.FC<{
   topicKind: "home" | "extra";
   sessionTitle?: string;
 }> = ({ sessionId, topicKind, sessionTitle }) => {
-  const { workspaces, harnesses, setMainView, toggleRightPanel, rightCollapsed, pushToast } = useWorkbench();
+  const workbench = useWorkbench();
+  const { workspaces, harnesses = [], setMainView, toggleRightPanel, rightCollapsed, pushToast } = workbench;
+  const models = workbench.models ?? [];
+  const contextConnections = workbench.agentModelConnections ?? [];
+  const [liveConnections, setLiveConnections] = useState<PublicAgentModelConnection[] | null>(null);
+  const connections = liveConnections ?? contextConnections;
   const [profile, setProfile] = useState<AssistantProfile | null>(null);
   const [topic, setTopic] = useState<AssistantTopic | null>(null);
   const [authOpen, setAuthOpen] = useState(false);
@@ -67,7 +74,7 @@ export const AssistantChatHeader: React.FC<{
   const [draftAuthIds, setDraftAuthIds] = useState<string[]>([]);
   const [draftPermCap, setDraftPermCap] = useState<AssistantPermissionCap>("standard");
   const [targetHarnessId, setTargetHarnessId] = useState("creaone-native");
-  const [targetModelId, setTargetModelId] = useState("");
+  const [targetModelValue, setTargetModelValue] = useState("");
   const [engineScope, setEngineScope] = useState<"topic" | "default">("topic");
   const [saving, setSaving] = useState(false);
   const refreshTimerRef = useRef<number | null>(null);
@@ -125,12 +132,56 @@ export const AssistantChatHeader: React.FC<{
     };
   }, [loadHeader]);
 
-  const currentEngineSpec = topic?.overrideEngine ?? (profile ? {
-    harnessId: profile.defaultHarnessId,
-    modelId: profile.defaultModelId,
-  } : null);
+  const defaultEngineSpec: AssistantEngineSpec | null = profile
+    ? {
+        harnessId: profile.defaultHarnessId,
+        providerId: profile.defaultProviderId,
+        modelId: profile.defaultModelId,
+        modelSource: profile.defaultModelSource,
+      }
+    : null;
   const queuedEngineSpec = topic?.queuedEngine ?? null;
+  const nextEngineSpec = topic?.nextEngine ?? queuedEngineSpec ?? topic?.overrideEngine ?? defaultEngineSpec;
+  const runningEngineSpec = topic?.runningEngine ?? null;
+  const lastExecutedEngineSpec = topic?.lastExecutedEngine ?? null;
   const hasTopicOverride = Boolean(topic?.overrideEngine || topic?.queuedEngine);
+  const formatSpec = (spec: AssistantEngineSpec | null | undefined) =>
+    formatAssistantEngineDisplay(spec, { harnesses, models, connections });
+  const headerPrimaryLabel = runningEngineSpec
+    ? `运行中：${formatSpec(runningEngineSpec)}`
+    : queuedEngineSpec
+      ? `当前：${formatSpec(lastExecutedEngineSpec ?? topic?.overrideEngine ?? defaultEngineSpec)}`
+      : lastExecutedEngineSpec && !isSameAssistantEngineSpec(lastExecutedEngineSpec, nextEngineSpec)
+        ? `上次运行：${formatSpec(lastExecutedEngineSpec)}`
+        : `当前：${formatSpec(nextEngineSpec)}`;
+  const headerSecondaryLabel = runningEngineSpec
+    ? (nextEngineSpec && !isSameAssistantEngineSpec(runningEngineSpec, nextEngineSpec)
+        ? `下一轮：${formatSpec(nextEngineSpec)}`
+        : null)
+    : queuedEngineSpec
+      ? `待生效：${formatSpec(queuedEngineSpec)}`
+      : lastExecutedEngineSpec && !isSameAssistantEngineSpec(lastExecutedEngineSpec, nextEngineSpec)
+        ? `下一轮：${formatSpec(nextEngineSpec)}`
+        : null;
+
+  const modelChoices = useMemo(
+    () => buildAssistantModelChoices({ harnessId: targetHarnessId, harnesses, models, connections }),
+    [targetHarnessId, harnesses, models, connections],
+  );
+  const groupedModelChoices = useMemo(() => {
+    const groups: Array<{ group: string; items: typeof modelChoices }> = [];
+    const map = new Map<string, typeof modelChoices>();
+    for (const item of modelChoices) {
+      let bucket = map.get(item.group);
+      if (!bucket) {
+        bucket = [];
+        map.set(item.group, bucket);
+        groups.push({ group: item.group, items: bucket });
+      }
+      bucket.push(item);
+    }
+    return groups;
+  }, [modelChoices]);
 
   const openAuthPopover = () => {
     if (profile) {
@@ -142,12 +193,29 @@ export const AssistantChatHeader: React.FC<{
   };
 
   const openEnginePopover = () => {
-    const base = queuedEngineSpec ?? currentEngineSpec;
-    setTargetHarnessId(base?.harnessId ?? "creaone-native");
-    setTargetModelId(base?.modelId ?? "");
+    const base = nextEngineSpec ?? defaultEngineSpec;
+    const nextHarness = base?.harnessId ?? "creaone-native";
+    const initialChoices = buildAssistantModelChoices({ harnessId: nextHarness, harnesses, models, connections });
+    const matched = findAssistantEngineChoice(initialChoices, base);
+    setTargetHarnessId(nextHarness);
+    setTargetModelValue(matched?.value ?? initialChoices[0]?.value ?? "");
     setEngineScope("topic");
     setAuthOpen(false);
-    setEngineOpen((prev) => !prev);
+    setEngineOpen((prev) => {
+      const opening = !prev;
+      if (opening && typeof apiClient.listAgentModelConnections === "function") {
+        void apiClient.listAgentModelConnections().then((latest) => {
+          if (mountedRef.current && Array.isArray(latest)) setLiveConnections(latest);
+        }).catch(() => {});
+      }
+      return opening;
+    });
+  };
+
+  const handleHarnessChange = (nextHarnessId: string) => {
+    setTargetHarnessId(nextHarnessId);
+    const nextChoices = buildAssistantModelChoices({ harnessId: nextHarnessId, harnesses, models, connections });
+    setTargetModelValue(nextChoices[0]?.value ?? "");
   };
 
   const handleSaveAuth = async () => {
@@ -173,14 +241,16 @@ export const AssistantChatHeader: React.FC<{
 
   const handleSwitchEngine = async () => {
     if (!profile || saving) return;
+    const chosen = modelChoices.find((item) => item.value === targetModelValue) ?? modelChoices[0];
+    const spec: AssistantEngineSpec = chosen?.spec ?? {
+      harnessId: targetHarnessId,
+      providerId: "",
+      modelId: "",
+      modelSource: "default",
+    };
     setSaving(true);
     try {
-      await apiClient.switchAssistantEngine(sessionId, engineScope, {
-        harnessId: targetHarnessId,
-        providerId: "",
-        modelId: targetModelId.trim(),
-        modelSource: targetHarnessId === "creaone-native" ? "default" : "native",
-      });
+      await apiClient.switchAssistantEngine(sessionId, engineScope, spec);
       if (!mountedRef.current) return;
       setEngineOpen(false);
       pushToast(engineScope === "default" ? "已更新助手默认底座" : "已排队待生效底座，将在下一轮切换");
@@ -301,9 +371,9 @@ export const AssistantChatHeader: React.FC<{
               onClick={openEnginePopover}
             >
               <Cpu size={13} aria-hidden="true" />
-              <span className="pa-engine-current">当前：{formatEngineLabel(currentEngineSpec)}</span>
-              {queuedEngineSpec && (
-                <span className="pa-engine-queued">待生效：{formatEngineLabel(queuedEngineSpec)}</span>
+              <span className="pa-engine-current">{headerPrimaryLabel}</span>
+              {headerSecondaryLabel && (
+                <span className="pa-engine-queued">{headerSecondaryLabel}</span>
               )}
             </button>
             {engineOpen && (
@@ -316,19 +386,27 @@ export const AssistantChatHeader: React.FC<{
                 </div>
                 <label className="pa-field">
                   <span>引擎</span>
-                  <select value={targetHarnessId} onChange={(e) => setTargetHarnessId(e.target.value)}>
+                  <select aria-label="选择引擎" value={targetHarnessId} onChange={(e) => handleHarnessChange(e.target.value)}>
                     {harnessOptions.map((opt) => (
                       <option key={opt.id} value={opt.id}>{opt.label}</option>
                     ))}
                   </select>
                 </label>
                 <label className="pa-field">
-                  <span>模型（可选）</span>
-                  <input
-                    value={targetModelId}
-                    onChange={(e) => setTargetModelId(e.target.value)}
-                    placeholder="留空沿用引擎默认"
-                  />
+                  <span>模型与供应商</span>
+                  <select
+                    aria-label="选择模型"
+                    value={targetModelValue}
+                    onChange={(e) => setTargetModelValue(e.target.value)}
+                  >
+                    {groupedModelChoices.map((group) => (
+                      <optgroup key={group.group} label={group.group}>
+                        {group.items.map((item) => (
+                          <option key={item.value} value={item.value}>{item.label}</option>
+                        ))}
+                      </optgroup>
+                    ))}
+                  </select>
                 </label>
                 <label className="pa-field">
                   <span>生效范围</span>

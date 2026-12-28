@@ -229,6 +229,26 @@ export interface AssistantProfile {
   updatedAt: string;
 }
 
+/** 个人助手当前运行中轮次的真实执行快照（只读计算字段）。 */
+export interface AssistantRunningEngine extends AssistantEngineSpec {
+  turnId: string;
+}
+
+/** 根据助手配置与话题覆盖/待生效队列，计算下一轮将实际执行的权威底座。 */
+export function resolveAssistantAuthoritativeEngine(
+  profile: Pick<AssistantProfile, 'defaultHarnessId' | 'defaultProviderId' | 'defaultModelId' | 'defaultModelSource'>,
+  topic: Pick<AssistantTopic, 'overrideEngine' | 'queuedEngine'> | null,
+): AssistantEngineSpec {
+  if (topic?.queuedEngine) return topic.queuedEngine;
+  if (topic?.overrideEngine) return topic.overrideEngine;
+  return {
+    harnessId: profile.defaultHarnessId || 'creaone-native',
+    providerId: profile.defaultProviderId || '',
+    modelId: profile.defaultModelId || '',
+    modelSource: profile.defaultModelSource || 'default',
+  };
+}
+
 /** 个人助手话题实体（关联 sessions）。 */
 export interface AssistantTopic {
   sessionId: string;
@@ -237,6 +257,12 @@ export interface AssistantTopic {
   workspaceId: string | null;
   overrideEngine: AssistantEngineSpec | null;
   queuedEngine: AssistantEngineSpec | null;
+  /** 当前运行中轮次的真实执行快照；空闲时为 null。 */
+  runningEngine?: AssistantRunningEngine | null;
+  /** 最近一次真实已启动轮次的底座；从未执行过为 null。 */
+  lastExecutedEngine?: AssistantEngineSpec | null;
+  /** 下一轮将实际执行的权威底座（queuedEngine ?? overrideEngine ?? defaultEngine）。 */
+  nextEngine?: AssistantEngineSpec;
   createdAt: string;
   updatedAt: string;
 }

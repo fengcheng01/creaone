@@ -1493,3 +1493,221 @@ test('A08 完整链路：工具创建草案 → 原话题内确认 → 独立项
   );
   assert.ok(feedback.some(e => String(e.payload_json).includes('Beta 项目交付已完成')));
 });
+
+test('P1 单一权威底座路由：带旧 composer 参数的 A → B → 恢复默认、运行中旧轮快照保持、排队/stopAndSend、多话题隔离与普通项目独立', { timeout: 60_000 }, async t => {
+  const { createKeychain } = await import('../electron/keychain.ts');
+  const { startRuntime } = await import('../src/runtime/server.ts');
+  const { startFakeModel } = await import('./fixtures/fake-model.mjs');
+
+  const hits = [];
+  let holdFirstA = false;
+  let releaseFirstA;
+  let firstAEnteredResolve;
+  const firstAEntered = new Promise(resolve => { firstAEnteredResolve = resolve; });
+
+  const fakeA = await startFakeModel({
+    respond: async ({ body, write }) => {
+      hits.push({ target: 'A', model: body?.model ?? '' });
+      if (holdFirstA) {
+        holdFirstA = false;
+        firstAEnteredResolve();
+        await new Promise(resolve => { releaseFirstA = resolve; });
+      }
+      write({ content: 'reply-from-A' }, 'stop');
+      return true;
+    },
+  });
+  const fakeB = await startFakeModel({
+    respond: async ({ body, write }) => {
+      hits.push({ target: 'B', model: body?.model ?? '' });
+      write({ content: 'reply-from-B' }, 'stop');
+      return true;
+    },
+  });
+
+  const home = makeTempDir();
+  const wsRoot = makeTempDir();
+  let runtime;
+  t.after(async () => {
+    releaseFirstA?.();
+    await runtime?.close();
+    await fakeA.close();
+    await fakeB.close();
+    rmSync(home, { recursive: true, force: true });
+    rmSync(wsRoot, { recursive: true, force: true });
+  });
+
+  runtime = await startRuntime({ host: createKeychain(), home });
+  const raw = async (path, method = 'GET', body) => {
+    const res = await fetch(runtime.config.baseUrl + path, {
+      method,
+      headers: { Authorization: `Bearer ${runtime.config.token}`, 'Content-Type': 'application/json' },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(15_000),
+    });
+    return res.json();
+  };
+  const api = async (path, method = 'GET', body) => {
+    const result = await raw(path, method, body);
+    assert.equal(result.code, 0, result.message);
+    return result.data;
+  };
+  const waitFor = async (predicate, label, timeoutMs = 15_000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (await predicate()) return;
+      await new Promise(resolve => setTimeout(resolve, 40));
+    }
+    assert.fail(`等待超时：${label}`);
+  };
+
+  // 注册两个真实内置供应商：Provider A（默认）与 Provider B（fake-model 固定校验 smoke-secret）。
+  const providerA = await api('/models', 'POST', {
+    apiType: 'openai-compatible', baseUrl: fakeA.baseUrl, apiKey: 'smoke-secret',
+    name: '供应商A', models: ['model-a'], isDefault: true,
+  });
+  const providerB = await api('/models', 'POST', {
+    apiType: 'openai-compatible', baseUrl: fakeB.baseUrl, apiKey: 'smoke-secret',
+    name: '供应商B', models: ['model-b'], isDefault: false,
+  });
+  const ws = await api('/workspaces', 'POST', { name: '普通项目', kind: 'coding', rootPath: wsRoot });
+
+  // 默认底座留空（跟随系统默认 Provider A / model-a），检验恢复默认时不会残留旧 sessions 表的 B。
+  await api('/assistant/profile', 'PATCH', {
+    defaultHarnessId: 'creaone-native',
+    defaultProviderId: '',
+    defaultModelId: '',
+    defaultModelSource: 'default',
+  });
+
+  const initialTopics = await api('/assistant/topics');
+  const homeTopicId = initialTopics.find(item => item.topicKind === 'home').sessionId;
+  const topic2 = await api('/assistant/topics', 'POST', { title: '独立话题2' });
+
+  // 1. 禁止旧 /sessions/:id/harness 绕过单一权威路由。
+  const bypassRes = await raw(`/sessions/${homeTopicId}/harness`, 'POST', {
+    harnessId: 'creaone-native', providerId: providerB.id, modelId: 'model-b',
+  });
+  assert.equal(bypassRes.code, 40001, '助手话题必须拒绝旧 /sessions/:id/harness 绕过');
+
+  // 2. 禁止无效自由文本模型名与空厂商共享连接。
+  const badFreeText = await raw(`/assistant/topics/${homeTopicId}/engine`, 'POST', {
+    scope: 'topic',
+    engine: { harnessId: 'creaone-native', providerId: '', modelId: '不存在的自由文本模型', modelSource: 'native' },
+  });
+  assert.equal(badFreeText.code, 40001, '内置无效自由文本模型必须被拒绝');
+  const badEmptyProvider = await raw(`/assistant/topics/${homeTopicId}/engine`, 'POST', {
+    scope: 'topic',
+    engine: { harnessId: 'claude-code', providerId: '', modelId: 'model-b', modelSource: 'creaone' },
+  });
+  assert.equal(badEmptyProvider.code, 40001, '外部 creaone 来源缺少 providerId 必须被拒绝');
+
+  // 3. 初始轮次 A：刻意在 POST /messages 携带旧 composer 参数（指向 Provider B），实际必须命中 A。
+  holdFirstA = true;
+  const sentA = await api(`/sessions/${homeTopicId}/messages`, 'POST', {
+    content: '第一轮走默认 A',
+    harnessId: 'creaone-native',
+    providerId: providerB.id,
+    modelId: 'model-b',
+    modelSource: 'native',
+  });
+  await firstAEntered;
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].target, 'A');
+  assert.equal(hits[0].model, 'model-a');
+
+  // 4. 在旧轮 A 运行中切换本话题到 B：runningEngine 必须保持 A，nextEngine/queuedEngine 必须是 B。
+  const switchedB = await api(`/assistant/topics/${homeTopicId}/engine`, 'POST', {
+    scope: 'topic',
+    engine: { harnessId: 'creaone-native', providerId: providerB.id, modelId: 'model-b', modelSource: 'native' },
+  });
+  assert.equal(switchedB.topic.runningEngine?.turnId, sentA.turnId);
+  assert.equal(switchedB.topic.runningEngine?.providerId, providerA.id);
+  assert.equal(switchedB.topic.runningEngine?.modelId, 'model-a');
+  assert.equal(switchedB.topic.queuedEngine?.providerId, providerB.id);
+  assert.equal(switchedB.topic.nextEngine?.modelId, 'model-b');
+
+  // 5. 运行中排队一条刻意携带旧参数 A 的消息；放行旧轮 A 后，出队必须按 B 执行！
+  await api(`/sessions/${homeTopicId}/queue`, 'POST', {
+    content: '排队消息带旧参数 A，应按 B 执行',
+    harnessId: 'creaone-native',
+    providerId: providerA.id,
+    modelId: 'model-a',
+    modelSource: 'native',
+  });
+  releaseFirstA();
+  await waitFor(() => hits.length >= 2, '排队消息出队执行到 B');
+  assert.equal(hits[1].target, 'B');
+  assert.equal(hits[1].model, 'model-b');
+
+  const afterBTopics = await api('/assistant/topics');
+  const homeAfterB = afterBTopics.find(item => item.sessionId === homeTopicId);
+  assert.equal(homeAfterB.queuedEngine, null, '排队底座提交后应推进并清空 queuedEngine');
+  assert.equal(homeAfterB.overrideEngine?.providerId, providerB.id);
+  assert.equal(homeAfterB.lastExecutedEngine?.providerId, providerB.id);
+
+  // 6. 话题隔离：话题 2 发送（带干扰参数 B）仍应按全局默认 A 执行。
+  await api(`/sessions/${topic2.sessionId}/messages`, 'POST', {
+    content: '话题2应保持默认 A',
+    harnessId: 'creaone-native',
+    providerId: providerB.id,
+    modelId: 'model-b',
+  });
+  await waitFor(() => hits.length >= 3, '话题2 执行完成');
+  assert.equal(hits[2].target, 'A');
+  assert.equal(hits[2].model, 'model-a');
+
+  // 7. 恢复默认：主话题清除覆盖后，即使 sessions 表残留上次 B，发消息带旧参数 B 也必须回到系统默认 A。
+  const cleared = await api(`/assistant/topics/${homeTopicId}/engine`, 'DELETE');
+  assert.equal(cleared.overrideEngine, null);
+  assert.equal(cleared.queuedEngine, null);
+  assert.equal(cleared.lastExecutedEngine?.providerId, providerB.id);
+  assert.equal(cleared.nextEngine?.harnessId, 'creaone-native');
+  assert.equal(cleared.nextEngine?.modelId, '');
+
+  await waitFor(async () => {
+    const t = (await api('/assistant/topics')).find(item => item.sessionId === homeTopicId);
+    return t && t.runningEngine === null;
+  }, '等待主话题空闲');
+  holdFirstA = true;
+  const resumedA = await api(`/sessions/${homeTopicId}/messages`, 'POST', {
+    content: '恢复默认后发消息带旧参数 B',
+    harnessId: 'creaone-native',
+    providerId: providerB.id,
+    modelId: 'model-b',
+  });
+  await waitFor(() => hits.length >= 4, '恢复默认后执行到 A');
+  assert.equal(hits[3].target, 'A');
+  assert.equal(hits[3].model, 'model-a');
+
+  // 7b. stopAndSend：运行中携带旧参数 B 提交停止当前轮并发送，仍必须走权威默认 A。
+  const qBeforeStop = await api(`/sessions/${homeTopicId}/queue`);
+  const op = await api(`/sessions/${homeTopicId}/turn-input`, 'POST', {
+    requestId: 'req-pa-stop-and-send',
+    expectedTurnId: resumedA.turnId,
+    expectedQueueRevision: qBeforeStop.revision,
+    input: {
+      content: 'stopAndSend 带旧参数 B，应按权威默认 A 执行',
+      harnessId: 'creaone-native',
+      providerId: providerB.id,
+      modelId: 'model-b',
+    },
+  });
+  assert.ok(op);
+  releaseFirstA?.();
+  await waitFor(() => hits.length >= 5, 'stopAndSend 启动新轮');
+  assert.equal(hits[4].target, 'A');
+  assert.equal(hits[4].model, 'model-a');
+
+  // 8. 验证普通项目会话发送行为完全不变：显式指定 Provider B 仍命中 B。
+  const normalSession = await api('/sessions', 'POST', { workspaceId: ws.id, title: '普通项目会话' });
+  await api(`/sessions/${normalSession.id}/messages`, 'POST', {
+    content: '普通项目显式选 B',
+    harnessId: 'creaone-native',
+    providerId: providerB.id,
+    modelId: 'model-b',
+  });
+  await waitFor(() => hits.length >= 6, '普通项目会话执行到 B');
+  assert.equal(hits[5].target, 'B');
+  assert.equal(hits[5].model, 'model-b');
+});

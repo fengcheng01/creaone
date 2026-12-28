@@ -957,7 +957,14 @@ export class AgentLoop {
     };
     try {
       finishSetup = diagnostics.begin('setupMs', turnStartedAt);
-      const started = { ...scope, scene: session.scene, modelId: selection.id, harnessId: NATIVE_HARNESS };
+      const started = {
+        ...scope,
+        scene: session.scene,
+        modelId: selection.id,
+        harnessId: NATIVE_HARNESS,
+        providerId: selection.provider.id,
+        modelSource: 'native' as const,
+      };
       const startedEventId = this.appendEvent(sessionId, 'system', 'turn_started', started);
       this.publish('turn_started', started, undefined, startedEventId);
       const handoffPrefix = options.beforeTurn ? await options.beforeTurn() : options.handoffPrefix;

@@ -698,6 +698,9 @@ export async function startRuntime({
     // 新轮开始后引导与停止并发送的能力随之变化，只通知界面重新查询。
     if (type === 'turn_started' && 'sessionId' in data) {
       turnInput.capabilitiesChanged(data.sessionId, 'turnId' in data ? data.turnId : undefined);
+      personalAssistant?.notifyTopicRuntimeChanged(data.sessionId);
+    } else if ((type === 'turn_completed' || type === 'turn_error') && 'sessionId' in data) {
+      personalAssistant?.notifyTopicRuntimeChanged(data.sessionId);
     }
   };
   const taskUsage = new TaskUsageTracker({ store, writer, publish: publishAll });
@@ -848,6 +851,7 @@ export async function startRuntime({
     externalSessionContinuity: externalSessions,
     onCapabilitiesChanged: (id, turnId) => turnInput.capabilitiesChanged(id, turnId),
     onSettled: id => advanceSession(id),
+    onAssistantTopicEnginePromoted: sessionId => personalAssistant?.notifyTopicRuntimeChanged(sessionId),
     // 停止后台 Worker 前先登记停止意图：落定后不发完成通知。主 Agent 仍在运行时，队列由它的
     // “轮次已中止”事件暂停；只有主 Agent 已结束、没有这个事件时才在这里先暂停队列，落定后不自动推进。
     onBackgroundStop: (id, masterRunning, turnId) => {
@@ -960,6 +964,50 @@ export async function startRuntime({
     memoryUpkeepIntervalMs,
     signal: shutdown.signal,
     broadcast: payload => streams.broadcastGlobal('assistant_updated', payload),
+    getRunningEngine: sessionId => agent.activeTurnEngine(sessionId),
+    validateEngineSpec: spec => {
+      const harnessId = spec.harnessId.trim();
+      if (!registry.has(harnessId)) {
+        throw new ApiError(40001, `所选引擎不存在：${harnessId}`);
+      }
+      if (harnessId === NATIVE_HARNESS) {
+        const providerId = spec.providerId.trim();
+        const modelId = spec.modelId.trim();
+        if (!providerId && !modelId) {
+          return { harnessId: NATIVE_HARNESS, providerId: '', modelId: '', modelSource: 'default' };
+        }
+        const selected = models.select(providerId || undefined, modelId || undefined);
+        return {
+          harnessId: NATIVE_HARNESS,
+          providerId: selected.provider.id,
+          modelId: selected.id,
+          modelSource: 'native',
+        };
+      }
+      if (spec.modelSource === 'default') {
+        return { harnessId, providerId: '', modelId: '', modelSource: 'default' };
+      }
+      if (spec.modelSource === 'creaone') {
+        const providerId = spec.providerId.trim();
+        const modelId = spec.modelId.trim();
+        if (!providerId || !modelId) {
+          throw new ApiError(40001, '请选择已配置的 CreaOne 共享模型连接与具体模型');
+        }
+        if (!sharedModels.canUse(harnessId, providerId, modelId)) {
+          throw new ApiError(40001, '所选 CreaOne 共享模型连接不可用或与该引擎不兼容');
+        }
+        return { harnessId, providerId, modelId, modelSource: 'creaone' };
+      }
+      const modelId = spec.modelId.trim();
+      if (!modelId) {
+        throw new ApiError(40001, '请选择具体的引擎原生模型，或改为跟随引擎默认');
+      }
+      const probedModels = registry.cachedInfo?.(harnessId)?.models ?? [];
+      if (probedModels.length > 0 && !probedModels.some(item => item.id === modelId)) {
+        throw new ApiError(40001, `模型「${modelId}」不在引擎「${harnessId}」的可用清单中`);
+      }
+      return { harnessId, providerId: '', modelId, modelSource: 'native' };
+    },
     onOutboxCreated: () => {
       projectControl?.wakePending();
     },

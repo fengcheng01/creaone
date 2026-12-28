@@ -2370,10 +2370,11 @@ export const ChatStage: React.FC = () => {
       source,
       (id) => attachmentImageUrls[id]
     );
+    const isAssistantTopic = Boolean(activeSession?.assistantTopicKind);
     const retryOverride = {
-      ...(source.harnessId ? { harnessId: source.harnessId } : {}),
-      ...(source.modelId ? { modelId: source.modelId } : {}),
-      ...(source.providerId ? { providerId: source.providerId } : {}),
+      ...(!isAssistantTopic && source.harnessId ? { harnessId: source.harnessId } : {}),
+      ...(!isAssistantTopic && source.modelId ? { modelId: source.modelId } : {}),
+      ...(!isAssistantTopic && source.providerId ? { providerId: source.providerId } : {}),
       ...(source.reasoningLevel ? { reasoning: source.reasoningLevel } : {}),
       ...(source.scene ? { scene: source.scene } : {}),
     };
@@ -2443,7 +2444,11 @@ export const ChatStage: React.FC = () => {
   const empty = !loadingSessionData && !timelineItems.length && !orphanTasks.length && !orphanApprovals.length && !isStreaming;
   const welcome = empty && !orchestrateBarOpen && !preflightBlocker && !hasAttachments && !hasReplyQuotes
     && !replyTarget;
-  const needsModel = runtimeStatus === "online" && activeHarness === "creaone-native" && !selectedModelMeta;
+  const needsModel =
+    !activeSession?.assistantTopicKind &&
+    runtimeStatus === "online" &&
+    activeHarness === "creaone-native" &&
+    !selectedModelMeta;
   const handleSubmit = () => {
     if (runtimeStatus !== "online" || sessionInteractionBlocked || composerDraftOnly) return;
     if (composerBudget.sendBlocked) {
@@ -3991,7 +3996,8 @@ export const ChatStage: React.FC = () => {
                 )}
               </div>
 
-              {/* 触点 2：「引擎 · 模型」合一触发器（点击弹出左引擎 / 右模型双栏联动浮层） */}
+              {/* 触点 2：「引擎 · 模型」合一触发器（个人助手话题由顶栏单一权威入口控制，普通会话保持原选择器） */}
+              {!activeSession?.assistantTopicKind && (
               <div className="composer-model-wrap" ref={modelPopoverWrapRef}>
                 <button
                   type="button"
@@ -4542,6 +4548,7 @@ export const ChatStage: React.FC = () => {
                   </div>
                 )}
               </div>
+              )}
 
               {/* 触点 2.5：Computer Use 单行紧凑状态标签（复用工具栏恒定高度，点击展开不占空间的 Portal 详情浮层） */}
               {desktopPillModel.visible && (

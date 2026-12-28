@@ -118,6 +118,11 @@ type TopicRow = {
   overrideModelId: string | null;
   overrideModelSource: string | null;
   queuedHarnessJson: string | null;
+  sessionHarnessId: string | null;
+  sessionProviderId: string | null;
+  sessionModelId: string | null;
+  sessionModelSource: string | null;
+  hasExecutedTurn: number;
   createdAt: string;
   updatedAt: string;
 };
@@ -226,6 +231,15 @@ function mapTopic(row: TopicRow): AssistantTopic {
           ? row.overrideModelSource : 'default'),
       }
     : null;
+  const lastExecutedEngine: AssistantEngineSpec | null = row.hasExecutedTurn && row.sessionHarnessId
+    ? {
+        harnessId: row.sessionHarnessId,
+        providerId: row.sessionProviderId ?? '',
+        modelId: row.sessionModelId ?? '',
+        modelSource: (row.sessionModelSource === 'native' || row.sessionModelSource === 'creaone'
+          ? row.sessionModelSource : 'default'),
+      }
+    : null;
   return {
     sessionId: row.sessionId,
     topicKind: row.topicKind,
@@ -233,6 +247,8 @@ function mapTopic(row: TopicRow): AssistantTopic {
     workspaceId: row.workspaceId,
     overrideEngine,
     queuedEngine: safeJson<AssistantEngineSpec | null>(row.queuedHarnessJson, null),
+    runningEngine: null,
+    lastExecutedEngine,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -329,6 +345,9 @@ const TOPIC_SELECT = `SELECT
   t.override_harness_id AS overrideHarnessId, t.override_provider_id AS overrideProviderId,
   t.override_model_id AS overrideModelId, t.override_model_source AS overrideModelSource,
   t.queued_harness_json AS queuedHarnessJson,
+  s.active_harness AS sessionHarnessId, s.active_provider AS sessionProviderId,
+  s.active_model AS sessionModelId, s.active_model_source AS sessionModelSource,
+  EXISTS(SELECT 1 FROM events e WHERE e.session_id = t.session_id AND e.type = 'turn_started') AS hasExecutedTurn,
   t.created_at AS createdAt, t.updated_at AS updatedAt
   FROM assistant_topics t JOIN sessions s ON s.id = t.session_id`;
 

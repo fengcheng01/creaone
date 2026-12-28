@@ -3927,7 +3927,13 @@ export interface StreamEvents {
     scene?: Scene;
   };
   turn_instruction: Turn & { id: string; content: string };
-  turn_started: Turn & { scene: Scene; modelId: string; harnessId: HarnessId };
+  turn_started: Turn & {
+    scene: Scene;
+    modelId: string;
+    harnessId: HarnessId;
+    providerId?: string;
+    modelSource?: z.infer<typeof sessionModelSourceSchema>;
+  };
   harness_switched: HarnessSwitchedPayload;
   harness_handoff_result: HarnessHandoffResultPayload;
   harness_resume_fallback: Turn & { harnessId: HarnessId; reason?: HandoffFallbackReason; message?: string };

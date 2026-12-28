@@ -2,25 +2,27 @@ import { randomUUID } from 'node:crypto';
 import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { ApiError } from '../shared/errors.ts';
-import type {
-  AssistantActionDraft,
-  AssistantDraftConfirm,
-  AssistantDraftConfirmResult,
-  AssistantDraftCreate,
-  AssistantEngineSpec,
-  AssistantMemory,
-  AssistantMemoryCreate,
-  AssistantMemoryPatch,
-  AssistantProfile,
-  AssistantProfilePatch,
-  AssistantProjectTaskCreate,
-  AssistantTopic,
-  AssistantUpdatedPayload,
-  AssistantUsageSummary,
-  AssistantWatch,
-  AssistantWatchCreate,
-  AssistantWatchPatch,
-  AssistantWatchTriggerResult,
+import {
+  resolveAssistantAuthoritativeEngine,
+  type AssistantActionDraft,
+  type AssistantDraftConfirm,
+  type AssistantDraftConfirmResult,
+  type AssistantDraftCreate,
+  type AssistantEngineSpec,
+  type AssistantMemory,
+  type AssistantMemoryCreate,
+  type AssistantMemoryPatch,
+  type AssistantProfile,
+  type AssistantProfilePatch,
+  type AssistantProjectTaskCreate,
+  type AssistantRunningEngine,
+  type AssistantTopic,
+  type AssistantUpdatedPayload,
+  type AssistantUsageSummary,
+  type AssistantWatch,
+  type AssistantWatchCreate,
+  type AssistantWatchPatch,
+  type AssistantWatchTriggerResult,
 } from '../shared/personal-assistant.ts';
 import { nextScheduleDue } from '../shared/project-control.ts';
 import type { Store } from '../storage/db.ts';
@@ -88,6 +90,10 @@ export interface PersonalAssistantServiceOptions {
     watch: AssistantWatch,
     ctx: { now: Date; scheduledFor: string; workspaceRootPath: string | null },
   ) => Promise<WatchProbeOutcome>;
+  /** 校验并规范化助手底座配置（禁止无效自由文本模型与空厂商共享连接）。 */
+  validateEngineSpec?: (spec: AssistantEngineSpec) => AssistantEngineSpec;
+  /** 读取指定助手话题当前正在执行轮次的真实底座快照。 */
+  getRunningEngine?: (sessionId: string) => AssistantRunningEngine | null;
 }
 
 /** 校验目标路径严格位于指定根目录内部（禁止逃逸）。 */
@@ -285,6 +291,8 @@ export class PersonalAssistantService {
   private readonly onWorkspaceRevoked?: PersonalAssistantServiceOptions['onWorkspaceRevoked'];
   private readonly probeRunner?: PersonalAssistantServiceOptions['probeRunner'];
   private readonly fullTurnRunner?: PersonalAssistantServiceOptions['fullTurnRunner'];
+  private readonly validateEngineSpec?: PersonalAssistantServiceOptions['validateEngineSpec'];
+  private readonly getRunningEngine?: PersonalAssistantServiceOptions['getRunningEngine'];
   /** 记录当前活跃的完整轮次守望检查会话，以便 task_usage 准确计为 kind='watch'。 */
   private readonly watchCheckSessions = new Set<string>();
   private timer?: ReturnType<typeof setTimeout>;
@@ -303,6 +311,24 @@ export class PersonalAssistantService {
     this.onWorkspaceRevoked = options.onWorkspaceRevoked;
     this.probeRunner = options.probeRunner;
     this.fullTurnRunner = options.fullTurnRunner;
+    this.validateEngineSpec = options.validateEngineSpec;
+    this.getRunningEngine = options.getRunningEngine;
+  }
+
+  /** 为话题补齐真实运行中快照与下一轮权威底座。 */
+  private enrichTopic(topic: AssistantTopic, profile?: AssistantProfile): AssistantTopic {
+    const p = profile ?? this.repository.getProfile();
+    return {
+      ...topic,
+      runningEngine: this.getRunningEngine?.(topic.sessionId) ?? null,
+      nextEngine: resolveAssistantAuthoritativeEngine(p, topic),
+    };
+  }
+
+  /** 运行态或队列底座变化时，仅对助手话题广播轻量更新通知。 */
+  notifyTopicRuntimeChanged(sessionId: string): void {
+    if (!this.repository.getTopic(sessionId)) return;
+    this.emit({ entity: 'topic', action: 'updated', id: sessionId, topicId: sessionId });
   }
 
   /** 注册正在执行完整轮次守望检查的隔离会话 ID。 */
@@ -371,7 +397,31 @@ export class PersonalAssistantService {
   }
 
   updateProfile(patch: AssistantProfilePatch): AssistantProfile {
-    const result = this.repository.updateProfile(patch, this.now(), this.memoryUpkeepIntervalMs);
+    let nextPatch = patch;
+    if (
+      this.validateEngineSpec &&
+      (patch.defaultHarnessId !== undefined ||
+        patch.defaultProviderId !== undefined ||
+        patch.defaultModelId !== undefined ||
+        patch.defaultModelSource !== undefined)
+    ) {
+      const current = this.repository.getProfile();
+      const candidate: AssistantEngineSpec = {
+        harnessId: patch.defaultHarnessId ?? current.defaultHarnessId,
+        providerId: patch.defaultProviderId ?? current.defaultProviderId,
+        modelId: patch.defaultModelId ?? current.defaultModelId,
+        modelSource: patch.defaultModelSource ?? current.defaultModelSource,
+      };
+      const normalized = this.validateEngineSpec(candidate);
+      nextPatch = {
+        ...patch,
+        defaultHarnessId: normalized.harnessId,
+        defaultProviderId: normalized.providerId,
+        defaultModelId: normalized.modelId,
+        defaultModelSource: normalized.modelSource,
+      };
+    }
+    const result = this.repository.updateProfile(nextPatch, this.now(), this.memoryUpkeepIntervalMs);
     if (result.revokedWorkspaceIds.length > 0 || result.permissionDowngraded) {
       const invalidated = this.repository.invalidateRevokedWorkspaceAccess(
         result.revokedWorkspaceIds,
@@ -542,19 +592,21 @@ export class PersonalAssistantService {
   }
 
   ensureHomeTopic(): AssistantTopic {
-    return this.repository.ensureHomeTopic();
+    return this.enrichTopic(this.repository.ensureHomeTopic());
   }
 
   listTopics(): AssistantTopic[] {
-    return this.repository.listTopics();
+    const profile = this.repository.getProfile();
+    return this.repository.listTopics().map((topic) => this.enrichTopic(topic, profile));
   }
 
   getTopic(sessionId: string): AssistantTopic | null {
-    return this.repository.getTopic(sessionId);
+    const topic = this.repository.getTopic(sessionId);
+    return topic ? this.enrichTopic(topic) : null;
   }
 
   createTopic(title?: string, workspaceId?: string | null): AssistantTopic {
-    const topic = this.repository.createTopic(title, workspaceId);
+    const topic = this.enrichTopic(this.repository.createTopic(title, workspaceId));
     this.emit({
       entity: 'topic',
       action: 'created',
@@ -570,22 +622,24 @@ export class PersonalAssistantService {
     topic?: AssistantTopic;
     profile?: AssistantProfile;
   } {
+    const normalized = this.validateEngineSpec ? this.validateEngineSpec(engine) : engine;
     if (scope === 'default') {
       const profile = this.updateProfile({
-        defaultHarnessId: engine.harnessId,
-        defaultProviderId: engine.providerId,
-        defaultModelId: engine.modelId,
-        defaultModelSource: engine.modelSource,
+        defaultHarnessId: normalized.harnessId,
+        defaultProviderId: normalized.providerId,
+        defaultModelId: normalized.modelId,
+        defaultModelSource: normalized.modelSource,
       });
-      return { profile, topic: this.repository.getTopic(sessionId) ?? undefined };
+      const topic = this.repository.getTopic(sessionId);
+      return { profile, topic: topic ? this.enrichTopic(topic, profile) : undefined };
     }
-    const topic = this.repository.queueTopicEngine(sessionId, engine);
+    const topic = this.enrichTopic(this.repository.queueTopicEngine(sessionId, normalized));
     this.emit({ entity: 'topic', action: 'updated', id: topic.sessionId, topicId: topic.sessionId });
     return { topic };
   }
 
   clearTopicEngine(sessionId: string): AssistantTopic {
-    const topic = this.repository.clearTopicEngine(sessionId);
+    const topic = this.enrichTopic(this.repository.clearTopicEngine(sessionId));
     this.emit({ entity: 'topic', action: 'updated', id: topic.sessionId, topicId: topic.sessionId });
     return topic;
   }

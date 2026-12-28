@@ -22,6 +22,7 @@ import {
   mergeConfirmedWorkspaceOrder,
   workspaceRollbackOrder
 } from "../utils/workspaceReorder";
+import { sanitizeOutgoingEngineFields } from "../utils/assistantRouting";
 /**
  * CreaOne 工作台全局状态管理（React Context + Actions）
  * 负责协调本地 Runtime 连接、工作空间/会话切换、SSE 实时流归并、审批交互、快照回滚与设置同步
@@ -4950,6 +4951,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         restoreTextIfNeeded();
         return null;
       }
+      const isAssistantTopic = Boolean(
+        sessionsRef.current.find((s) => s.id === targetSessionId)?.assistantTopicKind ??
+        (activeSession?.id === targetSessionId ? activeSession?.assistantTopicKind : undefined)
+      );
       const modelParsed = parseModelKey(selectedModelKey);
       const currentHarness = activeHarness;
       const effectiveModelSource = currentHarness === "creaone-native" ? undefined : selectedHarnessModelSource;
@@ -4959,7 +4964,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           : effectiveModelSource === "default" ? undefined : selectedHarnessModelId || undefined;
       const effectiveProviderId =
         currentHarness === "creaone-native" ? modelParsed?.providerId : selectedHarnessProviderId || undefined;
-      const input: Input<"guidance"> = {
+      const input: Input<"guidance"> = sanitizeOutgoingEngineFields(isAssistantTopic, {
         turnId: targetTurnId,
         content,
         scene: activeScene,
@@ -4972,7 +4977,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         // 断线重试复用同一标识，运行时按真实进度更新记录；引擎不支持时直接拒绝，不静默排到下一轮。
         requestId: requestIdFor("guide", `${targetSessionId}\n${targetTurnId}\n${content}`),
         fallback: "reject"
-      };
+      });
       try {
         const result = await apiClient.sendGuidance(targetSessionId, input);
         confirmRequest("guide");
@@ -5063,6 +5068,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         restoreTextIfNeeded();
         return false;
       }
+      const isAssistantTopic = Boolean(
+        sessionsRef.current.find((s) => s.id === targetSessionId)?.assistantTopicKind ??
+        (activeSession?.id === targetSessionId ? activeSession?.assistantTopicKind : undefined)
+      );
       const modelParsed = parseModelKey(selectedModelKey);
       const currentHarness = activeHarness;
       const effectiveModelSource = currentHarness === "creaone-native" ? undefined : selectedHarnessModelSource;
@@ -5083,7 +5092,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           requestId,
           expectedTurnId: targetTurnId,
           expectedQueueRevision,
-          input: {
+          input: sanitizeOutgoingEngineFields(isAssistantTopic, {
             content,
             scene: activeScene,
             permissionMode: activePermissionMode,
@@ -5092,7 +5101,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             ...(effectiveProviderId ? { providerId: effectiveProviderId } : {}),
             ...(effectiveModelSource ? { modelSource: effectiveModelSource } : {}),
             ...(effectiveModelId ? { modelId: effectiveModelId } : {})
-          }
+          })
         }).catch(async (error: unknown) => {
           // 连接失败只说明没有收到响应：按标识核对，已登记就当作受理，避免再次提交造成重复。
           if (!(error instanceof ApiError) || error.status !== 0) throw error;
@@ -5255,10 +5264,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return false;
       }
 
+      const initialIsAssistantTopic = Boolean(
+        (activeSessionId ? sessionsRef.current.find((s) => s.id === activeSessionId)?.assistantTopicKind : undefined) ??
+        (activeSession?.id === activeSessionId ? activeSession?.assistantTopicKind : undefined)
+      );
       const currentHarness = activeSessionId
         ? activeHarness
         : resolvePendingDraftHarness();
-      if (currentHarness !== "creaone-native") {
+      if (!initialIsAssistantTopic && currentHarness !== "creaone-native") {
         let effectiveConnections = agentModelConnections;
         let effectiveConnectionsLoaded = agentModelConnectionsLoaded;
         if (selectedHarnessModelSource === "creaone") {
@@ -5373,7 +5386,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         restoreTextIfNeeded(effectiveDraftKey);
         return false;
       }
-      if (currentHarness !== "creaone-native") {
+      const isAssistantTopic = Boolean(
+        sessionsRef.current.find((s) => s.id === targetSessionId)?.assistantTopicKind ??
+        (activeSession?.id === targetSessionId ? activeSession?.assistantTopicKind : undefined)
+      );
+      if (!isAssistantTopic && currentHarness !== "creaone-native") {
         // 指纹未变时后端直接复用缓存；配置刚变化时在发送前完成一次轻量核对。
         await syncHarnessList();
       }
@@ -5435,7 +5452,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       try {
         const override = isolated ? options?.retryOverride : undefined;
-        const input = {
+        const input = sanitizeOutgoingEngineFields(isAssistantTopic, {
           content,
           scene: override?.scene ?? activeScene,
           permissionMode: activePermissionMode,
@@ -5449,7 +5466,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           attachments: attachmentInputs.length > 0 ? attachmentInputs : undefined,
           collaborationMode: options?.collaborationMode ?? resolveSessionCollaborationMode(targetSessionId),
           ...(options?.replyTo ? { replyToMessageId: options.replyTo.messageId } : {})
-        };
+        });
         const res = options?.queue ? null : await apiClient.sendMessage(targetSessionId, input);
         if (options?.queue) applyQueue(await apiClient.enqueue(targetSessionId, input));
         // 已受理或已排队：按需工具组只对这一次草稿发送生效，独立发送不清空草稿配置。
@@ -5495,8 +5512,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 role: "assistant",
                 turnId: res.turnId,
                 content: "",
-                modelId: effectiveModelId,
-                harnessId: currentHarness,
+                ...(isAssistantTopic ? {} : { modelId: effectiveModelId, harnessId: currentHarness }),
                 scene: activeScene,
                 toolCalls: [],
                 approvals: [],
@@ -8308,6 +8324,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     exportWorkflowMarkdown,
 
     models,
+    agentModelConnections,
     discoveredContextWindows,
     modelContextWindows,
     modelContextWindowsLoaded,

@@ -23,6 +23,7 @@ import { useWorkbench } from "../stores/workbench";
 import { createLiveOpenHandler } from "../utils/projectControlLive";
 import type {
   AssistantActionDraft,
+  AssistantEngineSpec,
   AssistantMemory,
   AssistantMemoryKind,
   AssistantPermissionCap,
@@ -31,10 +32,14 @@ import type {
   AssistantUsageSummary,
   AssistantWatch,
 } from "../types/contract";
+import {
+  buildAssistantModelChoices,
+  findAssistantEngineChoice,
+  formatAssistantEngineDisplay,
+  isSameAssistantEngineSpec,
+} from "../utils/assistantRouting";
 
 type AssistantTab = "topics" | "memory" | "watches" | "drafts";
-
-const engineLabel = (harnessId: string) => (harnessId === "creaone-native" ? "内置" : harnessId);
 
 /** 个人助手设置弹窗（包含权限上限、已授权项目、每日预算与主动频率上限）。 */
 function AssistantSettingsDialog({
@@ -48,7 +53,11 @@ function AssistantSettingsDialog({
   onClose: () => void;
   onSaved: (next: AssistantProfile) => void;
 }) {
-  const { pushToast } = useWorkbench();
+  const workbench = useWorkbench();
+  const { pushToast } = workbench;
+  const harnesses = workbench.harnesses ?? [];
+  const models = workbench.models ?? [];
+  const connections = workbench.agentModelConnections ?? [];
   const projectWorkspaces = useMemo(
     () => workspaces.filter((w) => w.kind !== "personal"),
     [workspaces],
@@ -58,7 +67,50 @@ function AssistantSettingsDialog({
   const [permissionCap, setPermissionCap] = useState<AssistantPermissionCap>(profile.permissionCap);
   const [authorizedIds, setAuthorizedIds] = useState<string[]>(profile.authorizedWorkspaceIds);
   const [defaultHarnessId, setDefaultHarnessId] = useState(profile.defaultHarnessId);
-  const [defaultModelId, setDefaultModelId] = useState(profile.defaultModelId);
+  const initialDefaultSpec: AssistantEngineSpec = {
+    harnessId: profile.defaultHarnessId,
+    providerId: profile.defaultProviderId,
+    modelId: profile.defaultModelId,
+    modelSource: profile.defaultModelSource,
+  };
+  const initialChoices = buildAssistantModelChoices({
+    harnessId: profile.defaultHarnessId,
+    harnesses,
+    models,
+    connections,
+  });
+  const [defaultModelValue, setDefaultModelValue] = useState(
+    findAssistantEngineChoice(initialChoices, initialDefaultSpec)?.value ?? initialChoices[0]?.value ?? "",
+  );
+  const modelChoices = useMemo(
+    () => buildAssistantModelChoices({ harnessId: defaultHarnessId, harnesses, models, connections }),
+    [defaultHarnessId, harnesses, models, connections],
+  );
+  const groupedModelChoices = useMemo(() => {
+    const groups: Array<{ group: string; items: typeof modelChoices }> = [];
+    const map = new Map<string, typeof modelChoices>();
+    for (const item of modelChoices) {
+      let bucket = map.get(item.group);
+      if (!bucket) {
+        bucket = [];
+        map.set(item.group, bucket);
+        groups.push({ group: item.group, items: bucket });
+      }
+      bucket.push(item);
+    }
+    return groups;
+  }, [modelChoices]);
+  const harnessOptions = useMemo(() => {
+    if (harnesses.length > 0) {
+      return harnesses.map((h) => ({ id: h.id, label: h.id === "creaone-native" ? "CreaOne 内置（推荐）" : (h.name || h.id) }));
+    }
+    return [
+      { id: "creaone-native", label: "CreaOne 内置（推荐）" },
+      { id: "claude-code", label: "Claude Code" },
+      { id: "codex", label: "Codex" },
+      { id: "pi", label: "Pi" },
+    ];
+  }, [harnesses]);
   const [dailyTokenBudget, setDailyTokenBudget] = useState(String(profile.dailyTokenBudget ?? ""));
   const [dailyCallBudget, setDailyCallBudget] = useState(String(profile.dailyCallBudget ?? ""));
   const [dailyDurationMin, setDailyDurationMin] = useState(
@@ -86,14 +138,23 @@ function AssistantSettingsDialog({
     }
     setSaving(true);
     try {
+      const chosen = modelChoices.find((item) => item.value === defaultModelValue) ?? modelChoices[0];
+      const chosenSpec: AssistantEngineSpec = chosen?.spec ?? {
+        harnessId: defaultHarnessId.trim() || "creaone-native",
+        providerId: "",
+        modelId: "",
+        modelSource: "default",
+      };
       const updated = await apiClient.updateAssistantProfile({
         expectedRevision: profile.revision,
         name: name.trim(),
         stylePrompt: stylePrompt.trim(),
         permissionCap,
         authorizedWorkspaceIds: authorizedIds,
-        defaultHarnessId: defaultHarnessId.trim() || "creaone-native",
-        defaultModelId: defaultModelId.trim(),
+        defaultHarnessId: chosenSpec.harnessId,
+        defaultProviderId: chosenSpec.providerId,
+        defaultModelId: chosenSpec.modelId,
+        defaultModelSource: chosenSpec.modelSource,
         dailyTokenBudget: dailyTokenBudget.trim() ? Number(dailyTokenBudget) : null,
         dailyCallBudget: dailyCallBudget.trim() ? Number(dailyCallBudget) : null,
         dailyDurationMsBudget: dailyDurationMin.trim() ? Number(dailyDurationMin) * 60_000 : null,
@@ -131,16 +192,31 @@ function AssistantSettingsDialog({
             </label>
             <label>
               <span>默认引擎</span>
-              <select value={defaultHarnessId} onChange={(e) => setDefaultHarnessId(e.target.value)}>
-                <option value="creaone-native">CreaOne 内置（推荐）</option>
-                <option value="claude-code">Claude Code</option>
-                <option value="codex">Codex</option>
-                <option value="pi">Pi</option>
+              <select
+                value={defaultHarnessId}
+                onChange={(e) => {
+                  const nextHarness = e.target.value;
+                  setDefaultHarnessId(nextHarness);
+                  const nextChoices = buildAssistantModelChoices({ harnessId: nextHarness, harnesses, models, connections });
+                  setDefaultModelValue(nextChoices[0]?.value ?? "");
+                }}
+              >
+                {harnessOptions.map((opt) => (
+                  <option key={opt.id} value={opt.id}>{opt.label}</option>
+                ))}
               </select>
             </label>
             <label>
-              <span>默认模型</span>
-              <input value={defaultModelId} onChange={(e) => setDefaultModelId(e.target.value)} placeholder="留空沿用引擎默认" />
+              <span>默认模型与供应商</span>
+              <select value={defaultModelValue} onChange={(e) => setDefaultModelValue(e.target.value)}>
+                {groupedModelChoices.map((group) => (
+                  <optgroup key={group.group} label={group.group}>
+                    {group.items.map((item) => (
+                      <option key={item.value} value={item.value}>{item.label}</option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
             </label>
             <label>
               <span>权限上限</span>
@@ -228,7 +304,13 @@ function AssistantSettingsDialog({
 
 /** 个人助手单页主组件。 */
 export function PersonalAssistantPage() {
-  const { workspaces, selectSession, setMainView, pushToast } = useWorkbench();
+  const workbench = useWorkbench();
+  const { workspaces, selectSession, setMainView, pushToast } = workbench;
+  const harnesses = workbench.harnesses ?? [];
+  const models = workbench.models ?? [];
+  const connections = workbench.agentModelConnections ?? [];
+  const formatSpec = (spec: AssistantEngineSpec | null | undefined) =>
+    formatAssistantEngineDisplay(spec, { harnesses, models, connections });
   const [profile, setProfile] = useState<AssistantProfile | null>(null);
   const [usage, setUsage] = useState<AssistantUsageSummary | null>(null);
   const [topics, setTopics] = useState<AssistantTopic[]>([]);
@@ -400,7 +482,7 @@ export function PersonalAssistantPage() {
           <h2>{profile?.name ?? "小一"}</h2>
           <p>
             单一权威记忆、多话题独立底座、免打扰分级执行与条件守望。
-            {profile ? ` 当前默认底座：${profile.defaultModelId || engineLabel(profile.defaultHarnessId)} · ${engineLabel(profile.defaultHarnessId)}` : ""}
+            {profile ? ` 当前默认底座：${formatSpec({ harnessId: profile.defaultHarnessId, providerId: profile.defaultProviderId, modelId: profile.defaultModelId, modelSource: profile.defaultModelSource })}` : ""}
           </p>
         </div>
         <div className="pc-head-actions">
@@ -462,18 +544,40 @@ export function PersonalAssistantPage() {
             </div>
             <div className="pc-list">
               {topics.map((topic) => {
-                const curEngine = topic.overrideEngine
-                  ? `${topic.overrideEngine.modelId || engineLabel(topic.overrideEngine.harnessId)} · ${engineLabel(topic.overrideEngine.harnessId)}（覆盖）`
-                  : `${profile?.defaultModelId || engineLabel(profile?.defaultHarnessId ?? "creaone-native")} · ${engineLabel(profile?.defaultHarnessId ?? "creaone-native")}（默认）`;
+                const defaultSpec: AssistantEngineSpec | null = profile
+                  ? {
+                      harnessId: profile.defaultHarnessId,
+                      providerId: profile.defaultProviderId,
+                      modelId: profile.defaultModelId,
+                      modelSource: profile.defaultModelSource,
+                    }
+                  : null;
+                const nextSpec = topic.nextEngine ?? topic.queuedEngine ?? topic.overrideEngine ?? defaultSpec;
+                const runningSpec = topic.runningEngine ?? null;
+                const lastSpec = topic.lastExecutedEngine ?? null;
+                const primaryText = runningSpec
+                  ? `运行中：${formatSpec(runningSpec)}`
+                  : topic.queuedEngine
+                    ? `当前：${formatSpec(lastSpec ?? topic.overrideEngine ?? defaultSpec)}`
+                    : lastSpec && !isSameAssistantEngineSpec(lastSpec, nextSpec)
+                      ? `上次运行：${formatSpec(lastSpec)}`
+                      : `下一轮：${formatSpec(nextSpec)}`;
+                const secondaryText = runningSpec
+                  ? (nextSpec && !isSameAssistantEngineSpec(runningSpec, nextSpec) ? `下一轮：${formatSpec(nextSpec)}` : null)
+                  : topic.queuedEngine
+                    ? `待生效：${formatSpec(topic.queuedEngine)}`
+                    : lastSpec && !isSameAssistantEngineSpec(lastSpec, nextSpec)
+                      ? `下一轮：${formatSpec(nextSpec)}`
+                      : null;
                 return (
                   <div key={topic.sessionId} className="pc-list-row" style={{ display: "flex", alignItems: "center", gap: 12, padding: "10px 0", borderBottom: "1px solid var(--border, #e5e8e6)" }}>
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <strong>{topic.title}{topic.topicKind === "home" ? "（主对话）" : ""}</strong>
                       <div style={{ fontSize: "var(--ui-font-sm)", opacity: 0.75 }}>
-                        当前执行底座：{curEngine}
-                        {topic.queuedEngine && (
+                        {primaryText}
+                        {secondaryText && (
                           <span style={{ marginLeft: 8, color: "var(--accent, #276c5a)" }}>
-                            待生效底座：{topic.queuedEngine.modelId || engineLabel(topic.queuedEngine.harnessId)} · {engineLabel(topic.queuedEngine.harnessId)}
+                            {secondaryText}
                           </span>
                         )}
                       </div>
