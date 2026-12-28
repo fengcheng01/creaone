@@ -33,6 +33,11 @@ import {
   type SessionFileLookupDetailed,
 } from '../storage/session-file-lookup.ts';
 import { imageInfo } from './attachments.ts';
+import {
+  buildHtmlVisualPreview,
+  emptyHtmlPreviewSummary,
+  HTML_PREVIEW_MAX_BYTES,
+} from './html-preview.ts';
 import { deliverableFileRevision, deliverableVideoMime } from '../../common/deliverable.ts';
 
 export interface DeliverableLookupJobs {
@@ -219,6 +224,12 @@ export interface ResolvedDeliverable {
   referencePath?: string;
   externalGrantId?: string;
   externalReadOnly?: boolean;
+  /** 仅后端内部使用：当前产物所属授权根目录（不透传给前端） */
+  rootPath?: string;
+  /** 仅后端内部使用：当前产物所属授权根目录类别（不透传给前端） */
+  rootKind?: 'workspace' | 'exports' | 'worktree';
+  /** 仅后端内部使用：受保护的应用数据目录（不透传给前端） */
+  protectedHome?: string;
 }
 
 type EntryStat = NonNullable<ReturnType<typeof fileInfo>>;
@@ -377,13 +388,16 @@ function findEntryInRoots(
   return selectRootMatches(search.matches, search.denied);
 }
 
-function resolvedDeliverable(match: RootMatch): ResolvedDeliverable {
+function resolvedDeliverable(match: RootMatch, protectedHome?: string): ResolvedDeliverable {
   const referencePath = relative(match.root.root, match.target).replaceAll('\\', '/');
   return {
     target: match.target,
     stat: match.stat,
     kind: match.kind,
     referencePath: referencePath || '.',
+    rootPath: match.root.root,
+    rootKind: match.root.kind,
+    ...(protectedHome ? { protectedHome } : {}),
   };
 }
 
@@ -445,7 +459,7 @@ function resolveExplicitPath(
     sessionId,
     prepared.effectiveInput,
   );
-  if (direct.status === 'found') return resolvedDeliverable(direct.match);
+  if (direct.status === 'found') return resolvedDeliverable(direct.match, home);
   if (direct.status === 'ambiguous') throwAmbiguous(direct.candidates);
   if (direct.status === 'denied') throwBoundaryDenied(prepared.effectiveInput, home);
   if (outsideSessionRoots(prepared.roots, prepared.effectiveInput)) {
@@ -488,7 +502,7 @@ function resolveBoundMessageFile(
   }
 
   const selected = selectRootMatches([...matches.values()]);
-  if (selected.status === 'found') return resolvedDeliverable(selected.match);
+  if (selected.status === 'found') return resolvedDeliverable(selected.match, home);
   if (selected.status === 'ambiguous') throwAmbiguous(selected.candidates);
   if (deniedInput) throwBoundaryDenied(deniedInput, home);
   if (context.paths.length > 0) {
@@ -536,7 +550,7 @@ function resolveBeforeCatalog(
   );
   const selected = selectRootMatches(direct.matches, direct.denied);
   if (selected.status === 'found' && selected.match.root.contextTurn) {
-    return { status: 'resolved', deliverable: resolvedDeliverable(selected.match) };
+    return { status: 'resolved', deliverable: resolvedDeliverable(selected.match, home) };
   }
   if (selected.status === 'ambiguous') throwAmbiguous(selected.candidates);
   return {
@@ -593,7 +607,7 @@ function resolveFromCatalog(
   }
 
   const selected = selectRootMatches([...matches.values()]);
-  if (selected.status === 'found') return resolvedDeliverable(selected.match);
+  if (selected.status === 'found') return resolvedDeliverable(selected.match, home);
   if (selected.status === 'ambiguous') throwAmbiguous(selected.candidates);
   if (deniedInput) throwBoundaryDenied(deniedInput, home);
   throw new DeliverableError(40401, '未能确定唯一文件位置，请从产物列表选择完整路径', {
@@ -704,6 +718,7 @@ export async function inspectDeliverable(
   const image = /^\.(png|jpe?g|webp|gif)$/iu.test(ext);
   const pdf = ext === '.pdf';
   const office = ext === '.xlsx' || ext === '.docx' || ext === '.csv';
+  const html = /^\.html?$/iu.test(ext);
   const video = deliverableVideoMime(target);
   const maxSize = image ? imageLimit : (pdf ? 12 : ext === '.csv' ? 1 : 8) * 1024 * 1024;
   if (!stat.size) return { ...info, notice: '这是一个空文件。' };
@@ -715,14 +730,20 @@ export async function inspectDeliverable(
   if (image || pdf || office) {
     if (stat.size > maxSize) return { ...info, notice: '文件超过 ' + maxSize / 1048576 + ' MiB 的预览上限，可使用其他应用打开。' };
   } else if (!textType.test(ext)) return info;
+  const htmlTooLarge = html && stat.size > HTML_PREVIEW_MAX_BYTES;
+  const readLength = image || office || pdf
+    ? stat.size
+    : html && !htmlTooLarge
+      ? stat.size
+      : Math.min(stat.size, textLimit);
   const handle = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const current = await handle.stat();
     if (!current.isFile() || current.nlink !== 1 || current.dev !== stat.dev || current.ino !== stat.ino || current.size !== stat.size) {
       throw new ApiError(40901, '文件已变动，请重新打开');
     }
-    const buffer = Buffer.allocUnsafeSlow(image || office || pdf ? stat.size : Math.min(stat.size, textLimit));
-    const { bytesRead } = await handle.read(buffer);
+    const buffer = Buffer.allocUnsafeSlow(readLength);
+    const { bytesRead } = await handle.read(buffer, 0, readLength, 0);
     if (bytesRead !== buffer.length) return info;
     if (pdf) {
       if (buffer.toString('latin1', 0, 5) === '%PDF-') info.pdf = new Uint8Array(buffer.buffer);
@@ -736,6 +757,49 @@ export async function inspectDeliverable(
           info.image = `data:${meta.mime};base64,${buffer.toString('base64')}`;
         }
       } catch { /* 损坏或无法识别的图片只显示文件信息。 */ }
+    } else if (html) {
+      const truncated = stat.size > textLimit;
+      const sourceSlice = buffer.subarray(0, Math.min(bytesRead, textLimit));
+      if (!sourceSlice.includes(0)) {
+        try {
+          info.text = new TextDecoder('utf-8', { fatal: true }).decode(sourceSlice, { stream: truncated });
+          info.truncated = truncated;
+        } catch { /* 非 UTF-8 源码片段不展示乱码。 */ }
+      }
+      if (htmlTooLarge) {
+        info.htmlPreview = {
+          status: 'too_large',
+          maxBytes: HTML_PREVIEW_MAX_BYTES,
+          reason: '文件超过 2 MiB 静态视觉预览上限，可查看前 64 KiB 源码或使用其他应用打开。',
+          summary: emptyHtmlPreviewSummary(),
+        };
+      } else if (buffer.includes(0)) {
+        info.htmlPreview = {
+          status: 'invalid',
+          reason: '无法按 UTF-8 解码此 HTML 文件，可使用其他应用打开。',
+          summary: emptyHtmlPreviewSummary(),
+        };
+      } else {
+        let fullHtml: string | undefined;
+        try {
+          fullHtml = new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+        } catch {
+          info.htmlPreview = {
+            status: 'invalid',
+            reason: '无法按 UTF-8 解码此 HTML 文件，可使用其他应用打开。',
+            summary: emptyHtmlPreviewSummary(),
+          };
+        }
+        if (fullHtml !== undefined) {
+          info.htmlPreview = await buildHtmlVisualPreview(fullHtml, {
+            filePath: target,
+            rootPath: resolved.rootPath,
+            rootKind: resolved.rootKind,
+            protectedHome: resolved.protectedHome,
+            externalReadOnly: Boolean(resolved.externalReadOnly),
+          });
+        }
+      }
     } else if (!buffer.includes(0)) {
       const truncated = stat.size > bytesRead;
       try {

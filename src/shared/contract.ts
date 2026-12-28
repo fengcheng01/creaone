@@ -4326,6 +4326,48 @@ export type DeliverableErrorReason =
 
 export type DeliverableKind = 'file' | 'directory';
 
+/** HTML 静态视觉预览的资源内联与安全拦截摘要 */
+export interface HtmlPreviewResourceSummary {
+  /** 已安全内联的本地相对样式表数量 */
+  inlinedStylesheets: number;
+  /** 已安全内联的本地相对图片/字体数量 */
+  inlinedAssets: number;
+  /** 已拦截的 <script> 标签数量 */
+  blockedScripts: number;
+  /** 已剥离的内联 on* 事件属性数量 */
+  strippedEventHandlers: number;
+  /** 已拦截的危险嵌入式标签数量（iframe/object/embed/base/meta refresh 等） */
+  blockedEmbeds: number;
+  /** 是否包含依赖脚本绘制的 canvas 元素 */
+  hasCanvas: boolean;
+  /** 是否疑似纯脚本驱动空壳（无有效静态内容但包含脚本） */
+  scriptOnlyShell: boolean;
+  /** 被拦截的外部网络资源样本（去重，上限 16 条） */
+  blockedExternal: string[];
+  /** 被拦截的未授权/越界/外部单文件相邻本地资源样本（去重，上限 16 条） */
+  blockedUnauthorized: string[];
+  /** 缺失或不可读的本地相对资源样本（去重，上限 16 条） */
+  missingLocal: string[];
+  /** 超过大小/数量/总预算限制而未内联的资源样本（去重，上限 16 条） */
+  skippedByLimit: string[];
+  /** 是否触发总内联预算上限 */
+  budgetExceeded: boolean;
+}
+
+/** HTML 静态视觉预览构建结果 */
+export interface HtmlVisualPreview {
+  status: 'ready' | 'too_large' | 'invalid';
+  /** 仅 status === 'ready' 时提供：已注入强制预览 CSP 并完成资源内联与净化的 srcdoc */
+  srcdoc?: string;
+  /** 静态推断的设计参考画布宽度（像素，默认 1280，范围 360..1920） */
+  designWidth?: number;
+  /** 无法预览时的中文明确提示 */
+  reason?: string;
+  /** 超限上限字节数 */
+  maxBytes?: number;
+  summary: HtmlPreviewResourceSummary;
+}
+
 export interface DeliverableInfo {
   name: string;
   path: string;
@@ -4346,6 +4388,8 @@ export interface DeliverableInfo {
   pdf?: Uint8Array;
   /** 可交给应用内播放器直接播放的视频 MIME 类型。 */
   video?: string;
+  /** HTML 静态视觉预览结果（仅 .html / .htm 产物返回）。 */
+  htmlPreview?: HtmlVisualPreview;
   table?: { sheets: string[]; sheet: string; columns: string[]; rows: string[][]; totalRows: number };
   notice?: string;
 }

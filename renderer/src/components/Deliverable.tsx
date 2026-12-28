@@ -720,7 +720,7 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
     {info?.notice && <div role="status">{info.notice}
       <button type="button" onClick={() => { setSheet(undefined); setRetry(n => n + 1); }}><RefreshCw size={13} />重试</button>
     </div>}
-    {info && (info.text !== undefined || info.table || info.pdf) &&
+    {info && (info.text !== undefined || info.table || info.pdf || info.htmlPreview) &&
       <PreviewBoundary><React.Suspense fallback={<small>正在准备预览…</small>}>
         <FilePreview
           info={info}
@@ -728,6 +728,7 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
           path={info.referencePath ?? file.path}
           location={file.location}
           onQuote={quoteToComposer}
+          onOpenExternal={() => run(file, "openWith", info.externalGrantId)}
         />
       </React.Suspense></PreviewBoundary>}
     </>}

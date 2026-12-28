@@ -179,12 +179,14 @@ export default function FilePreview({
   path,
   location,
   onQuote,
+  onOpenExternal,
 }: {
   info: DeliverableInfo;
   setSheet(sheet: string): void;
   path: string;
   location?: CodeLocation;
   onQuote(selection: CodeQuoteSelection): void;
+  onOpenExternal?: () => void;
 }) {
   const [raw, setRaw] = useState(false);
   const { text = "", name, table, truncated, pdf } = info;
@@ -207,7 +209,7 @@ export default function FilePreview({
     <div className="word-text">{text || "未提取到正文"}</div>
   </>;
   if (/\.html?$/iu.test(name)) {
-    return <StaticHtmlPreview key={path} info={info} located={Boolean(location)}>
+    return <StaticHtmlPreview key={path} info={info} located={Boolean(location)} onOpenExternal={onOpenExternal}>
       <CodePreview text={text} language="html" path={path} location={location} truncated={Boolean(truncated)} onQuote={onQuote} />
     </StaticHtmlPreview>;
   }

@@ -367,6 +367,15 @@ async function createWorkbenchWindow() {
     target.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     target.webContents.on('will-navigate', event => event.preventDefault());
     target.webContents.on('will-redirect', event => event.preventDefault());
+    target.webContents.on('will-frame-navigate', details => {
+      if (details.isMainFrame) {
+        details.preventDefault();
+        return;
+      }
+      if (details.url !== 'about:srcdoc' && details.url !== 'about:blank') {
+        details.preventDefault();
+      }
+    });
     target.webContents.session.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
     target.webContents.on('did-start-loading', () => {
       if (window === target) workbenchLoaded = false;
