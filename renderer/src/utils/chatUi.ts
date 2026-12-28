@@ -247,6 +247,21 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
   }
 }
 
+/** Electron 优先走受信任的宿主剪贴板；浏览器环境复用原有降级方案。 */
+export async function copyTextWithHost(
+  text: string,
+  host: { copyText?: (value: string) => Promise<boolean> } | undefined =
+    typeof window === "undefined" ? undefined : window.creaoneHost,
+  fallback: (value: string) => Promise<boolean> = copyTextToClipboard
+): Promise<boolean> {
+  try {
+    if (host?.copyText) return (await host.copyText(text)) === true;
+    return (await fallback(text)) === true;
+  } catch {
+    return false;
+  }
+}
+
 /** SSE 临时消息未必有时间戳。保持会话事件顺序，只用时间决定编排卡片插入的位置。 */
 export function timelineTimestamps(entries: readonly Pick<ChatEntry, "createdAt">[]): number[] {
   let previous = 0;

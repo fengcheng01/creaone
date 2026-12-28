@@ -18,6 +18,7 @@ import {
   type HarnessDraftState
 } from "../../utils/harness";
 import { formatContextWindowTag } from "../../utils/telemetry";
+import { copyTextWithHost } from "../../utils/chatUi";
 import { useWorkbench } from "../../stores/workbench";
 import { AgentModelSharing, useAgentModelSharingState } from "./AgentModelSharing";
 
@@ -148,6 +149,7 @@ export const HarnessesTab: React.FC = () => {
   // Agent 引擎版本更新探测结果（id -> 更新信息）与进行中状态
   const [harnessUpdates, setHarnessUpdates] = useState<Record<string, HarnessUpgradeInfo>>({});
   const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [failedCopyCommand, setFailedCopyCommand] = useState<string | null>(null);
   const [selectedHarnessId, setSelectedHarnessId] = useState<HarnessId | null>(activeHarness ?? null);
   const [detailSection, setDetailSection] = useState<HarnessDetailSection>("model");
   const [harnessQuery, setHarnessQuery] = useState("");
@@ -448,12 +450,10 @@ export const HarnessesTab: React.FC = () => {
 
   /** 复制引擎升级命令到剪贴板（失败时以提示形式展示命令） */
   const handleCopyUpgrade = async (command: string) => {
-    try {
-      await navigator.clipboard.writeText(command);
-      pushToast("已复制升级命令");
-    } catch {
-      pushToast(`升级命令：${command}`, "info");
-    }
+    const copied = await copyTextWithHost(command);
+    setFailedCopyCommand(copied ? null : command);
+    if (copied) pushToast("已复制升级命令");
+    else pushToast("复制失败，请手动复制升级命令", "error");
   };
 
   /** 检查所有外部引擎的版本更新（联网核对最新版本，仅提示不自动安装） */
@@ -918,6 +918,16 @@ export const HarnessesTab: React.FC = () => {
                   )}
                 </div>
               </header>
+
+              {failedCopyCommand && failedCopyCommand === selectedUpdate?.upgradeCommand && (
+                <div className="harness-reason-banner" role="status">
+                  <label>复制失败，请手动复制
+                    <input type="text" readOnly value={failedCopyCommand} aria-label="升级命令"
+                      style={{ width: "100%", marginTop: 4, userSelect: "text" }}
+                      onFocus={event => event.currentTarget.select()} />
+                  </label>
+                </div>
+              )}
 
               {selectedHarness.reason && (
                 <div className={`harness-reason-banner ${selectedStatus.tone}`}>
