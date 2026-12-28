@@ -8,6 +8,7 @@ import { normalizeExplicitReasoningLevels } from '../../shared/reasoning-capabil
 import { ApiError, providerFailure, rpcDeliveryUnknown } from '../../shared/errors.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { PausableTimeout } from '../pausable-timeout.ts';
+import { nonNegativeInt } from '../usage-normalize.ts';
 import { JsonRpcStdio } from './jsonrpc-stdio.ts';
 import { nativeConfigRevision, nativeConfigRevisionAsync, nativeConfiguredDefaultModel } from './native-config.ts';
 import { engineConfigFile, hasCredentialsAsync, modelOptions, probeCli, resolveHarnessExecutable } from './registry.ts';
@@ -34,6 +35,7 @@ type ActiveTurn = {
   items: Map<string, Item>;
   textItems: Set<string>;
   usage?: HarnessUsage;
+  usageSequence?: number;
   lastTotal?: number;
   pauseTimeout: () => void;
   resumeTimeout: () => void;
@@ -613,15 +615,68 @@ class CodexConnection {
           typeof last.outputTokens === 'number' && last.outputTokens >= 0 &&
           last.inputTokens + last.outputTokens > 0) {
           turn.lastTotal = total;
+          const seq = (turn.usageSequence ?? 0) + 1;
+          turn.usageSequence = seq;
+          const stepInput = Math.trunc(last.inputTokens);
+          const stepOutput = Math.trunc(last.outputTokens);
+          const rawCacheRead =
+            nonNegativeInt(last.cachedInputTokens) ??
+            nonNegativeInt(last.cached_input_tokens) ??
+            nonNegativeInt(last.cacheReadInputTokens);
+          const rawCacheCreation =
+            nonNegativeInt(last.cacheCreationInputTokens) ??
+            nonNegativeInt(last.cache_creation_input_tokens);
+          const stepCacheCreationReported = rawCacheCreation !== undefined;
+          // 缓存读取与缓存创建独立判定：仅上报缓存创建不能把读取记为 0。
+          const stepCacheReported = rawCacheRead !== undefined;
+          const stepCacheRead = rawCacheRead !== undefined
+            ? Math.min(rawCacheRead, stepInput)
+            : undefined;
+          const stepCacheCreation = rawCacheCreation !== undefined
+            ? Math.min(rawCacheCreation, Math.max(0, stepInput - (stepCacheRead ?? 0)))
+            : undefined;
+          const stepContextTokens = typeof last.totalTokens === 'number' && last.totalTokens > 0
+            ? last.totalTokens
+            : stepInput + stepOutput;
+          const contextWindow = typeof usage.modelContextWindow === 'number' ? usage.modelContextWindow : undefined;
+          const prevCached = turn.usage?.cachedInputTokens;
+          const prevCreation = turn.usage?.cacheCreationInputTokens;
+          const nextCached = stepCacheReported
+            ? (prevCached ?? 0) + (stepCacheRead ?? 0)
+            : prevCached;
+          const nextCreation = stepCacheCreationReported
+            ? (prevCreation ?? 0) + (stepCacheCreation ?? 0)
+            : prevCreation;
+          const anyCacheReported = Boolean(turn.usage?.cacheReported || stepCacheReported);
+          const anyCreationReported = Boolean(turn.usage?.cacheCreationReported || stepCacheCreationReported);
           turn.usage = {
-            inputTokens: (turn.usage?.inputTokens ?? 0) + last.inputTokens,
-            outputTokens: (turn.usage?.outputTokens ?? 0) + last.outputTokens,
-            cachedInputTokens: typeof last.cachedInputTokens === 'number'
-              ? (turn.usage?.cachedInputTokens ?? 0) + last.cachedInputTokens : undefined,
-            contextTokens: typeof last.totalTokens === 'number' && last.totalTokens > 0 ? last.totalTokens : last.inputTokens + last.outputTokens,
-            contextWindow: typeof usage.modelContextWindow === 'number' ? usage.modelContextWindow : undefined,
+            inputTokens: (turn.usage?.inputTokens ?? 0) + stepInput,
+            outputTokens: (turn.usage?.outputTokens ?? 0) + stepOutput,
+            ...(anyCacheReported && nextCached !== undefined ? { cachedInputTokens: nextCached, cacheReported: true } : {}),
+            ...(anyCreationReported && nextCreation !== undefined
+              ? { cacheCreationInputTokens: nextCreation, cacheCreationReported: true }
+              : {}),
+            contextTokens: stepContextTokens,
+            contextWindow,
           };
-          callbacks.usage?.(turn.usage);
+          callbacks.usage?.({
+            ...turn.usage,
+            requestUsage: {
+              requestId: `codex:${turn.remoteId || 'turn'}:${seq}`,
+              source: 'codex',
+              inputTokens: stepInput,
+              outputTokens: stepOutput,
+              ...(stepCacheReported ? { cacheReadInputTokens: stepCacheRead ?? 0 } : {}),
+              ...(stepCacheCreation !== undefined
+                ? { cacheCreationInputTokens: stepCacheCreation, cacheCreationReported: true }
+                : {}),
+              uncachedInputTokens: Math.max(0, stepInput - (stepCacheRead ?? 0) - (stepCacheCreation ?? 0)),
+              cacheReported: stepCacheReported,
+              contextTokens: stepContextTokens,
+              ...(contextWindow !== undefined ? { contextWindow } : {}),
+              final: true,
+            },
+          });
         }
       }
       const delta = string(params.delta);

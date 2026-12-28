@@ -116,6 +116,7 @@ import { filterEnabledChatSkills } from "../utils/skills";
 import { shortcutDisplayText } from "../utils/appShortcuts";
 import { shortcutMatchesEvent } from "../../../common/shortcuts.ts";
 import {
+  describeCacheTelemetry,
   formatCompactTokens,
   effectiveContextBudget,
   recoverLegacyStats,
@@ -2299,9 +2300,11 @@ export const ChatStage: React.FC = () => {
   const contextRatio = safeContextBudget > 0 ? contextTokens / safeContextBudget : 0;
   const isContextHigh = safeContextBudget > 0 && contextRatio >= 0.75;
   const isContextCritical = safeContextBudget > 0 && contextRatio >= 0.9;
-  const cacheHitPercent = Math.max(0, Math.min(100, Math.round(sessionStats.cacheHitRate)));
-  const cacheReported = activeHarness === "creaone-native" ? sessionStats.cachedInputTokens > 0
-    : sessionStats.cacheReported === true;
+  const cacheDisplay = describeCacheTelemetry({
+    stats: sessionStats,
+    isStreaming,
+    harness: activeHarness
+  });
   const usageEstimated = sessionStats.usageEstimated;
   const contextEstimated = sessionStats.contextEstimated || currentModelContextResolution?.source === "fallback";
   const percentLabel = contextPercentLabel(contextTokens, safeContextBudget);
@@ -2325,9 +2328,9 @@ export const ChatStage: React.FC = () => {
     hasValidContextWindow
       ? `当前上下文占用：${contextTokens.toLocaleString()} / ${safeContextBudget.toLocaleString()} tokens (${percentLabel})`
       : `当前上下文占用：${contextTokens.toLocaleString()} tokens（窗口上限未知）`,
-    `会话累计输入：${sessionStats.inputTokens.toLocaleString()} · ${
-      cacheReported ? `缓存命中：${sessionStats.cachedInputTokens.toLocaleString()} (${cacheHitPercent}%)` : "缓存命中：未知（引擎未上报）"
-    } · 会话累计输出：${sessionStats.outputTokens.toLocaleString()}（累计值不等同于单次上下文或实际计费）`,
+    cacheDisplay.sessionLine,
+    `统计覆盖：${cacheDisplay.coverageLabel} · 来源：${cacheDisplay.sourceLabel}`,
+    "注：累计 Token 仅反映上下文与缓存命中统计，不等同于单次上下文占用或实际计费 Token。",
     ...(lastTelemetry ? [
       `最近一轮：${lastTelemetry.taskTier} · 耗时 ${Math.round(lastTelemetry.totalElapsedMs)}ms` +
         `（排队 ${telemetryMs(lastTelemetry.queueWaitMs)} / 准备 ${telemetryMs(lastTelemetry.setupMs)}` +
@@ -2354,10 +2357,8 @@ export const ChatStage: React.FC = () => {
         `界面动作 ${lastTelemetry.desktopActions} 次 · 审批 ${lastTelemetry.approvals ?? 0} 次` +
           ` · 截图 ${lastTelemetry.desktopScreenshots ?? 0} 次`
       ]),
-      `最近一轮 Token：输入 ${lastTelemetry.tokens.inputTokens.toLocaleString()}` +
-        ` · 缓存 ${lastTelemetry.tokens.cachedInputTokens.toLocaleString()}` +
-        ` · 输出 ${lastTelemetry.tokens.outputTokens.toLocaleString()}` +
-        ` · 推理 ${lastTelemetry.tokens.reasoningTokens !== null ? lastTelemetry.tokens.reasoningTokens.toLocaleString() : "未知"}` +
+      ...(cacheDisplay.turnLine ? [cacheDisplay.turnLine] : []),
+      `最近一轮推理 Token：${lastTelemetry.tokens.reasoningTokens !== null ? lastTelemetry.tokens.reasoningTokens.toLocaleString() : "未知"}` +
         `（末次上下文 ${lastTelemetry.tokens.lastContextTokens.toLocaleString()}）`
     ] : []),
     usageEstimated ? "≈ 表示含文本估算值。估算部分不计入任务用量，旧会话仅估算已加载记录。" : "",

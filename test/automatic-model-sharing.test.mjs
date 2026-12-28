@@ -604,7 +604,7 @@ test('Pi 和 Claude Code 使用共享 Chat 模型时输入用量不重复累加�
     { headers: { 'content-type': 'text/event-stream' } });
   const frames = await Array.fromAsync(anthropicSseFromChatResponse(response, 'demo', new AbortController().signal, 10000));
   const delta = frames.find(frame => frame.includes('event: message_delta'));
-  assert.deepEqual(JSON.parse(delta.split('data: ')[1]).usage, { ...counts, cache_creation_input_tokens: 0 });
+  assert.deepEqual(JSON.parse(delta.split('data: ')[1]).usage, counts);
 });
 
 test('Pi 和 Claude Code 的共享模型遇到输出截断时，不把残缺参数当作已完成的工具调用', async () => {

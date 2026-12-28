@@ -497,7 +497,33 @@ test('Claude 分离末次上下文与整轮统计，输入包含缓存读取与�
   const snapshots = [];
   await adapter.run({ executablePath: process.execPath, signal: new AbortController().signal, input: { content: '测试' }, cwd: process.cwd() },
     { bind: () => {}, emit: () => {}, usage: report => snapshots.push(report), approve: () => false });
-  assert.deepEqual(snapshots, [{ contextTokens: 148 }, { inputTokens: 410, outputTokens: 48, cachedInputTokens: 90, contextWindow: 200000 }]);
+  assert.deepEqual(snapshots, [
+    {
+      contextTokens: 148,
+      requestUsage: {
+        requestId: 'claude-msg-1',
+        source: 'claude-code',
+        inputTokens: 130,
+        uncachedInputTokens: 100,
+        cacheReadInputTokens: 30,
+        outputTokens: 18,
+        contextTokens: 148,
+        cacheReported: true,
+        final: true,
+      },
+    },
+    {
+      inputTokens: 410,
+      uncachedInputTokens: 300,
+      outputTokens: 48,
+      cachedInputTokens: 90,
+      cacheCreationInputTokens: 20,
+      cacheReported: true,
+      cacheCreationReported: true,
+      contextWindow: 200000,
+      authoritative: true,
+    },
+  ]);
 });
 
 test('Claude 原生流按 message id 归属请求，不把整轮 result 用量重复算到每次请求', { timeout: 10_000 }, async () => {

@@ -1720,7 +1720,7 @@ export class SessionRouter {
       },
       metric: event => {
         meter.metric(event);
-        publishMetrics();
+        publishMetrics(event.type === 'usage' || event.type === 'finish');
       },
       resumeFallback: () => {
         meter.begin(turnPrompt({ ...request, handoffPrefix: request.resumeFallbackPrefix ?? request.handoffPrefix }), 0);
@@ -1868,7 +1868,10 @@ export class SessionRouter {
             // 未经过 Relay 的 Claude Code 等适配器则由各自原生事件补充。
             const providerWaitStartedAt = performance.now();
             modelLease = await this.sharedModels.issue(adapter.id, request.providerId, request.modelId, undefined,
-              event => meter.metric(event));
+              event => {
+                meter.metric(event);
+                publishMetrics(event.type === 'usage' || event.type === 'finish');
+              });
             meter.providerWait(performance.now() - providerWaitStartedAt);
             request.modelRoute = modelLease;
           }

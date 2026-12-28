@@ -26,7 +26,17 @@ test('Chat Completions 只统计正文、思考和工具参数增量，最终 us
   ]);
   assert.equal(events.filter(event => event.type === 'output').map(event => event.delta).join(''), '中文思考{"a":1}');
   assert.deepEqual(events.filter(event => event.type === 'usage'), [
-    { type: 'usage', requestId: 'request-1', outputTokens: 17 },
+    {
+      type: 'usage',
+      requestId: 'request-1',
+      source: 'relay',
+      inputTokens: 900,
+      uncachedInputTokens: 900,
+      outputTokens: 17,
+      cacheReported: false,
+      contextTokens: 917,
+      final: true,
+    },
   ]);
   assert.deepEqual(events.at(-1), { type: 'finish', requestId: 'request-1', outcome: 'complete' });
 });
@@ -102,7 +112,17 @@ test('非流式 Anthropic JSON 保留精确用量，正文里的 data: 不会被
   })));
   observer.end();
   assert.deepEqual(events, [
-    { type: 'usage', requestId: 'request-json', outputTokens: 23 },
+    {
+      type: 'usage',
+      requestId: 'request-json',
+      source: 'relay',
+      inputTokens: 100,
+      uncachedInputTokens: 100,
+      outputTokens: 23,
+      cacheReported: false,
+      contextTokens: 123,
+      final: true,
+    },
     { type: 'finish', requestId: 'request-json', outcome: 'complete' },
   ]);
 });

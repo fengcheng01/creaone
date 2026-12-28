@@ -7,6 +7,7 @@ import type {
 import type { PermissionGate } from '../permission-gate.ts';
 import type { OperationDenials, WorkerApprovalAuditEvent, WorkerValidationGrant } from '../worker-approval.ts';
 import type { ModelMetricEvent } from '../telemetry.ts';
+import type { RequestUsageRecord } from '../usage-normalize.ts';
 
 export type HarnessToolApproval = Omit<Parameters<PermissionGate['wait']>[0],
   'sessionId' | 'workspaceId' | 'turnId' | 'taskId' | 'permissionMode' | 'applicant'> & {
@@ -163,13 +164,21 @@ export interface HarnessTurnRequest {
   };
 }
 
-// 用量为当轮累计值，contextTokens 只表示最近一次上下文。未上报的字段保持缺省。
+// 用量为当轮累计值或单次请求快照，contextTokens 只表示最近一次上下文。未上报的字段保持缺省。
 export interface HarnessUsage {
   inputTokens?: number;
+  uncachedInputTokens?: number;
   outputTokens?: number;
   cachedInputTokens?: number;
+  cacheCreationInputTokens?: number;
+  cacheReported?: boolean;
+  cacheCreationReported?: boolean;
   contextTokens?: number;
   contextWindow?: number;
+  /** 单次模型请求快照，供外层按 requestId 去重实时累计。 */
+  requestUsage?: RequestUsageRecord;
+  /** true 表示本轮终态权威汇总（如 Claude Code result / ACP promptResult），用于校准替换而非重复加总。 */
+  authoritative?: boolean;
 }
 
 export interface HarnessTurnCallbacks {

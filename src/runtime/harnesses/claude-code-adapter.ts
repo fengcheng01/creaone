@@ -16,6 +16,9 @@ import type {
 import { normalizeExplicitReasoningLevels } from '../../shared/reasoning-capabilities.ts';
 import { ApiError, providerFailure } from '../../shared/errors.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
+import {
+  mergeNormalizedUsage, nonNegativeInt, normalizeRawUsage, type NormalizedUsageSnapshot, type RequestUsageRecord,
+} from '../usage-normalize.ts';
 import { nativeConfigRevision, nativeConfigRevisionAsync, nativeConfiguredDefaultModel } from './native-config.ts';
 import { stopCli } from './jsonrpc-stdio.ts';
 import { engineConfigFile, hasCredentialsAsync, modelOptions, probeCli } from './registry.ts';
@@ -584,9 +587,36 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     let activeMessageId = '';
     let streamedText = '';
     let streamedReasoning = '';
+    let messageSequence = 0;
+    const messageUsageSnapshots = new Map<string, NormalizedUsageSnapshot>();
     const metricRequests = new Set<string>();
     const metricUsage = new Map<string, number>();
     const metricFinished = new Set<string>();
+    const reportMessageUsage = (rawId: string, rawUsage: unknown, final: boolean) => {
+      const parsed = normalizeRawUsage(rawUsage, 'anthropic-messages');
+      const hasSignal = parsed.inputTokens !== undefined || parsed.outputTokens !== undefined || parsed.cacheReported || Boolean(parsed.cacheCreationReported);
+      if (!hasSignal) return;
+      const reqId = rawId || `claude-msg-${++messageSequence}`;
+      const previous = messageUsageSnapshots.get(reqId);
+      const merged = mergeNormalizedUsage(previous, parsed, final && Boolean(previous));
+      messageUsageSnapshots.set(reqId, merged);
+      const record: RequestUsageRecord = {
+        requestId: reqId,
+        source: 'claude-code',
+        ...merged,
+        final,
+      };
+      callbacks.usage?.({
+        ...(merged.contextTokens !== undefined ? { contextTokens: merged.contextTokens } : {}),
+        requestUsage: record,
+      });
+      if (!request.modelRoute && merged.outputTokens !== undefined) {
+        metricRequests.add(reqId);
+        // 同一 message 可能对应多个 assistant 内容块；保留最后一次累计值，不重复相加。
+        metricUsage.set(reqId, merged.outputTokens);
+        callbacks.metric?.({ type: 'usage', requestId: reqId, outputTokens: merged.outputTokens });
+      }
+    };
     const observeMetric = (requestId: string, delta: string) => {
       if (!requestId || !delta || request.modelRoute) return;
       metricRequests.add(requestId);
@@ -684,13 +714,24 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       }
       if (event.type === 'stream_event') {
         if (stream.type === 'message_start') {
-          const nextMessageId = string(object(stream.message).id);
+          const startMessage = object(stream.message);
+          const nextMessageId = string(startMessage.id) || `claude-msg-${++messageSequence}`;
           if (activeMessageId && nextMessageId && activeMessageId !== nextMessageId) {
             // 同一轮里开始下一请求仍未收到上一请求的 message_stop：有最终 assistant
             // 用量才视为正常收尾，否则按重试前的失败请求归因。
             finishMetric(activeMessageId, metricUsage.has(activeMessageId) ? 'complete' : 'error');
           }
           resetMessageState(nextMessageId);
+          if (object(startMessage.usage) && Object.keys(object(startMessage.usage)).length) {
+            reportMessageUsage(nextMessageId, startMessage.usage, false);
+          }
+        } else if (stream.type === 'message_delta') {
+          const deltaUsage = object(stream.usage);
+          if (Object.keys(deltaUsage).length) {
+            const reqId = activeMessageId || `claude-msg-${++messageSequence}`;
+            activeMessageId = reqId;
+            reportMessageUsage(reqId, deltaUsage, true);
+          }
         } else if (stream.type === 'message_stop') finishMetric(activeMessageId, 'complete');
         else if (stream.type === 'error') finishMetric(activeMessageId, 'error');
         const delta = object(stream.delta);
@@ -728,26 +769,41 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       }
       if (event.type === 'assistant' || event.type === 'result') {
         const usage = object(event.type === 'result' ? event.usage : message.usage);
-        if (typeof usage.input_tokens === 'number' && typeof usage.output_tokens === 'number') {
-          const read = typeof usage.cache_read_input_tokens === 'number' ? usage.cache_read_input_tokens : undefined;
-          const input = usage.input_tokens + (read ?? 0) +
-            (typeof usage.cache_creation_input_tokens === 'number' ? usage.cache_creation_input_tokens : 0);
-          if (event.type === 'result') {
-            const models = Object.values(object(event.modelUsage));
-            const window = object(models.length === 1 ? models[0] : object(event.modelUsage)[request.modelId ?? '']).contextWindow;
-            callbacks.usage?.({ inputTokens: input, outputTokens: usage.output_tokens, cachedInputTokens: read,
-              contextWindow: typeof window === 'number' ? window : undefined });
-          } else {
-            callbacks.usage?.({ contextTokens: input + usage.output_tokens });
-            const metricId = string(message.id) || activeMessageId;
-            if (metricId && !request.modelRoute) {
-              metricRequests.add(metricId);
-              // 同一 message 可能对应多个 assistant 内容块；保留最后一次累计值，在轮次
-              // 后续值覆盖前值，不会把同一请求的推理或正文重复相加。
-              metricUsage.set(metricId, usage.output_tokens);
-              callbacks.metric?.({ type: 'usage', requestId: metricId, outputTokens: usage.output_tokens });
-            }
+        if (event.type === 'result') {
+          const parsed = normalizeRawUsage(usage, 'anthropic-messages');
+          const models = Object.values(object(event.modelUsage));
+          const primaryModelUsage = object(models.length === 1 ? models[0] : object(event.modelUsage)[request.modelId ?? '']);
+          const window = nonNegativeInt(primaryModelUsage.contextWindow);
+          // 部分版本的 result.usage 缺失缓存字段，而 modelUsage 单模型明细仍会携带。
+          const modelCacheRead = nonNegativeInt(primaryModelUsage.cacheReadInputTokens);
+          const modelCacheCreation = nonNegativeInt(primaryModelUsage.cacheCreationInputTokens);
+          const cacheRead = parsed.cacheReadInputTokens ?? modelCacheRead;
+          const cacheCreation = parsed.cacheCreationInputTokens ?? modelCacheCreation;
+          const cacheCreationReported = parsed.cacheCreationReported === true || cacheCreation !== undefined;
+          // 缓存读取与缓存创建独立判定：仅上报 cache_creation 不能证明 cache_read 为 0。
+          const cacheReported = parsed.cacheReported || cacheRead !== undefined;
+          if (parsed.uncachedInputTokens !== undefined || parsed.inputTokens !== undefined || parsed.outputTokens !== undefined || cacheReported || cacheCreationReported) {
+            const inputTokens = parsed.uncachedInputTokens !== undefined
+              ? parsed.uncachedInputTokens + (cacheRead ?? 0) + (cacheCreation ?? 0)
+              : parsed.inputTokens;
+            callbacks.usage?.({
+              ...(inputTokens !== undefined ? { inputTokens } : {}),
+              ...(parsed.uncachedInputTokens !== undefined ? { uncachedInputTokens: parsed.uncachedInputTokens } : {}),
+              ...(parsed.outputTokens !== undefined ? { outputTokens: parsed.outputTokens } : {}),
+              ...(cacheRead !== undefined ? { cachedInputTokens: cacheRead } : {}),
+              ...(cacheCreation !== undefined ? { cacheCreationInputTokens: cacheCreation } : {}),
+              ...(cacheReported ? { cacheReported: true } : { cacheReported: false }),
+              ...(cacheCreationReported ? { cacheCreationReported: true } : {}),
+              ...(window !== undefined ? { contextWindow: window } : {}),
+              authoritative: true,
+            });
+          } else if (window !== undefined) {
+            callbacks.usage?.({ contextWindow: window });
           }
+        } else if (Object.keys(usage).length) {
+          const metricId = string(message.id) || activeMessageId || `claude-msg-${++messageSequence}`;
+          if (!activeMessageId) activeMessageId = metricId;
+          reportMessageUsage(metricId, usage, true);
         }
       }
       if ((event.type === 'assistant' || event.type === 'user') && Array.isArray(content)) {

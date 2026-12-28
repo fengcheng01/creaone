@@ -315,7 +315,24 @@ test('Pi 续接原生会话，流式输出不重复，写入经宿主审批，�
   assert.deepEqual(events.slice(0, 2), [['bind', 'pi-123'], ['delivered']]);
   assert.deepEqual(events.find(([type]) => type === 'approve')[1].writePaths, ['note.txt']);
   assert.deepEqual(events.filter(([type]) => type === 'text_delta'), [['text_delta', { delta: 'allowed\u2028中文' }]]);
-  assert.deepEqual(events.at(-1)[1], { inputTokens: 5, outputTokens: 2, cachedInputTokens: 1, contextTokens: 7 });
+  assert.deepEqual(events.at(-1)[1], {
+    inputTokens: 5,
+    outputTokens: 2,
+    cachedInputTokens: 1,
+    cacheReported: true,
+    contextTokens: 7,
+    requestUsage: {
+      requestId: 'pi-msg-1',
+      source: 'pi',
+      inputTokens: 5,
+      outputTokens: 2,
+      cacheReadInputTokens: 1,
+      uncachedInputTokens: 4,
+      cacheReported: true,
+      contextTokens: 7,
+      final: true,
+    },
+  });
   assert.equal(submitted().args.includes('测试'), false);
   await adapter.run({ ...request, externalSessionId: 'pi-123' }, callbacks);
   assert.ok(submitted().args.includes('--session'));

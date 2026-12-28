@@ -4,7 +4,7 @@ import { createTaskProgress } from "./taskProgress";
 import { activityPoint } from "../utils/turnActivity";
 import { isSameDesktopPublicState } from "../utils/desktopStatusPill";
 import { UsageContext, useUsageFeed } from "./usage";
-import { clearLocalStreamRate, setLocalStreamRate, setSessionTelemetry } from "./streamRate";
+import { clearLocalStreamRate, getSessionTelemetry, setLocalStreamRate, setSessionTelemetry } from "./streamRate";
 import { tokenWeight } from "../../../common/token-estimate.ts";
 import { chooseOption, confirmAction } from "../utils/appDialog";
 import type { GuidanceResult, Input, MessageQueue, SavedReview, TurnInputSnapshot } from "../types/contract";
@@ -2893,6 +2893,13 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (activeSessionIdRef.current !== sid) return;
         setStreamingTurnId((cur) => (cur === p.turnId ? null : cur));
         setStoppingTurnId((cur) => (cur === p.turnId ? null : cur));
+        const latestLiveStats = getSessionTelemetry(p.sessionId)?.stats;
+        if (latestLiveStats) {
+          setSessionStatsMap((prev) => ({
+            ...prev,
+            [p.sessionId]: latestLiveStats
+          }));
+        }
         clearLocalStreamRate(p.sessionId);
         // 主 Agent 异常退出而后台 Worker 仍在运行：服务端不会中止这些 Worker，其审批同样保留给用户确认。
         const workersActive = sessionTasksRef.current.some(

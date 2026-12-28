@@ -4,7 +4,7 @@ import { estimateTokens } from "../../../common/token-estimate.ts";
  */
 
 import type {
-  ChatEntry, SessionStats, ContextWindowResolution,
+  CacheMetricsSource, CacheUsageBreakdown, ChatEntry, SessionStats, ContextWindowResolution,
   MagpieModelItem, MagpieStatusData,
   ModelContextWindowItem,
   ModelProvider,
@@ -92,6 +92,202 @@ function throughputSourceLabel(throughput: SessionThroughputStats | undefined): 
   if (source === "adapter") return `Agent 原生事件${estimated ? " · 流式估算" : ""}`;
   if (source === "mixed") return "本地滚动估算";
   return "尚无模型级数据";
+}
+
+function cacheSourceLabel(source: CacheMetricsSource | undefined, harness: string): string {
+  if (source === "provider") return "CreaOne 内置模型上游用量";
+  if (source === "relay") return "CreaOne 本机模型 Relay";
+  if (source === "claude-code") return "Claude Code 原生事件";
+  if (source === "codex") return "Codex 原生事件";
+  if (source === "pi") return "Pi 原生事件";
+  if (source === "acp") return "ACP 引擎原生事件";
+  if (source === "mixed") return "多来源汇总";
+  if (harness === "creaone-native") return "CreaOne 内置模型";
+  if (harness === "claude-code") return "Claude Code";
+  if (harness === "codex") return "Codex";
+  if (harness === "pi") return "Pi";
+  return harness ? `外部引擎（${harness}）` : "未知来源";
+}
+
+function emptyFrontendCacheBreakdown(): CacheUsageBreakdown {
+  return {
+    coverage: "unknown",
+    totalInputTokens: 0,
+    reportedInputTokens: 0,
+    unreportedInputTokens: 0,
+    cacheReadTokens: 0,
+    cacheCreationTokens: 0,
+    uncachedInputTokens: 0,
+    hitRate: null,
+    reportedRequests: 0,
+    unreportedRequests: 0
+  };
+}
+
+/** 解析会话级缓存统计明细（优先后端结构化 cache，兼容旧数据库记录）。 */
+export function resolveSessionCacheBreakdown(stats: SessionStats): CacheUsageBreakdown {
+  if (stats.cache) return stats.cache;
+  const input = Number.isFinite(stats.inputTokens) && stats.inputTokens > 0 ? stats.inputTokens : 0;
+  const cached = Number.isFinite(stats.cachedInputTokens) && stats.cachedInputTokens > 0 ? stats.cachedInputTokens : 0;
+  const creation = typeof stats.cacheCreationInputTokens === "number" &&
+    Number.isFinite(stats.cacheCreationInputTokens) &&
+    stats.cacheCreationInputTokens > 0
+    ? stats.cacheCreationInputTokens
+    : 0;
+  const creationReported = stats.cacheCreationInputTokens !== undefined;
+  const reported = stats.cacheReported === true || cached > 0;
+  if (!reported) {
+    if (input <= 0 && !creationReported) return emptyFrontendCacheBreakdown();
+    return {
+      coverage: "unknown",
+      totalInputTokens: input,
+      reportedInputTokens: 0,
+      unreportedInputTokens: input,
+      cacheReadTokens: 0,
+      cacheCreationTokens: creationReported ? creation : 0,
+      uncachedInputTokens: Math.max(0, input - (creationReported ? creation : 0)),
+      ...(creationReported ? { cacheCreationReported: true } : {}),
+      hitRate: null,
+      reportedRequests: 0,
+      unreportedRequests: input > 0 || creationReported ? 1 : 0
+    };
+  }
+  const hitRate = input > 0 ? Math.min(100, Math.round((cached / input) * 100)) : null;
+  const reportedRequests = input > 0 || cached > 0 ? 1 : 0;
+  return {
+    coverage: reportedRequests > 0 ? "complete" : "unknown",
+    totalInputTokens: input,
+    reportedInputTokens: input,
+    unreportedInputTokens: 0,
+    cacheReadTokens: cached,
+    cacheCreationTokens: creation,
+    uncachedInputTokens: Math.max(0, input - cached - creation),
+    ...(creationReported ? { cacheCreationReported: true } : {}),
+    hitRate,
+    reportedRequests,
+    unreportedRequests: 0
+  };
+}
+
+export interface CacheTelemetryDisplay {
+  state: "hit" | "zero" | "partial" | "pending" | "unreported";
+  compactLabel: string;
+  highlightHit: boolean;
+  tooltip: string;
+  sessionLine: string;
+  turnLine: string | null;
+  coverageLabel: string;
+  sourceLabel: string;
+}
+
+/** 统一生成底部遥测栏缓存状态文案与悬浮详情，严格区分真实 0%、部分上报、统计中与未上报。 */
+export function describeCacheTelemetry({
+  stats,
+  isStreaming,
+  harness
+}: {
+  stats: SessionStats;
+  isStreaming: boolean;
+  harness: string;
+}): CacheTelemetryDisplay {
+  const sessionCache = resolveSessionCacheBreakdown(stats);
+  const turnTokens = stats.lastTurnTelemetry?.tokens;
+  const turnCache = turnTokens?.cache;
+  const sourceLabel = cacheSourceLabel(sessionCache.source ?? turnCache?.source, harness);
+
+  let state: CacheTelemetryDisplay["state"];
+  let compactLabel: string;
+  let highlightHit = false;
+
+  if (sessionCache.coverage === "complete" && sessionCache.hitRate !== null) {
+    if (sessionCache.hitRate > 0) {
+      state = "hit";
+      compactLabel = `缓存命中 ${sessionCache.hitRate}%`;
+      highlightHit = true;
+    } else {
+      state = "zero";
+      compactLabel = "缓存命中 0%";
+    }
+  } else if (sessionCache.coverage === "partial" && sessionCache.hitRate !== null) {
+    state = "partial";
+    compactLabel = `缓存命中 ${sessionCache.hitRate}%（部分上报）`;
+    highlightHit = sessionCache.hitRate > 0;
+  } else if (isStreaming) {
+    state = "pending";
+    compactLabel = "缓存统计中";
+  } else {
+    state = "unreported";
+    compactLabel = "缓存未上报";
+  }
+
+  const totalRequests = sessionCache.reportedRequests + sessionCache.unreportedRequests;
+  const coverageLabel = sessionCache.coverage === "complete"
+    ? `完整上报（${sessionCache.reportedRequests} 次模型请求）`
+    : sessionCache.coverage === "partial"
+      ? `部分上报（已上报 ${sessionCache.reportedInputTokens.toLocaleString()} / 总输入 ${sessionCache.totalInputTokens.toLocaleString()}，${sessionCache.reportedRequests}/${totalRequests} 次请求；未知部分未按未命中计入）`
+      : isStreaming
+        ? "等待上游返回缓存用量"
+        : sessionCache.cacheCreationReported
+          ? "未上报缓存读取（仅上报缓存创建，命中率未知）"
+          : "未上报（厂商或引擎未提供缓存字段）";
+
+  const sessionCreationText = sessionCache.cacheCreationReported
+    ? sessionCache.cacheCreationTokens.toLocaleString()
+    : "未上报";
+  const sessionReadText = sessionCache.coverage !== "unknown" && sessionCache.hitRate !== null
+    ? `${sessionCache.cacheReadTokens.toLocaleString()} (${sessionCache.hitRate}%${sessionCache.coverage === "partial" ? " · 部分上报" : ""})`
+    : "未上报";
+  const sessionLine =
+    `会话累计：输入 ${stats.inputTokens.toLocaleString()}` +
+    ` · 缓存读取 ${sessionReadText}` +
+    ` · 缓存创建 ${sessionCreationText}` +
+    ` · 输出 ${stats.outputTokens.toLocaleString()}`;
+
+  let turnLine: string | null = null;
+  if (turnTokens) {
+    if (isStreaming && turnCache && turnCache.reportedRequests === 0 && turnCache.unreportedRequests === 0) {
+      turnLine = "当前轮：统计中（尚未收到本轮模型用量）";
+    } else if (turnCache) {
+      const turnCreationText = turnCache.cacheCreationReported
+        ? turnCache.cacheCreationTokens.toLocaleString()
+        : "未上报";
+      const turnReadText = turnCache.coverage !== "unknown" && turnCache.hitRate !== null
+        ? `${turnCache.cacheReadTokens.toLocaleString()} (${turnCache.hitRate}%${turnCache.coverage === "partial" ? " · 部分上报" : ""})`
+        : "未上报";
+      turnLine =
+        `${isStreaming ? "当前轮" : "最近一轮"}：输入 ${turnTokens.inputTokens.toLocaleString()}` +
+        ` · 缓存读取 ${turnReadText}` +
+        ` · 缓存创建 ${turnCreationText}` +
+        ` · 输出 ${turnTokens.outputTokens.toLocaleString()}`;
+    } else {
+      turnLine =
+        `${isStreaming ? "当前轮" : "最近一轮"}：输入 ${turnTokens.inputTokens.toLocaleString()}` +
+        ` · 缓存读取 ${turnTokens.cachedInputTokens.toLocaleString()}` +
+        ` · 缓存创建 未上报` +
+        ` · 输出 ${turnTokens.outputTokens.toLocaleString()}`;
+    }
+  } else if (isStreaming) {
+    turnLine = "当前轮：统计中（尚未收到本轮模型用量）";
+  }
+
+  const tooltip = [
+    turnLine,
+    sessionLine,
+    `统计覆盖：${coverageLabel}`,
+    `数据来源：${sourceLabel}`,
+    "注：累计 Token 仅反映上下文与缓存命中统计，不等同于单次上下文占用或实际计费 Token。"
+  ].filter(Boolean).join("\n");
+
+  return {
+    state,
+    compactLabel,
+    highlightHit,
+    tooltip,
+    sessionLine,
+    turnLine,
+    coverageLabel,
+    sourceLabel
+  };
 }
 
 /** 生成底栏紧凑读数和悬浮/点击详情；模型 TPS/TTFT 与整轮墙钟平均始终分开展示。 */

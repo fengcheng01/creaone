@@ -37,6 +37,20 @@ test('厂商缓存字段兼容且输出用量缺失时按字符估算', async ()
     assert.deepEqual(stats, {
       ...initial, inputTokens: 50, outputTokens: 7, cachedInputTokens: 30, totalTokens: 57,
       lastContextTokens: 45, cacheHitRate: 60, tokensPerSec: 2,
+      cacheReported: true,
+      cache: {
+        coverage: 'complete',
+        totalInputTokens: 50,
+        reportedInputTokens: 50,
+        unreportedInputTokens: 0,
+        cacheReadTokens: 30,
+        cacheCreationTokens: 0,
+        uncachedInputTokens: 20,
+        hitRate: 60,
+        reportedRequests: 2,
+        unreportedRequests: 0,
+        source: 'provider',
+      },
     });
   }
   const reportedZero = await collectStepStats(initial, {

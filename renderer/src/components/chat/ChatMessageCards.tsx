@@ -35,7 +35,7 @@ import {
   canAllowSessionForApproval,
   resolveSessionGrantLabel
 } from "../../utils/permissions";
-import { describeStreamRate, formatCompactTokens } from "../../utils/telemetry";
+import { describeCacheTelemetry, describeStreamRate, formatCompactTokens } from "../../utils/telemetry";
 import {
   copyTextToClipboard,
   replyEndTime,
@@ -101,10 +101,7 @@ export const SessionStatsReadout = memo(function SessionStatsReadout({
 }) {
   const live = useSessionTelemetry(isStreaming ? sessionId : null);
   const stats = live?.stats ?? fallbackStats;
-  const cacheHitPercent = Math.max(0, Math.min(100, Math.round(stats.cacheHitRate)));
-  const cacheReported = harness === "creaone-native"
-    ? stats.cachedInputTokens > 0
-    : stats.cacheReported === true;
+  const cacheDisplay = describeCacheTelemetry({ stats, isStreaming, harness });
   return (
     <>
       <div className="telemetry-item" title="本轮/会话轮次、工具或推理步数，以及按单次模型请求计算的生成速度">
@@ -125,13 +122,12 @@ export const SessionStatsReadout = memo(function SessionStatsReadout({
 
       <span
         className="telemetry-item telemetry-usage"
-        title={`累计输入 ${stats.inputTokens.toLocaleString()} · 累计输出 ${stats.outputTokens.toLocaleString()} · ` +
-          (cacheReported ? `缓存命中 ${stats.cachedInputTokens.toLocaleString()} (${cacheHitPercent}%)` : "缓存命中：引擎未上报")}
+        title={cacheDisplay.tooltip}
       >
         <span>{stats.usageEstimated ? "≈" : ""}{stats.totalTokens ? formatCompactTokens(stats.totalTokens) : "—"} tok</span>
         <span className="telemetry-sep telemetry-cache">·</span>
-        <span className={`telemetry-cache ${cacheReported && cacheHitPercent > 0 ? "hit" : ""}`}>
-          {cacheReported ? `缓存命中 ${cacheHitPercent}%` : "缓存命中 —"}
+        <span className={`telemetry-cache ${cacheDisplay.highlightHit ? "hit" : ""} ${cacheDisplay.state}`}>
+          {cacheDisplay.compactLabel}
         </span>
       </span>
     </>

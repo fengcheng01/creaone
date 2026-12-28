@@ -2203,10 +2203,44 @@ export interface SessionThroughputStats {
   phase?: ModelMetricPhase;
 }
 
+export type UsageCacheCoverage = 'unknown' | 'complete' | 'partial';
+
+export type CacheMetricsSource =
+  | 'provider'
+  | 'relay'
+  | 'claude-code'
+  | 'codex'
+  | 'acp'
+  | 'pi'
+  | 'mixed';
+
+/** 结构化缓存用量明细：严格区分总输入、已上报分母、缓存读取、缓存创建与普通输入。 */
+export interface CacheUsageBreakdown {
+  coverage: UsageCacheCoverage;
+  totalInputTokens: number;
+  /** 明确上报了缓存字段的请求对应的总输入 Token（命中率分母；未知部分绝不计入）。 */
+  reportedInputTokens: number;
+  /** 未上报缓存字段的请求对应的总输入 Token。 */
+  unreportedInputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  uncachedInputTokens: number;
+  /** 是否至少有一次请求明确上报了缓存创建/写入字段。 */
+  cacheCreationReported?: boolean;
+  /** 已知部分的命中率（0-100 整数）；unknown 或 reportedInputTokens === 0 时为 null。 */
+  hitRate: number | null;
+  reportedRequests: number;
+  unreportedRequests: number;
+  source?: CacheMetricsSource;
+}
+
 /** 单轮 Token 用量明细：reasoningTokens 仅在供应商明确上报时填充，绝不虚构或与单次上下文混淆。 */
 export interface TurnTelemetryTokens {
   inputTokens: number;
+  uncachedInputTokens?: number;
   cachedInputTokens: number;
+  cacheCreationInputTokens?: number;
+  cache?: CacheUsageBreakdown;
   outputTokens: number;
   reasoningTokens: number | null;
   totalTokens: number;
@@ -2263,6 +2297,8 @@ export interface SessionStats extends HarnessContextStats {
   otherContexts?: Record<string, HarnessContextStats>;
   usageEstimated?: boolean;
   cacheReported?: boolean;
+  cacheCreationInputTokens?: number;
+  cache?: CacheUsageBreakdown;
   rounds: number;
   steps: number;
   inputTokens: number;

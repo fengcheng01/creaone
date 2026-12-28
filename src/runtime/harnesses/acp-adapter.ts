@@ -15,6 +15,7 @@ import { ApiError, providerErrorKind } from '../../shared/errors.ts';
 import { assessShellCommand } from '../../tools/shell-tool.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { PausableTimeout } from '../pausable-timeout.ts';
+import { nonNegativeInt } from '../usage-normalize.ts';
 import { JsonRpcStdio } from './jsonrpc-stdio.ts';
 import { nativeConfigRevision, nativeConfigRevisionAsync } from './native-config.ts';
 import {
@@ -907,8 +908,30 @@ export class AcpAdapter implements HarnessAdapter {
     defaultCwd?: string, worktreeRoot?: string, worker = false, approvedCalls?: Map<string, string>) {
     const type = data.sessionUpdate;
     if (type === 'usage_update') {
-      callbacks.usage?.({ contextTokens: typeof data.used === 'number' ? data.used : undefined,
-        contextWindow: typeof data.size === 'number' ? data.size : undefined });
+      const used = typeof data.used === 'number' ? data.used : undefined;
+      const size = typeof data.size === 'number' ? data.size : undefined;
+      const inputTokens = nonNegativeInt(data.inputTokens);
+      const outputTokens = nonNegativeInt(data.outputTokens);
+      const cacheRead =
+        nonNegativeInt(data.cachedReadTokens) ??
+        nonNegativeInt(data.cacheReadInputTokens) ??
+        nonNegativeInt(data.cachedInputTokens);
+      const cacheCreation =
+        nonNegativeInt(data.cachedWriteTokens) ??
+        nonNegativeInt(data.cacheCreationInputTokens) ??
+        nonNegativeInt(data.cacheWriteTokens);
+      const cacheReported = cacheRead !== undefined;
+      callbacks.usage?.({
+        contextTokens: used,
+        contextWindow: size,
+        ...(inputTokens !== undefined && outputTokens !== undefined ? {
+          inputTokens,
+          outputTokens,
+          ...(cacheRead !== undefined ? { cachedInputTokens: cacheRead } : {}),
+          ...(cacheCreation !== undefined ? { cacheCreationInputTokens: cacheCreation, cacheCreationReported: true } : {}),
+          ...(cacheReported ? { cacheReported: true } : {}),
+        } : {}),
+      });
       return;
     }
     const content = object(data.content);
@@ -1382,8 +1405,25 @@ export class AcpAdapter implements HarnessAdapter {
         signal.throwIfAborted();
         const usage = object(promptResult.usage);
         if (typeof usage.inputTokens === 'number' && typeof usage.outputTokens === 'number') {
-          callbacks.usage?.({ inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
-            cachedInputTokens: typeof usage.cachedReadTokens === 'number' ? usage.cachedReadTokens : undefined });
+          const cacheRead =
+            nonNegativeInt(usage.cachedReadTokens) ??
+            nonNegativeInt(usage.cacheReadInputTokens) ??
+            nonNegativeInt(usage.cachedInputTokens);
+          const cacheCreation =
+            nonNegativeInt(usage.cachedWriteTokens) ??
+            nonNegativeInt(usage.cacheCreationInputTokens) ??
+            nonNegativeInt(usage.cacheWriteTokens);
+          const cacheCreationReported = cacheCreation !== undefined;
+          const cacheReported = cacheRead !== undefined;
+          callbacks.usage?.({
+            inputTokens: usage.inputTokens,
+            outputTokens: usage.outputTokens,
+            ...(cacheRead !== undefined ? { cachedInputTokens: cacheRead } : {}),
+            ...(cacheCreation !== undefined ? { cacheCreationInputTokens: cacheCreation } : {}),
+            cacheReported,
+            ...(cacheCreationReported ? { cacheCreationReported: true } : {}),
+            authoritative: true,
+          });
         }
         const stopReason = string(promptResult.stopReason);
         if (!hasText && stopReason && stopReason !== 'end_turn') {

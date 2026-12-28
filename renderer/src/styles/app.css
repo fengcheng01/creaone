@@ -13917,6 +13917,13 @@ html[data-reduced-motion="on"] {
   color: var(--green);
   font-weight: 500;
 }
+.telemetry-cache.pending,
+.telemetry-cache.unreported {
+  color: var(--text-muted);
+}
+.telemetry-cache.partial:not(.hit) {
+  color: var(--text-secondary);
+}
 .telemetry-context-btn:not(.warn):not(.danger) {
   border-color: transparent;
   background: transparent;
