@@ -54,7 +54,9 @@ import type {
 } from './types.ts';
 import { WorkspaceWriteLock } from '../workspace-write-lock.ts';
 import { defaultWorkBrowserGuidance, workBrowserPreference } from '../browser-preference.ts';
-import { formatTaskBrowserRouteGuidance, resolveTaskBrowserRoute } from '../browser-route.ts';
+import {
+  formatTaskBrowserRouteGuidance, resolveTaskBrowserRoute, SessionBrowserRouteStore,
+} from '../browser-route.ts';
 import { BotBudgetController, type BotBudgetReservation } from '../bot-budget.ts';
 import type { SharedModelRouter, SharedModelLease } from '../shared-model-router.ts';
 import type { ExternalSessionCompletedTurn, ExternalSessionContinuity } from '../external-sessions.ts';
@@ -182,6 +184,7 @@ export class SessionRouter {
   /** 停止整个会话而后台 Worker 仍在：先于取消 Worker 调用，用于登记停止意图；主 Agent 已结束时还要暂停队列。 */
   private readonly onBackgroundStop?: (id: string, masterRunning: boolean, turnId?: string) => void;
   private readonly botBudget: BotBudgetController;
+  private readonly browserRoutes = new SessionBrowserRouteStore();
   readonly gate: PermissionGate;
 
   constructor(options: {
@@ -1501,7 +1504,11 @@ export class SessionRouter {
     const text = [
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
       depth === 0 && (() => {
-        const route = resolveTaskBrowserRoute({ userText, preferWorkBrowser: session.preferWorkBrowser });
+        const route = resolveTaskBrowserRoute({
+          userText,
+          preferWorkBrowser: session.preferWorkBrowser,
+          previousRoute: this.browserRoutes.get(session.id),
+        });
         const workAvailable = ready.has('work-browser');
         if (route.mode !== 'auto') return formatTaskBrowserRouteGuidance(route, workAvailable);
         return session.preferWorkBrowser
@@ -1801,7 +1808,7 @@ export class SessionRouter {
       }
       signal.throwIfAborted();
       const mcp = this.orchestratorMcp;
-      const browserRoute = resolveTaskBrowserRoute({
+      const browserRoute = this.browserRoutes.resolveAndUpdate(sessionId, {
         userText: request.input.content,
         preferWorkBrowser: session.preferWorkBrowser,
       });

@@ -22,7 +22,7 @@ export interface TaskBrowserRoute {
   mode: 'desktop_browser' | 'work_browser' | 'auto';
   desktopBrowser?: DesktopBrowserBrand;
   targetLabel: string;
-  source: 'user_prompt' | 'session_preference' | 'auto';
+  source: 'user_prompt' | 'inherited' | 'session_preference' | 'auto';
 }
 
 const brandLabels: Readonly<Record<DesktopBrowserBrand, string>> = Object.freeze({
@@ -48,60 +48,181 @@ const brandMatchers: Readonly<Record<Exclude<DesktopBrowserBrand, 'any_desktop_b
   vivaldi: ['vivaldi', 'com.vivaldi.vivaldi'],
 });
 
-const negatedWorkBrowserPattern = /(?:不要|别|不用|不使用|勿用|禁止|而非|而不是)\s*(?:使用|用|打开|走|切到)?\s*(?:creaone\s*)?(?:内置|工作)?\s*浏览器|not\s+(?:the\s+)?work\s+browser/iu;
-const explicitWorkBrowserPattern = /(?:creaone\s*工作浏览器|工作浏览器|内置浏览器|隔离浏览器|work\s*browser|browser_\*)/iu;
+const explicitWorkBrowserPattern = /(?:creaone\s*工作浏览器|工作浏览器|内置浏览器|隔离浏览器|work\s*browser|browser_\*)/giu;
 
 // 严防误伤常见技术词（如 edge case / border edge / chrome devtools protocol）。
 const desktopBrowserBrandPatterns: ReadonlyArray<readonly [Exclude<DesktopBrowserBrand, 'any_desktop_browser'>, RegExp]> = [
-  ['edge', /(?:microsoft\s+edge|msedge(?:\.exe)?|edge\s*(?:浏览器|窗口|标签页)|(?:用|在|打开|操作|切换到|检查|基于)\s*edge\b|\bedge\s*(?:里|中|上)\b)/iu],
-  ['chrome', /(?:google\s+chrome|chrome\.exe|chrome\s*(?:浏览器|窗口|标签页)|(?:用|在|打开|操作|切换到|检查|基于)\s*chrome\b(?!\s*devtools\s*protocol)|\bchrome\s*(?:里|中|上)\b)/iu],
-  ['safari', /(?:safari\s*(?:浏览器|窗口|标签页)|(?:用|在|打开|操作|切换到|检查|基于)\s*safari\b|\bsafari\s*(?:里|中|上)\b)/iu],
-  ['firefox', /(?:火狐\s*(?:浏览器|窗口)?|firefox\s*(?:浏览器|窗口|标签页)?)/iu],
-  ['arc', /(?:arc\s*(?:浏览器|窗口|标签页)|(?:用|在|打开|操作|切换到)\s*arc\s*(?:浏览器|里|中))/iu],
-  ['brave', /(?:brave\s*(?:浏览器|窗口|标签页)|(?:用|在|打开|操作|切换到)\s*brave\b)/iu],
-  ['opera', /(?:opera\s*(?:浏览器|窗口|标签页)|(?:用|在|打开|操作|切换到)\s*opera\b)/iu],
-  ['vivaldi', /(?:vivaldi\s*(?:浏览器|窗口|标签页)|(?:用|在|打开|操作|切换到)\s*vivaldi\b)/iu],
+  ['edge', /(?:microsoft\s+edge|msedge(?:\.exe)?|edge\s*(?:浏览器|窗口|标签页)|(?:用|在|打开|操作|切换到|检查|基于)\s*edge\b|\bedge\s*(?:里|中|上)\b)/giu],
+  ['chrome', /(?:google\s+chrome|chrome\.exe|chrome\s*(?:浏览器|窗口|标签页)|(?:用|在|打开|操作|切换到|检查|基于)\s*chrome\b(?!\s*devtools\s*protocol)|\bchrome\s*(?:里|中|上)\b)/giu],
+  ['safari', /(?:safari\s*(?:浏览器|窗口|标签页)|(?:用|在|打开|操作|切换到|检查|基于)\s*safari\b|\bsafari\s*(?:里|中|上)\b)/giu],
+  ['firefox', /(?:火狐\s*(?:浏览器|窗口)?|firefox\s*(?:浏览器|窗口|标签页)?)/giu],
+  ['arc', /(?:arc\s*(?:浏览器|窗口|标签页)|(?:用|在|打开|操作|切换到)\s*arc\s*(?:浏览器|里|中))/giu],
+  ['brave', /(?:brave\s*(?:浏览器|窗口|标签页)|(?:用|在|打开|操作|切换到)\s*brave\b)/giu],
+  ['opera', /(?:opera\s*(?:浏览器|窗口|标签页)|(?:用|在|打开|操作|切换到)\s*opera\b)/giu],
+  ['vivaldi', /(?:vivaldi\s*(?:浏览器|窗口|标签页)|(?:用|在|打开|操作|切换到)\s*vivaldi\b)/giu],
 ];
 
-const genericDesktopBrowserPattern = /(?:已打开的(?:真实|本机|桌面)?浏览器|真实(?:桌面)?浏览器|本机浏览器|桌面浏览器|外部浏览器|系统浏览器)/iu;
+const genericDesktopBrowserPattern = /(?:已打开的(?:真实|本机|本地|桌面)?浏览器|我(?:正在用|打开)的浏览器|真实(?:桌面)?浏览器|电脑(?:上|里)?的?浏览器|本地浏览器|本机浏览器|桌面浏览器|外部浏览器|系统浏览器|默认浏览器|\b(?:local|system|desktop|native)\s+browser\b)/giu;
 
-/** 解析本轮任务的浏览器路由目标；未指定时返回 auto（或遵守会话偏好）。 */
+const clausePunctuationSplit = /[,，;；。!！?？\n]+/u;
+const clausePivotSplit = /(?=(?:改用|改为|换成|换用|转用|而是|但是|但(?!是)|而用|请使用|请用|直接用|然后使用|然后用|instead\s+of\b))/iu;
+const leadingNegationPattern = /(?:不要再?|别再?|不用|不使用|勿用|禁止(?:使用|用)?|并非|不是|而非|而不是|切勿|避免|排除|don'?t\s+(?:use|open)|do\s+not\s+(?:use|open)|not\s+(?:the\s+|using\s+)?|avoid|instead\s+of)/iu;
+const resetBrowserRoutePattern = /(?:恢复自动(?:选择)?浏览器|取消浏览器锁定|解除浏览器锁定|不再锁定浏览器)/iu;
+
+type PositiveMention =
+  | { kind: 'brand'; brand: Exclude<DesktopBrowserBrand, 'any_desktop_browser'>; index: number }
+  | { kind: 'work_browser'; index: number }
+  | { kind: 'any_desktop_browser'; index: number };
+
+interface NegatedTargets {
+  workBrowser: boolean;
+  anyDesktopBrowser: boolean;
+  brands: Set<Exclude<DesktopBrowserBrand, 'any_desktop_browser'>>;
+}
+
+function splitRouteClauses(text: string): string[] {
+  const result: string[] = [];
+  for (const part of text.split(clausePunctuationSplit)) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    for (const sub of trimmed.split(clausePivotSplit)) {
+      const cleaned = sub.trim();
+      if (cleaned) result.push(cleaned);
+    }
+  }
+  return result;
+}
+
+function hasLeadingNegation(clause: string, matchIndex: number): boolean {
+  const lead = clause.slice(0, matchIndex);
+  return leadingNegationPattern.test(lead);
+}
+
+function matchAllFresh(pattern: RegExp, text: string): RegExpExecArray[] {
+  const regex = new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`);
+  const matches: RegExpExecArray[] = [];
+  let current: RegExpExecArray | null;
+  while ((current = regex.exec(text)) !== null) {
+    matches.push(current);
+    if (current[0].length === 0) regex.lastIndex += 1;
+  }
+  return matches;
+}
+
+function isRouteNegated(route: TaskBrowserRoute, negated: NegatedTargets): boolean {
+  if (route.mode === 'work_browser') return negated.workBrowser;
+  if (route.mode === 'desktop_browser') {
+    if (negated.anyDesktopBrowser) return true;
+    if (route.desktopBrowser && route.desktopBrowser !== 'any_desktop_browser') {
+      return negated.brands.has(route.desktopBrowser);
+    }
+  }
+  return false;
+}
+
+/** 解析本轮任务的浏览器路由目标；支持否定语境、多子句切换与同会话续发继承。 */
 export function resolveTaskBrowserRoute(input: {
   userText?: string;
   preferWorkBrowser?: boolean;
+  previousRoute?: TaskBrowserRoute;
 }): TaskBrowserRoute {
   const text = (input.userText ?? '').trim();
+  const negated: NegatedTargets = {
+    workBrowser: false,
+    anyDesktopBrowser: false,
+    brands: new Set(),
+  };
+  const positives: PositiveMention[] = [];
+  let explicitReset = false;
+
   if (text) {
-    // 1. 优先识别用户显式指定的本机真实浏览器品牌。
-    for (const [brand, pattern] of desktopBrowserBrandPatterns) {
-      if (pattern.test(text)) {
-        return {
-          mode: 'desktop_browser',
-          desktopBrowser: brand,
-          targetLabel: brandLabels[brand],
-          source: 'user_prompt',
-        };
+    explicitReset = resetBrowserRoutePattern.test(text);
+    let offset = 0;
+    for (const clause of splitRouteClauses(text)) {
+      const clausePositives: PositiveMention[] = [];
+      let clauseHasPositiveBrand = false;
+
+      // 1. 扫描具体浏览器品牌
+      for (const [brand, pattern] of desktopBrowserBrandPatterns) {
+        for (const match of matchAllFresh(pattern, clause)) {
+          const matchIndex = match.index ?? 0;
+          if (hasLeadingNegation(clause, matchIndex)) {
+            negated.brands.add(brand);
+          } else {
+            clauseHasPositiveBrand = true;
+            clausePositives.push({ kind: 'brand', brand, index: offset + matchIndex });
+          }
+        }
       }
+
+      // 2. 扫描显式工作浏览器表达
+      for (const match of matchAllFresh(explicitWorkBrowserPattern, clause)) {
+        const matchIndex = match.index ?? 0;
+        if (hasLeadingNegation(clause, matchIndex)) {
+          negated.workBrowser = true;
+        } else {
+          clausePositives.push({ kind: 'work_browser', index: offset + matchIndex });
+        }
+      }
+
+      // 3. 扫描通用桌面/本地浏览器表达；同子句已有正向品牌时，具体品牌优先替代通用词
+      for (const match of matchAllFresh(genericDesktopBrowserPattern, clause)) {
+        const matchIndex = match.index ?? 0;
+        if (hasLeadingNegation(clause, matchIndex)) {
+          negated.anyDesktopBrowser = true;
+        } else if (!clauseHasPositiveBrand) {
+          clausePositives.push({ kind: 'any_desktop_browser', index: offset + matchIndex });
+        }
+      }
+
+      clausePositives.sort((a, b) => a.index - b.index);
+      positives.push(...clausePositives);
+      offset += clause.length + 1;
     }
-    // 2. 显式指定 CreaOne 工作浏览器（且非否定语境）。
-    if (explicitWorkBrowserPattern.test(text) && !negatedWorkBrowserPattern.test(text)) {
+  }
+
+  // 若用户本轮给出了明确的正向目标，取最后一个（例如「不要用 Edge，改用工作浏览器」或「先说 Edge 后改用 Chrome」）
+  if (positives.length > 0) {
+    const selected = positives[positives.length - 1];
+    if (selected.kind === 'brand') {
+      return {
+        mode: 'desktop_browser',
+        desktopBrowser: selected.brand,
+        targetLabel: brandLabels[selected.brand],
+        source: 'user_prompt',
+      };
+    }
+    if (selected.kind === 'work_browser') {
       return {
         mode: 'work_browser',
         targetLabel: 'CreaOne 工作浏览器',
         source: 'user_prompt',
       };
     }
-    // 3. 显式要求操作“已打开的/本机/真实浏览器”。
-    if (genericDesktopBrowserPattern.test(text)) {
-      return {
-        mode: 'desktop_browser',
-        desktopBrowser: 'any_desktop_browser',
-        targetLabel: brandLabels.any_desktop_browser,
-        source: 'user_prompt',
-      };
-    }
+    return {
+      mode: 'desktop_browser',
+      desktopBrowser: 'any_desktop_browser',
+      targetLabel: brandLabels.any_desktop_browser,
+      source: 'user_prompt',
+    };
   }
-  if (input.preferWorkBrowser) {
+
+  // 若未明确指定新目标且未显式重置锁定，沿用同会话上一轮显式锁定的路由（除非本轮否定了该目标）
+  const previous = input.previousRoute;
+  if (
+    !explicitReset
+    && previous
+    && previous.mode !== 'auto'
+    && (previous.source === 'user_prompt' || previous.source === 'inherited')
+    && !isRouteNegated(previous, negated)
+  ) {
+    return {
+      ...previous,
+      source: 'inherited',
+    };
+  }
+
+  if (input.preferWorkBrowser && !negated.workBrowser) {
     return {
       mode: 'work_browser',
       targetLabel: 'CreaOne 工作浏览器',
@@ -113,6 +234,43 @@ export function resolveTaskBrowserRoute(input: {
     targetLabel: '自动选择（常规网页优先 CreaOne 工作浏览器）',
     source: 'auto',
   };
+}
+
+/** 轻量会话级浏览器路由记忆（按最近使用淘汰，上限 500 条），供内置与外部 Agent 跨轮续发继承目标。 */
+export class SessionBrowserRouteStore {
+  private readonly routes = new Map<string, TaskBrowserRoute>();
+  private readonly maxEntries: number;
+
+  constructor(maxEntries = 500) {
+    this.maxEntries = maxEntries;
+  }
+
+  get(sessionId: string): TaskBrowserRoute | undefined {
+    return this.routes.get(sessionId);
+  }
+
+  resolveAndUpdate(sessionId: string, input: {
+    userText?: string;
+    preferWorkBrowser?: boolean;
+  }): TaskBrowserRoute {
+    const previousRoute = this.routes.get(sessionId);
+    const resolved = resolveTaskBrowserRoute({ ...input, previousRoute });
+    if (resolved.mode !== 'auto' && (resolved.source === 'user_prompt' || resolved.source === 'inherited')) {
+      this.routes.delete(sessionId);
+      this.routes.set(sessionId, resolved);
+      if (this.routes.size > this.maxEntries) {
+        const oldestKey = this.routes.keys().next().value;
+        if (oldestKey !== undefined) this.routes.delete(oldestKey);
+      }
+    } else {
+      this.routes.delete(sessionId);
+    }
+    return resolved;
+  }
+
+  delete(sessionId: string): void {
+    this.routes.delete(sessionId);
+  }
 }
 
 /** 判断目标桌面窗口是否属于指定的浏览器品牌。 */
@@ -159,14 +317,19 @@ export function formatTaskBrowserRouteGuidance(
   workBrowserAvailable: boolean,
 ): string {
   if (route.mode === 'desktop_browser') {
-    return `任务浏览器路由（已锁定）：用户本轮明确指定操作「${route.targetLabel}」。`
+    const prefix = route.source === 'inherited'
+      ? `任务浏览器路由（已锁定）：沿用本会话已锁定的「${route.targetLabel}」。`
+      : `任务浏览器路由（已锁定）：用户本轮明确指定操作「${route.targetLabel}」。`;
+    return `${prefix}`
       + `请保持目标一致，仅使用 desktop_* 绑定并操作「${route.targetLabel}」窗口；`
       + '不要擅自切换到 CreaOne 工作浏览器或其他浏览器。若目标窗口不可用或未获授权，请如实反馈并等待用户指示。';
   }
   if (route.mode === 'work_browser') {
     return (route.source === 'session_preference'
       ? '用户已为本会话选择「优先使用 CreaOne 工作浏览器」。'
-      : '任务浏览器路由（已锁定）：本轮明确指定优先使用 CreaOne 工作浏览器。')
+      : route.source === 'inherited'
+        ? '任务浏览器路由（已锁定）：沿用本会话已锁定的「CreaOne 工作浏览器」。'
+        : '任务浏览器路由（已锁定）：本轮明确指定优先使用 CreaOne 工作浏览器。')
       + '网页任务请优先并仅使用 browser_* 工具；不要擅自改用本机真实浏览器或终端脚本。'
       + (workBrowserAvailable ? '' : '当前工作浏览器不可用，请如实告知用户并等待指示。');
   }

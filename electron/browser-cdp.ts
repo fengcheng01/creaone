@@ -413,6 +413,34 @@ type ContentBlock = {
   level: number | null;
 };
 
+/** 内部行身份元数据：仅用于分页/虚拟滚动安全去重，不改变对外 BrowserPageTable 契约。 */
+export interface TableRowIdentity {
+  rowKey?: string;
+  rowIndex?: number;
+}
+
+export type TablePaginationBindingState =
+  | 'bound_next'
+  | 'bound_scroll'
+  | 'end_bound'
+  | 'ambiguous'
+  | 'none';
+
+/** 内部表格绑定元数据：严格关联所在同源 frame 路径、文档内表格序号及分页归属状态。 */
+export interface TablePaginationBinding {
+  index: number;
+  framePath: number[];
+  docTableIndex: number;
+  paginationBinding: TablePaginationBindingState;
+  rowIdentities: TableRowIdentity[];
+}
+
+export interface MergePaginatedRowsOptions {
+  mode?: 'pagination' | 'virtual_scroll';
+  existingMeta?: TableRowIdentity[];
+  incomingMeta?: TableRowIdentity[];
+}
+
 export type CollectedPageSnapshot = {
   url: string;
   title: string;
@@ -428,6 +456,7 @@ export type CollectedPageSnapshot = {
   headings: BrowserPageHeading[];
   links: BrowserPageLink[];
   tables?: BrowserPageTable[];
+  tableBindings?: TablePaginationBinding[];
   frames?: BrowserPageFrameInfo[];
   loading?: boolean;
   scrollContainers?: BrowserScrollContainerInfo[];
@@ -572,12 +601,244 @@ async function resolvedHref(send: SendCommand, backendNodeId: number) {
 type DomSupplementalData = {
   loading: boolean;
   tables: BrowserPageTable[];
+  tableBindings?: TablePaginationBinding[];
   scrollContainers: BrowserScrollContainerInfo[];
   iframeSections: Array<{ name: string; url: string; text: string }>;
   visibleTextFallback: string;
 };
 
-/** 固定静态只读函数：采集主文档与同源 iframe 内的结构化表格、分页提示、加载状态与可滚动容器，绝不读取密码框或执行页面脚本。 */
+/**
+ * 共享的纯前端只读表格定位与分页归属判定片段（同时用于 DOM 采集与翻页推进，保证口径 100% 一致）：
+ * - 按统一可见表格规则枚举 doc 内表格；
+ * - 按显式属性绑定 > 专属祖先 > 对称紧邻兄弟 > 单表文档回退顺序定位分页控件；
+ * - 多表共存且归属无法唯一确定时返回 ambiguous，绝不猜测推进非目标表格。
+ */
+const sharedTableBindingHelperJs = `
+  const clean = (s) => String(s || '').replace(/\\u00a0/gu, ' ').replace(/\\s+/gu, ' ').trim();
+  const isVisible = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
+    const style = el.ownerDocument?.defaultView?.getComputedStyle?.(el);
+    if (!style) return true;
+    return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) !== 0;
+  };
+  const isDisabled = (el) => el.disabled === true
+    || el.getAttribute('aria-disabled') === 'true'
+    || Boolean(el.classList?.contains?.('disabled'))
+    || el.getAttribute('disabled') !== null;
+  const safeCellText = (cell) => {
+    if (!cell) return '';
+    if (cell.querySelector && cell.querySelector('input[type="password" i], input[autocomplete="one-time-code" i]')) return '[敏感字段已隐藏]';
+    return clean(cell.innerText || cell.textContent || '').slice(0, 300);
+  };
+  const tableHasData = (node) => {
+    const tag = (node.tagName || '').toLowerCase();
+    if (tag === 'table') {
+      const hasHead = node.querySelectorAll('thead th, thead td').length > 0;
+      const rows = Array.from(node.querySelectorAll('tbody tr, tr')).filter(isVisible);
+      return hasHead || rows.some(tr => Array.from(tr.querySelectorAll('th, td')).some(c => Boolean(safeCellText(c))));
+    }
+    const rows = Array.from(node.querySelectorAll('[role="row"]')).filter(isVisible);
+    return rows.some(r => Array.from(r.querySelectorAll('[role="columnheader"], [role="gridcell"], [role="cell"], [role="rowheader"]'))
+      .some(c => Boolean(safeCellText(c))));
+  };
+  const listVisibleTables = (doc) => {
+    if (!doc) return [];
+    const nodes = Array.from(doc.querySelectorAll('table, [role="table"], [role="grid"], [role="treegrid"]'));
+    return nodes.filter(node => isVisible(node) && tableHasData(node));
+  };
+  const isNextButton = (el) => {
+    if (!el || el.nodeType !== 1 || !isVisible(el)) return false;
+    const label = ((el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')).trim();
+    const rel = (el.getAttribute('rel') || '').toLowerCase();
+    const dataPage = (el.getAttribute('data-page') || '').toLowerCase();
+    return rel === 'next' || dataPage === 'next'
+      || /^(?:下一页|下页|next(?:\\s+page)?|[>›»])$/iu.test(label)
+      || /下一页|next\\s*page/iu.test(label);
+  };
+  const queryNextButtons = (scope) => {
+    if (!scope || !scope.querySelectorAll) return [];
+    const all = Array.from(scope.querySelectorAll(
+      'button, a[href], [role="button"], [rel="next"], [data-page="next"]'
+    )).filter(isNextButton);
+    // 去重嵌套匹配（例如 button 包裹带 aria-label 的 span）
+    return all.filter(el => !all.some(other => other !== el && other.contains?.(el)));
+  };
+  const extractPaginationText = (scope) => {
+    if (!scope || !scope.querySelector) return '';
+    const candidate = scope.matches?.('.pagination, [role="navigation"][aria-label*="page" i], [aria-label*="分页"]')
+      ? scope
+      : scope.querySelector('.pagination, [role="navigation"][aria-label*="page" i], [aria-label*="分页"]');
+    return candidate ? clean(candidate.innerText || candidate.textContent || '').slice(0, 160) : '';
+  };
+  const countTablesInside = (scope, allTables) => {
+    if (!scope || !scope.contains) return 0;
+    let count = 0;
+    for (const t of allTables) {
+      if (scope === t || scope.contains(t)) count += 1;
+    }
+    return count;
+  };
+  const resolveButtonList = (buttons, scope) => {
+    if (buttons.length === 0) return null;
+    if (buttons.length > 1) return { state: 'ambiguous', paginationText: extractPaginationText(scope) };
+    const btn = buttons[0];
+    return {
+      state: isDisabled(btn) ? 'end_bound' : 'bound_next',
+      button: btn,
+      paginationText: extractPaginationText(scope) || extractPaginationText(btn.parentElement),
+    };
+  };
+  const isScrollableContainer = (el, table) => {
+    if (!el || el.nodeType !== 1 || !isVisible(el)) return false;
+    if (el.scrollHeight <= el.clientHeight + 8) return false;
+    if (el === table) return true;
+    const role = (el.getAttribute?.('role') || '').toLowerCase();
+    if (role === 'grid' || role === 'table' || role === 'list' || el.classList?.contains?.('virtual-list')) return true;
+    const style = el.ownerDocument?.defaultView?.getComputedStyle?.(el);
+    if (!style) return String(el.getAttribute?.('style') || '').toLowerCase().includes('overflow');
+    return /(?:auto|scroll|overlay)/iu.test(String(style.overflowY || style.overflow || ''));
+  };
+  const resolveTablePaginationBinding = (doc, table, allTables) => {
+    const body = doc.body;
+    // 1. 显式属性绑定（aria-controls / data-table / data-for）
+    const tableId = table.getAttribute?.('id');
+    if (tableId) {
+      const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(tableId)
+        : tableId.replace(/[^a-zA-Z0-9_-]/gu, '\\\\$&');
+      const explicitScopes = Array.from(doc.querySelectorAll(
+        '[aria-controls="' + escaped + '"], [data-table="' + escaped + '"], [data-for="' + escaped + '"]'
+      )).filter(isVisible);
+      const explicitButtons = [];
+      for (const el of explicitScopes) {
+        if (isNextButton(el)) explicitButtons.push(el);
+        else explicitButtons.push(...queryNextButtons(el));
+      }
+      const uniqueExplicit = explicitButtons.filter((el, idx, arr) => arr.indexOf(el) === idx);
+      const resolvedExplicit = resolveButtonList(uniqueExplicit, explicitScopes[0]);
+      if (resolvedExplicit) return resolvedExplicit;
+    }
+
+    // 2. 专属祖先作用域（最多向上 6 层，且祖先内部仅包含当前这 1 张可见表格）
+    let current = table.parentElement;
+    let sharedAncestor = null;
+    let exclusiveScrollEl = null;
+    if (isScrollableContainer(table, table)) exclusiveScrollEl = table;
+    let fallbackPaginationText = '';
+    for (let depth = 0; depth < 6 && current && current !== doc.documentElement; depth++) {
+      if (current === body && allTables.length > 1) {
+        sharedAncestor = current;
+        break;
+      }
+      const count = countTablesInside(current, allTables);
+      if (count > 1) {
+        sharedAncestor = current;
+        break;
+      }
+      if (count === 1) {
+        if (!fallbackPaginationText) fallbackPaginationText = extractPaginationText(current);
+        if (!exclusiveScrollEl && current !== body && isScrollableContainer(current, table)) {
+          exclusiveScrollEl = current;
+        }
+        const btns = queryNextButtons(current);
+        const resolved = resolveButtonList(btns, current);
+        if (resolved) return resolved;
+      }
+      if (current === body) break;
+      current = current.parentElement;
+    }
+
+    // 3. 父元素含多张表时，仅当每张表各自紧邻专属分页兄弟（非末尾单一共享分页条）才绑定
+    if (sharedAncestor && sharedAncestor === table.parentElement) {
+      const siblingTables = allTables.filter(t => t.parentElement === sharedAncestor);
+      const getDirectPagerSibling = (t) => {
+        const next = t.nextElementSibling;
+        if (!next || !isVisible(next)) return null;
+        if (countTablesInside(next, allTables) > 0) return null;
+        const btns = queryNextButtons(next);
+        return btns.length > 0 ? { el: next, btns } : null;
+      };
+      const allHaveOwnPager = siblingTables.length > 1 && siblingTables.every(t => Boolean(getDirectPagerSibling(t)));
+      const myPager = getDirectPagerSibling(table);
+      if (allHaveOwnPager && myPager) {
+        const resolved = resolveButtonList(myPager.btns, myPager.el);
+        if (resolved) return resolved;
+      }
+    }
+
+    // 4. 若处于多表共享容器内且存在不属于任何单表专属子树的游离下一页按钮，判为 ambiguous（绝不猜测）
+    if (sharedAncestor && allTables.length > 1) {
+      const allSharedButtons = queryNextButtons(sharedAncestor);
+      if (allSharedButtons.length > 0) {
+        const hasAmbiguousButton = allSharedButtons.some(btn => {
+          let p = btn.parentElement;
+          while (p && p !== sharedAncestor) {
+            if (countTablesInside(p, allTables) === 1) return false;
+            p = p.parentElement;
+          }
+          return true;
+        });
+        if (hasAmbiguousButton) {
+          return { state: 'ambiguous', paginationText: fallbackPaginationText };
+        }
+      }
+    }
+
+    // 5. 单表文档才允许文档级唯一分页按钮回退
+    if (allTables.length === 1 && body) {
+      const docButtons = queryNextButtons(body);
+      const resolved = resolveButtonList(docButtons, body);
+      if (resolved) return resolved;
+    }
+
+    // 6. 仅操作目标表格自身或唯一包裹该表格的可滚动容器
+    if (exclusiveScrollEl) {
+      const canScroll = exclusiveScrollEl.scrollTop + exclusiveScrollEl.clientHeight < exclusiveScrollEl.scrollHeight - 4;
+      return {
+        state: canScroll ? 'bound_scroll' : 'end_bound',
+        scrollEl: exclusiveScrollEl,
+        paginationText: fallbackPaginationText,
+      };
+    }
+
+    return { state: 'none', paginationText: fallbackPaginationText };
+  };
+  const extractRowIdentity = (el) => {
+    if (!el || !el.getAttribute) return {};
+    const keyAttrs = ['data-row-key', 'data-id', 'data-key', 'data-record-id', 'id'];
+    let rowKey = undefined;
+    for (const attr of keyAttrs) {
+      const v = clean(el.getAttribute(attr) || '');
+      if (v) { rowKey = v; break; }
+    }
+    let rowIndex = undefined;
+    const rawIdx = Number(el.getAttribute('aria-rowindex'));
+    if (Number.isInteger(rawIdx) && rawIdx > 0) rowIndex = rawIdx;
+    const id = {};
+    if (rowKey !== undefined) id.rowKey = rowKey;
+    if (rowIndex !== undefined) id.rowIndex = rowIndex;
+    return id;
+  };
+  const sanitizeRowIdentities = (items) => {
+    const keyCounts = new Map();
+    const indexCounts = new Map();
+    for (const item of items) {
+      if (item.rowKey !== undefined) keyCounts.set(item.rowKey, (keyCounts.get(item.rowKey) || 0) + 1);
+      if (item.rowIndex !== undefined) indexCounts.set(item.rowIndex, (indexCounts.get(item.rowIndex) || 0) + 1);
+    }
+    const keyDup = Array.from(keyCounts.values()).some(c => c > 1);
+    const indexDup = Array.from(indexCounts.values()).some(c => c > 1);
+    return items.map(item => {
+      const next = {};
+      if (!keyDup && item.rowKey !== undefined) next.rowKey = item.rowKey;
+      if (!indexDup && item.rowIndex !== undefined) next.rowIndex = item.rowIndex;
+      return next;
+    });
+  };
+`;
+
+/** 固定静态只读函数：采集主文档与同源 iframe 内的结构化表格、行身份、分页绑定、加载状态与可滚动容器，绝不读取密码框或执行页面脚本。 */
 async function collectDomSupplemental(send: SendCommand): Promise<DomSupplementalData | undefined> {
   try {
     const { result } = await send<{ result?: { value?: DomSupplementalData } }>('Runtime.evaluate', {
@@ -587,51 +848,34 @@ async function collectDomSupplemental(send: SendCommand): Promise<DomSupplementa
         const MAX_ROWS = ${maxTableRows};
         const MAX_COLS = ${maxTableCols};
         const MAX_SCROLLS = ${maxScrollContainers};
-        const clean = (s) => String(s || '').replace(/\\u00a0/gu, ' ').replace(/\\s+/gu, ' ').trim();
-        const isVisible = (el) => {
-          if (!el || el.nodeType !== 1) return false;
-          if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
-          const style = el.ownerDocument?.defaultView?.getComputedStyle?.(el);
-          if (!style) return true;
-          if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
-          return true;
-        };
+        ${sharedTableBindingHelperJs}
         const isLoadingDoc = (doc) => {
           if (!doc) return false;
           if (doc.readyState === 'loading') return true;
           const busy = doc.querySelector('[aria-busy="true"], .skeleton, .loading, [data-loading="true"]');
           return Boolean(busy && isVisible(busy));
         };
-        const safeCellText = (cell) => {
-          if (!cell) return '';
-          if (cell.querySelector && cell.querySelector('input[type="password" i], input[autocomplete="one-time-code" i]')) return '[敏感字段已隐藏]';
-          return clean(cell.innerText || cell.textContent || '').slice(0, 300);
-        };
-        const findPagination = (table) => {
-          const scope = table.parentElement || table.ownerDocument?.body;
-          if (!scope) return '';
-          const candidate = scope.querySelector('.pagination, [role="navigation"][aria-label*="page" i], [aria-label*="分页"]');
-          return candidate ? clean(candidate.innerText || candidate.textContent || '').slice(0, 160) : '';
-        };
         const tables = [];
+        const tableBindings = [];
         const scrollContainers = [];
         const iframeSections = [];
         const visitedDocs = new Set();
         let loading = false;
 
-        const scanDoc = (doc, frameName, frameUrl) => {
+        const scanDoc = (doc, frameName, frameUrl, framePath) => {
           if (!doc || visitedDocs.has(doc)) return;
           visitedDocs.add(doc);
           if (isLoadingDoc(doc)) loading = true;
 
           // 1. 原生 table 与 ARIA table/grid/treegrid
-          const tableNodes = doc.querySelectorAll('table, [role="table"], [role="grid"], [role="treegrid"]');
-          for (const node of tableNodes) {
+          const tableNodes = listVisibleTables(doc);
+          for (let docTableIndex = 0; docTableIndex < tableNodes.length; docTableIndex++) {
+            const node = tableNodes[docTableIndex];
             if (tables.length >= MAX_TABLES) break;
-            if (!isVisible(node)) continue;
             const tag = (node.tagName || '').toLowerCase();
             let headers = [];
             let rows = [];
+            let rowIdentitiesRaw = [];
             let caption = '';
             let virtualized = false;
             let totalRowsHint = null;
@@ -657,7 +901,10 @@ async function collectDomSupplemental(send: SendCommand): Promise<DomSupplementa
                   continue;
                 }
                 const cells = Array.from(tr.querySelectorAll('th, td')).slice(0, MAX_COLS).map(safeCellText);
-                if (cells.some(Boolean)) rows.push(cells);
+                if (cells.some(Boolean)) {
+                  rows.push(cells);
+                  rowIdentitiesRaw.push(extractRowIdentity(tr));
+                }
               }
             } else {
               const allRows = Array.from(node.querySelectorAll('[role="row"]')).filter(isVisible);
@@ -670,15 +917,20 @@ async function collectDomSupplemental(send: SendCommand): Promise<DomSupplementa
                 }
                 const cells = Array.from(r.querySelectorAll('[role="gridcell"], [role="cell"], [role="rowheader"]'))
                   .slice(0, MAX_COLS).map(safeCellText);
-                if (cells.some(Boolean)) rows.push(cells);
+                if (cells.some(Boolean)) {
+                  rows.push(cells);
+                  rowIdentitiesRaw.push(extractRowIdentity(r));
+                }
               }
             }
 
             if (totalRowsHint !== null && totalRowsHint > rows.length) virtualized = true;
             if (headers.length > 0 || rows.length > 0) {
-              const pagination = findPagination(node);
+              const bindingInfo = resolveTablePaginationBinding(doc, node, tableNodes);
+              const pagination = bindingInfo.paginationText || '';
+              const index = tables.length;
               tables.push({
-                index: tables.length,
+                index,
                 ...(frameName ? { frameName } : {}),
                 ...(caption ? { caption } : {}),
                 headers,
@@ -686,6 +938,13 @@ async function collectDomSupplemental(send: SendCommand): Promise<DomSupplementa
                 totalRowsHint,
                 ...(virtualized ? { virtualized: true } : {}),
                 ...(pagination ? { pagination } : {}),
+              });
+              tableBindings.push({
+                index,
+                framePath: [...framePath],
+                docTableIndex,
+                paginationBinding: bindingInfo.state,
+                rowIdentities: sanitizeRowIdentities(rowIdentitiesRaw),
               });
             }
           }
@@ -709,8 +968,10 @@ async function collectDomSupplemental(send: SendCommand): Promise<DomSupplementa
             }
           }
 
-          // 3. 递归扫描同源 iframe
-          for (const frame of doc.querySelectorAll('iframe, frame')) {
+          // 3. 递归扫描同源 iframe（记录精确 framePath）
+          const frames = Array.from(doc.querySelectorAll('iframe, frame'));
+          for (let frameIdx = 0; frameIdx < frames.length; frameIdx++) {
+            const frame = frames[frameIdx];
             const name = clean(frame.getAttribute('title') || frame.getAttribute('name') || 'iframe').slice(0, 100);
             const url = String(frame.getAttribute('src') || '').slice(0, 300);
             try {
@@ -718,16 +979,16 @@ async function collectDomSupplemental(send: SendCommand): Promise<DomSupplementa
               if (!childDoc || !childDoc.body) continue;
               const bodyText = clean(childDoc.body.innerText || childDoc.body.textContent || '').slice(0, 8000);
               if (bodyText) iframeSections.push({ name, url, text: bodyText });
-              scanDoc(childDoc, name || url, url);
+              scanDoc(childDoc, name || url, url, [...framePath, frameIdx]);
             } catch {
               // 跨域 iframe 遵守同源策略，后续仅通过 CDP AXTree 做只读提取
             }
           }
         };
 
-        scanDoc(document, '', '');
+        scanDoc(document, '', '', []);
         const visibleTextFallback = clean(document.body?.innerText || '').slice(0, 8000);
-        return { loading, tables, scrollContainers, iframeSections, visibleTextFallback };
+        return { loading, tables, tableBindings, scrollContainers, iframeSections, visibleTextFallback };
       })()`,
     });
     return result?.value;
@@ -934,96 +1195,193 @@ export async function collectPageSnapshot(
     headings,
     links,
     ...(tables.length > 0 ? { tables } : {}),
+    ...(domSupplemental?.tableBindings?.length ? { tableBindings: domSupplemental.tableBindings } : {}),
     ...(frameInfos.length > 0 ? { frames: frameInfos } : {}),
     ...(domSupplemental ? { loading: domSupplemental.loading } : {}),
     ...(domSupplemental?.scrollContainers?.length ? { scrollContainers: domSupplemental.scrollContainers } : {}),
   };
 }
 
-/** 合并虚拟滚动或分页表格的重叠切片：仅去重上一页末尾与本页开头的连续重叠行，绝不误删合法重复业务行。 */
+function hasReliableMeta(meta: TableRowIdentity[] | undefined, length: number): meta is TableRowIdentity[] {
+  if (!meta || meta.length !== length || length === 0) return false;
+  return meta.every(item => (typeof item?.rowKey === 'string' && item.rowKey.length > 0)
+    || (typeof item?.rowIndex === 'number' && Number.isInteger(item.rowIndex) && item.rowIndex > 0));
+}
+
+function rowIdentityToken(item: TableRowIdentity | undefined): string | undefined {
+  if (!item) return undefined;
+  if (typeof item.rowKey === 'string' && item.rowKey.length > 0) return `k:${item.rowKey}`;
+  if (typeof item.rowIndex === 'number' && Number.isInteger(item.rowIndex) && item.rowIndex > 0) return `i:${item.rowIndex}`;
+  return undefined;
+}
+
+/**
+ * 合并分页或虚拟滚动表格数据：
+ * - mode === 'pagination'（真实分页）：严禁仅凭文本去重，仅在具备可靠 rowKey/rowIndex 且标识与内容一致时去重，防止跨页相同内容合法记录丢失；
+ * - mode === 'virtual_scroll'（虚拟滚动，默认兼容）：优先按可靠行标识精准去重；无可靠标识时仅在连续重叠 >= 2 行时合并重叠，避免单行巧合误删。
+ */
 export function mergePaginatedTableRows(
   existing: string[][],
   incoming: string[][],
-): { rows: string[][]; deduped: boolean } {
-  if (!existing.length) return { rows: incoming.map(r => [...r]), deduped: false };
-  if (!incoming.length) return { rows: existing, deduped: false };
-  const rowKey = (row: string[]) => JSON.stringify(row);
+  options: MergePaginatedRowsOptions = {},
+): { rows: string[][]; deduped: boolean; meta: TableRowIdentity[]; identityReliable: boolean } {
+  const mode = options.mode ?? 'virtual_scroll';
+  const existingMeta = options.existingMeta ?? existing.map(() => ({}));
+  const incomingMeta = options.incomingMeta ?? incoming.map(() => ({}));
+  if (!existing.length) {
+    return {
+      rows: incoming.map(r => [...r]),
+      deduped: false,
+      meta: incomingMeta.map(m => ({ ...m })),
+      identityReliable: hasReliableMeta(options.incomingMeta, incoming.length),
+    };
+  }
+  if (!incoming.length) {
+    return {
+      rows: existing,
+      deduped: false,
+      meta: existingMeta.map(m => ({ ...m })),
+      identityReliable: hasReliableMeta(options.existingMeta, existing.length),
+    };
+  }
+
+  const rowTextSig = (row: string[]) => JSON.stringify(row);
+  const reliableBoth = hasReliableMeta(options.existingMeta, existing.length)
+    && hasReliableMeta(options.incomingMeta, incoming.length);
+
+  if (reliableBoth) {
+    const seen = new Map<string, string>();
+    for (let i = 0; i < existing.length; i++) {
+      const token = rowIdentityToken(existingMeta[i]);
+      if (token) seen.set(token, rowTextSig(existing[i]));
+    }
+    const nextRows = existing.map(r => [...r]);
+    const nextMeta = existingMeta.map(m => ({ ...m }));
+    let deduped = false;
+    for (let i = 0; i < incoming.length; i++) {
+      const token = rowIdentityToken(incomingMeta[i]);
+      const sig = rowTextSig(incoming[i]);
+      if (token && seen.has(token) && seen.get(token) === sig) {
+        deduped = true;
+        continue;
+      }
+      if (token && !seen.has(token)) seen.set(token, sig);
+      nextRows.push([...incoming[i]]);
+      nextMeta.push({ ...incomingMeta[i] });
+    }
+    return { rows: nextRows, deduped, meta: nextMeta, identityReliable: true };
+  }
+
+  // 真实分页无可靠行标识时，直接顺序保留全部记录，绝不按纯文本去重丢行。
+  if (mode === 'pagination') {
+    return {
+      rows: [...existing.map(r => [...r]), ...incoming.map(r => [...r])],
+      deduped: false,
+      meta: [...existingMeta.map(m => ({ ...m })), ...incomingMeta.map(m => ({ ...m }))],
+      identityReliable: false,
+    };
+  }
+
+  // 虚拟滚动无可靠行标识时，仅合并首尾连续重叠 >= 2 行的切片，避免单行偶发文本碰撞误删合法记录。
   const maxOverlap = Math.min(existing.length, incoming.length);
-  for (let overlap = maxOverlap; overlap >= 1; overlap--) {
+  for (let overlap = maxOverlap; overlap >= 2; overlap--) {
     let matched = true;
     for (let i = 0; i < overlap; i++) {
-      if (rowKey(existing[existing.length - overlap + i]) !== rowKey(incoming[i])) {
+      if (rowTextSig(existing[existing.length - overlap + i]) !== rowTextSig(incoming[i])) {
         matched = false;
         break;
       }
     }
     if (matched) {
       return {
-        rows: [...existing, ...incoming.slice(overlap).map(r => [...r])],
+        rows: [...existing.map(r => [...r]), ...incoming.slice(overlap).map(r => [...r])],
         deduped: true,
+        meta: [...existingMeta.map(m => ({ ...m })), ...incomingMeta.slice(overlap).map(m => ({ ...m }))],
+        identityReliable: false,
       };
     }
   }
   return {
-    rows: [...existing, ...incoming.map(r => [...r])],
+    rows: [...existing.map(r => [...r]), ...incoming.map(r => [...r])],
     deduped: false,
+    meta: [...existingMeta.map(m => ({ ...m })), ...incomingMeta.map(m => ({ ...m }))],
+    identityReliable: false,
   };
 }
 
-/** 固定静态函数：点击页面内的“下一页”按钮或滚动虚拟容器以推进分页。 */
-async function advanceTablePagination(send: SendCommand): Promise<'clicked_next' | 'scrolled' | 'end'> {
+/** 固定静态函数：仅在目标 framePath 与 docTableIndex 严格绑定的作用域内点击“下一页”或滚动所属容器，归属不明时返回 ambiguous 不猜测。 */
+export async function advanceTablePagination(
+  send: SendCommand,
+  target: { framePath: number[]; docTableIndex: number },
+): Promise<'clicked_next' | 'scrolled' | 'end' | 'ambiguous' | 'missing'> {
   try {
-    const { result } = await send<{ result?: { value?: 'clicked_next' | 'scrolled' | 'end' } }>('Runtime.evaluate', {
+    const safePath = JSON.stringify(target.framePath);
+    const safeIndex = Math.trunc(target.docTableIndex);
+    const { result } = await send<{ result?: { value?: 'clicked_next' | 'scrolled' | 'end' | 'ambiguous' | 'missing' } }>('Runtime.evaluate', {
       returnByValue: true,
       expression: `(() => {
-        const isVisible = (el) => {
-          if (!el || el.nodeType !== 1) return false;
-          if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
-          const style = el.ownerDocument?.defaultView?.getComputedStyle?.(el);
-          if (!style) return true;
-          return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) !== 0;
-        };
-        const isDisabled = (el) => el.disabled === true
-          || el.getAttribute('aria-disabled') === 'true'
-          || el.classList?.contains('disabled')
-          || el.getAttribute('disabled') !== null;
-        const candidates = Array.from(document.querySelectorAll(
-          'button, a[href], [role="button"], [rel="next"], [data-page="next"]'
-        ));
-        const nextBtn = candidates.find(el => {
-          if (!isVisible(el) || isDisabled(el)) return false;
-          const label = ((el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')).trim();
-          const rel = (el.getAttribute('rel') || '').toLowerCase();
-          const dataPage = (el.getAttribute('data-page') || '').toLowerCase();
-          return rel === 'next' || dataPage === 'next' || /^(?:下一页|下页|next(?:\\s+page)?|[>›»])$/iu.test(label)
-            || /下一页|next\\s*page/iu.test(label);
-        });
-        if (nextBtn) {
-          nextBtn.click();
+        ${sharedTableBindingHelperJs}
+        const framePath = ${safePath};
+        const docTableIndex = ${safeIndex};
+        let targetDoc = document;
+        for (const frameIdx of framePath) {
+          const frames = targetDoc.querySelectorAll('iframe, frame');
+          const frame = frames[frameIdx];
+          if (!frame) return 'missing';
+          try {
+            if (!frame.contentDocument) return 'missing';
+            targetDoc = frame.contentDocument;
+          } catch {
+            return 'missing';
+          }
+        }
+        const allTables = listVisibleTables(targetDoc);
+        const table = allTables[docTableIndex];
+        if (!table) return 'missing';
+        const binding = resolveTablePaginationBinding(targetDoc, table, allTables);
+        if (binding.state === 'ambiguous') return 'ambiguous';
+        if (binding.state === 'bound_next' && binding.button) {
+          binding.button.click();
           return 'clicked_next';
         }
-        const scrollCandidates = Array.from(document.querySelectorAll('[role="grid"], [role="table"], [role="list"], .virtual-list, [style*="overflow"]'));
-        for (const el of scrollCandidates) {
-          if (!isVisible(el)) continue;
-          if (el.scrollHeight > el.clientHeight + 8 && el.scrollTop + el.clientHeight < el.scrollHeight - 4) {
-            el.scrollTop = Math.min(el.scrollHeight, el.scrollTop + Math.max(120, Math.floor(el.clientHeight * 0.85)));
-            return 'scrolled';
-          }
+        if (binding.state === 'bound_scroll' && binding.scrollEl) {
+          const el = binding.scrollEl;
+          el.scrollTop = Math.min(el.scrollHeight, el.scrollTop + Math.max(120, Math.floor(el.clientHeight * 0.85)));
+          return 'scrolled';
         }
         return 'end';
       })()`,
     });
-    return result?.value ?? 'end';
+    return result?.value ?? 'missing';
   } catch {
-    return 'end';
+    return 'missing';
   }
+}
+
+function sameFramePath(a: number[], b: number[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function findBoundTable(
+  snapshot: CollectedPageSnapshot,
+  binding: TablePaginationBinding,
+): { table: BrowserPageTable; binding: TablePaginationBinding } | undefined {
+  const matchedBinding = snapshot.tableBindings?.find(
+    item => sameFramePath(item.framePath, binding.framePath) && item.docTableIndex === binding.docTableIndex,
+  );
+  if (!matchedBinding) return undefined;
+  const table = snapshot.tables?.find(t => t.index === matchedBinding.index);
+  if (!table) return undefined;
+  return { table, binding: matchedBinding };
 }
 
 /**
  * 在浏览器内部自动翻页或滚动虚拟容器读取完整表格：
  * - 单次工具调用即可拉齐多页表格数据，显著减少模型往返次数与 Token；
- * - 有界预算：默认最多 10 页（上限 20）、2000 行、总耗时 15s；
- * - 每页核验是否触发登录/验证码挑战；无法推进或连续两页内容完全相同时立即收敛。
+ * - 严格绑定目标表格、分页控件与所在同源 frame，归属歧义或表头变更时停止并返回部分结果；
+ * - 区分真实分页与虚拟滚动，绝不仅凭文本去重丢失跨页相同内容的合法记录。
  */
 export async function collectPaginatedTables(
   send: SendCommand,
@@ -1034,70 +1392,118 @@ export async function collectPaginatedTables(
   const maxTotalRows = 2_000;
   const deadline = Date.now() + Math.min(15_000, Math.max(1_000, options.timeoutMs ?? 15_000));
   const first = await collectPageSnapshot(send, page, { includeValues: options.includeValues, frameId: options.frameId });
+  const hasExplicitTableIndex = options.tableIndex !== undefined;
   const targetIndex = options.tableIndex ?? 0;
-  const baseTable = first.tables?.find(t => t.index === targetIndex) ?? first.tables?.[0];
+  const baseTable = hasExplicitTableIndex
+    ? first.tables?.find(t => t.index === targetIndex)
+    : (first.tables?.find(t => t.index === 0) ?? first.tables?.[0]);
   if (!baseTable) return first;
 
+  const baseBinding = first.tableBindings?.find(b => b.index === baseTable.index);
+  // 若缺少精确绑定信息或分页控件归属存在歧义，立即返回部分结果，绝不猜测推进非目标表格。
+  if (!baseBinding || baseBinding.paginationBinding === 'ambiguous') {
+    const partialTable: BrowserPageTable = {
+      ...baseTable,
+      pagesRead: 1,
+      completeness: baseBinding?.paginationBinding === 'ambiguous'
+        ? 'partial'
+        : (baseTable.totalRowsHint !== null
+          ? (baseTable.rows.length >= baseTable.totalRowsHint ? 'complete' : 'partial')
+          : 'unknown'),
+    };
+    const updatedTables = (first.tables ?? [baseTable]).map(t => (t.index === baseTable.index ? partialTable : t));
+    return { ...first, tables: updatedTables };
+  }
+
   let mergedRows = baseTable.rows.map(r => [...r]);
+  let mergedMeta: TableRowIdentity[] = baseBinding.rowIdentities.map(m => ({ ...m }));
   let deduped = false;
   let pagesRead = 1;
   let lastPageSig = JSON.stringify(baseTable.rows);
+  let lastPageIdSig = JSON.stringify(baseBinding.rowIdentities);
   let lastPagination = baseTable.pagination;
-  let stoppedReason: 'end' | 'budget' | 'unchanged' = 'end';
+  const baseHeadersSig = JSON.stringify(baseTable.headers);
+  let stoppedReason: 'end' | 'budget' | 'unchanged' | 'ambiguous' = 'end';
   let totalRowsHint = baseTable.totalRowsHint;
 
   while (pagesRead < maxPages && mergedRows.length < maxTotalRows && Date.now() < deadline) {
-    const step = await advanceTablePagination(send);
+    if (baseBinding.paginationBinding === 'none') {
+      stoppedReason = 'end';
+      break;
+    }
+    const step = await advanceTablePagination(send, {
+      framePath: baseBinding.framePath,
+      docTableIndex: baseBinding.docTableIndex,
+    });
     if (step === 'end') {
       stoppedReason = 'end';
       break;
     }
+    if (step === 'ambiguous' || step === 'missing') {
+      stoppedReason = 'ambiguous';
+      break;
+    }
+    const mergeMode = step === 'clicked_next' ? 'pagination' : 'virtual_scroll';
+
     // 等待异步翻页/渲染完成
     let changed = false;
-    let nextSnap: CollectedPageSnapshot | undefined;
+    let nextMatch: { table: BrowserPageTable; binding: TablePaginationBinding } | undefined;
     const waitEnd = Math.min(deadline, Date.now() + 2_500);
     while (Date.now() < waitEnd) {
       await new Promise<void>(resolve => setTimeout(resolve, 90));
       const candidate = await collectPageSnapshot(send, page, { includeValues: options.includeValues, frameId: options.frameId });
-      const tbl = candidate.tables?.find(t => t.index === baseTable.index) ?? candidate.tables?.[0];
-      if (!tbl) continue;
-      const sig = JSON.stringify(tbl.rows);
-      if (sig !== lastPageSig || (tbl.pagination && tbl.pagination !== lastPagination)) {
+      const found = findBoundTable(candidate, baseBinding);
+      if (!found) continue;
+      const sig = JSON.stringify(found.table.rows);
+      const idSig = JSON.stringify(found.binding.rowIdentities);
+      const paginationChanged = Boolean(found.table.pagination && found.table.pagination !== lastPagination);
+      if (sig !== lastPageSig || idSig !== lastPageIdSig || paginationChanged) {
         if (!candidate.loading) {
-          nextSnap = candidate;
+          nextMatch = found;
           changed = true;
           break;
         }
       }
     }
-    if (!changed || !nextSnap) {
+    if (!changed || !nextMatch) {
       stoppedReason = 'unchanged';
       break;
     }
-    const nextTable = nextSnap.tables?.find(t => t.index === baseTable.index) ?? nextSnap.tables?.[0];
-    if (!nextTable) break;
-    const nextSig = JSON.stringify(nextTable.rows);
-    if (nextSig === lastPageSig) {
+    // 校验目标表格表头未被页面跳转或 DOM 重排污染
+    if (JSON.stringify(nextMatch.table.headers) !== baseHeadersSig) {
+      stoppedReason = 'ambiguous';
+      break;
+    }
+    const nextSig = JSON.stringify(nextMatch.table.rows);
+    const nextIdSig = JSON.stringify(nextMatch.binding.rowIdentities);
+    const paginationChanged = Boolean(nextMatch.table.pagination && nextMatch.table.pagination !== lastPagination);
+    if (nextSig === lastPageSig && nextIdSig === lastPageIdSig && !paginationChanged) {
       stoppedReason = 'unchanged';
       break;
     }
     pagesRead += 1;
     lastPageSig = nextSig;
-    lastPagination = nextTable.pagination ?? lastPagination;
-    if (nextTable.totalRowsHint !== null && nextTable.totalRowsHint > (totalRowsHint ?? 0)) {
-      totalRowsHint = nextTable.totalRowsHint;
+    lastPageIdSig = nextIdSig;
+    lastPagination = nextMatch.table.pagination ?? lastPagination;
+    if (nextMatch.table.totalRowsHint !== null && nextMatch.table.totalRowsHint > (totalRowsHint ?? 0)) {
+      totalRowsHint = nextMatch.table.totalRowsHint;
     }
-    const merged = mergePaginatedTableRows(mergedRows, nextTable.rows);
+    const merged = mergePaginatedTableRows(mergedRows, nextMatch.table.rows, {
+      mode: mergeMode,
+      existingMeta: mergedMeta,
+      incomingMeta: nextMatch.binding.rowIdentities,
+    });
     mergedRows = merged.rows.slice(0, maxTotalRows);
+    mergedMeta = merged.meta.slice(0, maxTotalRows);
     deduped = deduped || merged.deduped;
   }
 
-  if (pagesRead >= maxPages || mergedRows.length >= maxTotalRows || Date.now() >= deadline) {
+  if (stoppedReason !== 'ambiguous' && (pagesRead >= maxPages || mergedRows.length >= maxTotalRows || Date.now() >= deadline)) {
     stoppedReason = totalRowsHint !== null && mergedRows.length >= totalRowsHint ? 'end' : 'budget';
   }
 
   const completeness: BrowserPageTable['completeness'] =
-    stoppedReason === 'budget'
+    stoppedReason === 'budget' || stoppedReason === 'ambiguous'
       ? 'partial'
       : totalRowsHint !== null
         ? (mergedRows.length >= totalRowsHint ? 'complete' : 'partial')

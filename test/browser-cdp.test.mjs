@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  collectPageContent, collectPageSnapshot, collectTargets, dispatchBrowserAction, markDispatch, pageContentFromSnapshot,
-  scrollSnapshotIntoView,
+  advanceTablePagination, collectPageContent, collectPageSnapshot, collectPaginatedTables, collectTargets,
+  dispatchBrowserAction, markDispatch, mergePaginatedTableRows, pageContentFromSnapshot, scrollSnapshotIntoView,
 } from '../electron/browser-cdp.ts';
 import { browserReadSchema } from '../src/shared/contract.ts';
 
@@ -1862,4 +1862,201 @@ test('dispatchBrowserAction 支持按 targetId 滚动虚拟列表容器', async 
   );
   assert.equal(receipt.state, 'dispatched');
   assert.equal(calls.some(c => c.method === 'Runtime.callFunctionOn'), true);
+});
+
+test('P1-2：真实分页跨页相同内容合法记录不丢失，虚拟滚动按可靠行标识精准去重', async () => {
+  // 审查用例：2 页共 4 条记录，跨页首尾两条内容相同但独立，无 rowKey 时真实分页必须完整保留 4 条
+  const realPaginated = mergePaginatedTableRows(
+    [['华东', '100'], ['华南', '100']],
+    [['华南', '100'], ['华北', '200']],
+    { mode: 'pagination' },
+  );
+  assert.equal(realPaginated.deduped, false);
+  assert.equal(realPaginated.rows.length, 4);
+
+  // 真实分页若提供唯一 rowKey 且键与内容一致，可安全去重重叠行
+  const keyedPaginated = mergePaginatedTableRows(
+    [['华东', '100'], ['华南', '100']],
+    [['华南', '100'], ['华北', '200']],
+    {
+      mode: 'pagination',
+      existingMeta: [{ rowKey: 'id-1' }, { rowKey: 'id-2' }],
+      incomingMeta: [{ rowKey: 'id-2' }, { rowKey: 'id-3' }],
+    },
+  );
+  assert.equal(keyedPaginated.deduped, true);
+  assert.equal(keyedPaginated.identityReliable, true);
+  assert.equal(keyedPaginated.rows.length, 3);
+
+  // 真实分页跨页内容相同但 rowKey 不同（两条独立业务记录）必须保留 4 条
+  const distinctKeyPaginated = mergePaginatedTableRows(
+    [['华东', '100'], ['华南', '100']],
+    [['华南', '100'], ['华北', '200']],
+    {
+      mode: 'pagination',
+      existingMeta: [{ rowKey: 'id-1' }, { rowKey: 'id-2' }],
+      incomingMeta: [{ rowKey: 'id-3' }, { rowKey: 'id-4' }],
+    },
+  );
+  assert.equal(distinctKeyPaginated.deduped, false);
+  assert.equal(distinctKeyPaginated.rows.length, 4);
+
+  // 虚拟滚动有 aria-rowindex 时精准去重
+  const vscrollIndexed = mergePaginatedTableRows(
+    [['A', '1'], ['B', '2'], ['C', '3']],
+    [['C', '3'], ['D', '4']],
+    {
+      mode: 'virtual_scroll',
+      existingMeta: [{ rowIndex: 1 }, { rowIndex: 2 }, { rowIndex: 3 }],
+      incomingMeta: [{ rowIndex: 3 }, { rowIndex: 4 }],
+    },
+  );
+  assert.equal(vscrollIndexed.deduped, true);
+  assert.equal(vscrollIndexed.rows.length, 4);
+
+  // 虚拟滚动无行标识时，单行巧合不误删；连续 >= 2 行重叠才合并
+  const vscrollSingle = mergePaginatedTableRows(
+    [['A', '1'], ['B', '2']],
+    [['B', '2'], ['C', '3']],
+    { mode: 'virtual_scroll' },
+  );
+  assert.equal(vscrollSingle.deduped, false);
+  assert.equal(vscrollSingle.rows.length, 4);
+  assert.equal(vscrollSingle.identityReliable, false);
+
+  // 端到端 mock collectPaginatedTables：2 页共 4 条、跨页相同内容无 rowKey、pagination 从 1/2 变为 2/2
+  let pageNo = 1;
+  const send = async (method, params) => {
+    if (method === 'Accessibility.getFullAXTree') return { nodes: [] };
+    if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main', url: 'https://example.test/' }, childFrames: [] } };
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
+    if (method === 'Runtime.evaluate') {
+      const expr = params.expression || '';
+      if (expr.includes('const framePath =')) {
+        if (pageNo < 2) { pageNo = 2; return { result: { value: 'clicked_next' } }; }
+        return { result: { value: 'end' } };
+      }
+      return {
+        result: {
+          value: {
+            loading: false,
+            tables: [{
+              index: 0,
+              headers: ['区域', '金额'],
+              rows: pageNo === 1 ? [['华东', '100'], ['华南', '100']] : [['华南', '100'], ['华北', '200']],
+              totalRowsHint: 4,
+              pagination: `第 ${pageNo}/2 页`,
+            }],
+            tableBindings: [{
+              index: 0,
+              framePath: [],
+              docTableIndex: 0,
+              paginationBinding: pageNo === 1 ? 'bound_next' : 'end_bound',
+              rowIdentities: [{}, {}],
+            }],
+            scrollContainers: [],
+            iframeSections: [],
+            visibleTextFallback: '',
+          },
+        },
+      };
+    }
+    throw new Error('Unexpected CDP command ' + method);
+  };
+  const snap = await collectPaginatedTables(send, { url: 'https://example.test/', title: '同内容跨页' }, { maxPages: 5 });
+  assert.equal(snap.tables[0].rows.length, 4);
+  assert.equal(snap.tables[0].pagesRead, 2);
+  assert.equal(snap.tables[0].completeness, 'complete');
+  assert.equal(snap.tables[0].deduped, undefined);
+});
+
+test('P1-3：多表格与同源 iframe 绑定推进，分页归属歧义时返回 partial 不猜测', async () => {
+  // 1. 歧义布局：多表共享分页器 -> 直接返回 partial，pagesRead === 1，绝不调用推进脚本
+  let advanceCalls = 0;
+  const ambiguousSend = async (method, params) => {
+    if (method === 'Accessibility.getFullAXTree') return { nodes: [] };
+    if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main', url: 'https://example.test/' }, childFrames: [] } };
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
+    if (method === 'Runtime.evaluate') {
+      if ((params.expression || '').includes('const framePath =')) {
+        advanceCalls += 1;
+        return { result: { value: 'clicked_next' } };
+      }
+      return {
+        result: {
+          value: {
+            loading: false,
+            tables: [
+              { index: 0, headers: ['表1'], rows: [['a1']], totalRowsHint: 2 },
+              { index: 1, headers: ['表2'], rows: [['b1']], totalRowsHint: 2 },
+            ],
+            tableBindings: [
+              { index: 0, framePath: [], docTableIndex: 0, paginationBinding: 'ambiguous', rowIdentities: [{ rowKey: 'a1' }] },
+              { index: 1, framePath: [], docTableIndex: 1, paginationBinding: 'ambiguous', rowIdentities: [{ rowKey: 'b1' }] },
+            ],
+            scrollContainers: [],
+            iframeSections: [],
+            visibleTextFallback: '',
+          },
+        },
+      };
+    }
+    throw new Error('Unexpected CDP command ' + method);
+  };
+  const ambSnap = await collectPaginatedTables(ambiguousSend, { url: 'https://example.test/', title: '歧义' }, { tableIndex: 1 });
+  assert.equal(advanceCalls, 0);
+  assert.equal(ambSnap.tables[1].pagesRead, 1);
+  assert.equal(ambSnap.tables[1].completeness, 'partial');
+
+  // 2. 指定 tableIndex 指向同源 iframe 内表格 -> 推进表达式精确传入 framePath=[0], docTableIndex=0，且绝不推进表 0
+  const advanceTargets = [];
+  let iframePage = 1;
+  const iframeSend = async (method, params) => {
+    if (method === 'Accessibility.getFullAXTree') return { nodes: [] };
+    if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main', url: 'https://example.test/' }, childFrames: [] } };
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
+    if (method === 'Runtime.evaluate') {
+      const expr = params.expression || '';
+      if (expr.includes('const framePath =')) {
+        const pathMatch = expr.match(/const framePath = (\[[^\]]*\]);/u);
+        const idxMatch = expr.match(/const docTableIndex = (\d+);/u);
+        advanceTargets.push({ framePath: JSON.parse(pathMatch[1]), docTableIndex: Number(idxMatch[1]) });
+        if (iframePage < 2) { iframePage = 2; return { result: { value: 'clicked_next' } }; }
+        return { result: { value: 'end' } };
+      }
+      return {
+        result: {
+          value: {
+            loading: false,
+            tables: [
+              { index: 0, headers: ['主表'], rows: [['m1']], totalRowsHint: 2 },
+              { index: 1, frameName: 'orders-frame', headers: ['订单'], rows: iframePage === 1 ? [['o1']] : [['o2']], totalRowsHint: 2, pagination: `第 ${iframePage}/2 页` },
+            ],
+            tableBindings: [
+              { index: 0, framePath: [], docTableIndex: 0, paginationBinding: 'bound_next', rowIdentities: [{ rowKey: 'm1' }] },
+              { index: 1, framePath: [0], docTableIndex: 0, paginationBinding: iframePage === 1 ? 'bound_next' : 'end_bound', rowIdentities: [{ rowKey: iframePage === 1 ? 'o1' : 'o2' }] },
+            ],
+            scrollContainers: [],
+            iframeSections: [],
+            visibleTextFallback: '',
+          },
+        },
+      };
+    }
+    throw new Error('Unexpected CDP command ' + method);
+  };
+  const iframeSnap = await collectPaginatedTables(iframeSend, { url: 'https://example.test/', title: 'iframe 表格' }, { tableIndex: 1 });
+  assert.ok(advanceTargets.length >= 1);
+  assert.deepEqual(advanceTargets[0], { framePath: [0], docTableIndex: 0 });
+  assert.deepEqual(iframeSnap.tables[0].rows, [['m1']]);
+  assert.deepEqual(iframeSnap.tables[1].rows, [['o1'], ['o2']]);
+  assert.equal(iframeSnap.tables[1].completeness, 'complete');
+
+  // 3. 显式传入不存在的 tableIndex 时不回退到表格 0
+  const missingSnap = await collectPaginatedTables(iframeSend, { url: 'https://example.test/', title: '越界' }, { tableIndex: 9 });
+  assert.equal(missingSnap.tables[0].pagesRead, undefined);
+
+  // 4. advanceTablePagination 自身对异常响应降级为 missing
+  const broken = await advanceTablePagination(async () => { throw new Error('boom'); }, { framePath: [0], docTableIndex: 0 });
+  assert.equal(broken, 'missing');
 });

@@ -6,6 +6,7 @@ import {
   formatTaskBrowserRouteGuidance,
   matchesDesktopBrowserBrand,
   resolveTaskBrowserRoute,
+  SessionBrowserRouteStore,
 } from '../src/runtime/browser-route.ts';
 import { TurnProgressGuard } from '../src/runtime/progress-guard.ts';
 import { mergePaginatedTableRows, pageContentFromSnapshot } from '../electron/browser-cdp.ts';
@@ -40,6 +41,80 @@ test('resolveTaskBrowserRoute 准确区分本机 Edge/Chrome、工作浏览器�
   const pref = resolveTaskBrowserRoute({ userText: '查一下最新公告', preferWorkBrowser: true });
   assert.equal(pref.mode, 'work_browser');
   assert.equal(pref.source, 'session_preference');
+});
+
+test('P1-1：常用中文表达、否定语境切换与续发任务目标继承', () => {
+  // 常用中文表达识别为本机真实浏览器
+  for (const prompt of ['打开本地浏览器', '用电脑上的浏览器查下报表', '打开默认浏览器看看', '操作我打开的浏览器']) {
+    const r = resolveTaskBrowserRoute({ userText: prompt });
+    assert.equal(r.mode, 'desktop_browser', `未识别为 desktop_browser: ${prompt}`);
+    assert.equal(r.desktopBrowser, 'any_desktop_browser', `应归为 any_desktop_browser: ${prompt}`);
+    assert.equal(r.source, 'user_prompt');
+  }
+
+  // 否定语境：被否定的目标不得作为正选
+  const negEdgeToWork = resolveTaskBrowserRoute({ userText: '不要用 Edge 浏览器，使用 CreaOne 工作浏览器' });
+  assert.equal(negEdgeToWork.mode, 'work_browser');
+  assert.equal(negEdgeToWork.source, 'user_prompt');
+
+  const negEdgePivotWork = resolveTaskBrowserRoute({ userText: '不要用 Edge 浏览器改用 CreaOne 工作浏览器' });
+  assert.equal(negEdgePivotWork.mode, 'work_browser');
+  assert.equal(negEdgePivotWork.source, 'user_prompt');
+
+  const negChromeToEdge = resolveTaskBrowserRoute({ userText: '别用 Chrome，改用 Edge 浏览器' });
+  assert.equal(negChromeToEdge.mode, 'desktop_browser');
+  assert.equal(negChromeToEdge.desktopBrowser, 'edge');
+
+  const negWorkToLocal = resolveTaskBrowserRoute({ userText: '不要用工作浏览器，打开本地浏览器' });
+  assert.equal(negWorkToLocal.mode, 'desktop_browser');
+  assert.equal(negWorkToLocal.desktopBrowser, 'any_desktop_browser');
+
+  const negEn = resolveTaskBrowserRoute({ userText: 'Use work browser instead of Edge' });
+  assert.equal(negEn.mode, 'work_browser');
+
+  const edgeKeepPositive = resolveTaskBrowserRoute({ userText: '在 Edge 里不要用无痕模式打开报表' });
+  assert.equal(edgeKeepPositive.mode, 'desktop_browser');
+  assert.equal(edgeKeepPositive.desktopBrowser, 'edge');
+
+  // 品牌与通用词共存时，具体品牌优先
+  const localEdge = resolveTaskBrowserRoute({ userText: '打开本地 Edge 浏览器' });
+  assert.equal(localEdge.mode, 'desktop_browser');
+  assert.equal(localEdge.desktopBrowser, 'edge');
+
+  // 否定工作浏览器且无其他正向目标时，不回退会话偏好
+  const negPref = resolveTaskBrowserRoute({ userText: '不要用工作浏览器', preferWorkBrowser: true });
+  assert.equal(negPref.mode, 'auto');
+
+  // 同会话续发任务目标继承与切换
+  const store = new SessionBrowserRouteStore();
+  const r1 = store.resolveAndUpdate('sess-1', { userText: '在 Edge 里打开报表' });
+  assert.equal(r1.mode, 'desktop_browser');
+  assert.equal(r1.desktopBrowser, 'edge');
+  assert.equal(r1.source, 'user_prompt');
+
+  const r2 = store.resolveAndUpdate('sess-1', { userText: '点下一页并汇总金额' });
+  assert.equal(r2.mode, 'desktop_browser');
+  assert.equal(r2.desktopBrowser, 'edge');
+  assert.equal(r2.source, 'inherited');
+  assert.match(formatTaskBrowserRouteGuidance(r2, true), /沿用本会话已锁定的「Microsoft Edge」/u);
+
+  const r3 = store.resolveAndUpdate('sess-1', { userText: '改用工作浏览器读取' });
+  assert.equal(r3.mode, 'work_browser');
+  assert.equal(r3.source, 'user_prompt');
+
+  const r4 = store.resolveAndUpdate('sess-1', { userText: '读取第 2 页' });
+  assert.equal(r4.mode, 'work_browser');
+  assert.equal(r4.source, 'inherited');
+
+  const r5 = store.resolveAndUpdate('sess-1', { userText: '不要用工作浏览器' });
+  assert.equal(r5.mode, 'auto');
+  assert.equal(store.get('sess-1'), undefined);
+
+  // 显式解除锁定
+  store.resolveAndUpdate('sess-2', { userText: '用 Chrome 查订单' });
+  const reset = store.resolveAndUpdate('sess-2', { userText: '恢复自动选择浏览器' });
+  assert.equal(reset.mode, 'auto');
+  assert.equal(store.get('sess-2'), undefined);
 });
 
 test('双向硬边界：锁定 Edge 禁止调用工作浏览器或绑 Chrome；锁定工作浏览器禁止绑真实桌面浏览器', () => {

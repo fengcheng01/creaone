@@ -47,7 +47,8 @@ import { assessShellCommand, runShell, shellInput } from '../tools/shell-tool.ts
 import type { BrowserManager } from './browser-manager.ts';
 import { defaultWorkBrowserGuidance, workBrowserPreference } from './browser-preference.ts';
 import {
-  checkWorkBrowserToolAllowed, formatTaskBrowserRouteGuidance, resolveTaskBrowserRoute, type TaskBrowserRoute,
+  checkWorkBrowserToolAllowed, formatTaskBrowserRouteGuidance, resolveTaskBrowserRoute,
+  SessionBrowserRouteStore, type TaskBrowserRoute,
 } from './browser-route.ts';
 import type { AttachmentStore } from './attachments.ts';
 import {
@@ -349,6 +350,7 @@ export class AgentLoop {
   private readonly backgroundSummaries: BackgroundSummarizer;
   private readonly shutdown = new AbortController();
   private readonly dynamicProbeAttempts = new Map<string, { seen: Set<string>; locked: boolean }>();
+  private readonly browserRoutes = new SessionBrowserRouteStore();
   readonly gate: PermissionGate;
   readonly usage?: TaskUsageTracker;
   private readonly takeInstruction?: (sessionId: string, turnId: string) => string | undefined;
@@ -817,7 +819,7 @@ export class AgentLoop {
         .concat(resolvedAttachments.imageAttachments.map(item => item.meta.name)),
       hasWorkspace: Boolean(root),
     });
-    const browserRoute = resolveTaskBrowserRoute({
+    const browserRoute = this.browserRoutes.resolveAndUpdate(sessionId, {
       userText: content,
       preferWorkBrowser: session.preferWorkBrowser,
     });
@@ -959,7 +961,8 @@ export class AgentLoop {
       }) ?? '' : '';
       const system = this.systemPrompt(session, root, extensions.skills, enabledPlugins, input.skillIds ?? [], 0,
         turn.orchestration?.context.collaborationMode !== 'single', content, skillPrompt.prompt, fastshGuidance,
-        turn.permissionCap, turn.botId, taskProfile.guidance, durationMs => diagnostics.recordMemoryQuery(durationMs)) +
+        turn.permissionCap, turn.botId, taskProfile.guidance, durationMs => diagnostics.recordMemoryQuery(durationMs),
+        browserRoute) +
         (options.systemAppend ? '\n\n' + options.systemAppend : '') +
         (turn.orchestration?.guidance ? '\n\n' + turn.orchestration.guidance : '') +
         (summary ? '\n\n历史对话压缩摘要用于参考，以本轮用户要求为准。' : '');
@@ -1606,7 +1609,7 @@ export class AgentLoop {
   private systemPrompt(session: Session, root: string | null, skills: ReturnType<Store['extensions']>['skills'],
     enabledPlugins: Set<string>, skillIds: string[], depth = 0, dispatchAllowed = true, userText = '',
     resolvedSkillText?: string, fastshGuidance = '', permissionCap?: 'read_only', botId?: string,
-    executionGuidance = '', onMemoryQuery?: (durationMs: number) => void) {
+    executionGuidance = '', onMemoryQuery?: (durationMs: number) => void, frozenBrowserRoute?: TaskBrowserRoute) {
     const skillText = resolvedSkillText ?? resolveSkillPrompt({
       skills, enabledPluginIds: enabledPlugins, scene: session.scene, projectRoot: root,
       explicitSkillIds: skillIds, userText,
@@ -1622,7 +1625,11 @@ export class AgentLoop {
     return [
       '你是 CreaOne 工作台助手。遵守工作空间权限和用户的审批决定。',
       depth === 0 && (() => {
-        const route = resolveTaskBrowserRoute({ userText, preferWorkBrowser: session.preferWorkBrowser });
+        const route = frozenBrowserRoute ?? resolveTaskBrowserRoute({
+          userText,
+          preferWorkBrowser: session.preferWorkBrowser,
+          previousRoute: this.browserRoutes.get(session.id),
+        });
         const workAvailable = enabledPlugins.has('work-browser') && Boolean(this.browser?.get(session.id).supported);
         if (route.mode !== 'auto') return formatTaskBrowserRouteGuidance(route, workAvailable);
         return session.preferWorkBrowser
