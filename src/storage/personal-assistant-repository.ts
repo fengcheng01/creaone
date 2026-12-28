@@ -42,23 +42,69 @@ function stableJson(value: unknown): string {
   return `{${keys.map(k => `${JSON.stringify(k)}:${stableJson(obj[k])}`).join(',')}}`;
 }
 
-/** 计算草案或直接执行请求的语义指纹（绑定话题、类型、项目、标题、载荷与执行通道）。 */
+/** 解析项目任务草案/直接执行的有效描述（缺失有效 payload.description 时回退 summary）。 */
+function resolveEffectiveProjectTaskDescription(payload: Record<string, unknown>, summary: string): string {
+  if (typeof payload.description === 'string' && payload.description.trim().length > 0) {
+    return payload.description;
+  }
+  return truncateSummary(summary);
+}
+
+/** 计算草案或直接执行请求的语义指纹（绑定话题、类型、项目、标题、有效执行摘要、载荷与执行通道）。 */
 export function computeAssistantDraftFingerprint(input: {
   topicId?: string | null;
   draftKind: 'watch' | 'periodic' | 'project_task';
   workspaceId?: string | null;
   title: string;
+  summary?: string;
   payload?: Record<string, unknown>;
   directExecute?: boolean;
 }): string {
   const payload = input.payload ?? {};
+  const normalizedSummary = truncateSummary(input.summary ?? '');
   const canonical = stableJson({
     topicId: input.topicId ?? null,
     draftKind: input.draftKind,
     workspaceId: input.workspaceId ?? null,
     title: input.title,
+    summary: normalizedSummary,
+    ...(input.draftKind === 'project_task'
+      ? { effectiveDescription: resolveEffectiveProjectTaskDescription(payload, normalizedSummary) }
+      : {}),
     directExecute: input.directExecute === true,
     payload,
+  });
+  return createHash('sha256').update(canonical).digest('hex');
+}
+
+/** 计算守望/周期计划的规范化创建指纹（R03：用于幂等重放与冲突检测，严禁跨条件/跨项目泄露旧守望）。 */
+export function computeWatchCreateFingerprint(input: {
+  kind: 'watch' | 'periodic';
+  title: string;
+  prompt: string;
+  workspaceId?: string | null;
+  originTopicId?: string | null;
+  rule: ScheduleRule;
+  timezone: string;
+  stopPolicy: string;
+  watchCondition?: Record<string, unknown>;
+  checkMode: string;
+  notifyPolicy: string;
+  catchUpPolicy: string;
+}): string {
+  const canonical = stableJson({
+    kind: input.kind,
+    title: input.title,
+    prompt: input.prompt,
+    workspaceId: input.workspaceId ?? null,
+    originTopicId: input.originTopicId ?? null,
+    rule: input.rule,
+    timezone: input.timezone,
+    stopPolicy: input.stopPolicy,
+    watchCondition: input.watchCondition ?? {},
+    checkMode: input.checkMode,
+    notifyPolicy: input.notifyPolicy,
+    catchUpPolicy: input.catchUpPolicy,
   });
   return createHash('sha256').update(canonical).digest('hex');
 }
@@ -1174,18 +1220,55 @@ export class PersonalAssistantRepository {
     });
   }
 
-  /** 幂等创建守望/周期计划（支持直接执行免审批路径同样防重复，支持传入时钟便于假时钟测试）。 */
+  /** 幂等创建守望/周期计划（R03：同键必须核验规范化条件与项目授权，冲突抛 40901，禁止泄露旧守望）。 */
   createWatchIdempotent(raw: AssistantWatchCreate, nowDate = new Date()): { watch: AssistantWatch; duplicate: boolean } {
     const input = assistantWatchCreateSchema.parse(raw);
     if (input.workspaceId && !this.isWorkspaceAuthorized(input.workspaceId)) {
       throw new ApiError(40301, '不能为未授权项目创建守望或计划');
     }
+    const requestFp = computeWatchCreateFingerprint({
+      kind: input.kind,
+      title: input.title,
+      prompt: input.prompt,
+      workspaceId: input.workspaceId ?? null,
+      originTopicId: input.originTopicId ?? null,
+      rule: input.rule,
+      timezone: input.timezone,
+      stopPolicy: input.stopPolicy,
+      watchCondition: input.watchCondition,
+      checkMode: input.checkMode,
+      notifyPolicy: input.notifyPolicy,
+      catchUpPolicy: input.catchUpPolicy,
+    });
     return this.store.transaction(() => {
       if (input.idempotencyKey) {
         const existing = this.store.get<WatchRow>(
           `${WATCH_SELECT} WHERE idempotency_key=? LIMIT 1`, input.idempotencyKey,
         );
-        if (existing) return { watch: mapWatch(existing), duplicate: true };
+        if (existing) {
+          const mapped = mapWatch(existing);
+          const existingFp = computeWatchCreateFingerprint({
+            kind: mapped.kind,
+            title: mapped.title,
+            prompt: mapped.prompt,
+            workspaceId: mapped.workspaceId ?? null,
+            originTopicId: mapped.originTopicId ?? null,
+            rule: mapped.rule,
+            timezone: mapped.timezone,
+            stopPolicy: mapped.stopPolicy,
+            watchCondition: mapped.watchCondition,
+            checkMode: mapped.checkMode,
+            notifyPolicy: mapped.notifyPolicy,
+            catchUpPolicy: mapped.catchUpPolicy,
+          });
+          if (existingFp !== requestFp) {
+            throw new ApiError(40901, '相同请求键已被不同条件的守望或计划占用，请使用新的请求键');
+          }
+          if (mapped.workspaceId && !this.isWorkspaceAuthorized(mapped.workspaceId)) {
+            throw new ApiError(40301, '该守望关联的项目授权已撤销');
+          }
+          return { watch: mapped, duplicate: true };
+        }
       }
       const id = `watch-${randomUUID()}`;
       const now = nowDate.toISOString();
@@ -1410,6 +1493,8 @@ export class PersonalAssistantRepository {
           summary: input.summary,
           evidence: input.evidence ?? null,
           ...(input.notifyPayload ?? {}),
+          // R02：强制锁定为运行记录创建时的项目来源，禁止外部载荷覆盖，投递端不读可变守望配置。
+          workspaceId: wsId,
         }),
         now, now,
       );
@@ -1451,15 +1536,27 @@ export class PersonalAssistantRepository {
     });
   }
 
-  /** 批量将已过期的 pending 草案持久落库为 expired（每个条目 revision 仅加 1 次）。 */
+  /** 批量将已过期的 pending 草案持久落库为 expired（R07：按精确 UTC 毫秒判定，兼容带时区偏移存量行，每个条目 revision 仅加 1 次）。 */
   expireStaleDrafts(nowDate = new Date()): number {
+    const nowMs = nowDate.getTime();
     const now = nowDate.toISOString();
-    const info = this.store.run(
-      `UPDATE assistant_action_drafts SET status='expired', revision=revision+1, resolved_at=?
-       WHERE status='pending' AND expires_at <= ?`,
-      now, now,
-    );
-    return Number(info.changes);
+    return this.store.transaction(() => {
+      const pendingRows = this.store.all<{ id: string; expiresAt: string }>(
+        `SELECT id, expires_at AS expiresAt FROM assistant_action_drafts WHERE status='pending'`,
+      );
+      let updated = 0;
+      for (const row of pendingRows) {
+        const expiresMs = Date.parse(row.expiresAt);
+        if (!Number.isFinite(expiresMs) || expiresMs > nowMs) continue;
+        const info = this.store.run(
+          `UPDATE assistant_action_drafts SET status='expired', revision=revision+1, resolved_at=?
+           WHERE id=? AND status='pending'`,
+          now, row.id,
+        );
+        updated += Number(info.changes);
+      }
+      return updated;
+    });
   }
 
   listDrafts(topicId?: string, nowDate = new Date()): AssistantActionDraft[] {
@@ -1477,14 +1574,16 @@ export class PersonalAssistantRepository {
     return row ? mapDraft(row) : null;
   }
 
-  /** 按 idempotencyKey + 语义指纹幂等创建持久化待确认草案（P0-03：同键不同内容返回 40901）。 */
+  /** 按 idempotencyKey + 语义指纹幂等创建持久化待确认草案（P0-03/R04/R07：纳入有效摘要并统一归一 UTC 过期时间）。 */
   createDraft(raw: AssistantDraftCreate): { draft: AssistantActionDraft; duplicate: boolean } {
     const input = assistantDraftCreateSchema.parse(raw);
+    const normalizedSummary = truncateSummary(input.summary);
     const fingerprint = computeAssistantDraftFingerprint({
       topicId: input.topicId ?? null,
       draftKind: input.draftKind,
       workspaceId: input.workspaceId ?? null,
       title: input.title,
+      summary: normalizedSummary,
       payload: input.payload,
       directExecute: input.payload.directExecute === true,
     });
@@ -1499,6 +1598,7 @@ export class PersonalAssistantRepository {
           draftKind: mapped.draftKind,
           workspaceId: mapped.workspaceId,
           title: mapped.title,
+          summary: mapped.summary,
           payload: mapped.payload,
           directExecute: mapped.payload.directExecute === true,
         });
@@ -1509,7 +1609,14 @@ export class PersonalAssistantRepository {
       }
       const id = `draft-${randomUUID()}`;
       const now = nowIso();
-      const expiresAt = input.expiresAt ?? new Date(Date.now() + 24 * 60 * 60_000).toISOString();
+      let expiresAt = new Date(Date.now() + 24 * 60 * 60_000).toISOString();
+      if (input.expiresAt !== undefined) {
+        const parsedMs = Date.parse(input.expiresAt);
+        if (!Number.isFinite(parsedMs)) {
+          throw new ApiError(40001, '无效的草案过期时间');
+        }
+        expiresAt = new Date(parsedMs).toISOString();
+      }
       this.store.run(
         `INSERT INTO assistant_action_drafts(
           id, topic_id, origin_message_id, workspace_id, draft_kind, title, summary,
@@ -1521,7 +1628,7 @@ export class PersonalAssistantRepository {
         input.workspaceId ?? null,
         input.draftKind,
         input.title,
-        truncateSummary(input.summary),
+        normalizedSummary,
         JSON.stringify(input.payload),
         fingerprint,
         input.idempotencyKey,
@@ -1638,7 +1745,7 @@ export class PersonalAssistantRepository {
     });
   }
 
-  /** 在当前事务内写入唯一 project_task + execution_run + execution_outbox 并推进草案为 confirmed。 */
+  /** 在当前事务内写入唯一 project_task（autoStart=false 时仅建 todo 任务卡，不生成 run/outbox）并推进草案为 confirmed。 */
   private insertProjectTaskEntities(
     draft: AssistantActionDraft,
     targetWorkspaceId: string,
@@ -1647,9 +1754,8 @@ export class PersonalAssistantRepository {
     now: string,
   ): AssistantDraftConfirmResult {
     const taskId = `task-${randomUUID()}`;
-    const runId = `run-${randomUUID()}`;
-    const outboxId = `outbox-${randomUUID()}`;
-    const description = typeof mergedPayload.description === 'string' ? mergedPayload.description : draft.summary;
+    const shouldAutoStart = mergedPayload.autoStart !== false;
+    const description = resolveEffectiveProjectTaskDescription(mergedPayload, draft.summary);
     const harnessId = typeof mergedPayload.harnessId === 'string' && mergedPayload.harnessId.trim()
       ? mergedPayload.harnessId.trim() : profile.defaultHarnessId;
     const modelId = typeof mergedPayload.modelId === 'string' ? mergedPayload.modelId : profile.defaultModelId;
@@ -1660,6 +1766,40 @@ export class PersonalAssistantRepository {
     const reasoning = mergedPayload.reasoning === 'auto' || mergedPayload.reasoning === 'low'
       || mergedPayload.reasoning === 'medium' || mergedPayload.reasoning === 'high'
       ? mergedPayload.reasoning : profile.defaultReasoning;
+    // R05：显式 autoStart === false 时仅创建待办任务卡，绝不生成可投递的 run 或 outbox。
+    if (!shouldAutoStart) {
+      this.store.run(
+        `INSERT INTO project_tasks(
+          id, workspace_id, title, description, priority, status, assignee_kind, assignee_id,
+          active_run_id, linked_session_id, acceptance_criteria_json, source_kind, source_ref,
+          dedupe_key, revision, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 'normal', 'todo', 'agent', ?, NULL, NULL, '[]', 'assistant', ?, ?, 1, ?, ?)`,
+        taskId, targetWorkspaceId, draft.title, description,
+        harnessId, draft.id, draft.idempotencyKey, now, now,
+      );
+      this.store.run(
+        `INSERT INTO project_task_events(id, task_id, kind, message, metadata_json, created_at)
+         VALUES (?, ?, 'created', ?, ?, ?)`,
+        randomUUID(), taskId, `个人助手已创建待办任务（待手动启动，目标 Agent：${harnessId}）`,
+        JSON.stringify({ draftId: draft.id, originTopicId: draft.topicId, autoStart: false }), now,
+      );
+      this.store.run(
+        `UPDATE assistant_action_drafts SET
+          status='confirmed', workspace_id=?, payload_json=?,
+          result_entity_kind='project_task', result_entity_id=?,
+          execution_run_id=NULL, outbox_id=NULL,
+          revision=revision+1, resolved_at=?
+         WHERE id=? AND status='pending'`,
+        targetWorkspaceId, JSON.stringify(mergedPayload), taskId, now, draft.id,
+      );
+      return {
+        draft: this.getDraft(draft.id)!,
+        duplicate: false,
+        taskId,
+      };
+    }
+    const runId = `run-${randomUUID()}`;
+    const outboxId = `outbox-${randomUUID()}`;
     this.store.run(
       `INSERT INTO project_tasks(
         id, workspace_id, title, description, priority, status, assignee_kind, assignee_id,
@@ -1750,11 +1890,13 @@ export class PersonalAssistantRepository {
       ...(input.modelSource ? { modelSource: input.modelSource } : {}),
       ...(input.reasoning ? { reasoning: input.reasoning } : {}),
     };
+    const normalizedSummary = truncateSummary(input.description || input.title);
     const fingerprint = computeAssistantDraftFingerprint({
       topicId: input.topicId ?? null,
       draftKind: 'project_task',
       workspaceId: input.workspaceId,
       title: input.title,
+      summary: normalizedSummary,
       payload,
       directExecute: true,
     });
@@ -1772,6 +1914,7 @@ export class PersonalAssistantRepository {
           draftKind: mapped.draftKind,
           workspaceId: mapped.workspaceId,
           title: mapped.title,
+          summary: mapped.summary,
           payload: mapped.payload,
           directExecute: true,
         });
@@ -1813,7 +1956,7 @@ export class PersonalAssistantRepository {
         input.topicId ?? null,
         input.workspaceId,
         input.title,
-        truncateSummary(input.description || input.title),
+        normalizedSummary,
         JSON.stringify(payload),
         fingerprint,
         input.idempotencyKey,
@@ -1896,8 +2039,9 @@ export class PersonalAssistantRepository {
       outputTokens += Number(u.outputTokens ?? 0);
       calls += Number(u.calls ?? 1);
       durationMs += Number(u.durationMs ?? 0);
-      if (typeof u.costUsd === 'number') costTotal += u.costUsd;
-      else if (profile.dailyCostBudgetUsd !== null) costKnown = false;
+      if (typeof u.costUsd === 'number' && Number.isFinite(u.costUsd)) costTotal += u.costUsd;
+      // R10：缺价与是否设置每日成本上限无关，只要任一调用缺乏有限数字成本即标记成本不完整。
+      else costKnown = false;
     }
 
     const totalTokens = inputTokens + outputTokens;

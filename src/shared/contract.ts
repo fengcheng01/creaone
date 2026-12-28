@@ -4017,6 +4017,7 @@ export interface StreamEvents {
     watchId?: string | null;
     taskId?: string | null;
     runId?: string | null;
+    workspaceId?: string | null;
     evidence?: unknown;
     createdAt: string;
   };

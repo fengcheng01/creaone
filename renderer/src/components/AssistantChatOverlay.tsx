@@ -38,6 +38,7 @@ import {
   formatAssistantEngineDisplay,
   isSameAssistantEngineSpec,
 } from "../utils/assistantRouting";
+import { formatWatchNextDue, resolveWatchStatusLabel } from "../utils/assistantWatchFormat";
 import { createLiveOpenHandler } from "../utils/projectControlLive";
 import { rememberTaskFocus } from "../utils/taskFocus";
 
@@ -815,14 +816,16 @@ export const AssistantTopicInlineCards: React.FC<{ sessionId: string }> = ({ ses
         const lastFail = watch.lastResult && watch.lastResult.status === "failed"
           ? String(watch.lastResult.error ?? watch.lastResult.summary ?? "")
           : "";
+        const statusLabel = resolveWatchStatusLabel(watch, profile?.proactiveEnabled ?? true);
+        const formattedDue = formatWatchNextDue(watch.nextDueAt, watch.timezone);
         return (
         <article key={`watch-${watch.id}`} className="pa-action-card is-watch">
           <div className="pa-action-card-head">
             <Clock3 size={13} aria-hidden="true" />
             <strong>{watch.title}</strong>
             <span className="pa-card-meta">
-              {watch.enabled ? "运行中" : "已暂停"} · {watch.notifyPolicy === "always" ? "每次通知" : "异常通知"} · 停止：{watch.stopPolicy}
-              {watch.nextDueAt ? ` · 下次：${watch.nextDueAt.slice(0, 16).replace("T", " ")}` : ""}
+              {statusLabel} · {watch.notifyPolicy === "always" ? "每次通知" : "异常通知"} · 停止：{watch.stopPolicy}
+              {formattedDue ? ` · 下次：${formattedDue}` : ""}
             </span>
           </div>
           {lastFail && (

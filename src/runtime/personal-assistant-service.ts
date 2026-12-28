@@ -364,18 +364,20 @@ export class PersonalAssistantService {
     this.timer = undefined;
   }
 
-  /** 根据库内最早到期守望与自动记忆整理槽位重排定时器。 */
+  /** 根据库内最早到期守望与自动记忆整理槽位重排定时器（R06：全局关闭主动提醒时排除守望，避免空转）。 */
   reschedule(): void {
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
     if (this.disposed || this.signal?.aborted) return;
     const candidates: number[] = [];
-    const nextWatch = this.repository.nextWatchDueAt();
-    if (nextWatch) {
-      const ms = Date.parse(nextWatch);
-      if (Number.isFinite(ms)) candidates.push(ms);
-    }
     const profile = this.getProfile();
+    if (profile.proactiveEnabled) {
+      const nextWatch = this.repository.nextWatchDueAt();
+      if (nextWatch) {
+        const ms = Date.parse(nextWatch);
+        if (Number.isFinite(ms)) candidates.push(ms);
+      }
+    }
     if (profile.memoryUpkeepEnabled && profile.nextMemoryUpkeepAt) {
       const ms = Date.parse(profile.nextMemoryUpkeepAt);
       if (Number.isFinite(ms)) candidates.push(ms);
@@ -386,12 +388,13 @@ export class PersonalAssistantService {
     this.timer = setTimeout(() => {
       this.timer = undefined;
       if (this.disposed || this.signal?.aborted) return;
-      void this.tickWatches()
-        .catch(() => {})
-        .finally(() => {
-          try { this.tickMemoryUpkeep(); } catch { /* 整理异常不影响下次调度 */ }
-          this.reschedule();
-        });
+      const runWatches = this.getProfile().proactiveEnabled
+        ? this.tickWatches().catch(() => {})
+        : Promise.resolve();
+      void runWatches.finally(() => {
+        try { this.tickMemoryUpkeep(); } catch { /* 整理异常不影响下次调度 */ }
+        this.reschedule();
+      });
     }, waitMs);
     this.timer.unref?.();
   }

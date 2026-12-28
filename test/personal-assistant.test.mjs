@@ -1918,7 +1918,11 @@ test('P0-03、P1-01、P1-02、P1-05、P1-06、P1-07、P1-08 综合复现回归',
   let fakeNow = new Date('2026-12-28T10:00:00.000Z');
   const now = () => new Date(fakeNow.getTime());
   const store = new Store(home);
+  let assistantRef;
+  let batchSvcRef;
   t.after(() => {
+    assistantRef?.dispose();
+    batchSvcRef?.dispose();
     store.close();
     rmSync(home, { recursive: true, force: true });
     rmSync(wsARoot, { recursive: true, force: true });
@@ -1927,6 +1931,7 @@ test('P0-03、P1-01、P1-02、P1-05、P1-06、P1-07、P1-08 综合复现回归',
   const wsA = store.createWorkspace({ name: '项目A', kind: 'coding', rootPath: wsARoot });
   const wsB = store.createWorkspace({ name: '项目B', kind: 'coding', rootPath: wsBRoot });
   const assistant = new PersonalAssistantService({ store, now });
+  assistantRef = assistant;
   const tools = new AssistantToolController(() => assistant);
   const homeTopic = assistant.ensureHomeTopic();
   assistant.updateProfile({ authorizedWorkspaceIds: [wsA.id, wsB.id], permissionCap: 'standard', proactiveEnabled: false });
@@ -2051,6 +2056,7 @@ test('P0-03、P1-01、P1-02、P1-05、P1-06、P1-07、P1-08 综合复现回归',
     });
     t.mock.method(globalThis, 'setTimeout', globalThis.setTimeout);
     Object.assign(globalThis, { __paBatchSvc: svcBatch });
+    batchSvcRef = svcBatch;
   });
   const wBatch1 = assistant.createWatch({
     kind: 'watch', title: '批1', prompt: 'p', workspaceId: wsA.id, originTopicId: homeTopic.sessionId,
@@ -2096,4 +2102,414 @@ test('P0-03、P1-01、P1-02、P1-05、P1-06、P1-07、P1-08 综合复现回归',
   }).draft;
   assert.throws(() => assistant.confirmDraft(expiredDraft.id, { workspaceId: wsA.id }), /过期/);
   assert.equal(assistant.repository.getDraft(expiredDraft.id).status, 'expired', '过期状态必须已持久化不得回滚');
+});
+
+test('R01：Git 严格探测失败（无效 .git 文件 / 超时）在新建与补绑会话均阻断派发，正常 Git 与普通目录不受影响', async t => {
+  const { ProjectControlService } = await import('../src/runtime/project-control.ts');
+  const { MessageQueues } = await import('../src/runtime/message-queue.ts');
+  const { execFileSync } = await import('node:child_process');
+  const { writeFileSync, readdirSync } = await import('node:fs');
+  const { join } = await import('node:path');
+
+  const home = makeTempDir();
+  const badGitDir = makeTempDir();
+  const timeoutDir = makeTempDir();
+  const goodGitDir = makeTempDir();
+  const plainDir = makeTempDir();
+  const ac = new AbortController();
+  const store = new Store(home);
+  t.after(() => {
+    ac.abort();
+    store.close();
+    for (const d of [home, badGitDir, timeoutDir, goodGitDir, plainDir]) rmSync(d, { recursive: true, force: true });
+  });
+
+  // 1. 格式无效的 .git 文件（Git 退出码 128：fatal: invalid gitfile format）
+  writeFileSync(join(badGitDir, '.git'), 'not-a-valid-git-file\n');
+  writeFileSync(join(badGitDir, 'keep.txt'), 'original-bad');
+  // 2. 模拟超时目录
+  writeFileSync(join(timeoutDir, 'keep.txt'), 'original-timeout');
+  // 3. 正常 Git 仓库
+  writeFileSync(join(goodGitDir, 'README.md'), 'hello git');
+  execFileSync('git', ['-C', goodGitDir, 'init', '-q']);
+  execFileSync('git', ['-C', goodGitDir, 'add', '.']);
+  execFileSync('git', ['-C', goodGitDir, '-c', 'user.name=T', '-c', 'user.email=t@t.local', 'commit', '-qm', 'init']);
+  // 4. 普通非 Git 目录
+  writeFileSync(join(plainDir, 'notes.txt'), 'plain');
+
+  const wsBad = store.createWorkspace({ name: 'BadGit', kind: 'coding', rootPath: badGitDir });
+  const wsTimeout = store.createWorkspace({ name: 'TimeoutGit', kind: 'coding', rootPath: timeoutDir });
+  const wsGood = store.createWorkspace({ name: 'GoodGit', kind: 'coding', rootPath: goodGitDir });
+  const wsPlain = store.createWorkspace({ name: 'PlainDir', kind: 'coding', rootPath: plainDir });
+
+  const started = [];
+  const active = new Set();
+  let pc;
+  const agent = {
+    isActive: id => active.has(id), activeTurnId: () => undefined, hasBackgroundTasks: () => false,
+    abort: async id => { active.delete(id); return true; }, acceptsInstruction: () => false,
+    start: (sessionId, input, _a, _b, _c, execution) => {
+      const run = pc.repository.run(execution.executionRunId);
+      started.push({ sessionId, input, run });
+      return { turnId: `r01-turn-${started.length}`, ready: Promise.resolve() };
+    },
+  };
+  const queues = new MessageQueues({
+    store, agent, publish() {}, hasPending: () => false, acceptsInstruction: () => false,
+    isBusy: id => active.has(id), checkAvailable: () => {}, startWorkflow: async () => {},
+    startDag: async () => {}, editDagPrompt: () => {}, cancelQueuedDag: () => {},
+    cancelQueuedExecutionRun: () => {},
+  });
+  const assistant = new PersonalAssistantService({ store, signal: ac.signal });
+  const { detectGitRepoStrictAsync } = await import('../src/storage/git-checkpoints.ts');
+  pc = new ProjectControlService({
+    home, store, agent, queues, assistant,
+    registry: { has: () => true, get: () => undefined, cachedInfo: () => undefined },
+    publish() {}, isBusy: id => active.has(id), signal: ac.signal,
+    detectGitRepoStrict: async (root, signal) => {
+      if (root === wsTimeout.rootPath) throw new Error('Git 仓库探测超时（模拟）');
+      return detectGitRepoStrictAsync(root, signal);
+    },
+  });
+  const homeTopic = assistant.ensureHomeTopic();
+  assistant.updateProfile({ authorizedWorkspaceIds: [wsBad.id, wsTimeout.id, wsGood.id, wsPlain.id], permissionCap: 'standard' });
+
+  const makeCase = async (wsId, key, prebindSession) => {
+    const res = assistant.createProjectTaskDirect({
+      workspaceId: wsId, topicId: homeTopic.sessionId, title: `R01-${key}`, description: '执行任务', idempotencyKey: `r01-${key}`,
+    });
+    if (prebindSession) {
+      const s = store.createSession({ workspaceId: wsId, title: `预绑定-${key}`, harnessId: 'creaone-native', permissionMode: 'standard' });
+      pc.repository.bindRunSession(res.runId, s.id, res.taskId);
+    }
+    await pc.deliverPending();
+    return res;
+  };
+
+  // 新建会话分支：无效 .git 与超时必须阻断，启动数=0、任务失败释放占用、原目录无改动。
+  const badNew = await makeCase(wsBad.id, 'bad-new', false);
+  const timeoutNew = await makeCase(wsTimeout.id, 'timeout-new', false);
+  // 补绑已有会话分支：无效 .git 与超时同样必须阻断。
+  const badRebind = await makeCase(wsBad.id, 'bad-rebind', true);
+  const timeoutRebind = await makeCase(wsTimeout.id, 'timeout-rebind', true);
+
+  assert.equal(started.length, 0, '探测失败场景严禁启动引擎');
+  for (const res of [badNew, timeoutNew, badRebind, timeoutRebind]) {
+    assert.equal(pc.repository.run(res.runId).status, 'failed');
+    assert.equal(pc.repository.task(res.taskId).status, 'failed');
+    assert.equal(pc.repository.task(res.taskId).activeRunId, null);
+    assert.equal(pc.repository.outbox(res.outboxId).state, 'failed');
+    assert.match(pc.repository.run(res.runId).reason, /探测项目 Git 仓库失败/);
+  }
+  assert.deepEqual(readdirSync(badGitDir).sort(), ['.git', 'keep.txt']);
+  assert.deepEqual(readdirSync(timeoutDir).sort(), ['keep.txt']);
+
+  // 正常 Git 仓库创建隔离工作树，普通非 Git 目录附加提示并执行。
+  const goodNew = await makeCase(wsGood.id, 'good-new', false);
+  const plainNew = await makeCase(wsPlain.id, 'plain-new', false);
+  assert.equal(started.length, 2, '正常 Git 与普通目录应正常派发');
+  assert.ok(pc.repository.run(goodNew.runId).worktreePath, '正常 Git 项目必须创建隔离工作树');
+  assert.equal(pc.repository.run(plainNew.runId).worktreePath, null);
+  assert.match(started[1].input.content, /非 Git 目录/);
+});
+
+test('R02：守望改绑 B 后撤销 A、删守望、投递期间撤权与重启重放均不得投递已撤权 A 通知，合法 B 仅送达 1 次', async t => {
+  const { ProjectControlService } = await import('../src/runtime/project-control.ts');
+  const { MessageQueues } = await import('../src/runtime/message-queue.ts');
+  const home = makeTempDir();
+  const wsARoot = makeTempDir();
+  const wsBRoot = makeTempDir();
+  const ac = new AbortController();
+  const store = new Store(home);
+  const wsA = store.createWorkspace({ name: 'Alpha', kind: 'coding', rootPath: wsARoot });
+  const wsB = store.createWorkspace({ name: 'Beta', kind: 'coding', rootPath: wsBRoot });
+  t.after(() => {
+    ac.abort();
+    store.close();
+    for (const d of [home, wsARoot, wsBRoot]) rmSync(d, { recursive: true, force: true });
+  });
+
+  const liveMessages = [];
+  const assistant = new PersonalAssistantService({ store, signal: ac.signal });
+  const queues = new MessageQueues({
+    store, agent: { isActive: () => false }, publish() {}, hasPending: () => false, acceptsInstruction: () => false,
+    isBusy: () => false, checkAvailable: () => {}, startWorkflow: async () => {},
+    startDag: async () => {}, editDagPrompt: () => {}, cancelQueuedDag: () => {},
+    cancelQueuedExecutionRun: () => {},
+  });
+  const pc = new ProjectControlService({
+    home, store, queues, assistant,
+    agent: { isActive: () => false, activeTurnId: () => undefined, hasBackgroundTasks: () => false, abort: async () => false, acceptsInstruction: () => false, start: () => { throw new Error('不应启动'); } },
+    registry: { has: () => true, get: () => undefined, cachedInfo: () => undefined },
+    publish: (type, data) => { if (type === 'assistant_message') liveMessages.push(data); },
+    isBusy: () => false, signal: ac.signal,
+  });
+  const homeTopic = assistant.ensureHomeTopic();
+  assistant.updateProfile({ authorizedWorkspaceIds: [wsA.id, wsB.id], permissionCap: 'standard', proactiveEnabled: true });
+
+  // A 命中守望生成待投递通知，但即使通知 payload 缺失或被篡改 workspaceId 也不得绕过 run.workspace_id。
+  const wA = assistant.createWatch({
+    kind: 'watch', title: 'A守望', prompt: '检查 A', workspaceId: wsA.id, originTopicId: homeTopic.sessionId,
+    rule: { scheduleType: 'interval', everyMinutes: 10 }, idempotencyKey: 'r02-a',
+  }).watch;
+  const trigA = assistant.repository.triggerWatchAtomic(wA.id, {
+    occurrenceKey: 'r02-occ-a', summary: 'A 敏感摘要', notifyPayload: { workspaceId: wsB.id },
+  });
+  // 验证写入时已强制锁定为运行来源 A。
+  assert.equal(pc.repository.outbox(trigA.outboxId).payload.workspaceId, wsA.id);
+
+  // 改绑守望到 B，然后撤销 A。
+  assistant.updateWatch(wA.id, { workspaceId: wsB.id, expectedRevision: trigA.watch.revision });
+  assistant.updateProfile({ authorizedWorkspaceIds: [wsB.id] });
+
+  await pc.deliverPending();
+  assert.equal(pc.repository.outbox(trigA.outboxId).state, 'failed');
+  assert.equal(pc.repository.run(trigA.runId).notifyState, 'failed');
+  const eventsAfterA = store.all("SELECT id, payload_json FROM events WHERE session_id=? AND type='assistant_message'", homeTopic.sessionId);
+  assert.equal(eventsAfterA.length, 0, '改绑后撤权 A 不得写入任何历史消息');
+  assert.equal(liveMessages.length, 0, '改绑后撤权 A 不得广播任何实时消息');
+
+  // 合法 B 命中 -> 删除守望 -> 投递 B（B 仍授权，只送达一次；重复 deliverPending 不再重复）。
+  const wB = assistant.createWatch({
+    kind: 'watch', title: 'B守望', prompt: '检查 B', workspaceId: wsB.id, originTopicId: homeTopic.sessionId,
+    rule: { scheduleType: 'interval', everyMinutes: 10 }, idempotencyKey: 'r02-b',
+  }).watch;
+  const trigB = assistant.repository.triggerWatchAtomic(wB.id, { occurrenceKey: 'r02-occ-b', summary: 'B 正常摘要' });
+  assistant.deleteWatch(wB.id);
+  await pc.deliverPending();
+  await pc.deliverPending();
+  assert.equal(pc.repository.outbox(trigB.outboxId).state, 'dispatched');
+  assert.equal(pc.repository.run(trigB.runId).notifyState, 'notified');
+  const eventsAfterB = store.all("SELECT id, payload_json FROM events WHERE session_id=? AND type='assistant_message'", homeTopic.sessionId);
+  assert.equal(eventsAfterB.length, 1);
+  assert.match(String(eventsAfterB[0].payload_json), /B 正常摘要/);
+  assert.equal(liveMessages.length, 1);
+
+  // 直接模拟单事务原子核验重放：已 dispatched 的通知返回 skipped，不重复写入或广播。
+  const replay = pc.repository.deliverNotificationAtomic(trigB.outboxId, `notify-${trigB.outboxId}`, new Date().toISOString());
+  assert.equal(replay.status, 'skipped');
+});
+
+test('R03/R04/R05/R07/R10：守望幂等冲突与 activeNow、草案摘要指纹、autoStart=false、偏移时间归一与无上限缺价成本', async t => {
+  const home = makeTempDir();
+  const wsARoot = makeTempDir();
+  const wsBRoot = makeTempDir();
+  const ac = new AbortController();
+  const store = new Store(home);
+  const wsA = store.createWorkspace({ name: 'A', kind: 'coding', rootPath: wsARoot });
+  const wsB = store.createWorkspace({ name: 'B', kind: 'coding', rootPath: wsBRoot });
+  t.after(() => {
+    ac.abort();
+    store.close();
+    for (const d of [home, wsARoot, wsBRoot]) rmSync(d, { recursive: true, force: true });
+  });
+
+  const fixedNow = new Date('2026-12-28T12:00:00.000Z');
+  const assistant = new PersonalAssistantService({ store, signal: ac.signal, now: () => fixedNow });
+  const tools = new AssistantToolController(() => assistant);
+  const homeTopic = assistant.ensureHomeTopic();
+  assistant.updateProfile({ authorizedWorkspaceIds: [wsA.id, wsB.id], permissionCap: 'standard', proactiveEnabled: true });
+
+  // R03：撤销 A 后用同键在 B 创建不同条件守望必须抛 40901 且不泄露 A；暂停态等价重放工具返回 activeNow=false。
+  const w1 = assistant.createWatch({
+    kind: 'watch', title: 'A 旧守望', prompt: '旧指令', workspaceId: wsA.id, originTopicId: homeTopic.sessionId,
+    rule: { scheduleType: 'daily', time: '09:00' }, idempotencyKey: 'shared-watch-key',
+  }).watch;
+  assistant.updateProfile({ authorizedWorkspaceIds: [wsB.id] });
+  assert.throws(
+    () => assistant.createWatch({
+      kind: 'watch', title: 'B 新守望', prompt: '新指令', workspaceId: wsB.id, originTopicId: homeTopic.sessionId,
+      rule: { scheduleType: 'daily', time: '09:00' }, idempotencyKey: 'shared-watch-key',
+    }),
+    err => err.code === 40901,
+  );
+  // 暂停态守望经工具等价重放，activeNow 必须为 false。
+  const wPaused = assistant.createWatch({
+    kind: 'watch', title: '暂停守望', prompt: '提示', workspaceId: wsB.id, originTopicId: homeTopic.sessionId,
+    rule: { scheduleType: 'daily', time: '09:00' }, timezone: 'Asia/Shanghai',
+    stopPolicy: 'manual', checkMode: 'lightweight_probe', notifyPolicy: 'always', catchUpPolicy: 'latest',
+    enabled: false, idempotencyKey: 'paused-watch-key',
+  }).watch;
+  assert.equal(wPaused.enabled, false);
+  const replayTool = tools.manageWatch(
+    { sessionId: homeTopic.sessionId, turnId: 'r03-turn', workspaceId: wsB.id },
+    {
+      action: 'create', kind: 'watch', title: '暂停守望', prompt: '提示', workspaceId: wsB.id,
+      rule: { scheduleType: 'daily', time: '09:00' }, timezone: 'Asia/Shanghai',
+      stopPolicy: 'manual', checkMode: 'lightweight_probe', notifyPolicy: 'always', catchUpPolicy: 'latest',
+      idempotencyKey: 'paused-watch-key',
+    },
+  );
+  assert.equal(replayTool.duplicate, true);
+  assert.equal(replayTool.activeNow, false);
+  assert.ok(w1.id);
+
+  // R04：空载荷改 summary 必须报 40901；等价重放返回重复；无指纹老行同样兼容冲突检查。
+  const dA = assistant.createDraft({
+    topicId: homeTopic.sessionId, workspaceId: wsB.id, draftKind: 'project_task',
+    title: '同名任务', summary: '执行 A', payload: {}, idempotencyKey: 'r04-sum-key',
+  });
+  assert.equal(dA.duplicate, false);
+  const dAEq = assistant.createDraft({
+    topicId: homeTopic.sessionId, workspaceId: wsB.id, draftKind: 'project_task',
+    title: '同名任务', summary: '执行 A', payload: {}, idempotencyKey: 'r04-sum-key',
+  });
+  assert.equal(dAEq.duplicate, true);
+  assert.throws(
+    () => assistant.createDraft({
+      topicId: homeTopic.sessionId, workspaceId: wsB.id, draftKind: 'project_task',
+      title: '同名任务', summary: '执行 B', payload: {}, idempotencyKey: 'r04-sum-key',
+    }),
+    err => err.code === 40901,
+  );
+  // 模拟旧行无 request_fingerprint。
+  store.run('UPDATE assistant_action_drafts SET request_fingerprint=NULL WHERE id=?', dA.draft.id);
+  assert.throws(
+    () => assistant.createDraft({
+      topicId: homeTopic.sessionId, workspaceId: wsB.id, draftKind: 'project_task',
+      title: '同名任务', summary: '执行 C', payload: {}, idempotencyKey: 'r04-sum-key',
+    }),
+    err => err.code === 40901,
+  );
+  assert.equal(assistant.createDraft({
+    topicId: homeTopic.sessionId, workspaceId: wsB.id, draftKind: 'project_task',
+    title: '同名任务', summary: '执行 A', payload: {}, idempotencyKey: 'r04-sum-key',
+  }).duplicate, true);
+
+  // R05：autoStart 省略 / true 排队执行；autoStart=false 仅创建 todo 任务卡（0 run / 0 outbox）。
+  const rDefault = assistant.createProjectTaskDirect({
+    workspaceId: wsB.id, topicId: homeTopic.sessionId, title: '默认启动', description: 'd', idempotencyKey: 'r05-def',
+  });
+  assert.ok(rDefault.runId && rDefault.outboxId);
+  const rTrue = assistant.createProjectTaskDirect({
+    workspaceId: wsB.id, topicId: homeTopic.sessionId, title: '显式启动', description: 'd', autoStart: true, idempotencyKey: 'r05-true',
+  });
+  assert.ok(rTrue.runId && rTrue.outboxId);
+  const rFalse = assistant.createProjectTaskDirect({
+    workspaceId: wsB.id, topicId: homeTopic.sessionId, title: '仅创建待办', description: 'd', autoStart: false, idempotencyKey: 'r05-false',
+  });
+  assert.equal(rFalse.runId, undefined);
+  assert.equal(rFalse.outboxId, undefined);
+  const todoRow = store.get('SELECT status, active_run_id AS activeRunId FROM project_tasks WHERE id=?', rFalse.taskId);
+  assert.equal(todoRow.status, 'todo');
+  assert.equal(todoRow.activeRunId, null);
+  assert.equal(store.get('SELECT COUNT(*) AS n FROM execution_runs WHERE task_id=?', rFalse.taskId).n, 0);
+  // 同键改 autoStart=true 必须报冲突。
+  assert.throws(
+    () => assistant.createProjectTaskDirect({
+      workspaceId: wsB.id, topicId: homeTopic.sessionId, title: '仅创建待办', description: 'd', autoStart: true, idempotencyKey: 'r05-false',
+    }),
+    err => err.code === 40901,
+  );
+
+  // R07：带正负时区偏移量 expires_at 归一 UTC 并按精确毫秒判定过期，重复刷新只递增 1 次 revision。
+  const notExpired = assistant.createDraft({
+    topicId: homeTopic.sessionId, workspaceId: wsB.id, draftKind: 'project_task',
+    title: '未过期(-05:00)', summary: 's', idempotencyKey: 'r07-neg',
+    expiresAt: '2026-12-28T08:00:00-05:00', // 实际 13:00Z > 12:00Z
+  }).draft;
+  assert.equal(notExpired.expiresAt, '2026-12-28T13:00:00.000Z');
+  const alreadyExpired = assistant.createDraft({
+    topicId: homeTopic.sessionId, workspaceId: wsB.id, draftKind: 'project_task',
+    title: '已过期(+08:00)', summary: 's', idempotencyKey: 'r07-pos',
+    expiresAt: '2026-12-28T19:00:00+08:00', // 实际 11:00Z < 12:00Z
+  }).draft;
+  assert.equal(alreadyExpired.expiresAt, '2026-12-28T11:00:00.000Z');
+  // 模拟数据库直插带偏移的存量行（恰好到期 12:00Z 与未过期 13:00Z）。
+  store.run('UPDATE assistant_action_drafts SET expires_at=? WHERE id=?', '2026-12-28T20:00:00+08:00', alreadyExpired.id);
+  store.run('UPDATE assistant_action_drafts SET expires_at=? WHERE id=?', '2026-12-28T08:00:00-05:00', notExpired.id);
+
+  const list1 = assistant.listDrafts(homeTopic.sessionId);
+  const exp1 = list1.find(d => d.id === alreadyExpired.id);
+  const keep1 = list1.find(d => d.id === notExpired.id);
+  assert.equal(exp1.status, 'expired');
+  assert.equal(exp1.revision, 2);
+  assert.equal(keep1.status, 'pending');
+  assert.equal(keep1.revision, 1);
+  // 重复刷新不再次递增 revision。
+  const list2 = assistant.listDrafts(homeTopic.sessionId);
+  assert.equal(list2.find(d => d.id === alreadyExpired.id).revision, 2);
+
+  // R10：未设置每日成本上限（null）时缺价调用仍标记 costIncomplete=true, costUsd=null；真实零成本才显示 0。
+  assistant.updateProfile({ dailyCostBudgetUsd: null });
+  assistant.repository.recordUsageTurn({ sessionId: homeTopic.sessionId, turnId: 'r10-zero', usage: { calls: 1, costUsd: 0 } }, fixedNow);
+  let usage = assistant.getUsage(fixedNow);
+  assert.equal(usage.costIncomplete, false);
+  assert.equal(usage.costUsd, 0);
+  assistant.repository.recordUsageTurn({ sessionId: homeTopic.sessionId, turnId: 'r10-missing', usage: { calls: 1, costUsd: null } }, fixedNow);
+  usage = assistant.getUsage(fixedNow);
+  assert.equal(usage.costIncomplete, true);
+  assert.equal(usage.costUsd, null);
+});
+
+test('R06：全局关闭 proactiveEnabled 时 reschedule 不再空转 tickWatches，恢复后可重排触发', async t => {
+  const home = makeTempDir();
+  const ac = new AbortController();
+  const store = new Store(home);
+  t.after(() => {
+    ac.abort();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const fixedNow = new Date('2026-12-28T12:00:00.000Z');
+  const assistant = new PersonalAssistantService({ store, signal: ac.signal, now: () => fixedNow });
+  const homeTopic = assistant.ensureHomeTopic();
+  assistant.updateProfile({ proactiveEnabled: false, memoryUpkeepEnabled: false });
+  const w = assistant.createWatch({
+    kind: 'watch', title: '已到期守望', prompt: '提醒我', originTopicId: homeTopic.sessionId,
+    rule: { scheduleType: 'interval', everyMinutes: 10 }, idempotencyKey: 'r06-w1',
+  }).watch;
+  store.run('UPDATE assistant_watches SET next_due_at=? WHERE id=?', '2026-12-28T11:00:00.000Z', w.id);
+
+  let ticks = 0;
+  const origTick = assistant.tickWatches.bind(assistant);
+  assistant.tickWatches = async () => {
+    ticks += 1;
+    return origTick();
+  };
+  assistant.reschedule();
+  await new Promise(resolve => setTimeout(resolve, 260));
+  assert.equal(ticks, 0, '全局关闭主动提醒期间不得空转进入 tickWatches');
+
+  // 恢复开启后应能正常调度执行且不会重复通知。
+  assistant.updateProfile({ proactiveEnabled: true });
+  await new Promise(resolve => setTimeout(resolve, 180));
+  assert.ok(ticks >= 1, '开启主动提醒后应立即重排并执行');
+  const runs = store.all('SELECT id FROM execution_runs WHERE watch_id=?', w.id);
+  assert.equal(runs.length, 1, '补偿触发仅生成 1 次运行与通知');
+});
+
+test('R08：createPrivatePreCutoverBackup 唯一随机命名且冲突时绝不删除或覆盖既有备份文件', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { mkdirSync, readFileSync, writeFileSync, existsSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { createPrivatePreCutoverBackup } = await import('../src/storage/database-connection.ts');
+
+  const home = makeTempDir();
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const dbPath = join(home, 'creaone.sqlite');
+  const db = new DatabaseSync(dbPath);
+  db.exec('CREATE TABLE sample(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO sample VALUES (1, \'ok\');');
+  try {
+    const fixedClock = () => new Date('2026-12-28T12:00:00.000Z');
+    const b1 = createPrivatePreCutoverBackup(db, home, { now: fixedClock });
+    const b2 = createPrivatePreCutoverBackup(db, home, { now: fixedClock });
+    assert.notEqual(b1, b2, '同一毫秒连续备份必须生成不同唯一文件名');
+    assert.ok(existsSync(b1) && existsSync(b2));
+
+    // 预置同名既有备份，显式冲突时抛错且原文件完好保留。
+    const backupsDir = join(home, 'backups');
+    mkdirSync(backupsDir, { recursive: true });
+    const collideName = 'pre-assistant-v2-fixed.sqlite';
+    const collidePath = join(backupsDir, collideName);
+    writeFileSync(collidePath, 'precious-existing-backup');
+    assert.throws(
+      () => createPrivatePreCutoverBackup(db, home, { fileName: collideName }),
+      /已存在/,
+    );
+    assert.equal(existsSync(collidePath), true, '冲突失败绝不得删除已有备份文件');
+    assert.equal(readFileSync(collidePath, 'utf8'), 'precious-existing-backup', '已有备份内容不得被改动');
+  } finally {
+    db.close();
+  }
 });

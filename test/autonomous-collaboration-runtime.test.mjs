@@ -784,11 +784,12 @@ test('主 Agent 仍在运行时停止：后台 Worker 一并取消且不发通�
 test('single 模式下外部引擎的 MCP 只暴露会话回查，调用派单工具直接拒绝', { timeout: 30_000 }, async t => {
   const seen = { tools: [], dispatch: null, systemAppend: '' };
   const { api, route, waitTerminal } = await setup(t, {
-    master: async request => {
+    master: async (request, callbacks) => {
       seen.systemAppend = request.systemAppend ?? '';
       const mcp = mcpClient(request.mcpServers[ORCHESTRATOR_MCP_NAME]);
       seen.tools = await mcp.open();
       seen.dispatch = await mcp.call('tools/call', { name: 'dispatch_task', arguments: { workerHarness: 'creaone-native', role: '调研', taskPrompt: 'x' } });
+      callbacks.emit('text_delta', { delta: '单 Agent 执行已完成' });
       return true;
     },
   });

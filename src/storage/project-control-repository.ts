@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { SQLInputValue } from 'node:sqlite';
+import { PERSONAL_WORKSPACE_ID } from '../shared/contract.ts';
+import { ASSISTANT_PROFILE_ID } from '../shared/personal-assistant.ts';
 import { ApiError } from '../shared/errors.ts';
 import {
   decodeProjectControlCursor,
@@ -77,6 +79,7 @@ export type ProjectControlWriteOp =
   | { type: 'finishOutbox'; id: string; state: 'dispatched' | 'failed' | 'ambiguous'; receipt?: Record<string, unknown>;
       error?: string; run?: Partial<ExecutionRun>; eventMessage?: string }
   | { type: 'claimNotification'; id: string }
+  | { type: 'deliverNotificationAtomic'; id: string; eventId: string; createdAt: string }
   | { type: 'retryNotification'; id: string; error: string; nextAttemptAt: string }
   | { type: 'completeNotification'; id: string; runId: string }
   | { type: 'failNotification'; id: string; runId: string; error: string }
@@ -162,6 +165,7 @@ export class ProjectControlRepository {
       case 'claimOutbox': return this.claimOutbox(op.id);
       case 'finishOutbox': return this.finishOutbox(op);
       case 'claimNotification': return this.claimNotification(op.id);
+      case 'deliverNotificationAtomic': return this.deliverNotificationAtomic(op.id, op.eventId, op.createdAt);
       case 'retryNotification': return this.retryNotification(op.id, op.error, op.nextAttemptAt);
       case 'completeNotification': return this.completeNotification(op.id, op.runId);
       case 'failNotification': return this.failNotification(op.id, op.runId, op.error);
@@ -755,6 +759,117 @@ export class ProjectControlRepository {
       );
       if (Number(info.changes) !== 1) throw new ApiError(40901, '通知记录已被领取或状态已变化');
       return this.outbox(id);
+    });
+  }
+
+  /**
+   * R02：单事务原子完成通知复核、写入事件与完结状态。
+   * 来源项目严格锁定创建时的 `execution_runs.workspace_id`，绝不读取可变的 `assistant_watches.workspace_id`。
+   */
+  deliverNotificationAtomic(id: string, eventId: string, createdAt: string):
+    | { status: 'skipped' }
+    | { status: 'failed'; runId: string; error: string }
+    | {
+        status: 'delivered';
+        topicId: string;
+        content: string;
+        eventId: string;
+        createdAt: string;
+        runId: string;
+        watchId: string | null;
+        taskId: string | null;
+        workspaceId: string | null;
+        evidence: unknown;
+      } {
+    return this.store.transaction(() => {
+      const row = this.store.get<OutboxRow>(
+        `SELECT id, run_id AS runId, request_id AS requestId, delivery_kind AS deliveryKind,
+           payload_json AS payloadJson, state, attempts, next_attempt_at AS nextAttemptAt,
+           last_error AS lastError, receipt_json AS receiptJson, created_at AS createdAt, updated_at AS updatedAt
+         FROM execution_outbox WHERE id=? AND delivery_kind='notification' LIMIT 1`,
+        id,
+      );
+      if (!row || (row.state !== 'pending' && (row.state as string) !== 'retry_wait')) {
+        return { status: 'skipped' as const };
+      }
+      const item = outboxValue(row);
+      const failInTx = (error: string) => {
+        this.store.run(
+          `UPDATE execution_outbox SET state='failed', attempts=attempts+1, last_error=?, updated_at=?
+           WHERE id=? AND delivery_kind='notification'`,
+          error, createdAt, id,
+        );
+        this.store.run(
+          `UPDATE execution_runs SET notify_state='failed', updated_at=? WHERE id=?`,
+          createdAt, item.runId,
+        );
+        return { status: 'failed' as const, runId: item.runId, error };
+      };
+      const topicId = typeof item.payload.topicId === 'string' ? item.payload.topicId : '';
+      const title = typeof item.payload.title === 'string' ? item.payload.title : '通知';
+      const summary = typeof item.payload.summary === 'string' ? item.payload.summary : '';
+      if (!topicId) return failInTx('通知缺少目标话题会话 ID');
+      const runRow = this.store.get<{ workspaceId: string | null }>(
+        'SELECT workspace_id AS workspaceId FROM execution_runs WHERE id=? LIMIT 1',
+        item.runId,
+      );
+      if (!runRow) return failInTx('通知关联的执行记录不存在');
+      if (!this.store.get('SELECT 1 AS present FROM assistant_topics WHERE session_id=? LIMIT 1', topicId)) {
+        return failInTx(`目标会话已不是有效的个人助手话题（${topicId}）`);
+      }
+      const originWorkspaceId = runRow.workspaceId ?? null;
+      if (originWorkspaceId && originWorkspaceId !== PERSONAL_WORKSPACE_ID) {
+        const profileRow = this.store.get<{ authorizedWorkspaceIdsJson: string }>(
+          'SELECT authorized_workspace_ids_json AS authorizedWorkspaceIdsJson FROM assistant_profile WHERE id=? LIMIT 1',
+          ASSISTANT_PROFILE_ID,
+        );
+        const authorized = json<string[]>(profileRow?.authorizedWorkspaceIdsJson, []);
+        if (!authorized.includes(originWorkspaceId)) {
+          return failInTx('目标项目授权已撤销，已停止通知回流');
+        }
+      }
+      const watchId = typeof item.payload.watchId === 'string' ? item.payload.watchId : null;
+      const taskId = typeof item.payload.taskId === 'string' ? item.payload.taskId : null;
+      const evidence = item.payload.evidence ?? null;
+      const content = `**${title}**\n\n${summary}`;
+      this.store.append(
+        topicId,
+        'assistant',
+        'assistant_message',
+        {
+          content,
+          watchId,
+          taskId,
+          runId: item.runId,
+          workspaceId: originWorkspaceId,
+          evidence,
+        },
+        eventId,
+        createdAt,
+      );
+      this.store.run(
+        `UPDATE execution_outbox SET state='dispatched', attempts=attempts+1, last_error=NULL, receipt_json=?, updated_at=?
+         WHERE id=? AND delivery_kind='notification'`,
+        JSON.stringify({ deliveredAt: createdAt, eventId, workspaceId: originWorkspaceId }),
+        createdAt,
+        id,
+      );
+      this.store.run(
+        `UPDATE execution_runs SET notify_state='notified', updated_at=? WHERE id=?`,
+        createdAt, item.runId,
+      );
+      return {
+        status: 'delivered' as const,
+        topicId,
+        content,
+        eventId,
+        createdAt,
+        runId: item.runId,
+        watchId,
+        taskId,
+        workspaceId: originWorkspaceId,
+        evidence,
+      };
     });
   }
 

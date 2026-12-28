@@ -353,8 +353,9 @@ export class SessionHostTools {
       try {
         if (!scope.active()) throw new ApiError(40301, '当前轮次授权已失效');
         if (context.depth !== 0 || context.permissionCap === 'read_only'
+            || Boolean(context.botId)
             || Boolean(this.store.session(context.sessionId).assistantTopicKind)) {
-          throw new ApiError(40301, '只读受限轮次或守护 Bot 不能调用电脑操作');
+          throw new ApiError(40301, '只读受限轮次或个人助手/受限角色轮次不能调用电脑操作');
         }
         const result = await spec.run(input, scope);
         const { ok, status } = desktopReceiptStatus(name, result);
@@ -609,8 +610,8 @@ export class SessionHostTools {
       tools.push(this.browserTool('browser_request_human_handoff',
         specs.browser_request_human_handoff, context, root, plugins));
     }
-    // 电脑操作默认关闭；未启用、只读受限轮次或守护 Bot 均不向外部 Agent 注册 desktop_* 工具。
-    if (context.depth === 0 && !readOnly && !isAssistantTopic && this.desktop?.toolsAvailable()) {
+    // 电脑操作默认关闭；未启用、只读受限轮次、个人助手话题或受限角色（botId）均不向外部 Agent 注册 desktop_* 工具。
+    if (context.depth === 0 && !readOnly && !isAssistantTopic && !context.botId && this.desktop?.toolsAvailable()) {
       const specs = desktopToolSpecs(this.desktop);
       for (const name of this.desktop.registeredTools(context.sessionId)) {
         this.hostToolMeta.set(name, {

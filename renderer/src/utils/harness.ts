@@ -1648,7 +1648,18 @@ export function projectEventsToChatEntries(
         continue;
       }
       const entry = ensureAssistantEntry(turnId, ev.createdAt, ev.seq);
-      if (ev.type === "assistant_message") entry.messageEventId = ev.id;
+      if (ev.type === "assistant_message") {
+        entry.messageEventId = ev.id;
+        if (p.watchId || p.taskId || p.runId || p.evidence != null) {
+          entry.assistantMeta = {
+            watchId: typeof p.watchId === "string" ? p.watchId : null,
+            taskId: typeof p.taskId === "string" ? p.taskId : null,
+            runId: typeof p.runId === "string" ? p.runId : null,
+            workspaceId: typeof p.workspaceId === "string" ? p.workspaceId : null,
+            evidence: p.evidence ?? null,
+          };
+        }
+      }
       const chunk =
         typeof p.delta === "string"
           ? p.delta

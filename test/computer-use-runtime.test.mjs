@@ -440,7 +440,7 @@ test('内置 Agent：dispatched 动作记为成功，纯文本模型遇临时截
   assert.ok(completed, '降级后轮次应正常完成');
 });
 
-test('外部引擎通道：read_only 或守护 Bot 轮次不暴露也不允许调用 desktop_* 工具', { timeout: 20000 }, async t => {
+test('外部引擎通道：read_only、个人助手话题与受限 botId 轮次不暴露也不允许调用 desktop_* 工具', { timeout: 20000 }, async t => {
   const rig = await createDesktopRig(t, { config: { enabled: true, stage: 'm3' } });
   const snapshots = new Snapshots(rig.home);
   const hostTools = new SessionHostTools({
@@ -458,17 +458,34 @@ test('外部引擎通道：read_only 或守护 Bot 轮次不暴露也不允许�
   assert.equal(readOnlyNames.some(name => name.startsWith('desktop_')), false, 'read_only 轮次不得暴露 desktop_*');
 
   const botNames = hostTools.tools({ ...baseContext, botId: 'bot-guardian-1' }).map(tool => tool.name);
-  assert.equal(botNames.some(name => name.startsWith('desktop_')), false, '守护 Bot 轮次不得暴露 desktop_*');
+  assert.equal(botNames.some(name => name.startsWith('desktop_')), false, '受限 botId 轮次不得暴露 desktop_*');
+
+  // 真实个人助手话题（home 与 extra）均不得暴露或直接调用 desktop_* 工具。
+  const homeTopicSession = rig.store.createSession({ workspaceId: rig.session.workspaceId, title: '助手主对话' });
+  rig.store.run(
+    `INSERT OR IGNORE INTO assistant_topics(session_id, topic_kind, created_at, updated_at)
+     VALUES (?, 'home', ?, ?)`,
+    homeTopicSession.id, new Date().toISOString(), new Date().toISOString(),
+  );
+  const extraTopicSession = rig.store.createSession({ workspaceId: rig.session.workspaceId, title: '助手独立话题' });
+  rig.store.run(
+    `INSERT INTO assistant_topics(session_id, topic_kind, created_at, updated_at)
+     VALUES (?, 'extra', ?, ?)`,
+    extraTopicSession.id, new Date().toISOString(), new Date().toISOString(),
+  );
+  for (const topicSession of [homeTopicSession, extraTopicSession]) {
+    const topicNames = hostTools.tools({ ...baseContext, sessionId: topicSession.id }).map(tool => tool.name);
+    assert.equal(topicNames.some(name => name.startsWith('desktop_')), false, `${topicSession.title} 不得暴露 desktop_*`);
+  }
 
   // 即使直接绕过 ListTools 强行执行，desktopTool 内部也必须再次拒绝。
   const listTargets = hostTools.tools(baseContext).find(tool => tool.name === 'desktop_list_targets');
   assert.ok(listTargets);
-  const readOnlyTool = hostTools['desktopTool'](
-    'desktop_list_targets',
-    { description: 'test', schema: listTargets.schema, run: () => { throw new Error('不应执行'); }, assess: () => ({ riskLevel: 'L1', commandOrPath: 'test' }) },
-    { ...baseContext, permissionCap: 'read_only' },
-  );
-  await assert.rejects(readOnlyTool.run({}), error => error.code === 40301);
+  const spec = { description: 'test', schema: listTargets.schema, run: () => { throw new Error('不应执行'); }, assess: () => ({ riskLevel: 'L1', commandOrPath: 'test' }) };
+  await assert.rejects(hostTools['desktopTool']('desktop_list_targets', spec, { ...baseContext, permissionCap: 'read_only' }).run({}), error => error.code === 40301);
+  await assert.rejects(hostTools['desktopTool']('desktop_list_targets', spec, { ...baseContext, botId: 'bot-guardian-1' }).run({}), error => error.code === 40301);
+  await assert.rejects(hostTools['desktopTool']('desktop_list_targets', spec, { ...baseContext, sessionId: homeTopicSession.id }).run({}), error => error.code === 40301);
+  await assert.rejects(hostTools['desktopTool']('desktop_list_targets', spec, { ...baseContext, sessionId: extraTopicSession.id }).run({}), error => error.code === 40301);
 });
 
 test('统一实时提示与自然语言无工具名任务：不额外调用模型分类，路由支持刷新权限', { timeout: 30000 }, async t => {

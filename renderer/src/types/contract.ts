@@ -477,6 +477,14 @@ export interface ChatEntry {
   eventSeq?: number;
   /** 落库助手消息事件 ID（用于在同一条回复内绑定裸文件名引用）。 */
   messageEventId?: string;
+  /** 个人助手通知/交办消息关联的守望、任务、执行与证据元数据（实时流与历史刷新一致）。 */
+  assistantMeta?: {
+    watchId?: string | null;
+    taskId?: string | null;
+    runId?: string | null;
+    workspaceId?: string | null;
+    evidence?: unknown;
+  };
   createdAt?: string;
   compactedBeforeSeq?: number;
   compactedCount?: number;

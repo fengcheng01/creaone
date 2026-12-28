@@ -347,6 +347,7 @@ function executeWrite(db: Store, op: DatabaseWriteOp): unknown {
     case 'claimOutbox':
     case 'finishOutbox':
     case 'claimNotification':
+    case 'deliverNotificationAtomic':
     case 'retryNotification':
     case 'completeNotification':
     case 'failNotification':

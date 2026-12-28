@@ -1203,3 +1203,72 @@ test("真实 AssistantSidebarSection（A10）：唯一助手身份卡、新建�
   assert.equal(views.at(-1), "assistant");
   assert.equal(switchedTabs.at(-1), "memory");
 });
+
+test("R09：守望时区格式化（上海/夏令时切换）与四态徽标（运行中/全局已暂停/已暂停/已结束）", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "creaone-pa-watch-fmt-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const outfile = join(dir, "assistantWatchFormat.mjs");
+  const entry = join(fileURLToPath(new URL("../src/utils/", import.meta.url)), "assistantWatchFormat.ts");
+  await esbuild.build({ entryPoints: [entry], bundle: true, format: "esm", platform: "browser", outfile });
+  const mod = await import(pathToFileURL(outfile).href);
+
+  // 上海时区 01:00 UTC => 09:00 (Asia/Shanghai)
+  assert.equal(mod.formatWatchNextDue("2026-12-29T01:00:00.000Z", "Asia/Shanghai"), "2026-12-29 09:00 (Asia/Shanghai)");
+  // 纽约冬令时 (-05:00) 与夏令时 (-04:00)
+  assert.equal(mod.formatWatchNextDue("2026-01-15T14:00:00.000Z", "America/New_York"), "2026-01-15 09:00 (America/New_York)");
+  assert.equal(mod.formatWatchNextDue("2026-07-15T13:00:00.000Z", "America/New_York"), "2026-07-15 09:00 (America/New_York)");
+  // 非法时区安全回退 UTC
+  assert.equal(mod.formatWatchNextDue("2026-12-29T01:00:00.000Z", "Invalid/Zone"), "2026-12-29 01:00 (UTC)");
+
+  const baseWatch = {
+    enabled: true, stopPolicy: "manual", rule: { scheduleType: "daily", time: "09:00" },
+    watchCondition: {}, cursorGeneration: 0, lastResult: null,
+  };
+  assert.equal(mod.resolveWatchStatusLabel(baseWatch, true), "运行中");
+  assert.equal(mod.resolveWatchStatusLabel(baseWatch, false), "全局已暂停");
+  assert.equal(mod.resolveWatchStatusLabel({ ...baseWatch, enabled: false }, true), "已暂停");
+  assert.equal(
+    mod.resolveWatchStatusLabel({ ...baseWatch, enabled: false, stopPolicy: "once_on_trigger", cursorGeneration: 1 }, true),
+    "已结束",
+  );
+  assert.equal(
+    mod.resolveWatchStatusLabel({
+      ...baseWatch, enabled: false, stopPolicy: "until_at",
+      watchCondition: { untilAt: "2026-12-28T10:00:00.000Z" },
+    }, true, Date.parse("2026-12-28T12:00:00.000Z")),
+    "已结束",
+  );
+});
+
+test("实时 assistant_message 与历史事件还原均保留 taskId/evidence 关联", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "creaone-pa-harness-meta-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const outfile = join(dir, "harness.mjs");
+  const entry = join(fileURLToPath(new URL("../src/utils/", import.meta.url)), "harness.ts");
+  await esbuild.build({ entryPoints: [entry], bundle: true, format: "esm", platform: "browser", outfile });
+  const mod = await import(pathToFileURL(outfile).href);
+
+  const entries = mod.projectEventsToChatEntries([
+    {
+      id: "notify-1",
+      sessionId: "topic-home",
+      seq: 1,
+      role: "assistant",
+      type: "assistant_message",
+      createdAt: "2026-12-28T12:00:00.000Z",
+      payload: {
+        content: "**构建告警**\n\n发现失败",
+        watchId: "watch-1",
+        taskId: "task-9",
+        runId: "run-9",
+        workspaceId: "ws-a",
+        evidence: { exitCode: 1, path: "ci.log" },
+      },
+    },
+  ]);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].assistantMeta?.taskId, "task-9");
+  assert.equal(entries[0].assistantMeta?.watchId, "watch-1");
+  assert.equal(entries[0].assistantMeta?.workspaceId, "ws-a");
+  assert.deepEqual(entries[0].assistantMeta?.evidence, { exitCode: 1, path: "ci.log" });
+});

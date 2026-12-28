@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, mkdirSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -70,16 +70,35 @@ export async function runWithBusyRetry<T>(work: () => T | Promise<T>, options: B
   }
 }
 
-/** 切库前生成一致可读的完整私有本地备份（非脱敏，0600 权限）；验证失败立即中止切库。 */
-function createPrivatePreCutoverBackup(db: DatabaseSync, home: string): string {
+/** 切库前生成一致可读的完整私有本地备份（非脱敏，0600 权限）；验证失败立即中止切库，冲突绝不删除既有备份。 */
+export function createPrivatePreCutoverBackup(
+  db: DatabaseSync,
+  home: string,
+  options: { fileName?: string; now?: () => Date } = {},
+): string {
   const backupDir = join(home, 'backups');
   mkdirSync(backupDir, { recursive: true, mode: 0o700 });
-  const stamp = new Date().toISOString().replaceAll(/[:.]/g, '-');
-  const backupPath = join(backupDir, `pre-assistant-v2-${stamp}.sqlite`);
-  const escaped = backupPath.replaceAll("'", "''");
+  const nowFn = options.now ?? (() => new Date());
+  const pickBackupPath = () => {
+    if (options.fileName) return join(backupDir, options.fileName);
+    const stamp = nowFn().toISOString().replaceAll(/[:.]/g, '-');
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const candidate = join(backupDir, `pre-assistant-v2-${stamp}-${randomUUID().slice(0, 8)}.sqlite`);
+      if (!existsSync(candidate)) return candidate;
+    }
+    return join(backupDir, `pre-assistant-v2-${stamp}-${randomUUID()}.sqlite`);
+  };
+  const backupPath = pickBackupPath();
+  if (existsSync(backupPath)) {
+    throw new Error(`无法创建并验证 V2.1 切库前完整私有备份（已中止切库）：目标备份文件已存在（${backupPath}），已保留原文件`);
+  }
+  const tmpPath = join(backupDir, `.pre-assistant-v2-${randomUUID()}.tmp.sqlite`);
+  const escapedTmp = tmpPath.replaceAll("'", "''");
+  let tmpCreated = false;
   try {
-    db.exec(`VACUUM INTO '${escaped}'`);
-    const verify = new DatabaseSync(backupPath, { readOnly: true });
+    db.exec(`VACUUM INTO '${escapedTmp}'`);
+    tmpCreated = true;
+    const verify = new DatabaseSync(tmpPath, { readOnly: true });
     try {
       const check = verify.prepare('PRAGMA quick_check').all() as Array<{ quick_check?: string }>;
       if (check.length !== 1 || check[0]?.quick_check !== 'ok') {
@@ -88,15 +107,20 @@ function createPrivatePreCutoverBackup(db: DatabaseSync, home: string): string {
     } finally {
       verify.close();
     }
+    try {
+      chmodSync(tmpPath, 0o600);
+    } catch {
+      // Windows 等平台忽略 POSIX 权限位设置错误。
+    }
+    // 独占落位：若目标路径并发已存在则抛出 EEXIST，绝不覆盖或删除已有备份。
+    linkSync(tmpPath, backupPath);
   } catch (error) {
-    try { rmSync(backupPath, { force: true }); } catch { /* 忽略清理错误 */ }
     const detail = error instanceof Error ? error.message : String(error);
     throw new Error(`无法创建并验证 V2.1 切库前完整私有备份（已中止切库）：${detail}`, { cause: error });
-  }
-  try {
-    chmodSync(backupPath, 0o600);
-  } catch {
-    // Windows 等平台忽略 POSIX 权限位设置错误。
+  } finally {
+    if (tmpCreated) {
+      try { unlinkSync(tmpPath); } catch { /* 忽略临时文件清理错误 */ }
+    }
   }
   return backupPath;
 }

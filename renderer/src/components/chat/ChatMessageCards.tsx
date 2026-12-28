@@ -513,6 +513,8 @@ export const AssistantMessageCard: React.FC<{
   onOpenTurnTable?: (turnId: string) => void;
   /** 主 Agent 提前退出后，对指定轮次发起收口汇总；引用保持稳定。 */
   onSummarize?: (turnId: string) => Promise<boolean>;
+  /** 打开与助手通知/交付关联的项目任务。 */
+  onOpenAssistantTask?: (taskId: string) => void;
   /** 仅流式轮次透传的电脑操作精简实时状态。 */
   desktopLiveState?: {
     actionPhase?: import("../../types/contract").DesktopActionPhase;
@@ -546,6 +548,7 @@ export const AssistantMessageCard: React.FC<{
   onOpenTurnDiff,
   onOpenTurnTable,
   onSummarize,
+  onOpenAssistantTask,
   desktopLiveState
 }) {
   const entry = React.useSyncExternalStore(feed?.subscribe ?? noSubscription,
@@ -791,6 +794,32 @@ export const AssistantMessageCard: React.FC<{
               >
                 继续生成
               </button>
+            )}
+          </div>
+        )}
+
+        {!entry.isStreaming && !sourceCall && entry.assistantMeta && (entry.assistantMeta.taskId || entry.assistantMeta.evidence != null) && (
+          <div className="pa-message-meta" style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 6, fontSize: "var(--ui-font-xs)" }}>
+            {entry.assistantMeta.taskId && onOpenAssistantTask && (
+              <div>
+                <button
+                  type="button"
+                  className="btn btn-subtle"
+                  onClick={() => onOpenAssistantTask(entry.assistantMeta!.taskId!)}
+                >
+                  查看任务
+                </button>
+              </div>
+            )}
+            {entry.assistantMeta.evidence != null && (
+              <details className="pa-message-evidence">
+                <summary style={{ cursor: "pointer", opacity: 0.75 }}>查看证据</summary>
+                <pre style={{ margin: "6px 0 0", padding: 8, overflow: "auto", maxHeight: 220, borderRadius: 6, background: "var(--surface-subtle, rgba(127,127,127,0.08))" }}>
+                  {typeof entry.assistantMeta.evidence === "string"
+                    ? entry.assistantMeta.evidence
+                    : JSON.stringify(entry.assistantMeta.evidence, null, 2)}
+                </pre>
+              </details>
             )}
           </div>
         )}

@@ -38,6 +38,7 @@ import {
   formatAssistantEngineDisplay,
   isSameAssistantEngineSpec,
 } from "../utils/assistantRouting";
+import { formatWatchNextDue, resolveWatchStatusLabel } from "../utils/assistantWatchFormat";
 
 type AssistantTab = "topics" | "memory" | "watches" | "drafts";
 
@@ -630,7 +631,14 @@ export function PersonalAssistantPage() {
           <span>调用：{usage.calls}{profile?.dailyCallBudget ? ` / ${profile.dailyCallBudget}` : ""}</span>
           <span>主动守望：{usage.proactiveRuns}{profile ? ` / ${profile.proactiveDailyCap}` : ""}</span>
           {usage.costIncomplete
-            ? <span>已知成本：≥ ${(usage.knownCostUsd ?? 0).toFixed(2)}（部分未知）{profile?.dailyCostBudgetUsd ? ` / $${profile.dailyCostBudgetUsd.toFixed(2)}` : ""}</span>
+            ? (
+              <span>
+                {(usage.knownCostUsd ?? 0) > 0
+                  ? `已知成本：≥ $${(usage.knownCostUsd ?? 0).toFixed(2)}（部分未知）`
+                  : "成本不完整（部分调用未知）"}
+                {profile?.dailyCostBudgetUsd ? ` / $${profile.dailyCostBudgetUsd.toFixed(2)}` : ""}
+              </span>
+            )
             : usage.costUsd !== null && <span>成本：${usage.costUsd.toFixed(2)}{profile?.dailyCostBudgetUsd ? ` / $${profile.dailyCostBudgetUsd.toFixed(2)}` : ""}</span>}
           {usage.exceeded && <span style={{ color: "var(--danger, #c43e3b)" }}>已达预算上限</span>}
         </div>
@@ -840,13 +848,17 @@ export function PersonalAssistantPage() {
             {watches.length === 0 ? (
               <p style={{ opacity: 0.7 }}>暂无条件守望或周期检查计划。在对话中直接说“下一版发布后提醒我”即可创建。</p>
             ) : (
-              watches.map((w) => (
+              watches.map((w) => {
+                const statusLabel = resolveWatchStatusLabel(w, profile?.proactiveEnabled ?? true);
+                const formattedDue = formatWatchNextDue(w.nextDueAt, w.timezone);
+                return (
                 <div key={w.id} style={{ display: "flex", gap: 10, alignItems: "center", padding: "10px 0", borderBottom: "1px solid var(--border, #e5e8e6)" }}>
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <strong>{w.title}</strong>
                     <div style={{ fontSize: "var(--ui-font-sm)", opacity: 0.8 }}>{w.prompt}</div>
                     <div style={{ fontSize: "var(--ui-font-xs)", opacity: 0.6 }}>
-                      {w.kind === "watch" ? "条件守望" : "周期计划"} · {w.checkMode === "lightweight_probe" ? "轻量探针" : "完整轮次"} · 停止策略：{w.stopPolicy} · 游标代次：{w.cursorGeneration}
+                      {statusLabel} · {w.kind === "watch" ? "条件守望" : "周期计划"} · {w.checkMode === "lightweight_probe" ? "轻量探针" : "完整轮次"} · 停止策略：{w.stopPolicy} · 游标代次：{w.cursorGeneration}
+                      {formattedDue ? ` · 下次：${formattedDue}` : ""}
                     </div>
                   </div>
                   <button
@@ -864,25 +876,33 @@ export function PersonalAssistantPage() {
                     删除
                   </button>
                 </div>
-              ))
+                );
+              })
             )}
           </div>
         )}
 
-        {tab === "drafts" && (
-          <div>
-            {drafts.length === 0 ? (
-              <p style={{ opacity: 0.7 }}>暂无待确认草案。</p>
-            ) : (
-              drafts.map((d) => (
-                <div key={d.id} style={{ padding: "12px 0", borderBottom: "1px solid var(--border, #e5e8e6)" }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                    <strong>{d.title}</strong>
-                    <span style={{ fontSize: "var(--ui-font-sm)", opacity: 0.7 }}>{d.status} · v{d.revision}</span>
-                  </div>
-                  <div style={{ fontSize: "var(--ui-font-sm)", opacity: 0.8, margin: "4px 0" }}>{d.summary}</div>
-                  <div style={{ fontSize: "var(--ui-font-xs)", opacity: 0.6, marginBottom: 8 }}>幂等键：{d.idempotencyKey}</div>
-                  {d.status === "pending" && (
+        {tab === "drafts" && (() => {
+          const pendingDrafts = drafts.filter((d) => d.status === "pending");
+          const confirmedTaskDrafts = drafts.filter((d) => d.status === "confirmed" && d.resultEntityKind === "project_task");
+          const deliveredWatches = watches.filter((w) => Boolean(w.lastResult));
+          const activeWatches = watches.filter((w) => w.enabled);
+          const historicalDrafts = drafts.filter((d) => d.status !== "pending" && d.resultEntityKind !== "project_task");
+          return (
+          <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+            <section aria-label="待确认草案">
+              <h4 style={{ margin: "0 0 8px", fontSize: "var(--ui-font-md)" }}>待确认草案（{pendingDrafts.length}）</h4>
+              {pendingDrafts.length === 0 ? (
+                <p style={{ opacity: 0.7, margin: 0 }}>暂无待确认草案。</p>
+              ) : (
+                pendingDrafts.map((d) => (
+                  <div key={d.id} style={{ padding: "12px 0", borderBottom: "1px solid var(--border, #e5e8e6)" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                      <strong>{d.title}</strong>
+                      <span style={{ fontSize: "var(--ui-font-sm)", opacity: 0.7 }}>{d.status} · v{d.revision}</span>
+                    </div>
+                    <div style={{ fontSize: "var(--ui-font-sm)", opacity: 0.8, margin: "4px 0" }}>{d.summary}</div>
+                    <div style={{ fontSize: "var(--ui-font-xs)", opacity: 0.6, marginBottom: 8 }}>幂等键：{d.idempotencyKey}</div>
                     <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                       {d.draftKind === "project_task" && (
                         <select
@@ -908,12 +928,83 @@ export function PersonalAssistantPage() {
                         取消
                       </button>
                     </div>
-                  )}
-                </div>
-              ))
-            )}
+                  </div>
+                ))
+              )}
+            </section>
+
+            <section aria-label="已确认与交办任务">
+              <h4 style={{ margin: "0 0 8px", fontSize: "var(--ui-font-md)" }}>已确认与交办任务（{confirmedTaskDrafts.length}）</h4>
+              {confirmedTaskDrafts.length === 0 ? (
+                <p style={{ opacity: 0.7, margin: 0 }}>暂无已交办的项目任务记录。</p>
+              ) : (
+                confirmedTaskDrafts.map((d) => (
+                  <div key={d.id} style={{ padding: "10px 0", borderBottom: "1px solid var(--border, #e5e8e6)" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                      <strong>{d.title}</strong>
+                      <span style={{ fontSize: "var(--ui-font-xs)", opacity: 0.7 }}>
+                        {d.outboxId ? "已排队/执行" : "待办（未自动启动）"} · v{d.revision}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: "var(--ui-font-sm)", opacity: 0.8, marginTop: 4 }}>{d.summary}</div>
+                    <div style={{ fontSize: "var(--ui-font-xs)", opacity: 0.6, marginTop: 4 }}>
+                      项目：{d.workspaceId ? (workspaceMap.get(d.workspaceId) ?? d.workspaceId) : "未指定"}
+                      {d.resultEntityId ? ` · 任务 ID：${d.resultEntityId}` : ""}
+                    </div>
+                  </div>
+                ))
+              )}
+            </section>
+
+            <section aria-label="持续跟进中">
+              <h4 style={{ margin: "0 0 8px", fontSize: "var(--ui-font-md)" }}>持续跟进中（{activeWatches.length}）</h4>
+              {activeWatches.length === 0 ? (
+                <p style={{ opacity: 0.7, margin: 0 }}>暂无运行中的守望或周期提醒。</p>
+              ) : (
+                activeWatches.map((w) => {
+                  const statusLabel = resolveWatchStatusLabel(w, profile?.proactiveEnabled ?? true);
+                  const formattedDue = formatWatchNextDue(w.nextDueAt, w.timezone);
+                  return (
+                    <div key={`active-${w.id}`} style={{ padding: "8px 0", borderBottom: "1px solid var(--border, #e5e8e6)" }}>
+                      <strong>{w.title}</strong>
+                      <div style={{ fontSize: "var(--ui-font-xs)", opacity: 0.7, marginTop: 2 }}>
+                        {statusLabel}{formattedDue ? ` · 下次：${formattedDue}` : ""}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </section>
+
+            <section aria-label="最近交付与历史记录">
+              <h4 style={{ margin: "0 0 8px", fontSize: "var(--ui-font-md)" }}>最近交付与历史记录（{deliveredWatches.length + historicalDrafts.length}）</h4>
+              {deliveredWatches.length === 0 && historicalDrafts.length === 0 ? (
+                <p style={{ opacity: 0.7, margin: 0 }}>暂无已交付记录。</p>
+              ) : (
+                <>
+                  {deliveredWatches.map((w) => (
+                    <div key={`delivered-${w.id}`} style={{ padding: "8px 0", borderBottom: "1px solid var(--border, #e5e8e6)" }}>
+                      <strong>{w.title}</strong>
+                      <div style={{ fontSize: "var(--ui-font-xs)", opacity: 0.7, marginTop: 2 }}>
+                        {String(w.lastResult?.summary ?? "已执行")} · {resolveWatchStatusLabel(w, profile?.proactiveEnabled ?? true)}
+                      </div>
+                    </div>
+                  ))}
+                  {historicalDrafts.map((d) => (
+                    <div key={`hist-${d.id}`} style={{ padding: "8px 0", borderBottom: "1px solid var(--border, #e5e8e6)" }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                        <strong>{d.title}</strong>
+                        <span style={{ fontSize: "var(--ui-font-xs)", opacity: 0.7 }}>{d.status} · v{d.revision}</span>
+                      </div>
+                      <div style={{ fontSize: "var(--ui-font-xs)", opacity: 0.6, marginTop: 2 }}>幂等键：{d.idempotencyKey}</div>
+                    </div>
+                  ))}
+                </>
+              )}
+            </section>
           </div>
-        )}
+          );
+        })()}
       </div>
 
       {settingsOpen && profile && (

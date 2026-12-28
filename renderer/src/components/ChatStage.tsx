@@ -2623,6 +2623,11 @@ export const ChatStage: React.FC = () => {
           onOpenTurnDiff={openTurnDiff}
           onOpenTurnTable={openTurnTable}
           onSummarize={summarizeBackgroundWorkers}
+          onOpenAssistantTask={(taskId) => {
+            rememberTaskFocus(taskId);
+            window.dispatchEvent(new CustomEvent("creaone:focus-task", { detail: { taskId } }));
+            setMainView("tasks");
+          }}
           desktopLiveState={entry.isStreaming ? streamingDesktopLiveState : undefined}
         />
       </React.Fragment>

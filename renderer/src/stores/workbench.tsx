@@ -2075,6 +2075,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (activeSessionIdRef.current !== p.sessionId) return;
         setChatEntries((prev) => {
           if (prev.some((e) => e.id === p.id)) return prev;
+          const hasMeta = Boolean(p.watchId || p.taskId || p.runId || p.evidence != null);
           return [
             ...prev,
             {
@@ -2082,6 +2083,16 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               role: "assistant",
               content: p.content,
               createdAt: p.createdAt,
+              messageEventId: p.id,
+              ...(hasMeta ? {
+                assistantMeta: {
+                  watchId: p.watchId ?? null,
+                  taskId: p.taskId ?? null,
+                  runId: p.runId ?? null,
+                  workspaceId: p.workspaceId ?? null,
+                  evidence: p.evidence ?? null,
+                },
+              } : {}),
               toolCalls: [],
               approvals: [],
               isStreaming: false,

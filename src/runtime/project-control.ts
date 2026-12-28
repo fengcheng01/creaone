@@ -16,7 +16,7 @@ import type {
 import type { DatabaseWriter } from '../storage/database-writer.ts';
 import type { DatabaseWriteOp } from '../storage/database-write-worker.ts';
 import type { Store } from '../storage/db.ts';
-import { detectGitRepo, git } from '../storage/git-checkpoints.ts';
+import { detectGitRepo, detectGitRepoStrictAsync, git } from '../storage/git-checkpoints.ts';
 import { GitWorktrees } from '../storage/git-worktrees.ts';
 import { PersonalAssistantRepository } from '../storage/personal-assistant-repository.ts';
 import { ProjectControlRepository, type ProjectControlWriteOp } from '../storage/project-control-repository.ts';
@@ -40,6 +40,8 @@ interface ProjectControlOptions {
   signal: AbortSignal;
   /** 可选注入个人助手服务（用于时钟对齐与唤醒协同）。 */
   assistant?: PersonalAssistantService;
+  /** 可选注入严格 Git 探测函数（默认 detectGitRepoStrictAsync，便于测试精确模拟超时）。 */
+  detectGitRepoStrict?: typeof detectGitRepoStrictAsync;
   /** 全局 SSE 轻量变更广播（project_control_updated）。 */
   broadcast?: (payload: ProjectControlUpdatedPayload) => void;
 }
@@ -84,6 +86,7 @@ export class ProjectControlService {
   private readonly assistant?: PersonalAssistantService;
   private readonly assistantRepo: PersonalAssistantRepository;
   private readonly broadcast?: ProjectControlOptions['broadcast'];
+  private readonly detectGitRepoStrict: typeof detectGitRepoStrictAsync;
   private readonly worktrees: GitWorktrees;
   private readonly taskResults = new TaskResultTracker();
   /** 记录已产出权威终态、但因主轮或后台 Worker 尚未完全退出而暂缓收尾的轮次。 */
@@ -113,6 +116,7 @@ export class ProjectControlService {
     this.assistant = options.assistant;
     this.assistantRepo = options.assistant?.repository ?? new PersonalAssistantRepository(options.store);
     this.broadcast = options.broadcast;
+    this.detectGitRepoStrict = options.detectGitRepoStrict ?? detectGitRepoStrictAsync;
     this.repository = new ProjectControlRepository(options.store);
     this.worktrees = new GitWorktrees(canonicalDirectory(options.home));
   }
@@ -668,83 +672,49 @@ export class ProjectControlService {
       if (this.deliveringIds.has(item.id)) continue;
       this.deliveringIds.add(item.id);
       try {
-        const claimed = await this.write<ExecutionOutboxItem>({ type: 'claimNotification', id: item.id });
-        const topicId = typeof claimed.payload.topicId === 'string' ? claimed.payload.topicId : '';
-        const title = typeof claimed.payload.title === 'string' ? claimed.payload.title : '通知';
-        const summary = typeof claimed.payload.summary === 'string' ? claimed.payload.summary : '';
-        if (!topicId) {
-          await this.write({
-            type: 'failNotification', id: item.id, runId: claimed.runId, error: '通知缺少目标话题会话 ID',
-          });
-          continue;
-        }
-        // P1-01：投递前核验目标仍为助手话题，且关联项目仍在授权范围内，撤权后停止回流。
-        if (!this.store.get('SELECT 1 AS present FROM assistant_topics WHERE session_id=? LIMIT 1', topicId)) {
-          await this.write({
-            type: 'failNotification', id: item.id, runId: claimed.runId, error: `目标会话已不是有效的个人助手话题（${topicId}）`,
-          });
-          continue;
-        }
-        const runRow = this.store.get<{ workspaceId: string | null; watchId: string | null }>(
-          'SELECT workspace_id AS workspaceId, watch_id AS watchId FROM execution_runs WHERE id=? LIMIT 1',
-          claimed.runId,
-        );
-        const watchWorkspaceId = runRow?.watchId
-          ? this.store.get<{ workspaceId: string | null }>(
-              'SELECT workspace_id AS workspaceId FROM assistant_watches WHERE id=? LIMIT 1',
-              runRow.watchId,
-            )?.workspaceId ?? null
-          : null;
-        const payloadWorkspaceId = typeof claimed.payload.workspaceId === 'string' ? claimed.payload.workspaceId : null;
-        const targetWorkspaceId = payloadWorkspaceId ?? watchWorkspaceId ?? runRow?.workspaceId ?? null;
-        if (targetWorkspaceId && targetWorkspaceId !== 'personal' && !this.assistantRepo.isWorkspaceAuthorized(targetWorkspaceId)) {
-          await this.write({
-            type: 'failNotification', id: item.id, runId: claimed.runId, error: '目标项目授权已撤销，已停止通知回流',
-          });
-          continue;
-        }
-        const content = `**${title}**\n\n${summary}`;
         const eventId = `notify-${item.id}`;
         const createdAt = now();
-        await this.write({
-          type: 'appendEvent',
-          sessionId: topicId,
-          role: 'assistant',
-          eventType: 'assistant_message',
-          payload: {
-            content,
-            watchId: claimed.payload.watchId ?? null,
-            taskId: claimed.payload.taskId ?? null,
-            runId: claimed.runId,
-            evidence: claimed.payload.evidence ?? null,
-          },
-          eventId,
-          createdAt,
-        });
-        // P1-04：精准投递到目标话题会话 SSE 重放桶；全局轻量元数据更新经 assistant.emitGlobalEvent 广播。
+        const outcome = await this.write<
+          | { status: 'skipped' }
+          | { status: 'failed'; runId: string; error: string }
+          | {
+              status: 'delivered';
+              topicId: string;
+              content: string;
+              eventId: string;
+              createdAt: string;
+              runId: string;
+              watchId: string | null;
+              taskId: string | null;
+              workspaceId: string | null;
+              evidence: unknown;
+            }
+        >({ type: 'deliverNotificationAtomic', id: item.id, eventId, createdAt });
+        // R02：仅在单事务已提交（复核来源项目授权 + 写 events + 更新 outbox/run）后才对外广播。
+        if (outcome.status !== 'delivered') continue;
         this.publish('assistant_message', {
-          sessionId: topicId,
-          id: eventId,
-          content,
-          watchId: typeof claimed.payload.watchId === 'string' ? claimed.payload.watchId : null,
-          taskId: typeof claimed.payload.taskId === 'string' ? claimed.payload.taskId : null,
-          runId: claimed.runId,
-          evidence: claimed.payload.evidence ?? null,
-          createdAt,
-        }, undefined, eventId, createdAt);
+          sessionId: outcome.topicId,
+          id: outcome.eventId,
+          content: outcome.content,
+          watchId: outcome.watchId,
+          taskId: outcome.taskId,
+          runId: outcome.runId,
+          workspaceId: outcome.workspaceId,
+          evidence: outcome.evidence,
+          createdAt: outcome.createdAt,
+        }, undefined, outcome.eventId, outcome.createdAt);
         const globalMeta = {
-          entity: (claimed.payload.watchId ? 'watch' : 'draft') as 'watch' | 'draft',
-          action: (claimed.payload.watchId ? 'triggered' : 'updated') as 'triggered' | 'updated',
-          id: String(claimed.payload.watchId ?? claimed.payload.taskId ?? claimed.runId),
-          topicId,
-          ...(targetWorkspaceId && targetWorkspaceId !== 'personal' ? { workspaceId: targetWorkspaceId } : {}),
+          entity: (outcome.watchId ? 'watch' : 'draft') as 'watch' | 'draft',
+          action: (outcome.watchId ? 'triggered' : 'updated') as 'triggered' | 'updated',
+          id: String(outcome.watchId ?? outcome.taskId ?? outcome.runId),
+          topicId: outcome.topicId,
+          ...(outcome.workspaceId && outcome.workspaceId !== 'personal' ? { workspaceId: outcome.workspaceId } : {}),
         };
         if (this.assistant) {
           this.assistant.emitGlobalEvent(globalMeta);
         } else {
-          this.publish('assistant_updated', { ...globalMeta, at: createdAt });
+          this.publish('assistant_updated', { ...globalMeta, at: outcome.createdAt });
         }
-        await this.write({ type: 'completeNotification', id: item.id, runId: claimed.runId });
       } catch (error) {
         let attempts = item.attempts + 1;
         try { attempts = this.repository.outbox(item.id).attempts; } catch { /* 忽略 */ }
@@ -783,6 +753,59 @@ export class ProjectControlService {
     this.notifyRun(run);
     await this.releaseEphemeralWorktree(run);
     this.wakePending();
+  }
+
+  /**
+   * R01：新建执行会话与补绑已有会话共用严格异步 Git 探测与工作树准备逻辑。
+   * 仅在明确判定为非 Git 目录（返回 null）时允许原目录直写；任何探测异常或建树失败立即阻断派发。
+   */
+  private async prepareAssistantWorkspaceExecution(
+    claimedId: string,
+    runId: string,
+    wsRoot: string,
+    sessionId: string,
+    prompt: string,
+  ): Promise<
+    | { ok: true; worktreeMeta?: { worktreeId: string; worktreePath: string; worktreeBranch: string; worktreeBaseTree: string; baseSha: string | null }; repo?: string; promptToSend: string }
+    | { ok: false }
+  > {
+    let repo: string | null = null;
+    try {
+      repo = await this.detectGitRepoStrict(wsRoot, this.signal);
+    } catch (error) {
+      await this.failOutbox(claimedId, runId, `探测项目 Git 仓库失败，已阻断派发以保护工作区：${error instanceof Error ? error.message : String(error)}`);
+      return { ok: false };
+    }
+    if (!repo) {
+      return {
+        ok: true,
+        promptToSend: `【执行边界提示：目标项目为非 Git 目录，直接在目标工作空间「${wsRoot}」内按标准审批边界执行。】\n\n${prompt}`,
+      };
+    }
+    let createdWorktree: { worktreePath: string; worktreeBranch: string; baseTree: string } | undefined;
+    try {
+      const baseSha = await this.resolveCommit(repo, 'HEAD').catch(() => null);
+      const worktreeId = randomUUID();
+      createdWorktree = await this.worktrees.createWorktree(repo, sessionId, worktreeId);
+      return {
+        ok: true,
+        repo,
+        worktreeMeta: {
+          worktreeId,
+          worktreePath: createdWorktree.worktreePath,
+          worktreeBranch: createdWorktree.worktreeBranch,
+          worktreeBaseTree: createdWorktree.baseTree,
+          baseSha,
+        },
+        promptToSend: prompt,
+      };
+    } catch (error) {
+      if (createdWorktree) {
+        await this.worktrees.removeWorktree(repo, createdWorktree.worktreePath, createdWorktree.worktreeBranch).catch(() => {});
+      }
+      await this.failOutbox(claimedId, runId, `创建任务隔离工作树失败，已阻断派发以保护原工作区：${error instanceof Error ? error.message : String(error)}`);
+      return { ok: false };
+    }
   }
 
   private async deliverOutboxOnce(runId: string) {
@@ -868,37 +891,11 @@ export class ProjectControlService {
       if (run.trigger === 'assistant' && !currentWorktreePath) {
         const wsRoot = this.store.workspace(run.workspaceId).rootPath;
         if (wsRoot) {
-          let repo: string | null = null;
-          try {
-            repo = detectGitRepo(wsRoot);
-          } catch (error) {
-            await this.failOutbox(claimed.id, runId, `探测项目 Git 仓库失败，已阻断派发以保护工作区：${error instanceof Error ? error.message : String(error)}`);
-            return;
-          }
-          if (repo) {
-            let createdWorktree: { worktreePath: string; worktreeBranch: string; baseTree: string } | undefined;
-            try {
-              const baseSha = await this.resolveCommit(repo, 'HEAD').catch(() => null);
-              const worktreeId = randomUUID();
-              createdWorktree = await this.worktrees.createWorktree(repo, sessionId, worktreeId);
-              worktreeMeta = {
-                worktreeId,
-                worktreePath: createdWorktree.worktreePath,
-                worktreeBranch: createdWorktree.worktreeBranch,
-                worktreeBaseTree: createdWorktree.baseTree,
-                baseSha,
-              };
-              currentWorktreePath = createdWorktree.worktreePath;
-            } catch (error) {
-              if (createdWorktree) {
-                await this.worktrees.removeWorktree(repo, createdWorktree.worktreePath, createdWorktree.worktreeBranch).catch(() => {});
-              }
-              await this.failOutbox(claimed.id, runId, `创建任务隔离工作树失败，已阻断派发以保护原工作区：${error instanceof Error ? error.message : String(error)}`);
-              return;
-            }
-          } else {
-            promptToSend = `【执行边界提示：目标项目为非 Git 目录，直接在目标工作空间「${wsRoot}」内按标准审批边界执行。】\n\n${payload.prompt}`;
-          }
+          const prepared = await this.prepareAssistantWorkspaceExecution(claimed.id, runId, wsRoot, sessionId, payload.prompt);
+          if (!prepared.ok) return;
+          worktreeMeta = prepared.worktreeMeta;
+          if (worktreeMeta) currentWorktreePath = worktreeMeta.worktreePath;
+          promptToSend = prepared.promptToSend;
         }
       }
       try {
@@ -913,37 +910,19 @@ export class ProjectControlService {
     } else if (run.trigger === 'assistant' && !currentWorktreePath) {
       const wsRoot = this.store.workspace(run.workspaceId).rootPath;
       if (wsRoot) {
-        let repo: string | null = null;
-        try {
-          repo = detectGitRepo(wsRoot);
-        } catch (error) {
-          await this.failOutbox(claimed.id, runId, `探测项目 Git 仓库失败，已阻断派发以保护工作区：${error instanceof Error ? error.message : String(error)}`);
-          return;
-        }
-        if (repo) {
-          let createdWorktree: { worktreePath: string; worktreeBranch: string; baseTree: string } | undefined;
+        const prepared = await this.prepareAssistantWorkspaceExecution(claimed.id, runId, wsRoot, sessionId, payload.prompt);
+        if (!prepared.ok) return;
+        if (prepared.worktreeMeta) {
           try {
-            const baseSha = await this.resolveCommit(repo, 'HEAD').catch(() => null);
-            const worktreeId = randomUUID();
-            createdWorktree = await this.worktrees.createWorktree(repo, sessionId, worktreeId);
-            const worktreeMeta = {
-              worktreeId,
-              worktreePath: createdWorktree.worktreePath,
-              worktreeBranch: createdWorktree.worktreeBranch,
-              worktreeBaseTree: createdWorktree.baseTree,
-              baseSha,
-            };
-            await this.write({ type: 'bindRunSession', runId: run.id, sessionId, taskId: run.taskId, worktree: worktreeMeta });
-            currentWorktreePath = createdWorktree.worktreePath;
+            await this.write({ type: 'bindRunSession', runId: run.id, sessionId, taskId: run.taskId, worktree: prepared.worktreeMeta });
+            currentWorktreePath = prepared.worktreeMeta.worktreePath;
           } catch (error) {
-            if (createdWorktree) {
-              await this.worktrees.removeWorktree(repo, createdWorktree.worktreePath, createdWorktree.worktreeBranch).catch(() => {});
-            }
-            await this.failOutbox(claimed.id, runId, `创建任务隔离工作树失败，已阻断派发以保护原工作区：${error instanceof Error ? error.message : String(error)}`);
+            await this.cleanupWorktree(run.workspaceId, prepared.worktreeMeta.worktreePath, prepared.worktreeMeta.worktreeBranch);
+            await this.failOutbox(claimed.id, runId, `绑定任务隔离工作树失败，已阻断派发以保护原工作区：${error instanceof Error ? error.message : String(error)}`);
             return;
           }
         } else {
-          promptToSend = `【执行边界提示：目标项目为非 Git 目录，直接在目标工作空间「${wsRoot}」内按标准审批边界执行。】\n\n${payload.prompt}`;
+          promptToSend = prepared.promptToSend;
         }
       }
     }

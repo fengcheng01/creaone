@@ -279,11 +279,17 @@ export class AssistantToolController {
       idempotencyKey: input.idempotencyKey ?? defaultWatchKey,
     });
     const globalPaused = !profile.proactiveEnabled;
+    const activeNow = Boolean(watch.enabled && profile.proactiveEnabled);
+    const notice = !watch.enabled
+      ? '该守望当前处于已暂停或已结束状态，尚未运行'
+      : globalPaused
+        ? '已保存，尚未启用：请先在个人助手设置中开启主动提醒开关'
+        : undefined;
     return {
       applied: true,
-      activeNow: !globalPaused,
+      activeNow,
       globalPaused,
-      ...(globalPaused ? { notice: '已保存，尚未启用：请先在个人助手设置中开启主动提醒开关' } : {}),
+      ...(notice ? { notice } : {}),
       action: 'create',
       duplicate,
       watch,
