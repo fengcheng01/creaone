@@ -9,7 +9,7 @@
 import { WorktreeActions } from "./WorktreeActions";
 import { ChangePath, RelatedFiles, WorkflowOverview } from "./WorkflowOverview";
 import { WorkflowIcon } from "./ui/WorkflowIcon";
-import { ArrowDown, ArrowUp, ArrowUpDown, Download } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpDown, Download, RefreshCw, X } from "lucide-react";
 import { Select } from "./ui/Select";
 import { implementationGroups, remainingRevisions } from "../../../common/workflow-routing";
 
@@ -27,7 +27,7 @@ import {
   compareCells, formatCellText, matchesRow, toFiniteNumber, resolveChartSpec, tableNumericColumns, tablePageSize,
   type TableChartRange, type TableChartType, type TablePage
 } from "../../../common/table-view";
-import { mergeDiffTimeline, type UnifiedDiffFileItem, type UnifiedDiffTurnGroup } from "../utils/diffTimeline";
+import type { UnifiedDiffFileItem, UnifiedDiffTurnGroup } from "../utils/diffTimeline";
 import { findTurnTablePreviewIndex, selectDiffFocusGroups } from "../utils/turnEvidence";
 import { resolveHarnessDisplayMeta } from "../utils/harness";
 import { browserReceiptText } from "../utils/browserUpdate";
@@ -42,7 +42,8 @@ import {
   resolveStudioEngineColor
 } from "../utils/workflowGraph";
 import { useWorkbench } from "../stores/workbench";
-import { DiffDetail, useArtifactPage } from "./ArtifactDetail";
+import { DiffGroup } from "./DiffGroup";
+import { useArtifactPage } from "./ArtifactDetail";
 import { DeliverablePanel, FileLink } from "./Deliverable";
 import { deliverableSelectionKey } from "../utils/deliverableState";
 import { FileCatalogPanel } from "./FileCatalog";
@@ -108,10 +109,9 @@ export const RightPanel: React.FC = () => {
     activeSession,
     plugins,
     openSettings,
-    snapshots,
-    checkpoints,
+    diffTimeline,
+    toggleRightPanel,
     sessionTasks,
-    turnHarnessMap,
     harnesses,
     deliveryCard,
     refreshSnapshots,
@@ -158,6 +158,7 @@ export const RightPanel: React.FC = () => {
   const [miniGateFeedback, setMiniGateFeedback] = useState("");
   const [submittingMiniGate, setSubmittingMiniGate] = useState(false);
 
+  const [showDeliveryPaths, setShowDeliveryPaths] = useState(false);
   const [selectedDiffKey, setSelectedDiffKey] = useState<string | null>(null);
   const [focusedTurnId, setFocusedTurnId] = useState<string | null>(null);
   const [busyRevertId, setBusyRevertId] = useState<string | null>(null);
@@ -196,10 +197,13 @@ export const RightPanel: React.FC = () => {
   const [confirmClearWork, setConfirmClearWork] = useState(false);
   const [previewZoomOpen, setPreviewZoomOpen] = useState(false);
 
-  const diffTimeline = useMemo(
-    () => mergeDiffTimeline(snapshots, checkpoints, turnHarnessMap, sessionTasks),
-    [snapshots, checkpoints, turnHarnessMap, sessionTasks]
-  );
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  useEffect(() => {
+    setExpandedGroups({});
+    setFocusedTurnId(null);
+    setSelectedDiffKey(null);
+    setDeliveryLogExpanded(false);
+  }, [activeSession?.id]);
 
   /** 变更文件列表更新时，若当前展开的文件已不存在则清除选择（默认不展开，点击文件时才就地展开） */
   useEffect(() => {
@@ -231,6 +235,7 @@ export const RightPanel: React.FC = () => {
       const firstGroup = matchingGroups[0];
       if (firstGroup) {
         const targetItem = firstGroup.items.find(item => !item.reverted) ?? firstGroup.items[0];
+        setExpandedGroups(prev => ({ ...prev, [firstGroup.key]: true }));
         if (targetItem) setSelectedDiffKey(targetItem.key);
         setFocusedTurnId(`${firstGroup.source}:${firstGroup.turnId}:${firstGroup.key}`);
         window.requestAnimationFrame(() => {
@@ -313,11 +318,6 @@ export const RightPanel: React.FC = () => {
 
   /** 当前前端选择的模式与后端运行中浏览器模式是否尚未同步完成 */
   const browserModeMismatch = Boolean(browserState && selectedBrowserMode !== browserState.mode);
-
-  const activeDiffItem: UnifiedDiffFileItem | null = useMemo(
-    () => diffTimeline.items.find((s) => s.key === selectedDiffKey) ?? null,
-    [diffTimeline.items, selectedDiffKey]
-  );
 
   const safeTableIdx = Math.min(selectedTableIndex, Math.max(0, tablePreviews.length - 1));
   const activeTable = tablePreviews[safeTableIdx];
@@ -721,6 +721,8 @@ export const RightPanel: React.FC = () => {
       onDiscard={() => void handleDiscardWorktreeGroup(group)} />
   );
   const openWorktreeDiff = (key: string) => {
+    const group = worktrees.find(group => group.items.some(item => item.key === key));
+    if (group) setExpandedGroups(prev => ({ ...prev, [group.key]: true }));
     setSelectedDiffKey(key);
     setRightTab("diff");
     requestAnimationFrame(() => document.querySelector(".right-content .diff-file-row.active")?.scrollIntoView({ block: "center" }));
@@ -767,65 +769,70 @@ export const RightPanel: React.FC = () => {
     <>
       <aside id="right-work-panel" className="right-panel">
         {/* 工作面板导航 */}
-        <div className="right-tabs">
-          {RIGHT_TABS.map((tab) => {
-            let badge = "";
-            let countText = "";
-            let dotTone: "" | "live" | "waiting" = "";
-            let hasContent = tab.id === "files" || tab.id === "browser" || (tab.id === "orchestration" && hasOverview);
-            if (tab.id === "diff" && diffTimeline.totalFiles > 0) {
-              badge = ` (${diffTimeline.totalFiles})`;
-              countText = String(diffTimeline.totalFiles);
-              hasContent = true;
-            } else if (tab.id === "table" && tablePreviews.length > 0) {
-              badge = ` (${tablePreviews.length})`;
-              countText = String(tablePreviews.length);
-              hasContent = true;
-            } else if (tab.id === "review" && reviewStats.total > 0) {
-              badge = ` (${reviewStats.done}/${reviewStats.total})`;
-              countText = `${reviewStats.done}/${reviewStats.total}`;
-              hasContent = true;
-            } else if (tab.id === "browser") {
-              if (browserState?.handoffRequired) {
-                badge = " · 待接管";
-                dotTone = "waiting";
-              } else if (browserState?.isOpen) {
-                badge = " · 运行中";
-                dotTone = "live";
+        <div className="right-panel-heading">
+          <div className="right-tabs">
+            {RIGHT_TABS.map((tab) => {
+              let badge = "";
+              let countText = "";
+              let dotTone: "" | "live" | "waiting" = "";
+              let hasContent = tab.id === "files" || tab.id === "browser" || (tab.id === "orchestration" && hasOverview);
+              if (tab.id === "diff" && diffTimeline.totalFiles > 0) {
+                badge = ` · ${diffTimeline.totalFiles} 条变更记录`;
+                countText = activeTab === "diff" ? "" : String(diffTimeline.totalFiles);
+                hasContent = true;
+              } else if (tab.id === "table" && tablePreviews.length > 0) {
+                badge = ` (${tablePreviews.length})`;
+                countText = String(tablePreviews.length);
+                hasContent = true;
+              } else if (tab.id === "review" && reviewStats.total > 0) {
+                badge = ` (${reviewStats.done}/${reviewStats.total})`;
+                countText = `${reviewStats.done}/${reviewStats.total}`;
+                hasContent = true;
+              } else if (tab.id === "browser") {
+                if (browserState?.handoffRequired) {
+                  badge = " · 待接管";
+                  dotTone = "waiting";
+                } else if (browserState?.isOpen) {
+                  badge = " · 运行中";
+                  dotTone = "live";
+                }
+              } else if (tab.id === "orchestration" && latestWorkflowRun) {
+                hasContent = true;
+                if (workflowApprovalAttention.active) {
+                  badge = ` · ${workflowApprovalAttention.label}`;
+                  dotTone = "waiting";
+                } else if (hasActiveWorkflow) {
+                  badge = ` · R${latestWorkflowRun.round}/${latestWorkflowRun.maxRounds}`;
+                  dotTone = "live";
+                }
               }
-            } else if (tab.id === "orchestration" && latestWorkflowRun) {
-              hasContent = true;
-              if (workflowApprovalAttention.active) {
-                badge = ` · ${workflowApprovalAttention.label}`;
-                dotTone = "waiting";
-              } else if (hasActiveWorkflow) {
-                badge = ` · R${latestWorkflowRun.round}/${latestWorkflowRun.maxRounds}`;
-                dotTone = "live";
-              }
-            }
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                className={`right-tab ${activeTab === tab.id ? "active" : ""} ${
-                  !hasContent ? "is-empty" : ""
-                } ${
-                  tab.id === "browser" && browserState?.handoffRequired ? "handoff-alert" : ""
-                } ${
-                  tab.id === "orchestration" && hasActiveWorkflow ? "orch-live-tab" : ""
-                }`}
-                aria-pressed={activeTab === tab.id}
-                title={tab.label + badge}
-                onClick={() => { closeDeliverable(); setRightTab(tab.id); }}
-              >
-                <span>{tab.label}</span>
-                {countText && <span className="right-tab-count" aria-label={badge}>{countText}</span>}
-                {!countText && badge && (
-                  <span className={`tab-indicator ${dotTone}`} aria-label={badge} />
-                )}
-              </button>
-            );
-          })}
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  className={`right-tab ${activeTab === tab.id ? "active" : ""} ${
+                    !hasContent ? "is-empty" : ""
+                  } ${
+                    tab.id === "browser" && browserState?.handoffRequired ? "handoff-alert" : ""
+                  } ${
+                    tab.id === "orchestration" && hasActiveWorkflow ? "orch-live-tab" : ""
+                  }`}
+                  aria-pressed={activeTab === tab.id}
+                  title={tab.label + badge}
+                  onClick={() => { closeDeliverable(); setRightTab(tab.id); }}
+                >
+                  <span>{tab.label}</span>
+                  {countText && <span className="right-tab-count" aria-label={badge}>{countText}</span>}
+                  {!countText && dotTone && (
+                    <span className={`tab-indicator ${dotTone}`} aria-label={badge} />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+          <button type="button" className="icon-btn" aria-label="收起工作面板" title="收起工作面板" onClick={toggleRightPanel}>
+            <X size={16} />
+          </button>
         </div>
 
         {selectedTab === "files" && <div className="right-content" hidden={!!deliverable}>
@@ -837,41 +844,34 @@ export const RightPanel: React.FC = () => {
           {rightTab === "diff" && (
             <>
               {activeSession && <RecoveryPanel key={activeSession.id} sessionId={activeSession.id} />}
+              <div className="change-heading">
+                <strong>会话变更</strong>
+                <span>{diffTimeline.totalFiles} 条记录 · {diffTimeline.groups.length} 组</span>
+                <button type="button" className="icon-btn" title="刷新记录" aria-label="刷新记录"
+                  disabled={!activeSession} onClick={() =>
+                    void Promise.all([refreshSnapshots(), refreshCheckpoints(), refreshSessionTasks()])
+                  }><RefreshCw size={15} /></button>
+              </div>
               {deliveryCard.status !== "empty" && (
                 <div className={`panel-card delivery-card delivery-tone-${deliveryCard.tone} anim-in`}>
-                  <div className="delivery-card-head">
+                  {deliveryCard.status !== "unverified" && <div className="delivery-card-head">
                     <div>
                       <div className="delivery-card-title-row">
-                        <span className={`delivery-badge delivery-badge-${deliveryCard.tone}`}>
-                          {deliveryCard.badgeText}
-                        </span>
+                        <span className={`delivery-badge delivery-badge-${deliveryCard.tone}`}>{deliveryCard.badgeText}</span>
                         <strong>{deliveryCard.headline}</strong>
                       </div>
                       <div className="delivery-card-detail">{deliveryCard.detail}</div>
                     </div>
-                  </div>
-
-                  <div className="delivery-card-files">
-                    <span className="delivery-meta-label">
-                      本会话改文件（{deliveryCard.changedFiles.length}）：
-                    </span>
-                    {deliveryCard.changedFiles.length === 0 ? (
-                      <span className="delivery-meta-muted">当前无有效未撤销文件</span>
-                    ) : (
-                      <div className="delivery-file-chips">
-                        {deliveryCard.changedFiles.slice(0, 4).map((filePath) => (
-                          <span key={filePath} className="delivery-file-chip" title={filePath}>
-                            <FileLink path={filePath} />
-                          </span>
-                        ))}
-                        {deliveryCard.changedFiles.length > 4 && (
-                          <span className="delivery-meta-muted">
-                            +{deliveryCard.changedFiles.length - 4} 个文件
-                          </span>
-                        )}
-                      </div>
-                    )}
-                  </div>
+                  </div>}
+                  <details className="delivery-context" key={activeSession?.id}
+                    onToggle={event => setShowDeliveryPaths(event.currentTarget.open)}>
+                    <summary>{deliveryCard.status === "unverified" ? deliveryCard.headline : "验证说明与相关路径"}</summary>
+                    {deliveryCard.status === "unverified" && <p>{deliveryCard.detail}</p>}
+                    <p>{deliveryCard.externalEditNote}</p>
+                    {showDeliveryPaths && deliveryCard.changedFiles.length > 0 && <div className="delivery-file-chips">
+                      {deliveryCard.changedFiles.map(path => <FileLink key={path} path={path} />)}
+                    </div>}
+                  </details>
 
                   {deliveryCard.latestAction && (
                     <div className="delivery-card-action">
@@ -911,217 +911,32 @@ export const RightPanel: React.FC = () => {
                     </div>
                   )}
 
-                  <div className="delivery-card-footnote">{deliveryCard.externalEditNote}</div>
                 </div>
               )}
 
-              <div className="panel-card anim-in">
-                <div className="panel-title">
-                  <span>变更文件与回滚记录 ({diffTimeline.totalFiles})</span>
-                  <button
-                    type="button"
-                    className="btn btn-subtle"
-                    style={{ padding: "3px 8px", fontSize: "var(--ui-font-xs)" }}
-                    disabled={!activeSession}
-                    onClick={() =>
-                      void Promise.all([refreshSnapshots(), refreshCheckpoints(), refreshSessionTasks()])
-                    }
-                  >
-                    刷新记录
-                  </button>
-                </div>
-
+              <div className="change-list">
                 {diffTimeline.groups.length === 0 ? (
                   <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-muted)", lineHeight: 1.6 }}>
                     暂无变更。Agent 修改文件后，可在这里对比、采纳或回滚。
                   </div>
                 ) : (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                    {diffTimeline.groups.map((grp) => {
-                      const hMeta = resolveHarnessDisplayMeta(grp.harnessId, harnesses);
-                      const isWorktree = grp.source === "worktree_task";
-                      const isBusyGroup = busyRevertId === grp.key;
-                      // 真实 Diff 超出 Worker 声明范围：服务端拒绝采纳，入口同步禁用并列出越界文件。
-                      const outOfScopeFiles = grp.taskOutOfScopeFiles ?? [];
-                      const mergeBlocked = outOfScopeFiles.length > 0;
-                      return (
-                        <div
-                          key={grp.key}
-                          className={`${isWorktree ? "worktree-diff-group" : ""}${focusedTurnId === `${grp.source}:${grp.turnId}:${grp.key}` ? " is-turn-focused" : ""}`.trim() || undefined}
-                          data-diff-turn-id={grp.turnId}
-                          data-diff-group-key={grp.key}
-                          style={{
-                            border: "1px solid var(--border-hairline)",
-                            borderRadius: "var(--radius-sm)",
-                            padding: 6,
-                            background: "var(--bg-shell)",
-                            display: "flex",
-                            flexDirection: "column",
-                            gap: 4
-                          }}
-                        >
-                          <div
-                            style={{
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "space-between",
-                              gap: 6,
-                              padding: "2px 4px",
-                              fontSize: "var(--ui-font-xs)",
-                              flexWrap: "wrap"
-                            }}
-                          >
-                            <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap", minWidth: 0 }}>
-                              <span className={`harness-badge tone-${hMeta.badgeTone}`}>
-                                {hMeta.shortLabel}
-                              </span>
-                              <span className={`diff-source-tag ${isWorktree ? "worktree" : ""}`}>
-                                {isWorktree
-                                  ? `Worktree · ${grp.taskRole || "子任务"}`
-                                  : grp.source === "git_checkpoint"
-                                    ? "Git Checkpoint"
-                                    : "快照"}
-                              </span>
-                              {isWorktree && grp.worktreeBranch && (
-                                <span className="worktree-branch-pill" title={grp.worktreeBranch}>
-                                  {grp.worktreeBranch}
-                                </span>
-                              )}
-                              {isWorktree && grp.taskDraft && (
-                                <span
-                                  className="worktree-draft-pill"
-                                  title="试改已冻结为候选，采纳时只合入这份内容"
-                                  data-testid="worktree-draft-pill"
-                                >
-                                  {draftSubmittedLabel(grp.taskDraft)}
-                                </span>
-                              )}
-                              {isWorktree && mergeBlocked && (
-                                <span
-                                  className="worktree-out-of-scope-pill"
-                                  title={`越界文件：${outOfScopeFiles.join("、")}`}
-                                  data-testid="worktree-out-of-scope-pill"
-                                >
-                                  越界 {outOfScopeFiles.length} 个文件 · 已阻断采纳
-                                </span>
-                              )}
-                              <span style={{ fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
-                                {grp.turnId.slice(0, 8)} · +{grp.totalAdd} / -{grp.totalDel}
-                              </span>
-                            </div>
-                            {isWorktree ? (
-                              grp.taskStatus === "completed" ? (
-                                grp.taskId && managedTasks.has(grp.taskId) ? worktreeActions(grp) : <span>无可用工作树</span>
-                              ) : (
-                                <span
-                                  className={`worktree-status-pill ${
-                                    grp.taskStatus === "merged" ? "merged" : "discarded"
-                                  }`}
-                                >
-                                  {grp.taskStatus === "merged" ? "✓ 已合并" : "已丢弃"}
-                                </span>
-                              )
-                            ) : grp.hasActive ? (
-                              <button
-                                type="button"
-                                className="btn btn-danger"
-                                style={{ padding: "2px 8px", fontSize: "var(--ui-font-xs)", flexShrink: 0 }}
-                                disabled={isBusyGroup}
-                                onClick={() =>
-                                  void handleRevertTurnGroup({
-                                    source: grp.source === "git_checkpoint" ? "git_checkpoint" : "file_snapshot",
-                                    turnId: grp.turnId,
-                                    checkpointId: grp.checkpointId,
-                                    key: grp.key
-                                  })
-                                }
-                              >
-                                {isBusyGroup ? "撤销中…" : "↺ 整轮撤销"}
-                              </button>
-                            ) : (
-                              <span className="source-tag" style={{ flexShrink: 0 }}>已整轮回滚</span>
-                            )}
-                          </div>
-
-                          {grp.items.map((item) => {
-                            const statusChar = item.reverted
-                              ? "↺"
-                              : item.isDeleted
-                                ? "D"
-                                : item.isNew
-                                  ? "A"
-                                  : "M";
-                            const statusColor = item.reverted
-                              ? "var(--text-muted)"
-                              : item.isDeleted
-                                ? "var(--red)"
-                                : item.isNew
-                                  ? "var(--green)"
-                                  : "var(--accent)";
-                            return (
-                              <React.Fragment key={item.key}>
-                              <div
-                                className={`diff-file-row ${activeDiffItem?.key === item.key ? "active" : ""}`}
-                                onClick={() => setSelectedDiffKey((prev) => (prev === item.key ? null : item.key))}
-                              >
-                                <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                                  <span style={{ color: statusColor, fontWeight: 700 }}>
-                                    {statusChar}
-                                  </span>
-                                  <span
-                                    style={{
-                                      overflow: "hidden",
-                                      textOverflow: "ellipsis",
-                                      whiteSpace: "nowrap",
-                                      textDecoration: item.reverted ? "line-through" : "none",
-                                      color: item.reverted ? "var(--text-muted)" : "var(--text-primary)"
-                                    }}
-                                    title={item.filePath}
-                                  >
-                                    {item.filePath}
-                                  </span>
-                                </div>
-
-                                <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                                  <span style={{ fontSize: "var(--ui-font-xs)", color: "var(--green)" }}>+{item.additions}</span>
-                                  <span style={{ fontSize: "var(--ui-font-xs)", color: "var(--red)" }}>-{item.deletions}</span>
-                                  {item.source === "worktree_task" ? (
-                                    <span className="source-tag">
-                                      {item.taskStatus === "merged"
-                                        ? "已合并"
-                                        : item.taskStatus === "discarded"
-                                          ? "已丢弃"
-                                          : "待合并"}
-                                    </span>
-                                  ) : item.reverted ? (
-                                    <span className="source-tag">已撤销</span>
-                                  ) : (
-                                    <button
-                                      type="button"
-                                      className="btn btn-subtle"
-                                      style={{ padding: "2px 7px", fontSize: "var(--ui-font-xs)" }}
-                                      disabled={busyRevertId === item.key}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        void handleRevertSingleItem(item);
-                                      }}
-                                    >
-                                      {busyRevertId === item.key ? "…" : "撤销"}
-                                    </button>
-                                  )}
-                                </div>
-                              </div>
-                              {activeDiffItem?.key === item.key && (
-                                <DiffDetail sessionId={activeSession?.id} item={item} />
-                              )}
-                              </React.Fragment>
-                            );
-                          })}
-                        </div>
-                      );
-                    })}
-                  </div>
+                  diffTimeline.groups.map((grp, index) => {
+                    const expanded = expandedGroups[grp.key] ?? index === 0;
+                    return <DiffGroup key={`${activeSession?.id}:${grp.key}`} sessionId={activeSession?.id}
+                      group={grp} engine={resolveHarnessDisplayMeta(grp.harnessId, harnesses).shortLabel}
+                      expanded={expanded} focused={focusedTurnId === `${grp.source}:${grp.turnId}:${grp.key}`}
+                      selectedKey={selectedDiffKey} busy={busyRevertId !== null}
+                      worktreeActions={grp.taskId && managedTasks.has(grp.taskId) ? worktreeActions(grp) : undefined}
+                      onToggle={() => setExpandedGroups(prev => ({ ...prev, [grp.key]: !expanded }))}
+                      onSelect={setSelectedDiffKey}
+                      onRevert={item => {
+                        if (grp.source === "worktree_task") return;
+                        if (item) void handleRevertSingleItem(item);
+                        else void handleRevertTurnGroup({ ...grp, source: grp.source });
+                      }} />;
+                  })
                 )}
+                {diffTimeline.groups.length > 1 && <p className="change-note">同一路径可能有多条记录，撤销前请核对来源和轮次。</p>}
               </div>
             </>
           )}

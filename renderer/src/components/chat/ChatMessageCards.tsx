@@ -5,7 +5,7 @@
 import brandIcon from "../../../../build/icon.png";
 import React, { memo, useEffect, useMemo, useState } from "react";
 import {
-  ArrowDown, Bot, Check, CirclePause, Copy, CornerUpLeft, FileDiff, LoaderCircle, Quote, RotateCcw, ShieldAlert, Table2
+  Activity, ArrowDown, Bot, ChevronDown, Check, CirclePause, Copy, CornerUpLeft, FileDiff, LoaderCircle, Quote, RotateCcw, ShieldAlert, Table2
 } from "lucide-react";
 import { requestDockApprovalFocus } from "../../utils/approvalDecision";
 import type { TurnEvidenceSummary } from "../../utils/turnEvidence";
@@ -22,7 +22,8 @@ import {
   type SessionThroughputStats,
   type SceneConfig
 } from "../../types/contract";
-import { CodeQuoteLink } from "../Deliverable";
+import { replyFileCandidate } from "../../utils/replyFile";
+import { CodeQuoteLink, ReplyFile } from "../Deliverable";
 import { ApprovalApplicants } from "../ApprovalApplicants";
 import { AnswerProse } from "../MarkdownRenderer";
 import { parseCodeQuoteReference } from "../../utils/codeQuote";
@@ -51,34 +52,41 @@ import { approvalButtonLabel } from "../../utils/approvals";
 
 /** 模型 TPS/TTFT 与整轮平均分开显示；详情只在悬浮或点击后展开，不增加常驻行。 */
 export const StreamRateReadout = memo(function StreamRateReadout({
-  sessionId,
   isStreaming,
   isStopping,
   serverTokensPerSec,
   rateEstimated,
-  throughput
+  throughput,
+  usageDetail
 }: {
-  sessionId: string | null;
   isStreaming: boolean;
   isStopping?: boolean;
   serverTokensPerSec: number;
   rateEstimated?: boolean;
   throughput?: SessionThroughputStats;
+  usageDetail: string;
 }) {
-  const live = useSessionTelemetry(isStreaming ? sessionId : null)?.throughput;
-  const effective = live ?? throughput;
   const { compact, detail } = describeStreamRate({
-    throughput: effective,
+    throughput,
     isStreaming,
     isStopping,
     serverTokensPerSec,
     rateEstimated
   });
 
+  const [rate, latency] = compact.split(" · ");
+  const previous = !isStreaming && !isStopping && rate.endsWith("tok/s");
   return (
-    <details className="telemetry-rate-details" title={detail}>
-      <summary className={isStreaming ? "telemetry-rate-live" : ""}>{compact}</summary>
+    <details className="telemetry-rate-details">
+      <summary className={isStreaming ? "telemetry-rate-live" : ""} title="查看会话用量">
+        <Activity size={14} aria-hidden />
+        <strong>{previous ? "上轮 " + rate.replace(/^本轮/u, "") : rate}</strong>
+        {latency && <span className="telemetry-latency"> · {latency}</span>}
+        <ChevronDown size={12} aria-hidden />
+      </summary>
       <span className="telemetry-rate-detail-panel" role="tooltip">
+        <strong>会话用量</strong>
+        <span>{usageDetail}</span>
         {detail.split("\n").map((line, index) => <span key={index}>{line}</span>)}
       </span>
     </details>
@@ -108,20 +116,17 @@ export const SessionStatsReadout = memo(function SessionStatsReadout({
   return (
     <>
       <div className="telemetry-item" title="本轮/会话轮次、工具或推理步数，以及按单次模型请求计算的生成速度">
-        <span className={`telemetry-dot ${isStreaming ? "live" : ""}`} aria-hidden="true" />
         <span className="telemetry-session-count">{stats.rounds} 轮 {stats.steps} 步</span>
         <span className="telemetry-sep telemetry-session-count">·</span>
         <StreamRateReadout
-          sessionId={sessionId}
           isStreaming={isStreaming}
           isStopping={isStopping}
           serverTokensPerSec={stats.tokensPerSec}
           rateEstimated={stats.rateEstimated}
+          usageDetail={`${stats.rounds} 轮 · ${stats.steps} 步 · 累计输入 ${stats.inputTokens.toLocaleString()} · 累计输出 ${stats.outputTokens.toLocaleString()}`}
           throughput={live?.throughput ?? stats.throughput}
         />
       </div>
-
-      <span className="telemetry-divider telemetry-secondary" aria-hidden="true" />
 
       <span
         className="telemetry-item telemetry-usage"
@@ -490,6 +495,7 @@ export const AssistantMessageCard: React.FC<{
   streamingBusy: boolean;
   stopping: boolean;
   isLatest?: boolean;
+  showReplyFile?: boolean;
   onDraftRecovery?: (text: string) => void;
   onContinueSteps: () => void;
   onCopyReply?: (text: string) => void;
@@ -526,6 +532,7 @@ export const AssistantMessageCard: React.FC<{
   streamingBusy,
   stopping,
   isLatest = false,
+  showReplyFile = false,
   onDraftRecovery,
   onContinueSteps,
   onCopyReply,
@@ -578,31 +585,41 @@ export const AssistantMessageCard: React.FC<{
     progress || entry.reasoning || trace || entry.approvals.length || entry.deferredActivity || entry.loadedSkills?.length
   );
 
+  const candidate = useMemo(() => showReplyFile && !sourceCall ? replyFileCandidate(answer, entry) : undefined,
+    [showReplyFile, sourceCall, answer, entry]);
+  const sceneLabel = !botAuthor && entry.scene ? resolveSceneMeta(entry.scene, scenes).label : undefined;
+  const inlineHeader = hasActivity && !entry.isStreaming && !entry.instructions?.length;
+  const header = (
+    <div className="msg-head">
+      {botAuthor ? (
+        <>
+          <span className="bot-msg-avatar" aria-hidden="true">
+            {botAuthor.avatar?.trim() ? botAuthor.avatar.trim().slice(0, 2) : <Bot size={13} />}
+          </span>
+          <strong>{botAuthor.name}</strong>
+          <span className="bot-msg-tag">Bot</span>
+          <span className="bot-msg-engine">
+            · {harnessMeta.id === "creaone-native" ? "CreaOne 内置" : harnessMeta.shortLabel}
+          </span>
+        </>
+      ) : (
+        <>
+          <img className="agent-avatar" alt="" src={brandIcon} />
+          <strong>{harnessMeta.id === "creaone-native" ? "CreaOne" : harnessMeta.shortLabel}</strong>
+        </>
+      )}
+      {(sceneLabel || entry.modelId) && <details className="msg-engine">
+        <summary title="查看场景和模型" aria-label="查看场景和模型"><ChevronDown size={14} /></summary>
+        <span>{[sceneLabel, entry.modelId].filter(Boolean).join(" · ")}</span>
+      </details>}
+      {entry.turnId && <UsageBadge turnId={entry.turnId} />}
+    </div>
+  );
+
   return (
     <div className="msg-row anim-in" data-message-id={entry.id}>
-      <div className="msg-assistant">
-        <div className="msg-head">
-          {botAuthor ? (
-            <>
-              <span className="bot-msg-avatar" aria-hidden="true">
-                {botAuthor.avatar?.trim() ? botAuthor.avatar.trim().slice(0, 2) : <Bot size={13} />}
-              </span>
-              <strong>{botAuthor.name}</strong>
-              <span className="bot-msg-tag">Bot</span>
-              <span className="bot-msg-engine">
-                · {harnessMeta.id === "creaone-native" ? "CreaOne 内置" : harnessMeta.shortLabel}
-              </span>
-            </>
-          ) : (
-            <>
-              <img className="agent-avatar" alt="" src={brandIcon} />
-              <strong>{harnessMeta.id === "creaone-native" ? "CreaOne" : harnessMeta.shortLabel}</strong>
-            </>
-          )}
-          {!botAuthor && entry.scene && <span>· {resolveSceneMeta(entry.scene, scenes).label}</span>}
-          {entry.modelId && <span style={{ fontFamily: "var(--font-mono)" }}>· {entry.modelId}</span>}
-          {entry.turnId && <UsageBadge turnId={entry.turnId} />}
-        </div>
+      <div className="msg-assistant" data-latest={isLatest || undefined}>
+        {!inlineHeader && header}
         {entry.instructions?.map(item => (
           <details className="turn-instruction" key={item.id}>
             <summary><strong>你的本轮补充</strong><span>{item.content}</span></summary>
@@ -610,7 +627,7 @@ export const AssistantMessageCard: React.FC<{
           </details>
         ))}
 
-        {hasActivity && <TurnActivity id={entry.id} sourceCall={sourceCall} sessionId={sessionId}
+        {hasActivity && <TurnActivity header={inlineHeader ? header : undefined} id={entry.id} sourceCall={sourceCall} sessionId={sessionId}
           harnessId={entry.harnessId} trace={trace} progress={progress} reasoning={entry.reasoning}
           points={entry.activity} approvals={approvals} start={entry.createdAt} end={entry.endedAt}
           deferredActivity={entry.deferredActivity} loadedSkills={entry.loadedSkills}
@@ -638,6 +655,9 @@ export const AssistantMessageCard: React.FC<{
           <AnswerProse content={answer} fileContext={fileContext} stateKey={entry.id} streaming={entry.isStreaming} onLinkError={onLinkError} onQuote={onQuoteReply} />
         )}
 
+        {candidate && sessionId && <ReplyFile key={JSON.stringify([sessionId, entry.id, candidate.path])}
+          sessionId={sessionId} context={fileContext} candidate={candidate} onLayout={onStreamLayout} />}
+
         {/* 本轮证据直达：只显示与当前 turnId 精确匹配的记录，预览与落盘分别表达 */}
         {!sourceCall && entry.turnId && turnEvidence && (
           <div className="turn-evidence-row" aria-label="本轮变更与产物预览">
@@ -648,11 +668,15 @@ export const AssistantMessageCard: React.FC<{
                 onClick={() => onOpenTurnDiff?.(entry.turnId!)}
               >
                 <FileDiff size={13} aria-hidden="true" />
-                <span>本轮变更 · {turnEvidence.summary.diffFileCount} 个文件</span>
-                <span className="turn-evidence-stat">
-                  <b className="add">+{turnEvidence.summary.additions}</b>
-                  <b className="del">−{turnEvidence.summary.deletions}</b>
-                </span>
+                {turnEvidence.summary.mainGroupCount > 1 ? (
+                  <span>本轮变更 · {turnEvidence.summary.mainRecordCount} 条记录 · {turnEvidence.summary.mainGroupCount} 组</span>
+                ) : <>
+                  <span>本轮变更 · {turnEvidence.summary.diffFileCount} 个文件</span>
+                  <span className="turn-evidence-stat">
+                    <b className="add">+{turnEvidence.summary.additions}</b>
+                    <b className="del">−{turnEvidence.summary.deletions}</b>
+                  </span>
+                </>}
               </button>
             )}
             {turnEvidence.summary.worktreeGroups.map(wt => (

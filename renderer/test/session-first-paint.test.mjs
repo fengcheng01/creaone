@@ -281,6 +281,11 @@ test("上滚阅读时不跳底，原本贴底时才跟随新输出，且加载�
     }),
     { stickToBottom: true, historyJumps: "hidden", consumedProgrammatic: true },
   );
+  // 面板切换导致重排，浏览器把滚动位置限制到新底部。
+  assert.deepEqual(resolveScrollEventState({
+    prevScrollTop: 600, nextScrollTop: 0, scrollHeight: 600, clientHeight: 600,
+    expectedProgrammaticTop: null, prevStickToBottom: true,
+  }), { stickToBottom: true, historyJumps: "hidden", consumedProgrammatic: false });
   // 用户主动上滚时立即关闭贴底跟随，不被拉回底部
   assert.deepEqual(
     resolveScrollEventState({

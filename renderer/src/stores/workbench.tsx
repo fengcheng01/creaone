@@ -146,6 +146,7 @@ import {
   updateTaskView,
   normalizeUpdateFeedPatch
 } from "../utils/browserUpdate";
+import { mergeDiffTimeline } from "../utils/diffTimeline";
 import { deriveDeliveryCardState } from "../utils/deliveryCard";
 import {
   normalizeDefaultPermissionMode,
@@ -8106,6 +8107,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const turnHarnessMap = useMemo(() => extractTurnHarnessMap(sessionEvents), [sessionEvents]);
 
+  // 标题栏、按轮定位和右栏使用同一份记录，避免按路径计数与时间线计数混用。
+  const diffTimeline = useMemo(
+    () => mergeDiffTimeline(snapshots, checkpoints, turnHarnessMap, sessionTasks),
+    [snapshots, checkpoints, turnHarnessMap, sessionTasks]
+  );
+
   const deliveryCard = useMemo(
     () => deriveDeliveryCardState(sessionEvents, snapshots, checkpoints),
     [sessionEvents, snapshots, checkpoints]
@@ -8255,6 +8262,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     taskProgress,
     chatFeed: chatEntriesRef,
     turnHarnessMap,
+    diffTimeline,
     deliveryCard,
     refreshSnapshots,
     refreshCheckpoints,

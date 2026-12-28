@@ -6,6 +6,8 @@ import { DeliverableProvider } from "../src/components/Deliverable";
 import { Sidebar } from "../src/components/Sidebar";
 import { ChatStage } from "../src/components/ChatStage";
 import { RightPanel } from "../src/components/RightPanel";
+import { SessionStatsReadout } from "../src/components/chat/ChatMessageCards";
+import { clearLocalStreamRate, setSessionTelemetry } from "../src/stores/streamRate";
 import { AppDialogHost } from "../src/components/AppDialogHost";
 
 let workbench = null;
@@ -193,6 +195,41 @@ window.runAttentionUxScenarios = async () => {
   check(find('[data-diff-group-key="wt:task-wt-1"]')?.classList.contains("is-turn-focused") === false, "不选中同轮另一个 Worktree 组");
   check(all('[data-diff-group-key]:not(.worktree-diff-group).is-turn-focused').length === 0, "不选中主工作区普通变更组");
   check(find('[data-diff-group-key="wt:task-wt-2"]')?.textContent.includes("src/other-wt.ts"), "聚焦组内展示隔离 Worktree 文件");
+
+  const mainGroup = find('[data-diff-group-key="snap:turn-a1"]');
+  check(!!mainGroup && !mainGroup.querySelector(".diff-file-row"), "其他来源初始收起");
+  mainGroup.querySelector(".diff-group-toggle").click();
+  await waitFor(() => mainGroup.querySelector(".diff-file-row"), "展开主目录来源");
+  check(!mainGroup.querySelector(".diff-file-location"), "列表没有单击撤销入口");
+  mainGroup.querySelector(".diff-file-row").click();
+  await waitFor(() => mainGroup.querySelector(".diff-file-location button"), "查看单文件差异后才显示撤销");
+  mainGroup.querySelector(".diff-file-location button").click();
+  await waitFor(() => find("dialog.confirm-dialog[open]"), "文件撤销需要确认");
+  const confirmation = find("dialog.confirm-dialog[open]");
+  check(confirmation.textContent.includes("src/main.ts") && !confirmation.textContent.includes("src/other-wt.ts"),
+    "撤销只列出指定来源路径");
+  confirmation.querySelector(".btn-subtle").click();
+  await waitFor(() => !find("dialog.confirm-dialog[open]"), "取消撤销保留原变更");
+  check(!!mainGroup.querySelector(".diff-file-row.active"), "取消确认不丢失当前差异");
+
+  const probe = document.createElement("div");
+  document.body.appendChild(probe);
+  const telemetry = createRoot(probe);
+  const stats = { ...workbench.sessionStats, rounds: 2, steps: 7, totalTokens: 12000 };
+  telemetry.render(<SessionStatsReadout sessionId="probe" isStreaming fallbackStats={stats} harness="creaone-native" />);
+  for (const rate of [131, 158]) {
+    setSessionTelemetry("probe", { phase: "decoding", model: { tokensPerSec: rate, estimated: true } }, { force: true });
+    await waitFor(() => probe.querySelector("summary")?.textContent.includes(`≈${rate} tok/s`), "实时速度更新");
+    check(probe.querySelector(".telemetry-usage").textContent.includes("12K tok"), "累计用量与速度同时可见");
+  }
+  setSessionTelemetry("probe", { phase: "tool" }, { force: true });
+  await waitFor(() => probe.querySelector("summary")?.textContent.includes("工具执行中"), "工具执行时不显示过期速度");
+  telemetry.render(<SessionStatsReadout sessionId="probe" isStreaming={false}
+    fallbackStats={{ ...stats, throughput: { model: { tokensPerSec: 198 } } }} harness="creaone-native" />);
+  await waitFor(() => probe.querySelector("summary")?.textContent.includes("上轮 198 tok/s"), "结束后显示最终模型速度");
+  telemetry.unmount();
+  probe.remove();
+  clearLocalStreamRate("probe");
 
   // 合并回归：终态异常的忽略/恢复与新侧栏分类摘要必须使用一致口径。
   await waitFor(() => find(".task-open")?.textContent.includes("1 失败"), "任务中心摘要显示终态失败");

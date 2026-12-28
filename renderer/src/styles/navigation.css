@@ -1,7 +1,7 @@
 /* 桌面窗口的标题栏与会话导航 */
 .app-shell {
   --sidebar-width: 244px;
-  --panel-width: clamp(360px, 29vw, 460px);
+  --panel-width: clamp(360px, 26vw, 448px);
   background: var(--bg-shell);
 }
 
@@ -144,6 +144,10 @@
   .app-shell { --sidebar-width: 212px; --panel-width: 350px; }
   .titlebar { gap: 12px; padding: 0 9px; }
   .tb-left { width: 201px; }
+  .breadcrumb > :is(span, svg) { display: none; }
+  .titlebar .titlebar-view-tab { padding-inline: 6px; }
+  .titlebar-view-tab > svg { display: none; }
+  .sidebar .task-open { white-space: nowrap; gap: 5px; padding-inline: 5px; }
   .titlebar .icon-btn { padding: 6px; }
   .titlebar .panel-switch { margin: 0; }
 }
@@ -479,6 +483,12 @@ html[data-theme="dark"] .sidebar-top-row .new-chat-btn {
   border-radius: 6px;
 }
 .session-group-head { touch-action: pan-y; }
+@media (hover: hover) {
+  .session-group-head:not(.active, :hover, :focus-within) .group-add-btn {
+    opacity: 0;
+  }
+}
+.session-group-head.active .group-name { color: var(--text-primary); }
 .group-name { min-width: 0; flex: 1; gap: 8px; font-weight: 600; color: var(--text-primary); }
 .group-name { touch-action: pan-y; }
 .group-name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -577,10 +587,9 @@ html[data-reduced-motion="on"] {
 .session-item:active { transform: scale(0.992); }
 .session-group-list .session-item { padding-left: 26px; }
 .sidebar .session-item.active, .sidebar .session-item.active:hover {
-  background: var(--bg-selected);
+  background: var(--accent-soft);
   color: var(--accent);
-  font-weight: 550;
-  box-shadow: var(--shadow-sm);
+  font-weight: 600;
 }
 .sidebar .session-item.active::before {
   content: "";
@@ -594,7 +603,7 @@ html[data-reduced-motion="on"] {
   height: 16px;
 }
 .session-item-wrap:has(.session-item.active) .session-item-actions {
-  background: linear-gradient(90deg, transparent, var(--bg-selected) 42%);
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--accent) 9%, var(--bg-shell)) 42%);
 }
 .session-time { color: var(--text-muted); font-size: var(--ui-font-sm); font-weight: 400; font-variant-numeric: tabular-nums; transition: opacity 120ms var(--ease); }
 .session-item-wrap:hover .session-time,

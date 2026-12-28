@@ -54,7 +54,8 @@ export function resolveScrollEventState(input: {
     };
   }
   // 用户主动上滚阅读时，立即关闭贴底跟随，绝不拉回底部。
-  if (isUserScrollUp(input.prevScrollTop, input.nextScrollTop)) {
+  // 内容变短或窗口变高时浏览器会夹紧 scrollTop，仍在底部时不显示跳转按钮。
+  if (gap > 0 && isUserScrollUp(input.prevScrollTop, input.nextScrollTop)) {
     return {
       stickToBottom: false,
       historyJumps: input.nextScrollTop > input.clientHeight ? "both" : "latest",

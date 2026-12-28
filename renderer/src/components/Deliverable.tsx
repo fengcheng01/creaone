@@ -186,6 +186,43 @@ function FileMenu({ target, preview, close }: { target: MenuTarget; preview(path
   </div>, document.body);
 }
 
+/** 仅对最近一次已结束回复的候选查询元数据，不加载正文，不自动打开文件。 */
+export function ReplyFile({ sessionId, context, candidate, onLayout }: {
+  onLayout?: () => void;
+  sessionId: string;
+  context: DeliverableContext;
+  candidate: { path: string; start: number; end: number };
+}) {
+  const run = useExternalAction();
+  const [info, setInfo] = useState<DeliverableInfo>();
+  const { path, start, end } = candidate;
+  useEffect(() => {
+    let current = true;
+    setInfo(undefined);
+    void requestFile({ sessionId, path, context }, "inspect").then(file => {
+      if (current && file && file.kind !== "directory" && !file.externalReadOnly &&
+        file.modified >= start && file.modified <= end) setInfo(file);
+    }).catch(() => { /* 无法确认时保留正文中的原始文件链接。 */ });
+    return () => { current = false; };
+  }, [sessionId, context, path, start, end]);
+  useLayoutEffect(() => { if (info) onLayout?.(); }, [info, onLayout]);
+  if (!info) return null;
+  const Icon = /\.(exe|msi|dmg|pkg|zip|tar|gz|7z|apk|deb|rpm|appimage)$/iu.test(info.name) ? FileArchive : FileText;
+  const target = { sessionId, path, context };
+  return <div className="reply-file">
+    <Icon size={22} aria-hidden />
+    <FileLink path={path} context={context} row>
+      <strong>{info.name}</strong>
+      <span>{fileSize(info.bytes)} · {new Date(info.modified).toLocaleString()} 修改</span>
+    </FileLink>
+    <button type="button" className="icon-btn" title="复制完整路径" aria-label="复制完整路径"
+      onClick={() => run(target, "copyPath")}><Copy size={15} /></button>
+    <button type="button" className="btn btn-subtle" onClick={() => run(target, "reveal")}>
+      <FolderOpen size={15} />打开目录
+    </button>
+  </div>;
+}
+
 export function FileLink({ path, kind, context, children, row }: {
   path: string;
   kind?: DeliverableKind;

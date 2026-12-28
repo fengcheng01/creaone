@@ -174,7 +174,6 @@ import {
   collectDockApprovals,
   requestDockApprovalFocus,
 } from "../utils/approvalDecision";
-import { mergeDiffTimeline } from "../utils/diffTimeline";
 import { summarizeTurnEvidence } from "../utils/turnEvidence";
 import { useAttachmentPreviewUrls } from "../hooks/usePreviewTickets";
 import {
@@ -416,9 +415,7 @@ export const ChatStage: React.FC = () => {
     toggleRightPanel,
     closeDeliverable,
     setRightTab,
-    snapshots,
-    checkpoints,
-    turnHarnessMap,
+    diffTimeline,
     tablePreviews,
     tablePreviewTurnIds,
     openTurnDiff,
@@ -983,16 +980,12 @@ export const ChatStage: React.FC = () => {
     ? `第 ${safeDockIndex + 1}/${dockApprovals.length} 项`
     : undefined;
 
-  const diffTimelineForEvidence = useMemo(
-    () => mergeDiffTimeline(snapshots, checkpoints, turnHarnessMap, sessionTasks),
-    [snapshots, checkpoints, turnHarnessMap, sessionTasks]
-  );
   const turnEvidenceByTurnId = useMemo(() => {
     const map = new Map<string, { summary: ReturnType<typeof summarizeTurnEvidence>; tableTitle?: string }>();
     const turnIds = new Set<string>();
     for (const entry of chatEntries) if (entry.role === "assistant" && entry.turnId) turnIds.add(entry.turnId);
     for (const turnId of turnIds) {
-      const summary = summarizeTurnEvidence(turnId, diffTimelineForEvidence.groups, tablePreviewTurnIds);
+      const summary = summarizeTurnEvidence(turnId, diffTimeline.groups, tablePreviewTurnIds);
       if (!summary.diffFileCount && !summary.worktreeFileCount && !summary.tableCount) continue;
       const firstTableIndex = tablePreviewTurnIds.findIndex(id => id === turnId);
       map.set(turnId, {
@@ -1001,7 +994,7 @@ export const ChatStage: React.FC = () => {
       });
     }
     return map;
-  }, [chatEntries, diffTimelineForEvidence.groups, tablePreviewTurnIds, tablePreviews]);
+  }, [chatEntries, diffTimeline.groups, tablePreviewTurnIds, tablePreviews]);
   const turnEvidenceByEntryId = useMemo(() => {
     const map = new Map<string, { summary: ReturnType<typeof summarizeTurnEvidence>; tableTitle?: string }>();
     for (const entry of chatEntries) {
@@ -1229,9 +1222,25 @@ export const ChatStage: React.FC = () => {
     pendingFollowRafRef.current = window.requestAnimationFrame(() => {
       pendingFollowRafRef.current = null;
       const el = chatScrollRef.current;
-      if (el) alignChatToBottom(el);
+      if (el && chatStickToBottomRef.current) alignChatToBottom(el);
     });
   }, [loadingSessionMessages, alignChatToBottom]);
+
+  // 开合右栏、调整窗口或输入框高度后重新测量。用户上翻时不抢滚动位置。
+  useEffect(() => {
+    const el = chatScrollRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (el.hidden || loadingSessionMessages) return;
+      if (chatStickToBottomRef.current) followStream();
+      if (shouldFollowChatBottom(el.scrollHeight - el.clientHeight - el.scrollTop)) {
+        setHistoryJumps("hidden");
+        chatStickToBottomRef.current = true;
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [followStream, loadingSessionMessages]);
 
   const handleChatScroll = () => {
     const el = chatScrollRef.current;
@@ -2375,6 +2384,12 @@ export const ChatStage: React.FC = () => {
   }, [activeDraftSessionId, setInputText]);
 
   const latestMessage = chatEntries.at(-1);
+  const lastFinishedReply = useMemo(() => {
+    for (let i = chatEntries.length - 1; i >= 0; i--) {
+      const entry = chatEntries[i];
+      if (entry.role === "assistant" && entry.endedAt) return entry.id;
+    }
+  }, [chatEntries]);
   const continueStepsRef = useRef<() => void>(() => {});
   continueStepsRef.current = () => {
     if (isStreaming || sending) return;
@@ -2606,10 +2621,11 @@ export const ChatStage: React.FC = () => {
           harnesses={harnesses}
           tasks={entry.turnId ? (tasksByTurnId.get(entry.turnId) ?? EMPTY_TASKS) : EMPTY_TASKS}
           feed={entry.isStreaming && !sourceCall ? chatFeed : undefined}
-          onStreamLayout={entry.isStreaming && !sourceCall ? followStream : undefined}
+          onStreamLayout={(entry.isStreaming || entry.id === lastFinishedReply) && !sourceCall ? followStream : undefined}
           streamingBusy={isStreaming || sending}
           stopping={isStopping && entry.turnId === streamingTurnId}
           isLatest={entry === latestMessage}
+          showReplyFile={entry.id === lastFinishedReply}
           onDraftRecovery={entry === latestMessage && !sourceCall && !isStreaming && !sending && !editingMessageMeta &&
             !orchestrateBarOpen && !pendingApprovals.length && !loadingSessionData ? handleDraftRecovery : undefined}
           onContinueSteps={handleContinueRemainingSteps}
@@ -3810,9 +3826,7 @@ export const ChatStage: React.FC = () => {
                       ? guideShortcutLabel
                         ? `输入引导或下一轮要求；${guideShortcutLabel} 引导本轮，Enter 排队…`
                         : "输入引导或下一轮要求；Enter 加入下一轮队列…"
-                      : guideShortcutLabel
-                        ? `当前引擎不支持中途引导；按 Enter 或 ${guideShortcutLabel} 加入下一轮队列…`
-                        : "当前引擎不支持中途引导；按 Enter 加入下一轮队列…"
+                      : "输入补充任务，按 Enter 加入下一轮…"
                   : boundBot
                     ? `和 ${boundBot.name} 对话…`
                     : "输入任务，拖入文件，或按 / 选择命令"
@@ -3966,7 +3980,7 @@ export const ChatStage: React.FC = () => {
             </div>
           )}
 
-          {isStreaming && !isStopping && shouldQueue && (
+          {isStreaming && !isStopping && shouldQueue && (steeringSupported || hasActiveWorkflow || messageQueue?.paused || inputText.trim() || hasAttachments) && (
             <div className="composer-key-hint">
               {hasActiveWorkflow ? "编排执行中" : !steeringSupported ? "当前引擎不支持引导"
                 : hasAttachments ? "附件只能排队" : selectedSkillId || inputText.trim().startsWith("/")
@@ -5076,9 +5090,6 @@ export const ChatStage: React.FC = () => {
         {!empty && !loadingSessionData && (
           <div className="telemetry-bar">
             <div className="telemetry-group">
-              {!sourceTask && <MessageFinder feed={chatFeed} key={activeSession?.id} entries={chatEntries}
-                shortcutLabel={shortcutDisplayText(appShortcuts.findMessages, osStyle)}
-                loading={history.loading} hasEarlier={history.before !== null} onEarlier={requestEarlier} onSelect={setJumpId} />}
               <SessionStatsReadout
                 sessionId={activeSession?.id ?? null}
                 isStreaming={isStreaming}
@@ -5086,6 +5097,9 @@ export const ChatStage: React.FC = () => {
                 fallbackStats={sessionStats}
                 harness={activeHarness}
               />
+              {!sourceTask && <MessageFinder feed={chatFeed} key={activeSession?.id} entries={chatEntries}
+                shortcutLabel={shortcutDisplayText(appShortcuts.findMessages, osStyle)}
+                loading={history.loading} hasEarlier={history.before !== null} onEarlier={requestEarlier} onSelect={setJumpId} />}
             </div>
 
             <button
@@ -5111,7 +5125,12 @@ export const ChatStage: React.FC = () => {
                   ? contextStatusLabel(contextStatus)
                   : compactingSession
                   ? "压缩中…"
-                  : contextTokens ? `上下文 ${contextEstimated ? "≈" : ""}${formatCompactTokens(contextTokens)}${hasValidContextWindow ? " / " + formatContextWindowTag(safeContextWindow) + " · " + percentLabel : ""}`
+                  : contextTokens ? <>
+                    上下文 <span className={hasValidContextWindow && !isContextHigh ? "context-amount" : undefined}>
+                      {contextEstimated ? "≈" : ""}{formatCompactTokens(contextTokens)}
+                      {hasValidContextWindow && ` / ${formatContextWindowTag(safeContextWindow)} · `}
+                    </span>{hasValidContextWindow && percentLabel}
+                  </>
                     : "上下文 —"}
               </span>
               {!compactingSession && !contextOrganizing && isContextHigh && (

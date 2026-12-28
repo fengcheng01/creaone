@@ -133,6 +133,7 @@ import type { ChatFeed } from "./chatFeed";
 import type { CodeLocation } from "../utils/codeQuote";
 import type { ComposerReplyQuote } from "../utils/composerDraft";
 import type { DeliverableSelection } from "../utils/deliverableState";
+import type { MergedDiffTimeline } from "../utils/diffTimeline";
 import type { DeliveryCardState } from "../utils/deliveryCard";
 import type { TurnInputAction } from "../utils/turnInput";
 import type { AppShortcutConfig } from "../../../common/shortcuts.ts";
@@ -341,6 +342,7 @@ export interface WorkbenchContextValue extends ReturnType<typeof useAppearance> 
   taskProgress: TaskProgress;
   chatFeed: ChatFeed;
   turnHarnessMap: Record<string, HarnessId>;
+  diffTimeline: MergedDiffTimeline;
   deliveryCard: DeliveryCardState;
   refreshSnapshots: () => Promise<void>;
   refreshCheckpoints: () => Promise<void>;

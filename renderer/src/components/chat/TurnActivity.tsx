@@ -33,6 +33,7 @@ import {
 import { useThrottledValue } from "../../hooks/useThrottledValue";
 
 interface Props {
+  header?: React.ReactNode;
   id: string;
   sessionId?: string;
   sourceCall?: string;
@@ -148,7 +149,7 @@ class ActivityPanel extends React.Component<PanelProps, { first: number; count: 
 }
 
 export const TurnActivity = memo(function TurnActivity({
-  id, sessionId, sourceCall, harnessId, trace, progress, reasoning, points, approvals, deferredActivity, loadedSkills, start, end,
+  header, id, sessionId, sourceCall, harnessId, trace, progress, reasoning, points, approvals, deferredActivity, loadedSkills, start, end,
   live, failed, stopping, answering, fileContext, onLinkError, onDraftRecovery, desktopLiveState
 }: Props) {
   const panelId = React.useId();
@@ -272,6 +273,7 @@ export const TurnActivity = memo(function TurnActivity({
   return (
     <div className="activity-group">
       <div className="activity-buttons">
+        {header}
         <button type="button" className={`trace-summary ${state}${state === "done" && hasIssues ? " has-issues" : ""}${recent ? " is-status-bar" : ""}`} aria-expanded={expanded}
           aria-controls={expanded ? panelId : undefined} onClick={() => setExpanded(!expanded)}>
           <span className="activity-state">

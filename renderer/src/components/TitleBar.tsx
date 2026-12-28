@@ -38,6 +38,7 @@ export const TitleBar: React.FC<{
     activeSession,
     activeScene,
     scenes,
+    diffTimeline,
     deliveryCard,
     tablePreviews,
     reviewChecklists,
@@ -56,9 +57,10 @@ export const TitleBar: React.FC<{
   );
   const attention = browserState?.handoffRequired ? "browser"
     : workflowApprovalAttention.active ? "orchestration" : null;
+  const hasChanges = diffTimeline.totalFiles > 0 || deliveryCard.changedFiles.length > 0;
   const panelLabel = attention === "browser" ? "待接管"
     : attention === "orchestration" ? (workflowApprovalAttention.label || "待审批")
-    : deliveryCard.changedFiles.length ? "变更产物"
+    : hasChanges ? "变更"
     : tablePreviews.length || reviewChecklists.length ? "查看产物" : "工作面板";
   const activeSceneLabel = mainView === "chat" && activeSession
     ? resolveSceneMeta(activeScene, scenes).label
@@ -67,7 +69,7 @@ export const TitleBar: React.FC<{
   const handlePanelClick = () => {
     if (rightCollapsed && (attention || rightTab !== "files")) {
       if (attention) setRightTab(attention);
-      else if (deliveryCard.changedFiles.length) setRightTab("diff");
+      else if (hasChanges) setRightTab("diff");
       else if (reviewChecklists.length || tablePreviews.length) {
         if (!(rightTab === "table" && tablePreviews.length) && !(rightTab === "review" && reviewChecklists.length)) {
           setRightTab(reviewChecklists.length ? "review" : "table");
@@ -291,8 +293,8 @@ export const TitleBar: React.FC<{
               title="变更、表格、评审、浏览器与编排" aria-label="切换工作面板" aria-expanded={!rightCollapsed}>
               <PanelRight size={16} />
               {rightCollapsed ? panelLabel : "收起面板"}
-              {rightCollapsed && !attention && deliveryCard.changedFiles.length > 0 && (
-                <span className="panel-switch-badge">{deliveryCard.changedFiles.length}</span>
+              {rightCollapsed && !attention && diffTimeline.totalFiles > 0 && (
+                <span className="panel-switch-badge" title="会话变更记录">{diffTimeline.totalFiles} 条</span>
               )}
             </button>
           )}

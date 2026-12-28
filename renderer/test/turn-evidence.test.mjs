@@ -24,6 +24,8 @@ test("本轮变更只统计当前 turnId 的未撤销主工作区文件，Worktr
   ];
   const s = summarizeTurnEvidence("t1", groups, ["t1", "t1", "t2"]);
   assert.equal(s.diffFileCount, 1);
+  assert.equal(s.mainGroupCount, 2);
+  assert.equal(s.mainRecordCount, 2);
   assert.equal(s.additions, 12);
   assert.equal(s.deletions, 3);
   assert.equal(s.worktreeFileCount, 1);

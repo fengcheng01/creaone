@@ -27,6 +27,9 @@ export interface TurnEvidenceSummary {
   turnId: string;
   /** 主工作区（非 Worktree）未撤销的文件数。 */
   diffFileCount: number;
+  /** 多个来源可能记录同一份修改，此时只展示记录数，不将行数当作净改动。 */
+  mainRecordCount: number;
+  mainGroupCount: number;
   additions: number;
   deletions: number;
   /** 未撤销的 Worktree 变更文件数（单独标注，不混入主目录统计）。 */
@@ -50,6 +53,8 @@ export function summarizeTurnEvidence(
   const summary: TurnEvidenceSummary = {
     turnId: turnId ?? "",
     diffFileCount: 0,
+    mainRecordCount: 0,
+    mainGroupCount: 0,
     additions: 0,
     deletions: 0,
     worktreeFileCount: 0,
@@ -82,8 +87,13 @@ export function summarizeTurnEvidence(
       summary.worktreeFileCount += groupFiles;
       continue;
     }
+    let countedGroup = false;
     for (const item of group.items) {
-      if (item.reverted || seenFiles.has(item.filePath)) continue;
+      if (item.reverted) continue;
+      if (!countedGroup) summary.mainGroupCount++;
+      countedGroup = true;
+      summary.mainRecordCount++;
+      if (seenFiles.has(item.filePath)) continue;
       seenFiles.add(item.filePath);
       summary.diffFileCount += 1;
       summary.additions += item.additions;
