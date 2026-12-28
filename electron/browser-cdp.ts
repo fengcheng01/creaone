@@ -2,7 +2,8 @@ import type { WebContents } from 'electron';
 import { isHttpUrl } from '../src/shared/contract.ts';
 import type {
   BrowserAction, BrowserElementInfo, BrowserFormField, BrowserFormFieldReceipt, BrowserPageContent,
-  BrowserPageHeading, BrowserPageLink, BrowserPageMatch, BrowserPageRedaction,
+  BrowserPageFrameInfo, BrowserPageHeading, BrowserPageLink, BrowserPageMatch, BrowserPageRedaction,
+  BrowserPageTable, BrowserScrollContainerInfo, BrowserWaitCondition,
 } from '../src/shared/contract.ts';
 import { ApiError } from '../src/shared/errors.ts';
 
@@ -18,7 +19,17 @@ type AxNode = {
   properties?: { name: string; value: { value?: unknown } }[];
 };
 type DomNode = { localName: string; attributes?: string[] };
-export type BrowserTarget = { nodeId: number; element: BrowserElementInfo };
+export type BrowserTarget = {
+  nodeId: number;
+  element: BrowserElementInfo;
+  /** 可选：用于元素因动态重绘失效后的唯一语义重定位。 */
+  locator?: {
+    frameId?: string;
+    role: string;
+    name: string;
+    tag: string;
+  };
+};
 export type SendCommand = <T>(method: string, params?: object) => Promise<T>;
 type Box = NonNullable<BrowserElementInfo['box']>;
 type Viewport = { clientWidth: number; clientHeight: number; pageX?: number; pageY?: number };
@@ -63,12 +74,18 @@ function snapshotBoxInViewport(absolute: Box, metrics: LayoutMetrics): Box {
 }
 
 const interactive = new Set(['button', 'link', 'textbox', 'searchbox', 'combobox', 'listbox', 'option', 'checkbox',
-  'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'slider', 'spinbutton', 'treeitem']);
+  'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'slider', 'spinbutton', 'treeitem',
+  'columnheader', 'row', 'gridcell']);
 const controlLabels: Record<string, string> = {
   button: '按钮', checkbox: '复选框', radio: '单选框', switch: '开关', tab: '标签页', menuitem: '菜单项',
   option: '选项', textbox: '输入框', searchbox: '搜索框', combobox: '下拉框', spinbutton: '数字输入框', slider: '滑块',
 };
 const semanticContentRoles = new Set(['heading', 'link', ...Object.keys(controlLabels)]);
+const maxChildFrames = 8;
+const maxTableCount = 20;
+const maxTableRows = 120;
+const maxTableCols = 24;
+const maxScrollContainers = 12;
 const pageCaptureChars = 200_000;
 const viewportCaptureChars = 4_000;
 const pageMatchLimit = 20;
@@ -88,6 +105,74 @@ export function urlChallenge(url: string) {
   return null;
 }
 
+type FrameTreeNode = {
+  frame: { id: string; name?: string; url?: string };
+  childFrames?: FrameTreeNode[];
+};
+
+function flattenChildFrames(tree: FrameTreeNode | undefined): Array<{ frameId: string; name: string; url: string }> {
+  if (!tree) return [];
+  const result: Array<{ frameId: string; name: string; url: string }> = [];
+  const visit = (node: FrameTreeNode) => {
+    for (const child of node.childFrames ?? []) {
+      if (result.length >= maxChildFrames) return;
+      const rawUrl = String(child.frame?.url ?? '');
+      const allowedFrame = !rawUrl || rawUrl === 'about:blank' || rawUrl.startsWith('about:srcdoc') || isHttpUrl(rawUrl);
+      if (!allowedFrame) continue;
+      result.push({
+        frameId: child.frame.id,
+        name: (child.frame.name ?? '').slice(0, 120),
+        url: rawUrl.slice(0, 512),
+      });
+      visit(child);
+    }
+  };
+  visit(tree);
+  return result;
+}
+
+async function listChildFrames(send: SendCommand): Promise<Array<{ frameId: string; name: string; url: string }>> {
+  try {
+    const res = await send<{ frameTree?: FrameTreeNode }>('Page.getFrameTree');
+    return flattenChildFrames(res?.frameTree);
+  } catch {
+    return [];
+  }
+}
+
+async function inspectDomChallengeInFrames(send: SendCommand): Promise<string | null> {
+  try {
+    const { result } = await send<{ result?: { value?: string | null } }>('Runtime.evaluate', {
+      returnByValue: true,
+      expression: `(() => {
+        const visited = new Set();
+        const checkDoc = (doc) => {
+          if (!doc || visited.has(doc)) return null;
+          visited.add(doc);
+          if (doc.querySelector('input[autocomplete="one-time-code" i]:not([hidden])')) return 'otp';
+          if (doc.querySelector('iframe[src*="recaptcha" i], iframe[src*="hcaptcha" i], iframe[src*="challenges.cloudflare.com" i], iframe[title*="captcha" i]')) return 'captcha';
+          if (doc.querySelector('input[type="password" i]:not([hidden])')) return 'password';
+          for (const frame of doc.querySelectorAll('iframe, frame')) {
+            try {
+              const found = checkDoc(frame.contentDocument);
+              if (found) return found;
+            } catch {}
+          }
+          return null;
+        };
+        return checkDoc(document);
+      })()`,
+    });
+    const kind = result?.value;
+    return kind === 'otp' ? '页面需要人工完成双重认证'
+      : kind === 'captcha' ? '页面需要人工完成验证码'
+      : kind === 'password' ? '页面需要人工登录'
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function detectChallenge(send: SendCommand, url: string) {
   const fromUrl = urlChallenge(url);
   if (fromUrl) return fromUrl;
@@ -98,7 +183,9 @@ export async function detectChallenge(send: SendCommand, url: string) {
     matches('input[autocomplete="one-time-code" i]:not([hidden])'),
     matches('iframe[src*="recaptcha" i], iframe[src*="hcaptcha" i], iframe[src*="challenges.cloudflare.com" i], iframe[title*="captcha" i]'),
   ]);
-  return code ? '页面需要人工完成双重认证' : captcha ? '页面需要人工完成验证码' : password ? '页面需要人工登录' : null;
+  const direct = code ? '页面需要人工完成双重认证' : captcha ? '页面需要人工完成验证码' : password ? '页面需要人工登录' : null;
+  if (direct) return direct;
+  return await inspectDomChallengeInFrames(send);
 }
 
 async function bounds(send: SendCommand, backendNodeId: number) {
@@ -163,9 +250,49 @@ async function snapshotLayoutData(send: SendCommand) {
   }
 }
 
-export async function collectTargets(send: SendCommand, observationId: string) {
-  const { nodes } = await send<{ nodes: AxNode[] }>('Accessibility.getFullAXTree');
-  const candidates = nodes.filter(node => !node.ignored && node.backendDOMNodeId && interactive.has(node.role?.value ?? ''));
+type CollectedAxCandidate = {
+  ax: AxNode;
+  backendNodeId: number;
+  frameId?: string;
+  frameName?: string;
+};
+
+function axBoolProp(node: AxNode, name: string): boolean | undefined {
+  const value = node.properties?.find(property => property.name === name)?.value.value;
+  if (value === true || value === 'true') return true;
+  if (value === false || value === 'false') return false;
+  return undefined;
+}
+
+export async function collectTargets(
+  send: SendCommand,
+  observationId: string,
+  options: { frameId?: string } = {},
+) {
+  const { nodes: mainNodes } = await send<{ nodes: AxNode[] }>('Accessibility.getFullAXTree');
+  const childFrames = await listChildFrames(send);
+  const allCandidates: CollectedAxCandidate[] = [];
+  const seenBackendIds = new Set<number>();
+  const pushNodes = (nodes: AxNode[], frameId?: string, frameName?: string) => {
+    if (options.frameId && frameId !== options.frameId) return;
+    for (const ax of nodes) {
+      if (ax.ignored || !ax.backendDOMNodeId || !interactive.has(ax.role?.value ?? '')) continue;
+      if (seenBackendIds.has(ax.backendDOMNodeId)) continue;
+      seenBackendIds.add(ax.backendDOMNodeId);
+      allCandidates.push({ ax, backendNodeId: ax.backendDOMNodeId, frameId, frameName });
+    }
+  };
+  pushNodes(mainNodes);
+  // 收集 HTTP(S) 子帧中的可交互元素（模拟环境或无权限子帧出错时跳过，不影响主流程）
+  for (const frame of childFrames) {
+    if (options.frameId && frame.frameId !== options.frameId) continue;
+    const childTree = await send<{ nodes: AxNode[] }>('Accessibility.getFullAXTree', { frameId: frame.frameId })
+      .catch(() => undefined);
+    if (childTree?.nodes) {
+      pushNodes(childTree.nodes, frame.frameId, frame.name || frame.url);
+    }
+  }
+
   const [metrics, snapshotData] = await Promise.all([
     send<LayoutMetrics>('Page.getLayoutMetrics').catch(() => undefined),
     snapshotLayoutData(send),
@@ -173,21 +300,26 @@ export async function collectTargets(send: SendCommand, observationId: string) {
   const layoutBoxes = snapshotData?.boxes;
   const snapshotTags = snapshotData?.tags;
   const measured = metrics && layoutBoxes
-    ? candidates.map(ax => {
-      const backendNodeId = ax.backendDOMNodeId!;
+    ? allCandidates.map(item => {
+      const { backendNodeId } = item;
       const absolute = layoutBoxes.get(backendNodeId);
       const box = absolute ? snapshotBoxInViewport(absolute, metrics) : undefined;
-      return { ax, backendNodeId, box, visible: inViewport(box, metrics.cssVisualViewport) };
+      return { ...item, box, visible: inViewport(box, metrics.cssVisualViewport) };
     })
     : metrics
-      ? await mapInBatches(candidates, 24, async ax => {
-      const backendNodeId = ax.backendDOMNodeId!;
+      ? await mapInBatches(allCandidates, 24, async item => {
+      const { backendNodeId } = item;
       const box = await bounds(send, backendNodeId).catch(() => undefined);
-      return { ax, backendNodeId, box, visible: inViewport(box, metrics.cssVisualViewport) };
+      return { ...item, box, visible: inViewport(box, metrics.cssVisualViewport) };
     })
-      : candidates.map(ax => ({ ax, backendNodeId: ax.backendDOMNodeId!, box: undefined, visible: false }));
-  const ordered = [...measured.filter(item => item.visible), ...measured.filter(item => !item.visible)].slice(0, 150);
-  const items = await mapInBatches(ordered, 24, async ({ ax, backendNodeId, box }, index) => {
+      : allCandidates.map(item => ({ ...item, box: undefined, visible: false }));
+  const priorityScore = (item: { visible: boolean; frameId?: string; ax: AxNode }) => {
+    const role = item.ax.role?.value ?? '';
+    const isStrongControl = !['row', 'gridcell', 'columnheader'].includes(role);
+    return (item.visible ? 4 : 0) + (isStrongControl ? 2 : 0) + (item.frameId ? 1 : 0);
+  };
+  const ordered = [...measured].sort((a, b) => priorityScore(b) - priorityScore(a)).slice(0, 150);
+  const items = await mapInBatches(ordered, 24, async ({ ax, backendNodeId, box, frameId, frameName }, index) => {
     try {
       const cachedTag = snapshotTags?.get(backendNodeId);
       const [localName, finalBox] = await Promise.all([
@@ -197,10 +329,18 @@ export async function collectTargets(send: SendCommand, observationId: string) {
         box ? Promise.resolve(box) : bounds(send, backendNodeId).catch(() => undefined),
       ]);
       const targetId = observationId + ':' + (index + 1);
-      const element: BrowserElementInfo = { targetId, role: ax.role!.value!, name: (ax.name?.value ?? '').slice(0, 256), tag: localName };
-      if (ax.properties?.some(property => property.name === 'disabled' && property.value.value === true)) element.disabled = true;
+      const role = ax.role!.value!;
+      const name = (ax.name?.value ?? '').slice(0, 256);
+      const element: BrowserElementInfo = { targetId, role, name, tag: localName };
+      if (axBoolProp(ax, 'disabled') === true) element.disabled = true;
+      const checked = axBoolProp(ax, 'checked');
+      if (checked !== undefined) element.checked = checked;
+      const selected = axBoolProp(ax, 'selected');
+      if (selected !== undefined) element.selected = selected;
+      if (frameId) element.frameId = frameId;
+      if (frameName) element.frameName = frameName;
       if (finalBox) element.box = finalBox;
-      return { nodeId: backendNodeId, element };
+      return { nodeId: backendNodeId, element, locator: { frameId, role, name, tag: localName } };
     } catch {
       return undefined;
     }
@@ -210,12 +350,21 @@ export async function collectTargets(send: SendCommand, observationId: string) {
   return targets;
 }
 
-export async function captureScreenshot(send: SendCommand) {
+export async function captureScreenshot(
+  send: SendCommand,
+  options: { fullPage?: boolean } = {},
+) {
+  const captureBeyondViewport = options.fullPage === true;
   for (const quality of [86, 64, 44]) {
-    const { data } = await send<{ data: string }>('Page.captureScreenshot', { format: 'jpeg', quality, captureBeyondViewport: false });
-    if (data.length <= 1_500_000) return 'data:image/jpeg;base64,' + data;
+    const { data } = await send<{ data: string }>('Page.captureScreenshot', {
+      format: 'jpeg',
+      quality,
+      captureBeyondViewport,
+      ...(captureBeyondViewport ? { fromSurface: true } : {}),
+    });
+    if (data.length <= 2_000_000) return 'data:image/jpeg;base64,' + data;
   }
-  throw new ApiError(50001, '工作浏览器页面截图过大，请缩小窗口后重试');
+  throw new ApiError(50001, '工作浏览器页面截图过大，请缩小窗口或改用视口截图后重试');
 }
 
 function attribute(node: DomNode, name: string) {
@@ -264,6 +413,34 @@ type ContentBlock = {
   level: number | null;
 };
 
+/** 内部行身份元数据：仅用于分页/虚拟滚动安全去重，不改变对外 BrowserPageTable 契约。 */
+export interface TableRowIdentity {
+  rowKey?: string;
+  rowIndex?: number;
+}
+
+export type TablePaginationBindingState =
+  | 'bound_next'
+  | 'bound_scroll'
+  | 'end_bound'
+  | 'ambiguous'
+  | 'none';
+
+/** 内部表格绑定元数据：严格关联所在同源 frame 路径、文档内表格序号及分页归属状态。 */
+export interface TablePaginationBinding {
+  index: number;
+  framePath: number[];
+  docTableIndex: number;
+  paginationBinding: TablePaginationBindingState;
+  rowIdentities: TableRowIdentity[];
+}
+
+export interface MergePaginatedRowsOptions {
+  mode?: 'pagination' | 'virtual_scroll';
+  existingMeta?: TableRowIdentity[];
+  incomingMeta?: TableRowIdentity[];
+}
+
 export type CollectedPageSnapshot = {
   url: string;
   title: string;
@@ -278,6 +455,11 @@ export type CollectedPageSnapshot = {
   sourceTruncated: boolean;
   headings: BrowserPageHeading[];
   links: BrowserPageLink[];
+  tables?: BrowserPageTable[];
+  tableBindings?: TablePaginationBinding[];
+  frames?: BrowserPageFrameInfo[];
+  loading?: boolean;
+  scrollContainers?: BrowserScrollContainerInfo[];
 };
 
 function controlStates(node: AxNode) {
@@ -416,19 +598,507 @@ async function resolvedHref(send: SendCommand, backendNodeId: number) {
   }
 }
 
+type DomSupplementalData = {
+  loading: boolean;
+  tables: BrowserPageTable[];
+  tableBindings?: TablePaginationBinding[];
+  scrollContainers: BrowserScrollContainerInfo[];
+  iframeSections: Array<{ name: string; url: string; text: string }>;
+  visibleTextFallback: string;
+};
+
+/**
+ * 共享的纯前端只读表格定位与分页归属判定片段（同时用于 DOM 采集与翻页推进，保证口径 100% 一致）：
+ * - 按统一可见表格规则枚举 doc 内表格；
+ * - 按显式属性绑定 > 专属祖先 > 对称紧邻兄弟 > 单表文档回退顺序定位分页控件；
+ * - 多表共存且归属无法唯一确定时返回 ambiguous，绝不猜测推进非目标表格。
+ */
+const sharedTableBindingHelperJs = `
+  const clean = (s) => String(s || '').replace(/\\u00a0/gu, ' ').replace(/\\s+/gu, ' ').trim();
+  const isVisible = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
+    const style = el.ownerDocument?.defaultView?.getComputedStyle?.(el);
+    if (!style) return true;
+    return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) !== 0;
+  };
+  const isDisabled = (el) => el.disabled === true
+    || el.getAttribute('aria-disabled') === 'true'
+    || Boolean(el.classList?.contains?.('disabled'))
+    || el.getAttribute('disabled') !== null;
+  const safeCellText = (cell) => {
+    if (!cell) return '';
+    if (cell.querySelector && cell.querySelector('input[type="password" i], input[autocomplete="one-time-code" i]')) return '[敏感字段已隐藏]';
+    return clean(cell.innerText || cell.textContent || '').slice(0, 300);
+  };
+  const tableHasData = (node) => {
+    const tag = (node.tagName || '').toLowerCase();
+    if (tag === 'table') {
+      const hasHead = node.querySelectorAll('thead th, thead td').length > 0;
+      const rows = Array.from(node.querySelectorAll('tbody tr, tr')).filter(isVisible);
+      return hasHead || rows.some(tr => Array.from(tr.querySelectorAll('th, td')).some(c => Boolean(safeCellText(c))));
+    }
+    const rows = Array.from(node.querySelectorAll('[role="row"]')).filter(isVisible);
+    return rows.some(r => Array.from(r.querySelectorAll('[role="columnheader"], [role="gridcell"], [role="cell"], [role="rowheader"]'))
+      .some(c => Boolean(safeCellText(c))));
+  };
+  const listVisibleTables = (doc) => {
+    if (!doc) return [];
+    const nodes = Array.from(doc.querySelectorAll('table, [role="table"], [role="grid"], [role="treegrid"]'));
+    return nodes.filter(node => isVisible(node) && tableHasData(node));
+  };
+  const isNextButton = (el) => {
+    if (!el || el.nodeType !== 1 || !isVisible(el)) return false;
+    const label = ((el.innerText || el.textContent || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')).trim();
+    const rel = (el.getAttribute('rel') || '').toLowerCase();
+    const dataPage = (el.getAttribute('data-page') || '').toLowerCase();
+    return rel === 'next' || dataPage === 'next'
+      || /^(?:下一页|下页|next(?:\\s+page)?|[>›»])$/iu.test(label)
+      || /下一页|next\\s*page/iu.test(label);
+  };
+  const queryNextButtons = (scope) => {
+    if (!scope || !scope.querySelectorAll) return [];
+    const all = Array.from(scope.querySelectorAll(
+      'button, a[href], [role="button"], [rel="next"], [data-page="next"]'
+    )).filter(isNextButton);
+    // 去重嵌套匹配（例如 button 包裹带 aria-label 的 span）
+    return all.filter(el => !all.some(other => other !== el && other.contains?.(el)));
+  };
+  const extractPaginationText = (scope) => {
+    if (!scope || !scope.querySelector) return '';
+    const candidate = scope.matches?.('.pagination, [role="navigation"][aria-label*="page" i], [aria-label*="分页"]')
+      ? scope
+      : scope.querySelector('.pagination, [role="navigation"][aria-label*="page" i], [aria-label*="分页"]');
+    return candidate ? clean(candidate.innerText || candidate.textContent || '').slice(0, 160) : '';
+  };
+  const countTablesInside = (scope, allTables) => {
+    if (!scope || !scope.contains) return 0;
+    let count = 0;
+    for (const t of allTables) {
+      if (scope === t || scope.contains(t)) count += 1;
+    }
+    return count;
+  };
+  const resolveButtonList = (buttons, scope) => {
+    if (buttons.length === 0) return null;
+    if (buttons.length > 1) return { state: 'ambiguous', paginationText: extractPaginationText(scope) };
+    const btn = buttons[0];
+    return {
+      state: isDisabled(btn) ? 'end_bound' : 'bound_next',
+      button: btn,
+      paginationText: extractPaginationText(scope) || extractPaginationText(btn.parentElement),
+    };
+  };
+  const isScrollableContainer = (el, table) => {
+    if (!el || el.nodeType !== 1 || !isVisible(el)) return false;
+    if (el.scrollHeight <= el.clientHeight + 8) return false;
+    if (el === table) return true;
+    const role = (el.getAttribute?.('role') || '').toLowerCase();
+    if (role === 'grid' || role === 'table' || role === 'list' || el.classList?.contains?.('virtual-list')) return true;
+    const style = el.ownerDocument?.defaultView?.getComputedStyle?.(el);
+    if (!style) return String(el.getAttribute?.('style') || '').toLowerCase().includes('overflow');
+    return /(?:auto|scroll|overlay)/iu.test(String(style.overflowY || style.overflow || ''));
+  };
+  const resolveTablePaginationBinding = (doc, table, allTables) => {
+    const body = doc.body;
+    // 1. 显式属性绑定（aria-controls / data-table / data-for）
+    const tableId = table.getAttribute?.('id');
+    if (tableId) {
+      const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(tableId)
+        : tableId.replace(/[^a-zA-Z0-9_-]/gu, '\\\\$&');
+      const explicitScopes = Array.from(doc.querySelectorAll(
+        '[aria-controls="' + escaped + '"], [data-table="' + escaped + '"], [data-for="' + escaped + '"]'
+      )).filter(isVisible);
+      const explicitButtons = [];
+      for (const el of explicitScopes) {
+        if (isNextButton(el)) explicitButtons.push(el);
+        else explicitButtons.push(...queryNextButtons(el));
+      }
+      const uniqueExplicit = explicitButtons.filter((el, idx, arr) => arr.indexOf(el) === idx);
+      const resolvedExplicit = resolveButtonList(uniqueExplicit, explicitScopes[0]);
+      if (resolvedExplicit) return resolvedExplicit;
+    }
+
+    // 2. 专属祖先作用域（最多向上 6 层，且祖先内部仅包含当前这 1 张可见表格）
+    let current = table.parentElement;
+    let sharedAncestor = null;
+    let exclusiveScrollEl = null;
+    if (isScrollableContainer(table, table)) exclusiveScrollEl = table;
+    let fallbackPaginationText = '';
+    for (let depth = 0; depth < 6 && current && current !== doc.documentElement; depth++) {
+      if (current === body && allTables.length > 1) {
+        sharedAncestor = current;
+        break;
+      }
+      const count = countTablesInside(current, allTables);
+      if (count > 1) {
+        sharedAncestor = current;
+        break;
+      }
+      if (count === 1) {
+        if (!fallbackPaginationText) fallbackPaginationText = extractPaginationText(current);
+        if (!exclusiveScrollEl && current !== body && isScrollableContainer(current, table)) {
+          exclusiveScrollEl = current;
+        }
+        const btns = queryNextButtons(current);
+        const resolved = resolveButtonList(btns, current);
+        if (resolved) return resolved;
+      }
+      if (current === body) break;
+      current = current.parentElement;
+    }
+
+    // 3. 父元素含多张表时，仅当每张表各自紧邻专属分页兄弟（非末尾单一共享分页条）才绑定
+    if (sharedAncestor && sharedAncestor === table.parentElement) {
+      const siblingTables = allTables.filter(t => t.parentElement === sharedAncestor);
+      const getDirectPagerSibling = (t) => {
+        const next = t.nextElementSibling;
+        if (!next || !isVisible(next)) return null;
+        if (countTablesInside(next, allTables) > 0) return null;
+        const btns = queryNextButtons(next);
+        return btns.length > 0 ? { el: next, btns } : null;
+      };
+      const allHaveOwnPager = siblingTables.length > 1 && siblingTables.every(t => Boolean(getDirectPagerSibling(t)));
+      const myPager = getDirectPagerSibling(table);
+      if (allHaveOwnPager && myPager) {
+        const resolved = resolveButtonList(myPager.btns, myPager.el);
+        if (resolved) return resolved;
+      }
+    }
+
+    // 4. 若处于多表共享容器内且存在不属于任何单表专属子树的游离下一页按钮，判为 ambiguous（绝不猜测）
+    if (sharedAncestor && allTables.length > 1) {
+      const allSharedButtons = queryNextButtons(sharedAncestor);
+      if (allSharedButtons.length > 0) {
+        const hasAmbiguousButton = allSharedButtons.some(btn => {
+          let p = btn.parentElement;
+          while (p && p !== sharedAncestor) {
+            if (countTablesInside(p, allTables) === 1) return false;
+            p = p.parentElement;
+          }
+          return true;
+        });
+        if (hasAmbiguousButton) {
+          return { state: 'ambiguous', paginationText: fallbackPaginationText };
+        }
+      }
+    }
+
+    // 5. 单表文档才允许文档级唯一分页按钮回退
+    if (allTables.length === 1 && body) {
+      const docButtons = queryNextButtons(body);
+      const resolved = resolveButtonList(docButtons, body);
+      if (resolved) return resolved;
+    }
+
+    // 6. 仅操作目标表格自身或唯一包裹该表格的可滚动容器
+    if (exclusiveScrollEl) {
+      const canScroll = exclusiveScrollEl.scrollTop + exclusiveScrollEl.clientHeight < exclusiveScrollEl.scrollHeight - 4;
+      return {
+        state: canScroll ? 'bound_scroll' : 'end_bound',
+        scrollEl: exclusiveScrollEl,
+        paginationText: fallbackPaginationText,
+      };
+    }
+
+    return { state: 'none', paginationText: fallbackPaginationText };
+  };
+  const extractRowIdentity = (el) => {
+    if (!el || !el.getAttribute) return {};
+    const keyAttrs = ['data-row-key', 'data-id', 'data-key', 'data-record-id', 'id'];
+    let rowKey = undefined;
+    for (const attr of keyAttrs) {
+      const v = clean(el.getAttribute(attr) || '');
+      if (v) { rowKey = v; break; }
+    }
+    let rowIndex = undefined;
+    const rawIdx = Number(el.getAttribute('aria-rowindex'));
+    if (Number.isInteger(rawIdx) && rawIdx > 0) rowIndex = rawIdx;
+    const id = {};
+    if (rowKey !== undefined) id.rowKey = rowKey;
+    if (rowIndex !== undefined) id.rowIndex = rowIndex;
+    return id;
+  };
+  const sanitizeRowIdentities = (items) => {
+    const keyCounts = new Map();
+    const indexCounts = new Map();
+    for (const item of items) {
+      if (item.rowKey !== undefined) keyCounts.set(item.rowKey, (keyCounts.get(item.rowKey) || 0) + 1);
+      if (item.rowIndex !== undefined) indexCounts.set(item.rowIndex, (indexCounts.get(item.rowIndex) || 0) + 1);
+    }
+    const keyDup = Array.from(keyCounts.values()).some(c => c > 1);
+    const indexDup = Array.from(indexCounts.values()).some(c => c > 1);
+    return items.map(item => {
+      const next = {};
+      if (!keyDup && item.rowKey !== undefined) next.rowKey = item.rowKey;
+      if (!indexDup && item.rowIndex !== undefined) next.rowIndex = item.rowIndex;
+      return next;
+    });
+  };
+`;
+
+/** 固定静态只读函数：采集主文档与同源 iframe 内的结构化表格、行身份、分页绑定、加载状态与可滚动容器，绝不读取密码框或执行页面脚本。 */
+async function collectDomSupplemental(send: SendCommand): Promise<DomSupplementalData | undefined> {
+  try {
+    const { result } = await send<{ result?: { value?: DomSupplementalData } }>('Runtime.evaluate', {
+      returnByValue: true,
+      expression: `(() => {
+        const MAX_TABLES = ${maxTableCount};
+        const MAX_ROWS = ${maxTableRows};
+        const MAX_COLS = ${maxTableCols};
+        const MAX_SCROLLS = ${maxScrollContainers};
+        ${sharedTableBindingHelperJs}
+        const isLoadingDoc = (doc) => {
+          if (!doc) return false;
+          if (doc.readyState === 'loading') return true;
+          const busy = doc.querySelector('[aria-busy="true"], .skeleton, .loading, [data-loading="true"]');
+          return Boolean(busy && isVisible(busy));
+        };
+        const tables = [];
+        const tableBindings = [];
+        const scrollContainers = [];
+        const iframeSections = [];
+        const visitedDocs = new Set();
+        let loading = false;
+
+        const scanDoc = (doc, frameName, frameUrl, framePath) => {
+          if (!doc || visitedDocs.has(doc)) return;
+          visitedDocs.add(doc);
+          if (isLoadingDoc(doc)) loading = true;
+
+          // 1. 原生 table 与 ARIA table/grid/treegrid
+          const tableNodes = listVisibleTables(doc);
+          for (let docTableIndex = 0; docTableIndex < tableNodes.length; docTableIndex++) {
+            const node = tableNodes[docTableIndex];
+            if (tables.length >= MAX_TABLES) break;
+            const tag = (node.tagName || '').toLowerCase();
+            let headers = [];
+            let rows = [];
+            let rowIdentitiesRaw = [];
+            let caption = '';
+            let virtualized = false;
+            let totalRowsHint = null;
+            const rowCountAttr = Number(node.getAttribute?.('aria-rowcount'));
+            if (Number.isFinite(rowCountAttr) && rowCountAttr > 0) totalRowsHint = Math.trunc(rowCountAttr);
+
+            if (tag === 'table') {
+              caption = clean(node.querySelector('caption')?.textContent || '').slice(0, 120);
+              const theadRows = node.querySelectorAll('thead tr');
+              if (theadRows.length > 0) {
+                headers = Array.from(theadRows[theadRows.length - 1].querySelectorAll('th, td'))
+                  .slice(0, MAX_COLS).map(safeCellText);
+              }
+              const bodyRows = Array.from(node.querySelectorAll('tbody tr'));
+              const fallbackRows = bodyRows.length > 0 ? bodyRows : Array.from(node.querySelectorAll('tr'));
+              for (const tr of fallbackRows) {
+                if (rows.length >= MAX_ROWS) break;
+                if (!isVisible(tr)) continue;
+                const thCells = Array.from(tr.querySelectorAll('th'));
+                const tdCells = Array.from(tr.querySelectorAll('td'));
+                if (!headers.length && thCells.length > 0 && tdCells.length === 0) {
+                  headers = thCells.slice(0, MAX_COLS).map(safeCellText);
+                  continue;
+                }
+                const cells = Array.from(tr.querySelectorAll('th, td')).slice(0, MAX_COLS).map(safeCellText);
+                if (cells.some(Boolean)) {
+                  rows.push(cells);
+                  rowIdentitiesRaw.push(extractRowIdentity(tr));
+                }
+              }
+            } else {
+              const allRows = Array.from(node.querySelectorAll('[role="row"]')).filter(isVisible);
+              for (const r of allRows) {
+                if (rows.length >= MAX_ROWS) break;
+                const colHeaders = Array.from(r.querySelectorAll('[role="columnheader"]'));
+                if (colHeaders.length > 0 && !headers.length) {
+                  headers = colHeaders.slice(0, MAX_COLS).map(safeCellText);
+                  continue;
+                }
+                const cells = Array.from(r.querySelectorAll('[role="gridcell"], [role="cell"], [role="rowheader"]'))
+                  .slice(0, MAX_COLS).map(safeCellText);
+                if (cells.some(Boolean)) {
+                  rows.push(cells);
+                  rowIdentitiesRaw.push(extractRowIdentity(r));
+                }
+              }
+            }
+
+            if (totalRowsHint !== null && totalRowsHint > rows.length) virtualized = true;
+            if (headers.length > 0 || rows.length > 0) {
+              const bindingInfo = resolveTablePaginationBinding(doc, node, tableNodes);
+              const pagination = bindingInfo.paginationText || '';
+              const index = tables.length;
+              tables.push({
+                index,
+                ...(frameName ? { frameName } : {}),
+                ...(caption ? { caption } : {}),
+                headers,
+                rows,
+                totalRowsHint,
+                ...(virtualized ? { virtualized: true } : {}),
+                ...(pagination ? { pagination } : {}),
+              });
+              tableBindings.push({
+                index,
+                framePath: [...framePath],
+                docTableIndex,
+                paginationBinding: bindingInfo.state,
+                rowIdentities: sanitizeRowIdentities(rowIdentitiesRaw),
+              });
+            }
+          }
+
+          // 2. 可滚动容器（虚拟列表/长表格）
+          if (scrollContainers.length < MAX_SCROLLS) {
+            const candidates = doc.querySelectorAll('[role="list"], [role="grid"], [role="table"], [style*="overflow"], .virtual-list');
+            for (const el of candidates) {
+              if (scrollContainers.length >= MAX_SCROLLS) break;
+              if (!isVisible(el)) continue;
+              if (el.scrollHeight > el.clientHeight + 8) {
+                const name = clean(el.getAttribute('aria-label') || el.id || el.className || el.tagName || 'scroll-container').slice(0, 80);
+                scrollContainers.push({
+                  ...(frameName ? { frameId: frameName } : {}),
+                  name,
+                  scrollTop: Math.round(el.scrollTop || 0),
+                  scrollHeight: Math.round(el.scrollHeight || 0),
+                  clientHeight: Math.round(el.clientHeight || 0),
+                });
+              }
+            }
+          }
+
+          // 3. 递归扫描同源 iframe（记录精确 framePath）
+          const frames = Array.from(doc.querySelectorAll('iframe, frame'));
+          for (let frameIdx = 0; frameIdx < frames.length; frameIdx++) {
+            const frame = frames[frameIdx];
+            const name = clean(frame.getAttribute('title') || frame.getAttribute('name') || 'iframe').slice(0, 100);
+            const url = String(frame.getAttribute('src') || '').slice(0, 300);
+            try {
+              const childDoc = frame.contentDocument;
+              if (!childDoc || !childDoc.body) continue;
+              const bodyText = clean(childDoc.body.innerText || childDoc.body.textContent || '').slice(0, 8000);
+              if (bodyText) iframeSections.push({ name, url, text: bodyText });
+              scanDoc(childDoc, name || url, url, [...framePath, frameIdx]);
+            } catch {
+              // 跨域 iframe 遵守同源策略，后续仅通过 CDP AXTree 做只读提取
+            }
+          }
+        };
+
+        scanDoc(document, '', '', []);
+        const visibleTextFallback = clean(document.body?.innerText || '').slice(0, 8000);
+        return { loading, tables, tableBindings, scrollContainers, iframeSections, visibleTextFallback };
+      })()`,
+    });
+    return result?.value;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function collectPageSnapshot(
   send: SendCommand,
   page: { url: string; title: string },
-  options: { includeValues?: boolean } = {},
+  options: { includeValues?: boolean; frameId?: string } = {},
 ): Promise<CollectedPageSnapshot> {
-  const { nodes } = await send<{ nodes: AxNode[] }>('Accessibility.getFullAXTree');
-  const parents = new Map(nodes.flatMap(node => node.nodeId ? [[node.nodeId, node] as const] : []));
+  const { nodes: mainNodes } = await send<{ nodes: AxNode[] }>('Accessibility.getFullAXTree');
+  const childFrames = await listChildFrames(send);
+  const frameInfos: BrowserPageFrameInfo[] = [];
+  const childFrameNodes: Array<{ frame: { frameId: string; name: string; url: string }; nodes: AxNode[] }> = [];
+  for (const frame of childFrames) {
+    if (options.frameId && frame.frameId !== options.frameId) continue;
+    const childTree = await send<{ nodes: AxNode[] }>('Accessibility.getFullAXTree', { frameId: frame.frameId })
+      .catch(() => undefined);
+    frameInfos.push({
+      frameId: frame.frameId,
+      name: frame.name,
+      url: frame.url,
+      accessible: Boolean(childTree?.nodes?.length),
+    });
+    if (childTree?.nodes?.length) childFrameNodes.push({ frame, nodes: childTree.nodes });
+  }
+
   const includeValues = options.includeValues === true;
-  const orderedNodes = documentOrderedNodes(nodes);
-  const blocks = orderedNodes
-    .map((node, order) => contentBlock(node, order, parents, includeValues))
-    .filter((block): block is ContentBlock => Boolean(block));
-  const redactions = includeValues ? [] : pageRedactions(orderedNodes, parents);
+  const domSupplemental = await collectDomSupplemental(send);
+  const buildBlocksFromAx = (nodes: AxNode[]) => {
+    const parents = new Map(nodes.flatMap(node => node.nodeId ? [[node.nodeId, node] as const] : []));
+    const orderedNodes = documentOrderedNodes(nodes);
+    const list = orderedNodes
+      .map((node, order) => contentBlock(node, order, parents, includeValues))
+      .filter((block): block is ContentBlock => Boolean(block));
+    const red = includeValues ? [] : pageRedactions(orderedNodes, parents);
+    return { list, red };
+  };
+
+  const mainResult = options.frameId
+    ? { list: [] as ContentBlock[], red: [] as BrowserPageRedaction[] }
+    : buildBlocksFromAx(mainNodes);
+  const blocks: ContentBlock[] = [...mainResult.list];
+  const redactionSet = new Set<BrowserPageRedaction>(mainResult.red);
+
+  // 合入子帧 AXTree 文本
+  for (const { frame, nodes } of childFrameNodes) {
+    const childResult = buildBlocksFromAx(nodes);
+    for (const r of childResult.red) redactionSet.add(r);
+    if (childResult.list.length > 0) {
+      blocks.push({
+        kind: 'heading',
+        text: `[iframe: ${frame.name || frame.url || frame.frameId}]`,
+        role: 'heading',
+        order: blocks.length,
+        level: 3,
+      });
+      blocks.push(...childResult.list);
+    }
+  }
+  const redactions = [...redactionSet];
+
+  // 把结构化表格文本和同源 iframe 补充文本融合到正文，解决“只能看到骨架、看不到动态表格/子帧”的问题
+  const existingJoined = blocks.map(b => b.text).join('\n');
+  const tables = domSupplemental?.tables ?? [];
+  for (const table of tables) {
+    const sampleCell = table.rows[0]?.find(cell => cell.length >= 2 && cell !== '[敏感字段已隐藏]');
+    const alreadyPresent = sampleCell ? existingJoined.includes(sampleCell) : false;
+    if (!alreadyPresent) {
+      const title = table.caption || (table.frameName ? `表格（${table.frameName}）` : `表格 ${table.index + 1}`);
+      blocks.push({ kind: 'heading', text: `[${title}]`, role: 'heading', order: blocks.length, level: 3 });
+      if (table.headers.length > 0) {
+        blocks.push({ kind: 'text', text: table.headers.join(' | '), role: 'StaticText', order: blocks.length, level: null });
+      }
+      for (const row of table.rows) {
+        blocks.push({ kind: 'text', text: row.join(' | '), role: 'StaticText', order: blocks.length, level: null });
+      }
+      if (table.pagination) {
+        blocks.push({ kind: 'text', text: `[分页] ${table.pagination}`, role: 'StaticText', order: blocks.length, level: null });
+      }
+    }
+  }
+  // 补充同源 iframe 文本（防止子帧未通过 AXTree 暴露全部文本）
+  for (const section of domSupplemental?.iframeSections ?? []) {
+    const snippet = section.text.slice(0, 60);
+    if (snippet && !existingJoined.includes(snippet) && !blocks.some(b => b.text.includes(snippet))) {
+      blocks.push({
+        kind: 'heading',
+        text: `[iframe: ${section.name || section.url}]`,
+        role: 'heading',
+        order: blocks.length,
+        level: 3,
+      });
+      blocks.push({ kind: 'text', text: section.text, role: 'StaticText', order: blocks.length, level: null });
+    }
+  }
+  // AXTree 几乎为空但 DOM 有可见正文时，用可见正文兜底
+  if (blocks.length === 0 && domSupplemental?.visibleTextFallback) {
+    blocks.push({
+      kind: 'text',
+      text: domSupplemental.visibleTextFallback,
+      role: 'StaticText',
+      order: 0,
+      level: null,
+    });
+  }
+
   const backendIds = [...new Set(blocks.flatMap(block => block.backendNodeId === undefined ? [] : [block.backendNodeId]))];
   const [layoutMetrics, snapshotData] = await Promise.all([
     send<LayoutMetrics>('Page.getLayoutMetrics').catch(() => undefined),
@@ -524,7 +1194,347 @@ export async function collectPageSnapshot(
     sourceTruncated: totalChars > capturedChars,
     headings,
     links,
+    ...(tables.length > 0 ? { tables } : {}),
+    ...(domSupplemental?.tableBindings?.length ? { tableBindings: domSupplemental.tableBindings } : {}),
+    ...(frameInfos.length > 0 ? { frames: frameInfos } : {}),
+    ...(domSupplemental ? { loading: domSupplemental.loading } : {}),
+    ...(domSupplemental?.scrollContainers?.length ? { scrollContainers: domSupplemental.scrollContainers } : {}),
   };
+}
+
+function hasReliableMeta(
+  meta: TableRowIdentity[] | undefined,
+  length: number,
+  allowRowIndex = true,
+): meta is TableRowIdentity[] {
+  if (!meta || meta.length !== length || length === 0) return false;
+  return meta.every(item => (typeof item?.rowKey === 'string' && item.rowKey.length > 0)
+    || (allowRowIndex && typeof item?.rowIndex === 'number' && Number.isInteger(item.rowIndex) && item.rowIndex > 0));
+}
+
+function rowIdentityToken(item: TableRowIdentity | undefined, allowRowIndex = true): string | undefined {
+  if (!item) return undefined;
+  if (typeof item.rowKey === 'string' && item.rowKey.length > 0) return `k:${item.rowKey}`;
+  if (allowRowIndex && typeof item.rowIndex === 'number' && Number.isInteger(item.rowIndex) && item.rowIndex > 0) {
+    return `i:${item.rowIndex}`;
+  }
+  return undefined;
+}
+
+/**
+ * 合并分页或虚拟滚动表格数据：
+ * - mode === 'pagination'（真实分页）：严禁仅凭文本或页内 aria-rowindex 去重，仅在两页均具备全局唯一 rowKey（且首键未重置）并且键值与内容一致时去重，防止跨页相同内容或每页从 1 计数的合法记录丢失；
+ * - mode === 'virtual_scroll'（虚拟滚动，默认兼容）：优先按可靠 rowKey/rowIndex 精准去重；无可靠标识时仅在连续重叠 >= 2 行时合并重叠，避免单行巧合误删。
+ */
+export function mergePaginatedTableRows(
+  existing: string[][],
+  incoming: string[][],
+  options: MergePaginatedRowsOptions = {},
+): { rows: string[][]; deduped: boolean; meta: TableRowIdentity[]; identityReliable: boolean } {
+  const mode = options.mode ?? 'virtual_scroll';
+  const allowRowIndex = mode !== 'pagination';
+  const existingMeta: TableRowIdentity[] = options.existingMeta ?? existing.map(() => ({}));
+  const incomingMeta: TableRowIdentity[] = options.incomingMeta ?? incoming.map(() => ({}));
+  if (!existing.length) {
+    return {
+      rows: incoming.map(r => [...r]),
+      deduped: false,
+      meta: incomingMeta.map(m => ({ ...m })),
+      identityReliable: hasReliableMeta(options.incomingMeta, incoming.length, allowRowIndex),
+    };
+  }
+  if (!incoming.length) {
+    return {
+      rows: existing,
+      deduped: false,
+      meta: existingMeta.map(m => ({ ...m })),
+      identityReliable: hasReliableMeta(options.existingMeta, existing.length, allowRowIndex),
+    };
+  }
+
+  const rowTextSig = (row: string[]) => JSON.stringify(row);
+  // 真实分页仅信任非页内重置的显式 rowKey；若两页多行且首行 rowKey 相同，视作页内局部编号而非全局主键。
+  const pageLocalRowKeyReset = mode === 'pagination'
+    && existing.length > 1
+    && incoming.length > 1
+    && typeof existingMeta[0]?.rowKey === 'string'
+    && existingMeta[0].rowKey.length > 0
+    && existingMeta[0].rowKey === incomingMeta[0]?.rowKey;
+  const reliableBoth = !pageLocalRowKeyReset
+    && hasReliableMeta(options.existingMeta, existing.length, allowRowIndex)
+    && hasReliableMeta(options.incomingMeta, incoming.length, allowRowIndex);
+
+  if (reliableBoth) {
+    const seen = new Map<string, string>();
+    for (let i = 0; i < existing.length; i++) {
+      const token = rowIdentityToken(existingMeta[i], allowRowIndex);
+      if (token) seen.set(token, rowTextSig(existing[i]));
+    }
+    const nextRows = existing.map(r => [...r]);
+    const nextMeta = existingMeta.map(m => ({ ...m }));
+    let deduped = false;
+    for (let i = 0; i < incoming.length; i++) {
+      const token = rowIdentityToken(incomingMeta[i], allowRowIndex);
+      const sig = rowTextSig(incoming[i]);
+      if (token && seen.has(token) && seen.get(token) === sig) {
+        deduped = true;
+        continue;
+      }
+      if (token && !seen.has(token)) seen.set(token, sig);
+      nextRows.push([...incoming[i]]);
+      nextMeta.push({ ...incomingMeta[i] });
+    }
+    return { rows: nextRows, deduped, meta: nextMeta, identityReliable: true };
+  }
+
+  // 真实分页无可靠行标识时，直接顺序保留全部记录，绝不按纯文本去重丢行。
+  if (mode === 'pagination') {
+    return {
+      rows: [...existing.map(r => [...r]), ...incoming.map(r => [...r])],
+      deduped: false,
+      meta: [...existingMeta.map(m => ({ ...m })), ...incomingMeta.map(m => ({ ...m }))],
+      identityReliable: false,
+    };
+  }
+
+  // 虚拟滚动无可靠行标识时，仅合并首尾连续重叠 >= 2 行的切片，避免单行偶发文本碰撞误删合法记录。
+  const maxOverlap = Math.min(existing.length, incoming.length);
+  for (let overlap = maxOverlap; overlap >= 2; overlap--) {
+    let matched = true;
+    for (let i = 0; i < overlap; i++) {
+      if (rowTextSig(existing[existing.length - overlap + i]) !== rowTextSig(incoming[i])) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) {
+      return {
+        rows: [...existing.map(r => [...r]), ...incoming.slice(overlap).map(r => [...r])],
+        deduped: true,
+        meta: [...existingMeta.map(m => ({ ...m })), ...incomingMeta.slice(overlap).map(m => ({ ...m }))],
+        identityReliable: false,
+      };
+    }
+  }
+  return {
+    rows: [...existing.map(r => [...r]), ...incoming.map(r => [...r])],
+    deduped: false,
+    meta: [...existingMeta.map(m => ({ ...m })), ...incomingMeta.map(m => ({ ...m }))],
+    identityReliable: false,
+  };
+}
+
+/** 固定静态函数：仅在目标 framePath 与 docTableIndex 严格绑定的作用域内点击“下一页”或滚动所属容器，归属不明时返回 ambiguous 不猜测。 */
+export async function advanceTablePagination(
+  send: SendCommand,
+  target: { framePath: number[]; docTableIndex: number },
+): Promise<'clicked_next' | 'scrolled' | 'end' | 'ambiguous' | 'missing'> {
+  try {
+    const safePath = JSON.stringify(target.framePath);
+    const safeIndex = Math.trunc(target.docTableIndex);
+    const { result } = await send<{ result?: { value?: 'clicked_next' | 'scrolled' | 'end' | 'ambiguous' | 'missing' } }>('Runtime.evaluate', {
+      returnByValue: true,
+      expression: `(() => {
+        ${sharedTableBindingHelperJs}
+        const framePath = ${safePath};
+        const docTableIndex = ${safeIndex};
+        let targetDoc = document;
+        for (const frameIdx of framePath) {
+          const frames = targetDoc.querySelectorAll('iframe, frame');
+          const frame = frames[frameIdx];
+          if (!frame) return 'missing';
+          try {
+            if (!frame.contentDocument) return 'missing';
+            targetDoc = frame.contentDocument;
+          } catch {
+            return 'missing';
+          }
+        }
+        const allTables = listVisibleTables(targetDoc);
+        const table = allTables[docTableIndex];
+        if (!table) return 'missing';
+        const binding = resolveTablePaginationBinding(targetDoc, table, allTables);
+        if (binding.state === 'ambiguous') return 'ambiguous';
+        if (binding.state === 'bound_next' && binding.button) {
+          binding.button.click();
+          return 'clicked_next';
+        }
+        if (binding.state === 'bound_scroll' && binding.scrollEl) {
+          const el = binding.scrollEl;
+          el.scrollTop = Math.min(el.scrollHeight, el.scrollTop + Math.max(120, Math.floor(el.clientHeight * 0.85)));
+          return 'scrolled';
+        }
+        return 'end';
+      })()`,
+    });
+    return result?.value ?? 'missing';
+  } catch {
+    return 'missing';
+  }
+}
+
+function sameFramePath(a: number[], b: number[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function findBoundTable(
+  snapshot: CollectedPageSnapshot,
+  binding: TablePaginationBinding,
+): { table: BrowserPageTable; binding: TablePaginationBinding } | undefined {
+  const matchedBinding = snapshot.tableBindings?.find(
+    item => sameFramePath(item.framePath, binding.framePath) && item.docTableIndex === binding.docTableIndex,
+  );
+  if (!matchedBinding) return undefined;
+  const table = snapshot.tables?.find(t => t.index === matchedBinding.index);
+  if (!table) return undefined;
+  return { table, binding: matchedBinding };
+}
+
+/**
+ * 在浏览器内部自动翻页或滚动虚拟容器读取完整表格：
+ * - 单次工具调用即可拉齐多页表格数据，显著减少模型往返次数与 Token；
+ * - 严格绑定目标表格、分页控件与所在同源 frame，归属歧义或表头变更时停止并返回部分结果；
+ * - 区分真实分页与虚拟滚动，绝不仅凭文本去重丢失跨页相同内容的合法记录。
+ */
+export async function collectPaginatedTables(
+  send: SendCommand,
+  page: { url: string; title: string },
+  options: { maxPages?: number; tableIndex?: number; timeoutMs?: number; includeValues?: boolean; frameId?: string } = {},
+): Promise<CollectedPageSnapshot> {
+  const maxPages = Math.min(20, Math.max(1, Math.trunc(options.maxPages ?? 10)));
+  const maxTotalRows = 2_000;
+  const deadline = Date.now() + Math.min(15_000, Math.max(1_000, options.timeoutMs ?? 15_000));
+  const first = await collectPageSnapshot(send, page, { includeValues: options.includeValues, frameId: options.frameId });
+  const hasExplicitTableIndex = options.tableIndex !== undefined;
+  const targetIndex = options.tableIndex ?? 0;
+  const baseTable = hasExplicitTableIndex
+    ? first.tables?.find(t => t.index === targetIndex)
+    : (first.tables?.find(t => t.index === 0) ?? first.tables?.[0]);
+  if (!baseTable) return first;
+
+  const baseBinding = first.tableBindings?.find(b => b.index === baseTable.index);
+  // 若缺少精确绑定信息或分页控件归属存在歧义，立即返回部分结果，绝不猜测推进非目标表格。
+  if (!baseBinding || baseBinding.paginationBinding === 'ambiguous') {
+    const partialTable: BrowserPageTable = {
+      ...baseTable,
+      pagesRead: 1,
+      completeness: baseBinding?.paginationBinding === 'ambiguous'
+        ? 'partial'
+        : (baseTable.totalRowsHint !== null
+          ? (baseTable.rows.length >= baseTable.totalRowsHint ? 'complete' : 'partial')
+          : 'unknown'),
+    };
+    const updatedTables = (first.tables ?? [baseTable]).map(t => (t.index === baseTable.index ? partialTable : t));
+    return { ...first, tables: updatedTables };
+  }
+
+  let mergedRows = baseTable.rows.map(r => [...r]);
+  let mergedMeta: TableRowIdentity[] = baseBinding.rowIdentities.map(m => ({ ...m }));
+  let deduped = false;
+  let pagesRead = 1;
+  let lastPageSig = JSON.stringify(baseTable.rows);
+  let lastPageIdSig = JSON.stringify(baseBinding.rowIdentities);
+  let lastPagination = baseTable.pagination;
+  const baseHeadersSig = JSON.stringify(baseTable.headers);
+  let stoppedReason: 'end' | 'budget' | 'unchanged' | 'ambiguous' = 'end';
+  let totalRowsHint = baseTable.totalRowsHint;
+
+  while (pagesRead < maxPages && mergedRows.length < maxTotalRows && Date.now() < deadline) {
+    if (baseBinding.paginationBinding === 'none') {
+      stoppedReason = 'end';
+      break;
+    }
+    const step = await advanceTablePagination(send, {
+      framePath: baseBinding.framePath,
+      docTableIndex: baseBinding.docTableIndex,
+    });
+    if (step === 'end') {
+      stoppedReason = 'end';
+      break;
+    }
+    if (step === 'ambiguous' || step === 'missing') {
+      stoppedReason = 'ambiguous';
+      break;
+    }
+    const mergeMode = step === 'clicked_next' ? 'pagination' : 'virtual_scroll';
+
+    // 等待异步翻页/渲染完成
+    let changed = false;
+    let nextMatch: { table: BrowserPageTable; binding: TablePaginationBinding } | undefined;
+    const waitEnd = Math.min(deadline, Date.now() + 2_500);
+    while (Date.now() < waitEnd) {
+      await new Promise<void>(resolve => setTimeout(resolve, 90));
+      const candidate = await collectPageSnapshot(send, page, { includeValues: options.includeValues, frameId: options.frameId });
+      const found = findBoundTable(candidate, baseBinding);
+      if (!found) continue;
+      const sig = JSON.stringify(found.table.rows);
+      const idSig = JSON.stringify(found.binding.rowIdentities);
+      const paginationChanged = Boolean(found.table.pagination && found.table.pagination !== lastPagination);
+      if (sig !== lastPageSig || idSig !== lastPageIdSig || paginationChanged) {
+        if (!candidate.loading) {
+          nextMatch = found;
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (!changed || !nextMatch) {
+      stoppedReason = 'unchanged';
+      break;
+    }
+    // 校验目标表格表头未被页面跳转或 DOM 重排污染
+    if (JSON.stringify(nextMatch.table.headers) !== baseHeadersSig) {
+      stoppedReason = 'ambiguous';
+      break;
+    }
+    const nextSig = JSON.stringify(nextMatch.table.rows);
+    const nextIdSig = JSON.stringify(nextMatch.binding.rowIdentities);
+    const paginationChanged = Boolean(nextMatch.table.pagination && nextMatch.table.pagination !== lastPagination);
+    if (nextSig === lastPageSig && nextIdSig === lastPageIdSig && !paginationChanged) {
+      stoppedReason = 'unchanged';
+      break;
+    }
+    pagesRead += 1;
+    lastPageSig = nextSig;
+    lastPageIdSig = nextIdSig;
+    lastPagination = nextMatch.table.pagination ?? lastPagination;
+    if (nextMatch.table.totalRowsHint !== null && nextMatch.table.totalRowsHint > (totalRowsHint ?? 0)) {
+      totalRowsHint = nextMatch.table.totalRowsHint;
+    }
+    const merged = mergePaginatedTableRows(mergedRows, nextMatch.table.rows, {
+      mode: mergeMode,
+      existingMeta: mergedMeta,
+      incomingMeta: nextMatch.binding.rowIdentities,
+    });
+    mergedRows = merged.rows.slice(0, maxTotalRows);
+    mergedMeta = merged.meta.slice(0, maxTotalRows);
+    deduped = deduped || merged.deduped;
+  }
+
+  if (stoppedReason !== 'ambiguous' && (pagesRead >= maxPages || mergedRows.length >= maxTotalRows || Date.now() >= deadline)) {
+    stoppedReason = totalRowsHint !== null && mergedRows.length >= totalRowsHint ? 'end' : 'budget';
+  }
+
+  const completeness: BrowserPageTable['completeness'] =
+    stoppedReason === 'budget' || stoppedReason === 'ambiguous'
+      ? 'partial'
+      : totalRowsHint !== null
+        ? (mergedRows.length >= totalRowsHint ? 'complete' : 'partial')
+        : 'unknown';
+
+  const updatedTable: BrowserPageTable = {
+    ...baseTable,
+    rows: mergedRows,
+    totalRowsHint,
+    pagesRead,
+    completeness,
+    ...(deduped ? { deduped: true } : {}),
+    ...(lastPagination ? { pagination: lastPagination } : {}),
+  };
+  const updatedTables = (first.tables ?? [baseTable]).map(t => (t.index === baseTable.index ? updatedTable : t));
+  return { ...first, tables: updatedTables };
 }
 
 export async function scrollSnapshotIntoView(
@@ -549,11 +1559,20 @@ export async function scrollSnapshotIntoView(
 
 export function pageContentFromSnapshot(
   snapshot: CollectedPageSnapshot,
-  options: { offset?: number; maxChars?: number; query?: string; matchOffset?: number; includeValues?: boolean } = {},
+  options: {
+    offset?: number;
+    maxChars?: number;
+    query?: string;
+    matchOffset?: number;
+    includeValues?: boolean;
+    tableIndex?: number;
+    format?: 'full' | 'tables_only' | 'compact';
+  } = {},
   snapshotId?: string,
 ): BrowserPageContent {
+  const format = options.format ?? 'full';
   const offset = Math.max(0, Math.trunc(options.offset ?? 0));
-  const maxChars = clampPageRead(options.maxChars, 8_000, 500, 16_000);
+  const maxChars = clampPageRead(options.maxChars, format === 'compact' ? 3_000 : 8_000, 500, 16_000);
   const codePoints = Array.from(snapshot.text);
   const start = Math.min(offset, codePoints.length);
   const end = Math.min(start + maxChars, codePoints.length);
@@ -578,22 +1597,35 @@ export function pageContentFromSnapshot(
     }
     matchCount = seen;
   }
+  const tables = firstPage && snapshot.tables?.length
+    ? (options.tableIndex !== undefined
+        ? snapshot.tables.filter(t => t.index === options.tableIndex)
+        : snapshot.tables)
+    : undefined;
+  const tablesOnly = format === 'tables_only' && Boolean(tables?.length);
+  const compactSummary = tablesOnly
+    ? tables!.map(t => `表格#${t.index}：${t.headers.join(' | ')}（共 ${t.rows.length} 行${t.pagesRead ? `，已读 ${t.pagesRead} 页` : ''}${t.completeness ? `，${t.completeness}` : ''}）`).join('\n')
+    : '';
   return {
     url: snapshot.url,
     title: snapshot.title,
-    text: codePoints.slice(start, end).join(''),
-    viewportText: firstPage ? snapshot.viewportText : '',
-    viewportOffset: firstPage ? snapshot.viewportOffset : null,
+    text: tablesOnly ? compactSummary : codePoints.slice(start, end).join(''),
+    viewportText: tablesOnly ? '' : (firstPage ? (format === 'compact' ? snapshot.viewportText.slice(0, 1_500) : snapshot.viewportText) : ''),
+    viewportOffset: tablesOnly ? null : (firstPage ? snapshot.viewportOffset : null),
     ...(snapshotId ? { snapshotId } : {}),
     capturedAt: snapshot.capturedAt,
     includesValues: snapshot.includesValues,
     redactions: [...snapshot.redactions],
-    offset: start,
+    offset: tablesOnly ? 0 : start,
     totalChars: snapshot.totalChars,
-    nextOffset: end < codePoints.length ? end : null,
+    nextOffset: tablesOnly ? null : (end < codePoints.length ? end : null),
     sourceTruncated: snapshot.sourceTruncated,
-    headings: firstPage ? snapshot.headings.map(item => ({ ...item })) : [],
-    links: firstPage ? snapshot.links.map(item => ({ ...item })) : [],
+    headings: tablesOnly ? [] : (firstPage ? snapshot.headings.map(item => ({ ...item })) : []),
+    links: tablesOnly ? [] : (firstPage ? snapshot.links.map(item => ({ ...item })) : []),
+    ...(firstPage && tables?.length ? { tables: tables.map(t => ({ ...t, headers: [...t.headers], rows: t.rows.map(r => [...r]) })) } : {}),
+    ...(firstPage && snapshot.frames?.length ? { frames: snapshot.frames.map(f => ({ ...f })) } : {}),
+    ...(firstPage && snapshot.loading !== undefined ? { loading: snapshot.loading } : {}),
+    ...(firstPage && snapshot.scrollContainers?.length ? { scrollContainers: snapshot.scrollContainers.map(c => ({ ...c })) } : {}),
     ...(matchCount !== undefined ? {
       matches, matchCount,
       nextMatchOffset: matchOffset + matches.length < matchCount ? matchOffset + matches.length : null,
@@ -628,8 +1660,8 @@ function keyEvents(key: string): Array<[string, object]> {
  * 发出前的检查失败仍然抛错（页面没有收到任何输入）；一旦开始发送输入事件，就只返回回执，不再抛“动作失败”。
  */
 export type BrowserDispatchReceipt =
-  | { state: 'dispatched'; fields?: BrowserFormFieldReceipt[] }
-  | { state: 'not_dispatched' | 'unknown'; error: string; fields?: BrowserFormFieldReceipt[] };
+  | { state: 'dispatched'; fields?: BrowserFormFieldReceipt[]; relocated?: boolean }
+  | { state: 'not_dispatched' | 'unknown'; error: string; fields?: BrowserFormFieldReceipt[]; relocated?: boolean };
 
 const dispatchOutcome = 'browserDispatchOutcome';
 
@@ -1022,6 +2054,199 @@ async function readElementChecked(
     };
   } finally {
     await send('Runtime.releaseObject', { objectId }).catch(() => {});
+  }
+}
+
+/** 检查当前页面（含同源 iframe）是否命中指定等待条件，所有条件参数仅作为 CDP 数据传递。 */
+export async function pageMatchesWaitCondition(
+  send: SendCommand,
+  condition: Pick<BrowserWaitCondition, 'text' | 'textGone' | 'selector'>,
+): Promise<{ textOk: boolean; textGoneOk: boolean; selectorOk: boolean; loading: boolean }> {
+  const { result } = await send<{ result?: { value?: { textOk: boolean; textGoneOk: boolean; selectorOk: boolean; loading: boolean } } }>('Runtime.evaluate', {
+    returnByValue: true,
+    expression: `((text, textGone, selector) => {
+      const visited = new Set();
+      let combinedText = '';
+      let selectorFound = !selector;
+      let loading = false;
+      const isVisible = (el) => {
+        if (!el || el.nodeType !== 1) return false;
+        if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
+        const style = el.ownerDocument?.defaultView?.getComputedStyle?.(el);
+        if (!style) return true;
+        return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) !== 0;
+      };
+      const scan = (doc) => {
+        if (!doc || visited.has(doc)) return;
+        visited.add(doc);
+        if (doc.readyState === 'loading') loading = true;
+        const busy = doc.querySelector('[aria-busy="true"], .skeleton, .loading, [data-loading="true"]');
+        if (busy && isVisible(busy)) loading = true;
+        combinedText += '\\n' + (doc.body?.innerText ?? doc.body?.textContent ?? '');
+        if (!selectorFound && selector) {
+          try {
+            const matched = doc.querySelector(selector);
+            if (matched && isVisible(matched)) selectorFound = true;
+          } catch {}
+        }
+        for (const frame of doc.querySelectorAll('iframe, frame')) {
+          try { scan(frame.contentDocument); } catch {}
+        }
+      };
+      scan(document);
+      return {
+        textOk: !text || combinedText.includes(text),
+        textGoneOk: !textGone || !combinedText.includes(textGone),
+        selectorOk: selectorFound,
+        loading,
+      };
+    })(${JSON.stringify(condition.text ?? '')}, ${JSON.stringify(condition.textGone ?? '')}, ${JSON.stringify(condition.selector ?? '')})`,
+  }).catch(() => ({ result: { value: undefined } }));
+  if (result?.value) return result.value;
+  // 兼容只支持 DOM.getDocument + Runtime.callFunctionOn 的模拟环境
+  const textOk = !condition.text || await pageContainsText(send, condition.text);
+  const textGoneOk = !condition.textGone || !(await pageContainsText(send, condition.textGone));
+  return { textOk, textGoneOk, selectorOk: !condition.selector, loading: false };
+}
+
+/**
+ * 轻量等待页面加载与异步表格/骨架屏稳定：
+ * - 已静态就绪且无加载指示的页面 <150ms 立即返回；
+ * - 发现 [aria-busy="true"]/.skeleton/.loading 或 readyState==='loading' 时持续等待至收敛或超时。
+ */
+export async function waitForPageStable(
+  send: SendCommand,
+  options: { timeoutMs?: number; stableMs?: number } = {},
+): Promise<{ settled: boolean; elapsedMs: number; loading: boolean }> {
+  const timeoutMs = Math.min(15_000, Math.max(0, options.timeoutMs ?? 2_000));
+  const stableMs = Math.min(2_000, Math.max(50, options.stableMs ?? 120));
+  const startedAt = Date.now();
+  if (timeoutMs === 0) return { settled: true, elapsedMs: 0, loading: false };
+  let lastDigest = '';
+  let stableSince = 0;
+  let lastLoading = false;
+  for (;;) {
+    const snap = await send<{ result?: { value?: { ready: string; loading: boolean; digest: string } } }>('Runtime.evaluate', {
+      returnByValue: true,
+      expression: `(() => {
+        const isVisible = (el) => {
+          if (!el || el.nodeType !== 1) return false;
+          if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
+          const style = el.ownerDocument?.defaultView?.getComputedStyle?.(el);
+          if (!style) return true;
+          return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) !== 0;
+        };
+        const busy = document.querySelector('[aria-busy="true"], .skeleton, .loading, [data-loading="true"]');
+        const loading = document.readyState === 'loading' || Boolean(busy && isVisible(busy));
+        const textLen = (document.body?.innerText || '').length;
+        const rowCount = document.querySelectorAll('tr, [role="row"]').length;
+        let iframeCount = 0;
+        let iframeReady = true;
+        for (const f of document.querySelectorAll('iframe, frame')) {
+          iframeCount++;
+          try {
+            if (f.contentDocument && f.contentDocument.readyState === 'loading') iframeReady = false;
+          } catch {}
+        }
+        return {
+          ready: document.readyState,
+          loading: loading || !iframeReady,
+          digest: document.readyState + ':' + textLen + ':' + rowCount + ':' + iframeCount,
+        };
+      })()`,
+    }).catch(() => undefined);
+    const value = snap?.result?.value;
+    if (!value) return { settled: true, elapsedMs: Date.now() - startedAt, loading: false };
+    lastLoading = value.loading;
+    const now = Date.now();
+    if (!value.loading && value.ready !== 'loading') {
+      if (value.digest === lastDigest) {
+        if (stableSince && now - stableSince >= stableMs) {
+          return { settled: true, elapsedMs: now - startedAt, loading: false };
+        }
+      } else {
+        lastDigest = value.digest;
+        stableSince = now;
+      }
+    } else {
+      lastDigest = value.digest;
+      stableSince = 0;
+    }
+    const remaining = timeoutMs - (now - startedAt);
+    if (remaining <= 0) return { settled: !lastLoading, elapsedMs: now - startedAt, loading: lastLoading };
+    await new Promise<void>(resolve => setTimeout(resolve, Math.min(60, remaining)));
+  }
+}
+
+/**
+ * 元素失效后的安全重定位：仅当同一 frame、同一 role、非空 name 与同一 tag 的启用非敏感元素
+ * 在当前页面严格唯一时返回新 backendNodeId；若 0 个或多个匹配则返回 undefined（绝不猜测）。
+ */
+async function relocateUniqueTarget(send: SendCommand, target: BrowserTarget): Promise<number | undefined> {
+  const locator = target.locator;
+  if (!locator || !locator.name || !locator.role) return undefined;
+  try {
+    const { nodes } = await send<{ nodes: AxNode[] }>(
+      'Accessibility.getFullAXTree',
+      locator.frameId ? { frameId: locator.frameId } : undefined,
+    );
+    const matches = nodes.filter(ax =>
+      !ax.ignored &&
+      ax.backendDOMNodeId &&
+      ax.role?.value === locator.role &&
+      (ax.name?.value ?? '').slice(0, 256) === locator.name &&
+      axBoolProp(ax, 'disabled') !== true,
+    );
+    if (matches.length !== 1) return undefined;
+    const candidateId = matches[0].backendDOMNodeId!;
+    const { node } = await send<{ node: DomNode }>('DOM.describeNode', { backendNodeId: candidateId });
+    if (locator.tag && node.localName !== locator.tag) return undefined;
+    if (attribute(node, 'type')?.toLowerCase() === 'password'
+      || attribute(node, 'autocomplete')?.toLowerCase() === 'one-time-code') {
+      return undefined;
+    }
+    return candidateId;
+  } catch {
+    return undefined;
+  }
+}
+
+// 删除未使用的 isElementConnected 辅助函数，避免 ESLint no-unused-vars 报错。
+/** 滚动指定的可滚动容器（用于虚拟列表或内嵌表格分页）。 */
+async function scrollContainerElement(
+  send: SendCommand,
+  backendNodeId: number,
+  deltaX: number,
+  deltaY: number,
+): Promise<BrowserDispatchReceipt> {
+  let objectId: string | undefined;
+  try {
+    const { object } = await send<{ object: { objectId?: string } }>('DOM.resolveNode', { backendNodeId });
+    objectId = object.objectId;
+    if (!objectId) return { state: 'not_dispatched', error: '滚动容器已失效，未执行滚动' };
+    const { result } = await send<{ result?: { value?: { ok: boolean; scrollTop?: number; scrollHeight?: number; clientHeight?: number } } }>('Runtime.callFunctionOn', {
+      objectId,
+      arguments: [{ value: deltaX }, { value: deltaY }],
+      returnByValue: true,
+      functionDeclaration: `function (dx, dy) {
+        if (!this.isConnected) return { ok: false };
+        let el = this;
+        while (el && el.nodeType === 1) {
+          if (el.scrollHeight > el.clientHeight + 2 || el.scrollWidth > el.clientWidth + 2) break;
+          el = el.parentElement;
+        }
+        if (!el || el.nodeType !== 1) return { ok: false };
+        if (typeof el.scrollBy === 'function') el.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+        else { el.scrollLeft += dx; el.scrollTop += dy; }
+        return { ok: true, scrollTop: el.scrollTop, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight };
+      }`,
+    });
+    if (result?.value?.ok === true) return { state: 'dispatched' };
+    return { state: 'not_dispatched', error: '目标元素及其祖先不是可滚动容器' };
+  } catch (error) {
+    return dispatchFailure(error, false);
+  } finally {
+    if (objectId) await send('Runtime.releaseObject', { objectId }).catch(() => {});
   }
 }
 
@@ -1510,19 +2735,26 @@ export async function dispatchBrowserAction(
   if (action.action === 'fill_form') {
     return dispatchFormFill(send, action.fields ?? [], targets ?? new Map(), shouldContinue);
   }
-  const { nodeId: backendNodeId, element } = target ?? {};
+  let backendNodeId = target?.nodeId;
+  const element = target?.element;
   if (action.targetId && (!backendNodeId || element?.disabled)) throw new ApiError(40001, '观察中没有可操作的目标元素');
   if (action.action === 'back') {
     if (!contents.navigationHistory.canGoBack()) return { state: 'not_dispatched', error: '没有可以返回的历史页面' };
     contents.navigationHistory.goBack();
     return { state: 'dispatched' };
   }
+  if (action.action === 'wait') return { state: 'dispatched' };
   if (action.action === 'reload') { contents.reload(); return { state: 'dispatched' }; }
   if (action.action === 'scroll') {
+    const deltaX = action.deltaX ?? 0;
+    const deltaY = action.deltaY ?? 0;
+    if (backendNodeId) {
+      return scrollContainerElement(send, backendNodeId, deltaX, deltaY);
+    }
     const { cssVisualViewport } = await send<{ cssVisualViewport: { clientWidth: number; clientHeight: number } }>('Page.getLayoutMetrics');
     return sendInput(send, [['Input.dispatchMouseEvent', {
       type: 'mouseWheel', x: cssVisualViewport.clientWidth / 2, y: cssVisualViewport.clientHeight / 2,
-      deltaX: 0, deltaY: action.deltaY,
+      deltaX, deltaY,
     }]]);
   }
   if (action.action === 'press') {
@@ -1531,29 +2763,46 @@ export async function dispatchBrowserAction(
     return sendInput(send, events);
   }
   if (!backendNodeId) throw new ApiError(40001, '该动作需要有效的目标元素');
+
+  // 目标元素因动态表格刷新或重绘脱离 DOM 时，仅在存在严格唯一语义匹配时自动重定位
+  let relocated = false;
+  let describeRes = await send<{ node: DomNode }>('DOM.describeNode', { backendNodeId }).catch(() => undefined);
+  if (!describeRes) {
+    const nextNodeId = target ? await relocateUniqueTarget(send, target) : undefined;
+    if (!nextNodeId) {
+      return { state: 'not_dispatched', error: '目标元素已因页面重绘失效且无法唯一重定位，请重新 browser_observe' };
+    }
+    describeRes = await send<{ node: DomNode }>('DOM.describeNode', { backendNodeId: nextNodeId });
+    backendNodeId = nextNodeId;
+    relocated = true;
+  }
+  const { node } = describeRes;
+
   if (action.action === 'click') {
-    const { node } = await send<{ node: DomNode }>('DOM.describeNode', { backendNodeId });
     if (['a', 'area'].includes(node.localName) && attribute(node, 'href') !== undefined) {
       const href = await resolvedHref(send, backendNodeId);
       if (!href || !isHttpUrl(href)) throw new ApiError(40001, '目标链接必须使用 HTTP 或 HTTPS');
     }
     const clicked = await clickElement(send, backendNodeId);
-    return clicked.state === 'stopped'
+    const receipt: BrowserDispatchReceipt = clicked.state === 'stopped'
       ? { state: 'not_dispatched', error: clicked.error }
       : clicked;
+    return relocated ? { ...receipt, relocated: true } : receipt;
   }
-  const { node } = await send<{ node: DomNode }>('DOM.describeNode', { backendNodeId });
   if (action.action === 'type') {
     if (!isTypeableTarget(element!, node)) {
       throw new ApiError(40001, '目标元素不支持自动输入，请使用人工接管');
     }
     await send('DOM.focus', { backendNodeId });
-    return sendInput(send, [['Input.insertText', { text: action.text }]]);
+    const receipt = await sendInput(send, [['Input.insertText', { text: action.text }]]);
+    return relocated ? { ...receipt, relocated: true } : receipt;
   }
   if (node.localName !== 'select') throw new ApiError(40001, 'select 动作需要原生下拉选择元素');
   const selected = await selectOption(send, backendNodeId, action.text!);
-  if (selected.state === 'stopped') return { state: 'not_dispatched', error: selected.error };
-  return selected.state === 'unknown'
-    ? { state: 'unknown', error: selected.error }
-    : selected;
+  const receipt: BrowserDispatchReceipt = selected.state === 'stopped'
+    ? { state: 'not_dispatched', error: selected.error }
+    : selected.state === 'unknown'
+      ? { state: 'unknown', error: selected.error }
+      : selected;
+  return relocated ? { ...receipt, relocated: true } : receipt;
 }

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { statSync } from 'node:fs';
+import type { TaskBrowserRoute } from './browser-route.ts';
 
 /**
  * 工具执行结果的细粒度分类与无进展循环/失败收敛守卫。
@@ -189,6 +190,21 @@ export class TurnProgressGuard {
   private readonly repeatedTargets = new Set<string>();
   private lastCommandSignature: string | null = null;
   private lastCommandWriteVersion = -1;
+  private browserRoute?: TaskBrowserRoute;
+  private failedChannels = new Set<'work_browser' | 'desktop_browser' | 'temp_script'>();
+  private channelFailureCounts = new Map<'work_browser' | 'desktop_browser' | 'temp_script', number>();
+
+  /** 设置本轮冻结的任务级浏览器路由，用于阻止失败后跨通道盲目切换。 */
+  setBrowserRoute(route: TaskBrowserRoute | undefined) {
+    this.browserRoute = route;
+  }
+
+  private channelOf(toolName: string, input: unknown): 'work_browser' | 'desktop_browser' | 'temp_script' | undefined {
+    if (toolName.startsWith('browser_')) return 'work_browser';
+    if (toolName.startsWith('desktop_')) return 'desktop_browser';
+    if (isTempScriptInvocation(toolName, input)) return 'temp_script';
+    return undefined;
+  }
 
   /** 获取本轮触发的无进展/失败收敛干预次数（用于性能可观测性）。 */
   get interventionCount(): number {
@@ -200,8 +216,20 @@ export class TurnProgressGuard {
     this.consecutiveNoProgress = 0;
   }
 
-  /** 检查是否即将对“结果不确定”的目标执行盲目写重试。 */
+  /** 检查是否即将对“结果不确定”的目标执行盲目写重试，或在前一通道连续失败后盲目跨通道切换。 */
   checkBeforeExecute(toolName: string, input: unknown): string | undefined {
+    const channel = this.channelOf(toolName, input);
+    if (channel && this.failedChannels.size > 0 && !this.failedChannels.has(channel)) {
+      if (this.failedChannels.has('work_browser') && (channel === 'desktop_browser' || channel === 'temp_script')) {
+        this.interventions++;
+        return '工作浏览器本轮已出现连续无进展或不可用，禁止盲目切换到本机桌面操作或临时脚本；请如实反馈原因，或引导用户通过人工接管/明确指定浏览器继续。';
+      }
+      if (this.failedChannels.has('desktop_browser') && (channel === 'work_browser' || channel === 'temp_script')) {
+        this.interventions++;
+        const label = this.browserRoute?.targetLabel ?? '目标桌面窗口';
+        return `「${label}」本轮已出现连续无进展或失败，禁止盲目切换到工作浏览器或临时脚本；请说明具体阻塞原因并提供可执行恢复方案。`;
+      }
+    }
     if (!writeTools.has(toolName)) return undefined;
     const target = extractToolTarget(toolName, input);
     const uncertain = this.uncertainTargets.get(target);
@@ -307,6 +335,25 @@ export class TurnProgressGuard {
         } else {
           prev.repeatCount++;
           this.consecutiveNoProgress++;
+          const isInteractiveChannel = record.toolName.startsWith('browser_') || record.toolName.startsWith('desktop_');
+          if (isInteractiveChannel && prev.repeatCount >= 4) {
+            const ch = this.channelOf(record.toolName, record.input);
+            if (ch) this.failedChannels.add(ch);
+            this.interventions++;
+            return {
+              action: 'stop',
+              kind: 'no_progress',
+              reason: `针对同一目标已连续 ${prev.repeatCount} 次读取到未变化内容，已停止重复尝试。请基于现有信息汇总或请求人工检查，不要盲目切换工具。`,
+            };
+          }
+          if (isInteractiveChannel && prev.repeatCount === 3) {
+            this.interventions++;
+            return {
+              action: 'nudge',
+              kind: 'no_progress',
+              reason: `连续 3 次读取「${target}」未出现变化，请检查是否需要等待加载、翻页条件是否生效或请求人工接管，不要原样重试。`,
+            };
+          }
           // 仅当同一工具、同一完整参数、同一写版本且返回内容摘要也完全不变时才累计无进展；
           // 保留对低次数重复读取的宽容（兼容既有 8 步长链路回归测试）。
           if (this.consecutiveNoProgress >= 12) {
@@ -367,6 +414,14 @@ export class TurnProgressGuard {
       }
     }
 
+    const channel = this.channelOf(record.toolName, record.input);
+    if (channel) {
+      const chCount = (this.channelFailureCounts.get(channel) ?? 0) + 1;
+      this.channelFailureCounts.set(channel, chCount);
+      if (chCount >= 2 && (!outcome.recoverable || chCount >= 3)) {
+        this.failedChannels.add(channel);
+      }
+    }
     // 不可恢复错误（权限拒绝、参数不合法、路径越界、文件不存在等）第 2 次出现立即收敛停止。
     if (!outcome.recoverable && count >= 2) {
       this.interventions++;

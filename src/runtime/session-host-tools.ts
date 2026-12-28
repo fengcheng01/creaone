@@ -25,6 +25,7 @@ import { isDesktopError } from '../integrations/computer-use/errors.ts';
 import { desktopToolSpecs, buildDesktopExecutionTrace } from '../tools/desktop-tools.ts';
 import type { DesktopToolSpec } from '../tools/desktop-tools.ts';
 import type { ComputerUseToolName } from '../../common/computer-use.ts';
+import { checkWorkBrowserToolAllowed } from './browser-route.ts';
 import type { OrchestratorContext } from './orchestrator.ts';
 import { botScheduleResultReportSchema } from '../shared/bot-schedule-result.ts';
 import type { OperationDenials } from './worker-approval.ts';
@@ -35,7 +36,7 @@ import {
   type BotProductivityContext,
 } from './bot-productivity-tools.ts';
 
-type HostToolContext = Pick<OrchestratorContext, 'sessionId' | 'turnId' | 'masterHarness' | 'depth' | 'toolGroups' | 'permissionCap' | 'botId'> & {
+type HostToolContext = Pick<OrchestratorContext, 'sessionId' | 'turnId' | 'masterHarness' | 'depth' | 'toolGroups' | 'permissionCap' | 'botId' | 'browserRoute'> & {
   signal: AbortSignal;
 };
 
@@ -251,6 +252,8 @@ export class SessionHostTools {
     plugins: Set<string>,
   ): SessionHostTool {
     return hostTool(name, spec.description, spec.schema, async input => {
+      const routeBlock = checkWorkBrowserToolAllowed(context.browserRoute);
+      if (routeBlock) throw new ApiError(40301, routeBlock);
       const assessment = spec.assess(input);
       if (name === 'browser_open' && !root && !plugins.has('coding-essentials')) {
         const value = (input as { url: string }).url;
@@ -321,7 +324,9 @@ export class SessionHostTools {
     };
     const scope: DesktopScope = {
       sessionId: context.sessionId, turnId: context.turnId, signal: context.signal,
-      applicant: 'user_turn', channel: 'external', active: () => context.stillActive?.() ?? !context.signal.aborted,
+      applicant: 'user_turn', channel: 'external',
+      browserRoute: context.browserRoute,
+      active: () => context.stillActive?.() ?? !context.signal.aborted,
       timing,
     };
     const tool = hostTool(name, spec.description, spec.schema, async input => {
@@ -591,7 +596,7 @@ export class SessionHostTools {
         sessionId: context.sessionId, turnId: context.turnId, signal: context.signal,
       });
       const browserNames = [
-        'browser_open', 'browser_observe', 'browser_read', 'browser_scroll_to',
+        'browser_open', 'browser_observe', 'browser_read', 'browser_scroll_to', 'browser_screenshot',
         ...(!readOnly ? ['browser_act'] : []), 'browser_request_human_handoff',
       ] as const;
       for (const name of browserNames) {
@@ -604,6 +609,7 @@ export class SessionHostTools {
       tools.push(this.browserTool('browser_observe', specs.browser_observe, context, root, plugins));
       tools.push(this.browserTool('browser_read', specs.browser_read, context, root, plugins));
       tools.push(this.browserTool('browser_scroll_to', specs.browser_scroll_to, context, root, plugins));
+      tools.push(this.browserTool('browser_screenshot', specs.browser_screenshot, context, root, plugins));
       if (!readOnly) tools.push(this.browserTool('browser_act', specs.browser_act, context, root, plugins));
       tools.push(this.browserTool('browser_request_human_handoff',
         specs.browser_request_human_handoff, context, root, plugins));

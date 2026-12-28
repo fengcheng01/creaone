@@ -42,6 +42,7 @@ import { workerToolCallId } from './permission-gate.ts';
 import type { PermissionGate } from './permission-gate.ts';
 import { readSessionHistory } from './session-history.ts';
 import { decideWorkerApproval, dynamicProbeGuidance } from './worker-approval.ts';
+import type { TaskBrowserRoute } from './browser-route.ts';
 import type { WorkerApprovalAuditEvent, WorkerValidationGrant } from './worker-approval.ts';
 import { bindValidationGrantsToRoot, matchValidationGrant, validationGrantConfigDigest } from './validation-grant.ts';
 import { isNpmProjectAction, npmProjectActionContext } from '../tools/project-actions.ts';
@@ -72,6 +73,8 @@ export interface OrchestratorContext {
   allowedHarnesses?: string[];
   /** 本轮关联的 Bot：Worker 继承其只读上限、身份职责与记忆归属。 */
   botId?: string;
+  /** 本轮冻结的任务级浏览器路由，用于保持内置/外部 Agent 目标一致性。 */
+  browserRoute?: TaskBrowserRoute;
 }
 
 const idSchema = z.string().min(1).max(128);

@@ -51,17 +51,23 @@ dialog.message-finder { width: min(500px, calc(100vw - 32px)); }
 }
 .history-earlier { flex: none; align-self: center; }
 .history-jumps {
+  position: absolute;
+  left: 24px;
+  right: 24px;
+  bottom: calc(100% + 6px);
   display: flex;
   max-width: var(--conversation-width, 1120px);
-  margin: 0 auto 6px;
+  margin: 0 auto;
   justify-content: flex-end;
   gap: 6px;
+  pointer-events: none;
+  z-index: 6;
 }
 .history-jumps button {
-  background: color-mix(in srgb, var(--bg-elevated) 88%, transparent);
-  border: 1px solid var(--border-hairline);
+  pointer-events: auto;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-sm);
-  backdrop-filter: blur(8px);
 }
 .history-earlier:hover { color: var(--accent); background: var(--bg-hover); }
 .history-jumps button:is(:hover, :focus-visible) { color: var(--accent); background: var(--bg-muted); }

@@ -63,12 +63,12 @@ func actOnWindow(_ params: [String: Any]) throws -> [String: Any] {
     if let reference = params["element"] as? [String: Any] {
         guard let elementPath = paramPath(reference["path"]) else { throw RpcError(Rpc.invalidRequest, "invalid_element") }
         path = elementPath
-        guard let element = navigate(window.element, path) else { return notDispatched("target_changed") }
+        guard let element = navigate(window.element, path) else { return notDispatched("stale_observation") }
         parent = parentRoleOf(window.element, path)
         role = mappedRole(element, parentRole: parent)
-        // 宿主给出的角色或名称与此刻的真实控件不一致：不派发，要求重新观察。
-        if let expected = reference["role"] as? String, expected != role { return notDispatched("target_changed") }
-        if let expected = reference["name"] as? String, nameOf(element) != expected { return notDispatched("target_changed") }
+        // 窗口已通过 resolveWindow 校验，仅控件角色或名称因页面重绘偏移：返回 stale_observation 供宿主复用绑定重观察。
+        if let expected = reference["role"] as? String, expected != role { return notDispatched("stale_observation") }
+        if let expected = reference["name"] as? String, nameOf(element) != expected { return notDispatched("stale_observation") }
         target = element
     }
     if role == "secure_text_field" { return notDispatched("sensitive_target") }
@@ -95,7 +95,12 @@ func actOnWindow(_ params: [String: Any]) throws -> [String: Any] {
         if isSecureElement(target) { return notDispatched("sensitive_target") }
         let result = AXUIElementSetAttributeValue(timed(target), kAXValueAttribute as CFString, value as CFTypeRef)
         if result != .success { throw rpcError(result, "set_value_failed") }
-        return withState(axString(target, kAXValueAttribute) == value ? "verified" : "dispatched", makeAfter())
+        let verified = axString(target, kAXValueAttribute) == value
+        if (action["submit"] as? Bool) == true {
+            _ = AXUIElementSetAttributeValue(timed(target), kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            _ = AXUIElementPerformAction(timed(target), kAXConfirmAction as CFString)
+        }
+        return withState(verified ? "verified" : "dispatched", makeAfter())
 
     case "select":
         guard let option = action["option"] as? String, !option.isEmpty else { throw RpcError(Rpc.invalidRequest, "missing_option") }

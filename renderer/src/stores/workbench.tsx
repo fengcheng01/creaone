@@ -2,6 +2,7 @@ import { useAppearance } from "./useAppearance";
 import { createChatFeed } from "./chatFeed";
 import { createTaskProgress } from "./taskProgress";
 import { activityPoint } from "../utils/turnActivity";
+import { isSameDesktopPublicState } from "../utils/desktopStatusPill";
 import { UsageContext, useUsageFeed } from "./usage";
 import { clearLocalStreamRate, setLocalStreamRate, setSessionTelemetry } from "./streamRate";
 import { tokenWeight } from "../../../common/token-estimate.ts";
@@ -2987,7 +2988,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       onDesktopStateUpdated: (p) => {
         if (activeSessionIdRef.current !== p.sessionId) return;
         const { turnId: _ignoredTurnId, ...cleanState } = p;
-        setDesktopState(cleanState);
+        setDesktopState((prev) => (isSameDesktopPublicState(prev, cleanState) ? prev : cleanState));
       },
       onDesktopHandoffRequired: (p) => {
         if (activeSessionIdRef.current !== p.sessionId) return;

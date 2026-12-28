@@ -190,7 +190,10 @@ async function verifyBrowserHost() {
   stage = '第一次观察';
   let observed = await host.observe('one', 'work');
   assert.equal(observed.isVisible, false);
-  assert.match(observed.screenshotDataUrl, /^data:image\/jpeg;base64,/u);
+  assert.equal(observed.screenshotDataUrl, '', '默认 observe 优先 DOM 与可访问性语义，不主动截图');
+  const withShot = await host.observe('one', 'work', { includeScreenshot: true });
+  assert.match(withShot.screenshotDataUrl, /^data:image\/jpeg;base64,/u);
+  observed = withShot;
   const input = observed.elements.find(element => element.role === 'textbox');
   assert.ok(input?.box, JSON.stringify(observed.elements));
   stage = '输入文本';
@@ -240,7 +243,10 @@ async function verifyBrowserHost() {
 
   stage = '长列表滚动后优先返回视口控件';
   await host.open('one', 'work', base + '/list');
-  observed = await host.observe('one', 'work');
+  const defaultObserved = await host.observe('one', 'work');
+  assert.equal(defaultObserved.elements.length, 80, '默认 observe 精简上限应为 80 项以控制上下文体积');
+  assert.ok(defaultObserved.elements.some(element => element.name === '底部操作'), JSON.stringify(defaultObserved.elements.slice(0, 5)));
+  observed = await host.observe('one', 'work', { maxElements: 150 });
   assert.equal(observed.elements.length, 150);
   assert.ok(observed.elements.some(element => element.name === '底部操作'), JSON.stringify(observed.elements.slice(0, 5)));
 

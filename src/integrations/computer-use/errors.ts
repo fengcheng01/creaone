@@ -63,10 +63,10 @@ export function desktopRecoveryHint(code?: DesktopErrorCode | string, failureRea
   const key = code ?? failureReason ?? '';
   switch (key) {
     case 'stale_observation':
-      return '当前界面观察已过期：请直接使用最近一次动作/等待附带的观察 ID，或重新 desktop_observe 核对状态后再操作。';
+      return '页面或控件位置已变化（窗口绑定仍然有效）：请直接复用 windowBindingId 重新 desktop_observe 刷新控件，无需重新绑定窗口。';
     case 'target_changed':
     case 'window_changed':
-      return '目标窗口或控件已变化：请重新列出/观察目标窗口确认身份，不要沿用旧引用重试。';
+      return '目标窗口本身已变化或关闭：请重新列出/观察目标窗口确认身份，不要沿用旧引用重试。';
     case 'ambiguous_target':
       return '匹配到多个控件：请补充角色或更精确的名称后再定位，不要猜测目标。';
     case 'capability_insufficient':

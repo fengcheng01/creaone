@@ -9,6 +9,7 @@ import { TaskReturn, TaskSourceReturn } from "./TaskCenter";
 import "../styles/bot-roundtable.css";
 import { WorkflowIcon } from "./ui/WorkflowIcon";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Bot, Brain, CornerDownRight, LoaderCircle, ArrowUp, Bug, ChevronDown, ChevronUp, ClipboardCheck, CodeXml, FileText, ListPlus, MonitorSmartphone, MoreVertical, Paperclip,
   Plus, Quote, ShieldCheck, ShieldAlert, Square, Workflow, Wrench, X
@@ -69,6 +70,8 @@ import {
   type SwitchSessionHarnessOptions
 } from "../utils/harnessModelSelection";
 import { desktopPermissionMeta, formatDesktopGrantSummary, macOsUpgradePermissionHint } from "../utils/computerUse";
+import { buildDesktopStatusPillModel } from "../utils/desktopStatusPill";
+import { computeFloatingTooltipPosition, type TooltipPosition } from "../utils/floatingTooltip";
 import type { DesktopPermissionKey } from "../types/contract";
 import type { ComposerDraftSnapshot } from "../utils/composerDraft";
 import {
@@ -132,7 +135,9 @@ import { rememberBotFocus } from "../utils/botFocus";
 import { rememberTaskFocus } from "../utils/taskFocus";
 import { useComposerPolish } from "../hooks/useComposerPolish";
 import {
+  computeBottomScrollTarget,
   resolveFollowOnNewContent,
+  resolveScrollEventState,
   shouldCaptureChatScroll,
   shouldFollowChatBottom
 } from "../utils/chatScroll";
@@ -1067,7 +1072,25 @@ export const ChatStage: React.FC = () => {
   const chatPrevSessionRef = useRef<string | undefined>(undefined);
   const chatScrollBySessionRef = useRef(new Map<string, StoredChatScroll>());
   const trayRestoreAttemptedRef = useRef<string | null>(null);
+  const pendingFollowRafRef = useRef<number | null>(null);
+  const lastObservedScrollTopRef = useRef(0);
+  const expectedProgrammaticTopRef = useRef<number | null>(null);
   const [historyJumps, setHistoryJumps] = useState<"hidden" | "latest" | "both">("hidden");
+  const cancelPendingFollow = useCallback(() => {
+    if (pendingFollowRafRef.current !== null) {
+      window.cancelAnimationFrame(pendingFollowRafRef.current);
+      pendingFollowRafRef.current = null;
+    }
+  }, []);
+  const alignChatToBottom = useCallback((el: HTMLDivElement) => {
+    if (el.hidden || loadingSessionMessages || !chatStickToBottomRef.current) return;
+    const target = computeBottomScrollTarget(el.scrollHeight, el.clientHeight, el.scrollTop);
+    if (target === null) return;
+    expectedProgrammaticTopRef.current = target;
+    el.scrollTop = target;
+    lastObservedScrollTopRef.current = el.scrollTop;
+  }, [loadingSessionMessages]);
+  useEffect(() => () => cancelPendingFollow(), [cancelPendingFollow]);
   const [jumpId, setJumpId] = useState<string | null>(null);
   useLayoutEffect(() => {
     if (!jumpId) return;
@@ -1103,27 +1126,48 @@ export const ChatStage: React.FC = () => {
   }, [history]);
 
   const followStream = useCallback(() => {
-    const el = chatScrollRef.current;
-    if (el && !el.hidden && !loadingSessionMessages && chatStickToBottomRef.current) el.scrollTop = el.scrollHeight;
-  }, [loadingSessionMessages]);
+    if (loadingSessionMessages || !chatStickToBottomRef.current) return;
+    if (pendingFollowRafRef.current !== null) return;
+    pendingFollowRafRef.current = window.requestAnimationFrame(() => {
+      pendingFollowRafRef.current = null;
+      const el = chatScrollRef.current;
+      if (el) alignChatToBottom(el);
+    });
+  }, [loadingSessionMessages, alignChatToBottom]);
 
   const handleChatScroll = () => {
     const el = chatScrollRef.current;
     if (!el || !shouldCaptureChatScroll(loadingSessionMessages)) return;
-    const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
-    chatStickToBottomRef.current = shouldFollowChatBottom(gap);
+    const decision = resolveScrollEventState({
+      prevScrollTop: lastObservedScrollTopRef.current,
+      nextScrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      expectedProgrammaticTop: expectedProgrammaticTopRef.current,
+      prevStickToBottom: chatStickToBottomRef.current,
+    });
+    if (decision.consumedProgrammatic) {
+      expectedProgrammaticTopRef.current = null;
+    } else if (!decision.stickToBottom) {
+      expectedProgrammaticTopRef.current = null;
+      cancelPendingFollow();
+    }
+    chatStickToBottomRef.current = decision.stickToBottom;
+    lastObservedScrollTopRef.current = el.scrollTop;
     if (activeSession?.id) {
       chatScrollBySessionRef.current.set(activeSession.id, captureChatScroll(activeSession.id, el));
     }
-    setHistoryJumps(shouldFollowChatBottom(gap) ? "hidden" : el.scrollTop > el.clientHeight ? "both" : "latest");
+    setHistoryJumps(prev => (prev === decision.historyJumps ? prev : decision.historyJumps));
   };
   const jumpInHistory = (toLatest: boolean) => {
     const el = chatScrollRef.current;
     if (!el) return;
-    const top = toLatest ? el.scrollHeight - el.clientHeight : 0;
+    cancelPendingFollow();
+    const top = toLatest ? Math.max(0, el.scrollHeight - el.clientHeight) : 0;
     const smooth = !isStreaming && Math.abs(top - el.scrollTop) <= el.clientHeight * 4 &&
       document.documentElement.dataset.reducedMotion !== "on";
     chatStickToBottomRef.current = toLatest;
+    expectedProgrammaticTopRef.current = toLatest && !smooth ? top : null;
     if (activeSession?.id) {
       chatScrollBySessionRef.current.set(activeSession.id, {
         sessionId: activeSession.id,
@@ -1133,6 +1177,7 @@ export const ChatStage: React.FC = () => {
       });
     }
     el.scrollTo({ top, behavior: smooth ? "smooth" : "instant" });
+    if (!smooth) lastObservedScrollTopRef.current = el.scrollTop;
   };
   useEffect(() => {
     return window.creaoneHost?.onTraySleepPrepare?.(() => {
@@ -1154,12 +1199,16 @@ export const ChatStage: React.FC = () => {
     if (action === "skip") return;
     chatPrevSessionRef.current = activeSession?.id;
     if (sessionChanged && activeSession?.id) {
+      cancelPendingFollow();
       const saved = chatScrollBySessionRef.current.get(activeSession.id);
       if (saved) {
         restoreChatScroll(el, saved);
         chatStickToBottomRef.current = saved.atBottom;
+        lastObservedScrollTopRef.current = el.scrollTop;
+        expectedProgrammaticTopRef.current = saved.atBottom ? el.scrollTop : null;
         const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
-        setHistoryJumps(shouldFollowChatBottom(gap) ? "hidden" : el.scrollTop > el.clientHeight ? "both" : "latest");
+        const nextJumps = shouldFollowChatBottom(gap) ? "hidden" : el.scrollTop > el.clientHeight ? "both" : "latest";
+        setHistoryJumps(prev => (prev === nextJumps ? prev : nextJumps));
         return;
       }
     }
@@ -1167,22 +1216,27 @@ export const ChatStage: React.FC = () => {
       const snapshot = readTraySnapshot();
       trayRestoreAttemptedRef.current = activeSession.id;
       if (snapshot?.scroll?.sessionId === activeSession.id) {
+        cancelPendingFollow();
         restoreChatScroll(el, snapshot.scroll);
         chatStickToBottomRef.current = snapshot.scroll.atBottom;
+        lastObservedScrollTopRef.current = el.scrollTop;
+        expectedProgrammaticTopRef.current = snapshot.scroll.atBottom ? el.scrollTop : null;
         const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
-        setHistoryJumps(shouldFollowChatBottom(gap) ? "hidden" : el.scrollTop > el.clientHeight ? "both" : "latest");
+        const nextJumps = shouldFollowChatBottom(gap) ? "hidden" : el.scrollTop > el.clientHeight ? "both" : "latest";
+        setHistoryJumps(prev => (prev === nextJumps ? prev : nextJumps));
         clearTraySnapshot();
         return;
       }
     }
     if (action === "reset-bottom") {
       chatStickToBottomRef.current = true;
-      setHistoryJumps("hidden");
+      setHistoryJumps(prev => (prev === "hidden" ? prev : "hidden"));
     }
     if (action === "follow-bottom" || action === "reset-bottom") {
-      el.scrollTop = el.scrollHeight;
+      cancelPendingFollow();
+      alignChatToBottom(el);
     }
-  }, [liveEntries, sessionWorkflows, activeSession?.id, loadingSessionMessages]);
+  }, [liveEntries, sessionWorkflows, activeSession?.id, loadingSessionMessages, cancelPendingFollow, alignChatToBottom]);
 
   /** 点击外部关闭场景、引擎、权限与模型选择气泡 */
   useEffect(() => {
@@ -2285,6 +2339,21 @@ export const ChatStage: React.FC = () => {
     void handleSend();
   };
 
+  const streamingDesktopLiveState = useMemo(() => {
+    if (!desktopState?.enabled) return undefined;
+    return {
+      actionPhase: desktopState.actionPhase,
+      missingPermission: Boolean(desktopState.missingPermission || desktopState.blockingReason === "permission_missing"),
+      handoffRequired: desktopState.handoffRequired,
+    };
+  }, [
+    desktopState?.enabled,
+    desktopState?.actionPhase,
+    desktopState?.missingPermission,
+    desktopState?.blockingReason,
+    desktopState?.handoffRequired,
+  ]);
+
   const renderTimelineItem = (item: (typeof timelineItems)[number], sourceCall?: string) => {
     if (item.kind === "workflow") {
       return (
@@ -2426,11 +2495,7 @@ export const ChatStage: React.FC = () => {
           onOpenTurnDiff={openTurnDiff}
           onOpenTurnTable={openTurnTable}
           onSummarize={summarizeBackgroundWorkers}
-          desktopLiveState={entry.isStreaming && desktopState?.enabled ? {
-            actionPhase: desktopState.actionPhase,
-            missingPermission: Boolean(desktopState.missingPermission || desktopState.blockingReason === "permission_missing"),
-            handoffRequired: desktopState.handoffRequired,
-          } : undefined}
+          desktopLiveState={entry.isStreaming ? streamingDesktopLiveState : undefined}
         />
       </React.Fragment>
     );
@@ -2508,6 +2573,99 @@ export const ChatStage: React.FC = () => {
     }
   }, []);
 
+  const desktopPillModel = useMemo(
+    () => buildDesktopStatusPillModel({
+      desktopState,
+      missingDesktopPermission,
+      readyPermissionKey,
+      loadingSessionData,
+    }),
+    [desktopState, missingDesktopPermission, readyPermissionKey, loadingSessionData],
+  );
+  const [desktopPopoverOpen, setDesktopPopoverOpen] = useState(false);
+  const desktopPillWrapRef = useRef<HTMLDivElement | null>(null);
+  const desktopPopoverRef = useRef<HTMLDivElement | null>(null);
+  const [desktopPopoverPos, setDesktopPopoverPos] = useState<TooltipPosition>({
+    left: 12,
+    top: 12,
+    maxHeight: 320,
+    placement: "top",
+    hidden: true,
+  });
+
+  useEffect(() => {
+    if (!desktopPillModel.visible) setDesktopPopoverOpen(false);
+  }, [desktopPillModel.visible]);
+
+  const updateDesktopPopoverPos = useCallback(() => {
+    const anchor = desktopPillWrapRef.current;
+    if (!anchor) return;
+    const anchorRect = anchor.getBoundingClientRect();
+    const pop = desktopPopoverRef.current;
+    const tooltipSize = pop
+      ? {
+          width: Math.ceil(pop.offsetWidth || pop.getBoundingClientRect().width || 320),
+          height: Math.ceil(pop.offsetHeight || pop.getBoundingClientRect().height || 140),
+        }
+      : { width: 320, height: 140 };
+    const viewport = {
+      width: window.visualViewport?.width ?? window.innerWidth,
+      height: window.visualViewport?.height ?? window.innerHeight,
+    };
+    const next = computeFloatingTooltipPosition({
+      triggerRect: {
+        left: anchorRect.left,
+        top: anchorRect.top,
+        right: anchorRect.right,
+        bottom: anchorRect.bottom,
+        width: anchorRect.width,
+        height: anchorRect.height,
+      },
+      tooltipSize,
+      viewport,
+      obstacleRects: [],
+      gap: 8,
+      margin: 10,
+      preferredPlacement: "top",
+    });
+    setDesktopPopoverPos(prev =>
+      prev.left === next.left && prev.top === next.top && prev.maxHeight === next.maxHeight && prev.placement === next.placement && prev.hidden === next.hidden
+        ? prev
+        : next,
+    );
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!desktopPopoverOpen) return;
+    updateDesktopPopoverPos();
+  }, [desktopPopoverOpen, desktopState, missingDesktopPermission, readyPermissionKey, updateDesktopPopoverPos]);
+
+  useEffect(() => {
+    if (!desktopPopoverOpen) return;
+    const onResize = () => updateDesktopPopoverPos();
+    const onClickOutside = (event: MouseEvent) => {
+      const target = event.target as Node;
+      if (desktopPillWrapRef.current?.contains(target)) return;
+      if (desktopPopoverRef.current?.contains(target)) return;
+      setDesktopPopoverOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setDesktopPopoverOpen(false);
+      }
+    };
+    window.addEventListener("resize", onResize);
+    window.addEventListener("scroll", onResize, true);
+    document.addEventListener("click", onClickOutside);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("scroll", onResize, true);
+      document.removeEventListener("click", onClickOutside);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [desktopPopoverOpen, updateDesktopPopoverPos]);
+
   return (
     <TaskContext.Provider value={taskContext}>
     <main className={`main-stage ${welcome ? "welcome" : ""} ${boundBot ? "bot-chat" : ""}`}>
@@ -2583,9 +2741,13 @@ export const ChatStage: React.FC = () => {
         </div>
       </section>}
       <div className="chat-scroll" ref={chatScrollRef} onScroll={handleChatScroll}
+        onPointerDown={() => cancelPendingFollow()}
         onWheel={event => {
           if (event.deltaY < 0 && event.currentTarget.scrollTop > 0 &&
-              !(event.target as Element).closest(".trace-body, .md-code-pre, .task-body pre")) chatStickToBottomRef.current = false;
+              !(event.target as Element).closest(".trace-body, .md-code-pre, .task-body pre")) {
+            chatStickToBottomRef.current = false;
+            cancelPendingFollow();
+          }
         }} hidden={!!sourceTask}>
         {loadingSessionMessages ? (
           <div className="chat-skeleton" role="status" aria-label="正在加载会话消息">
@@ -2903,109 +3065,7 @@ export const ChatStage: React.FC = () => {
             }}
             edit={editQueue} />
         )}
-        {(missingDesktopPermission || readyPermissionKey) && !desktopState?.handoffRequired && !loadingSessionData && (() => {
-          const isReady = !missingDesktopPermission && Boolean(readyPermissionKey);
-          const meta = desktopPermissionMeta(missingDesktopPermission ?? readyPermissionKey!);
-          const isMacDesktop = desktopState?.platform === "darwin";
-          return (
-            <div className={`desktop-permission-banner${isReady ? " is-ready" : ""}`} role={isReady ? "status" : "alert"} aria-live="polite">
-              <div className="desktop-permission-head">
-                <strong>
-                  {isReady
-                    ? `系统「${meta.label}」权限已就绪`
-                    : `需要系统「${meta.label}」权限`}
-                </strong>
-                {isReady && (
-                  <button
-                    type="button"
-                    className="btn btn-subtle btn-sm"
-                    onClick={() => setReadyPermissionKey(null)}
-                  >
-                    关闭
-                  </button>
-                )}
-              </div>
-              <div>
-                {isReady
-                  ? "可以继续刚才的任务；真实操作仍会在对话中请你确认应用、窗口与范围。"
-                  : `${meta.purpose}。注意：授予系统权限不代表所有应用均已获准操作，后续仍须在对话中确认具体窗口。`}
-              </div>
-              {!isReady && isMacDesktop && (() => {
-                const hint = macOsUpgradePermissionHint(desktopState?.platform, desktopState?.permissions);
-                return hint ? <div className="computer-use-setup-note">{hint}</div> : null;
-              })()}
-              <div className="desktop-permission-actions">
-                {isReady ? (
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    disabled={isStreaming}
-                    onClick={() => {
-                      setReadyPermissionKey(null);
-                      void continueAfterDesktopPermission();
-                    }}
-                  >
-                    继续当前任务
-                  </button>
-                ) : (
-                  <>
-                    {isMacDesktop && (
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        onClick={() => void handleOpenDesktopPermissionSettings(meta.key)}
-                      >
-                        前往授权
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="btn btn-subtle btn-sm"
-                      disabled={permissionChecking}
-                      onClick={() => void handleRecheckDesktopPermission(isMacDesktop)}
-                    >
-                      {permissionChecking ? "正在检测…" : "重新检测权限"}
-                    </button>
-                  </>
-                )}
-              </div>
-            </div>
-          );
-        })()}
-        {desktopState?.binding && !desktopState.handoffRequired && !loadingSessionData && (() => {
-          const summary = formatDesktopGrantSummary(desktopState.binding);
-          const running = desktopState.actionPhase === "observing" || desktopState.actionPhase === "reading" || desktopState.actionPhase === "dispatching";
-          return (
-            <div className="desktop-grant-bar" role="status" aria-live="polite">
-              <span className="desktop-grant-info">
-                <MonitorSmartphone size={13} aria-hidden="true" />
-                <strong>真实电脑操作已授权</strong>
-                <span className="desktop-grant-target" title={summary.target}>{summary.target}</span>
-                <span className="desktop-grant-meta">{summary.scope} · {summary.expiry}</span>
-              </span>
-              <span className="desktop-grant-actions">
-                {running && (
-                  <button
-                    type="button"
-                    className="btn btn-subtle btn-sm"
-                    disabled={resolvingDesktopHandoff}
-                    onClick={() => void stopDesktopSession()}
-                  >
-                    停止
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="btn btn-subtle btn-sm"
-                  disabled={resolvingDesktopHandoff}
-                  onClick={() => void revokeDesktopGrant()}
-                >
-                  撤销授权
-                </button>
-              </span>
-            </div>
-          );
-        })()}
+        {/* 电脑操作实时状态已收敛至输入框工具栏紧凑标签与不占布局空间的 Portal 详情浮层，避免状态切换引发消息视口与输入框跳动。 */}
         <div className={`composer-box ${isDraggingFiles ? "dragging" : ""} ${polish.mode === "busy" ? "is-polishing" : ""} ${polish.appliedPulse ? "polish-applied" : ""}`}>
           {/* 润色浮动状态提示与无辅助模型确认浮层（锚定输入舱外部右上方，0px 高度变化） */}
           <div
@@ -3738,6 +3798,7 @@ export const ChatStage: React.FC = () => {
           )}
           <div className="composer-bar">
             <div className="composer-tools">
+              <div className="composer-tools-row">
               {/* 触点 1：「+」聚合菜单（附件 / 按需工具 / 协同编排 / 快捷命令） */}
               <div className="composer-plus-wrap" ref={plusPopoverWrapRef}>
                 <button
@@ -4393,6 +4454,52 @@ export const ChatStage: React.FC = () => {
                   </div>
                 )}
               </div>
+
+              {/* 触点 2.5：Computer Use 单行紧凑状态标签（复用工具栏恒定高度，点击展开不占空间的 Portal 详情浮层） */}
+              {desktopPillModel.visible && (
+                <div
+                  className={`desktop-grant-bar tone-${desktopPillModel.tone}${desktopPopoverOpen ? " open" : ""}`}
+                  role="status"
+                  aria-live="polite"
+                  ref={desktopPillWrapRef}
+                >
+                  <button
+                    type="button"
+                    className="desktop-grant-trigger"
+                    aria-haspopup="dialog"
+                    aria-expanded={desktopPopoverOpen}
+                    aria-label={`电脑操作状态：${desktopPillModel.badge}，${desktopPillModel.label}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setPlusPopoverOpen(false);
+                      setModelPopoverOpen(false);
+                      setPermPopoverOpen(false);
+                      setPendingFullConfirm(false);
+                      setDesktopPopoverOpen((v) => !v);
+                    }}
+                  >
+                    <span className={`desktop-grant-dot tone-${desktopPillModel.tone}`} aria-hidden="true" />
+                    <MonitorSmartphone size={13} aria-hidden="true" />
+                    <span className="desktop-grant-target">{desktopPillModel.label}</span>
+                    <span className="desktop-grant-badge">{desktopPillModel.badge}</span>
+                  </button>
+                  {desktopPillModel.running && (
+                    <button
+                      type="button"
+                      className="desktop-grant-stop"
+                      aria-label="停止电脑操作"
+                      disabled={resolvingDesktopHandoff}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void stopDesktopSession();
+                      }}
+                    >
+                      停止
+                    </button>
+                  )}
+                </div>
+              )}
+              </div>
             </div>
 
             {/* 右侧操作组：聚合运行策略浮层 + 发送/停止按钮 */}
@@ -4905,6 +5012,170 @@ export const ChatStage: React.FC = () => {
             </div>
           </aside>
         </div>
+      )}
+      {desktopPopoverOpen && desktopPillModel.visible && typeof document !== "undefined" && createPortal(
+        <div
+          ref={desktopPopoverRef}
+          className="desktop-status-popover"
+          role="dialog"
+          aria-label="电脑操作状态与授权详情"
+          style={{
+            left: `${desktopPopoverPos.left}px`,
+            top: `${desktopPopoverPos.top}px`,
+            maxHeight: `${desktopPopoverPos.maxHeight}px`,
+            visibility: desktopPopoverPos.hidden ? "hidden" : "visible",
+          }}
+        >
+          {desktopState?.handoffRequired && (
+            <div className="desktop-popover-section is-warn">
+              <div className="desktop-popover-head">
+                <strong>电脑操作需要人工接管</strong>
+                <span className="desktop-grant-badge">需接管</span>
+              </div>
+              <div className="desktop-popover-desc">
+                {desktopState.handoffReason || "请手动完成登录或验证操作后交还给 Agent。"}
+              </div>
+              <div className="desktop-permission-actions">
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={resolvingDesktopHandoff}
+                  onClick={() => {
+                    setDesktopPopoverOpen(false);
+                    void resolveDesktopHandoff("resume");
+                  }}
+                >
+                  已完成，交还给 Agent
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-subtle btn-sm"
+                  disabled={resolvingDesktopHandoff}
+                  onClick={() => {
+                    setDesktopPopoverOpen(false);
+                    void resolveDesktopHandoff("cancel");
+                  }}
+                >
+                  取消接管
+                </button>
+              </div>
+            </div>
+          )}
+          {(missingDesktopPermission || readyPermissionKey) && !desktopState?.handoffRequired && (() => {
+            const isReady = !missingDesktopPermission && Boolean(readyPermissionKey);
+            const meta = desktopPermissionMeta(missingDesktopPermission ?? readyPermissionKey!);
+            const isMacDesktop = desktopState?.platform === "darwin";
+            return (
+              <div className={`desktop-permission-banner${isReady ? " is-ready" : ""}`} role={isReady ? "status" : "alert"} aria-live="polite">
+                <div className="desktop-permission-head">
+                  <strong>
+                    {isReady
+                      ? `系统「${meta.label}」权限已就绪`
+                      : `需要系统「${meta.label}」权限`}
+                  </strong>
+                  {isReady && (
+                    <button
+                      type="button"
+                      className="btn btn-subtle btn-sm"
+                      onClick={() => {
+                        setReadyPermissionKey(null);
+                        setDesktopPopoverOpen(false);
+                      }}
+                    >
+                      关闭
+                    </button>
+                  )}
+                </div>
+                <div>
+                  {isReady
+                    ? "可以继续刚才的任务；真实操作仍会在对话中请你确认应用、窗口与范围。"
+                    : `${meta.purpose}。注意：授予系统权限不代表所有应用均已获准操作，后续仍须在对话中确认具体窗口。`}
+                </div>
+                {!isReady && isMacDesktop && (() => {
+                  const hint = macOsUpgradePermissionHint(desktopState?.platform, desktopState?.permissions);
+                  return hint ? <div className="computer-use-setup-note">{hint}</div> : null;
+                })()}
+                <div className="desktop-permission-actions">
+                  {isReady ? (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={isStreaming}
+                      onClick={() => {
+                        setReadyPermissionKey(null);
+                        setDesktopPopoverOpen(false);
+                        void continueAfterDesktopPermission();
+                      }}
+                    >
+                      继续当前任务
+                    </button>
+                  ) : (
+                    <>
+                      {isMacDesktop && (
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          onClick={() => void handleOpenDesktopPermissionSettings(meta.key)}
+                        >
+                          前往授权
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-subtle btn-sm"
+                        disabled={permissionChecking}
+                        onClick={() => void handleRecheckDesktopPermission(isMacDesktop)}
+                      >
+                        {permissionChecking ? "正在检测…" : "重新检测权限"}
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+          {desktopState?.binding && (() => {
+            const summary = formatDesktopGrantSummary(desktopState.binding);
+            const running = desktopState.actionPhase === "observing" || desktopState.actionPhase === "reading" || desktopState.actionPhase === "dispatching";
+            return (
+              <div className="desktop-popover-section">
+                <div className="desktop-popover-head">
+                  <strong>真实电脑操作已授权</strong>
+                  <span className="desktop-grant-badge">{desktopPillModel.badge}</span>
+                </div>
+                <div className="desktop-popover-target">{summary.target}</div>
+                {summary.taskSummary && (
+                  <div className="desktop-popover-meta">任务：{summary.taskSummary}</div>
+                )}
+                <div className="desktop-popover-meta">{summary.scope} · {summary.expiry}</div>
+                <div className="desktop-permission-actions">
+                  {running && (
+                    <button
+                      type="button"
+                      className="btn btn-subtle btn-sm"
+                      disabled={resolvingDesktopHandoff}
+                      onClick={() => void stopDesktopSession()}
+                    >
+                      停止
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-subtle btn-sm"
+                    disabled={resolvingDesktopHandoff}
+                    onClick={() => {
+                      setDesktopPopoverOpen(false);
+                      void revokeDesktopGrant();
+                    }}
+                  >
+                    撤销授权
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
+        </div>,
+        document.body,
       )}
     </main>
     </TaskContext.Provider>

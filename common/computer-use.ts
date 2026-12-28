@@ -452,6 +452,10 @@ export interface DesktopScreenshotResult {
   frameRevision: number;
   capturedAt: string;
   expiresAt: string;
+  /** 核验后的目标窗口标识，确保截图来自预期授权窗口而非无关窗口。 */
+  targetAppName?: string;
+  targetTitle?: string;
+  targetVerified?: boolean;
   /** 目标窗口的逻辑尺寸与缩放。 */
   window: { width: number; height: number; scale: number };
   roi: DesktopBox | null;
@@ -881,14 +885,19 @@ export function normalizeDesktopTaskScope(input: {
 }
 
 /** 明确高后果动作关键词：命中后即便在任务级目标窗口一次授权下也必须独立审批。 */
-const DESKTOP_HIGH_IMPACT_ACTION_PATTERN = /删除|移除|彻底删除|清空|清除|重置|格式化|销毁|卸载|覆盖|丢弃|撤销全部|支付|付款|结账|购买|下单|转账|汇款|充值|提现|扣款|打款|发送|群发|发布|公开|提交订单|提交支付|推送|分享给|导出|上传|授权|允许访问|信任此|修改密码|重置密码|安全设置|安全配置|关闭应用|退出应用|注销|退出登录|关机|重启|\b(?:delete|remove|erase|purge|clear\s+all|reset|format|destroy|uninstall|wipe|overwrite|discard|drop|pay|payment|checkout|purchase|buy|order|transfer|withdraw|charge|billing|send|publish|broadcast|post|push|export|upload|submit\s+order|submit\s+payment|grant|authorize|trust|change\s+password|reset\s+password|security|sign\s+out|log\s+out|logout|shutdown|reboot|quit|exit)\b/iu;
+const DESKTOP_HIGH_IMPACT_ACTION_PATTERN = /删除|移除|彻底删除|清空|清除|重置|格式化|销毁|卸载|覆盖|丢弃|撤销全部|支付|付款|结账|购买|下单|转账|汇款|充值|提现|扣款|打款|发送|群发|发布|公开|提交订单|提交支付|推送|分享给|导出|上传|授权|允许访问|信任此|修改密码|重置密码|安全设置|安全配置|关闭应用|退出应用|注销|退出登录|关机|重启|\b(?:delete|remove|erase|purge|clear\s+all|reset|format|destroy|uninstall|wipe|overwrite|discard|drop|pay|payment|checkout|purchase|buy|place\s+order|submit\s+order|confirm\s+order|transfer|withdraw|charge|billing|send|publish|broadcast|post\s+(?:message|comment|reply|update|form)|push|export|upload|submit\s+payment|grant|authorize|trust|change\s+password|reset\s+password|security|sign\s+out|log\s+out|logout|shutdown|reboot|quit|exit)\b/iu;
+
+/** 浏览器窗口内链接仍需拦截的高后果或下载类关键词。 */
+const DESKTOP_BROWSER_HIGH_IMPACT_LINK_PATTERN = /下载|导出|支付|付款|结账|购买|下单|删除|移除|清空|发送|发布|授权|注销|退出登录|mailto:|tel:|javascript:|\b(?:download|export|pay|payment|checkout|purchase|buy|delete|remove|send|publish|authorize|grant|logout|sign\s*out)\b/iu;
 
 /** 本地保存动作关键词：用于区分 save 与常规界面导航 navigate。 */
 const DESKTOP_SAVE_ACTION_PATTERN = /保存|暂存|存草稿|\bsave\b/iu;
 
 /**
  * 将桌面动作归类为任务范围类别或 high_impact（多层判定：硬结构边界 > 控件语义角色 > 关键词细分）：
- * - 显式 impactful、press/click_point、link 恒为 high_impact；
+ * - 显式 impactful、press/click_point 恒为 high_impact；
+ * - 外部桌面应用中的 link 恒为 high_impact；已授权浏览器窗口内的常规非高后果链接归为 navigate；
+ * - set_value 若带 submit: true，仅在已授权浏览器窗口地址栏/搜索框或通用 search_field 且无高后果词时归为 navigate，否则为 high_impact；
  * - set_value/select/toggle 与勾选类点击归为 form_edit；
  * - scroll/focus 与导航语义点击归为 navigate；
  * - 按钮/菜单项先拦高后果关键词，再识别保存归为 save，其余常规点击归为 navigate。
@@ -899,16 +908,35 @@ export function classifyDesktopTaskActionCategory(input: {
   declared?: DesktopActionRisk;
   name?: string;
   purpose?: string;
+  appId?: string;
+  submit?: boolean;
 }): DesktopTaskActionCategory | 'high_impact' {
   if (input.declared === 'impactful') return 'high_impact';
   if (input.kind === 'press' || input.kind === 'click_point') return 'high_impact';
-  if (input.kind === 'set_value' || input.kind === 'select' || input.kind === 'toggle') return 'form_edit';
+  const combined = `${input.name ?? ''} ${input.purpose ?? ''}`.trim();
+  const isBrowser = Boolean(input.appId && isDesktopBrowserApp(input.appId));
+  if (input.kind === 'set_value') {
+    if (input.submit === true) {
+      const isNavigableInput = input.role === 'search_field'
+        || (isBrowser && (input.role === 'text_field' || input.role === 'combobox'));
+      if (isNavigableInput && (!combined || !DESKTOP_HIGH_IMPACT_ACTION_PATTERN.test(combined))) {
+        return 'navigate';
+      }
+      return 'high_impact';
+    }
+    return 'form_edit';
+  }
+  if (input.kind === 'select' || input.kind === 'toggle') return 'form_edit';
   if (input.kind === 'scroll' || input.kind === 'focus') return 'navigate';
   if (input.kind === 'click') {
-    if (input.role === 'link') return 'high_impact';
+    if (input.role === 'link') {
+      if (isBrowser && (!combined || (!DESKTOP_HIGH_IMPACT_ACTION_PATTERN.test(combined) && !DESKTOP_BROWSER_HIGH_IMPACT_LINK_PATTERN.test(combined)))) {
+        return 'navigate';
+      }
+      return 'high_impact';
+    }
     if (input.role !== undefined && DESKTOP_FORM_CLICK_ROLES.has(input.role)) return 'form_edit';
     if (input.role !== undefined && DESKTOP_REVERSIBLE_CLICK_ROLES.has(input.role)) return 'navigate';
-    const combined = `${input.name ?? ''} ${input.purpose ?? ''}`.trim();
     if (combined && DESKTOP_HIGH_IMPACT_ACTION_PATTERN.test(combined)) return 'high_impact';
     if (combined && DESKTOP_SAVE_ACTION_PATTERN.test(combined)) return 'save';
     return 'navigate';
@@ -923,8 +951,52 @@ export function isDesktopHighImpactAction(input: {
   declared?: DesktopActionRisk;
   name?: string;
   purpose?: string;
+  appId?: string;
+  submit?: boolean;
 }): boolean {
   return classifyDesktopTaskActionCategory(input) === 'high_impact';
+}
+
+/**
+ * 为每一次额外确认生成清晰、脱敏的具体原因说明（不含应用原文隐私值）。
+ */
+export function explainDesktopConfirmationReason(input: {
+  grantLevel: DesktopActionGrantLevel;
+  kind: DesktopActionKind;
+  role: string | undefined;
+  declared?: DesktopActionRisk;
+  name?: string;
+  purpose?: string;
+  appId?: string;
+  submit?: boolean;
+}): string {
+  if (input.declared === 'impactful') {
+    return '调用方将该操作标记为高后果操作，必须单独确认';
+  }
+  if (input.kind === 'press' || input.kind === 'click_point') {
+    return '涉及真实键鼠控制（按键或坐标点击），每次必须单独确认';
+  }
+  if (input.grantLevel !== 'window_once') {
+    return '当前授权为标准逐项确认级别，普通按钮、链接或菜单项需要单独确认';
+  }
+  const combined = `${input.name ?? ''} ${input.purpose ?? ''}`.trim();
+  const isBrowser = Boolean(input.appId && isDesktopBrowserApp(input.appId));
+  if (input.kind === 'set_value' && input.submit === true) {
+    if (combined && DESKTOP_HIGH_IMPACT_ACTION_PATTERN.test(combined)) {
+      return '输入并提交的操作涉及高后果动作（如删除、支付、发送、导出或安全设置）';
+    }
+    return '该输入框不属于已授权浏览器的地址栏或搜索框，直接提交需要单独确认';
+  }
+  if (input.kind === 'click' && input.role === 'link') {
+    if (isBrowser) {
+      return '该浏览器链接涉及下载、外部协议或高后果动作，需要单独确认';
+    }
+    return '非浏览器桌面应用中的链接可能跳转到外部网站或应用，需要单独确认';
+  }
+  if (combined && DESKTOP_HIGH_IMPACT_ACTION_PATTERN.test(combined)) {
+    return '该操作命中高后果动作规则（删除、支付、发送、发布、导出或安全设置），必须单独确认';
+  }
+  return '该操作超出已批准的常规可逆范围，需要单独确认';
 }
 
 /**
@@ -943,9 +1015,9 @@ export function classifyDesktopAction(
 /**
  * 按窗口实际授予的确认级别判定动作风险：
  * - strict：严格沿用默认语义角色判定，所有按钮、链接、菜单项逐项强确认；
- * - window_once：用户明确一次确认目标窗口的任务授权范围后，已批准类别内的常规点击、填写、切页与本地保存免重复弹窗；
+ * - window_once：用户明确一次确认目标窗口的任务授权范围后，已批准类别内的常规点击、填写、切页、浏览器常规导航与本地保存免重复弹窗；
  *   若传入 allowedActions 且动作类别不在集合内，也判定为 impactful 需确认追加；
- *   明确高后果动作（删除/发送/支付/导出/安全配置/退出等）、外部链接、真实键鼠与显式 impactful 声明仍必须单独确认。
+ *   明确高后果动作（删除/发送/支付/导出/安全配置/退出等）、非浏览器外部链接、真实键鼠与显式 impactful 声明仍必须单独确认。
  */
 export function classifyDesktopActionForGrant(
   grantLevel: DesktopActionGrantLevel,
@@ -955,6 +1027,8 @@ export function classifyDesktopActionForGrant(
     declared?: DesktopActionRisk;
     name?: string;
     purpose?: string;
+    appId?: string;
+    submit?: boolean;
   },
   allowedActions?: readonly DesktopTaskActionCategory[],
 ): DesktopActionRisk {

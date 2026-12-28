@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::{BSTR, Error as ComError, HRESULT, Interface, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
@@ -35,9 +35,11 @@ use windows::Win32::UI::Accessibility::{
     UIA_TogglePatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, GetWindowTextLengthW,
-    GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
+    GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, PostMessageW, GWL_EXSTYLE, WM_KEYDOWN, WM_KEYUP,
+    WS_EX_TOOLWINDOW,
 };
 
 const HELPER_VERSION: &str = "0.1.0";
@@ -1331,14 +1333,14 @@ fn act(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
     if let Some(reference) = params.get("element").and_then(Value::as_object) {
         path = path_of(reference.get("path")).ok_or_else(|| err(INVALID_REQUEST, "invalid_element"))?;
         let Some(element) = navigate(walker, &root, &path) else {
-            return Ok(not_dispatched(Some("target_changed")));
+            return Ok(not_dispatched(Some("stale_observation")));
         };
         let desc = describe(&element);
-        // 宿主给出的角色或名称与此刻的真实控件不一致：不派发，要求重新观察。
+        // 窗口已通过 resolve 校验，仅控件角色或名称因页面重绘偏移：返回 stale_observation 供宿主复用绑定重观察。
         let mismatched = str_of(reference, "role").is_some_and(|expected| expected != desc.role)
             || str_of(reference, "name").is_some_and(|expected| expected != desc.name);
         if mismatched {
-            return Ok(not_dispatched(Some("target_changed")));
+            return Ok(not_dispatched(Some("stale_observation")));
         }
         role = desc.role;
         target = element;
@@ -1393,9 +1395,19 @@ fn act(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
         }
         "set_value" => {
             let value = str_of(action, "value").ok_or_else(|| err(INVALID_REQUEST, "missing_value"))?;
+            let submit = action.get("submit").and_then(Value::as_bool).unwrap_or(false);
             let pattern = value_pattern(&target).ok_or_else(|| err(UNSUPPORTED, "value_unavailable"))?;
+            // 通过 COM UIA ValuePattern 直接写入 UTF-16 字符串，天然绕过中文输入法（IME）组合态拦截。
             unsafe { pattern.SetValue(&BSTR::from(value)) }.map_err(com)?;
             let read_back = unsafe { pattern.CurrentValue() }.map(|value| value.to_string()).unwrap_or_default();
+            if submit {
+                let _ = unsafe { target.SetFocus() };
+                unsafe {
+                    let _ = PostMessageW(Some(win.hwnd), WM_KEYDOWN, WPARAM(VK_RETURN.0 as usize), LPARAM(0));
+                    let _ = PostMessageW(Some(win.hwnd), WM_KEYUP, WPARAM(VK_RETURN.0 as usize), LPARAM(0));
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
             Ok(receipt(if read_back == value { "verified" } else { "dispatched" }))
         }
         "select" => {

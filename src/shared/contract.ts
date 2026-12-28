@@ -171,7 +171,7 @@ export function isHttpUrl(value: unknown): value is string {
 
 export const httpUrl = z.string().trim().max(8192).refine(isHttpUrl, '请输入 HTTP 或 HTTPS 地址');
 const browserMode = z.enum(['work', 'ephemeral']);
-const browserAction = z.enum(['click', 'type', 'press', 'select', 'scroll', 'back', 'reload', 'fill_form']);
+const browserAction = z.enum(['click', 'type', 'press', 'select', 'scroll', 'back', 'reload', 'fill_form', 'wait']);
 const browserFormFieldKind = z.enum(['type', 'select', 'check', 'uncheck']);
 export const browserFormFieldSchema = z.object({
   targetId: id,
@@ -184,16 +184,55 @@ export const browserFormFieldSchema = z.object({
 }, '批量表单字段参数与操作类型不匹配');
 export const browserWaitSchema = z.object({
   text: z.string().trim().min(1).max(200).optional(),
+  /** 等待页面加载提示或骨架文案消失。 */
+  textGone: z.string().trim().min(1).max(200).optional(),
+  /** 等待指定 CSS 选择器出现在主文档或同源 iframe。 */
+  selector: z.string().trim().min(1).max(256).optional(),
   urlContains: z.string().trim().min(1).max(512).optional(),
   urlChanged: z.boolean().optional(),
-  timeoutMs: z.number().int().min(100).max(5_000).optional(),
+  /** 等待 DOM 静默稳定毫秒数。 */
+  stableMs: z.number().int().min(50).max(5_000).optional(),
+  timeoutMs: z.number().int().min(100).max(15_000).optional(),
 }).strict().refine(
-  input => input.text !== undefined || input.urlContains !== undefined || input.urlChanged === true,
-  '等待条件至少需要指定 text、urlContains 或 urlChanged',
+  input => input.text !== undefined
+    || input.textGone !== undefined
+    || input.selector !== undefined
+    || input.urlContains !== undefined
+    || input.urlChanged === true
+    || input.stableMs !== undefined,
+  '等待条件至少需要指定 text、textGone、selector、urlContains、urlChanged 或 stableMs',
 );
 const handoffAction = z.enum(['resume', 'cancel']);
-export const browserOpenSchema = z.object({ mode: browserMode.optional(), url: httpUrl }).strict();
-export const browserObserveSchema = z.object({ mode: browserMode.optional() }).strict();
+export const browserOpenSchema = z.object({
+  mode: browserMode.optional(),
+  url: httpUrl,
+  /** 可选：打开后等待动态内容满足条件。 */
+  waitFor: browserWaitSchema.optional(),
+  /** 打开后自动等待页面与异步表格稳定的上限毫秒数（默认 2500）。 */
+  waitMs: z.number().int().min(0).max(15_000).optional(),
+}).strict();
+export const browserObserveSchema = z.object({
+  mode: browserMode.optional(),
+  /** 是否采集截图（默认 false，优先使用 DOM 与可访问性语义）。 */
+  includeScreenshot: z.boolean().optional(),
+  /** 可选：限定只观察某个 frameId 的元素。 */
+  frameId: z.string().trim().min(1).max(256).optional(),
+  /** 可选：按名称或角色关键词筛选相关控件，精简上下文。 */
+  query: z.string().trim().min(1).max(120).optional(),
+  /** 可选：限定返回的控件角色列表。 */
+  roles: z.array(z.string().trim().min(1).max(64)).min(1).max(16).optional(),
+  /** 可选：仅返回可交互控件（默认 true，过滤 row/gridcell/columnheader 噪音）。 */
+  interactiveOnly: z.boolean().optional(),
+  /** 可选：返回元素上限（默认 80，最大 150）。 */
+  maxElements: z.number().int().min(1).max(150).optional(),
+}).strict();
+export const browserScreenshotSchema = z.object({
+  mode: browserMode.optional(),
+  /** 是否截取整页（仅限当前隔离工作浏览器页面，不采集无关桌面窗口）。 */
+  fullPage: z.boolean().optional(),
+  /** 截图用途简述，用于审批与审计展示。 */
+  label: z.string().trim().min(1).max(120).optional(),
+}).strict();
 export const browserReadSchema = z.object({
   snapshotId: id.optional(),
   offset: z.number().int().min(0).max(1_000_000).optional(),
@@ -201,6 +240,20 @@ export const browserReadSchema = z.object({
   query: z.string().trim().min(1).max(200).optional(),
   matchOffset: z.number().int().min(0).max(200_000).optional(),
   includeValues: z.boolean().optional(),
+  /** 可选：限定读取指定 frameId 的内容。 */
+  frameId: z.string().trim().min(1).max(256).optional(),
+  /** 可选：读取前等待页面加载骨架收敛。 */
+  waitUntilStable: z.boolean().optional(),
+  /** 可选：读取前先等待特定状态条件成立。 */
+  waitFor: browserWaitSchema.optional(),
+  /** 可选：仅返回指定下标的结构化表格数据。 */
+  tableIndex: z.number().int().min(0).max(100).optional(),
+  /** 可选：自动翻页或滚动虚拟表格容器并合并全部页行数据。 */
+  paginate: z.boolean().optional(),
+  /** 可选：自动分页上限（默认 10，最大 20）。 */
+  maxPages: z.number().int().min(1).max(20).optional(),
+  /** 可选：返回格式；tables_only 仅返回结构化表格与摘要，避免重复占 Token。 */
+  format: z.enum(['full', 'tables_only', 'compact']).optional(),
 }).strict().refine(input => (input.offset ?? 0) === 0 || input.snapshotId !== undefined,
   '继续读取正文需要提供第一次读取返回的 snapshotId')
   .refine(input => input.matchOffset === undefined || input.query !== undefined,
@@ -212,10 +265,11 @@ export const browserScrollToSchema = z.object({
 export const browserActSchema = z.object({
   observationId: id, action: browserAction, targetId: id.optional(),
   text: z.string().max(32_768).optional(), key: z.string().min(1).max(32).optional(),
+  deltaX: z.number().min(-100_000).max(100_000).optional(),
   deltaY: z.number().min(-100_000).max(100_000).optional(),
   /** 批量填表字段列表（仅 action='fill_form' 使用），逐项写入并回读校验。 */
   fields: z.array(browserFormFieldSchema).min(1).max(20).optional(),
-  /** 动作发出后可选的短时等待条件（上限 5 秒）。 */
+  /** 动作发出后可选的等待条件（上限 15 秒）。 */
   waitFor: browserWaitSchema.optional(),
   /** 动作发出且无异常后顺带采集一次最新观察，减少工具往返。 */
   observeAfter: z.boolean().optional(),
@@ -224,17 +278,19 @@ export const browserActSchema = z.object({
 }).strict().refine(input => {
   if (input.action === 'fill_form') {
     if (!input.fields?.length) return false;
-    if (input.targetId !== undefined || input.text !== undefined || input.key !== undefined || input.deltaY !== undefined) {
+    if (input.targetId !== undefined || input.text !== undefined || input.key !== undefined
+      || input.deltaX !== undefined || input.deltaY !== undefined) {
       return false;
     }
     const seen = new Set(input.fields.map(field => field.targetId));
     return seen.size === input.fields.length;
   }
   if (input.fields !== undefined) return false;
+  if (input.action === 'wait') return input.waitFor !== undefined;
   if (input.action === 'click') return input.targetId !== undefined;
   if (input.action === 'type' || input.action === 'select') return input.targetId !== undefined && input.text !== undefined;
   if (input.action === 'press') return input.key !== undefined;
-  return input.action !== 'scroll' || input.deltaY !== undefined;
+  return input.action !== 'scroll' || input.deltaY !== undefined || input.deltaX !== undefined;
 });
 export const browserVisibilitySchema = z.object({ visible: z.boolean() }).strict();
 export const browserHandoffSchema = z.object({ reason: label }).strict();
@@ -268,6 +324,10 @@ export const desktopObserveSchema = z.object({
   baseObservationId: id.optional(),
   /** 确实需要输入框、未提交草稿等字段值时显式为 true；redactions 列出本次排除的类别。 */
   includeValues: z.boolean().optional(),
+  /** 可选：仅保留可交互控件或按关键词/角色过滤，精简返回上下文。 */
+  interactiveOnly: z.boolean().optional(),
+  query: z.string().trim().min(1).max(120).optional(),
+  roles: z.array(desktopRole).min(1).max(16).optional(),
   scope: desktopScopeSchema.optional(),
 }).strict();
 export const desktopSelectorSchema = z.object({
@@ -330,6 +390,8 @@ export const desktopActionStepSchema = z.object({
   elementId: id.optional(),
   /** set_value 的输入内容。 */
   value: z.string().max(4096).optional(),
+  /** 语义输入后是否直接提交确认（如浏览器地址栏/搜索框导航，避免中文输入法干扰与切 drive 模式）。 */
+  submit: z.boolean().optional(),
   /** select 的选项显示名称。 */
   option: z.string().min(1).max(512).optional(),
   /** press 的按键名（需要真实键鼠模式）。 */
@@ -353,6 +415,7 @@ export const desktopActionStepSchema = z.object({
   if (step.kind === 'press') return step.key !== undefined && step.elementId === undefined;
   if (step.elementId === undefined) return false;
   if (step.kind === 'set_value') return step.value !== undefined;
+  if (step.submit !== undefined) return false;
   if (step.kind === 'select') return step.option !== undefined;
   return step.value === undefined && step.option === undefined && step.key === undefined && step.point === undefined;
 }, '动作参数与类型不匹配：语义动作需要 elementId，set_value 需要 value，select 需要 option');
@@ -422,6 +485,9 @@ export function desktopObserveSchemaForStage(stage: ComputerUseStage) {
     mode: z.enum(['full', 'delta']).optional(),
     baseObservationId: id.optional(),
     includeValues: z.boolean().optional(),
+    interactiveOnly: z.boolean().optional(),
+    query: z.string().trim().min(1).max(120).optional(),
+    roles: z.array(desktopRole).min(1).max(16).optional(),
     scope: scope.optional(),
   }).strict();
 }
@@ -475,6 +541,7 @@ export function desktopActionStepSchemaForStage(stage: ComputerUseStage) {
     kind: z.enum(desktopSemanticActionKinds),
     elementId: id,
     value: z.string().max(4096).optional(),
+    submit: z.boolean().optional(),
     option: z.string().min(1).max(512).optional(),
     scroll: z.object({
       direction: z.enum(['down', 'up', 'left', 'right']), amount: z.enum(['line', 'page']).optional(),
@@ -487,6 +554,7 @@ export function desktopActionStepSchemaForStage(stage: ComputerUseStage) {
     }).strict().optional(),
   }).strict().refine(step => {
     if (step.kind === 'set_value') return step.value !== undefined;
+    if (step.submit !== undefined) return false;
     if (step.kind === 'select') return step.option !== undefined;
     return step.value === undefined && step.option === undefined;
   }, '动作参数与类型不匹配：set_value 需要 value，select 需要 option');
@@ -2684,6 +2752,10 @@ export interface BrowserElementInfo {
   name: string;
   tag: string;
   disabled?: boolean;
+  checked?: boolean;
+  selected?: boolean;
+  frameId?: string;
+  frameName?: string;
   valuePreview?: string;
   box?: { x: number; y: number; width: number; height: number };
 }
@@ -2714,6 +2786,12 @@ export interface BrowserActionReceipt {
   /** 动作后等待条件是否命中及耗时（毫秒）。 */
   waitMatched?: boolean;
   waitElapsedMs?: number;
+  /** 目标元素因重绘失效后是否通过唯一语义指纹安全重定位。 */
+  relocated?: boolean;
+  /** 动作前后主页面 URL 是否发生变更。 */
+  urlChanged?: boolean;
+  /** 是否已完成导航结果验证（URL 变更或等待条件命中）。 */
+  navigationVerified?: boolean;
   /** 未发出或结果未知时的原因；是固定文案，不含页面内容。 */
   error?: string;
   at: string;
@@ -2758,6 +2836,52 @@ export interface BrowserPageMatch {
 
 export type BrowserPageRedaction = 'formValues' | 'editableText';
 
+export interface BrowserPageFrameInfo {
+  frameId: string;
+  name: string;
+  url: string;
+  accessible: boolean;
+}
+
+export interface BrowserPageTable {
+  index: number;
+  frameId?: string;
+  frameName?: string;
+  caption?: string;
+  headers: string[];
+  rows: string[][];
+  totalRowsHint: number | null;
+  visibleStartRow?: number;
+  virtualized?: boolean;
+  pagination?: string;
+  /** 自动分页合并读取时已读取的页数。 */
+  pagesRead?: number;
+  /** 表格数据完整性：complete 表示已确认总数与末页一致；partial 表示触发上限或中断；unknown 表示无法确认总量。 */
+  completeness?: 'complete' | 'partial' | 'unknown';
+  /** 是否对虚拟滚动重叠行执行了连续切片去重。 */
+  deduped?: boolean;
+}
+
+export interface BrowserScreenshotResult {
+  url: string;
+  title: string;
+  fullPage: boolean;
+  width: number | null;
+  height: number | null;
+  mimeType: 'image/jpeg';
+  bytes: number;
+  capturedAt: string;
+  targetVerified: boolean;
+}
+
+export interface BrowserScrollContainerInfo {
+  frameId?: string;
+  name: string;
+  scrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+}
+
 export interface BrowserPageContent {
   url: string;
   title: string;
@@ -2774,6 +2898,14 @@ export interface BrowserPageContent {
   sourceTruncated: boolean;
   headings: BrowserPageHeading[];
   links: BrowserPageLink[];
+  /** 页面检测到的结构化表格（含原生 table、ARIA grid 与同源 iframe 表格）。 */
+  tables?: BrowserPageTable[];
+  /** 页面中的子框架列表。 */
+  frames?: BrowserPageFrameInfo[];
+  /** 采样时页面是否仍存在加载中/骨架屏指示。 */
+  loading?: boolean;
+  /** 页面内检测到的可滚动容器（如虚拟列表或内嵌表格区域）。 */
+  scrollContainers?: BrowserScrollContainerInfo[];
   matches?: BrowserPageMatch[];
   matchCount?: number;
   nextMatchOffset?: number | null;
@@ -2792,12 +2924,35 @@ export function withoutObservation(state: BrowserSessionState): BrowserSessionSt
 }
 
 export interface BrowserHostBridge {
-  open(sessionId: string, mode: BrowserMode, url: string): Promise<BrowserSessionState>;
-  observe(sessionId: string, mode: BrowserMode): Promise<BrowserSessionState>;
+  open(
+    sessionId: string,
+    mode: BrowserMode,
+    url: string,
+    options?: { waitFor?: BrowserWaitCondition; waitMs?: number },
+  ): Promise<BrowserSessionState>;
+  observe(
+    sessionId: string,
+    mode: BrowserMode,
+    options?: {
+      includeScreenshot?: boolean;
+      frameId?: string;
+      query?: string;
+      roles?: string[];
+      interactiveOnly?: boolean;
+      maxElements?: number;
+    },
+  ): Promise<BrowserSessionState>;
   read(sessionId: string, mode: BrowserMode, options?: {
     snapshotId?: string; offset?: number; maxChars?: number; query?: string; matchOffset?: number;
-    includeValues?: boolean;
+    includeValues?: boolean; frameId?: string; waitUntilStable?: boolean; tableIndex?: number;
+    waitFor?: BrowserWaitCondition; paginate?: boolean; maxPages?: number;
+    format?: 'full' | 'tables_only' | 'compact';
   }): Promise<BrowserPageContent>;
+  screenshot?(
+    sessionId: string,
+    mode: BrowserMode,
+    options?: { fullPage?: boolean; label?: string },
+  ): Promise<BrowserScreenshotResult>;
   scrollTo(sessionId: string, mode: BrowserMode, options: { snapshotId: string; offset: number }): Promise<BrowserSessionState>;
   act(sessionId: string, mode: BrowserMode, action: BrowserAction, signal?: AbortSignal): Promise<BrowserSessionState>;
   setVisibility(sessionId: string, mode: BrowserMode, visible: boolean): Promise<BrowserSessionState>;

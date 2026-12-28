@@ -7,8 +7,8 @@ import type {
 } from '../src/shared/contract.ts';
 import { ApiError, staleObservation } from '../src/shared/errors.ts';
 import {
-  captureScreenshot, collectPageSnapshot, collectTargets, detectChallenge, dispatchBrowserAction, markDispatch,
-  pageContainsText, pageContentFromSnapshot, scrollSnapshotIntoView, urlChallenge,
+  captureScreenshot, collectPageSnapshot, collectPaginatedTables, collectTargets, detectChallenge, dispatchBrowserAction,
+  markDispatch, pageContentFromSnapshot, pageMatchesWaitCondition, scrollSnapshotIntoView, urlChallenge, waitForPageStable,
 } from './browser-cdp.ts';
 import type { BrowserDispatchReceipt, BrowserTarget, CollectedPageSnapshot, SendCommand } from './browser-cdp.ts';
 import {
@@ -34,6 +34,9 @@ type BrowserEntry = {
   handoffPending: boolean;
   lastActiveAt: number;
   idleTimer?: ReturnType<typeof setTimeout>;
+  /** 隐藏窗口打开或动作后的短暂免节流宽限期截止时间戳，保证异步表格与虚拟列表完成渲染。 */
+  unthrottledUntil?: number;
+  throttleTimer?: ReturnType<typeof setTimeout>;
 };
 
 const blockedWindowMessage = '新窗口已拦截，请改用当前窗口链接，或复制目标地址后调用 browser_open。';
@@ -173,7 +176,8 @@ export function createBrowserHost(options: {
     if (entry.window.isDestroyed()) return;
     const contents = entry.window.webContents;
     if (contents.isDestroyed()) return;
-    const throttle = shouldThrottleHiddenWindow({
+    const inGraceWindow = typeof entry.unthrottledUntil === 'number' && Date.now() < entry.unthrottledUntil;
+    const throttle = !inGraceWindow && shouldThrottleHiddenWindow({
       destroyed: false,
       visible: entry.window.isVisible(),
       interaction: entry.interaction,
@@ -184,6 +188,20 @@ export function createBrowserHost(options: {
       // 隐藏空闲窗口释放主进程截图缓存，下次主动 observe 时重新采集。
       entry.observation = { ...entry.observation, screenshotDataUrl: '' };
     }
+  }
+
+  function extendUnthrottledGrace(entry: BrowserEntry, durationMs = 3_000) {
+    if (entry.throttleTimer !== undefined) {
+      clearTimeout(entry.throttleTimer);
+      entry.throttleTimer = undefined;
+    }
+    entry.unthrottledUntil = Math.max(entry.unthrottledUntil ?? 0, Date.now() + durationMs);
+    syncBackgroundThrottling(entry);
+    entry.throttleTimer = setTimeout(() => {
+      entry.throttleTimer = undefined;
+      syncBackgroundThrottling(entry);
+    }, durationMs + 50);
+    entry.throttleTimer.unref?.();
   }
 
   function processMemoryByPid(): Map<number, number> {
@@ -236,6 +254,10 @@ export function createBrowserHost(options: {
 
   function destroy(entry: BrowserEntry, notify = true) {
     cancelIdleReclaim(entry);
+    if (entry.throttleTimer !== undefined) {
+      clearTimeout(entry.throttleTimer);
+      entry.throttleTimer = undefined;
+    }
     const contexts = windows.get(entry.id);
     if (contexts?.get(entry.mode) !== entry) return;
     contexts.delete(entry.mode);
@@ -367,16 +389,16 @@ export function createBrowserHost(options: {
     if (revision === entry.revision) entry.reason = reason;
   }
 
-  async function screenshot(entry: BrowserEntry, send: SendCommand) {
+  async function screenshot(entry: BrowserEntry, send: SendCommand, options: { fullPage?: boolean } = {}) {
     const { window } = entry;
-    if (window.isVisible() || !['win32', 'darwin'].includes(process.platform)) return captureScreenshot(send);
+    if (window.isVisible() || !['win32', 'darwin'].includes(process.platform)) return captureScreenshot(send, options);
     // Chromium 在 Windows 隐藏窗口上可能没有用于 CDP 截图的绘制表面。
     window.setOpacity(0);
     window.setSkipTaskbar(true);
     window.setIgnoreMouseEvents(true);
     try {
       window.showInactive();
-      return await captureScreenshot(send);
+      return await captureScreenshot(send, options);
     } finally {
       if (!window.isDestroyed()) {
         window.hide();
@@ -387,7 +409,17 @@ export function createBrowserHost(options: {
     }
   }
 
-  async function collectFreshObservation(entry: BrowserEntry) {
+  async function collectFreshObservation(
+    entry: BrowserEntry,
+    options: {
+      includeScreenshot?: boolean;
+      frameId?: string;
+      query?: string;
+      roles?: string[];
+      interactiveOnly?: boolean;
+      maxElements?: number;
+    } = {},
+  ) {
     invalidate(entry);
     entry.error = null;
     const revision = entry.revision;
@@ -395,11 +427,28 @@ export function createBrowserHost(options: {
     await challenge(entry, send);
     if (entry.reason) return false;
     const observationId = randomUUID();
-    const [targets, screenshotDataUrl] = await Promise.all([collectTargets(send, observationId), screenshot(entry, send)]);
+    const wantScreenshot = options.includeScreenshot === true;
+    const [rawTargets, screenshotDataUrl] = await Promise.all([
+      collectTargets(send, observationId, options.frameId ? { frameId: options.frameId } : undefined),
+      wantScreenshot ? screenshot(entry, send) : Promise.resolve(''),
+    ]);
     if (entry.revision !== revision) throw staleObservation();
     const lateBlocked = takeBlockedWindow(entry);
     if (lateBlocked) throw lateBlocked;
-    entry.observation = { id: observationId, targets, screenshotDataUrl };
+    const interactiveOnly = options.interactiveOnly !== false;
+    const queryLower = options.query?.trim().toLowerCase();
+    const roleSet = options.roles?.length ? new Set(options.roles) : undefined;
+    const maxElements = Math.min(150, Math.max(1, options.maxElements ?? 80));
+    const filteredTargets = new Map<string, BrowserTarget>();
+    for (const [id, target] of rawTargets) {
+      if (filteredTargets.size >= maxElements) break;
+      const el = target.element;
+      if (interactiveOnly && ['row', 'gridcell', 'columnheader'].includes(el.role)) continue;
+      if (roleSet && !roleSet.has(el.role)) continue;
+      if (queryLower && !el.name.toLowerCase().includes(queryLower) && !el.role.toLowerCase().includes(queryLower)) continue;
+      filteredTargets.set(id, target);
+    }
+    entry.observation = { id: observationId, targets: filteredTargets, screenshotDataUrl };
     return true;
   }
 
@@ -408,7 +457,7 @@ export function createBrowserHost(options: {
     condition: BrowserWaitCondition,
     initialUrl: string,
   ): Promise<{ matched: boolean; elapsedMs: number }> {
-    const timeoutMs = Math.min(5_000, Math.max(100, condition.timeoutMs ?? 2_000));
+    const timeoutMs = Math.min(15_000, Math.max(100, condition.timeoutMs ?? 3_000));
     const startedAt = Date.now();
     const deadline = startedAt + timeoutMs;
     for (;;) {
@@ -427,12 +476,24 @@ export function createBrowserHost(options: {
       }
       const urlChangedOk = !condition.urlChanged || (Boolean(currentUrl) && currentUrl !== initialUrl);
       const urlContainsOk = !condition.urlContains || currentUrl.includes(condition.urlContains);
-      let textOk = !condition.text;
-      if (urlChangedOk && urlContainsOk && condition.text) {
-        textOk = await pageContainsText(command(entry), condition.text).catch(() => false);
+      let domOk = !condition.text && !condition.textGone && !condition.selector;
+      if (urlChangedOk && urlContainsOk && (condition.text || condition.textGone || condition.selector)) {
+        const res = await pageMatchesWaitCondition(command(entry), condition).catch(() => ({
+          textOk: false, textGoneOk: false, selectorOk: false, loading: false,
+        }));
+        domOk = res.textOk && res.textGoneOk && res.selectorOk;
       }
-      if (urlChangedOk && urlContainsOk && textOk) {
-        return { matched: true, elapsedMs: Date.now() - startedAt };
+      if (urlChangedOk && urlContainsOk && domOk) {
+        if (condition.stableMs && condition.stableMs > 0) {
+          const remainingStable = Math.max(50, deadline - Date.now());
+          const stable = await waitForPageStable(command(entry), {
+            timeoutMs: remainingStable,
+            stableMs: condition.stableMs,
+          }).catch(() => ({ settled: true }));
+          if (stable.settled) return { matched: true, elapsedMs: Date.now() - startedAt };
+        } else {
+          return { matched: true, elapsedMs: Date.now() - startedAt };
+        }
       }
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
@@ -443,7 +504,7 @@ export function createBrowserHost(options: {
   }
 
   const bridge: BrowserHostBridge & { close(): Promise<void> } = {
-    async open(id, mode, url) {
+    async open(id, mode, url, openOptions) {
       if (!isHttpUrl(url)) throw new ApiError(40001, '工作浏览器仅允许 HTTP 或 HTTPS 地址');
       if (mode === 'work' && clearing) await clearing;
       switchMode(id, mode);
@@ -455,10 +516,19 @@ export function createBrowserHost(options: {
         entry.error = null;
         entry.reason = null;
         entry.lastAction = undefined;
+        extendUnthrottledGrace(entry, 3_000);
         const contents = entry.window.webContents;
         const timeout = setTimeout(() => { if (!contents.isDestroyed()) contents.stop(); }, 15_000);
         try {
           await contents.loadURL(new URL(url).href);
+          if (openOptions?.waitFor) {
+            await waitForCondition(entry, openOptions.waitFor, '');
+          } else {
+            const waitMs = openOptions?.waitMs ?? 2_000;
+            if (waitMs > 0) {
+              await waitForPageStable(command(entry), { timeoutMs: waitMs }).catch(() => {});
+            }
+          }
           await challenge(entry, command(entry));
         } catch {
           if (!entry.window.isDestroyed()) entry.error = '无法打开工作浏览器页面，请检查地址或网络';
@@ -468,7 +538,7 @@ export function createBrowserHost(options: {
         return state(id, mode, entry);
       });
     },
-    async observe(id, mode) {
+    async observe(id, mode, observeOptions) {
       if (mode === 'work' && clearing) await clearing;
       switchMode(id, mode);
       const entry = windows.get(id)?.get(mode);
@@ -477,7 +547,7 @@ export function createBrowserHost(options: {
         const blocked = takeBlockedWindow(entry);
         if (blocked) throw blocked;
         try {
-          await collectFreshObservation(entry);
+          await collectFreshObservation(entry, observeOptions);
           return state(id, mode, entry);
         } catch (error) {
           emit(entry);
@@ -509,17 +579,65 @@ export function createBrowserHost(options: {
         }
         const revision = entry.revision;
         const send = command(entry);
+        if (options?.waitFor) {
+          await waitForCondition(entry, options.waitFor, '');
+        } else if (options?.waitUntilStable !== false && !options?.snapshotId) {
+          await waitForPageStable(send, { timeoutMs: options?.waitUntilStable ? 3_000 : 1_200 }).catch(() => {});
+        }
         await challenge(entry, send);
         if (entry.reason) throw new ApiError(40302, entry.reason);
-        const snapshot = await collectPageSnapshot(send, {
-          url, title: entry.window.webContents.getTitle().slice(0, 1024),
-        }, { includeValues: options?.includeValues === true });
+        const pageMeta = { url, title: entry.window.webContents.getTitle().slice(0, 1024) };
+        const snapshot = options?.paginate
+          ? await collectPaginatedTables(send, pageMeta, {
+              maxPages: options.maxPages,
+              tableIndex: options.tableIndex,
+              includeValues: options.includeValues === true,
+              frameId: options.frameId,
+            })
+          : await collectPageSnapshot(send, pageMeta, {
+              includeValues: options?.includeValues === true,
+              frameId: options?.frameId,
+            });
         if (entry.revision !== revision) throw new ApiError(40901, '页面已变化，请从 offset 0 重新读取');
         const lateBlocked = takeBlockedWindow(entry);
         if (lateBlocked) throw lateBlocked;
         const snapshotId = randomUUID();
         entry.readSnapshot = { id: snapshotId, createdAt: Date.now(), value: snapshot };
         return pageContentFromSnapshot(snapshot, options, snapshotId);
+      });
+    },
+    async screenshot(id, mode, options) {
+      const entry = windows.get(id)?.get(mode);
+      const url = entry ? pageUrl(entry) : '';
+      if (!entry || !url) throw new ApiError(40001, '请先打开工作浏览器网页');
+      return operate(entry, async () => {
+        const blocked = takeBlockedWindow(entry);
+        if (blocked) throw blocked;
+        const send = command(entry);
+        await challenge(entry, send);
+        if (entry.reason) throw new ApiError(40302, entry.reason);
+        const fullPage = options?.fullPage === true;
+        const dataUrl = await screenshot(entry, send, { fullPage });
+        if (entry.observation) {
+          entry.observation = { ...entry.observation, screenshotDataUrl: dataUrl };
+        }
+        const metrics = await send<{ cssVisualViewport?: { clientWidth?: number; clientHeight?: number }; cssContentSize?: { width?: number; height?: number } }>('Page.getLayoutMetrics').catch(() => undefined);
+        const width = fullPage ? (metrics?.cssContentSize?.width ?? metrics?.cssVisualViewport?.clientWidth ?? null) : (metrics?.cssVisualViewport?.clientWidth ?? null);
+        const height = fullPage ? (metrics?.cssContentSize?.height ?? metrics?.cssVisualViewport?.clientHeight ?? null) : (metrics?.cssVisualViewport?.clientHeight ?? null);
+        const base64Len = dataUrl.includes(',') ? dataUrl.slice(dataUrl.indexOf(',') + 1).length : dataUrl.length;
+        const bytes = Math.floor(base64Len * 0.75);
+        emit(entry);
+        return {
+          url,
+          title: entry.window.webContents.getTitle().slice(0, 1024),
+          fullPage,
+          width: typeof width === 'number' ? Math.round(width) : null,
+          height: typeof height === 'number' ? Math.round(height) : null,
+          mimeType: 'image/jpeg' as const,
+          bytes,
+          capturedAt: new Date().toISOString(),
+          targetVerified: true,
+        };
       });
     },
     async scrollTo(id, mode, options) {
@@ -611,22 +729,32 @@ export function createBrowserHost(options: {
           at: new Date().toISOString(),
         };
         if (receipt.state !== 'not_dispatched') {
+          extendUnthrottledGrace(entry, 2_500);
           await new Promise<void>(resolve => setImmediate(resolve));
           // 点击打开的新窗口被拦截：动作已经发出，只附带提示，不回滚成失败。
           if (takeBlockedWindow(entry)) entry.error = blockedWindowMessage;
         }
         if (receipt.state === 'dispatched' && !entry.error && !entry.reason) {
+          let waitMatched: boolean | undefined;
           if (action.data.waitFor) {
             const waitResult = await waitForCondition(entry, action.data.waitFor, initialUrl);
+            waitMatched = waitResult.matched;
             entry.lastAction = {
               ...entry.lastAction,
               waitMatched: waitResult.matched,
               waitElapsedMs: waitResult.elapsedMs,
             };
           }
+          const finalUrl = pageUrl(entry);
+          const urlChanged = Boolean(finalUrl && initialUrl && finalUrl !== initialUrl);
+          entry.lastAction = {
+            ...entry.lastAction,
+            urlChanged,
+            navigationVerified: urlChanged || waitMatched === true,
+          };
           if (action.data.observeAfter === true && !entry.error && !entry.reason) {
             try {
-              await collectFreshObservation(entry);
+              await collectFreshObservation(entry, { includeScreenshot: false });
             } catch (error) {
               if (error instanceof ApiError && error.message === blockedWindowMessage) {
                 entry.error = blockedWindowMessage;
