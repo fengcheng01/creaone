@@ -340,7 +340,26 @@ test('Codex 通过本地 JSONL 续接线程、流式输出并回复审批', { ti
       approve: input => { assert.equal(input.callId, 'command-1'); return true; },
     });
     assert.equal(usage.length, 2);
-    assert.deepEqual(usage.at(-1), { inputTokens: 1500, outputTokens: 120, cachedInputTokens: 20, contextTokens: 1000, contextWindow: 250000 });
+    assert.deepEqual(usage.at(-1), {
+      inputTokens: 1500,
+      outputTokens: 120,
+      cachedInputTokens: 20,
+      cacheReported: true,
+      contextTokens: 1000,
+      contextWindow: 250000,
+      requestUsage: {
+        requestId: 'codex:turn-2:2',
+        source: 'codex',
+        inputTokens: 900,
+        outputTokens: 100,
+        cacheReadInputTokens: 10,
+        uncachedInputTokens: 890,
+        cacheReported: true,
+        contextTokens: 1000,
+        contextWindow: 250000,
+        final: true,
+      },
+    });
     assert.deepEqual(events, [['text_delta', { delta: '答复' }]]);
     assert.deepEqual(evidence, { externalSessionId: 'saved', nativeTurnId: 'turn-2' });
     assert.deepEqual(sourceEvidence, [{ externalSessionId: 'saved', nativeTurnId: 'turn-2' }]);

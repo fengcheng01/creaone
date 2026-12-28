@@ -411,6 +411,40 @@ export type LoadedSkill = Omit<Skill, 'enabled' | 'always'>;
 const sessionNumericStatKeys = ['rounds', 'steps', 'inputTokens', 'outputTokens', 'cachedInputTokens', 'totalTokens',
   'lastContextTokens', 'contextWindow', 'contextInputLimit', 'tokensPerSec', 'cacheHitRate'] as const;
 
+const cacheCoverageValues = new Set(['unknown', 'complete', 'partial']);
+const cacheSourceValues = new Set(['provider', 'relay', 'claude-code', 'codex', 'acp', 'pi', 'mixed']);
+
+/** 校验并还原持久化保存的缓存明细，避免旧数据或损坏字段污染遥测统计。 */
+function normalizeSavedCacheBreakdown(raw: unknown): SessionStats['cache'] | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const item = raw as Record<string, unknown>;
+  if (typeof item.coverage !== 'string' || !cacheCoverageValues.has(item.coverage)) return undefined;
+  const intOrZero = (value: unknown) =>
+    typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : 0;
+  const hitRate = item.hitRate === null
+    ? null
+    : typeof item.hitRate === 'number' && Number.isFinite(item.hitRate)
+      ? Math.max(0, Math.min(100, Math.round(item.hitRate)))
+      : null;
+  const breakdown: NonNullable<SessionStats['cache']> = {
+    coverage: item.coverage as NonNullable<SessionStats['cache']>['coverage'],
+    totalInputTokens: intOrZero(item.totalInputTokens),
+    reportedInputTokens: intOrZero(item.reportedInputTokens),
+    unreportedInputTokens: intOrZero(item.unreportedInputTokens),
+    cacheReadTokens: intOrZero(item.cacheReadTokens),
+    cacheCreationTokens: intOrZero(item.cacheCreationTokens),
+    uncachedInputTokens: intOrZero(item.uncachedInputTokens),
+    hitRate,
+    reportedRequests: intOrZero(item.reportedRequests),
+    unreportedRequests: intOrZero(item.unreportedRequests),
+  };
+  if (typeof item.cacheCreationReported === 'boolean') breakdown.cacheCreationReported = item.cacheCreationReported;
+  if (typeof item.source === 'string' && cacheSourceValues.has(item.source)) {
+    breakdown.source = item.source as NonNullable<SessionStats['cache']>['source'];
+  }
+  return breakdown;
+}
+
 function sessionValue({ statsJson, activeModelSource, preferWorkBrowser, pinned, pinnedAt, agentKeepAlive, botEnabled, ...row }: SessionRow): Session {
   const stats: SessionStats = {
     rounds: 0, steps: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, totalTokens: 0,
@@ -421,11 +455,16 @@ function sessionValue({ statsJson, activeModelSource, preferWorkBrowser, pinned,
     const value = saved?.[key];
     if (typeof value === 'number' && Number.isFinite(value)) stats[key] = value;
   }
+  if (typeof saved?.cacheCreationInputTokens === 'number' && Number.isFinite(saved.cacheCreationInputTokens) && saved.cacheCreationInputTokens >= 0) {
+    stats.cacheCreationInputTokens = saved.cacheCreationInputTokens;
+  }
   // 保留合法的上下文窗口来源，实时同步到会话遥测。
   if (isContextWindowSource(saved?.contextWindowSource)) stats.contextWindowSource = saved.contextWindowSource;
   for (const key of ['contextEstimated', 'rateEstimated', 'usageEstimated', 'cacheReported'] as const) {
     if (typeof saved?.[key] === 'boolean') stats[key] = saved[key];
   }
+  const savedCache = normalizeSavedCacheBreakdown(saved?.cache);
+  if (savedCache) stats.cache = savedCache;
   if (typeof saved?.windowModelId === 'string') stats.windowModelId = saved.windowModelId;
   if (saved?.otherContexts && typeof saved.otherContexts === 'object') stats.otherContexts = saved.otherContexts;
   if (saved?.throughput && typeof saved.throughput === 'object') stats.throughput = saved.throughput;

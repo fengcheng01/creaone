@@ -510,6 +510,20 @@ export async function verifySmoke() {
       rounds: 1, steps: 3, inputTokens: 3840, outputTokens: 72, cachedInputTokens: 2880, totalTokens: 3912,
       lastContextTokens: 1304, contextWindow: 96000, contextInputLimit: 96000,
       contextWindowSource: 'discovered', tokensPerSec: undefined, cacheHitRate: 75,
+      cacheReported: true,
+      cache: {
+        coverage: 'complete',
+        totalInputTokens: 3840,
+        reportedInputTokens: 3840,
+        unreportedInputTokens: 0,
+        cacheReadTokens: 2880,
+        cacheCreationTokens: 0,
+        uncachedInputTokens: 960,
+        hitRate: 75,
+        reportedRequests: 3,
+        unreportedRequests: 0,
+        source: 'provider',
+      },
     });
     assert.deepEqual((await api('/sessions?workspaceId=' + workspace.id))[0].stats, stats);
     stage = '校验落盘、检索与快照回滚';

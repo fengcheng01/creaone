@@ -73,6 +73,7 @@ import { readSessionHistory, sessionHistoryDescription, sessionHistorySchema } f
 import {
   collectStepStats, throughputStats, turnAverageStats, TurnDiagnosticsMeter, TurnPerformanceMeter, validTokens, type ToolTiming,
 } from './telemetry.ts';
+import { normalizeAiSdkStepUsage } from './usage-normalize.ts';
 import { classifyTaskProfile, type TaskProfile } from './execution-policy.ts';
 import { cacheableStaticFileReadTools, TurnProgressGuard, TurnReadCache } from './progress-guard.ts';
 import { removePathWhenReleased } from '../platform/process.ts';
@@ -653,8 +654,11 @@ export class AgentLoop {
       const workerReasoning = reasoningProviderOptions(selection, request.reasoning);
       const workerProviderOptions = mergeProviderOptions(workerOffice, workerReasoning);
       let releaseModelSlot = () => {};
-      const workerUsage: Required<Pick<HarnessUsage, 'inputTokens' | 'outputTokens' | 'cachedInputTokens'>> = {
-        inputTokens: 0, outputTokens: 0, cachedInputTokens: 0,
+      const workerUsage: Required<Pick<HarnessUsage, 'inputTokens' | 'outputTokens'>> & {
+        cachedInputTokens?: number;
+        cacheReported: boolean;
+      } = {
+        inputTokens: 0, outputTokens: 0, cacheReported: false,
       };
       try {
         executionSignal.throwIfAborted();
@@ -667,14 +671,27 @@ export class AgentLoop {
             this.usage?.before(request, 'worker');
             return {};
           },
-          onStepFinish: ({ usage }) => {
+          onStepFinish: ({ usage, providerMetadata }) => {
             this.usage?.record(request, 'worker', usage);
-            // 每一步的用量累计后经 Worker 回调上报，与外部 Worker 同口径：任务卡片的 Token 统计和落库记录都取自这里。
-            for (const key of ['inputTokens', 'outputTokens', 'cachedInputTokens'] as const) {
+            // 每一步的用量累计后经 Worker 回调上报，与外部 Worker 同口径：仅在真实上报缓存字段时写入 cachedInputTokens。
+            for (const key of ['inputTokens', 'outputTokens'] as const) {
               const value = usage[key];
               if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) workerUsage[key] += value;
             }
-            callbacks.usage?.({ ...workerUsage });
+            const normalized = normalizeAiSdkStepUsage(
+              usage as Parameters<typeof normalizeAiSdkStepUsage>[0],
+              undefined,
+              providerMetadata as Record<string, Record<string, unknown> | undefined> | undefined,
+            );
+            if (normalized.cacheReported) {
+              workerUsage.cacheReported = true;
+              workerUsage.cachedInputTokens = (workerUsage.cachedInputTokens ?? 0) + (normalized.cacheReadInputTokens ?? 0);
+            }
+            callbacks.usage?.({
+              inputTokens: workerUsage.inputTokens,
+              outputTokens: workerUsage.outputTokens,
+              ...(workerUsage.cacheReported ? { cachedInputTokens: workerUsage.cachedInputTokens ?? 0, cacheReported: true } : {}),
+            });
             if (turn.releaseModelSlot === releaseModelSlot) turn.releaseModelSlot = undefined;
             releaseModelSlot();
           },
@@ -1370,7 +1387,8 @@ export class AgentLoop {
             }
             const finishedStats = applyTurnThroughput(pendingToolCalls > 0 ? 'tool' : 'waiting');
             stats = await collectStepStats(stats, result, generatedCharacters, generationMs, finishedStats.throughput,
-              stepTokens => diagnostics.recordStepTokens(stepTokens));
+              stepTokens => diagnostics.recordStepTokens(stepTokens),
+              { ...(modelRequestId ? { requestId: modelRequestId } : {}), source: 'provider' });
             const finish = await result.finishReason;
             if (this.gate.hasPendingTurn(sessionId, turnId)) throw new ApiError(50001, '仍有未处理的工具审批');
             if (finish === 'error' || finish === 'content-filter') throw new ApiError(50001, '模型未能返回可用响应');

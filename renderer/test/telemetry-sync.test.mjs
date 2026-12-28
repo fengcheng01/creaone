@@ -75,3 +75,186 @@ test("未安装、未配置且没有已保存供应商时不展示 Magpie 入口
   assert.equal(isMagpieModelProvider({ id: "custom", baseUrl: "http://localhost:3425/v1" }), true);
   assert.equal(isMagpieModelProvider({ id: "custom", baseUrl: "https://example.com" }), false);
 });
+
+test("底栏缓存展示严格区分命中、真实 0%、部分上报、统计中与未上报，并保留历史数据", async () => {
+  const { describeCacheTelemetry } = await import("../src/utils/telemetry.ts");
+  const base = {
+    rounds: 1,
+    steps: 1,
+    inputTokens: 1000,
+    outputTokens: 50,
+    cachedInputTokens: 0,
+    totalTokens: 1050,
+    lastContextTokens: 1050,
+    contextWindow: 128_000,
+    tokensPerSec: 0,
+    cacheHitRate: 0
+  };
+
+  // 1. 已确认命中 86%
+  const hit = describeCacheTelemetry({
+    stats: {
+      ...base,
+      cachedInputTokens: 860,
+      cacheCreationInputTokens: 40,
+      cacheReported: true,
+      cacheHitRate: 86,
+      cache: {
+        coverage: "complete",
+        totalInputTokens: 1000,
+        reportedInputTokens: 1000,
+        unreportedInputTokens: 0,
+        cacheReadTokens: 860,
+        cacheCreationTokens: 40,
+        uncachedInputTokens: 100,
+        cacheCreationReported: true,
+        hitRate: 86,
+        reportedRequests: 2,
+        unreportedRequests: 0,
+        source: "relay"
+      }
+    },
+    isStreaming: false,
+    harness: "claude-code"
+  });
+  assert.equal(hit.state, "hit");
+  assert.equal(hit.compactLabel, "缓存命中 86%");
+  assert.equal(hit.highlightHit, true);
+  assert.match(hit.tooltip, /缓存读取 860 \(86%\)/);
+  assert.match(hit.tooltip, /缓存创建 40/);
+  assert.match(hit.tooltip, /CreaOne 本机模型 Relay/);
+  assert.match(hit.tooltip, /不等同于.*实际计费 Token/);
+
+  // 2. 内置 Agent 明确上报 0%：必须显示“缓存命中 0%”而非“未上报”
+  const zero = describeCacheTelemetry({
+    stats: {
+      ...base,
+      cachedInputTokens: 0,
+      cacheReported: true,
+      cacheHitRate: 0,
+      cache: {
+        coverage: "complete",
+        totalInputTokens: 1000,
+        reportedInputTokens: 1000,
+        unreportedInputTokens: 0,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
+        uncachedInputTokens: 1000,
+        hitRate: 0,
+        reportedRequests: 1,
+        unreportedRequests: 0,
+        source: "provider"
+      }
+    },
+    isStreaming: false,
+    harness: "creaone-native"
+  });
+  assert.equal(zero.state, "zero");
+  assert.equal(zero.compactLabel, "缓存命中 0%");
+  assert.equal(zero.highlightHit, false);
+
+  // 3. 首次执行流式中尚未收到数据：显示“缓存统计中”
+  const pending = describeCacheTelemetry({
+    stats: {
+      ...base,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      lastContextTokens: 0
+    },
+    isStreaming: true,
+    harness: "claude-code"
+  });
+  assert.equal(pending.state, "pending");
+  assert.equal(pending.compactLabel, "缓存统计中");
+  assert.match(pending.tooltip, /当前轮：统计中/);
+
+  // 4. 厂商或引擎未提供缓存字段：显示“缓存未上报”
+  const unreported = describeCacheTelemetry({
+    stats: {
+      ...base,
+      cacheReported: false,
+      cache: {
+        coverage: "unknown",
+        totalInputTokens: 1000,
+        reportedInputTokens: 0,
+        unreportedInputTokens: 1000,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
+        uncachedInputTokens: 1000,
+        hitRate: null,
+        reportedRequests: 0,
+        unreportedRequests: 1,
+        source: "acp"
+      }
+    },
+    isStreaming: false,
+    harness: "acp-demo"
+  });
+  assert.equal(unreported.state, "unreported");
+  assert.equal(unreported.compactLabel, "缓存未上报");
+
+  // 5. 部分上报：展示已知命中率并注明部分上报
+  const partial = describeCacheTelemetry({
+    stats: {
+      ...base,
+      inputTokens: 1500,
+      cachedInputTokens: 800,
+      cacheReported: true,
+      cacheHitRate: 80,
+      cache: {
+        coverage: "partial",
+        totalInputTokens: 1500,
+        reportedInputTokens: 1000,
+        unreportedInputTokens: 500,
+        cacheReadTokens: 800,
+        cacheCreationTokens: 0,
+        uncachedInputTokens: 700,
+        hitRate: 80,
+        reportedRequests: 1,
+        unreportedRequests: 1,
+        source: "codex"
+      }
+    },
+    isStreaming: true,
+    harness: "codex"
+  });
+  assert.equal(partial.state, "partial");
+  assert.equal(partial.compactLabel, "缓存命中 80%（部分上报）");
+  assert.equal(partial.highlightHit, true);
+  assert.match(partial.tooltip, /未知部分未按未命中计入/);
+  assert.match(partial.tooltip, /Codex 原生事件/);
+
+  // 6. P1-2：仅上报缓存创建 100 Token（无读取字段）时必须显示“缓存未上报”，绝不伪造 0%
+  const creationOnly = describeCacheTelemetry({
+    stats: {
+      ...base,
+      cachedInputTokens: 0,
+      cacheCreationInputTokens: 100,
+      cacheReported: false,
+      cacheHitRate: 0,
+      cache: {
+        coverage: "unknown",
+        totalInputTokens: 1000,
+        reportedInputTokens: 0,
+        unreportedInputTokens: 1000,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 100,
+        uncachedInputTokens: 900,
+        cacheCreationReported: true,
+        hitRate: null,
+        reportedRequests: 0,
+        unreportedRequests: 1,
+        source: "claude-code"
+      }
+    },
+    isStreaming: false,
+    harness: "claude-code"
+  });
+  assert.equal(creationOnly.state, "unreported");
+  assert.equal(creationOnly.compactLabel, "缓存未上报");
+  assert.equal(creationOnly.highlightHit, false);
+  assert.match(creationOnly.tooltip, /缓存读取 未上报/);
+  assert.match(creationOnly.tooltip, /缓存创建 100/);
+  assert.match(creationOnly.tooltip, /未上报缓存读取（仅上报缓存创建，命中率未知）/);
+});

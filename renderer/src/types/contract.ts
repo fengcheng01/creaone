@@ -74,6 +74,7 @@ export type {
   SceneType, Session, SessionHandoffAttachment, SessionHandoffCard, SessionHandoffCodeReference,
   SessionHandoffExcerpt, SessionHandoffOption,
   SessionHandoffSelection, SessionStats, SessionThroughputStats, ModelThroughputStats, TurnAverageStats,
+  CacheMetricsSource, CacheUsageBreakdown, UsageCacheCoverage, TurnTelemetryTokens,
   ModelMetricSource, ModelMetricPhase, SetBrowserVisibilityInput, SetModelContextWindowInput,
   SseTurnMetricsPayload, SwitchSessionHarnessInput, SwitchSessionHarnessResult, TablePreviewPayload,
   TaskCompletedPayload, TaskDiscardedPayload, TaskDispatchedPayload, TaskHistory, TaskHistoryIssue, TaskHistoryRange, TaskHistoryStatus,

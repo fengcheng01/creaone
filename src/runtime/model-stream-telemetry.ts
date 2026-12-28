@@ -1,14 +1,11 @@
-import type { AgentModelProtocol } from '../shared/contract.ts';
-import { validTokens, type ModelMetricEvent } from './telemetry.ts';
+import type { AgentModelProtocol, CacheMetricsSource } from '../shared/contract.ts';
+import type { ModelMetricEvent } from './telemetry.ts';
+import { mergeNormalizedUsage, normalizeRawUsage, type NormalizedUsageSnapshot } from './usage-normalize.ts';
 
 type Emit = (event: ModelMetricEvent) => void;
 
 function object(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
-
-function numeric(value: unknown): number | undefined {
-  return validTokens(value) ? value : undefined;
 }
 
 function string(value: unknown): string {
@@ -48,32 +45,39 @@ function outputDelta(protocol: AgentModelProtocol, frame: Record<string, unknown
   return '';
 }
 
-type UsageObservation = { tokens: number; final: boolean };
+type UsageObservation = { snapshot: NormalizedUsageSnapshot; final: boolean; isAnthropicStart?: boolean };
+
+function hasAnyUsageSignal(snapshot: NormalizedUsageSnapshot): boolean {
+  return snapshot.outputTokens !== undefined ||
+    snapshot.inputTokens !== undefined ||
+    snapshot.cacheReported ||
+    snapshot.cacheCreationReported === true;
+}
 
 function usageObservation(protocol: AgentModelProtocol, frame: Record<string, unknown>): UsageObservation | undefined {
   if (protocol === 'anthropic-messages') {
     if (frame.type === 'message_delta') {
-      const tokens = numeric(object(frame.usage).output_tokens);
-      return tokens === undefined ? undefined : { tokens, final: true };
+      const snapshot = normalizeRawUsage(frame.usage, 'anthropic-messages');
+      return hasAnyUsageSignal(snapshot) ? { snapshot, final: true } : undefined;
     }
     if (frame.type === 'message_start') {
-      const tokens = numeric(object(object(frame.message).usage).output_tokens);
-      return tokens === undefined ? undefined : { tokens, final: false };
+      const snapshot = normalizeRawUsage(object(frame.message).usage, 'anthropic-messages');
+      return hasAnyUsageSignal(snapshot) ? { snapshot, final: false, isAnthropicStart: true } : undefined;
     }
-    const tokens = numeric(object(frame.usage).output_tokens);
-    return tokens === undefined ? undefined : { tokens, final: frame.type === 'message' || frame.type === undefined };
+    const snapshot = normalizeRawUsage(frame.usage, 'anthropic-messages');
+    return hasAnyUsageSignal(snapshot)
+      ? { snapshot, final: frame.type === 'message' || frame.type === undefined }
+      : undefined;
   }
   if (protocol === 'openai-chat-completions') {
-    const usage = object(frame.usage);
-    const tokens = numeric(usage.completion_tokens) ?? numeric(usage.output_tokens);
-    return tokens === undefined ? undefined : { tokens, final: true };
+    const snapshot = normalizeRawUsage(frame.usage, 'openai-chat-completions');
+    return hasAnyUsageSignal(snapshot) ? { snapshot, final: true } : undefined;
   }
   const response = object(frame.response);
-  const usage = object(response.usage ?? frame.usage);
-  const tokens = numeric(usage.output_tokens) ?? numeric(usage.completion_tokens);
-  return tokens === undefined
-    ? undefined
-    : { tokens, final: frame.type === 'response.completed' || frame.type === 'response.incomplete' };
+  const snapshot = normalizeRawUsage(response.usage ?? frame.usage, 'openai-responses');
+  return hasAnyUsageSignal(snapshot)
+    ? { snapshot, final: frame.type === 'response.completed' || frame.type === 'response.incomplete' }
+    : undefined;
 }
 
 /**
@@ -85,16 +89,19 @@ export class ModelStreamTelemetry {
   private readonly requestId: string;
   private readonly protocol: AgentModelProtocol;
   private readonly emit: Emit;
+  private readonly source: CacheMetricsSource;
   private buffer = '';
-  private finalUsage?: number;
+  private anthropicStartUsage?: NormalizedUsageSnapshot;
+  private finalUsage?: NormalizedUsageSnapshot;
   private sawSse = false;
   private finished = false;
   private failed = false;
 
-  constructor(requestId: string, protocol: AgentModelProtocol, emit: Emit) {
+  constructor(requestId: string, protocol: AgentModelProtocol, emit: Emit, source: CacheMetricsSource = 'relay') {
     this.requestId = requestId;
     this.protocol = protocol;
     this.emit = emit;
+    this.source = source;
   }
 
   private output(delta: string) {
@@ -107,9 +114,21 @@ export class ModelStreamTelemetry {
     const delta = outputDelta(this.protocol, payload);
     if (delta) this.output(delta);
     const usage = usageObservation(this.protocol, payload);
-    // message_start、response.created 等临时累计值可能只有 1 Token；只有协议明确
-    // 给出的最终值或完整非流式响应才能关闭估算并记为精确 usage。
-    if (usage && (usage.final || finalResponse)) this.finalUsage = usage.tokens;
+    if (!usage) return;
+    if (usage.isAnthropicStart && !finalResponse) {
+      // message_start 的输入与缓存字段在 message_delta 往往不会重发，先暂存待终态合并；
+      // 取消时不会把临时的 output_tokens 当成精确最终用量。
+      this.anthropicStartUsage = mergeNormalizedUsage(this.anthropicStartUsage, usage.snapshot, false);
+      return;
+    }
+    // 只有协议明确给出的最终值或完整非流式响应才能关闭估算并记为精确 usage。
+    if (usage.final || finalResponse) {
+      if (this.protocol === 'anthropic-messages' && this.anthropicStartUsage) {
+        this.finalUsage = mergeNormalizedUsage(this.anthropicStartUsage, usage.snapshot, true);
+      } else {
+        this.finalUsage = usage.snapshot;
+      }
+    }
   }
 
   private consume(frame: string, finalResponse = false) {
@@ -158,7 +177,21 @@ export class ModelStreamTelemetry {
       }
     }
     if (this.finalUsage !== undefined) {
-      this.emit({ type: 'usage', requestId: this.requestId, outputTokens: this.finalUsage });
+      const usage = this.finalUsage;
+      this.emit({
+        type: 'usage',
+        requestId: this.requestId,
+        source: this.source,
+        ...(usage.outputTokens !== undefined ? { outputTokens: usage.outputTokens } : {}),
+        ...(usage.inputTokens !== undefined ? { inputTokens: usage.inputTokens } : {}),
+        ...(usage.uncachedInputTokens !== undefined ? { uncachedInputTokens: usage.uncachedInputTokens } : {}),
+        ...(usage.cacheReadInputTokens !== undefined ? { cacheReadInputTokens: usage.cacheReadInputTokens } : {}),
+        ...(usage.cacheCreationInputTokens !== undefined ? { cacheCreationInputTokens: usage.cacheCreationInputTokens } : {}),
+        cacheReported: usage.cacheReported,
+        ...(usage.cacheCreationReported ? { cacheCreationReported: true } : {}),
+        ...(usage.contextTokens !== undefined ? { contextTokens: usage.contextTokens } : {}),
+        final: true,
+      });
     }
     this.emit({ type: 'finish', requestId: this.requestId, outcome: this.failed && outcome === 'complete' ? 'error' : outcome });
   }

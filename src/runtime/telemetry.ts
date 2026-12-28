@@ -3,10 +3,14 @@ export { estimateTokens } from '../../common/token-estimate.ts';
 import type { streamText } from 'ai';
 import type { HarnessUsage } from './harnesses/types.ts';
 import type {
-  ModelMetricPhase, ModelMetricSource, ModelThroughputStats, SessionStats, SessionThroughputStats,
-  TurnAverageStats, TurnTelemetrySummary,
+  CacheMetricsSource, CacheUsageBreakdown, ModelMetricPhase, ModelMetricSource, ModelThroughputStats,
+  SessionStats, SessionThroughputStats, TurnAverageStats, TurnTelemetrySummary,
 } from '../shared/contract.ts';
 import type { OfficeTaskIntent, TaskExecutionTier } from './execution-policy.ts';
+import {
+  buildCacheBreakdown, deriveLegacyCacheBreakdown, emptyCacheBreakdown, mergeCacheBreakdowns,
+  mergeRequestUsageRecord, nonNegativeInt, normalizeAiSdkStepUsage, type RequestUsageRecord,
+} from './usage-normalize.ts';
 
 type StepResult = Pick<ReturnType<typeof streamText>, 'usage' | 'totalUsage' | 'providerMetadata'>;
 type ModelRequestOutcome = 'complete' | 'cancelled' | 'error';
@@ -26,7 +30,22 @@ export function tokenRate(tokens: number, durationMs: number) {
 export type ModelMetricEvent =
   | { type: 'start'; requestId: string; source: ModelMetricSource; at?: number }
   | { type: 'output'; requestId: string; at?: number; delta?: string; tokens?: number }
-  | { type: 'usage'; requestId: string; at?: number; outputTokens: number }
+  | {
+      type: 'usage';
+      requestId: string;
+      at?: number;
+      source?: CacheMetricsSource;
+      outputTokens?: number;
+      inputTokens?: number;
+      uncachedInputTokens?: number;
+      cacheReadInputTokens?: number;
+      cacheCreationInputTokens?: number;
+      cacheReported?: boolean;
+      cacheCreationReported?: boolean;
+      contextTokens?: number;
+      contextWindow?: number;
+      final?: boolean;
+    }
   | { type: 'finish'; requestId: string; at?: number; outcome?: ModelRequestOutcome };
 
 export interface ModelRequestSnapshot extends ModelThroughputStats {
@@ -175,7 +194,7 @@ export class TurnPerformanceMeter {
         this.phase = 'decoding';
       }
     } else if (event.type === 'usage') {
-      meter.usage(event.outputTokens);
+      if (event.outputTokens !== undefined) meter.usage(event.outputTokens);
     } else {
       meter.finish(event.outcome ?? 'complete');
       if ([...this.requests.values()].every(request => request.snapshot(at).outcome !== undefined)) {
@@ -276,7 +295,11 @@ export class TurnDiagnosticsMeter {
   private toolFailures = 0;
   private retries = 0;
   private inputTokens = 0;
+  private uncachedInputTokens = 0;
   private cachedInputTokens = 0;
+  private cacheCreationInputTokens = 0;
+  private cacheCreationReported = false;
+  private cache = emptyCacheBreakdown();
   private outputTokens = 0;
   private reasoningTokens: number | null = null;
   private estimated = false;
@@ -411,13 +434,66 @@ export class TurnDiagnosticsMeter {
 
   recordStepTokens(tokens: {
     inputTokens: number;
+    uncachedInputTokens?: number;
     cachedInputTokens: number;
+    cacheCreationInputTokens?: number;
+    cacheReported?: boolean;
+    cacheCreationReported?: boolean;
+    cache?: CacheUsageBreakdown;
+    source?: CacheMetricsSource;
     outputTokens: number;
     reasoningTokens?: number;
     estimated?: boolean;
   }) {
-    if (validTokens(tokens.inputTokens)) this.inputTokens += tokens.inputTokens;
-    if (validTokens(tokens.cachedInputTokens)) this.cachedInputTokens += tokens.cachedInputTokens;
+    const input = validTokens(tokens.inputTokens) ? tokens.inputTokens : 0;
+    const cached = validTokens(tokens.cachedInputTokens) ? tokens.cachedInputTokens : 0;
+    const creation = tokens.cacheCreationInputTokens !== undefined && validTokens(tokens.cacheCreationInputTokens)
+      ? tokens.cacheCreationInputTokens
+      : 0;
+    const uncached = tokens.uncachedInputTokens !== undefined && validTokens(tokens.uncachedInputTokens)
+      ? tokens.uncachedInputTokens
+      : Math.max(0, input - cached - creation);
+    this.inputTokens += input;
+    this.uncachedInputTokens += uncached;
+    this.cachedInputTokens += cached;
+    this.cacheCreationInputTokens += creation;
+    if (tokens.cacheCreationReported) this.cacheCreationReported = true;
+    if (tokens.cache) {
+      this.cache = mergeCacheBreakdowns(this.cache, tokens.cache);
+      if (tokens.cache.cacheCreationReported) this.cacheCreationReported = true;
+    } else if (input > 0 || tokens.cacheReported || tokens.cacheCreationReported) {
+      const reported = tokens.cacheReported === true || cached > 0;
+      const stepCache: CacheUsageBreakdown = reported
+        ? {
+            coverage: 'complete',
+            totalInputTokens: input,
+            reportedInputTokens: input,
+            unreportedInputTokens: 0,
+            cacheReadTokens: cached,
+            cacheCreationTokens: creation,
+            uncachedInputTokens: uncached,
+            ...(tokens.cacheCreationReported ? { cacheCreationReported: true } : {}),
+            hitRate: input > 0 ? Math.min(100, Math.round((cached / input) * 100)) : null,
+            reportedRequests: 1,
+            unreportedRequests: 0,
+            ...(tokens.source ? { source: tokens.source } : {}),
+          }
+        : {
+            coverage: 'unknown',
+            totalInputTokens: input,
+            reportedInputTokens: 0,
+            unreportedInputTokens: input,
+            cacheReadTokens: 0,
+            cacheCreationTokens: tokens.cacheCreationReported ? creation : 0,
+            uncachedInputTokens: Math.max(0, input - (tokens.cacheCreationReported ? creation : 0)),
+            ...(tokens.cacheCreationReported ? { cacheCreationReported: true } : {}),
+            hitRate: null,
+            reportedRequests: 0,
+            unreportedRequests: 1,
+            ...(tokens.source ? { source: tokens.source } : {}),
+          };
+      this.cache = mergeCacheBreakdowns(this.cache, stepCache);
+    }
     if (validTokens(tokens.outputTokens)) this.outputTokens += tokens.outputTokens;
     if (tokens.reasoningTokens !== undefined && validTokens(tokens.reasoningTokens)) {
       this.reasoningTokens = (this.reasoningTokens ?? 0) + tokens.reasoningTokens;
@@ -465,6 +541,13 @@ export class TurnDiagnosticsMeter {
       modelDecodeMs: options.model?.decodeMs !== undefined ? Math.round(options.model.decodeMs) : null,
       tokens: {
         inputTokens: this.inputTokens,
+        ...(this.inputTokens > 0 || this.cache.reportedRequests > 0 || this.cache.unreportedRequests > 0 || this.cacheCreationReported
+          ? {
+              uncachedInputTokens: this.uncachedInputTokens,
+              ...(this.cacheCreationReported ? { cacheCreationInputTokens: this.cacheCreationInputTokens } : {}),
+              cache: this.cache,
+            }
+          : {}),
         cachedInputTokens: this.cachedInputTokens,
         outputTokens: this.outputTokens,
         reasoningTokens: this.reasoningTokens,
@@ -481,44 +564,96 @@ export async function collectStepStats(
   throughput?: SessionThroughputStats,
   onStepTokens?: (tokens: {
     inputTokens: number;
+    uncachedInputTokens?: number;
     cachedInputTokens: number;
+    cacheCreationInputTokens?: number;
+    cacheReported?: boolean;
+    cacheCreationReported?: boolean;
+    cache?: CacheUsageBreakdown;
+    source?: CacheMetricsSource;
     outputTokens: number;
     reasoningTokens?: number;
     estimated?: boolean;
   }) => void,
+  options?: { requestId?: string; source?: CacheMetricsSource },
 ): Promise<SessionStats> {
   const [usage, totalUsage, metadata] = await Promise.all([result.usage, result.totalUsage, result.providerMetadata]);
   const inputTokens = [usage.inputTokens, totalUsage.inputTokens].find(validTokens) ?? 0;
   const reportedOutput = [usage.outputTokens, totalUsage.outputTokens].find(validTokens);
   const outputTokens = reportedOutput ?? estimateOutputTokens(generatedCharacters);
-  const routerUsage = metadata?.openrouter?.usage as { prompt_tokens_details?: { cached_tokens?: unknown } } | undefined;
-  // 部分适配器会把缺失的缓存用量归零，继续检查厂商字段。
-  const cachedInputTokens = [
-    usage.cachedInputTokens, usage.inputTokenDetails?.cacheReadTokens,
-    metadata?.anthropic?.cacheReadInputTokens, metadata?.openai?.cachedPromptTokens,
-    metadata?.deepseek?.promptCacheHitTokens, routerUsage?.prompt_tokens_details?.cached_tokens,
-    totalUsage.cachedInputTokens, totalUsage.inputTokenDetails?.cacheReadTokens,
-  ].find((value): value is number => validTokens(value) && value > 0) ?? 0;
+  const normalized = normalizeAiSdkStepUsage(
+    usage as Parameters<typeof normalizeAiSdkStepUsage>[0],
+    totalUsage as Parameters<typeof normalizeAiSdkStepUsage>[1],
+    metadata as Record<string, Record<string, unknown> | undefined> | undefined,
+  );
+  const cachedInputTokens = normalized.cacheReported ? (normalized.cacheReadInputTokens ?? 0) : 0;
+  const cacheCreationTokens = normalized.cacheCreationReported ? (normalized.cacheCreationInputTokens ?? 0) : 0;
+  const uncachedInputTokens = normalized.uncachedInputTokens ?? Math.max(0, inputTokens - cachedInputTokens - cacheCreationTokens);
+  const stepSource = options?.source ?? 'provider';
+  const stepCache: CacheUsageBreakdown = inputTokens > 0 || normalized.cacheReported || normalized.cacheCreationReported
+    ? (normalized.cacheReported
+      ? {
+          coverage: 'complete',
+          totalInputTokens: inputTokens,
+          reportedInputTokens: inputTokens,
+          unreportedInputTokens: 0,
+          cacheReadTokens: cachedInputTokens,
+          cacheCreationTokens,
+          uncachedInputTokens,
+          ...(normalized.cacheCreationReported ? { cacheCreationReported: true } : {}),
+          hitRate: inputTokens > 0 ? Math.min(100, Math.round((cachedInputTokens / inputTokens) * 100)) : null,
+          reportedRequests: 1,
+          unreportedRequests: 0,
+          source: stepSource,
+        }
+      : {
+          coverage: 'unknown',
+          totalInputTokens: inputTokens,
+          reportedInputTokens: 0,
+          unreportedInputTokens: inputTokens,
+          cacheReadTokens: 0,
+          cacheCreationTokens: normalized.cacheCreationReported ? cacheCreationTokens : 0,
+          uncachedInputTokens: Math.max(0, inputTokens - (normalized.cacheCreationReported ? cacheCreationTokens : 0)),
+          ...(normalized.cacheCreationReported ? { cacheCreationReported: true } : {}),
+          hitRate: null,
+          reportedRequests: 0,
+          unreportedRequests: 1,
+          source: stepSource,
+        })
+    : emptyCacheBreakdown(stepSource);
   const reasoningTokens = extractReasoningTokens(
     usage as { reasoningTokens?: unknown; outputTokenDetails?: { reasoningTokens?: unknown } },
     metadata as Record<string, Record<string, unknown> | undefined> | undefined,
   );
   onStepTokens?.({
     inputTokens,
+    uncachedInputTokens,
     cachedInputTokens,
+    ...(normalized.cacheCreationReported ? { cacheCreationInputTokens: cacheCreationTokens, cacheCreationReported: true } : {}),
+    cacheReported: normalized.cacheReported,
+    cache: stepCache,
+    source: stepSource,
     outputTokens,
     ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
     estimated: reportedOutput === undefined,
   });
+  const baseCache = deriveLegacyCacheBreakdown(stats);
+  const mergedCache = mergeCacheBreakdowns(baseCache, stepCache);
   const cumulativeInput = stats.inputTokens + inputTokens;
   const cumulativeOutput = stats.outputTokens + outputTokens;
-  const cumulativeCache = stats.cachedInputTokens + cachedInputTokens;
+  const cumulativeCache = mergedCache.cacheReadTokens;
+  const cacheCreationInputTokens = mergedCache.cacheCreationReported
+    ? mergedCache.cacheCreationTokens
+    : stats.cacheCreationInputTokens;
   return {
     ...stats, inputTokens: cumulativeInput, outputTokens: cumulativeOutput, cachedInputTokens: cumulativeCache,
+    ...(cacheCreationInputTokens !== undefined ? { cacheCreationInputTokens } : {}),
+    cacheReported: mergedCache.coverage !== 'unknown',
+    ...(mergedCache.reportedRequests > 0 || mergedCache.unreportedRequests > 0 || stats.cache ? { cache: mergedCache } : {}),
     totalTokens: cumulativeInput + cumulativeOutput, lastContextTokens: inputTokens + outputTokens,
     tokensPerSec: stats.tokensPerSec,
     ...(throughput ? { throughput } : {}),
-    cacheHitRate: cumulativeInput > 0 ? Math.min(100, Math.round(cumulativeCache / cumulativeInput * 100)) : 0,
+    cacheHitRate: mergedCache.hitRate ?? 0,
   };
 }
 
@@ -540,6 +675,437 @@ export function switchStats(stats: SessionStats, from: string, to: string): Sess
     throughput: restored?.throughput, ...restored };
 }
 
+const maxTrackedUsageRequests = 256;
+
+interface AggregatedTurnUsage {
+  inputTokens?: number;
+  uncachedInputTokens: number;
+  outputTokens?: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  cacheCreationReported: boolean;
+  cache: CacheUsageBreakdown;
+  contextTokens?: number;
+  contextWindow?: number;
+}
+
+class BoundedRequestUsageStore {
+  private readonly records = new Map<string, RequestUsageRecord>();
+  private overflowCache = emptyCacheBreakdown();
+  private overflowOutputTokens = 0;
+  private hasOverflowOutput = false;
+  private latestContextTokens?: number;
+  private latestContextWindow?: number;
+
+  record(incoming: RequestUsageRecord) {
+    if (!incoming.requestId) return;
+    const prev = this.records.get(incoming.requestId);
+    const merged = mergeRequestUsageRecord(prev, incoming);
+    this.records.set(incoming.requestId, merged);
+    if (merged.contextTokens !== undefined) this.latestContextTokens = merged.contextTokens;
+    if (merged.contextWindow !== undefined) this.latestContextWindow = merged.contextWindow;
+    while (this.records.size > maxTrackedUsageRequests) {
+      const oldestKey = this.records.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.records.get(oldestKey)!;
+      this.records.delete(oldestKey);
+      this.overflowCache = mergeCacheBreakdowns(this.overflowCache, buildCacheBreakdown([oldest], oldest.source));
+      if (oldest.outputTokens !== undefined) {
+        this.overflowOutputTokens += oldest.outputTokens;
+        this.hasOverflowOutput = true;
+      }
+    }
+  }
+
+  hasEffectiveData(): boolean {
+    if (this.overflowCache.reportedRequests > 0 || this.overflowCache.unreportedRequests > 0 || this.hasOverflowOutput) {
+      return true;
+    }
+    for (const record of this.records.values()) {
+      if (record.inputTokens !== undefined || record.outputTokens !== undefined || record.cacheReported) return true;
+    }
+    return false;
+  }
+
+  contextTokens() {
+    return this.latestContextTokens;
+  }
+
+  contextWindow() {
+    return this.latestContextWindow;
+  }
+
+  summarize(fallbackSource?: CacheMetricsSource): AggregatedTurnUsage {
+    const activeBreakdown = buildCacheBreakdown(this.records.values(), fallbackSource);
+    const cache = mergeCacheBreakdowns(this.overflowCache, activeBreakdown);
+    let outputSum = this.overflowOutputTokens;
+    let hasOutput = this.hasOverflowOutput;
+    let hasInput = this.overflowCache.totalInputTokens > 0 ||
+      this.overflowCache.reportedRequests > 0 ||
+      this.overflowCache.unreportedRequests > 0;
+    for (const record of this.records.values()) {
+      if (record.outputTokens !== undefined) {
+        outputSum += record.outputTokens;
+        hasOutput = true;
+      }
+      if (record.inputTokens !== undefined) hasInput = true;
+    }
+    return {
+      ...(hasInput ? { inputTokens: cache.totalInputTokens } : {}),
+      uncachedInputTokens: cache.uncachedInputTokens,
+      ...(hasOutput ? { outputTokens: outputSum } : {}),
+      cacheReadTokens: cache.cacheReadTokens,
+      cacheCreationTokens: cache.cacheCreationTokens,
+      cacheCreationReported: Boolean(cache.cacheCreationReported),
+      cache,
+      ...(this.latestContextTokens !== undefined ? { contextTokens: this.latestContextTokens } : {}),
+      ...(this.latestContextWindow !== undefined ? { contextWindow: this.latestContextWindow } : {}),
+    };
+  }
+}
+
+/**
+ * 轮次级用量聚合器：
+ * - 按 requestId 去重合并，处理重复流式帧、多块 assistant、重试与并发请求；
+ * - 当存在本机 Relay 上游观测时优先使用 Relay 汇总，绝不与适配器/result 重复相加；
+ * - 当无 Relay 而有终态 authoritative（如 Claude Code result / ACP promptResult）时校准替换实时累计。
+ */
+export class TurnUsageAggregator {
+  private readonly relay = new BoundedRequestUsageStore();
+  private readonly adapter = new BoundedRequestUsageStore();
+  private authoritative?: HarnessUsage;
+  private legacy?: HarnessUsage;
+  private latestContextTokens?: number;
+  private latestContextWindow?: number;
+
+  recordRequest(record: RequestUsageRecord) {
+    if (record.contextTokens !== undefined) this.latestContextTokens = record.contextTokens;
+    if (record.contextWindow !== undefined) this.latestContextWindow = record.contextWindow;
+    if (record.source === 'relay') this.relay.record(record);
+    else this.adapter.record(record);
+  }
+
+  setAuthoritative(snapshot: HarnessUsage) {
+    this.authoritative = { ...this.authoritative, ...snapshot };
+    if (snapshot.contextTokens !== undefined) this.latestContextTokens = snapshot.contextTokens;
+    if (snapshot.contextWindow !== undefined) this.latestContextWindow = snapshot.contextWindow;
+  }
+
+  updateLegacy(snapshot: HarnessUsage) {
+    const next: HarnessUsage = { ...this.legacy };
+    for (const key of [
+      'inputTokens', 'uncachedInputTokens', 'outputTokens',
+      'cachedInputTokens', 'cacheCreationInputTokens', 'contextTokens', 'contextWindow',
+    ] as const) {
+      const value = nonNegativeInt(snapshot[key]);
+      if (value === undefined) continue;
+      if (value > 0 || key === 'cachedInputTokens' || key === 'cacheCreationInputTokens' ||
+        (key === 'outputTokens' && (snapshot.inputTokens ?? next.inputTokens))) {
+        next[key] = value;
+      }
+    }
+    if (snapshot.cacheReported !== undefined) next.cacheReported = snapshot.cacheReported;
+    if (snapshot.cacheCreationReported !== undefined) next.cacheCreationReported = snapshot.cacheCreationReported;
+    if (next.contextTokens !== undefined) this.latestContextTokens = next.contextTokens;
+    if (next.contextWindow !== undefined) this.latestContextWindow = next.contextWindow;
+    this.legacy = next;
+  }
+
+  private singleSnapshotSummary(snapshot: HarnessUsage, fallbackSource?: CacheMetricsSource): AggregatedTurnUsage {
+    const input = nonNegativeInt(snapshot.inputTokens);
+    const output = nonNegativeInt(snapshot.outputTokens);
+    const rawRead = nonNegativeInt(snapshot.cachedInputTokens);
+    const rawCreation = nonNegativeInt(snapshot.cacheCreationInputTokens);
+    const cacheCreationReported = snapshot.cacheCreationReported === true || rawCreation !== undefined;
+    // 缓存读取与缓存创建独立判定：仅上报缓存创建不能将读取记为 0%。
+    const cacheReported = snapshot.cacheReported === true || rawRead !== undefined;
+    const read = cacheReported ? (rawRead ?? 0) : 0;
+    const creation = cacheCreationReported ? (rawCreation ?? 0) : 0;
+    const totalInput = input ?? (cacheReported || cacheCreationReported ? read + creation : undefined);
+    const clampedRead = totalInput !== undefined ? Math.min(read, totalInput) : read;
+    const clampedCreation = totalInput !== undefined ? Math.min(creation, Math.max(0, totalInput - clampedRead)) : creation;
+    const uncached = nonNegativeInt(snapshot.uncachedInputTokens) ??
+      (totalInput !== undefined ? Math.max(0, totalInput - clampedRead - clampedCreation) : 0);
+    const cache: CacheUsageBreakdown = totalInput !== undefined && (totalInput > 0 || cacheReported || cacheCreationReported)
+      ? (cacheReported
+        ? {
+            coverage: 'complete',
+            totalInputTokens: totalInput,
+            reportedInputTokens: totalInput,
+            unreportedInputTokens: 0,
+            cacheReadTokens: clampedRead,
+            cacheCreationTokens: clampedCreation,
+            uncachedInputTokens: uncached,
+            ...(cacheCreationReported ? { cacheCreationReported: true } : {}),
+            hitRate: totalInput > 0 ? Math.min(100, Math.round((clampedRead / totalInput) * 100)) : null,
+            reportedRequests: 1,
+            unreportedRequests: 0,
+            ...(fallbackSource ? { source: fallbackSource } : {}),
+          }
+        : {
+            coverage: 'unknown',
+            totalInputTokens: totalInput,
+            reportedInputTokens: 0,
+            unreportedInputTokens: totalInput,
+            cacheReadTokens: 0,
+            cacheCreationTokens: clampedCreation,
+            uncachedInputTokens: uncached,
+            ...(cacheCreationReported ? { cacheCreationReported: true } : {}),
+            hitRate: null,
+            reportedRequests: 0,
+            unreportedRequests: 1,
+            ...(fallbackSource ? { source: fallbackSource } : {}),
+          })
+      : emptyCacheBreakdown(fallbackSource);
+    return {
+      ...(totalInput !== undefined ? { inputTokens: totalInput } : {}),
+      uncachedInputTokens: uncached,
+      ...(output !== undefined ? { outputTokens: output } : {}),
+      cacheReadTokens: cache.cacheReadTokens,
+      cacheCreationTokens: cache.cacheCreationTokens,
+      cacheCreationReported: Boolean(cache.cacheCreationReported),
+      cache,
+      ...(this.latestContextTokens !== undefined ? { contextTokens: this.latestContextTokens } : {}),
+      ...(this.latestContextWindow !== undefined ? { contextWindow: this.latestContextWindow } : {}),
+    };
+  }
+
+  summarize(): AggregatedTurnUsage {
+    const contextWindow = this.latestContextWindow ??
+      this.authoritative?.contextWindow ??
+      this.legacy?.contextWindow ??
+      this.adapter.contextWindow() ??
+      this.relay.contextWindow();
+    const contextTokens = this.relay.contextTokens() ?? this.latestContextTokens ?? this.adapter.contextTokens();
+
+    // 1. 若有本机 Relay 的请求级上游观测，优先采用 Relay，避免与适配器或 result 重复加总。
+    if (this.relay.hasEffectiveData()) {
+      const relaySummary = this.relay.summarize('relay');
+      return {
+        ...relaySummary,
+        ...(contextTokens !== undefined ? { contextTokens } : {}),
+        ...(contextWindow !== undefined ? { contextWindow } : {}),
+      };
+    }
+
+    // 2. 若有整轮终态权威汇总（如 Claude Code result / ACP promptResult），逐字段校准实时累计：
+    //    - 权威快照明确提供的字段以权威值为准（绝不用 Math.max 保留旧值）；
+    //    - 权威快照缺失的缓存字段保留已确认的实时数据并如实标注覆盖范围。
+    if (this.authoritative) {
+      const authRaw = this.authoritative;
+      if (!this.adapter.hasEffectiveData()) {
+        const auth = this.singleSnapshotSummary(authRaw);
+        return {
+          ...auth,
+          ...(contextTokens !== undefined ? { contextTokens } : {}),
+          ...(contextWindow !== undefined ? { contextWindow } : {}),
+        };
+      }
+
+      const adapterSummary = this.adapter.summarize();
+      const adapterCache = adapterSummary.cache;
+      const authInput = nonNegativeInt(authRaw.inputTokens);
+      const authOutput = nonNegativeInt(authRaw.outputTokens);
+      const authHasCacheRead = authRaw.cacheReported === true || nonNegativeInt(authRaw.cachedInputTokens) !== undefined;
+      const authCacheRead = authHasCacheRead ? (nonNegativeInt(authRaw.cachedInputTokens) ?? 0) : undefined;
+      const authHasCacheCreation = authRaw.cacheCreationReported === true ||
+        nonNegativeInt(authRaw.cacheCreationInputTokens) !== undefined;
+      const authCacheCreation = authHasCacheCreation ? (nonNegativeInt(authRaw.cacheCreationInputTokens) ?? 0) : undefined;
+
+      const outputTokens = authOutput ?? adapterSummary.outputTokens;
+      const cacheCreationReported = authHasCacheCreation ? true : adapterSummary.cacheCreationReported;
+      const rawCreation = authHasCacheCreation ? authCacheCreation! : adapterSummary.cacheCreationTokens;
+      const source = adapterCache.source;
+
+      // 情况 A：权威终态明确提供了缓存读取字段 -> 直接采用权威值，绝不用 Math.max 覆盖
+      if (authHasCacheRead) {
+        const totalInput = authInput ?? adapterSummary.inputTokens ?? (authCacheRead! + (cacheCreationReported ? rawCreation : 0));
+        let reportedInputTokens: number;
+        let unreportedInputTokens: number;
+        let coverage: CacheUsageBreakdown['coverage'];
+        let reportedRequests: number;
+        let unreportedRequests: number;
+
+        if (adapterCache.coverage === 'partial') {
+          // 保留逐请求已确认的 partial 覆盖，但缓存读取值严格取权威值 authCacheRead
+          reportedInputTokens = Math.min(totalInput, Math.max(adapterCache.reportedInputTokens, authCacheRead!));
+          unreportedInputTokens = Math.max(0, totalInput - reportedInputTokens);
+          coverage = unreportedInputTokens > 0 || adapterCache.unreportedRequests > 0 ? 'partial' : 'complete';
+          reportedRequests = Math.max(1, adapterCache.reportedRequests);
+          unreportedRequests = coverage === 'partial' ? Math.max(1, adapterCache.unreportedRequests) : 0;
+        } else {
+          reportedInputTokens = totalInput;
+          unreportedInputTokens = 0;
+          coverage = 'complete';
+          reportedRequests = Math.max(1, adapterCache.reportedRequests);
+          unreportedRequests = 0;
+        }
+
+        const cacheReadTokens = Math.min(authCacheRead!, reportedInputTokens);
+        const cacheCreationTokens = cacheCreationReported
+          ? Math.min(rawCreation, Math.max(0, totalInput - cacheReadTokens))
+          : 0;
+        const uncachedInputTokens = Math.max(0, totalInput - cacheReadTokens - cacheCreationTokens);
+        const calibratedCache: CacheUsageBreakdown = {
+          coverage,
+          totalInputTokens: totalInput,
+          reportedInputTokens,
+          unreportedInputTokens,
+          cacheReadTokens,
+          cacheCreationTokens,
+          uncachedInputTokens,
+          ...(cacheCreationReported ? { cacheCreationReported: true } : {}),
+          hitRate: reportedInputTokens > 0 ? Math.min(100, Math.round((cacheReadTokens / reportedInputTokens) * 100)) : null,
+          reportedRequests,
+          unreportedRequests,
+          ...(source ? { source } : {}),
+        };
+        return {
+          inputTokens: totalInput,
+          uncachedInputTokens,
+          ...(outputTokens !== undefined ? { outputTokens } : {}),
+          cacheReadTokens,
+          cacheCreationTokens,
+          cacheCreationReported,
+          cache: calibratedCache,
+          ...(contextTokens !== undefined ? { contextTokens } : {}),
+          ...(contextWindow !== undefined ? { contextWindow } : {}),
+        };
+      }
+
+      // 情况 B：权威终态缺失缓存读取字段 -> 若实时已确认缓存读取则保留并标注覆盖范围，绝不归零退回未知
+      if (adapterCache.coverage !== 'unknown') {
+        const isOnlyUncachedInput = authInput !== undefined &&
+          authInput < adapterCache.reportedInputTokens &&
+          authRaw.uncachedInputTokens !== undefined &&
+          authRaw.uncachedInputTokens === authInput;
+        const totalInput = authInput === undefined
+          ? (adapterSummary.inputTokens ?? adapterCache.totalInputTokens)
+          : isOnlyUncachedInput
+            ? authInput + adapterCache.cacheReadTokens + (cacheCreationReported ? rawCreation : 0)
+            : authInput;
+
+        let reportedInputTokens: number;
+        let cacheReadTokens: number;
+        let unreportedInputTokens: number;
+        let coverage: CacheUsageBreakdown['coverage'];
+        let reportedRequests: number;
+        let unreportedRequests: number;
+
+        if (totalInput >= adapterCache.reportedInputTokens) {
+          reportedInputTokens = adapterCache.reportedInputTokens;
+          cacheReadTokens = Math.min(adapterCache.cacheReadTokens, reportedInputTokens);
+          unreportedInputTokens = Math.max(0, totalInput - reportedInputTokens);
+          coverage = unreportedInputTokens > 0 || adapterCache.unreportedRequests > 0 ? 'partial' : 'complete';
+          reportedRequests = adapterCache.reportedRequests;
+          unreportedRequests = coverage === 'partial'
+            ? Math.max(adapterCache.unreportedRequests, unreportedInputTokens > 0 ? 1 : 0)
+            : 0;
+        } else {
+          reportedInputTokens = totalInput;
+          cacheReadTokens = Math.min(adapterCache.cacheReadTokens, totalInput);
+          unreportedInputTokens = 0;
+          coverage = adapterCache.unreportedRequests > 0 ? 'partial' : 'complete';
+          reportedRequests = adapterCache.reportedRequests;
+          unreportedRequests = adapterCache.unreportedRequests;
+        }
+
+        const cacheCreationTokens = cacheCreationReported
+          ? Math.min(rawCreation, Math.max(0, totalInput - cacheReadTokens))
+          : 0;
+        const uncachedInputTokens = Math.max(0, totalInput - cacheReadTokens - cacheCreationTokens);
+        const calibratedCache: CacheUsageBreakdown = {
+          coverage,
+          totalInputTokens: totalInput,
+          reportedInputTokens,
+          unreportedInputTokens,
+          cacheReadTokens,
+          cacheCreationTokens,
+          uncachedInputTokens,
+          ...(cacheCreationReported ? { cacheCreationReported: true } : {}),
+          hitRate: reportedInputTokens > 0 ? Math.min(100, Math.round((cacheReadTokens / reportedInputTokens) * 100)) : null,
+          reportedRequests,
+          unreportedRequests,
+          ...(source ? { source } : {}),
+        };
+        return {
+          inputTokens: totalInput,
+          uncachedInputTokens,
+          ...(outputTokens !== undefined ? { outputTokens } : {}),
+          cacheReadTokens,
+          cacheCreationTokens,
+          cacheCreationReported,
+          cache: calibratedCache,
+          ...(contextTokens !== undefined ? { contextTokens } : {}),
+          ...(contextWindow !== undefined ? { contextWindow } : {}),
+        };
+      }
+
+      // 实时与终态均未上报缓存读取：保持 unknown，同时独立保留已上报的缓存创建数据
+      const totalInput = authInput ?? adapterSummary.inputTokens;
+      const cacheCreationTokens = cacheCreationReported
+        ? (totalInput !== undefined ? Math.min(rawCreation, totalInput) : rawCreation)
+        : 0;
+      const uncachedInputTokens = totalInput !== undefined ? Math.max(0, totalInput - cacheCreationTokens) : 0;
+      const unknownCache: CacheUsageBreakdown = {
+        coverage: 'unknown',
+        totalInputTokens: totalInput ?? 0,
+        reportedInputTokens: 0,
+        unreportedInputTokens: totalInput ?? 0,
+        cacheReadTokens: 0,
+        cacheCreationTokens,
+        uncachedInputTokens,
+        ...(cacheCreationReported ? { cacheCreationReported: true } : {}),
+        hitRate: null,
+        reportedRequests: 0,
+        unreportedRequests: (totalInput ?? 0) > 0 || cacheCreationReported ? Math.max(1, adapterCache.unreportedRequests) : 0,
+        ...(source ? { source } : {}),
+      };
+      return {
+        ...(totalInput !== undefined ? { inputTokens: totalInput } : {}),
+        uncachedInputTokens,
+        ...(outputTokens !== undefined ? { outputTokens } : {}),
+        cacheReadTokens: 0,
+        cacheCreationTokens,
+        cacheCreationReported,
+        cache: unknownCache,
+        ...(contextTokens !== undefined ? { contextTokens } : {}),
+        ...(contextWindow !== undefined ? { contextWindow } : {}),
+      };
+    }
+
+    // 3. 实时阶段：按逐请求去重汇总展示。
+    if (this.adapter.hasEffectiveData()) {
+      const adapterSummary = this.adapter.summarize();
+      return {
+        ...adapterSummary,
+        ...(contextTokens !== undefined ? { contextTokens } : {}),
+        ...(contextWindow !== undefined ? { contextWindow } : {}),
+      };
+    }
+
+    // 4. 兼容旧式直接调用 report({ inputTokens, outputTokens, cachedInputTokens })。
+    if (this.legacy) {
+      const legacySummary = this.singleSnapshotSummary(this.legacy);
+      return {
+        ...legacySummary,
+        ...(contextTokens !== undefined ? { contextTokens } : {}),
+        ...(contextWindow !== undefined ? { contextWindow } : {}),
+      };
+    }
+
+    return {
+      uncachedInputTokens: 0,
+      cacheReadTokens: 0,
+      cacheCreationTokens: 0,
+      cacheCreationReported: false,
+      cache: emptyCacheBreakdown(),
+      ...(contextTokens !== undefined ? { contextTokens } : {}),
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
+    };
+  }
+}
+
 export class ExternalMeter {
   private readonly start = Date.now();
   private readonly runStartedAt: number;
@@ -551,7 +1117,7 @@ export class ExternalMeter {
   private readonly activeTools = new Set<string>();
   private readonly activeToolStarts = new Map<string, number>();
   private readonly modelRequestIds = new Set<string>();
-  private readonly usage: HarnessUsage = {};
+  private readonly usageAggregator = new TurnUsageAggregator();
   private readonly performance = new TurnPerformanceMeter();
   private output = 0;
   private input = 0;
@@ -659,41 +1225,77 @@ export class ExternalMeter {
   metric(event: ModelMetricEvent) {
     this.modelRequestIds.add(event.requestId);
     if (event.type === 'output') this.markOutput();
+    if (event.type === 'usage' && (
+      event.inputTokens !== undefined ||
+      event.cacheReported !== undefined ||
+      event.cacheReadInputTokens !== undefined ||
+      event.cacheCreationInputTokens !== undefined
+    )) {
+      this.usageAggregator.recordRequest({
+        requestId: event.requestId,
+        source: event.source ?? 'relay',
+        ...(event.inputTokens !== undefined ? { inputTokens: event.inputTokens } : {}),
+        ...(event.uncachedInputTokens !== undefined ? { uncachedInputTokens: event.uncachedInputTokens } : {}),
+        ...(event.cacheReadInputTokens !== undefined ? { cacheReadInputTokens: event.cacheReadInputTokens } : {}),
+        ...(event.cacheCreationInputTokens !== undefined ? { cacheCreationInputTokens: event.cacheCreationInputTokens } : {}),
+        ...(event.outputTokens !== undefined ? { outputTokens: event.outputTokens } : {}),
+        ...(event.contextTokens !== undefined ? { contextTokens: event.contextTokens } : {}),
+        ...(event.contextWindow !== undefined ? { contextWindow: event.contextWindow } : {}),
+        cacheReported: Boolean(event.cacheReported || event.cacheReadInputTokens !== undefined),
+        ...(event.cacheCreationReported || event.cacheCreationInputTokens !== undefined ? { cacheCreationReported: true } : {}),
+        ...(event.final !== undefined ? { final: event.final } : {}),
+      });
+    }
     this.performance.accept(event);
   }
 
   phase(phase: ModelMetricPhase) { this.performance.setPhase(phase); }
 
   report(snapshot: HarnessUsage) {
-    for (const key of ['inputTokens', 'outputTokens', 'cachedInputTokens', 'contextTokens', 'contextWindow'] as const) {
-      const value = snapshot[key];
-      if (validTokens(value) && Number.isSafeInteger(value) && (value > 0 || key === 'cachedInputTokens' ||
-        (key === 'outputTokens' && snapshot.inputTokens))) this.usage[key] = value;
+    if (snapshot.requestUsage) {
+      this.usageAggregator.recordRequest(snapshot.requestUsage);
+    }
+    if (snapshot.authoritative) {
+      this.usageAggregator.setAuthoritative(snapshot);
+    } else if (!snapshot.requestUsage) {
+      this.usageAggregator.updateLegacy(snapshot);
+    } else {
+      // requestUsage 存在时仍同步更新上下文窗口与最近上下文
+      const ctxOnly: HarnessUsage = {};
+      if (snapshot.contextTokens !== undefined) ctxOnly.contextTokens = snapshot.contextTokens;
+      if (snapshot.contextWindow !== undefined) ctxOnly.contextWindow = snapshot.contextWindow;
+      if (Object.keys(ctxOnly).length) this.usageAggregator.updateLegacy(ctxOnly);
     }
   }
 
   reportedUsage() {
-    const { inputTokens, outputTokens } = this.usage;
-    return { inputTokens, outputTokens };
+    const turn = this.usageAggregator.summarize();
+    return { inputTokens: turn.inputTokens, outputTokens: turn.outputTokens };
   }
 
   snapshot(base: SessionStats, modelId: string, completed = false): SessionStats {
-    const usage = this.usage;
+    const turn = this.usageAggregator.summarize();
     const model = this.performance.snapshot();
-    const input = usage.inputTokens ?? this.input;
+    const input = turn.inputTokens ?? this.input;
     const modelOutput = model?.outputTokens && model.outputTokens > 0 ? model.outputTokens : undefined;
-    const output = usage.outputTokens ?? modelOutput ?? Math.ceil(this.output);
-    const outputEstimated = usage.outputTokens === undefined &&
+    const output = turn.outputTokens ?? modelOutput ?? Math.ceil(this.output);
+    const outputEstimated = turn.outputTokens === undefined &&
       (modelOutput === undefined || model?.estimated !== false);
     const elapsedMs = Math.max(1, Date.now() - this.start);
     const phase = completed ? 'complete' : this.performance.currentPhase();
     if (model) model.phase = phase;
     const throughput = throughputStats(model, turnAverageStats(output, elapsedMs, outputEstimated), phase);
+    const baseCache = deriveLegacyCacheBreakdown(base);
+    // 新一轮尚无任何请求上报时，mergeCacheBreakdowns 原样保留 baseCache，不把历史缓存状态重置为未知。
+    const mergedCache = mergeCacheBreakdowns(baseCache, turn.cache);
     const inputTokens = base.inputTokens + input;
     const outputTokens = base.outputTokens + output;
-    const cachedInputTokens = base.cachedInputTokens + (usage.cachedInputTokens ?? 0);
-    const window = usage.contextWindow ?? (base.windowModelId === modelId ? base.contextWindow : 0);
-    const lastContextTokens = usage.contextTokens ?? this.previousContext + this.input + Math.ceil(this.output);
+    const cachedInputTokens = mergedCache.cacheReadTokens;
+    const cacheCreationInputTokens = mergedCache.cacheCreationReported
+      ? mergedCache.cacheCreationTokens
+      : base.cacheCreationInputTokens;
+    const window = turn.contextWindow ?? (base.windowModelId === modelId ? base.contextWindow : 0);
+    const lastContextTokens = turn.contextTokens ?? this.previousContext + this.input + Math.ceil(this.output);
     const diagnostics = new TurnDiagnosticsMeter(this.taskTier, this.officeIntent, this.runStartedAt);
     diagnostics.recordQueueWait(this.queueWaitMs);
     diagnostics.recordSetup(this.setupMs);
@@ -706,9 +1308,14 @@ export class ExternalMeter {
     diagnostics.recordToolSummary(this.toolCalls, this.toolFailures, this.toolDurationMs, this.validationMs);
     diagnostics.recordStepTokens({
       inputTokens: input,
-      cachedInputTokens: usage.cachedInputTokens ?? 0,
+      uncachedInputTokens: turn.cache.reportedRequests > 0 || turn.cache.unreportedRequests > 0 || turn.cache.cacheCreationReported
+        ? turn.uncachedInputTokens
+        : input,
+      cachedInputTokens: turn.cacheReadTokens,
+      ...(turn.cacheCreationReported ? { cacheCreationInputTokens: turn.cacheCreationTokens, cacheCreationReported: true } : {}),
+      cache: turn.cache,
       outputTokens: output,
-      estimated: usage.inputTokens === undefined || usage.outputTokens === undefined,
+      estimated: turn.inputTokens === undefined || turn.outputTokens === undefined,
     });
     const lastTurnTelemetry = {
       ...diagnostics.snapshot({
@@ -725,14 +1332,20 @@ export class ExternalMeter {
         desktopScreenshots: this.desktopScreenshots,
       } : {}),
     };
+    const hasCacheBreakdown = mergedCache.reportedRequests > 0 ||
+      mergedCache.unreportedRequests > 0 ||
+      Boolean(mergedCache.cacheCreationReported) ||
+      Boolean(base.cache);
     return {
       ...base, rounds: base.rounds + Number(completed), steps: base.steps + this.calls.size,
       inputTokens, outputTokens, cachedInputTokens, totalTokens: inputTokens + outputTokens,
-      usageEstimated: !!base.usageEstimated || usage.inputTokens === undefined || usage.outputTokens === undefined,
-      cacheReported: usage.cachedInputTokens !== undefined,
-      cacheHitRate: inputTokens ? Math.min(100, Math.round(cachedInputTokens / inputTokens * 100)) : 0,
+      ...(cacheCreationInputTokens !== undefined ? { cacheCreationInputTokens } : {}),
+      usageEstimated: !!base.usageEstimated || turn.inputTokens === undefined || turn.outputTokens === undefined,
+      cacheReported: mergedCache.coverage !== 'unknown',
+      ...(hasCacheBreakdown ? { cache: mergedCache } : {}),
+      cacheHitRate: mergedCache.hitRate ?? 0,
       lastContextTokens,
-      contextEstimated: usage.contextTokens === undefined, contextWindow: window, windowModelId: modelId,
+      contextEstimated: turn.contextTokens === undefined, contextWindow: window, windowModelId: modelId,
       contextWindowSource: window ? 'discovered' : undefined,
       rateEstimated: outputEstimated,
       tokensPerSec: tokenRate(output, elapsedMs),

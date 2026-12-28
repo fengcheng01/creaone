@@ -2,6 +2,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
+import { nonNegativeInt } from '../usage-normalize.ts';
 import { mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -395,7 +396,9 @@ export class PiAdapter implements HarnessAdapter {
       let accepted = false;
       let settled = false;
       let failure: ApiError | undefined;
-      let inputTokens = 0, outputTokens = 0, cachedInputTokens = 0;
+      let inputTokens = 0, outputTokens = 0, cachedInputTokens = 0, cacheCreationInputTokens = 0;
+      let anyCacheReported = false, anyCreationReported = false;
+      let messageSequence = 0;
       let streamed = false;
       let answered = false;
       const submit = (send: Send) => send({ type: 'prompt', id: 'prompt', message: prompt });
@@ -465,12 +468,47 @@ export class PiAdapter implements HarnessAdapter {
         } else if (event.type === 'message_end' && object(event.message).role === 'assistant') {
           const message = object(event.message);
           const usage = object(message.usage);
-          const count = (n: unknown) => typeof n === 'number' && n >= 0 ? n : 0;
+          const count = (n: unknown) => typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : 0;
           if (message.usage) {
-            cachedInputTokens += count(usage.cacheRead);
-            inputTokens += count(usage.input) + count(usage.cacheWrite) + count(usage.cacheRead);
-            outputTokens += count(usage.output);
-            callbacks.usage?.({ inputTokens, outputTokens, cachedInputTokens, contextTokens: count(usage.totalTokens) });
+            const rawCacheRead = nonNegativeInt(usage.cacheRead);
+            const rawCacheWrite = nonNegativeInt(usage.cacheWrite);
+            const stepCreationReported = rawCacheWrite !== undefined;
+            // 缓存读取与缓存创建独立判定：仅上报 cacheWrite 不能证明 cacheRead 为 0。
+            const stepCacheReported = rawCacheRead !== undefined;
+            const stepCacheRead = rawCacheRead;
+            const stepInput = count(usage.input) + (rawCacheWrite ?? 0) + (stepCacheRead ?? 0);
+            const stepOutput = count(usage.output);
+            const stepContextTokens = count(usage.totalTokens);
+            if (stepCacheReported) {
+              anyCacheReported = true;
+              cachedInputTokens += stepCacheRead ?? 0;
+            }
+            if (stepCreationReported) {
+              anyCreationReported = true;
+              cacheCreationInputTokens += rawCacheWrite!;
+            }
+            inputTokens += stepInput;
+            outputTokens += stepOutput;
+            const requestId = string(message.id) || `pi-msg-${++messageSequence}`;
+            callbacks.usage?.({
+              inputTokens,
+              outputTokens,
+              ...(anyCacheReported ? { cachedInputTokens, cacheReported: true } : {}),
+              ...(anyCreationReported ? { cacheCreationInputTokens, cacheCreationReported: true } : {}),
+              contextTokens: stepContextTokens,
+              requestUsage: {
+                requestId,
+                source: 'pi',
+                inputTokens: stepInput,
+                outputTokens: stepOutput,
+                ...(stepCacheReported ? { cacheReadInputTokens: stepCacheRead ?? 0 } : {}),
+                ...(stepCreationReported ? { cacheCreationInputTokens: rawCacheWrite!, cacheCreationReported: true } : {}),
+                uncachedInputTokens: count(usage.input),
+                cacheReported: stepCacheReported,
+                contextTokens: stepContextTokens,
+                final: true,
+              },
+            });
           }
           const text = (Array.isArray(message.content) ? message.content : [])
             .filter(block => block.type === 'text').map(block => string(block.text)).join('');

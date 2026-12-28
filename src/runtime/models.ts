@@ -23,6 +23,7 @@ import {
   sharedHarnessesForProvider,
 } from './model-check.ts';
 import { buildVisionCheckReport, checkSdkVision, maskVisionCheckSecret } from './vision-check.ts';
+import { sanitizeRawUsageObject, type SanitizedRawUsageObject } from './usage-normalize.ts';
 
 export function publicProvider({ keyCipher, ...provider }: ModelProvider): PublicModelProvider {
   return { ...provider, hasApiKey: Boolean(keyCipher), maskedKey: keyCipher ? '••••••••' : '' };
@@ -455,18 +456,32 @@ function deepseekCache(value: unknown) {
   return count === 0 ? count : positiveInteger(count);
 }
 
-// 兼容接口的标准用量会丢弃 DeepSeek 的旧版缓存字段，从原始块提取。
+// 兼容接口的标准用量会丢弃 DeepSeek 的旧版缓存字段，并把缺失缓存字段默认归零；
+// 这里提取白名单数值型原始 usage 供遥测层精确区分真实 0% 与未上报。
 const compatibleMetadata = {
   async extractMetadata({ parsedBody }: { parsedBody: unknown }) {
     const count = deepseekCache(parsedBody);
-    if (count !== undefined) return { deepseek: { promptCacheHitTokens: count } };
+    const rawUsage = sanitizeRawUsageObject((parsedBody as { usage?: unknown } | null)?.usage);
+    if (count === undefined && !rawUsage) return undefined;
+    return {
+      ...(count !== undefined ? { deepseek: { promptCacheHitTokens: count } } : {}),
+      ...(rawUsage ? { creaone: { rawUsage } } : {}),
+    };
   },
   createStreamExtractor() {
     let count: number | undefined;
+    let rawUsage: SanitizedRawUsageObject | undefined;
     return {
-      processChunk(chunk: unknown) { count = deepseekCache(chunk) ?? count; },
+      processChunk(chunk: unknown) {
+        count = deepseekCache(chunk) ?? count;
+        rawUsage = sanitizeRawUsageObject((chunk as { usage?: unknown } | null)?.usage) ?? rawUsage;
+      },
       buildMetadata() {
-        if (count !== undefined) return { deepseek: { promptCacheHitTokens: count } };
+        if (count === undefined && !rawUsage) return undefined;
+        return {
+          ...(count !== undefined ? { deepseek: { promptCacheHitTokens: count } } : {}),
+          ...(rawUsage ? { creaone: { rawUsage } } : {}),
+        };
       },
     };
   },

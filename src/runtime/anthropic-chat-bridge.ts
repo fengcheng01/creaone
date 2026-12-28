@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { normalizeRawUsage } from './usage-normalize.ts';
 
 type JsonObject = Record<string, unknown>;
 
@@ -353,18 +354,16 @@ function finishReason(value: unknown, hasTools: boolean) {
 }
 
 function usageFromChat(value: unknown) {
-  const usage = object(value);
-  if (!usage) return { input_tokens: 0, output_tokens: 0 };
-  const details = object(usage.prompt_tokens_details);
-  // Chat 的 prompt_tokens 包含缓存命中，Messages 将命中部分单列。
-  const total = positiveInteger(usage.prompt_tokens) ?? positiveInteger(usage.input_tokens);
-  const reported = positiveInteger(details?.cached_tokens) ??
-    positiveInteger(usage.prompt_cache_hit_tokens);
-  const cacheRead = reported === undefined ? undefined : Math.min(reported, total ?? reported);
+  const normalized = normalizeRawUsage(value, 'openai-chat-completions');
   return {
-    input_tokens: total === undefined ? 0 : total - (cacheRead ?? 0),
-    output_tokens: positiveInteger(usage.completion_tokens) ?? positiveInteger(usage.output_tokens) ?? 0,
-    ...(cacheRead !== undefined ? { cache_read_input_tokens: cacheRead } : {}),
+    input_tokens: normalized.uncachedInputTokens ?? normalized.inputTokens ?? 0,
+    output_tokens: normalized.outputTokens ?? 0,
+    ...(normalized.cacheReported && normalized.cacheReadInputTokens !== undefined
+      ? { cache_read_input_tokens: normalized.cacheReadInputTokens }
+      : {}),
+    ...(normalized.cacheCreationReported && normalized.cacheCreationInputTokens !== undefined
+      ? { cache_creation_input_tokens: normalized.cacheCreationInputTokens }
+      : {}),
   };
 }
 
@@ -474,8 +473,10 @@ function anthropicSseFromMessage(message: JsonObject) {
       usage: {
         input_tokens: number(usage.input_tokens) ?? 0,
         output_tokens: 0,
-        cache_creation_input_tokens: 0,
-        cache_read_input_tokens: number(usage.cache_read_input_tokens) ?? 0,
+        ...(number(usage.cache_creation_input_tokens) !== undefined
+          ? { cache_creation_input_tokens: number(usage.cache_creation_input_tokens) } : {}),
+        ...(number(usage.cache_read_input_tokens) !== undefined
+          ? { cache_read_input_tokens: number(usage.cache_read_input_tokens) } : {}),
       },
     },
   }));
@@ -519,7 +520,8 @@ function anthropicSseFromMessage(message: JsonObject) {
     usage: {
       output_tokens: number(usage.output_tokens) ?? 0,
       ...(number(usage.input_tokens) !== undefined ? { input_tokens: number(usage.input_tokens) } : {}),
-      cache_creation_input_tokens: 0,
+      ...(number(usage.cache_creation_input_tokens) !== undefined
+        ? { cache_creation_input_tokens: number(usage.cache_creation_input_tokens) } : {}),
       ...(number(usage.cache_read_input_tokens) !== undefined
         ? { cache_read_input_tokens: number(usage.cache_read_input_tokens) } : {}),
     },
@@ -613,7 +615,6 @@ export async function* anthropicSseFromChatResponse(
         content: [], stop_reason: null, stop_sequence: null,
         usage: {
           input_tokens: 0, output_tokens: 0,
-          cache_creation_input_tokens: 0, cache_read_input_tokens: 0,
         },
       },
     });
@@ -860,7 +861,8 @@ export async function* anthropicSseFromChatResponse(
       usage: {
         output_tokens: finalUsage.output_tokens,
         input_tokens: finalUsage.input_tokens,
-        cache_creation_input_tokens: 0,
+        ...(finalUsage.cache_creation_input_tokens !== undefined
+          ? { cache_creation_input_tokens: finalUsage.cache_creation_input_tokens } : {}),
         ...(finalUsage.cache_read_input_tokens !== undefined
           ? { cache_read_input_tokens: finalUsage.cache_read_input_tokens } : {}),
       },
