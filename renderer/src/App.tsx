@@ -7,7 +7,7 @@ import React, { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { WorkbenchProvider, useWorkbench } from "./stores/workbench";
 import { TitleBar } from "./components/TitleBar";
 import { TaskCenter, TaskCenterMainView } from "./components/TaskCenter";
-import { BotsPage } from "./components/BotsPage";
+import { PersonalAssistantPage } from "./components/PersonalAssistantPage";
 import { StorageReminderWatcher } from "./components/VersionTools";
 import { Sidebar } from "./components/Sidebar";
 import { DeliverableProvider } from "./components/Deliverable";
@@ -216,8 +216,8 @@ const WorkbenchShell: React.FC = () => {
           <ErrorBoundary scope="会话侧栏"><Sidebar /></ErrorBoundary>
           {mainView === "tasks" ? (
             <ErrorBoundary scope="任务中心"><TaskCenterMainView /></ErrorBoundary>
-          ) : mainView === "bots" ? (
-            <ErrorBoundary scope="我的 Bot"><BotsPage /></ErrorBoundary>
+          ) : mainView === "assistant" ? (
+            <ErrorBoundary scope="个人助手"><PersonalAssistantPage /></ErrorBoundary>
           ) : <DeliverableProvider>
             <ErrorBoundary scope="对话"><ChatStage /></ErrorBoundary>
             {(panelOpened || !rightCollapsed) && <>

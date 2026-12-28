@@ -1,6 +1,31 @@
 import {
-  nextScheduleDue, zonedDateTimeToIso, type BotScheduleDraft, type ScheduleRule,
+  nextScheduleDue, zonedDateTimeToIso, type ScheduleRule,
 } from './project-control.ts';
+
+export interface ScheduleDraftPreview {
+  input: {
+    jobKind: 'general';
+    enabled: boolean;
+    prompt: string;
+    template: string;
+    targetRef: string;
+    fetchBeforeRun: boolean;
+    deliveryMode: 'origin_chat' | 'run_record';
+    notifyPolicy: 'always' | 'on_anomaly';
+    timezone: string;
+    catchUpPolicy: 'latest';
+    rule: ScheduleRule;
+  };
+  preview: {
+    nextDueAt: string | null;
+    timezone: string;
+    task: string;
+    destination: string;
+    reportPolicy: string;
+    authorization: string;
+    confirmationRequired: true;
+  };
+}
 
 const weekdays: Record<string, number> = {
   日: 0, 天: 0, 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6,
@@ -108,7 +133,7 @@ export function scheduleNotifyPolicyFromText(text: string): 'always' | 'on_anoma
  */
 export function draftScheduleFromText(
   text: string, timeZone: string, now = new Date(),
-): BotScheduleDraft | null {
+): ScheduleDraftPreview | null {
   const normalized = text.trim().replace(/\s+/gu, ' ');
   if (!normalized) return null;
   let rule: ScheduleRule | null = null;
@@ -182,9 +207,9 @@ export function draftScheduleFromText(
       nextDueAt: nextScheduleDue(rule, timeZone, now),
       timezone: timeZone,
       task: normalized,
-      destination: deliveryMode === 'origin_chat' ? '原始 Bot 对话' : '独立运行记录',
+      destination: deliveryMode === 'origin_chat' ? '当前助手对话' : '独立运行记录',
       reportPolicy: notifyPolicy === 'on_anomaly' ? '仅异常通知' : '每次汇报',
-      authorization: '沿用 Bot 当前工作空间、引擎、模型与权限上限；新增外部通信或高后果操作仍需单独确认。',
+      authorization: '沿用个人助手当前授权范围、引擎、模型与权限上限；高风险操作仍需单独确认。',
       confirmationRequired: true,
     },
   };

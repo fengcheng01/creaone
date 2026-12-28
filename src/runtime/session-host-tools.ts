@@ -27,15 +27,14 @@ import type { DesktopToolSpec } from '../tools/desktop-tools.ts';
 import type { ComputerUseToolName } from '../../common/computer-use.ts';
 import { checkWorkBrowserToolAllowed } from './browser-route.ts';
 import type { OrchestratorContext } from './orchestrator.ts';
-import { botScheduleResultReportSchema } from '../shared/bot-schedule-result.ts';
+import {
+  assistantToolSpecs,
+  type AssistantToolController,
+  type AssistantToolContext,
+} from './assistant-tools.ts';
+
 import type { OperationDenials } from './worker-approval.ts';
 import type { PermissionGate } from './permission-gate.ts';
-import {
-  botProductivityToolSpecs,
-  type BotProductivityController,
-  type BotProductivityContext,
-} from './bot-productivity-tools.ts';
-
 type HostToolContext = Pick<OrchestratorContext, 'sessionId' | 'turnId' | 'masterHarness' | 'depth' | 'toolGroups' | 'permissionCap' | 'botId' | 'browserRoute'> & {
   signal: AbortSignal;
 };
@@ -106,7 +105,7 @@ export class SessionHostTools {
   private readonly desktop?: DesktopControlManager;
   private readonly gate: PermissionGate;
   private readonly publish: Publish;
-  private readonly botProductivity?: BotProductivityController;
+  private readonly assistantTools?: AssistantToolController;
   /** 外部 Agent 轮次的桌面遥测事件回传钩子（由 SessionRouter/ExternalMeter 订阅，保持与内置一致的统计口径）。 */
   private readonly onDesktopTelemetry?: (event: {
     sessionId: string;
@@ -136,7 +135,7 @@ export class SessionHostTools {
     denials?: OperationDenials;
     platform?: NodeJS.Platform;
     desktop?: DesktopControlManager;
-    botProductivity?: BotProductivityController;
+    assistantTools?: AssistantToolController;
     onDesktopTelemetry?: SessionHostTools['onDesktopTelemetry'];
   }) {
     this.store = options.store;
@@ -151,7 +150,7 @@ export class SessionHostTools {
     this.publish = options.publish;
     this.denials = options.denials;
     this.desktop = options.desktop;
-    this.botProductivity = options.botProductivity;
+    this.assistantTools = options.assistantTools;
     this.onDesktopTelemetry = options.onDesktopTelemetry;
   }
 
@@ -354,7 +353,7 @@ export class SessionHostTools {
       try {
         if (!scope.active()) throw new ApiError(40301, '当前轮次授权已失效');
         if (context.depth !== 0 || context.permissionCap === 'read_only'
-            || Boolean(context.botId ?? this.store.session(context.sessionId).botId)) {
+            || Boolean(this.store.session(context.sessionId).assistantTopicKind)) {
           throw new ApiError(40301, '只读受限轮次或守护 Bot 不能调用电脑操作');
         }
         const result = await spec.run(input, scope);
@@ -499,11 +498,7 @@ export class SessionHostTools {
     const session = this.store.session(context.sessionId);
     const root = this.store.workspace(session.workspaceId).rootPath;
     const readOnly = context.permissionCap === 'read_only';
-    const isBotTurn = Boolean(context.botId ?? session.botId);
-    const botSessionKind = isBotTurn
-      ? this.store.get<{ kind: string }>('SELECT kind FROM bot_sessions WHERE session_id=? LIMIT 1',
-        context.sessionId)?.kind
-      : undefined;
+    const isAssistantTopic = Boolean(session.assistantTopicKind);
     const plugins = this.readyPlugins();
     // 按需加载的工具组并入本轮的 MCP 工具清单；这里只认已安装且可用的插件，审批入口不变。
     for (const group of resolveToolGroups(this.store.extensions().plugins, context.toolGroups)) plugins.add(group);
@@ -615,7 +610,7 @@ export class SessionHostTools {
         specs.browser_request_human_handoff, context, root, plugins));
     }
     // 电脑操作默认关闭；未启用、只读受限轮次或守护 Bot 均不向外部 Agent 注册 desktop_* 工具。
-    if (context.depth === 0 && !readOnly && !isBotTurn && this.desktop?.toolsAvailable()) {
+    if (context.depth === 0 && !readOnly && !isAssistantTopic && this.desktop?.toolsAvailable()) {
       const specs = desktopToolSpecs(this.desktop);
       for (const name of this.desktop.registeredTools(context.sessionId)) {
         this.hostToolMeta.set(name, {
@@ -625,15 +620,14 @@ export class SessionHostTools {
         tools.push(this.desktopTool(name, specs[name], context));
       }
     }
-    if (context.depth === 0 && isBotTurn && this.botProductivity
-        && (botSessionKind === 'home' || botSessionKind === 'extra')) {
-      const productivityContext: BotProductivityContext = {
+    if (context.depth === 0 && isAssistantTopic && this.assistantTools) {
+      const assistantContext: AssistantToolContext = {
         sessionId: context.sessionId,
         turnId: context.turnId,
-        ...(context.botId ? { botId: context.botId } : {}),
+        workspaceId: session.assistantWorkspaceId ?? null,
         signal: context.signal,
       };
-      for (const [name, rawSpec] of Object.entries(botProductivityToolSpecs(this.botProductivity, productivityContext))) {
+      for (const [name, rawSpec] of Object.entries(assistantToolSpecs(this.assistantTools, assistantContext))) {
         const spec = rawSpec as {
           description: string;
           schema: z.ZodType;
@@ -642,32 +636,6 @@ export class SessionHostTools {
         tools.push(hostTool(name, spec.description, spec.schema as z.ZodType<object>,
           input => Promise.resolve(spec.run(input))));
       }
-    }
-    if (context.depth === 0 && context.turnId && this.store.get(
-      `SELECT 1 AS present FROM execution_runs
-       WHERE session_id=? AND turn_id=? AND trigger='scheduled' LIMIT 1`,
-      context.sessionId, context.turnId,
-    )) {
-      tools.push(hostTool(
-        'report_bot_schedule_result',
-        '为本次定时检查记录结构化业务结论。normal 仅用于已核验无异常；发现业务异常用 anomaly；无法确认用 unknown。该工具不授予任何执行权限。',
-        botScheduleResultReportSchema,
-        async input => {
-          const payload = {
-            sessionId: context.sessionId, turnId: context.turnId, ...input,
-            recordedAt: new Date().toISOString(),
-          };
-          if (this.writer) {
-            await this.writer.run({
-              type: 'appendEvent', sessionId: context.sessionId, role: 'tool',
-              eventType: 'bot_schedule_check_result', payload, turnId: context.turnId,
-            });
-          } else {
-            this.store.append(context.sessionId, 'tool', 'bot_schedule_check_result', payload);
-          }
-          return { recorded: true, status: input.status };
-        },
-      ));
     }
     return tools;
   }

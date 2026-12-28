@@ -1,6 +1,6 @@
-import type { BotProfile, BotSchedule, ProjectTask } from "../types/contract";
+import type { ProjectTask } from "../types/contract";
 
-/** 全局 SSE 触发 Bot / 任务列表局部刷新时的防抖窗口。 */
+/** 全局 SSE 触发任务列表局部刷新时的防抖窗口。 */
 export const PROJECT_CONTROL_LIVE_DEBOUNCE_MS = 150;
 
 /**
@@ -41,42 +41,6 @@ export function isTaskDetailActionable(
   );
 }
 
-export type BotSectionState<T> = {
-  data: T;
-  loading: boolean;
-  error: string;
-};
-
-export type BotDetailBucket = {
-  schedules: BotSectionState<BotSchedule[]>;
-  memories: BotSectionState<import("../types/contract").BotMemory[]>;
-  suggestions: BotSectionState<import("../types/contract").BotMemorySuggestion[]>;
-  runs: BotSectionState<import("../types/contract").ExecutionRun[]>;
-  usage: BotSectionState<import("../types/contract").BotUsageSummary | null>;
-};
-
-export function createEmptyBotDetailBucket(): BotDetailBucket {
-  return {
-    schedules: { data: [], loading: false, error: "" },
-    memories: { data: [], loading: false, error: "" },
-    suggestions: { data: [], loading: false, error: "" },
-    runs: { data: [], loading: false, error: "" },
-    usage: { data: null, loading: false, error: "" },
-  };
-}
-
-/** 按 Bot ID 单独更新详情分区，确保迟到回执与失败只影响对应 Bot，绝不串到新页面。 */
-export function updateBotDetailBucket(
-  buckets: Record<string, BotDetailBucket>,
-  botId: string,
-  updater: (current: BotDetailBucket) => BotDetailBucket,
-): Record<string, BotDetailBucket> {
-  const current = buckets[botId] ?? createEmptyBotDetailBucket();
-  const next = updater(current);
-  if (next === current) return buckets;
-  return { ...buckets, [botId]: next };
-}
-
 /**
  * 实时刷新已加载多页任务时使用同一筛选条件重走游标：
  * - 总数固定沿用首屏返回的 total，避免后续页或游标影响导致缩水；
@@ -115,18 +79,6 @@ export async function collectProjectTaskPages<T extends { id: string }>(
     nextBefore = current.nextBefore && !cursors.has(current.nextBefore) ? current.nextBefore : undefined;
   }
   return { items: collected, total: first.total, nextBefore };
-}
-
-/** 列表刷新后确定 Bot 选中项：优先保留仍存在的旧选中，归档项被移除时回退到首项或空。 */
-export function resolveBotSelection(
-  previousId: string | null,
-  bots: BotProfile[],
-  focusedId?: string | null,
-): string | null {
-  const wanted = focusedId ?? previousId;
-  if (wanted && bots.some(bot => bot.id === wanted)) return wanted;
-  if (previousId && bots.some(bot => bot.id === previousId)) return previousId;
-  return bots[0]?.id ?? null;
 }
 
 /** 列表刷新后确定任务卡选中项：归档/过滤掉当前项时清空或回退首项，分页追加时保留原选中；显式聚焦目标时绝不回退到首屏第一项。 */
@@ -223,20 +175,4 @@ export function updateEntityDraft<T>(
 export function memoryBudgetPercent(used: number, cap: number): number {
   if (!Number.isFinite(used) || !Number.isFinite(cap) || cap <= 0 || used <= 0) return 0;
   return Math.min(100, Math.round(used / cap * 100));
-}
-
-/** 修改目标分支或任务类型时，旧增量审查游标可能失效，需要明确询问是否重置。 */
-export function scheduleCursorSensitiveChange(
-  previous: Pick<BotSchedule, "jobKind" | "targetRef" | "lastSuccessfulCursor">,
-  next: { jobKind: string; targetRef: string },
-): boolean {
-  if (!previous.lastSuccessfulCursor) return false;
-  return previous.jobKind !== next.jobKind || (previous.targetRef ?? "").trim() !== next.targetRef.trim();
-}
-
-/** 编辑计划时保留原有补跑策略；只有新建计划才使用 latest 默认值。 */
-export function scheduleCatchUpPolicy(
-  schedule: Pick<BotSchedule, "catchUpPolicy"> | null | undefined,
-): BotSchedule["catchUpPolicy"] {
-  return schedule?.catchUpPolicy ?? "latest";
 }

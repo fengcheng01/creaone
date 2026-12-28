@@ -3,24 +3,16 @@ import test from "node:test";
 import {
   PROJECT_CONTROL_LIVE_DEBOUNCE_MS,
   collectProjectTaskPages,
-  createEmptyBotDetailBucket,
   createLiveOpenHandler,
   isCurrentLiveResponse,
   isTaskDetailActionable,
   memoryBudgetPercent,
   pickLiveTaskDetail,
   reconcileCriterionResolutions,
-  resolveBotSelection,
   resolveTaskSelection,
-  scheduleCatchUpPolicy,
-  scheduleCursorSensitiveChange,
-  updateBotDetailBucket,
   updateEntityDraft,
 } from "../src/utils/projectControlLive.ts";
-import { nextScheduleDuePreview, resolveScheduleNextDuePreview } from "../src/utils/schedulePreview.ts";
-import { nextScheduleDue, resolveUpdatedScheduleNextDue } from "../../src/shared/project-control.ts";
 
-const bot = (id) => ({ id, name: id });
 const task = (id, revision) => ({ id, revision, title: id });
 
 test("SSE 局部刷新防抖窗口固定为 150ms，刷新不重建本地草稿对象", () => {
@@ -32,33 +24,11 @@ test("SSE 局部刷新防抖窗口固定为 150ms，刷新不重建本地草稿�
   assert.equal(pickLiveTaskDetail(null, newer), newer);
 });
 
-test("Bot 归档后从列表移除：清除已归档选中并回退到首个可用 Bot，空列表回空", () => {
-  assert.equal(resolveBotSelection("archived", [bot("kept")]), "kept");
-  assert.equal(resolveBotSelection("archived", []), null, "没有可用 Bot 时不得保留已归档选中");
-  assert.equal(resolveBotSelection("kept", [bot("kept"), bot("other")]), "kept");
-  assert.equal(resolveBotSelection("archived", [bot("kept"), bot("other")], "other"), "other");
-});
-
 test("任务卡归档/过滤后不重新选中已归档项；分页追加保留当前选中", () => {
   assert.equal(resolveTaskSelection("archived", ["t2"]), "t2");
   assert.equal(resolveTaskSelection("archived", []), null);
   assert.equal(resolveTaskSelection("t2", ["t4"], { append: true }), "t2", "分页追加时即使首屏列表变化也保留用户当前选中");
   assert.equal(resolveTaskSelection(null, ["t1", "t2"], { focusedId: "t2" }), "t2");
-});
-
-test("渲染端计划预览与后端 nextScheduleDue 在主要规则上保持一致", () => {
-  const after = new Date("2026-12-25T10:00:00.000Z");
-  const rules = [
-    { scheduleType: "daily", time: "09:00" },
-    { scheduleType: "weekdays", time: "09:00" },
-    { scheduleType: "weekly", time: "17:00", weekdays: [1, 3, 5] },
-  ];
-  for (const rule of rules) {
-    assert.equal(
-      nextScheduleDuePreview(rule, "Asia/Shanghai", after),
-      nextScheduleDue(rule, "Asia/Shanghai", after),
-    );
-  }
 });
 
 test("异步详情响应按选中 ID、请求代次与修订号拒绝过期结果", () => {
@@ -140,31 +110,6 @@ test("记忆预算进度按单桶上限计算且封顶 100%，上限为零时返
   assert.equal(memoryBudgetPercent(100, 0), 0);
 });
 
-test("计划编辑仅在存在旧游标且目标分支或审查类型变化时要求确认重置", () => {
-  const schedule = {
-    jobKind: "incremental_review", targetRef: "main", lastSuccessfulCursor: "a".repeat(40),
-  };
-  assert.equal(scheduleCursorSensitiveChange(schedule, {
-    jobKind: "incremental_review", targetRef: "release",
-  }), true);
-  assert.equal(scheduleCursorSensitiveChange(schedule, {
-    jobKind: "regression", targetRef: "main",
-  }), true);
-  assert.equal(scheduleCursorSensitiveChange(schedule, {
-    jobKind: "incremental_review", targetRef: "main",
-  }), false, "只改时间或提示词时保留游标");
-  assert.equal(scheduleCursorSensitiveChange({ ...schedule, lastSuccessfulCursor: null }, {
-    jobKind: "regression", targetRef: "release",
-  }), false, "没有旧游标时无需重置询问");
-});
-
-test("编辑计划继承原补跑策略，新建计划才默认 latest", () => {
-  assert.equal(scheduleCatchUpPolicy({ catchUpPolicy: "skip" }), "skip");
-  assert.equal(scheduleCatchUpPolicy({ catchUpPolicy: "latest" }), "latest");
-  assert.equal(scheduleCatchUpPolicy(null), "latest");
-  assert.equal(scheduleCatchUpPolicy(undefined), "latest");
-});
-
 test("R01 仅当选中 ID 与就绪详情 ID 严格一致时才允许执行写操作", () => {
   const taskA = task("task-a", 1);
   assert.equal(isTaskDetailActionable("task-a", { status: "ready", task: taskA }), true);
@@ -191,63 +136,6 @@ test("R07 collectProjectTaskPages 始终沿用首屏 total，游标停滞或无�
   const resStalled = await collectProjectTaskPages(async before => stalled.get(before), 5);
   assert.deepEqual(resStalled.items.map(item => item.id), ["t1"]);
   assert.equal(resStalled.nextBefore, undefined);
-});
-
-test("R08 updateBotDetailBucket 严格按 Bot ID 隔离分区状态", () => {
-  let buckets = updateBotDetailBucket({}, "bot-a", () => ({
-    ...createEmptyBotDetailBucket(),
-    usage: { data: { calls: 78 }, loading: false, error: "" },
-  }));
-  buckets = updateBotDetailBucket(buckets, "bot-b", () => ({
-    ...createEmptyBotDetailBucket(),
-    usage: { data: null, loading: false, error: "读取失败" },
-  }));
-  assert.equal(buckets["bot-a"].usage.data.calls, 78);
-  assert.equal(buckets["bot-b"].usage.data, null);
-  assert.equal(buckets["bot-b"].usage.error, "读取失败");
-});
-
-test("R09 前后端在间隔计划仅改文案时保持原定锚点，改周期则重算", () => {
-  const schedule = {
-    enabled: true,
-    timezone: "Asia/Shanghai",
-    normalizedRule: { scheduleType: "interval", everyMinutes: 60 },
-    nextDueAt: "2026-12-27T02:00:00.000Z",
-  };
-  const at0955 = new Date("2026-12-27T01:55:00.000Z");
-  const frontSame = resolveScheduleNextDuePreview(schedule, schedule.normalizedRule, "Asia/Shanghai", true, at0955);
-  const backSame = resolveUpdatedScheduleNextDue(schedule, {
-    enabled: true, timezone: "Asia/Shanghai", rule: schedule.normalizedRule,
-  }, at0955);
-  assert.equal(frontSame.preserved, true);
-  assert.equal(frontSame.nextDueAt, backSame);
-  assert.equal(frontSame.nextDueAt, "2026-12-27T02:00:00.000Z");
-
-  // 含 startAt 的间隔计划改文案也保持不变
-  const withStart = {
-    ...schedule,
-    normalizedRule: { scheduleType: "interval", everyMinutes: 60, startAt: "2026-12-27T01:00:00.000Z" },
-  };
-  assert.equal(
-    resolveScheduleNextDuePreview(withStart, withStart.normalizedRule, "Asia/Shanghai", true, at0955).nextDueAt,
-    "2026-12-27T02:00:00.000Z",
-  );
-
-  // 已跨过到期点 10:01 仍保留原锚点
-  const at1001 = new Date("2026-12-27T02:01:00.000Z");
-  assert.equal(
-    resolveScheduleNextDuePreview(schedule, schedule.normalizedRule, "Asia/Shanghai", true, at1001).nextDueAt,
-    "2026-12-27T02:00:00.000Z",
-  );
-
-  // 修改周期为 30 分钟 -> 前后端一致重算
-  const changed = { scheduleType: "interval", everyMinutes: 30 };
-  const frontChanged = resolveScheduleNextDuePreview(schedule, changed, "Asia/Shanghai", true, at0955);
-  const backChanged = resolveUpdatedScheduleNextDue(schedule, {
-    enabled: true, timezone: "Asia/Shanghai", rule: changed,
-  }, at0955);
-  assert.equal(frontChanged.preserved, false);
-  assert.equal(frontChanged.nextDueAt, backChanged);
 });
 
 test("F01 reconcileCriterionResolutions 在条件改写、删除或状态变化时失效旧草稿", () => {

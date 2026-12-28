@@ -1,104 +1,124 @@
 import type { Store } from '../storage/db.ts';
 import type { DatabaseWriter } from '../storage/database-writer.ts';
+import { PersonalAssistantRepository } from '../storage/personal-assistant-repository.ts';
 import type { MemoryBudgetSnapshot } from '../shared/project-control.ts';
 import {
-  buildMemoryBudgetContext, type MemoryBudgetEntry, type MemoryBudgetInput,
+  buildMemoryBudgetContext,
+  type MemoryBudgetEntry,
+  type MemoryBudgetInput,
 } from '../../common/memory-budget.ts';
 import { clipContextText } from './context-text.ts';
 
-/** Bot 身份与长期职责提示（上限 2KB）。高于底层执行引擎默认自我介绍，只作行为指引，不放宽运行时权限上限。 */
-export function buildBotIdentityContext(
-  store: Pick<Store, 'get'>, workspaceId: string, botId?: string, effectivePermissionCap?: 'read_only',
+/**
+ * 构建 V2.1 全局唯一长期个人助手身份与权限边界提示（上限 2KB）。
+ * 优先级高于底层执行引擎默认自我介绍，但不放宽运行时权限上限。
+ */
+export function buildAssistantIdentityContext(
+  store: Store,
+  explicitWorkspaceId?: string | null,
 ): string {
-  if (!botId) return '';
-  const bot = store.get<{ name: string; botKind: string; purpose: string; permissionCap: string }>(
-    `SELECT name, bot_kind AS botKind, purpose, permission_cap AS permissionCap FROM bot_profiles
-      WHERE id=? AND archived_at IS NULL`, botId,
-  );
-  if (!bot) return '';
-  const workspace = store.get<{ name: string }>('SELECT name FROM workspaces WHERE id=?', workspaceId);
-  const effectiveCap = effectivePermissionCap === 'read_only' || bot.permissionCap === 'read_only'
-    ? 'read_only'
-    : 'standard';
-  const capLabel = effectiveCap === 'read_only' ? '只读保护' : '标准审批';
-  const kindLabel = bot.botKind === 'personal' ? '个人助理 Bot' : '项目专家 Bot';
-  const capDesc = effectiveCap === 'read_only'
-    ? '只读保护（仅可在授权范围内分析与阅读，禁止修改文件、提交代码、运行破坏性命令或宣称拥有写入权限）'
-    : '标准审批（受工作空间边界与用户审批约束，不宣称未经授权的操作能力）';
-  const purpose = bot.purpose.trim() || '在授权工作空间内围绕用户需求提供专业分析与协助。';
+  const repo = new PersonalAssistantRepository(store);
+  const profile = repo.getProfile();
+  const capLabel = profile.permissionCap === 'read_only' ? '只读保护' : '标准审批';
+  const capDesc = profile.permissionCap === 'read_only'
+    ? '只读保护（仅可在授权范围内分析与阅读，禁止修改文件、提交代码、运行破坏性命令）'
+    : '标准审批（受授权项目边界与高风险审批门禁约束，不宣称未授权能力）';
+  const authorizedNames = profile.authorizedWorkspaceIds
+    .map(wsId => store.get<{ name: string }>('SELECT name FROM workspaces WHERE id=?', wsId)?.name)
+    .filter((name): name is string => Boolean(name));
+  const boundWsName = explicitWorkspaceId && repo.isWorkspaceAuthorized(explicitWorkspaceId, profile)
+    ? store.get<{ name: string }>('SELECT name FROM workspaces WHERE id=?', explicitWorkspaceId)?.name
+    : undefined;
   const lines = [
-    `当前 Bot 身份：${bot.name}（权限上限：${capLabel}，类型：CreaOne ${kindLabel}）`,
-    workspace?.name ? `当前授权工作空间：${workspace.name}` : '',
+    `当前个人助手身份：${profile.name}（CreaOne 全局唯一长期个人助手，权限上限：${capLabel}）`,
+    authorizedNames.length
+      ? `已授权项目：${authorizedNames.join('、')}`
+      : '已授权项目：暂无（需用户显式授权后才可访问项目记忆或执行项目任务）',
+    boundWsName ? `当前话题显式绑定项目：${boundWsName}` : '当前话题绑定项目：未绑定（多授权项目时不得盲猜目标项目）',
     `生效权限边界：${capDesc}`,
-    `长期职责与边界：${purpose}`,
-    `回答原则（优先级高于底层执行引擎默认自我介绍）：当用户询问“你是谁”或“可以帮我干什么”时，必须以「${bot.name}」的身份结合上述职责与真实权限边界作答；不要把底层执行引擎（如 Codex、Antigravity、Claude Code）当作你的产品身份，也不得宣称拥有未授权的能力。切换底层引擎后，你的 Bot 身份、职责与独立记忆保持不变。`,
-  ].filter(Boolean).join('\n');
+    `沟通风格与偏好：${profile.stylePrompt}`,
+    `回答原则：必须以「${profile.name}」的身份作答，不要把底层执行引擎（如 Codex、Claude Code）当作你的产品身份。切换底座引擎后，身份、记忆与授权边界保持不变。`,
+  ].join('\n');
   return clipContextText(lines, 2_048, true);
 }
 
+/**
+ * 构建 V2.1 个人助手记忆上下文（单一权威表 assistant_memories，绝不混拼旧 memories 表）。
+ * 仅读取 scope='personal' 与显式已授权 workspaceId 的记忆，并走统一预算裁剪。
+ */
+export function buildAssistantMemoryContext(
+  store: Store,
+  options: { workspaceId?: string | null; query?: string; limit?: number } = {},
+): string {
+  const repo = new PersonalAssistantRepository(store);
+  const items = repo.searchMemoriesForContext({
+    workspaceId: options.workspaceId ?? null,
+    query: options.query,
+    limit: options.limit ?? 30,
+  });
+  if (!items.length) return '';
+  const ruleEntries: MemoryBudgetEntry[] = [];
+  const expEntries: MemoryBudgetEntry[] = [];
+  for (const item of items) {
+    const scopeLabel = item.scope === 'personal' ? '个人' : '已授权项目';
+    const entry: MemoryBudgetEntry = {
+      id: item.id,
+      label: item.kind === 'rule' ? `${scopeLabel}规则` : item.kind === 'fact' ? `${scopeLabel}事实` : `${scopeLabel}经验`,
+      title: item.title,
+      content: item.content,
+    };
+    if (item.kind === 'rule') ruleEntries.push(entry);
+    else expEntries.push(entry);
+  }
+  const result = buildMemoryBudgetContext({
+    user: [],
+    project: [],
+    botRules: ruleEntries,
+    botExperience: expEntries,
+    botFirst: true,
+  });
+  if (result.selectedIds.length > 0) {
+    repo.touchMemoryUsage(result.selectedIds);
+  }
+  return result.text;
+}
+
 function collectMemoryBudgetInput(
-  store: Pick<Store, 'memories' | 'all'>, workspaceId: string, botId?: string,
+  store: Pick<Store, 'memories'>,
+  workspaceId: string,
 ): MemoryBudgetInput {
   const memories = store.memories(workspaceId);
-  // 停用的记忆保留在库里但不再注入；列表已按常驻优先、最近更新排序。
   const active = memories.filter(memory => memory.enabled);
   const make = (scope: 'user' | 'project'): MemoryBudgetEntry[] => active
     .filter(memory => memory.scope === scope)
     .map(memory => ({
       label: scope === 'project' ? '工作空间' : '个人', title: memory.title, content: memory.content,
     }));
-  const botMemories = botId ? store.all<{ id: string; kind: string; title: string; content: string }>(
-    `SELECT id, kind, title, content FROM bot_memories WHERE bot_id=? AND workspace_id=?
-      AND enabled=1 AND obsolete=0 AND archived_at IS NULL AND kind IN ('rule','fact','experience')
-      ORDER BY pinned DESC, verified DESC, updated_at DESC`,
-    botId, workspaceId,
-  ) : [];
   return {
     user: make('user'),
     project: make('project'),
-    botRules: botMemories.filter(item => item.kind === 'rule').map(item => ({
-      id: item.id, label: 'Bot 规则', title: item.title, content: item.content,
-    })),
-    botExperience: botMemories.filter(item => item.kind !== 'rule').map(item => ({
-      id: item.id, label: 'Bot 经验', title: item.title, content: item.content,
-    })),
-    botFirst: Boolean(botId),
+    botRules: [],
+    botExperience: [],
+    botFirst: false,
   };
 }
 
-/** Select workspace rules first and read from storage on each new turn or Worker. */
+/** 普通项目会话记忆上下文（仅读取旧工作空间 memories 表；个人助手话题请走 buildAssistantMemoryContext）。 */
 export function buildMemoryContext(
-  store: Pick<Store, 'memories' | 'all'> & Partial<Pick<Store, 'run'>>,
-  workspaceId: string, botId?: string,
-  writer?: Pick<DatabaseWriter, 'enqueue'>,
-) {
-  const input = collectMemoryBudgetInput(store, workspaceId, botId);
-  if (!input.user.length && !input.project.length && !input.botRules.length && !input.botExperience.length) return '';
-  const result = buildMemoryBudgetContext(input);
-  if (store.run && result.selectedIds.length > 0) {
-    const usedAt = new Date().toISOString();
-    const threshold = new Date(Date.now() - 60_000).toISOString();
-    if (writer) {
-      writer.enqueue({
-        type: 'touchBotMemoryUsage',
-        ids: result.selectedIds,
-        usedAt,
-        threshold,
-      });
-    } else {
-      store.run(
-        `UPDATE bot_memories SET last_used_at=? WHERE id IN (${result.selectedIds.map(() => '?').join(',')})
-          AND (last_used_at IS NULL OR last_used_at < ?)`,
-        usedAt, ...result.selectedIds, threshold,
-      );
-    }
-  }
-  return result.text;
+  store: Pick<Store, 'memories'> & Partial<Pick<Store, 'run'>>,
+  workspaceId: string,
+  _unused?: string,
+  _writer?: Pick<DatabaseWriter, 'enqueue'>,
+): string {
+  const input = collectMemoryBudgetInput(store, workspaceId);
+  if (!input.user.length && !input.project.length) return '';
+  return buildMemoryBudgetContext(input).text;
 }
 
-/** 返回与 buildMemoryContext 完全同口径的实际注入量与动态经验上限，供 Bot 页面展示。 */
+/** 返回与 buildMemoryContext 同口径的预算快照。 */
 export function buildMemoryBudgetSnapshot(
-  store: Pick<Store, 'memories' | 'all'>, workspaceId: string, botId?: string,
+  store: Pick<Store, 'memories'>,
+  workspaceId: string,
 ): MemoryBudgetSnapshot {
-  return buildMemoryBudgetContext(collectMemoryBudgetInput(store, workspaceId, botId)).snapshot;
+  return buildMemoryBudgetContext(collectMemoryBudgetInput(store, workspaceId)).snapshot;
 }

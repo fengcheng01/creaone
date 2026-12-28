@@ -149,7 +149,7 @@ export interface RunFocus {
 export interface WorkbenchContextValue extends ReturnType<typeof useAppearance> {
   // 界面与主题状态
   osStyle: "mac" | "win";
-  mainView: "chat" | "studio" | "tasks" | "bots";
+  mainView: "chat" | "studio" | "tasks" | "assistant";
   studioMode: "design" | "runtime";
   studioSelectedNodeId: string | null;
   studioSelectedRunId: string | null;
@@ -163,7 +163,7 @@ export interface WorkbenchContextValue extends ReturnType<typeof useAppearance> 
   settingsOpen: boolean;
   settingsTab: SettingsTabType;
   toggleOsStyle: () => void;
-  setMainView: (view: "chat" | "studio" | "tasks" | "bots") => void;
+  setMainView: (view: "chat" | "studio" | "tasks" | "assistant") => void;
   setStudioMode: (mode: "design" | "runtime") => void;
   setStudioSelectedNodeId: (nodeId: string | null) => void;
   setStudioSelectedRunId: (runId: string | null) => void;

@@ -411,7 +411,7 @@ export const Sidebar: React.FC = () => {
   // 全文检索只过滤侧栏。会话上下文、草稿键与设置始终使用完整列表。
   const query = searchQuery.trim();
   const [matches, setMatches] = useState<{ query: string; ids: Set<string> } | null>(null);
-  const allSessions = useMemo(() => workspaceSessions.filter(session => !session.botId), [workspaceSessions]);
+  const allSessions = useMemo(() => workspaceSessions.filter(session => !session.assistantTopicKind), [workspaceSessions]);
   const sessionCount = allSessions.length;
   useEffect(() => {
     if (!query || runtimeStatus !== "online") {
@@ -861,9 +861,9 @@ export const Sidebar: React.FC = () => {
           </button>
         </div>
         <TaskButton />
-        <button className="task-open" onClick={() => setMainView("bots")}
-          aria-label="我的 Bot" title="我的 Bot">
-          <Bot size={16} />我的 Bot
+        <button className="task-open" onClick={() => setMainView("assistant")}
+          aria-label="个人助手" title="个人助手">
+          <Bot size={16} />个人助手
         </button>
         <div className="sidebar-scroll" ref={sidebarScrollRef}>
           <span className="sidebar-order-status" role="status" aria-live="polite">

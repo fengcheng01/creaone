@@ -176,15 +176,12 @@ import type {
   WorktreeReadyPayload
 } from "../types/contract";
 import type {
-  AcceptProjectTaskInput, AssignProjectTaskInput, BotConsultInput, BotConsultation, BotDelegateInput,
-  BotMemory, BotMemorySuggestion, BotProfile,
-  BotRoundtableArtifact, BotRoundtableDetail, BotRoundtableRound, BotRoundtableSummary,
-  BotSchedule, BotScheduleDraft,
-  BotScheduleDraftRequest, BotScheduleInput, BotTemplate, BotUsageSummary,
-  CreateBotInput, CreateBotMemoryInput, CreateProjectTaskInput, CreateRoundtableInput,
-  ExecutionRun, MemoryBudgetSnapshot, ProjectTask,
-  RoundtableControlInput, RoundtableCreateTaskInput, RoundtableMemberAddInput,
-  RoundtableMemberRemoveInput, RoundtableMessageInput, UpdateBotInput, UpdateRoundtableInput,
+  AcceptProjectTaskInput, AssignProjectTaskInput,
+  AssistantActionDraft, AssistantDraftConfirm, AssistantDraftConfirmResult, AssistantDraftCreate,
+  AssistantEngineSpec, AssistantMemory, AssistantMemoryCreate, AssistantMemoryPatch,
+  AssistantProfile, AssistantProfilePatch, AssistantProjectTaskCreate, AssistantTopic,
+  AssistantTopicCreate, AssistantUsageSummary, AssistantWatch, AssistantWatchCreate, AssistantWatchPatch,
+  CreateProjectTaskInput, ExecutionRun, ProjectTask,
 } from "../types/contract";
 import { INCREMENTAL_STREAM_EVENTS } from "../utils/streamBatch.ts";
 import { SseFrameParser } from "../utils/sseParser.ts";
@@ -343,231 +340,134 @@ class CreaOneApiClient {
     return this.config.baseUrl;
   }
 
-  public async bots(workspaceId?: string): Promise<BotProfile[]> {
-    const query = workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : "";
-    return this.request<BotProfile[]>(`/bots${query}`);
-  }
-  public async botTemplates(): Promise<BotTemplate[]> {
-    return this.request<BotTemplate[]>("/bots/templates");
+  /** 获取全局唯一长期个人助手配置。 */
+  public async assistantProfile(): Promise<AssistantProfile> {
+    return this.request<AssistantProfile>("/assistant/profile");
   }
 
-  public async createBot(input: CreateBotInput): Promise<BotProfile> {
-    return this.request<BotProfile>("/bots", { method: "POST", body: JSON.stringify(input) });
-  }
-
-  public async updateBot(id: string, input: UpdateBotInput): Promise<BotProfile> {
-    return this.request<BotProfile>(`/bots/${encodeURIComponent(id)}`, {
+  /** 更新个人助手配置（支持 CAS expectedRevision）。 */
+  public async updateAssistantProfile(input: AssistantProfilePatch): Promise<AssistantProfile> {
+    return this.request<AssistantProfile>("/assistant/profile", {
       method: "PATCH", body: JSON.stringify(input),
     });
   }
 
-  public async archiveBot(id: string, expectedRevision?: number): Promise<BotProfile> {
-    return this.request<BotProfile>(`/bots/${encodeURIComponent(id)}/archive`, {
+  /** 获取当日个人助手预算与频率汇总。 */
+  public async assistantUsage(day?: string): Promise<AssistantUsageSummary> {
+    const query = day ? `?day=${encodeURIComponent(day)}` : "";
+    return this.request<AssistantUsageSummary>(`/assistant/usage${query}`);
+  }
+
+  /** 获取全部个人助手话题（含唯一主对话）。 */
+  public async assistantTopics(): Promise<AssistantTopic[]> {
+    return this.request<AssistantTopic[]>("/assistant/topics");
+  }
+
+  /** 创建独立个人助手话题（可显式绑定已授权项目）。 */
+  public async createAssistantTopic(input: AssistantTopicCreate = {}): Promise<AssistantTopic> {
+    return this.request<AssistantTopic>("/assistant/topics", {
+      method: "POST", body: JSON.stringify(input),
+    });
+  }
+
+  /** 切换话题待生效底座或助手默认底座。 */
+  public async switchAssistantEngine(
+    sessionId: string,
+    scope: "topic" | "default",
+    engine: AssistantEngineSpec,
+  ): Promise<{ topic?: AssistantTopic; profile?: AssistantProfile }> {
+    return this.request(`/assistant/topics/${encodeURIComponent(sessionId)}/engine`, {
+      method: "POST", body: JSON.stringify({ scope, engine }),
+    });
+  }
+
+  /** 一键清除本话题临时覆盖与待生效切换，恢复助手默认底座。 */
+  public async clearAssistantTopicEngine(sessionId: string): Promise<AssistantTopic> {
+    return this.request<AssistantTopic>(`/assistant/topics/${encodeURIComponent(sessionId)}/engine`, {
+      method: "DELETE",
+    });
+  }
+
+  /** 获取单一权威表中的个人助手记忆。 */
+  public async assistantMemories(query: { scope?: string; q?: string; includeExpired?: boolean } = {}): Promise<AssistantMemory[]> {
+    const params = new URLSearchParams();
+    if (query.scope) params.set("scope", query.scope);
+    if (query.q) params.set("q", query.q);
+    if (query.includeExpired) params.set("includeExpired", "1");
+    const suffix = params.toString();
+    return this.request<AssistantMemory[]>(`/assistant/memories${suffix ? `?${suffix}` : ""}`);
+  }
+
+  public async createAssistantMemory(input: AssistantMemoryCreate): Promise<AssistantMemory> {
+    return this.request<AssistantMemory>("/assistant/memories", {
+      method: "POST", body: JSON.stringify(input),
+    });
+  }
+
+  public async updateAssistantMemory(id: string, input: AssistantMemoryPatch): Promise<AssistantMemory> {
+    return this.request<AssistantMemory>(`/assistant/memories/${encodeURIComponent(id)}`, {
+      method: "PATCH", body: JSON.stringify(input),
+    });
+  }
+
+  public async deleteAssistantMemory(id: string): Promise<{ id: string }> {
+    return this.request<{ id: string }>(`/assistant/memories/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  }
+
+  /** 获取条件守望与周期检查列表。 */
+  public async assistantWatches(): Promise<AssistantWatch[]> {
+    return this.request<AssistantWatch[]>("/assistant/watches");
+  }
+
+  public async createAssistantWatch(input: AssistantWatchCreate): Promise<{ watch: AssistantWatch; duplicate: boolean }> {
+    return this.request(`/assistant/watches`, {
+      method: "POST", body: JSON.stringify(input),
+    });
+  }
+
+  public async updateAssistantWatch(id: string, input: AssistantWatchPatch): Promise<AssistantWatch> {
+    return this.request<AssistantWatch>(`/assistant/watches/${encodeURIComponent(id)}`, {
+      method: "PATCH", body: JSON.stringify(input),
+    });
+  }
+
+  public async deleteAssistantWatch(id: string): Promise<{ id: string }> {
+    return this.request<{ id: string }>(`/assistant/watches/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  }
+
+  /** 持久化待确认草案列表与幂等确认/取消。 */
+  public async assistantDrafts(topicId?: string): Promise<AssistantActionDraft[]> {
+    const query = topicId ? `?topicId=${encodeURIComponent(topicId)}` : "";
+    return this.request<AssistantActionDraft[]>(`/assistant/drafts${query}`);
+  }
+
+  public async createAssistantDraft(input: AssistantDraftCreate): Promise<{ draft: AssistantActionDraft; duplicate: boolean }> {
+    return this.request("/assistant/drafts", {
+      method: "POST", body: JSON.stringify(input),
+    });
+  }
+
+  public async confirmAssistantDraft(id: string, input: AssistantDraftConfirm = {}): Promise<AssistantDraftConfirmResult> {
+    return this.request(`/assistant/drafts/${encodeURIComponent(id)}/confirm`, {
+      method: "POST", body: JSON.stringify(input),
+    });
+  }
+
+  public async cancelAssistantDraft(id: string, expectedRevision?: number): Promise<AssistantActionDraft> {
+    return this.request(`/assistant/drafts/${encodeURIComponent(id)}/cancel`, {
       method: "POST", body: JSON.stringify(expectedRevision ? { expectedRevision } : {}),
     });
   }
 
-  public async botBySession(sessionId: string): Promise<BotProfile | null> {
-    return this.request<BotProfile | null>(`/bots/by-session/${encodeURIComponent(sessionId)}`);
-  }
-
-  public async openBotChat(id: string): Promise<Session> {
-    return this.request<Session>(`/bots/${encodeURIComponent(id)}/chat/open`, { method: "POST" });
-  }
-
-  public async newBotChat(id: string, workspaceId?: string): Promise<Session> {
-    const query = workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : "";
-    return this.request<Session>(`/bots/${encodeURIComponent(id)}/chat/new${query}`, { method: "POST" });
-  }
-
-  public async botMemories(id: string, workspaceId?: string, includeDisabled = false): Promise<BotMemory[]> {
-    const query = new URLSearchParams();
-    if (workspaceId) query.set("workspaceId", workspaceId);
-    if (includeDisabled) query.set("includeDisabled", "1");
-    const suffix = query.toString();
-    return this.request<BotMemory[]>(`/bots/${encodeURIComponent(id)}/memories${suffix ? `?${suffix}` : ""}`);
-  }
-
-  public async createBotMemory(id: string, input: CreateBotMemoryInput): Promise<BotMemory> {
-    return this.request<BotMemory>(`/bots/${encodeURIComponent(id)}/memories`, {
+  /** 目标明确且已授权时直接幂等创建/启动项目任务。 */
+  public async createAssistantProjectTask(input: AssistantProjectTaskCreate): Promise<AssistantDraftConfirmResult> {
+    return this.request("/assistant/project-tasks", {
       method: "POST", body: JSON.stringify(input),
     });
-  }
-
-  public async updateBotMemory(id: string, memoryId: string, input: Partial<CreateBotMemoryInput>): Promise<BotMemory> {
-    return this.request<BotMemory>(`/bots/${encodeURIComponent(id)}/memories/${encodeURIComponent(memoryId)}`, {
-      method: "PATCH", body: JSON.stringify(input),
-    });
-  }
-
-  public async deleteBotMemory(id: string, memoryId: string): Promise<{ id: string }> {
-    return this.request<{ id: string }>(
-      `/bots/${encodeURIComponent(id)}/memories/${encodeURIComponent(memoryId)}`, { method: "DELETE" },
-    );
-  }
-
-  public async botMemoryBudget(id: string): Promise<MemoryBudgetSnapshot> {
-    return this.request<MemoryBudgetSnapshot>(`/bots/${encodeURIComponent(id)}/memory-budget`);
-  }
-
-  public async botMemorySuggestions(id: string): Promise<BotMemorySuggestion[]> {
-    return this.request<BotMemorySuggestion[]>(`/bots/${encodeURIComponent(id)}/memories/suggestions`);
-  }
-
-  public async consultBot(id: string, input: BotConsultInput): Promise<BotConsultation> {
-    return this.request<BotConsultation>(`/bots/${encodeURIComponent(id)}/consult`, {
-      method: "POST", body: JSON.stringify(input),
-    });
-  }
-
-  public async delegateBotTask(id: string, input: BotDelegateInput): Promise<ProjectTask> {
-    return this.request<ProjectTask>(`/bots/${encodeURIComponent(id)}/delegate`, {
-      method: "POST", body: JSON.stringify(input),
-    });
-  }
-
-  public async botSchedules(id: string): Promise<BotSchedule[]> {
-    return this.request<BotSchedule[]>(`/bots/${encodeURIComponent(id)}/schedules`);
-  }
-  public async draftBotSchedule(id: string, input: BotScheduleDraftRequest): Promise<BotScheduleDraft> {
-    return this.request<BotScheduleDraft>(`/bots/${encodeURIComponent(id)}/schedules/draft`, {
-      method: "POST", body: JSON.stringify(input),
-    });
-  }
-  public async botUsage(id: string, day?: string): Promise<BotUsageSummary> {
-    const query = day ? `?day=${encodeURIComponent(day)}` : "";
-    return this.request<BotUsageSummary>(`/bots/${encodeURIComponent(id)}/usage${query}`);
-  }
-
-  public async createBotSchedule(id: string, input: BotScheduleInput): Promise<BotSchedule> {
-    return this.request<BotSchedule>(`/bots/${encodeURIComponent(id)}/schedules`, {
-      method: "POST", body: JSON.stringify(input),
-    });
-  }
-
-  public async updateBotSchedule(id: string, scheduleId: string, input: Partial<BotScheduleInput> & { resetCursor?: boolean }): Promise<BotSchedule> {
-    return this.request<BotSchedule>(
-      `/bots/${encodeURIComponent(id)}/schedules/${encodeURIComponent(scheduleId)}`,
-      { method: "PATCH", body: JSON.stringify(input) },
-    );
-  }
-
-  public async deleteBotSchedule(id: string, scheduleId: string): Promise<{ id: string }> {
-    return this.request<{ id: string }>(
-      `/bots/${encodeURIComponent(id)}/schedules/${encodeURIComponent(scheduleId)}`, { method: "DELETE" },
-    );
-  }
-
-  public async runBotScheduleNow(id: string, scheduleId: string): Promise<ExecutionRun> {
-    return this.request<ExecutionRun>(
-      `/bots/${encodeURIComponent(id)}/schedules/${encodeURIComponent(scheduleId)}/run-now`, { method: "POST" },
-    );
-  }
-
-  public async botRoundtables(query: { workspaceId?: string; includeArchived?: boolean } = {}): Promise<BotRoundtableSummary[]> {
-    const params = new URLSearchParams();
-    if (query.workspaceId) params.set("workspaceId", query.workspaceId);
-    if (query.includeArchived) params.set("includeArchived", "1");
-    const suffix = params.toString();
-    return this.request<BotRoundtableSummary[]>(`/bot-roundtables${suffix ? `?${suffix}` : ""}`);
-  }
-
-  public async createBotRoundtable(input: CreateRoundtableInput): Promise<BotRoundtableDetail> {
-    return this.request<BotRoundtableDetail>("/bot-roundtables", {
-      method: "POST", body: JSON.stringify(input),
-    });
-  }
-
-  public async botRoundtable(id: string): Promise<BotRoundtableDetail> {
-    return this.request<BotRoundtableDetail>(`/bot-roundtables/${encodeURIComponent(id)}`);
-  }
-
-  public async updateBotRoundtable(id: string, input: UpdateRoundtableInput): Promise<BotRoundtableDetail> {
-    return this.request<BotRoundtableDetail>(`/bot-roundtables/${encodeURIComponent(id)}`, {
-      method: "PATCH", body: JSON.stringify(input),
-    });
-  }
-
-  public async addBotRoundtableMember(id: string, input: RoundtableMemberAddInput): Promise<BotRoundtableDetail> {
-    return this.request<BotRoundtableDetail>(`/bot-roundtables/${encodeURIComponent(id)}/members`, {
-      method: "POST", body: JSON.stringify(input),
-    });
-  }
-
-  public async removeBotRoundtableMember(
-    id: string,
-    botId: string,
-    input: RoundtableMemberRemoveInput = {},
-  ): Promise<BotRoundtableDetail> {
-    const params = new URLSearchParams();
-    if (input.newHostBotId) params.set("newHostBotId", input.newHostBotId);
-    if (input.expectedRevision !== undefined) params.set("expectedRevision", String(input.expectedRevision));
-    const suffix = params.toString();
-    return this.request<BotRoundtableDetail>(
-      `/bot-roundtables/${encodeURIComponent(id)}/members/${encodeURIComponent(botId)}${suffix ? `?${suffix}` : ""}`,
-      { method: "DELETE" },
-    );
-  }
-
-  public async sendBotRoundtableMessage(
-    id: string,
-    input: RoundtableMessageInput,
-  ): Promise<{ roundtable: BotRoundtableDetail; round: BotRoundtableRound }> {
-    return this.request(`/bot-roundtables/${encodeURIComponent(id)}/messages`, {
-      method: "POST", body: JSON.stringify(input),
-    });
-  }
-
-  public async controlBotRoundtable(id: string, input: RoundtableControlInput): Promise<BotRoundtableDetail> {
-    return this.request<BotRoundtableDetail>(`/bot-roundtables/${encodeURIComponent(id)}/control`, {
-      method: "POST", body: JSON.stringify(input),
-    });
-  }
-
-  public async retryBotRoundtableTurn(id: string, turnId: string): Promise<BotRoundtableDetail> {
-    return this.request<BotRoundtableDetail>(
-      `/bot-roundtables/${encodeURIComponent(id)}/turns/${encodeURIComponent(turnId)}/retry`,
-      { method: "POST", body: JSON.stringify({}) },
-    );
-  }
-
-  public async skipBotRoundtableTurn(id: string, turnId: string): Promise<BotRoundtableDetail> {
-    return this.request<BotRoundtableDetail>(
-      `/bot-roundtables/${encodeURIComponent(id)}/turns/${encodeURIComponent(turnId)}/skip`,
-      { method: "POST", body: JSON.stringify({}) },
-    );
-  }
-
-  public async confirmBotRoundtableArtifact(
-    id: string,
-    artifactId: string,
-    confirmed = true,
-  ): Promise<BotRoundtableArtifact> {
-    return this.request<BotRoundtableArtifact>(
-      `/bot-roundtables/${encodeURIComponent(id)}/artifacts/${encodeURIComponent(artifactId)}/confirm`,
-      { method: "POST", body: JSON.stringify({ confirmed }) },
-    );
-  }
-
-  public async exportBotRoundtableArtifact(
-    id: string,
-    artifactId: string,
-  ): Promise<{ filename: string; markdown: string }> {
-    return this.request(
-      `/bot-roundtables/${encodeURIComponent(id)}/artifacts/${encodeURIComponent(artifactId)}/export`,
-      { method: "POST", body: JSON.stringify({}) },
-    );
-  }
-
-  public async createTaskFromRoundtableArtifact(
-    id: string,
-    artifactId: string,
-    input: RoundtableCreateTaskInput,
-  ): Promise<{ task: ProjectTask; artifact: BotRoundtableArtifact; deduplicated: boolean }> {
-    return this.request(
-      `/bot-roundtables/${encodeURIComponent(id)}/artifacts/${encodeURIComponent(artifactId)}/create-task`,
-      { method: "POST", body: JSON.stringify(input) },
-    );
   }
 
   public async projectTasks(query: {
@@ -646,7 +546,7 @@ class CreaOneApiClient {
   }
 
   public async executionRuns(query: {
-    botId?: string; taskId?: string; scheduleId?: string; sessionId?: string; status?: string; workspaceId?: string;
+    taskId?: string; watchId?: string; sessionId?: string; status?: string; workspaceId?: string;
     limit?: number; before?: string;
   } = {}): Promise<{ items: ExecutionRun[]; nextBefore?: string }> {
     const params = new URLSearchParams();
@@ -2214,7 +2114,7 @@ class CreaOneApiClient {
       onMcpServersUpdated?: () => void;
       onHarnessesUpdated?: (p: StreamEvents["harnesses_updated"]) => void;
       onProjectControlUpdated?: (p: StreamEvents["project_control_updated"]) => void;
-      onRoundtableTurnDelta?: (p: StreamEvents["roundtable_turn_delta"]) => void;
+      onAssistantUpdated?: (p: StreamEvents["assistant_updated"]) => void;
       onTurnCompleted?: (p: SseTurnCompletedPayload) => void;
       onTurnError?: (p: SseTurnErrorPayload) => void;
       onHeartbeat?: (p: SseHeartbeatPayload) => void;
@@ -2285,7 +2185,7 @@ class CreaOneApiClient {
     bind("mcp_servers_updated", handlers.onMcpServersUpdated);
     bind("harnesses_updated", handlers.onHarnessesUpdated);
     bind("project_control_updated", handlers.onProjectControlUpdated);
-    bind("roundtable_turn_delta", handlers.onRoundtableTurnDelta);
+    bind("assistant_updated", handlers.onAssistantUpdated);
     bind("turn_completed", handlers.onTurnCompleted);
     bind("turn_error", handlers.onTurnError);
     bind("task_usage", handlers.onTaskUsage);

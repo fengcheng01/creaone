@@ -7,7 +7,6 @@ import {
   type DesktopWindowIdentity,
 } from '../../common/computer-use.ts';
 import { normalizeShortcut } from './shortcuts.ts';
-import type { BotSessionKind } from './project-control.ts';
 import type { DagWorkflowRun } from './workflow-dag.ts';
 import {
   FALLBACK_CONTEXT_WINDOW,
@@ -2259,15 +2258,9 @@ export interface Session {
   activeModel?: string;
   activeProvider?: string;
   activeModelSource?: z.infer<typeof sessionModelSourceSchema>;
-  /** 由持久 Bot 会话绑定投影；客户端只读，不能据此提升权限。 */
-  botId?: string;
-  botSessionKind?: BotSessionKind;
-  botEnabled?: boolean;
-  botName?: string;
-  botAvatar?: string;
-  botPurpose?: string;
-  botKind?: 'project' | 'personal';
-  botPermissionCap?: 'read_only' | 'standard';
+  /** 由持久个人助手话题表投影；客户端只读，不能据此提升权限。 */
+  assistantTopicKind?: 'home' | 'extra';
+  assistantWorkspaceId?: string | null;
 }
 
 export interface HarnessContextStats {
@@ -4007,10 +4000,10 @@ export interface StreamEvents {
   mcp_servers_updated: { at: string };
   /** 后台异步复检发现引擎可用性、登录态、版本或模型清单变化时广播。 */
   harnesses_updated: { at: string; harnessIds: HarnessId[] };
-  /** 项目守护 Bot / 任务卡 / 定时计划 / 执行记录的轻量变更通知，前端按选中项局部刷新。 */
+  /** 项目任务与执行记录的轻量变更通知。 */
   project_control_updated: import('./project-control.ts').ProjectControlUpdatedPayload;
-  /** 圆桌讨论成员的逐字流式增量事件，复用现有全局 SSE 通道实时展示。 */
-  roundtable_turn_delta: import('./bot-roundtable.ts').RoundtableTurnDeltaPayload;
+  /** 个人助手配置、话题、记忆、守望与草案的轻量变更通知。 */
+  assistant_updated: import('./personal-assistant.ts').AssistantUpdatedPayload;
   heartbeat: { ts: number; replayGap?: boolean };
 }
 

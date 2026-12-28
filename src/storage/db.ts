@@ -141,16 +141,9 @@ const sessionColumns = 's.id, s.workspace_id AS workspaceId, w.name AS workspace
   's.compacted_before_seq AS compactedBeforeSeq, s.stats_json AS statsJson, ' +
   's.active_harness AS activeHarness, s.active_model AS activeModel, s.active_provider AS activeProvider, ' +
   's.active_model_source AS activeModelSource, ' +
-  'bs.bot_id AS botId, bs.kind AS botSessionKind, bp.name AS botName, bp.avatar AS botAvatar, ' +
-  'bp.purpose AS botPurpose, bp.bot_kind AS botKind, bp.permission_cap AS botPermissionCap, ' +
-  '(bp.enabled=1 AND bp.archived_at IS NULL) AS botEnabled';
+  'at.topic_kind AS assistantTopicKind, at.workspace_id AS assistantWorkspaceId';
 const sessionJoin = ' FROM sessions s JOIN workspaces w ON s.workspace_id=w.id ' +
-  'LEFT JOIN bot_sessions bs ON bs.rowid=(SELECT b.rowid FROM bot_sessions b WHERE b.session_id=s.id ' +
-  "ORDER BY CASE b.kind WHEN 'home' THEN 0 ELSE 1 END, b.created_at, b.rowid LIMIT 1) " +
-  'LEFT JOIN bot_profiles bp ON bp.id=bs.bot_id';
-// 排除圆桌讨论内部成员会话，避免其泄漏到普通会话列表、任务活动与任务历史统计。
-const excludeRoundtableSessionSql =
-  "NOT EXISTS (SELECT 1 FROM bot_sessions rbs WHERE rbs.session_id=s.id AND rbs.kind='roundtable')";
+  'LEFT JOIN assistant_topics at ON at.session_id=s.id';
 const memoryColumns = 'id, scope, workspace_id AS workspaceId, title, content, enabled, pinned, updated_at AS updatedAt';
 type MemoryRow = Omit<Memory, 'enabled' | 'pinned'> & { enabled: number; pinned: number };
 const memoryValue = ({ enabled, pinned, ...row }: MemoryRow): Memory => ({ ...row, enabled: Boolean(enabled), pinned: Boolean(pinned) });
@@ -195,8 +188,9 @@ type ProjectActionsRow = Omit<WorkspaceProjectActionsConfig, 'trusted'> & { trus
 type McpConfig = Pick<McpServer, 'connectionCipher' | 'riskLevel' | 'tools' | 'lastSuccessAt'>;
 type McpRow = Omit<McpServer, keyof McpConfig | 'enabled'> & { configJson: string; enabled: number };
 type EventRow = Omit<HistoryEvent, 'payload'> & { payloadJson: string };
-type SessionRow = Omit<Session, 'stats' | 'preferWorkBrowser' | 'pinned' | 'agentKeepAlive' | 'botEnabled'> & {
-  botEnabled: number | null;
+type SessionRow = Omit<Session, 'stats' | 'preferWorkBrowser' | 'pinned' | 'agentKeepAlive' | 'assistantTopicKind' | 'assistantWorkspaceId'> & {
+  assistantTopicKind: 'home' | 'extra' | null;
+  assistantWorkspaceId: string | null;
   statsJson: string;
   preferWorkBrowser: number;
   pinned: number;
@@ -453,7 +447,7 @@ function normalizeSavedCacheBreakdown(raw: unknown): SessionStats['cache'] | und
   return breakdown;
 }
 
-function sessionValue({ statsJson, activeModelSource, preferWorkBrowser, pinned, pinnedAt, agentKeepAlive, botEnabled, ...row }: SessionRow): Session {
+function sessionValue({ statsJson, activeModelSource, preferWorkBrowser, pinned, pinnedAt, agentKeepAlive, assistantTopicKind, assistantWorkspaceId, ...row }: SessionRow): Session {
   const stats: SessionStats = {
     rounds: 0, steps: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, totalTokens: 0,
     lastContextTokens: 0, contextWindow: DEFAULT_CONTEXT_WINDOW, tokensPerSec: 0, cacheHitRate: 0,
@@ -479,7 +473,7 @@ function sessionValue({ statsJson, activeModelSource, preferWorkBrowser, pinned,
   if (saved?.lastTurnTelemetry && typeof saved.lastTurnTelemetry === 'object') stats.lastTurnTelemetry = saved.lastTurnTelemetry;
   const modelSource = activeModelSource === 'default' || activeModelSource === 'native' || activeModelSource === 'creaone'
     ? activeModelSource : undefined;
-  return { ...row, ...(row.botId ? { botEnabled: botEnabled === 1 } : {}), ...(preferWorkBrowser === 1 ? { preferWorkBrowser: true } : {}),
+  return { ...row, ...(assistantTopicKind ? { assistantTopicKind, assistantWorkspaceId } : {}), ...(preferWorkBrowser === 1 ? { preferWorkBrowser: true } : {}),
     ...(pinned === 1 ? { pinned: true, ...(pinnedAt ? { pinnedAt } : {}) } : {}),
     ...(agentKeepAlive === 1 ? { agentKeepAlive: true } : {}),
     ...(modelSource ? { activeModelSource: modelSource } : {}), stats };
@@ -599,16 +593,8 @@ export class Store extends DatabaseConnection {
     return this.getWorkspaceProjectActions(workspaceId);
   }
 
-  /** 判断会话是否属于圆桌讨论内部隔离会话。 */
-  isRoundtableSession(sessionId: string): boolean {
-    return Boolean(this.get<{ found: number }>(
-      "SELECT 1 AS found FROM bot_sessions WHERE session_id=? AND kind='roundtable' LIMIT 1",
-      sessionId,
-    ));
-  }
-
   sessions(workspaceId?: string, query?: string, check?: () => void) {
-    const filters: string[] = [excludeRoundtableSessionSql];
+    const filters: string[] = [];
     const parameters: string[] = [];
     if (workspaceId) {
       filters.push('s.workspace_id=?');
@@ -2548,7 +2534,6 @@ export class Store extends DatabaseConnection {
         ORDER BY updated_at DESC,rowid DESC LIMIT 1)
       ${activeElapsed ? `LEFT JOIN task_usage tu ON tu.session_id=s.id AND tu.turn_id=(e.payload_json ->> 'turnId')
       LEFT JOIN task_usage wu ON wu.session_id=s.id AND wu.turn_id=w.turn_id` : ''}
-      WHERE ${excludeRoundtableSessionSql}
       ORDER BY s.updated_at DESC`, interruptedWorkflow);
     const result: SessionActivity[] = [];
     for (const row of rows) {
@@ -2712,7 +2697,6 @@ export class Store extends DatabaseConnection {
         LEFT JOIN task_usage tu ON tu.session_id=w.session_id AND tu.turn_id=w.turn_id
         WHERE w.status IN ('completed','halted','failed','cancelled')
           AND w.updated_at>=? AND w.updated_at<=?
-          AND ${excludeRoundtableSessionSql}
       ),
       dag_history AS (
         SELECT d.id AS id, d.session_id AS sessionId, s.title AS sessionTitle,
@@ -2733,7 +2717,6 @@ export class Store extends DatabaseConnection {
         LEFT JOIN task_usage tu ON tu.session_id=d.session_id AND tu.turn_id=d.turn_id
         WHERE d.status IN ('completed','blocked','failed','cancelled')
           AND d.updated_at>=? AND d.updated_at<=?
-          AND ${excludeRoundtableSessionSql}
       ),
       turn_candidates AS (
         SELECT e.session_id AS sessionId, s.title AS sessionTitle, ws.name AS workspaceName,
@@ -2774,7 +2757,6 @@ export class Store extends DatabaseConnection {
             SELECT 1 FROM dag_workflow_runs d WHERE d.session_id=e.session_id
               AND d.turn_id=json_extract(e.payload_json, '$.turnId')
           )
-          AND ${excludeRoundtableSessionSql}
       ),
       turn_history AS (
         SELECT recordId AS id, sessionId, sessionTitle, workspaceName, turnId, prompt,

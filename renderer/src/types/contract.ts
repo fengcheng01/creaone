@@ -11,20 +11,19 @@ export type {
 } from "../../../src/shared/contract.ts";
 import type * as Wire from "../../../src/shared/contract.ts";
 export type {
-  BotRoundtable, BotRoundtableArtifact, BotRoundtableDetail, BotRoundtableMember,
-  BotRoundtableRound, BotRoundtableSummary, BotRoundtableTurn, BotRoundtableUsageSummary,
-  CreateRoundtableInput, RoundtableControlInput, RoundtableCreateTaskInput,
-  RoundtableExecutionMode, RoundtableMemberAddInput, RoundtableMemberRemoveInput,
-  RoundtableMessageInput, RoundtableMode, RoundtablePausedFromStage, RoundtableRoundStage,
-  RoundtableStatus, RoundtableTurnDeltaPayload, RoundtableTurnStage, RoundtableTurnStatus, UpdateRoundtableInput,
-} from "../../../src/shared/bot-roundtable.ts";
+  AssistantActionDraft, AssistantBudgetAction, AssistantCheckMode, AssistantDraftConfirm,
+  AssistantDraftConfirmResult, AssistantDraftCreate, AssistantDraftKind, AssistantDraftStatus,
+  AssistantEngineSpec, AssistantMemory, AssistantMemoryCreate, AssistantMemoryKind, AssistantMemoryPatch,
+  AssistantNotifyPolicy, AssistantPermissionCap, AssistantProfile, AssistantProfilePatch,
+  AssistantProjectTaskCreate, AssistantStopPolicy, AssistantTopic, AssistantTopicCreate,
+  AssistantTopicEnginePatch, AssistantTopicKind, AssistantUpdatedPayload, AssistantUsageSummary,
+  AssistantWatch, AssistantWatchCreate, AssistantWatchKind, AssistantWatchPatch,
+  AssistantWatchTriggerResult,
+} from "../../../src/shared/personal-assistant.ts";
 export type {
-  AcceptanceCriterion, AcceptProjectTaskInput, AssignProjectTaskInput, BotConsultInput, BotConsultation,
-  BotDelegateInput, BotMemory, BotMemoryKind, BotMemorySuggestion, BotProfile,
-  BotSchedule, BotScheduleDraft, BotScheduleDraftRequest, BotScheduleInput, BotSessionBinding, BotTemplate,
-  BotUsageSummary, CreateBotInput, CreateBotMemoryInput, CreateProjectTaskInput,
-  ExecutionRun, ExecutionRunStatus, ExecutionTrigger, JobKind, MemoryBudgetSnapshot, PermissionCap, ProjectTask, ProjectTaskEvent,
-  ProjectTaskStatus, ScheduleRule, UpdateBotInput,
+  AcceptanceCriterion, AcceptProjectTaskInput, AssignProjectTaskInput, CreateProjectTaskInput,
+  ExecutionRun, ExecutionRunStatus, ExecutionTrigger, JobKind, MemoryBudgetSnapshot, PermissionCap,
+  ProjectTask, ProjectTaskEvent, ProjectTaskStatus, ScheduleRule,
 } from "../../../src/shared/project-control.ts";
 import type {
   AgentRuntimeConfig, ApprovalApplicant, AttachmentMeta, CreaOneHostBridge, ExternalSessionHarness, HandoffMode,

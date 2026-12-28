@@ -17,7 +17,7 @@ import { DesktopControlManager } from '../integrations/computer-use/manager.ts';
 import { handleOrchestrationRoutes } from './routes/orchestration-routes.ts';
 import { handleSessionsRoutes } from './routes/sessions-routes.ts';
 import { handleProjectControlRoutes } from './routes/project-control-routes.ts';
-import { handleBotRoundtableRoutes } from './routes/bot-roundtable-routes.ts';
+import { handlePersonalAssistantRoutes } from './routes/personal-assistant-routes.ts';
 import { RuntimeDiagnosticsStore } from './runtime-diagnostics.ts';
 export { parseByteRange };
 import { TaskResultTracker } from './activity-results.ts';
@@ -57,7 +57,6 @@ import { McpManager } from '../tools/mcp-manager.ts';
 import { PluginLoader } from '../tools/plugin-loader.ts';
 import type { ProjectActionExecutor } from '../tools/project-actions.ts';
 import { TaskUsageTracker } from './task-usage.ts';
-import { BotBudgetController } from './bot-budget.ts';
 import { MessageQueues } from './message-queue.ts';
 import { GuidanceTracker, TurnInputCoordinator } from './turn-input.ts';
 import { startLocalModelRelay } from './local-model-relay.ts';
@@ -81,13 +80,13 @@ import { Models } from './models.ts';
 import { OrchestratorEngine, summarizeToolAction } from './orchestrator.ts';
 import { OrchestratorMcpServer } from './orchestrator-mcp.ts';
 import { SessionHostTools } from './session-host-tools.ts';
-import { BotProductivityController } from './bot-productivity-tools.ts';
+import { AssistantToolController } from './assistant-tools.ts';
+import { PersonalAssistantService } from './personal-assistant-service.ts';
 import { FastshRuntime } from './fastsh.ts';
 import { persistentPermissionGate } from './permission-gate.ts';
 import { SessionTitleService } from './session-title.ts';
 import { SharedModelRouter } from './shared-model-router.ts';
 import { ProjectControlService } from './project-control.ts';
-import { BotRoundtableService } from './bot-roundtable.ts';
 import { checkUpdate } from './updater.ts';
 import type { UpdateFetcher } from './updater.ts';
 import { WorkflowPipelineEngine } from './workflow-pipeline.ts';
@@ -258,30 +257,22 @@ export async function startRuntime({
     }
   };
   let projectControl: ProjectControlService | undefined;
-  let botRoundtable: BotRoundtableService | undefined;
+  let personalAssistant: PersonalAssistantService | undefined;
   const publishAll: Publish = (type, data, replayTurnId, eventId, createdAt) => {
     streams.publish(type, data, replayTurnId, eventId, createdAt);
-    if (type === 'text_delta' && botRoundtable) {
-      botRoundtable.onSessionStreamEvent(type, data);
-    }
     let taskResult: TaskResultSignal | undefined;
     if (activityEvents.has(type) || (type === 'tool_result' && 'ok' in data && data.ok === false)) {
       const approvalsChanged = type === 'dag_workflow_updated'
         ? syncDagPendingSignature((data as StreamEvents['dag_workflow_updated']).run)
         : type === 'approval_required' || type === 'approval_resolved';
       taskResult = taskResults.accept(type, data);
-      if (taskResult && store.isRoundtableSession(taskResult.sessionId)) {
-        // 圆桌成员内部会话在圆桌工作台内闭环管理，不向桌面任务中心发送无法定位的提醒。
-        taskResult = undefined;
-      }
       if (taskResult && projectControl) {
         const turnId = taskResult.key.startsWith('turn:') ? taskResult.key.slice(5) : undefined;
         const run = turnId ? projectControl.runForTurn(turnId) : undefined;
-        if (run && (run.taskId || run.botId)) {
+        if (run?.taskId) {
           taskResult = {
             ...taskResult,
-            ...(run.taskId ? { projectTaskId: run.taskId } : {}),
-            ...(run.botId ? { botId: run.botId } : {}),
+            projectTaskId: run.taskId,
           };
         }
       }
@@ -645,10 +636,9 @@ export async function startRuntime({
     }
   };
   const taskUsage = new TaskUsageTracker({ store, writer, publish: publishAll });
-  const botBudget = new BotBudgetController({ store, writer, taskUsage });
-  const botProductivity = new BotProductivityController(store, () => projectControl);
+  const assistantTools = new AssistantToolController(() => personalAssistant);
   const loop = new AgentLoop(store, snapshots, models, publishTurn, mcp, browser, projectActionExecutor, gate, attachments, taskUsage,
-    (id, turnId) => queues.takeInstruction(id, turnId), writer, desktop, undefined, botProductivity);
+    (id, turnId) => queues.takeInstruction(id, turnId), writer, desktop, undefined, assistantTools);
   const native = new NativeAdapter(loop, store, models);
   const acpAdapter = ({ envCipher, ...config }: StoredAcpHarness) => new AcpAdapter({
     ...config, envKeys: Object.keys(envCipher).sort(),
@@ -777,7 +767,7 @@ export async function startRuntime({
     acquireWorkspaceLock: (id, rootPath, taskId, signal) => agent.acquireWorkspaceWriteLock(id, rootPath, taskId, signal),
   });
   const sessionHostTools = new SessionHostTools({
-    store, writer, snapshots, browser, mcp, gate, publish: publishAll, denials: orchestrator, desktop, botProductivity,
+    store, writer, snapshots, browser, mcp, gate, publish: publishAll, denials: orchestrator, desktop, assistantTools,
     onDesktopTelemetry: event => agent.recordDesktopTelemetry(event),
   });
   const orchestratorMcp = new OrchestratorMcpServer(
@@ -790,7 +780,6 @@ export async function startRuntime({
     desktopGuidance: ({ sessionId }) => desktop.promptGuidance(sessionId),
     releaseFastshSession: sessionId => mcp.releaseFastshSession(sessionId),
     sharedModels,
-    botBudget,
     externalSessionContinuity: externalSessions,
     onCapabilitiesChanged: (id, turnId) => turnInput.capabilitiesChanged(id, turnId),
     onSettled: id => advanceSession(id),
@@ -900,20 +889,20 @@ export async function startRuntime({
     priority: { pending: id => turnInput.hasPending(id), settle: id => { turnInput.advance(id); } },
     guidance,
   });
+  personalAssistant = new PersonalAssistantService({
+    store,
+    broadcast: payload => streams.broadcastGlobal('assistant_updated', payload),
+  });
+  personalAssistant.ensureHomeTopic();
   projectControl = new ProjectControlService({
-    home, store, writer, agent, queues, registry, models, publish: publishAll, signal: shutdown.signal,
-    budget: botBudget,
+    home, store, writer, agent, queues, registry, models,
+    publish: (_sessionId, type, data) => publishAll(type as keyof StreamEvents, data as never),
+    signal: shutdown.signal,
     isBusy: sessionId => agent.isActive(sessionId) || pipeline.hasActiveRun(sessionId) ||
       dag?.hasActiveRun(sessionId) === true || orchestrator.hasActiveTasks(sessionId),
     broadcast: payload => streams.broadcastGlobal('project_control_updated', payload),
   });
   void projectControl.start().catch(() => {});
-  botRoundtable = new BotRoundtableService({
-    home, store, writer, agent, registry, models, projectControl, budget: botBudget, signal: shutdown.signal,
-    broadcast: payload => streams.broadcastGlobal('project_control_updated', payload),
-    emitDelta: payload => streams.broadcastGlobal('roundtable_turn_delta', payload),
-  });
-  void botRoundtable.start().catch(() => {});
   const enqueueDag = async (
     sessionId: string,
     input: ReturnType<typeof startDagWorkflowSchema.parse>,
@@ -1293,12 +1282,12 @@ export async function startRuntime({
       forgetSession,
     })) return;
 
-    if (projectControl && await handleProjectControlRoutes({
-      req, res, url, method, resource, id, action, nested, operation, count, projectControl,
+    if (personalAssistant && await handlePersonalAssistantRoutes({
+      req, res, url, method, resource, id, action, nested, count, assistant: personalAssistant,
     })) return;
 
-    if (botRoundtable && await handleBotRoundtableRoutes({
-      req, res, url, method, resource, id, action, nested, operation, count, botRoundtable,
+    if (projectControl && await handleProjectControlRoutes({
+      req, res, url, method, resource, id, action, nested, operation, count, projectControl,
     })) return;
 
     if (await handleOrchestrationRoutes({
@@ -1573,7 +1562,6 @@ export async function startRuntime({
       closing ??= (async () => {
         island.close();
         shutdown.abort();
-        botRoundtable?.dispose();
         projectControl?.dispose();
         clearTimeout(indexTimer);
         clearTimeout(storageTimer);

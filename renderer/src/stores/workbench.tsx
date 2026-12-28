@@ -186,7 +186,6 @@ import {
   type AttachmentDraftMap,
   type ComposerReplyQuote
 } from "../utils/composerDraft";
-import { readBotSessionTarget, rememberBotSession } from "../utils/botFocus";
 import { clearTraySnapshot, patchTraySnapshot, readTraySnapshot } from "../utils/traySnapshot";
 import { composerTextStore } from "./composerDrafts";
 import {
@@ -356,7 +355,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       : `${navigator.platform ?? ""} ${navigator.userAgent ?? ""}`;
     return /mac|iphone|ipad|ipod/iu.test(platform) ? "mac" : "win";
   });
-  const [mainView, setMainView] = useState<"chat" | "studio" | "tasks" | "bots">("chat");
+  const [mainView, setMainView] = useState<"chat" | "studio" | "tasks" | "assistant">("chat");
   const [studioMode, setStudioMode] = useState<"design" | "runtime">("design");
   const [studioSelectedNodeId, setStudioSelectedNodeId] = useState<string | null>(null);
   const [studioSelectedRunId, setStudioSelectedRunId] = useState<string | null>(null);
@@ -714,7 +713,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   // 迟到的普通会话创建或导入仍写入列表，不能覆盖用户之后选择的 Bot 或会话。
   const selectionRevision = useRef(0);
   useEffect(() => {
-    if (mainView === "bots") selectionRevision.current++;
+    if (mainView === "assistant") selectionRevision.current++;
   }, [mainView]);
   /** 同步更新活跃会话 Ref 并立即中断旧会话详情请求与待应用的流式增量，消除切换竞态。 */
   const switchActiveSessionId = useCallback((nextId: string | null) => {
@@ -1953,15 +1952,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         resetActiveSessionData();
         setRuntimeStatus("online");
 
-        // 精确恢复允许进入 Bot；没有明确目标时只从普通项目会话中选择。
+        // 仅从普通项目或当前个人助手话题恢复。
         const traySnapshot = readTraySnapshot();
-        const savedBot = readBotSessionTarget();
-        const restoreId = traySnapshot?.activeSessionId ?? savedBot?.sessionId;
-        const expectedBotId = savedBot?.sessionId === restoreId ? savedBot?.botId : undefined;
-        const restoredSession = restoreId ? sessList.find(session => session.id === restoreId
-          && (!expectedBotId || session.botId === expectedBotId)
-          && (!session.botId || session.botPermissionCap === "read_only" || session.botPermissionCap === "standard"))
-          : undefined;
+        const restoreId = traySnapshot?.activeSessionId;
+        const restoredSession = restoreId ? sessList.find(session => session.id === restoreId) : undefined;
         const restoredWorkspace = traySnapshot?.activeWorkspaceId
           ? wsList.find((workspace) => workspace.id === traySnapshot.activeWorkspaceId)
           : undefined;
@@ -1971,13 +1965,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             patchTraySnapshot({ activeSessionId: undefined, activeWorkspaceId: undefined });
           } else clearTraySnapshot();
         }
-        const missingBot = expectedBotId && !restoredSession;
-        if (missingBot) {
-          setMainView("bots");
-          pushToast("无法核对上次的 Bot 会话，请重新选择对话", "error");
-        }
-        const firstSession = missingBot ? null : restoredSession
-          ?? sessList.find(session => !session.botId && (!restoredWorkspace || session.workspaceId === restoredWorkspace.id))
+        const firstSession = restoredSession
+          ?? sessList.find(session => !session.assistantTopicKind && (!restoredWorkspace || session.workspaceId === restoredWorkspace.id))
           ?? null;
         const targetWorkspaceId = firstSession?.workspaceId ?? restoredWorkspace?.id ?? wsList[0]?.id ?? null;
         setActiveWorkspaceId(targetWorkspaceId);
@@ -2071,28 +2060,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     let connected = false;
     let harnessUpdateTimer: number | null = null;
-    // 以同一份 Session 驱动身份、权限显示和发送校验，重连时补齐错过的配置变动。
-    let botRequest = 0;
-    const refreshBot = (botId?: string) => {
-      const current = sessionsRef.current.find(item => item.id === sid);
-      if (!current?.botId || (botId && botId !== current.botId)) return;
-      const ticket = ++botRequest;
-      void apiClient.getSession(sid).then(next => {
-        if (ticket !== botRequest || activeSessionIdRef.current !== sid || next.id !== sid ||
-          next.botId !== current.botId || next.workspaceId !== current.workspaceId || !next.botPermissionCap) return;
-        setSessions(list => list.map(item => item.botId === next.botId ? {
-          ...item, botPermissionCap: next.botPermissionCap, botName: next.botName, botEnabled: next.botEnabled,
-        } : item));
-      }).catch(() => { /* 保留已确认的绑定；派发前服务端会再次核对。 */ });
-    };
     const unsubscribe = apiClient.subscribeSessionStream(sid, {
-      onBotScheduleResult: () => {
+      onAssistantUpdated: () => {
         if (activeSessionIdRef.current !== sid) return;
-        streamBatch.flush();
         void loadSessionDetail(sid, { preserveHistory: true });
-      },
-      onProjectControlUpdated: event => {
-        if (event.entity === "bot") refreshBot(event.id);
       },
       onOpen: () => {
         if (activeSessionIdRef.current !== sid) return;
@@ -2101,7 +2072,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         // REST 详情与 SSE 建连之间可能恰好产生审批；建连后立即以服务端挂起集合补齐，
         // 失败也会走同一套退避重试（新建会话没有详情加载，靠这里兜底）。
         primeSessionApprovals(sid);
-        refreshBot();
         if (connected) void loadUsage(sid);
         connected = true;
       },
@@ -3149,7 +3119,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         window.clearTimeout(harnessUpdateTimer);
         harnessUpdateTimer = null;
       }
-      botRequest++;
       unsubscribe();
       if (activeSessionIdRef.current === sid) {
         // 同一会话内重连（如运行时恢复）：先应用攒下的增量，不丢文本。
@@ -3297,13 +3266,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [sessions, activeSessionId]
   );
 
-  useEffect(() => {
-    if (runtimeStatus === "online") rememberBotSession(activeSession);
-  }, [runtimeStatus, activeSession?.id, activeSession?.botId]);
-
-  const expectedBot = useMemo(() => activeSession?.botId && activeSession.botPermissionCap
-    ? { sessionId: activeSession.id, botId: activeSession.botId, permissionCap: activeSession.botPermissionCap }
-    : undefined, [activeSession?.id, activeSession?.botId, activeSession?.botPermissionCap]);
 
   const activeHarness = useMemo<HarnessId>(
     () => normalizeHarnessId(activeSession?.activeHarness ?? draftHarnessId),
@@ -3721,7 +3683,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       if (!ws) return;
       setActiveWorkspaceId(ws.id);
       setCollapsedSpaces((prev) => ({ ...prev, [ws.id]: false }));
-      const firstSess = sessions.find((s) => !s.botId && s.workspaceId === ws.id);
+      const firstSess = sessions.find((s) => !s.assistantTopicKind && s.workspaceId === ws.id);
       if (firstSess) {
         await selectSession(firstSess.id);
       } else {
@@ -4127,7 +4089,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         sessionListRevision.current++;
         setSessions((prev) => prev.filter((s) => s.id !== sessionId));
         if (activeSessionIdRef.current === sessionId) {
-          const next = sessionsRef.current.find((s) => !s.botId && s.workspaceId === activeWorkspaceId && s.id !== sessionId);
+          const next = sessionsRef.current.find((s) => !s.assistantTopicKind && s.workspaceId === activeWorkspaceId && s.id !== sessionId);
           if (next) {
             await selectSession(next.id);
           } else {
@@ -4213,7 +4175,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const permissionSaves = useRef(new Set<string>());
   const switchPermissionMode = useCallback(
     async (mode: PermissionMode) => {
-      if (activeSessionId !== activeSessionIdRef.current || expectedBot?.permissionCap === "read_only") return;
+      if (activeSessionId !== activeSessionIdRef.current) return;
       if (activeSessionId && permissionSaves.current.has(activeSessionId)) return;
       const meta = resolvePermissionModeMeta(mode);
       if (activeSessionId) {
@@ -4245,7 +4207,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         );
       }
     },
-    [activeSessionId, expectedBot, pushToast]
+    [activeSessionId, pushToast]
   );
 
   /** 新增自定义工作场景 */
@@ -5125,7 +5087,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             content,
             scene: activeScene,
             permissionMode: activePermissionMode,
-            expectedBot,
             harnessId: currentHarness,
             reasoning: reasoningLevel,
             ...(effectiveProviderId ? { providerId: effectiveProviderId } : {}),
@@ -5157,7 +5118,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
     },
     [
-      activeHarness, activePermissionMode, activeScene, activeSessionId, expectedBot, pushToast, reasoningLevel,
+      activeHarness, activePermissionMode, activeScene, activeSessionId, pushToast, reasoningLevel,
       queue,
       selectedHarnessModelId, selectedHarnessModelSource, selectedHarnessProviderId, selectedModelKey,
       streamingTurnId, turnInput, refreshTurnInput, requestIdFor, confirmRequest
@@ -5257,8 +5218,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
       };
 
-      if (activeSessionId !== activeSessionIdRef.current || (activeSessionId && !activeSession)
-        || (activeSession?.botId && !expectedBot)) {
+      if (activeSessionId !== activeSessionIdRef.current || (activeSessionId && !activeSession)) {
         restoreTextIfNeeded(initialDraftKey);
         pushToast("当前会话已变化，请核对后重新发送", "error");
         return false;
@@ -5367,7 +5327,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       // 普通消息未命中时继续原有发送流程，不增加模型分类调用。
       // 显式选择 Skill 时首版直接走普通会话，避免自动编排只拿文本、静默丢弃本轮已选技能。
       // 项目自由编排的自动匹配入口不核对 Bot 身份与权限，Bot 文本直接走会话路由。
-      if (!expectedBot && !isolated && !selectedSkillAtSend && trimmedContent && currentDrafts.length === 0) {
+      if (!isolated && !selectedSkillAtSend && trimmedContent && currentDrafts.length === 0) {
         const messageId = crypto.randomUUID();
         const trigger = await apiClient.checkDagTrigger(targetSessionId, messageId, content).catch(() => null);
         if (trigger && ["started", "already_claimed", "in_progress"].includes(trigger.action)) {
@@ -5479,7 +5439,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           content,
           scene: override?.scene ?? activeScene,
           permissionMode: activePermissionMode,
-          expectedBot,
           providerId: override?.providerId !== undefined ? override.providerId : effectiveProviderId,
           ...(override?.providerId ? { modelSource: "creaone" as const } : effectiveModelSource ? { modelSource: effectiveModelSource } : {}),
           modelId: override?.modelId !== undefined ? override.modelId : effectiveModelId,
@@ -5581,7 +5540,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       activeScene,
       activePermissionMode,
       activeSession,
-      expectedBot,
       addAttachmentsForKey,
       commitAttachmentDrafts,
       commitSelectedSkillDrafts,

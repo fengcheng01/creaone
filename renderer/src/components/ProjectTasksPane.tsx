@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle, Archive, ArrowDown, ArrowUp, Bot, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Pencil, Play, Plus,
+  AlertTriangle, Archive, ArrowDown, ArrowUp, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Pencil, Play, Plus,
   RefreshCw, RotateCcw, Search, Send, ShieldCheck, Square, Trash2, User, X,
 } from "lucide-react";
 import { useOpenSession } from "../hooks/useOpenSession";
 import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
-import type { AcceptanceCriterion, BotProfile, ProjectTask, ProjectTaskStatus } from "../types/contract";
+import type { AcceptanceCriterion, ProjectTask, ProjectTaskStatus } from "../types/contract";
 import "../styles/project-control.css";
 import { clearTaskFocus, peekTaskFocus } from "../utils/taskFocus";
 import { confirmAction } from "../utils/appDialog";
@@ -21,7 +21,6 @@ import {
   serializeCriterionRows, toggleCriterionRowRequired, updateCriterionRowText,
   type EditableCriterionRow,
 } from "../utils/projectTaskEditor";
-import { rememberBotFocus } from "../utils/botFocus";
 
 const statusLabel: Record<ProjectTaskStatus, string> = {
   todo: "待处理", queued: "排队中", in_progress: "进行中", waiting_approval: "待审批",
@@ -66,8 +65,7 @@ function timeLabel(value: string | null | undefined) {
 }
 
 type AssignDraft = {
-  kind: "agent" | "bot";
-  botId: string;
+  kind: "agent";
   harnessId: string;
 };
 
@@ -76,61 +74,34 @@ type CriterionResolution = CriterionResolutionEntry;
 type CriterionResolutionMap = Record<string, CriterionResolution>;
 const EMPTY_RESOLUTIONS: CriterionResolutionMap = {};
 
-function AssignDialog({ task, bots, busy, onClose, onSubmit }: {
+function AssignDialog({ task, busy, onClose, onSubmit }: {
   task: ProjectTask;
-  bots: BotProfile[];
   busy: boolean;
   onClose: () => void;
   onSubmit: (draft: AssignDraft) => void;
 }) {
   const [draft, setDraft] = useState<AssignDraft>({
-    kind: task.assigneeKind === "bot" && task.assigneeId ? "bot" : "agent",
-    botId: task.assigneeKind === "bot" && task.assigneeId ? task.assigneeId : bots[0]?.id ?? "",
+    kind: "agent",
     harnessId: task.assigneeKind === "agent" && task.assigneeId ? task.assigneeId : "creaone-native",
   });
-  const eligibleBots = bots.filter(bot => bot.workspaceId === task.workspaceId && bot.enabled);
   return (
     <div className="pc-modal-backdrop" role="presentation" onMouseDown={event => {
       if (event.target === event.currentTarget && !busy) onClose();
     }}>
       <div className="pc-modal" role="dialog" aria-modal="true" aria-label="指派执行者">
         <header>
-          <h3>指派 Agent / Bot</h3>
+          <h3>指派 Agent</h3>
           <button type="button" className="icon-btn" aria-label="关闭" disabled={busy} onClick={onClose}><X size={16} /></button>
         </header>
-        <div className="pc-field">
-          <span>执行者类型</span>
-          <div className="pc-segmented">
-            <button type="button" aria-pressed={draft.kind === "agent"}
-              onClick={() => setDraft(prev => ({ ...prev, kind: "agent" }))}><User size={14} />Agent</button>
-            <button type="button" aria-pressed={draft.kind === "bot"} disabled={!eligibleBots.length}
-              onClick={() => setDraft(prev => ({ ...prev, kind: "bot" }))}><Bot size={14} />Bot</button>
-          </div>
-          {!eligibleBots.length && <small>当前工作空间没有可用 Bot，请先在“我的 Bot”中创建。</small>}
-        </div>
-        {draft.kind === "bot" ? (
-          <label className="pc-field">
-            <span>选择 Bot</span>
-            <select value={draft.botId} onChange={event => setDraft(prev => ({ ...prev, botId: event.target.value }))}>
-              {eligibleBots.map(bot => (
-                <option key={bot.id} value={bot.id}>
-                  {bot.name} · {bot.permissionCap === "read_only" ? "只读保护" : "标准审批"}
-                </option>
-              ))}
-            </select>
-          </label>
-        ) : (
-          <label className="pc-field">
-            <span>选择 Agent 引擎</span>
-            <select value={draft.harnessId} onChange={event => setDraft(prev => ({ ...prev, harnessId: event.target.value }))}>
-              {harnessOptions.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-            </select>
-          </label>
-        )}
+        <label className="pc-field">
+          <span>选择 Agent 引擎</span>
+          <select value={draft.harnessId} onChange={event => setDraft(prev => ({ ...prev, harnessId: event.target.value }))}>
+            {harnessOptions.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select>
+        </label>
         <footer>
           <button type="button" disabled={busy} onClick={onClose}>取消</button>
-          <button type="button" className="primary" disabled={busy ||
-            (draft.kind === "bot" ? !draft.botId : !draft.harnessId)}
+          <button type="button" className="primary" disabled={busy || !draft.harnessId}
             onClick={() => onSubmit(draft)}>
             {busy ? "正在指派…" : task.activeRunId ? "停止旧执行并转派" : "开始执行"}
           </button>
@@ -431,7 +402,7 @@ function criterionBadge(criterion: AcceptanceCriterion) {
 }
 
 export function ProjectTasksPane() {
-  const { workspaces, activeWorkspace, setMainView, pushToast } = useWorkbench();
+  const { workspaces, activeWorkspace, pushToast } = useWorkbench();
   const [workspaceId, setWorkspaceId] = useState(activeWorkspace?.id ?? "");
   const [status, setStatus] = useState<ProjectTaskStatus | "all">("all");
   const [query, setQuery] = useState("");
@@ -444,11 +415,10 @@ export function ProjectTasksPane() {
   const [error, setError] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(() => peekTaskFocus());
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(() => peekTaskFocus());
-  const { openSession } = useOpenSession(selectedId);
+  const { openSession } = useOpenSession();
   // R01：按任务 ID 隔离详情快照、加载与错误态，杜绝切换失败或慢响应时把操作指向旧任务。
   const [detailById, setDetailById] = useState<Record<string, TaskDetailSlot>>({});
   const [busy, setBusy] = useState(false);
-  const [bots, setBots] = useState<BotProfile[]>([]);
   const [createOpen, setCreateOpen] = useState(false);
   const [followupParent, setFollowupParent] = useState<ProjectTask | null>(null);
   const [editTask, setEditTask] = useState<ProjectTask | null>(null);
@@ -620,7 +590,6 @@ export function ProjectTasksPane() {
   }, [selectedId, fetchTaskDetail]);
 
   useEffect(() => {
-    void apiClient.bots().then(setBots).catch(() => {});
   }, []);
 
   // 全局 SSE：150ms 防抖局部刷新列表与当前详情；按工作空间过滤无关事件（缺少 workspaceId 时兜底刷新）。
@@ -725,9 +694,9 @@ export function ProjectTasksPane() {
     try {
       const input = {
         requestId: crypto.randomUUID(), expectedRevision: task.revision,
-        assigneeKind: draft.kind,
-        assigneeId: draft.kind === "bot" ? draft.botId : draft.harnessId,
-        harnessId: draft.kind === "bot" ? undefined : draft.harnessId,
+        assigneeKind: "agent" as const,
+        assigneeId: draft.harnessId,
+        harnessId: draft.harnessId,
       };
       const updated = reassign ? await apiClient.reassignProjectTask(task.id, input)
         : await apiClient.assignProjectTask(task.id, input);
@@ -827,11 +796,6 @@ export function ProjectTasksPane() {
     });
   };
 
-  const openBot = (botId: string) => {
-    rememberBotFocus(botId);
-    window.dispatchEvent(new CustomEvent("creaone:open-bot", { detail: { botId } }));
-    setMainView("bots");
-  };
 
   return (
     <div className="pc-tasks">
@@ -888,7 +852,7 @@ export function ProjectTasksPane() {
             <div className="pc-empty">
               <CircleDashed size={26} />
               <strong>{query || status !== "all" ? "没有符合条件的任务卡" : "还没有任务卡"}</strong>
-              <span>无需先创建会话，直接记录待办并指派 Agent 或 Bot。</span>
+              <span>无需先创建会话，直接记录待办并指派 Agent。</span>
               <button type="button" className="primary" onClick={() => setCreateOpen(true)}><Plus size={15} />新建任务卡</button>
             </div>
           ) : grouped ? groupedItems.map(([groupStatus, group]) => {
@@ -974,7 +938,7 @@ export function ProjectTasksPane() {
                     )}
                     {["todo", "failed", "cancelled"].includes(task.status) && (
                       <button type="button" className="primary" disabled={actionDisabled} onClick={() => readyDetail && setAssignTask(readyDetail)}>
-                        <Send size={14} />{task.assigneeId ? "指派 / 开始执行" : "指派 Agent / Bot"}
+                        <Send size={14} />{task.assigneeId ? "指派 / 开始执行" : "指派 Agent"}
                       </button>
                     )}
                     {task.activeRunId && task.status !== "stopping_for_reassign" && (
@@ -1011,9 +975,8 @@ export function ProjectTasksPane() {
                   <section className="pc-detail-section">
                     <h4>执行信息</h4>
                     <dl className="pc-meta-grid">
-                      <div><dt>执行者</dt><dd>{task.assigneeKind === "bot" && task.assigneeId
-                        ? <button type="button" className="pc-link" onClick={() => openBot(task.assigneeId!)}>
-                          <Bot size={13} />{task.assigneeName ?? task.assigneeId}</button>
+                      <div><dt>执行者</dt><dd>{task.assigneeKind === "agent" && task.assigneeId
+                        ? <span><User size={13} />{task.assigneeName ?? task.assigneeId}</span>
                         : task.assigneeName || (task.assigneeKind === "none" ? "未指派" : task.assigneeId || "—")}</dd></div>
                       <div><dt>优先级</dt><dd>{task.priority === "urgent" ? "紧急" : task.priority === "high" ? "高"
                         : task.priority === "low" ? "低" : "普通"}</dd></div>
@@ -1139,7 +1102,7 @@ export function ProjectTasksPane() {
                             <div className="pc-run-line">
                               <span className={`pc-run-state pc-run-${run.status}`}>{runStatusLabel[run.status] ?? run.status}</span>
                               <strong>{run.trigger === "review" ? "复验" : run.trigger === "task" ? "任务执行"
-                                : run.trigger === "manual" ? "手动触发" : run.trigger === "scheduled" ? "定时触发" : "对话"}</strong>
+                                : run.trigger === "manual" ? "手动触发" : run.trigger === "watch" ? "守望触发" : run.trigger === "assistant" ? "个人助手" : "对话"}</strong>
                               <time>{timeLabel(run.createdAt)}</time>
                             </div>
                             <small>{run.reason || "—"}{run.targetSha ? ` · ${shortSha(run.targetSha)}` : ""}</small>
@@ -1184,9 +1147,9 @@ export function ProjectTasksPane() {
           setSelectedId(task.id);
           void refresh(false);
         }} />}
-      {assignTask && <AssignDialog task={assignTask} bots={bots} busy={busy}
+      {assignTask && <AssignDialog task={assignTask} busy={busy}
         onClose={() => setAssignTask(null)} onSubmit={draft => void assign(assignTask, draft, false)} />}
-      {reassignTask && <AssignDialog task={reassignTask} bots={bots} busy={busy}
+      {reassignTask && <AssignDialog task={reassignTask} busy={busy}
         onClose={() => setReassignTask(null)} onSubmit={draft => void assign(reassignTask, draft, true)} />}
       {editTask && <EditTaskDialog task={editTask} onClose={() => setEditTask(null)} onSaved={saved => {
         applyTaskSnapshot(saved);

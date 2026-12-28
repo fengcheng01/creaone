@@ -582,76 +582,144 @@ const schema = /* sql */ `
     WHERE kind='stop_and_send' AND state IN (${unresolvedStopAndSend.map(state => `'${state}'`).join(',')});
   CREATE INDEX IF NOT EXISTS turn_input_operations_updated ON turn_input_operations(updated_at);
 
-  -- 项目守护 Bot 与任务卡控制层。这里只保存业务元数据和权威实体引用，
-  -- 日志、审批、工件与 Token 仍分别使用既有的 events / permission_gate / task_usage。
-  CREATE TABLE IF NOT EXISTS bot_profiles (
-    id TEXT PRIMARY KEY,
-    bot_kind TEXT NOT NULL DEFAULT 'project' CHECK(bot_kind IN ('project','personal')),
-    name TEXT NOT NULL,
+  -- 全局唯一长期个人助手（V2.1 单助手重构：彻底替代旧多 Bot 与圆桌体系）。
+  CREATE TABLE IF NOT EXISTS assistant_profile (
+    id TEXT PRIMARY KEY CHECK(id='default'),
+    name TEXT NOT NULL DEFAULT '小一',
     avatar TEXT NOT NULL DEFAULT '',
-    purpose TEXT NOT NULL DEFAULT '',
-    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    style_prompt TEXT NOT NULL DEFAULT '自然、简洁、主动跟进重要事项',
+    default_harness_id TEXT NOT NULL DEFAULT 'creaone-native',
+    default_provider_id TEXT NOT NULL DEFAULT '',
+    default_model_id TEXT NOT NULL DEFAULT '',
+    default_model_source TEXT NOT NULL DEFAULT 'default',
+    default_reasoning TEXT NOT NULL DEFAULT 'auto',
+    permission_cap TEXT NOT NULL DEFAULT 'standard' CHECK(permission_cap IN ('read_only','standard')),
     authorized_workspace_ids_json TEXT NOT NULL DEFAULT '[]',
-    preferred_harness_id TEXT NOT NULL DEFAULT 'creaone-native',
-    provider_id TEXT NOT NULL DEFAULT '',
-    model_id TEXT NOT NULL DEFAULT '',
-    model_source TEXT NOT NULL DEFAULT 'default',
-    reasoning TEXT NOT NULL DEFAULT 'auto',
-    skill_ids_json TEXT NOT NULL DEFAULT '[]',
-    collaboration_mode TEXT NOT NULL DEFAULT 'auto',
-    allowed_harnesses_json TEXT NOT NULL DEFAULT '[]',
-    max_concurrency INTEGER NOT NULL DEFAULT 1 CHECK(max_concurrency BETWEEN 1 AND 16),
-    permission_cap TEXT NOT NULL DEFAULT 'read_only' CHECK(permission_cap IN ('read_only','standard')),
-    auto_create_task_cards INTEGER NOT NULL DEFAULT 0,
-    tool_policy_id TEXT NOT NULL DEFAULT '',
-    timezone TEXT NOT NULL DEFAULT 'UTC',
+    timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
     daily_token_budget INTEGER,
     daily_call_budget INTEGER,
     daily_duration_ms_budget INTEGER,
     daily_cost_budget_usd REAL,
-    budget_exceeded_action TEXT NOT NULL DEFAULT 'block_new',
-    enabled INTEGER NOT NULL DEFAULT 1,
+    budget_exceeded_action TEXT NOT NULL DEFAULT 'pause_proactive' CHECK(budget_exceeded_action IN ('block_new','pause_proactive')),
+    proactive_daily_cap INTEGER NOT NULL DEFAULT 24 CHECK(proactive_daily_cap >= 0),
+    memory_upkeep_daily_cap INTEGER NOT NULL DEFAULT 2 CHECK(memory_upkeep_daily_cap >= 0),
+    ambient_memory_enabled INTEGER NOT NULL DEFAULT 1,
+    proactive_enabled INTEGER NOT NULL DEFAULT 0,
+    memory_upkeep_enabled INTEGER NOT NULL DEFAULT 0,
     revision INTEGER NOT NULL DEFAULT 1,
-    archived_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
-  CREATE INDEX IF NOT EXISTS bot_profiles_workspace ON bot_profiles(workspace_id, archived_at, updated_at DESC);
 
-  CREATE TABLE IF NOT EXISTS bot_sessions (
-    bot_id TEXT NOT NULL REFERENCES bot_profiles(id) ON DELETE CASCADE,
-    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-    kind TEXT NOT NULL CHECK(kind IN ('home','task','run','extra','roundtable')),
-    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-    profile_revision INTEGER NOT NULL,
+  CREATE TABLE IF NOT EXISTS assistant_topics (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    topic_kind TEXT NOT NULL CHECK(topic_kind IN ('home','extra')),
+    workspace_id TEXT REFERENCES workspaces(id) ON DELETE SET NULL,
+    override_harness_id TEXT,
+    override_provider_id TEXT,
+    override_model_id TEXT,
+    override_model_source TEXT,
+    queued_harness_json TEXT,
     created_at TEXT NOT NULL,
-    PRIMARY KEY(bot_id, session_id)
+    updated_at TEXT NOT NULL
   );
-  CREATE UNIQUE INDEX IF NOT EXISTS bot_sessions_one_home ON bot_sessions(bot_id) WHERE kind='home';
-  CREATE INDEX IF NOT EXISTS bot_sessions_session ON bot_sessions(session_id);
-  CREATE INDEX IF NOT EXISTS bot_sessions_workspace ON bot_sessions(workspace_id, bot_id);
+  CREATE UNIQUE INDEX IF NOT EXISTS assistant_topics_one_home ON assistant_topics(topic_kind) WHERE topic_kind='home';
+  CREATE INDEX IF NOT EXISTS assistant_topics_workspace ON assistant_topics(workspace_id) WHERE workspace_id IS NOT NULL;
 
-  CREATE TABLE IF NOT EXISTS bot_memories (
+  CREATE TABLE IF NOT EXISTS assistant_memories (
     id TEXT PRIMARY KEY,
-    bot_id TEXT NOT NULL REFERENCES bot_profiles(id) ON DELETE CASCADE,
-    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-    kind TEXT NOT NULL CHECK(kind IN ('rule','fact','experience','ephemeral')),
+    kind TEXT NOT NULL CHECK(kind IN ('rule','fact','experience')),
+    scope TEXT NOT NULL DEFAULT 'personal',
     title TEXT NOT NULL,
     content TEXT NOT NULL,
-    verified INTEGER NOT NULL DEFAULT 0,
-    source_session_id TEXT,
-    source_turn_id TEXT,
-    source_task_id TEXT,
-    source_commit TEXT,
-    enabled INTEGER NOT NULL DEFAULT 1,
     pinned INTEGER NOT NULL DEFAULT 0,
-    obsolete INTEGER NOT NULL DEFAULT 0,
-    archived_at TEXT,
+    source_topic_id TEXT,
+    source_turn_id TEXT,
+    confidence REAL NOT NULL DEFAULT 1.0,
+    expires_at TEXT,
+    revision INTEGER NOT NULL DEFAULT 1,
     last_used_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
-  CREATE INDEX IF NOT EXISTS bot_memories_bucket ON bot_memories(bot_id, workspace_id, kind, obsolete, enabled, pinned, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS assistant_memories_scope ON assistant_memories(scope, kind, pinned DESC, updated_at DESC);
+  CREATE VIRTUAL TABLE IF NOT EXISTS assistant_memories_fts USING fts5(
+    memory_id UNINDEXED, scope UNINDEXED, title, content, tokenize='unicode61'
+  );
+  CREATE TRIGGER IF NOT EXISTS assistant_memories_ai AFTER INSERT ON assistant_memories BEGIN
+    INSERT INTO assistant_memories_fts(memory_id, scope, title, content)
+      VALUES (new.id, new.scope, new.title, new.content);
+  END;
+  CREATE TRIGGER IF NOT EXISTS assistant_memories_ad AFTER DELETE ON assistant_memories BEGIN
+    DELETE FROM assistant_memories_fts WHERE memory_id = old.id;
+  END;
+  CREATE TRIGGER IF NOT EXISTS assistant_memories_au AFTER UPDATE OF scope, title, content ON assistant_memories BEGIN
+    DELETE FROM assistant_memories_fts WHERE memory_id = old.id;
+    INSERT INTO assistant_memories_fts(memory_id, scope, title, content)
+      VALUES (new.id, new.scope, new.title, new.content);
+  END;
+
+  CREATE TABLE IF NOT EXISTS assistant_watches (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK(kind IN ('watch','periodic')),
+    title TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    workspace_id TEXT REFERENCES workspaces(id) ON DELETE SET NULL,
+    origin_topic_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    rule_json TEXT NOT NULL,
+    timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+    stop_policy TEXT NOT NULL DEFAULT 'manual' CHECK(stop_policy IN ('manual','once_on_trigger','until_at')),
+    watch_condition_json TEXT NOT NULL DEFAULT '{}',
+    check_mode TEXT NOT NULL DEFAULT 'lightweight_probe' CHECK(check_mode IN ('lightweight_probe','full_turn')),
+    notify_policy TEXT NOT NULL DEFAULT 'on_anomaly' CHECK(notify_policy IN ('always','on_anomaly')),
+    catch_up_policy TEXT NOT NULL DEFAULT 'latest',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    next_due_at TEXT,
+    cursor_generation INTEGER NOT NULL DEFAULT 0,
+    last_result_json TEXT,
+    idempotency_key TEXT UNIQUE,
+    revision INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS assistant_watches_due ON assistant_watches(enabled, next_due_at);
+  CREATE INDEX IF NOT EXISTS assistant_watches_workspace ON assistant_watches(workspace_id) WHERE workspace_id IS NOT NULL;
+
+  CREATE TABLE IF NOT EXISTS assistant_action_drafts (
+    id TEXT PRIMARY KEY,
+    topic_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    origin_message_id TEXT,
+    workspace_id TEXT REFERENCES workspaces(id) ON DELETE SET NULL,
+    draft_kind TEXT NOT NULL CHECK(draft_kind IN ('watch','periodic','project_task')),
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','confirmed','cancelled','expired')),
+    revision INTEGER NOT NULL DEFAULT 1,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    result_entity_kind TEXT CHECK(result_entity_kind IN ('watch','project_task')),
+    result_entity_id TEXT,
+    execution_run_id TEXT,
+    outbox_id TEXT,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+  );
+  CREATE INDEX IF NOT EXISTS assistant_action_drafts_topic ON assistant_action_drafts(topic_id, status, created_at DESC);
+  CREATE INDEX IF NOT EXISTS assistant_action_drafts_ws ON assistant_action_drafts(workspace_id, status) WHERE workspace_id IS NOT NULL;
+
+  CREATE TABLE IF NOT EXISTS assistant_usage_turns (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'chat' CHECK(kind IN ('chat','watch','proactive','memory_upkeep')),
+    usage_day TEXT NOT NULL,
+    usage_timezone TEXT NOT NULL DEFAULT 'UTC',
+    usage_json TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(session_id, turn_id)
+  );
+  CREATE INDEX IF NOT EXISTS assistant_usage_turns_daily ON assistant_usage_turns(usage_day, kind);
 
   CREATE TABLE IF NOT EXISTS project_tasks (
     id TEXT PRIMARY KEY,
@@ -681,36 +749,10 @@ const schema = /* sql */ `
   CREATE INDEX IF NOT EXISTS project_tasks_workspace_status ON project_tasks(workspace_id, status, updated_at DESC);
   CREATE INDEX IF NOT EXISTS project_tasks_status_due ON project_tasks(status, due_at) WHERE archived_at IS NULL;
 
-  CREATE TABLE IF NOT EXISTS bot_schedules (
-    id TEXT PRIMARY KEY,
-    bot_id TEXT NOT NULL REFERENCES bot_profiles(id) ON DELETE CASCADE,
-    job_kind TEXT NOT NULL,
-    enabled INTEGER NOT NULL DEFAULT 0,
-    prompt TEXT NOT NULL,
-    template TEXT NOT NULL DEFAULT '',
-    target_ref TEXT NOT NULL DEFAULT '',
-    fetch_before_run INTEGER NOT NULL DEFAULT 0,
-    workspace_id TEXT REFERENCES workspaces(id) ON DELETE SET NULL,
-    delivery_mode TEXT NOT NULL DEFAULT 'run_record',
-    origin_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
-    notify_policy TEXT NOT NULL DEFAULT 'always',
-    timezone TEXT NOT NULL,
-    catch_up_policy TEXT NOT NULL DEFAULT 'latest',
-    normalized_rule_json TEXT NOT NULL,
-    next_due_at TEXT,
-    last_successful_cursor TEXT,
-    cursor_generation INTEGER NOT NULL DEFAULT 0,
-    revision INTEGER NOT NULL DEFAULT 1,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS bot_schedules_due ON bot_schedules(enabled, next_due_at);
-
   CREATE TABLE IF NOT EXISTS execution_runs (
     id TEXT PRIMARY KEY,
     task_id TEXT REFERENCES project_tasks(id) ON DELETE SET NULL,
-    bot_id TEXT REFERENCES bot_profiles(id) ON DELETE SET NULL,
-    schedule_id TEXT REFERENCES bot_schedules(id) ON DELETE SET NULL,
+    watch_id TEXT REFERENCES assistant_watches(id) ON DELETE SET NULL,
     scheduled_for TEXT,
     trigger TEXT NOT NULL,
     job_kind TEXT NOT NULL,
@@ -743,12 +785,10 @@ const schema = /* sql */ `
   );
   CREATE UNIQUE INDEX IF NOT EXISTS execution_runs_one_active_task ON execution_runs(task_id)
     WHERE task_id IS NOT NULL AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign');
-  CREATE UNIQUE INDEX IF NOT EXISTS execution_runs_one_active_schedule ON execution_runs(schedule_id)
-    WHERE schedule_id IS NOT NULL AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign');
-  CREATE UNIQUE INDEX IF NOT EXISTS execution_runs_schedule_slot ON execution_runs(schedule_id, scheduled_for)
-    WHERE schedule_id IS NOT NULL AND scheduled_for IS NOT NULL;
+  CREATE UNIQUE INDEX IF NOT EXISTS execution_runs_watch_slot ON execution_runs(watch_id, scheduled_for)
+    WHERE watch_id IS NOT NULL AND scheduled_for IS NOT NULL;
   CREATE INDEX IF NOT EXISTS execution_runs_task ON execution_runs(task_id, created_at DESC);
-  CREATE INDEX IF NOT EXISTS execution_runs_bot ON execution_runs(bot_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS execution_runs_watch ON execution_runs(watch_id, created_at DESC) WHERE watch_id IS NOT NULL;
   CREATE INDEX IF NOT EXISTS execution_runs_session ON execution_runs(session_id, created_at DESC);
   CREATE INDEX IF NOT EXISTS execution_runs_turn ON execution_runs(turn_id) WHERE turn_id IS NOT NULL;
   CREATE INDEX IF NOT EXISTS execution_runs_status ON execution_runs(status, updated_at);
@@ -768,149 +808,6 @@ const schema = /* sql */ `
     updated_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS execution_outbox_dispatch ON execution_outbox(state, created_at);
-
-  CREATE TABLE IF NOT EXISTS bot_consultations (
-    id TEXT PRIMARY KEY,
-    bot_id TEXT NOT NULL REFERENCES bot_profiles(id) ON DELETE CASCADE,
-    caller_bot_id TEXT REFERENCES bot_profiles(id) ON DELETE SET NULL,
-    source_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
-    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-    question TEXT NOT NULL,
-    answer TEXT,
-    provider_id TEXT NOT NULL DEFAULT '',
-    model_id TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL,
-    error TEXT,
-    input_tokens INTEGER,
-    output_tokens INTEGER,
-    duration_ms INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS bot_consultations_bot ON bot_consultations(bot_id, created_at DESC);
-
-  -- 只保留执行用量数字，不保存消息正文；按 Bot 本地日汇总，金额来源不明时保持 NULL。
-  CREATE TABLE IF NOT EXISTS bot_usage_turns (
-    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-    turn_id TEXT NOT NULL,
-    bot_id TEXT NOT NULL REFERENCES bot_profiles(id) ON DELETE CASCADE,
-    usage_day TEXT NOT NULL,
-    usage_timezone TEXT NOT NULL DEFAULT 'UTC',
-    usage_json TEXT NOT NULL,
-    revision INTEGER NOT NULL DEFAULT 0,
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY(session_id, turn_id)
-  );
-  CREATE INDEX IF NOT EXISTS bot_usage_turns_daily ON bot_usage_turns(bot_id, usage_day);
-
-  -- 跨引擎多 Bot 圆桌讨论（兼容未来共享目标白板演进，不改变既有会话与任务表语义）。
-  CREATE TABLE IF NOT EXISTS bot_roundtables (
-    id TEXT PRIMARY KEY,
-    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-    title TEXT NOT NULL,
-    mode TEXT NOT NULL DEFAULT 'deep' CHECK(mode IN ('deep','light')),
-    planned_rounds INTEGER NOT NULL DEFAULT 2 CHECK(planned_rounds BETWEEN 1 AND 3),
-    host_bot_id TEXT NOT NULL REFERENCES bot_profiles(id),
-    fallback_provider_id TEXT NOT NULL DEFAULT '',
-    fallback_model_id TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'idle'
-      CHECK(status IN ('idle','proposing','reviewing','synthesizing','paused','stopped','interrupted','budget_exhausted','completed','failed')),
-    archived_at TEXT,
-    max_concurrency INTEGER NOT NULL DEFAULT 3 CHECK(max_concurrency BETWEEN 1 AND 5),
-    member_timeout_ms INTEGER NOT NULL DEFAULT 180000,
-    token_budget INTEGER,
-    synthesis_token_reserve INTEGER NOT NULL DEFAULT 8000,
-    call_budget INTEGER NOT NULL DEFAULT 24,
-    synthesis_call_reserve INTEGER NOT NULL DEFAULT 1,
-    goal_task_id TEXT REFERENCES project_tasks(id) ON DELETE SET NULL,
-    latest_artifact_id TEXT,
-    revision INTEGER NOT NULL DEFAULT 1,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS bot_roundtables_ws ON bot_roundtables(workspace_id, archived_at, updated_at DESC);
-
-  CREATE TABLE IF NOT EXISTS bot_roundtable_members (
-    roundtable_id TEXT NOT NULL REFERENCES bot_roundtables(id) ON DELETE CASCADE,
-    bot_id TEXT NOT NULL REFERENCES bot_profiles(id),
-    role TEXT NOT NULL DEFAULT 'member' CHECK(role IN ('host','member')),
-    member_session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-    isolated_state_dir TEXT,
-    active INTEGER NOT NULL DEFAULT 1,
-    sort_order INTEGER NOT NULL DEFAULT 0,
-    added_at TEXT NOT NULL,
-    removed_at TEXT,
-    PRIMARY KEY(roundtable_id, bot_id)
-  );
-  CREATE INDEX IF NOT EXISTS bot_roundtable_members_session ON bot_roundtable_members(member_session_id);
-
-  CREATE TABLE IF NOT EXISTS bot_roundtable_rounds (
-    id TEXT PRIMARY KEY,
-    roundtable_id TEXT NOT NULL REFERENCES bot_roundtables(id) ON DELETE CASCADE,
-    round_index INTEGER NOT NULL,
-    kind TEXT NOT NULL DEFAULT 'full' CHECK(kind IN ('full','mention')),
-    stage TEXT NOT NULL DEFAULT 'proposing'
-      CHECK(stage IN ('proposing','reviewing','synthesizing','paused','completed','stopped','interrupted','budget_exhausted','failed')),
-    paused_from_stage TEXT CHECK(paused_from_stage IN ('proposing','reviewing','synthesizing')),
-    review_pass INTEGER NOT NULL DEFAULT 0,
-    planned_review_passes INTEGER NOT NULL DEFAULT 1,
-    host_bot_id TEXT NOT NULL REFERENCES bot_profiles(id),
-    user_prompt TEXT NOT NULL,
-    target_bot_id TEXT,
-    confirmed_decisions_json TEXT NOT NULL DEFAULT '[]',
-    dispute_digest_json TEXT NOT NULL DEFAULT '[]',
-    revision INTEGER NOT NULL DEFAULT 1,
-    started_at TEXT NOT NULL,
-    finished_at TEXT,
-    duration_ms INTEGER NOT NULL DEFAULT 0,
-    UNIQUE(roundtable_id, round_index)
-  );
-
-  CREATE TABLE IF NOT EXISTS bot_roundtable_turns (
-    id TEXT PRIMARY KEY,
-    roundtable_id TEXT NOT NULL REFERENCES bot_roundtables(id) ON DELETE CASCADE,
-    round_id TEXT NOT NULL REFERENCES bot_roundtable_rounds(id) ON DELETE CASCADE,
-    bot_id TEXT NOT NULL REFERENCES bot_profiles(id),
-    member_session_id TEXT NOT NULL REFERENCES sessions(id),
-    stage TEXT NOT NULL CHECK(stage IN ('proposing','reviewing','synthesizing','mention')),
-    review_pass INTEGER NOT NULL DEFAULT 0,
-    attempt INTEGER NOT NULL DEFAULT 1,
-    idempotency_key TEXT NOT NULL UNIQUE,
-    status TEXT NOT NULL CHECK(status IN ('queued','running','succeeded','failed','timed_out','skipped','cancelled','interrupted')),
-    execution_mode TEXT NOT NULL CHECK(execution_mode IN ('deep_harness','light_consult')),
-    harness_id TEXT NOT NULL,
-    provider_id TEXT NOT NULL DEFAULT '',
-    model_id TEXT NOT NULL DEFAULT '',
-    external_session_id TEXT,
-    session_turn_id TEXT,
-    content_markdown TEXT NOT NULL DEFAULT '',
-    summary_text TEXT NOT NULL DEFAULT '',
-    error_message TEXT,
-    input_tokens INTEGER,
-    output_tokens INTEGER,
-    duration_ms INTEGER NOT NULL DEFAULT 0,
-    started_at TEXT,
-    finished_at TEXT,
-    created_at TEXT NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS bot_roundtable_turns_round ON bot_roundtable_turns(round_id, stage, review_pass, created_at);
-
-  CREATE TABLE IF NOT EXISTS bot_roundtable_artifacts (
-    id TEXT PRIMARY KEY,
-    roundtable_id TEXT NOT NULL REFERENCES bot_roundtables(id) ON DELETE CASCADE,
-    round_id TEXT NOT NULL REFERENCES bot_roundtable_rounds(id) ON DELETE CASCADE,
-    source_turn_id TEXT NOT NULL REFERENCES bot_roundtable_turns(id),
-    version INTEGER NOT NULL,
-    title TEXT NOT NULL,
-    markdown TEXT NOT NULL,
-    consensus_json TEXT NOT NULL DEFAULT '[]',
-    dissents_json TEXT NOT NULL DEFAULT '[]',
-    acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
-    confirmed_by_user INTEGER NOT NULL DEFAULT 0,
-    linked_task_id TEXT REFERENCES project_tasks(id) ON DELETE SET NULL,
-    supersedes_id TEXT REFERENCES bot_roundtable_artifacts(id),
-    created_at TEXT NOT NULL,
-    UNIQUE(roundtable_id, version)
-  );
 
   CREATE TABLE IF NOT EXISTS project_task_events (
     id TEXT PRIMARY KEY,
@@ -1015,7 +912,217 @@ export function migrate(db: DatabaseSync): void {
     const upgradeCache = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifact_cache'").get();
     const upgradeSearch = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='log_search'").get();
     const upgradeFiles = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_checkpoint_pending'").get();
+    // 兼容旧版 execution_runs 与 V2.1 切库：先处理旧外键、待执行队列与旧表，再应用新 schema。
+    const hasLegacyBotTables = Boolean(db.prepare(
+      "SELECT 1 AS found FROM sqlite_master WHERE type='table' AND name IN ('bot_profiles','bot_sessions','bot_roundtables','bot_schedules','bot_memories','bot_consultations','bot_usage_turns') LIMIT 1",
+    ).get());
+    const v2CutoverDone = Boolean(db.prepare(
+      "SELECT 1 AS found FROM sqlite_master WHERE type='table' AND name='app_settings' LIMIT 1",
+    ).get()) && Boolean(db.prepare(
+      "SELECT 1 AS found FROM app_settings WHERE key='personal-assistant-v2-cutover' LIMIT 1",
+    ).get());
+    const cutoverNow = new Date().toISOString();
+    if (!v2CutoverDone && hasLegacyBotTables) {
+      // 1. 先解除 project_tasks 对旧 Bot 的指派引用（保留普通项目任务本体）。
+      const hasProjectTasks = Boolean(db.prepare(
+        "SELECT 1 AS found FROM sqlite_master WHERE type='table' AND name='project_tasks' LIMIT 1",
+      ).get());
+      if (hasProjectTasks) {
+        db.prepare("UPDATE project_tasks SET assignee_kind='none', assignee_id=NULL WHERE assignee_kind='bot'").run();
+      }
+      // 2. 取消旧 Bot/定时计划关联的活跃执行与待投递 outbox 队列。
+      const hasExecRuns = Boolean(db.prepare(
+        "SELECT 1 AS found FROM sqlite_master WHERE type='table' AND name='execution_runs' LIMIT 1",
+      ).get());
+      const hasExecOutbox = Boolean(db.prepare(
+        "SELECT 1 AS found FROM sqlite_master WHERE type='table' AND name='execution_outbox' LIMIT 1",
+      ).get());
+      if (hasExecRuns) {
+        const execCols = new Set(db.prepare('PRAGMA table_info(execution_runs)').all().map(c => String(c.name)));
+        const legacyCond = [
+          execCols.has('bot_id') ? 'bot_id IS NOT NULL' : '',
+          execCols.has('schedule_id') ? 'schedule_id IS NOT NULL' : '',
+        ].filter(Boolean).join(' OR ');
+        if (legacyCond) {
+          db.prepare(
+            `UPDATE execution_runs SET status='cancelled', reason='assistant_v2_reset', ended_at=?, updated_at=?
+             WHERE (${legacyCond}) AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')`,
+          ).run(cutoverNow, cutoverNow);
+          if (hasExecOutbox) {
+            db.prepare(
+              `UPDATE execution_outbox SET state='cancelled', last_error='assistant_v2_reset', updated_at=?
+               WHERE state IN ('pending','sending','retry_wait')
+                 AND run_id IN (SELECT id FROM execution_runs WHERE ${legacyCond})`,
+            ).run(cutoverNow);
+          }
+        }
+      }
+      // 3. 清理旧圆桌关联会话（保留全部普通项目会话与自由编排数据）。
+      const hasBotSessions = Boolean(db.prepare(
+        "SELECT 1 AS found FROM sqlite_master WHERE type='table' AND name='bot_sessions' LIMIT 1",
+      ).get());
+      if (hasBotSessions) {
+        db.exec("DELETE FROM sessions WHERE id IN (SELECT session_id FROM bot_sessions WHERE kind='roundtable')");
+      }
+      // 4. 若旧 execution_runs 带有对 bot_profiles/bot_schedules 的外键，无损重建去掉旧 FK 并增加 watch_id。
+      if (hasExecRuns) {
+        const execSqlRow = db.prepare(
+          "SELECT sql FROM sqlite_master WHERE type='table' AND name='execution_runs'",
+        ).get() as { sql?: string } | undefined;
+        if (execSqlRow?.sql && /bot_profiles|bot_schedules/iu.test(execSqlRow.sql)) {
+          const execCols = new Set(db.prepare('PRAGMA table_info(execution_runs)').all().map(c => String(c.name)));
+          const colOr = (col: string, fallback: string) => execCols.has(col) ? col : fallback;
+          // 先暂存 execution_outbox 到临时表再重建两张表，防止 DROP execution_runs 触发 ON DELETE CASCADE 清空历史 outbox。
+          if (hasExecOutbox) {
+            const outCols = new Set(db.prepare('PRAGMA table_info(execution_outbox)').all().map(c => String(c.name)));
+            const outColOr = (col: string, fallback: string) => outCols.has(col) ? col : fallback;
+            db.exec(`
+              DROP TABLE IF EXISTS temp._outbox_v2_stash;
+              CREATE TEMP TABLE _outbox_v2_stash AS
+              SELECT
+                id,run_id,request_id,${outColOr('delivery_kind', "'execution'")} AS delivery_kind,
+                payload_json,state,attempts,last_error,
+                ${outColOr('next_attempt_at', 'NULL')} AS next_attempt_at,receipt_json,created_at,updated_at
+              FROM execution_outbox;
+              DROP INDEX IF EXISTS execution_outbox_dispatch;
+              DROP TABLE execution_outbox;
+            `);
+          }
+          db.exec(`
+            DROP INDEX IF EXISTS execution_runs_one_active_task;
+            DROP INDEX IF EXISTS execution_runs_one_active_schedule;
+            DROP INDEX IF EXISTS execution_runs_schedule_slot;
+            DROP INDEX IF EXISTS execution_runs_task;
+            DROP INDEX IF EXISTS execution_runs_bot;
+            DROP INDEX IF EXISTS execution_runs_session;
+            DROP INDEX IF EXISTS execution_runs_turn;
+            DROP INDEX IF EXISTS execution_runs_status;
+            DROP INDEX IF EXISTS execution_runs_queue_item;
+            CREATE TABLE execution_runs_v2 (
+              id TEXT PRIMARY KEY,
+              task_id TEXT REFERENCES project_tasks(id) ON DELETE SET NULL,
+              watch_id TEXT,
+              scheduled_for TEXT,
+              trigger TEXT NOT NULL,
+              job_kind TEXT NOT NULL,
+              idempotency_key TEXT NOT NULL UNIQUE,
+              assignment_revision INTEGER NOT NULL DEFAULT 0,
+              config_snapshot_json TEXT NOT NULL DEFAULT '{}',
+              workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+              session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+              turn_id TEXT,
+              queue_item_id TEXT,
+              stop_requested_at TEXT,
+              workflow_run_id TEXT,
+              dag_run_id TEXT,
+              worktree_id TEXT,
+              worktree_path TEXT,
+              worktree_ephemeral INTEGER NOT NULL DEFAULT 0,
+              base_sha TEXT,
+              target_sha TEXT,
+              updates_schedule_cursor INTEGER NOT NULL DEFAULT 0,
+              schedule_target_ref TEXT,
+              schedule_cursor_generation INTEGER NOT NULL DEFAULT 0,
+              status TEXT NOT NULL DEFAULT 'pending',
+              reason TEXT,
+              evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+              notify_state TEXT NOT NULL DEFAULT 'pending',
+              started_at TEXT,
+              ended_at TEXT,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+            INSERT INTO execution_runs_v2(
+              id,task_id,watch_id,scheduled_for,trigger,job_kind,idempotency_key,assignment_revision,
+              config_snapshot_json,workspace_id,session_id,turn_id,queue_item_id,stop_requested_at,
+              workflow_run_id,dag_run_id,worktree_id,worktree_path,worktree_ephemeral,base_sha,target_sha,
+              updates_schedule_cursor,schedule_target_ref,schedule_cursor_generation,status,reason,
+              evidence_refs_json,notify_state,started_at,ended_at,created_at,updated_at
+            )
+            SELECT
+              id,task_id,NULL,scheduled_for,trigger,job_kind,idempotency_key,assignment_revision,
+              config_snapshot_json,workspace_id,session_id,turn_id,
+              ${colOr('queue_item_id', 'NULL')},${colOr('stop_requested_at', 'NULL')},
+              workflow_run_id,dag_run_id,worktree_id,worktree_path,worktree_ephemeral,base_sha,target_sha,
+              updates_schedule_cursor,${colOr('schedule_target_ref', 'NULL')},${colOr('schedule_cursor_generation', '0')},
+              status,reason,evidence_refs_json,notify_state,started_at,ended_at,created_at,updated_at
+            FROM execution_runs;
+            DROP TABLE execution_runs;
+            ALTER TABLE execution_runs_v2 RENAME TO execution_runs;
+          `);
+          if (hasExecOutbox) {
+            db.exec(`
+              CREATE TABLE execution_outbox (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL REFERENCES execution_runs(id) ON DELETE CASCADE,
+                request_id TEXT NOT NULL UNIQUE,
+                delivery_kind TEXT NOT NULL DEFAULT 'execution',
+                payload_json TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                next_attempt_at TEXT,
+                receipt_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+              );
+              INSERT INTO execution_outbox(
+                id,run_id,request_id,delivery_kind,payload_json,state,attempts,last_error,next_attempt_at,receipt_json,created_at,updated_at
+              )
+              SELECT
+                id,run_id,request_id,delivery_kind,payload_json,state,attempts,last_error,
+                next_attempt_at,receipt_json,created_at,updated_at
+              FROM temp._outbox_v2_stash;
+              DROP TABLE temp._outbox_v2_stash;
+            `);
+          }
+        }
+      }
+      // 5. 按外键逆序彻底删除全部旧圆桌与多 Bot 表。
+      db.exec(`
+        DROP TABLE IF EXISTS bot_roundtable_artifacts;
+        DROP TABLE IF EXISTS bot_roundtable_turns;
+        DROP TABLE IF EXISTS bot_roundtable_rounds;
+        DROP TABLE IF EXISTS bot_roundtable_members;
+        DROP TABLE IF EXISTS bot_roundtables;
+        DROP TABLE IF EXISTS bot_consultations;
+        DROP TABLE IF EXISTS bot_usage_turns;
+        DROP TABLE IF EXISTS bot_memories;
+        DROP TABLE IF EXISTS bot_schedules;
+        DROP TABLE IF EXISTS bot_sessions;
+        DROP TABLE IF EXISTS bot_profiles;
+      `);
+    }
+    // 已有库若缺 watch_id 或新增列，先补齐再执行 schema 索引创建。
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_runs'").get()) {
+      addMissingColumns(db, 'execution_runs', {
+        watch_id: 'TEXT',
+        queue_item_id: 'TEXT', stop_requested_at: 'TEXT',
+        schedule_target_ref: 'TEXT', schedule_cursor_generation: 'INTEGER NOT NULL DEFAULT 0',
+      });
+    }
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_outbox'").get()) {
+      addMissingColumns(db, 'execution_outbox', {
+        delivery_kind: "TEXT NOT NULL DEFAULT 'execution'",
+        next_attempt_at: 'TEXT',
+      });
+    }
     db.exec(schema);
+    db.exec(`CREATE INDEX IF NOT EXISTS execution_runs_queue_item ON execution_runs(queue_item_id) WHERE queue_item_id IS NOT NULL;`);
+    db.prepare(`INSERT OR IGNORE INTO assistant_profile(
+      id,name,avatar,style_prompt,default_harness_id,default_provider_id,default_model_id,default_model_source,
+      default_reasoning,permission_cap,authorized_workspace_ids_json,timezone,
+      daily_token_budget,daily_call_budget,daily_duration_ms_budget,daily_cost_budget_usd,
+      budget_exceeded_action,proactive_daily_cap,memory_upkeep_daily_cap,
+      ambient_memory_enabled,proactive_enabled,memory_upkeep_enabled,revision,created_at,updated_at
+    ) VALUES ('default','小一','','自然、简洁、主动跟进重要事项','creaone-native','','','default',
+      'auto','standard','[]','Asia/Shanghai',
+      200000,120,3600000,2.0,
+      'pause_proactive',24,2,
+      1,0,0,1,?,?)`).run(cutoverNow, cutoverNow);
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings(key,value_json) VALUES ('personal-assistant-v2-cutover','1')",
+    ).run();
     const legacyHandoffMigration = db.prepare(
       "SELECT 1 AS migrated FROM app_settings WHERE key='legacy-handoff-selections-paused-v1'",
     ).get();
@@ -1135,67 +1242,7 @@ export function migrate(db: DatabaseSync): void {
     addMissingColumns(db, 'memories', { enabled: 'INTEGER NOT NULL DEFAULT 1', pinned: 'INTEGER NOT NULL DEFAULT 0' });
     addMissingColumns(db, 'session_queues', { workflow_count: 'INTEGER NOT NULL DEFAULT 0' });
     addMissingColumns(db, 'turn_input_operations', { channel: "TEXT NOT NULL DEFAULT ''", acknowledged_at: 'TEXT' });
-    // 兼容旧版 execution_runs：先补列再建索引，避免老库执行 schema 时报缺列。
-    addMissingColumns(db, 'execution_runs', {
-      queue_item_id: 'TEXT', stop_requested_at: 'TEXT',
-      schedule_target_ref: 'TEXT', schedule_cursor_generation: 'INTEGER NOT NULL DEFAULT 0',
-    });
-    addMissingColumns(db, 'execution_outbox', {
-      delivery_kind: "TEXT NOT NULL DEFAULT 'execution'",
-      next_attempt_at: 'TEXT',
-    });
-    addMissingColumns(db, 'bot_profiles', {
-      bot_kind: "TEXT NOT NULL DEFAULT 'project'",
-      authorized_workspace_ids_json: "TEXT NOT NULL DEFAULT '[]'",
-      timezone: "TEXT NOT NULL DEFAULT 'UTC'",
-      daily_token_budget: 'INTEGER',
-      daily_call_budget: 'INTEGER',
-      daily_duration_ms_budget: 'INTEGER',
-      daily_cost_budget_usd: 'REAL',
-      budget_exceeded_action: "TEXT NOT NULL DEFAULT 'block_new'",
-    });
-    addMissingColumns(db, 'bot_memories', {
-      archived_at: 'TEXT',
-      last_used_at: 'TEXT',
-    });
-    addMissingColumns(db, 'bot_schedules', {
-      cursor_generation: 'INTEGER NOT NULL DEFAULT 0',
-      workspace_id: 'TEXT',
-      delivery_mode: "TEXT NOT NULL DEFAULT 'run_record'",
-      origin_session_id: 'TEXT',
-      notify_policy: "TEXT NOT NULL DEFAULT 'always'",
-    });
-    // 老库平滑升级：扩展 bot_sessions.kind 约束加入 'roundtable'，避免已有库插入圆桌成员会话失败。
-    const botSessionsDef = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='bot_sessions'").get() as { sql?: string } | undefined;
-    if (botSessionsDef?.sql && !botSessionsDef.sql.includes("'roundtable'")) {
-      db.exec(`
-        ALTER TABLE bot_sessions RENAME TO bot_sessions_legacy;
-        CREATE TABLE bot_sessions (
-          bot_id TEXT NOT NULL REFERENCES bot_profiles(id) ON DELETE CASCADE,
-          session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-          kind TEXT NOT NULL CHECK(kind IN ('home','task','run','extra','roundtable')),
-          workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-          profile_revision INTEGER NOT NULL,
-          created_at TEXT NOT NULL,
-          PRIMARY KEY(bot_id, session_id)
-        );
-        INSERT INTO bot_sessions(bot_id, session_id, kind, workspace_id, profile_revision, created_at)
-          SELECT bot_id, session_id, kind, workspace_id, profile_revision, created_at FROM bot_sessions_legacy;
-        DROP TABLE bot_sessions_legacy;
-        CREATE UNIQUE INDEX IF NOT EXISTS bot_sessions_one_home ON bot_sessions(bot_id) WHERE kind='home';
-        CREATE INDEX IF NOT EXISTS bot_sessions_session ON bot_sessions(session_id);
-        CREATE INDEX IF NOT EXISTS bot_sessions_workspace ON bot_sessions(workspace_id, bot_id);
-      `);
-    }
-    db.exec(`UPDATE bot_schedules SET workspace_id=(
-      SELECT workspace_id FROM bot_profiles WHERE bot_profiles.id=bot_schedules.bot_id
-    ) WHERE workspace_id IS NULL`);
-    // Bot 定时计划：旧枚举 manual 收敛为 single；空字符串游标代表从未建立基准，恢复为 NULL。
-    db.exec("UPDATE bot_profiles SET collaboration_mode='single' WHERE collaboration_mode='manual'");
-    db.exec("UPDATE bot_schedules SET last_successful_cursor=NULL WHERE last_successful_cursor=''");
-    db.exec(`CREATE INDEX IF NOT EXISTS execution_runs_queue_item ON execution_runs(queue_item_id) WHERE queue_item_id IS NOT NULL;
-      CREATE UNIQUE INDEX IF NOT EXISTS execution_runs_one_active_schedule ON execution_runs(schedule_id)
-        WHERE schedule_id IS NOT NULL AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign');`);
+    // 旧 execution_runs/outbox 兼容性与 V2.1 切库已在 schema 执行前完成。
     if (upgradeQueueWorkflowCount) {
       db.exec(`UPDATE session_queues SET workflow_count = CASE
         WHEN item_count > 0 AND json_valid(items_json)

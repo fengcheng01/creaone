@@ -29,7 +29,8 @@ import type { PermissionGate } from '../permission-gate.ts';
 import { decideWorkerApproval } from '../worker-approval.ts';
 import type { AttachmentStore } from '../attachments.ts';
 import { defaultAttachmentPrompt, normalizeAttachments, pathAttachment } from '../attachment-prompt.ts';
-import { buildBotIdentityContext, buildMemoryContext } from '../memory-context.ts';
+import { buildAssistantIdentityContext, buildAssistantMemoryContext, buildMemoryContext } from '../memory-context.ts';
+import { PersonalAssistantRepository } from '../../storage/personal-assistant-repository.ts';
 import { resolveSkillPrompt } from '../skill-prompt.ts';
 import { resolveToolGroups } from '../tool-groups.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
@@ -57,7 +58,6 @@ import { defaultWorkBrowserGuidance, workBrowserPreference } from '../browser-pr
 import {
   formatTaskBrowserRouteGuidance, hasTaskBrowserRouteConstraint, resolveTaskBrowserRoute, SessionBrowserRouteStore,
 } from '../browser-route.ts';
-import { BotBudgetController, type BotBudgetReservation } from '../bot-budget.ts';
 import type { SharedModelRouter, SharedModelLease } from '../shared-model-router.ts';
 import type { ExternalSessionCompletedTurn, ExternalSessionContinuity } from '../external-sessions.ts';
 import type { RuntimeDiagnosticsStore } from '../runtime-diagnostics.ts';
@@ -131,34 +131,6 @@ function externalModelSelection(
   return { source, modelId, providerId };
 }
 
-type BotMessageDefaults = {
-  modelId: string; providerId: string; modelSource: 'default' | 'native' | 'creaone';
-  reasoning: 'auto' | 'low' | 'medium' | 'high'; skillIdsJson: string;
-};
-
-function parseStringList(raw: string): string[] {
-  try {
-    const value = JSON.parse(raw);
-    return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
-  } catch {
-    return [];
-  }
-}
-
-/** Bot 默认模型 / 思考等级 / 技能继承：只在本轮未显式覆盖时生效，供路由身份与真正派发共用。 */
-function withBotMessageDefaults<T extends { modelId?: string; providerId?: string; modelSource?: string;
-  reasoning?: string; skillIds?: string[] }>(input: T, bot: BotMessageDefaults | undefined | null): T {
-  if (!bot) return input;
-  const mergedSkills = [...new Set([...(input.skillIds ?? []), ...parseStringList(bot.skillIdsJson)])].slice(0, 64);
-  return {
-    ...input,
-    ...(!input.modelId && bot.modelId ? { modelId: bot.modelId } : {}),
-    ...(!input.providerId && bot.providerId ? { providerId: bot.providerId } : {}),
-    ...(input.modelSource ? {} : bot.modelSource ? { modelSource: bot.modelSource } : {}),
-    ...(!input.reasoning && bot.reasoning !== 'auto' ? { reasoning: bot.reasoning } : {}),
-    ...(mergedSkills.length ? { skillIds: mergedSkills } : {}),
-  };
-}
 
 export class SessionRouter {
   private readonly store: Store;
@@ -188,7 +160,6 @@ export class SessionRouter {
   private readonly onSettled?: (id: string) => void;
   /** 停止整个会话而后台 Worker 仍在：先于取消 Worker 调用，用于登记停止意图；主 Agent 已结束时还要暂停队列。 */
   private readonly onBackgroundStop?: (id: string, masterRunning: boolean, turnId?: string) => void;
-  private readonly botBudget: BotBudgetController;
   private readonly browserRoutes = new SessionBrowserRouteStore();
   private readonly diagnostics?: RuntimeDiagnosticsStore;
   readonly gate: PermissionGate;
@@ -205,7 +176,6 @@ export class SessionRouter {
     onBackgroundStop?: (id: string, masterRunning: boolean, turnId?: string) => void;
     sharedModels?: SharedModelRouter;
     externalSessionContinuity?: ExternalSessionContinuity;
-    botBudget?: BotBudgetController;
     diagnostics?: RuntimeDiagnosticsStore;
   }) {
     this.diagnostics = options.diagnostics;
@@ -231,7 +201,6 @@ export class SessionRouter {
     });
     this.sharedModels = options.sharedModels;
     this.externalSessionContinuity = options.externalSessionContinuity;
-    this.botBudget = options.botBudget ?? new BotBudgetController({ store: options.store, writer: options.writer });
     for (const { id } of options.store.all<{ id: string }>(
       'SELECT id FROM sessions WHERE agent_keep_alive=1',
     )) this.setAgentKeepAlive(id, true);
@@ -567,14 +536,6 @@ export class SessionRouter {
     return normalizeReasoningForTarget(requested, supported);
   }
 
-  private checkBotExpectation(session: Session, input: MessageInput) {
-    const expected = input.expectedBot;
-    if (expected && (expected.sessionId !== session.id || expected.botId !== session.botId
-      || expected.permissionCap !== session.botPermissionCap)) {
-      throw new ApiError(40901, 'Bot 会话或权限已变化，请重新打开对话后再发送');
-    }
-  }
-
   /**
    * 解析后的路由身份。除了引擎、模型、推理级别、场景与权限，还包含实际发起请求的那条连接：
    * 内置引擎的供应商地址与协议、共享连接的版本与地址、外部引擎的原生配置。
@@ -582,20 +543,20 @@ export class SessionRouter {
    */
   routeIdentity(id: string, input: Input<'message'>): string {
     const session = this.store.session(id);
-    this.checkBotExpectation(session, input);
-    const bot = this.store.get<{
-      revision: number; permissionCap: string; enabled: number; archivedAt: string | null;
-      collaborationMode: string; allowedHarnessesJson: string; maxConcurrency: number;
-      modelId: string; providerId: string; modelSource: 'default' | 'native' | 'creaone';
-      reasoning: 'auto' | 'low' | 'medium' | 'high'; skillIdsJson: string;
-    }>(
-      `SELECT bp.revision, bp.permission_cap AS permissionCap, bp.enabled, bp.archived_at AS archivedAt,
-         bp.collaboration_mode AS collaborationMode, bp.allowed_harnesses_json AS allowedHarnessesJson,
-         bp.max_concurrency AS maxConcurrency, bp.model_id AS modelId, bp.provider_id AS providerId,
-         bp.model_source AS modelSource, bp.reasoning, bp.skill_ids_json AS skillIdsJson
-       FROM bot_sessions bs JOIN bot_profiles bp ON bp.id=bs.bot_id WHERE bs.session_id=? AND bs.bot_id=?`,
-      id, session.botId ?? null);
-    const effectiveInput = withBotMessageDefaults(input, bot);
+    const assistantRepo = session.assistantTopicKind ? new PersonalAssistantRepository(this.store) : undefined;
+    const assistantTopic = assistantRepo ? assistantRepo.getTopic(id) : null;
+    const assistantProfile = assistantRepo ? assistantRepo.getProfile() : null;
+    const effectiveEngine = assistantTopic?.queuedEngine ?? assistantTopic?.overrideEngine;
+    const effectiveInput: Input<'message'> = assistantProfile
+      ? {
+          ...input,
+          ...(!input.harnessId ? { harnessId: effectiveEngine?.harnessId ?? assistantProfile.defaultHarnessId } : {}),
+          ...(!input.modelId && (effectiveEngine?.modelId || assistantProfile.defaultModelId)
+            ? { modelId: effectiveEngine?.modelId || assistantProfile.defaultModelId } : {}),
+          ...(!input.providerId && (effectiveEngine?.providerId || assistantProfile.defaultProviderId)
+            ? { providerId: effectiveEngine?.providerId || assistantProfile.defaultProviderId } : {}),
+        }
+      : input;
     const route = this.resolveRoute(session, effectiveInput);
     const { target, modelId, providerId } = route;
     let connection: string;
@@ -618,9 +579,7 @@ export class SessionRouter {
     }
     return payloadDigest([target, modelId, route.modelSource, connection, effectiveInput.reasoning ?? 'auto',
       effectiveInput.scene ?? session.scene, effectiveInput.permissionMode ?? session.permissionMode,
-      bot ? [bot.revision, bot.permissionCap, bot.enabled, bot.archivedAt, bot.collaborationMode,
-        bot.allowedHarnessesJson, bot.maxConcurrency, bot.modelId, bot.providerId, bot.modelSource,
-        bot.reasoning, bot.skillIdsJson] : null]);
+      assistantProfile ? [assistantProfile.revision, assistantProfile.permissionCap] : null]);
   }
 
   start(id: string, rawInput: Input<'message'>, acceptQueued?: (turnId: string) => void, rejectQueued?: (error: unknown) => void,
@@ -638,15 +597,41 @@ export class SessionRouter {
     const executionStartedAt = performance.now();
     this.ensureIdle(id);
     const session = this.store.session(id);
-    this.checkBotExpectation(session, rawInput);
     // 协同配置在受理瞬间冻结：已随队列项或“停止当前轮并发送”记录持久化的快照原样回读，运行期改设置不影响本轮。
     let input: MessageInput = rawInput;
+    const isAssistantTopic = Boolean(session.assistantTopicKind);
+    const assistantRepo = isAssistantTopic ? new PersonalAssistantRepository(this.store) : undefined;
+    const assistantWorkspaceId: string | null = session.assistantWorkspaceId ?? null;
+    const assistantProfile = assistantRepo ? assistantRepo.getProfile() : null;
+    if (assistantRepo && assistantProfile) {
+      // 撤销授权全链路重检：若话题绑定项目已不在白名单，立即清理外部原生会话绑定并阻断越权恢复。
+      if (assistantWorkspaceId && !assistantRepo.isWorkspaceAuthorized(assistantWorkspaceId, assistantProfile)) {
+        this.store.run('DELETE FROM session_harness_bindings WHERE session_id=?', id);
+        throw new ApiError(40301, '该话题绑定的项目授权已被撤销，请重新授权或新建独立话题');
+      }
+      const usage = assistantRepo.getDailyUsageSummary();
+      if (usage.exceeded && assistantProfile.budgetExceededAction === 'block_new') {
+        throw new ApiError(42901, `个人助手今日用量已达预算上限：${usage.reasons.join('；')}`);
+      }
+      // 在安全轮次边界推进本话题待生效底座。
+      const topic = assistantRepo.promoteQueuedTopicEngine(id);
+      const eng = topic?.overrideEngine;
+      input = {
+        ...input,
+        ...(!input.harnessId ? { harnessId: eng?.harnessId ?? assistantProfile.defaultHarnessId } : {}),
+        ...(!input.modelId && (eng?.modelId || assistantProfile.defaultModelId)
+          ? { modelId: eng?.modelId || assistantProfile.defaultModelId } : {}),
+        ...(!input.providerId && (eng?.providerId || assistantProfile.defaultProviderId)
+          ? { providerId: eng?.providerId || assistantProfile.defaultProviderId } : {}),
+        ...(!input.modelSource && (eng?.modelSource || assistantProfile.defaultModelSource)
+          ? { modelSource: eng?.modelSource ?? assistantProfile.defaultModelSource } : {}),
+      };
+    }
     // 按需加载的工具组在受理前核对：不可用的直接拒绝，不让轮次开始后才发现。
     const toolGroups = [...resolveToolGroups(this.store.extensions().plugins, input.toolGroups)];
     let target = input.harnessId ?? session.activeHarness ?? NATIVE_HARNESS;
     type ExecutionRunGuardRow = {
       id: string;
-      botId: string | null;
       trigger: string;
       status: string;
       configSnapshotJson: string;
@@ -654,7 +639,7 @@ export class SessionRouter {
     };
     const exactRun = execution?.executionRunId
       ? this.store.get<ExecutionRunGuardRow>(
-        `SELECT id, bot_id AS botId, trigger, status, config_snapshot_json AS configSnapshotJson,
+        `SELECT id, trigger, status, config_snapshot_json AS configSnapshotJson,
           worktree_path AS worktreePath
          FROM execution_runs WHERE id=? AND session_id=? LIMIT 1`,
         execution.executionRunId, id,
@@ -667,71 +652,15 @@ export class SessionRouter {
       }
     }
     const activeRuns = this.store.all<ExecutionRunGuardRow>(
-      `SELECT id, bot_id AS botId, trigger, status, config_snapshot_json AS configSnapshotJson,
+      `SELECT id, trigger, status, config_snapshot_json AS configSnapshotJson,
         worktree_path AS worktreePath
        FROM execution_runs
        WHERE session_id=? AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')
        ORDER BY created_at DESC`, id);
-    type BotGuardRow = {
-      botId: string; kind: 'project' | 'personal'; workspaceId: string; authorizedWorkspaceIdsJson: string;
-      name: string; purpose: string; permissionCap: 'read_only' | 'standard'; enabled: number;
-      allowedHarnessesJson: string; preferredHarnessId: string; providerId: string; modelId: string;
-      modelSource: 'default' | 'native' | 'creaone'; reasoning: 'auto' | 'low' | 'medium' | 'high';
-      skillIdsJson: string; collaborationMode: 'auto' | 'single' | 'parallel'; maxConcurrency: number;
-      timezone: string; dailyTokenBudget: number | null; dailyCallBudget: number | null;
-      dailyDurationMsBudget: number | null; dailyCostBudgetUsd: number | null;
-      budgetExceededAction: 'block_new' | 'pause_schedules' | 'stop_active';
-      revision: number; archivedAt: string | null;
-    };
-    const botContext = this.store.get<BotGuardRow>(
-      `SELECT bs.bot_id AS botId, bp.bot_kind AS kind, bp.workspace_id AS workspaceId,
-          bp.authorized_workspace_ids_json AS authorizedWorkspaceIdsJson,
-          bp.name, bp.purpose, bp.permission_cap AS permissionCap, bp.enabled,
-          bp.allowed_harnesses_json AS allowedHarnessesJson, bp.preferred_harness_id AS preferredHarnessId,
-          bp.provider_id AS providerId, bp.model_id AS modelId, bp.model_source AS modelSource,
-          bp.reasoning, bp.skill_ids_json AS skillIdsJson, bp.collaboration_mode AS collaborationMode,
-          bp.max_concurrency AS maxConcurrency, bp.revision, bp.archived_at AS archivedAt
-          , bp.timezone, bp.daily_token_budget AS dailyTokenBudget, bp.daily_call_budget AS dailyCallBudget,
-          bp.daily_duration_ms_budget AS dailyDurationMsBudget, bp.daily_cost_budget_usd AS dailyCostBudgetUsd,
-          bp.budget_exceeded_action AS budgetExceededAction
-        FROM bot_sessions bs JOIN bot_profiles bp ON bp.id=bs.bot_id WHERE bs.session_id=? AND bs.bot_id=?`,
-      id, session.botId ?? null);
-    if (session.botId && (!botContext || botContext.permissionCap !== session.botPermissionCap)) {
-      throw new ApiError(40901, 'Bot 绑定或权限已变化，请重新打开对话');
-    }
-    const parseList = (raw: string): string[] => {
-      try {
-        const value = JSON.parse(raw);
-        return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
-      } catch {
-        return [];
-      }
-    };
-    if (botContext) {
-      const authorized = parseList(botContext.authorizedWorkspaceIdsJson);
-      const workspaceAllowed = botContext.kind === 'project'
-        ? session.workspaceId === botContext.workspaceId
-        : session.workspaceId === 'personal' || authorized.includes(session.workspaceId);
-      if (!workspaceAllowed) throw new ApiError(40301, '该 Bot 已无权访问当前会话工作空间');
-      const usage = this.botBudget.usage(botContext.botId);
-      if (usage.exceeded) {
-        throw new ApiError(42901, `Bot 今日用量已超过预算（${usage.day}，${usage.timezone}），已按策略阻止新执行`);
-      }
-    }
-    // Bot 主对话默认模型 / 思考等级 / 技能继承：仅在本轮未显式覆盖时生效（与 routeIdentity 共用同一套计算）。
-    input = withBotMessageDefaults(rawInput, botContext);
-    target = input.harnessId ?? session.activeHarness ?? NATIVE_HARNESS;
-    // 权限上限取会话绑定 Bot、精确执行 Run 及其 Bot、以及当前会话未终态 Run 的更严交集，
-    // 避免只读 Bot 关联普通会话后绕过权限上限。
     const guardRuns = exactRun ? [exactRun] : activeRuns;
-    const guardBotIds = new Set<string>();
-    if (botContext?.botId) guardBotIds.add(botContext.botId);
+    let isReadOnly = assistantProfile?.permissionCap === 'read_only' || execution?.forceReadOnly === true;
     for (const run of guardRuns) {
-      if (run.botId) guardBotIds.add(run.botId);
-    }
-    let isReadOnly = botContext?.permissionCap === 'read_only' || execution?.forceReadOnly === true;
-    for (const run of guardRuns) {
-      if (run.trigger === 'scheduled') isReadOnly = true;
+      if (run.trigger === 'watch') isReadOnly = true;
       try {
         if (JSON.parse(run.configSnapshotJson || '{}').permissionCap === 'read_only') isReadOnly = true;
       } catch {
@@ -739,45 +668,18 @@ export class SessionRouter {
         isReadOnly = true;
       }
     }
-    // 多个约束来源（会话绑定 Bot / 执行 Run 归属 Bot）取最严交集：授权池取交、并发取下界、任一方 single 即 single。
-    let botAllowed: string[] | undefined;
-    let botMaxConcurrency: number | undefined;
-    let botForceSingle = execution?.disableOrchestration === true;
-    let primaryBotMode: 'auto' | 'single' | 'parallel' | undefined;
-    const primaryBotId = exactRun?.botId ?? botContext?.botId;
-    for (const guardBotId of guardBotIds) {
-      const botRow = this.store.get<{
-        permissionCap: 'read_only' | 'standard'; enabled: number; allowedHarnessesJson: string;
-        collaborationMode: 'auto' | 'single' | 'parallel'; maxConcurrency: number; archivedAt: string | null;
-      }>(`SELECT permission_cap AS permissionCap, enabled, allowed_harnesses_json AS allowedHarnessesJson,
-            collaboration_mode AS collaborationMode, max_concurrency AS maxConcurrency, archived_at AS archivedAt
-          FROM bot_profiles WHERE id=? LIMIT 1`, guardBotId);
-      if (!botRow) {
-        if (exactRun?.botId === guardBotId || botContext?.botId === guardBotId) {
-          throw new ApiError(40301, '关联的 Bot 已归档或不存在，不能启动新的执行');
-        }
-        continue;
-      }
-      if (botRow.archivedAt) throw new ApiError(40301, '该 Bot 已归档，不能启动新的执行');
-      if (!botRow.enabled) throw new ApiError(40301, '该 Bot 已停用，不能启动新的执行');
-      const allowed = parseList(botRow.allowedHarnessesJson);
-      if (allowed.length === 0) throw new ApiError(40301, '该 Bot 未授权任何引擎，禁止启动执行');
-      if (!allowed.includes(target)) throw new ApiError(40301, '目标引擎不在该 Bot 授权的引擎池内');
-      botAllowed = botAllowed === undefined ? allowed : botAllowed.filter(item => allowed.includes(item));
-      botMaxConcurrency = botMaxConcurrency === undefined
-        ? botRow.maxConcurrency : Math.min(botMaxConcurrency, botRow.maxConcurrency);
-      if (botRow.collaborationMode === 'single') botForceSingle = true;
-      if (guardBotId === primaryBotId) primaryBotMode = botRow.collaborationMode;
-      if (botRow.permissionCap === 'read_only') isReadOnly = true;
-    }
+    const botAllowed: string[] | undefined = undefined as string[] | undefined;
+    const botMaxConcurrency: number | undefined = undefined;
+    const botForceSingle = execution?.disableOrchestration === true;
+    const primaryBotMode: 'auto' | 'single' | 'parallel' | undefined = undefined;
     if (isReadOnly) {
       const info = this.registry.cachedInfo?.(target);
       const capabilities = info?.capabilities ?? this.registry.get(target).capabilities;
       const enforced = capabilities.enforcedReadOnly === true && capabilities.writesBypassApproval !== true;
-      if (!enforced) throw new ApiError(40301, '该引擎尚未通过完整的只读保护验证，只读 Bot 或无人值守计划不能使用它');
+      if (!enforced) throw new ApiError(40301, '该引擎尚未通过完整的只读保护验证，只读模式或守望探针不能使用它');
     }
     const permissionCap = isReadOnly ? 'read_only' as const : undefined;
-    const effectiveBotId = exactRun?.botId ?? botContext?.botId ?? session.botId;
+    const effectiveBotId: string | undefined = undefined;
     // 自主协同快照融入 Bot 约束（单调收紧）：模式、引擎池与并发都不能越过 Bot 的授权边界。
     // 本轮未显式指定模式时，主 Bot 的 collaborationMode 优先于全局默认模式；显式快照原样保留，再由下方约束收紧。
     const effectiveMode = input.collaborationMode ?? (input.autonomousSnapshot ? undefined : primaryBotMode);
@@ -1149,7 +1051,8 @@ export class SessionRouter {
       ...(effectiveReasoning !== 'auto' ? { reasoning: effectiveReasoning } : {}),
       permissionMode: input.permissionMode ?? session.permissionMode,
       ...(permissionCap ? { permissionCap } : {}),
-      ...(execution?.isolatedStateDir ? { isolatedStateDir: execution.isolatedStateDir } : {}),
+      ...((execution?.isolatedStateDir ?? (isAssistantTopic && external ? join(hostHomeDirectory(), '.creaone-assistant-state', target) : undefined))
+        ? { isolatedStateDir: execution?.isolatedStateDir ?? join(hostHomeDirectory(), '.creaone-assistant-state', target) } : {}),
       ...(execution?.disableOrchestration ? { disableOrchestration: true } : {}),
       ...(!external && execution?.systemAppendExtra ? { systemAppend: execution.systemAppendExtra } : {}),
       ...(effectiveBotId ? { botId: effectiveBotId } : {}),
@@ -1228,7 +1131,6 @@ export class SessionRouter {
     let release: (() => void) | undefined;
     let releaseWorkspace: (() => void) | undefined;
     let releaseExternalTurn: (() => void) | undefined;
-    let budgetReservation: BotBudgetReservation | undefined;
     let materializedTemps: ReturnType<AttachmentStore['materializeTemps']> | undefined;
     let localUserEventId = '';
     const localTurn = () => ({
@@ -1325,9 +1227,6 @@ export class SessionRouter {
     const useAsyncUserCommit = Boolean(external && this.writer && !acceptQueued && !exactRun);
     let publishedSwitchInTask = false;
     try {
-      if (effectiveBotId) {
-        budgetReservation = this.botBudget.reserve(effectiveBotId, { sessionId: id, turnId });
-      }
       // 严格只读会话（已过 enforcedReadOnly 门禁）不会写入工作空间，不占用排他写锁，以支持圆桌多成员并行只读分析。
       releaseWorkspace = workspaceKey && permissionCap !== 'read_only'
         ? this.workspaceWrites.acquireSession(workspaceKey, id, `turn:${turnId}`) : undefined;
@@ -1456,7 +1355,6 @@ export class SessionRouter {
       releaseExternalTurn?.();
       release?.();
       releaseWorkspace?.();
-      this.botBudget.settle(budgetReservation);
       throw error;
     }
     const completion = task.catch(error => {
@@ -1473,7 +1371,6 @@ export class SessionRouter {
       release?.();
       releaseExternalTurn?.();
       releaseWorkspace?.();
-      this.botBudget.settle(budgetReservation);
       this.active.delete(id);
       this.onSettled?.(id);
     });
@@ -1495,7 +1392,7 @@ export class SessionRouter {
   }
 
   private externalSystemPrompt(session: Session, root: string | null, attached: string[], orchestrated: boolean, depth = 0,
-    autonomy?: AutonomousTurnPlan, skillIds: string[] = [], userText = '', turnId?: string, botId?: string,
+    autonomy?: AutonomousTurnPlan, skillIds: string[] = [], userText = '', turnId?: string, _unusedBotId?: string,
     permissionCap?: 'read_only', extraSystemAppend?: string):
     {
       text: string | undefined;
@@ -1511,8 +1408,14 @@ export class SessionRouter {
       explicitSkillIds: skillIds, userText,
     });
     const skillMatchMs = performance.now() - skillMatchStartedAt;
+    const isAssistantTopic = Boolean(session.assistantTopicKind);
     const memoryQueryStartedAt = performance.now();
-    const memoryContext = buildMemoryContext(this.store, session.workspaceId, botId ?? session.botId, this.writer);
+    const memoryContext = isAssistantTopic
+      ? buildAssistantMemoryContext(this.store, {
+          workspaceId: session.assistantWorkspaceId ?? null,
+          query: userText,
+        })
+      : buildMemoryContext(this.store, session.workspaceId, undefined, this.writer);
     const memoryQueryMs = performance.now() - memoryQueryStartedAt;
     // 普通聊天（depth 0）的派单指引按本轮冻结的协同计划组装；单 Agent 模式只说明边界与会话内能力，不鼓励派单。
     // 第三方 CLI 引擎内部自带的原生子代理不受 CreaOne 控制，这里只能撤除派单工具并如实说明。
@@ -1535,14 +1438,14 @@ export class SessionRouter {
           ? workBrowserPreference(true)
           : (orchestrated && defaultWorkBrowserGuidance(workAvailable));
       })(),
-      buildBotIdentityContext(this.store, session.workspaceId, botId ?? session.botId, permissionCap),
+      isAssistantTopic ? buildAssistantIdentityContext(this.store, session.assistantWorkspaceId ?? null) : '',
       memoryContext,
       extraSystemAppend,
       skillPrompt.prompt,
       attached.length && '用户附加文件：\n' + attached.join('\n'),
       orchestrated && depth === 0 && orchestration,
       orchestrated && depth === 0 && turnId && permissionCap !== 'read_only' && this.fastshGuidance?.({ sessionId: session.id, turnId }),
-      orchestrated && depth === 0 && turnId && permissionCap !== 'read_only' && !(botId ?? session.botId) && this.desktopGuidance?.({ sessionId: session.id, turnId }),
+      orchestrated && depth === 0 && turnId && permissionCap !== 'read_only' && !isAssistantTopic && this.desktopGuidance?.({ sessionId: session.id, turnId }),
       // 单 Agent 模式不注入派单分工规则，避免提示模型使用不存在的派单能力。
       depth === 0 && autonomy?.mode !== 'single' && formatOrchestrationPrompt(this.store.orchestrationProfile()),
     ].filter(Boolean).join('\n\n') || undefined;
@@ -1887,7 +1790,7 @@ export class SessionRouter {
         };
         const appendHostGuidance = () => {
           const allowFastsh = request.permissionCap !== 'read_only';
-          const allowDesktop = allowFastsh && !(request.botId ?? session.botId);
+          const allowDesktop = allowFastsh && !session.assistantTopicKind;
           const workBrowserReady = this.store.extensions().plugins.some(
             plugin => plugin.id === 'work-browser' && plugin.enabled && plugin.status === 'ready');
           const routeNote = hasTaskBrowserRouteConstraint(browserRoute)

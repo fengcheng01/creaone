@@ -57,7 +57,7 @@ import {
 } from './attachment-prompt.ts';
 import type { ImageAttachment, TextAttachment } from './attachment-prompt.ts';
 import type { HarnessTurnCallbacks, HarnessTurnRequest, HarnessUsage } from './harnesses/types.ts';
-import { buildBotIdentityContext, buildMemoryContext } from './memory-context.ts';
+import { buildAssistantIdentityContext, buildAssistantMemoryContext, buildMemoryContext } from './memory-context.ts';
 import { reasoningProviderOptions, resolveDefaultMaxOutputTokens } from './models.ts';
 import { resolveSkillPrompt } from './skill-prompt.ts';
 import { resolveToolGroups } from './tool-groups.ts';
@@ -88,10 +88,10 @@ import { decideWorkerApproval, dynamicProbeGuidance } from './worker-approval.ts
 import type { DynamicProbeGuidance, WorkerValidationGrant } from './worker-approval.ts';
 import { matchValidationGrant, validationGrantConfigDigest } from './validation-grant.ts';
 import {
-  botProductivityToolSpecs,
-  type BotProductivityController,
-  type BotProductivityContext,
-} from './bot-productivity-tools.ts';
+  assistantToolSpecs,
+  type AssistantToolController,
+  type AssistantToolContext,
+} from './assistant-tools.ts';
 
 const metricsIntervalMs = 300;
 // 仅用于防止异常模型无限调用工具，不提供用户配置。
@@ -419,13 +419,13 @@ export class AgentLoop {
   private readonly takeInstruction?: (sessionId: string, turnId: string) => string | undefined;
   private readonly desktop?: DesktopControlManager;
   private readonly removeTurnTempDir: (path: string) => Promise<void>;
-  private readonly botProductivity?: BotProductivityController;
+  private readonly assistantTools?: AssistantToolController;
 
   constructor(store: Store, snapshots: Snapshots, models: Models, publish: Publish, mcp?: McpManager, browser?: BrowserManager,
     projectActionExecutor?: ProjectActionExecutor, gate?: PermissionGate, attachments?: AttachmentStore, usage?: TaskUsageTracker,
     takeInstruction?: (sessionId: string, turnId: string) => string | undefined, writer?: DatabaseWriter,
     desktop?: DesktopControlManager, removeTurnTempDir?: (path: string) => Promise<void>,
-    botProductivity?: BotProductivityController) {
+    assistantTools?: AssistantToolController) {
     this.takeInstruction = takeInstruction;
     this.usage = usage;
     this.store = store;
@@ -438,7 +438,7 @@ export class AgentLoop {
     this.browser = browser;
     this.desktop = desktop;
     this.removeTurnTempDir = removeTurnTempDir ?? removePathWhenReleased;
-    this.botProductivity = botProductivity;
+    this.assistantTools = assistantTools;
     this.projectActionExecutor = projectActionExecutor;
     this.attachments = attachments;
     this.gate = gate ?? persistentPermissionGate(store, publish, undefined, writer);
@@ -1759,7 +1759,7 @@ export class AgentLoop {
 
   private systemPrompt(session: Session, root: string | null, skills: ReturnType<Store['extensions']>['skills'],
     enabledPlugins: Set<string>, skillIds: string[], depth = 0, dispatchAllowed = true, userText = '',
-    resolvedSkillText?: string, fastshGuidance = '', permissionCap?: 'read_only', botId?: string,
+    resolvedSkillText?: string, fastshGuidance = '', permissionCap?: 'read_only', _unusedBotId?: string,
     executionGuidance = '', onMemoryQuery?: (durationMs: number) => void, frozenBrowserRoute?: TaskBrowserRoute) {
     const skillText = resolvedSkillText ?? resolveSkillPrompt({
       skills, enabledPluginIds: enabledPlugins, scene: session.scene, projectRoot: root,
@@ -1770,11 +1770,17 @@ export class AgentLoop {
       : !root
         ? '当前为个人助手空间（未绑定固定项目目录），已挂载本机文件和终端工具（默认基准为用户主目录）。访问桌面等本机目录时，请直接调用对应工具并遵循当前会话的审批规则。'
         : '';
+    const isAssistantTopic = Boolean(session.assistantTopicKind);
     const memoryStartedAt = performance.now();
-    const memoryContext = buildMemoryContext(this.store, session.workspaceId, botId ?? session.botId, this.writer);
+    const memoryContext = isAssistantTopic
+      ? buildAssistantMemoryContext(this.store, {
+          workspaceId: session.assistantWorkspaceId ?? null,
+          query: userText,
+        })
+      : buildMemoryContext(this.store, session.workspaceId, undefined, this.writer);
     onMemoryQuery?.(performance.now() - memoryStartedAt);
     return [
-      '你是 CreaOne 工作台助手。遵守工作空间权限和用户的审批决定。',
+      isAssistantTopic ? '' : '你是 CreaOne 工作台助手。遵守工作空间权限和用户的审批决定。',
       depth === 0 && (() => {
         const route = frozenBrowserRoute ?? resolveTaskBrowserRoute({
           userText,
@@ -1790,13 +1796,13 @@ export class AgentLoop {
       codingNote,
       !root ? '严禁调用 browser_open 探测 localhost 或本机端口来尝试读取本地文件。' : '',
       this.mcp && depth === 0 && permissionCap !== 'read_only' ? '已挂载 MCP 管理工具 mcp_list 和 mcp_upsert。' : '',
-      // 仅对主动用户轮次注入实时电脑操作指引：只读受限轮次与后台/定时守护 Bot 均不开放；未启用时不含 desktop_* 工具名。
-      depth === 0 && permissionCap !== 'read_only' && !(botId ?? session.botId) ? (this.desktop?.promptGuidance(session.id) ?? '') : '',
+      // 仅对主动用户轮次注入实时电脑操作指引：只读受限轮次与个人助手默认不开放桌面控制。
+      depth === 0 && permissionCap !== 'read_only' && !isAssistantTopic ? (this.desktop?.promptGuidance(session.id) ?? '') : '',
       fastshGuidance,
       '执行原则：思考简明聚焦，优先合并并行只读查询，避免重复读取已获取的信息；工具调用间隙无需输出冗长过程播报，直接收敛并给出清晰结构化的最终结果。',
       executionGuidance,
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
-      buildBotIdentityContext(this.store, session.workspaceId, botId ?? session.botId, permissionCap),
+      isAssistantTopic ? buildAssistantIdentityContext(this.store, session.assistantWorkspaceId ?? null) : '',
       memoryContext,
       skillText,
       // 单 Agent 模式不注入派单分工规则，避免提示模型调用已撤除的派单工具。
@@ -2320,13 +2326,14 @@ export class AgentLoop {
       execute: (input, { toolCallId }) => trackTool(toolCallId, 'read_session_history',
         async () => readSessionHistory(this.store, session.id, input, signal)),
     });
-    const botId = turn.botId ?? session.botId;
-    if (!worker && botId && this.botProductivity
-        && (session.botSessionKind === 'home' || session.botSessionKind === 'extra')) {
-      const productivityContext: BotProductivityContext = {
-        sessionId: session.id, turnId, botId, signal,
+    if (!worker && session.assistantTopicKind && this.assistantTools) {
+      const assistantContext: AssistantToolContext = {
+        sessionId: session.id,
+        turnId,
+        workspaceId: session.assistantWorkspaceId ?? null,
+        signal,
       };
-      for (const [name, rawSpec] of Object.entries(botProductivityToolSpecs(this.botProductivity, productivityContext))) {
+      for (const [name, rawSpec] of Object.entries(assistantToolSpecs(this.assistantTools, assistantContext))) {
         const spec = rawSpec as {
           description: string;
           schema: z.ZodType;
@@ -2361,7 +2368,7 @@ export class AgentLoop {
       Object.assign(tools, browserTools(define, this.browser, { ...scope, signal }));
     }
     // 电脑操作只对主动用户轮次开放：Worker、只读受限轮次及后台/定时守护 Bot 均不注册，宿主在执行时还会再核对一次身份。
-    const desktop = !worker && turn.permissionCap !== 'read_only' && !(turn.botId ?? session.botId) && this.desktop?.toolsAvailable()
+    const desktop = !worker && turn.permissionCap !== 'read_only' && !session.assistantTopicKind && this.desktop?.toolsAvailable()
       ? this.desktop
       : undefined;
     if (desktop) {

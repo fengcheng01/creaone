@@ -75,11 +75,12 @@ test('旧版本记忆表升级后默认启用且非常驻', async t => {
 
 test('记忆 PATCH 接口校验入参并跨重启保存，未鉴权请求被拒绝', { timeout: 30_000 }, async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-memory-api-')));
-  let runtime = await startRuntime({ host: createKeychain(), home });
+  let runtime;
   t.after(async () => {
-    await runtime.close();
+    await runtime?.close();
     rmSync(home, { recursive: true, force: true });
   });
+  runtime = await startRuntime({ host: createKeychain(), home });
   const raw = async (path, method = 'GET', body) => {
     const response = await fetch(runtime.config.baseUrl + path, { method, body: JSON.stringify(body),
       headers: { Authorization: 'Bearer ' + runtime.config.token, 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(7000) });

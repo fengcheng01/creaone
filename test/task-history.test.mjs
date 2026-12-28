@@ -543,38 +543,3 @@ test('任务历史无搜索词按需回填需求摘要，与搜索模式结果�
   assert.equal(withoutQuery.records.find(r => r.id === 'dag-a')?.issue, 'timeout');
   assert.equal(store.taskHistoryCsv('24h', now).csv, store.taskHistoryCsv('24h', now, 'ALPHA').csv);
 });
-
-test('圆桌内部成员会话统一排除出会话列表、任务活动、历史统计与 CSV 导出', t => {
-  const store = fixture(t);
-  const normal = store.createSession({ workspaceId: 'personal', title: '普通会话' });
-  const rtSession = store.createSession({ workspaceId: 'personal', title: '[圆桌] 内部成员会话' });
-  store.run(
-    "INSERT INTO bot_profiles(id,name,workspace_id,created_at,updated_at) VALUES ('bot-rt','审查官','personal',?,?)",
-    new Date().toISOString(), new Date().toISOString(),
-  );
-  store.run(
-    "INSERT INTO bot_sessions(bot_id,session_id,kind,workspace_id,profile_revision,created_at) VALUES ('bot-rt',?,'roundtable','personal',1,?)",
-    rtSession.id, new Date().toISOString(),
-  );
-  const now = Date.parse('2026-12-26T12:00:00.000Z');
-  const ago = hours => now - hours * 60 * 60 * 1000;
-
-  appendTurn(store, normal.id, 'normal-done', '普通任务', 'turn_completed', { finishReason: 'stop' }, ago(2));
-  appendTurn(store, rtSession.id, 'rt-done', '圆桌成功轮次', 'turn_completed', { finishReason: 'stop' }, ago(2));
-  appendTurn(store, rtSession.id, 'rt-fail', '圆桌失败轮次', 'turn_error', { message: '模拟失败' }, ago(1));
-
-  assert.equal(store.isRoundtableSession(rtSession.id), true);
-  assert.equal(store.isRoundtableSession(normal.id), false);
-  assert.deepEqual(store.sessions().map(s => s.id), [normal.id]);
-  assert.deepEqual(store.sessionActivity().map(a => a.sessionId), [normal.id]);
-
-  const history = store.taskHistory('7d', now);
-  assert.equal(history.summary.total, 1);
-  assert.deepEqual(history.counts, { all: 1, completed: 1, failed: 0, interrupted: 0, cancelled: 0 });
-  assert.deepEqual(history.records.map(r => r.sessionId), [normal.id]);
-
-  const exported = store.taskHistoryCsv('7d', now);
-  assert.equal(exported.records, 1);
-  assert.equal(exported.total, 1);
-  assert.ok(!exported.csv.includes('[圆桌] 内部成员会话'));
-});

@@ -170,35 +170,10 @@ test("首屏按实时系统主题、分设字号和动态效果渲染，显式�
     { theme: "light", reducedMotion: true });
 });
 
-test("圆桌样式表完整接入统一字体变量，不保留硬编码 px 字号", () => {
-  const css = readFileSync(new URL("../src/styles/bot-roundtable.css", import.meta.url), "utf8");
-  const hardCoded = css.match(/font-size\s*:\s*\d+(?:\.\d+)?px\s*;/gu) ?? [];
-  assert.deepEqual(hardCoded, [], `bot-roundtable.css 不应保留硬编码 px 字号：${hardCoded.join(", ")}`);
-  const ruleFor = (selector, source = css) => {
-    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-    const match = source.match(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`, "u"));
-    assert.ok(match, `未找到选择器 ${selector}`);
-    return match[1];
-  };
-  assert.match(ruleFor(".rt-stage-title"), /font-size\s*:\s*calc\(var\(--ui-font-size\)/u);
-  assert.match(ruleFor(".rt-user-bubble"), /font-family\s*:\s*var\(--content-font-family\)/u);
-  assert.match(ruleFor(".rt-user-bubble"), /font-size\s*:\s*var\(--content-font-size\)/u);
-  assert.match(ruleFor(".rt-turn-summary"), /font-family\s*:\s*var\(--content-font-family\)/u);
-  assert.match(ruleFor(".rt-turn-summary"), /--content-font-size/u);
-  assert.match(ruleFor(".rt-composer-box textarea"), /font-family\s*:\s*var\(--content-font-family\)/u);
-  assert.match(ruleFor(".rt-composer-box textarea"), /font-size\s*:\s*var\(--content-font-size\)/u);
-  assert.match(ruleFor(".rt-md"), /font-family\s*:\s*var\(--content-font-family\)/u);
-  assert.match(ruleFor(".rt-md"), /font-size\s*:\s*var\(--content-font-size\)/u);
-  const narrowMedia = css.match(/@media\s*\(max-width:\s*860px\),\s*\(max-height:\s*620px\)\s*\{([\s\S]*?)\n\}/u);
-  assert.ok(narrowMedia, "未找到窄窗媒体查询");
-  assert.match(ruleFor(".rt-composer-box textarea", narrowMedia[1]), /--content-font-size/u);
-});
-
-test("字体搜索框等容器统一使用 focus-within 高亮且 Bot 身份栏无竖排冲突规则", () => {
+test("字体搜索框等容器统一使用 focus-within 高亮", () => {
   const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
   const appearanceCss = read("../src/styles/appearance.css");
   const projectControlCss = read("../src/styles/project-control.css");
-  const roundtableCss = read("../src/styles/bot-roundtable.css");
 
   assert.match(
     appearanceCss,
@@ -210,14 +185,6 @@ test("字体搜索框等容器统一使用 focus-within 高亮且 Bot 身份栏�
   );
   assert.doesNotMatch(projectControlCss, /\.bot-chat-identity\s*>\s*div\b/u);
   assert.doesNotMatch(projectControlCss, /\.bot-chat-identity\b/u);
-  assert.match(
-    roundtableCss,
-    /\.bot-chat-identity-actions\s*\{[^}]*flex-direction:\s*row;[^}]*flex:\s*none;/u,
-  );
-  assert.match(
-    roundtableCss,
-    /\.rt-search:focus-within\s*\{[^}]*border-color:\s*var\(--accent\);[^}]*box-shadow:\s*0 0 0 2px var\(--accent-soft\);/u,
-  );
   assert.match(
     projectControlCss,
     /\.pc-search:focus-within\s*\{[^}]*border-color:\s*var\(--accent\);[^}]*box-shadow:\s*0 0 0 2px var\(--accent-soft\);/u,

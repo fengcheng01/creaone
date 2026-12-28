@@ -5,7 +5,7 @@
 import brandIcon from "../../../../build/icon.png";
 import React, { memo, useEffect, useMemo, useState } from "react";
 import {
-  Activity, ArrowDown, Bot, ChevronDown, Check, CirclePause, Copy, CornerUpLeft, FileDiff, LoaderCircle, Quote, RotateCcw, ShieldAlert, Table2
+  Activity, ArrowDown, ChevronDown, Check, CirclePause, Copy, CornerUpLeft, FileDiff, LoaderCircle, Quote, RotateCcw, ShieldAlert, Table2
 } from "lucide-react";
 import { requestDockApprovalFocus } from "../../utils/approvalDecision";
 import type { TurnEvidenceSummary } from "../../utils/turnEvidence";
@@ -506,8 +506,6 @@ export const AssistantMessageCard: React.FC<{
   onReplyTo?: () => void;
   onCancelTask: (taskId: string) => Promise<boolean>;
   onViewDiff: () => void;
-  /** Bot 会话归属投影：存在时以自定义 Bot 身份作主作者，引擎与模型放次级信息；普通项目对话保持原样。 */
-  botAuthor?: { id: string; name: string; avatar?: string };
   /** 当前仍在底部审批停靠区中的 approvalId 集合；历史消息只渲染只读锚点。 */
   dockApprovalIds: ReadonlySet<string>;
   turnEvidence?: { summary: TurnEvidenceSummary; tableTitle?: string };
@@ -543,7 +541,6 @@ export const AssistantMessageCard: React.FC<{
   onReplyTo,
   onCancelTask,
   onViewDiff,
-  botAuthor,
   dockApprovalIds,
   turnEvidence,
   onOpenTurnDiff,
@@ -588,27 +585,12 @@ export const AssistantMessageCard: React.FC<{
 
   const candidate = useMemo(() => showReplyFile && !sourceCall ? replyFileCandidate(answer, entry) : undefined,
     [showReplyFile, sourceCall, answer, entry]);
-  const sceneLabel = !botAuthor && entry.scene ? resolveSceneMeta(entry.scene, scenes).label : undefined;
+  const sceneLabel = entry.scene ? resolveSceneMeta(entry.scene, scenes).label : undefined;
   const inlineHeader = hasActivity && !entry.isStreaming && !entry.instructions?.length;
   const header = (
     <div className="msg-head">
-      {botAuthor ? (
-        <>
-          <span className="bot-msg-avatar" aria-hidden="true">
-            {botAuthor.avatar?.trim() ? botAuthor.avatar.trim().slice(0, 2) : <Bot size={13} />}
-          </span>
-          <strong>{botAuthor.name}</strong>
-          <span className="bot-msg-tag">Bot</span>
-          <span className="bot-msg-engine">
-            · {harnessMeta.id === "creaone-native" ? "CreaOne 内置" : harnessMeta.shortLabel}
-          </span>
-        </>
-      ) : (
-        <>
-          <img className="agent-avatar" alt="" src={brandIcon} />
-          <strong>{harnessMeta.id === "creaone-native" ? "CreaOne" : harnessMeta.shortLabel}</strong>
-        </>
-      )}
+      <img className="agent-avatar" alt="" src={brandIcon} />
+      <strong>{harnessMeta.id === "creaone-native" ? "CreaOne" : harnessMeta.shortLabel}</strong>
       {(sceneLabel || entry.modelId) && <details className="msg-engine">
         <summary title="查看场景和模型" aria-label="查看场景和模型"><ChevronDown size={14} /></summary>
         <span>{[sceneLabel, entry.modelId].filter(Boolean).join(" · ")}</span>

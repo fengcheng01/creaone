@@ -1,5 +1,5 @@
 /**
- * 用轻量 hooks 运行时直接执行真实 ProjectTasksPane / BotsPage 组件，
+ * 用轻量 hooks 运行时直接执行真实 ProjectTasksPane / PersonalAssistantPage 组件，
  * 验证全局 SSE 订阅生命周期、重连刷新和已加载分页保留。
  */
 
@@ -139,6 +139,9 @@ export const Clock3 = Icon;
 export const Copy = Icon;
 export const Download = Icon;
 export const History = Icon;
+export const MessageSquare = Icon;
+export const Pin = Icon;
+export const Sparkles = Icon;
 export const PanelLeft = Icon;
 export const PanelRight = Icon;
 export const Pause = Icon;
@@ -165,12 +168,9 @@ const VIRTUAL_MODULES = {
   "../api/client": "export const apiClient = globalThis.__projectControlApi;",
   "../stores/workbench": "export const useWorkbench = () => globalThis.__projectControlWorkbench;",
   "../utils/taskFocus": "export const peekTaskFocus = () => null; export const clearTaskFocus = () => {};",
-  "../utils/botFocus": "export const peekBotFocus = () => null; export const peekBotFocusTab = () => null; export const clearBotFocus = () => {}; export const rememberBotFocus = () => {};",
   "../utils/chatUi": "export const copyTextToClipboard = async () => true;",
   "../utils/appDialog": "export const confirmAction = async () => true; export const chooseOption = async () => 'keep';",
-  "../utils/schedulePreview": "export const nextScheduleDuePreview = () => '预览'; export const resolveScheduleNextDuePreview = () => ({ nextDueAt: null, preserved: false });",
   "../styles/project-control.css": "",
-  "../styles/bot-roundtable.css": "",
 };
 
 async function bundleComponent(t, filename) {
@@ -364,280 +364,6 @@ test("真实 ProjectTasksPane：首次建连不重复刷新，SSE 事件与重�
   assert.equal(subscribeCount, 1, "重连不得导致组件重复订阅");
 });
 
-test("真实 BotsPage：SSE 订阅只建立一次，首次建连不重复加载，重连成功刷新一次", async t => {
-  const runtime = createHookRuntime();
-  globalThis.__projectControlHooks = runtime;
-  let handlers = null;
-  let subscribeCount = 0;
-  let botLoads = 0;
-  const stableWorkbench = {
-    workspaces: [], sessions: [], selectSession: async () => {}, setMainView: () => {}, pushToast: () => {},
-  };
-  globalThis.__projectControlWorkbench = stableWorkbench;
-  globalThis.__projectControlApi = {
-    async bots() { botLoads += 1; return []; },
-    subscribeSessionStream(_sessionId, next) {
-      subscribeCount += 1;
-      handlers = next;
-      return () => {};
-    },
-  };
-  t.after(() => {
-    runtime.unmount();
-    delete globalThis.__projectControlHooks;
-    delete globalThis.__projectControlApi;
-    delete globalThis.__projectControlWorkbench;
-  });
-  installWindow(t);
-
-  const mod = await bundleComponent(t, "BotsPage");
-  runtime.mount(mod.BotsPage, {});
-  assert.ok(handlers);
-  handlers.onOpen();
-  await waitFor(() => botLoads === 1, "Bot 首页加载");
-  await new Promise(resolve => setTimeout(resolve, 200));
-  assert.equal(botLoads, 1, "首次 onOpen 不得重复加载 Bot 列表");
-
-  handlers.onProjectControlUpdated({ entity: "bot", action: "updated", id: "bot-1" });
-  await waitFor(() => botLoads === 2, "真实 SSE 事件触发列表刷新");
-  handlers.onReconnect();
-  handlers.onOpen();
-  await waitFor(() => botLoads === 3, "重连成功触发兜底刷新");
-  assert.equal(subscribeCount, 1, "列表刷新不得重建 SSE 订阅");
-});
-
-test("真实 BotsPage：切换 Bot 关闭记忆弹窗，旧 Bot 的保存回调不污染当前列表", async t => {
-  const runtime = createHookRuntime();
-  globalThis.__projectControlHooks = runtime;
-  const timestamp = "2026-12-23T00:00:00.000Z";
-  const makeBot = (id, name) => ({
-    id, name, avatar: "", purpose: "", workspaceId: "ws", workspaceName: "工作空间",
-    preferredHarnessId: "creaone-native", providerId: "", modelId: "", modelSource: "default",
-    reasoning: "auto", skillIds: [], collaborationMode: "single", allowedHarnesses: ["creaone-native"],
-    maxConcurrency: 1, permissionCap: "read_only", autoCreateTaskCards: false, toolPolicyId: "",
-    enabled: true, revision: 1, scheduleState: "none", activeRunCount: 0, createdAt: timestamp, updatedAt: timestamp,
-  });
-  const bots = [makeBot("bot-a", "Bot A"), makeBot("bot-b", "Bot B")];
-  const memoryB = {
-    id: "memory-b", botId: "bot-b", workspaceId: "ws", kind: "rule", title: "Bot B 已有记忆",
-    content: "保留当前 Bot 状态", verified: false, enabled: true, pinned: false, obsolete: false,
-    createdAt: timestamp, updatedAt: timestamp,
-  };
-  globalThis.__projectControlWorkbench = {
-    workspaces: [], sessions: [], selectSession: async () => {}, setMainView: () => {}, pushToast: () => {},
-  };
-  globalThis.__projectControlApi = {
-    async bots() { return bots; },
-    async botSchedules() { return []; },
-    async botMemories(botId) { return botId === "bot-b" ? [memoryB] : []; },
-    async botMemorySuggestions() { return []; },
-    async botUsage() { return null; },
-    async executionRuns() { return { items: [], total: 0 }; },
-    async botMemoryBudget() {
-      return {
-        totalBudget: 12288, totalUsed: 0, headerBytes: 0,
-        buckets: {
-          user: { used: 0, cap: 3072 }, project: { used: 0, cap: 3584 },
-          botRule: { used: 0, cap: 2048 }, botExperience: { used: 0, cap: 3584 },
-        },
-      };
-    },
-    subscribeSessionStream() { return () => {}; },
-  };
-  t.after(() => {
-    runtime.unmount();
-    delete globalThis.__projectControlHooks;
-    delete globalThis.__projectControlApi;
-    delete globalThis.__projectControlWorkbench;
-  });
-  installWindow(t);
-
-  const mod = await bundleComponent(t, "BotsPage");
-  runtime.mount(mod.BotsPage, {});
-  await waitFor(() => textContent(runtime.tree).includes("Bot A"), "Bot 列表加载并选中首个 Bot");
-
-  const newMemory = findElement(runtime.tree, node =>
-    node.type === "button" && textContent(node).includes("新建记忆"));
-  assert.ok(newMemory, "应渲染新建记忆入口");
-  newMemory.props.onClick();
-  await waitFor(() => findElement(runtime.tree, node =>
-    typeof node.type === "function" && node.type.name === "MemoryEditor"), "打开新建记忆弹窗");
-
-  const editor = findElement(runtime.tree, node =>
-    typeof node.type === "function" && node.type.name === "MemoryEditor");
-  assert.equal(editor.props.bot.id, "bot-a");
-  assert.equal(editor.props.__key, "bot-a:new", "编辑对象变化必须更换弹窗实例，避免复用旧草稿");
-  const staleOnSaved = editor.props.onSaved;
-
-  const botB = findElement(runtime.tree, node =>
-    node.type === "button" && String(node.props?.className).includes("bot-row")
-      && textContent(node).includes("Bot B"));
-  assert.ok(botB, "应渲染 Bot B 切换项");
-  botB.props.onClick();
-  await waitFor(() => !findElement(runtime.tree, node =>
-    typeof node.type === "function" && node.type.name === "MemoryEditor"), "切换 Bot 后关闭记忆弹窗");
-
-  staleOnSaved({
-    id: "memory-a-stale", botId: "bot-a", workspaceId: "ws", kind: "rule", title: "Bot A 迟到的记忆",
-    content: "不能写入 Bot B", verified: false, enabled: true, pinned: false, obsolete: false,
-    createdAt: timestamp, updatedAt: timestamp,
-  });
-  await new Promise(resolve => setTimeout(resolve, 20));
-  const rendered = textContent(runtime.tree);
-  assert.ok(rendered.includes("Bot B 已有记忆"), "Bot B 的正向状态应保持不变");
-  assert.equal(rendered.includes("Bot A 迟到的记忆"), false,
-    "Bot A 的旧保存回调不得写入当前 Bot B 的本地记忆列表");
-});
-
-test("真实 BotRoundtableView：切换圆桌时旧请求不覆盖当前详情、草稿与 @ 成员按圆桌隔离且支持逐字流式展示", async t => {
-  const runtime = createHookRuntime();
-  globalThis.__projectControlHooks = runtime;
-  const timestamp = "2026-12-27T00:00:00.000Z";
-  const makeUsage = () => ({
-    callsUsed: 0, inFlightCalls: 1, callBudget: 12, discussionCallLimit: 11, synthesisCallReserve: 1,
-    knownInputTokens: 0, knownOutputTokens: 0, knownTotalTokens: 0, hasUnknownUsage: false,
-    tokenBudget: null, synthesisTokenReserve: 8000, totalDurationMs: 0,
-  });
-  const makeMember = (botId, botName) => ({
-    roundtableId: "rt", botId, botName, botAvatar: botName.slice(0, 1), botPurpose: "",
-    preferredHarnessId: "codex", providerId: "", modelId: "gpt-5.4", role: "member",
-    memberSessionId: `sess-${botId}`, externalSessionId: null, isolatedStateDir: null,
-    joinedAt: timestamp, removedAt: null, totalDurationMs: 0, totalInputTokens: 0, totalOutputTokens: 0,
-  });
-  const makeSummary = (id, title) => ({
-    id, workspaceId: "ws", workspaceName: "工作空间", title, mode: "deep", plannedRounds: 2,
-    hostBotId: "bot-a", fallbackProviderId: "", fallbackModelId: "", status: "proposing",
-    archivedAt: null, maxConcurrency: 2, memberTimeoutMs: 60000, tokenBudget: null,
-    synthesisTokenReserve: 8000, callBudget: 12, synthesisCallReserve: 1, goalTaskId: null,
-    latestArtifactId: null, revision: 1, createdAt: timestamp, updatedAt: timestamp,
-    members: [makeMember("bot-a", "架构师"), makeMember("bot-b", "审查官")],
-    roundCount: 1, latestArtifactVersion: null, usage: makeUsage(),
-  });
-  const detailA = {
-    ...makeSummary("rt-a", "圆桌 A 架构讨论"),
-    rounds: [{
-      id: "rnd-a", roundtableId: "rt-a", roundIndex: 1, kind: "full", stage: "proposing",
-      pausedFromStage: null, reviewPass: 0, plannedReviewPasses: 1, hostBotId: "bot-a",
-      userPrompt: "圆桌 A 的问题", targetBotId: null, confirmedDecisions: [], disputeDigest: [],
-      revision: 1, startedAt: timestamp, finishedAt: null, durationMs: 0,
-      turns: [{
-        id: "trn-a1", roundtableId: "rt-a", roundId: "rnd-a", botId: "bot-a", botName: "架构师", botAvatar: "架",
-        memberSessionId: "sess-bot-a", stage: "proposing", reviewPass: 0, attempt: 1,
-        idempotencyKey: "k-a1", status: "succeeded", executionMode: "deep_harness",
-        harnessId: "codex", providerId: "", modelId: "gpt-5.4", externalSessionId: "ext-a1",
-        sessionTurnId: "st-a1", contentMarkdown: "圆桌 A 的正文内容", summaryText: "A 摘要",
-        errorMessage: null, inputTokens: 100, outputTokens: 50, durationMs: 500,
-        startedAt: timestamp, finishedAt: timestamp,
-      }],
-    }],
-    artifacts: [],
-  };
-  const detailB = {
-    ...makeSummary("rt-b", "圆桌 B 安全评审"),
-    rounds: [{
-      id: "rnd-b", roundtableId: "rt-b", roundIndex: 1, kind: "full", stage: "proposing",
-      pausedFromStage: null, reviewPass: 0, plannedReviewPasses: 1, hostBotId: "bot-a",
-      userPrompt: "圆桌 B 的问题", targetBotId: null, confirmedDecisions: [], disputeDigest: [],
-      revision: 1, startedAt: timestamp, finishedAt: null, durationMs: 0,
-      turns: [{
-        id: "trn-b1", roundtableId: "rt-b", roundId: "rnd-b", botId: "bot-a", botName: "架构师", botAvatar: "架",
-        memberSessionId: "sess-bot-a", stage: "proposing", reviewPass: 0, attempt: 1,
-        idempotencyKey: "k-b1", status: "running", executionMode: "deep_harness",
-        harnessId: "codex", providerId: "", modelId: "gpt-5.4", externalSessionId: null,
-        sessionTurnId: "st-b1", contentMarkdown: "", summaryText: "",
-        errorMessage: null, inputTokens: null, outputTokens: null, durationMs: 0,
-        startedAt: timestamp, finishedAt: null,
-      }],
-    }],
-    artifacts: [],
-  };
-
-  let resolveSlowA;
-  let fetchACount = 0;
-  globalThis.__projectControlWorkbench = {
-    workspaces: [{ id: "ws", name: "工作空间", kind: "coding" }],
-    activeWorkspace: { id: "ws", name: "工作空间", kind: "coding" },
-    harnesses: [],
-    pushToast: () => {},
-  };
-  globalThis.__projectControlApi = {
-    async botRoundtables() { return [makeSummary("rt-a", "圆桌 A 架构讨论"), makeSummary("rt-b", "圆桌 B 安全评审")]; },
-    async botRoundtable(id) {
-      if (id === "rt-a") {
-        fetchACount += 1;
-        if (fetchACount >= 2) {
-          return await new Promise(resolve => { resolveSlowA = () => resolve(detailA); });
-        }
-        return detailA;
-      }
-      return detailB;
-    },
-  };
-  t.after(() => {
-    runtime.unmount();
-    delete globalThis.__projectControlHooks;
-    delete globalThis.__projectControlApi;
-    delete globalThis.__projectControlWorkbench;
-  });
-  installWindow(t);
-
-  const mod = await bundleComponent(t, "BotRoundtableView");
-  runtime.mount(mod.BotRoundtableView, { bots: [] });
-  await waitFor(() => textContent(runtime.tree).includes("圆桌 A 的问题"), "初始加载圆桌 A");
-
-  // 在圆桌 A 输入专属草稿
-  const textareaA = findElement(runtime.tree, node => node.type === "textarea");
-  assert.ok(textareaA, "应渲染输入区");
-  textareaA.props.onChange({ target: { value: "只属于圆桌 A 的草稿" } });
-  await waitFor(() => findElement(runtime.tree, node => node.type === "textarea")?.props?.value === "只属于圆桌 A 的草稿",
-    "圆桌 A 草稿已写入");
-
-  // 触发一次慢速刷新圆桌 A，然后在它返回前立即切换到圆桌 B
-  window.dispatchEvent(new CustomEvent("creaone:project-control-updated", { detail: { entity: "roundtable", roundtableId: "rt-a" } }));
-  await waitFor(() => typeof resolveSlowA === "function", "已发出慢速圆桌 A 刷新请求");
-
-  const btnB = findElement(runtime.tree, node =>
-    node.type === "button" && String(node.props?.className).includes("rt-list-item")
-      && textContent(node).includes("圆桌 B 安全评审"));
-  assert.ok(btnB, "应渲染圆桌 B 列表项");
-  btnB.props.onClick();
-  await waitFor(() => textContent(runtime.tree).includes("圆桌 B 的问题"), "切换到圆桌 B 成功");
-
-  // 此时圆桌 A 的迟到响应返回，绝不能覆盖当前圆桌 B 的详情
-  resolveSlowA();
-  await new Promise(r => setTimeout(r, 30));
-  assert.ok(textContent(runtime.tree).includes("圆桌 B 的问题"), "迟到的圆桌 A 请求不得覆盖当前圆桌 B");
-  assert.equal(textContent(runtime.tree).includes("圆桌 A 的问题"), false, "圆桌 A 内容不得串入圆桌 B");
-
-  // 验证草稿严格按圆桌隔离：圆桌 B 输入框应为空，输入 B 草稿后切回 A 仍保留 A 草稿
-  const textareaB = findElement(runtime.tree, node => node.type === "textarea");
-  assert.equal(textareaB.props.value, "", "圆桌 B 不应复用圆桌 A 的草稿");
-  textareaB.props.onChange({ target: { value: "圆桌 B 专属草稿" } });
-
-  // 验证 P2-4：运行中的 turn 收到 roundtable_turn_delta 立即逐字流式展示（传入 RoundtableMarkdown 的 content）
-  window.dispatchEvent(new CustomEvent("creaone:roundtable-turn-delta", {
-    detail: {
-      roundtableId: "rt-b", roundId: "rnd-b", turnId: "trn-b1", botId: "bot-a",
-      stage: "proposing", delta: "正在流式生成的安全评审正文", content: "正在流式生成的安全评审正文",
-      done: false, at: timestamp,
-    },
-  }));
-  await waitFor(() => Boolean(findElement(runtime.tree, node =>
-    String(node.props?.content ?? "").includes("正在流式生成的安全评审正文"))),
-    "运行中卡片应实时展示流式正文而非等待完成");
-  assert.ok(textContent(runtime.tree).includes("正在流式输出"), "应显示流式输出状态指示");
-
-  // 切回圆桌 A（后续 fetch 立即返回），验证 A 的独立草稿完整保留
-  fetchACount = 0;
-  const btnA = findElement(runtime.tree, node =>
-    node.type === "button" && String(node.props?.className).includes("rt-list-item")
-      && textContent(node).includes("圆桌 A 架构讨论"));
-  btnA.props.onClick();
-  await waitFor(() => textContent(runtime.tree).includes("圆桌 A 的问题"), "切回圆桌 A");
-  assert.equal(findElement(runtime.tree, node => node.type === "textarea")?.props?.value,
-    "只属于圆桌 A 的草稿", "切回圆桌 A 后应完整保留其专属草稿");
-});
-
 test("R01 真实 ProjectTasksPane：切换到 B 后详情失败或慢响应时绝不能停止 A，重试后仅操作 B", async t => {
   const runtime = createHookRuntime();
   t.after(() => {
@@ -722,134 +448,6 @@ test("R01 真实 ProjectTasksPane：切换到 B 后详情失败或慢响应时�
   stopBtnEnabled.props.onClick();
   await waitFor(() => cancelCalls.length === 1, "停止请求发出");
   assert.deepEqual(cancelCalls, ["task-b"], "停止请求必须指向 task-b");
-});
-
-test("R08 真实 BotsPage：切换 Bot 后用量失败与迟到运行回执均不得串到新 Bot 页面", async t => {
-  const runtime = createHookRuntime();
-  t.after(() => {
-    runtime.unmount();
-    delete globalThis.__projectControlHooks;
-    delete globalThis.__projectControlApi;
-    delete globalThis.__projectControlWorkbench;
-  });
-  installWindow(t);
-  globalThis.__projectControlHooks = runtime;
-  const botA = {
-    id: "bot-a", kind: "project", name: "日报助手", avatar: "", purpose: "日报",
-    workspaceId: "ws-1", workspaceName: "默认空间", authorizedWorkspaceIds: [],
-    preferredHarnessId: "creaone-native", providerId: "", modelId: "", modelSource: "default",
-    reasoning: "auto", skillIds: [], collaborationMode: "auto", allowedHarnesses: ["creaone-native"],
-    maxConcurrency: 1, permissionCap: "read_only", autoCreateTaskCards: false, toolPolicyId: "",
-    timezone: "Asia/Shanghai", budgetExceededAction: "block_new", enabled: true, revision: 1,
-    scheduleState: "enabled", activeRunCount: 0,
-    createdAt: "2026-12-27T00:00:00.000Z", updatedAt: "2026-12-27T00:00:00.000Z",
-  };
-  const botB = { ...botA, id: "bot-b", name: "发布检查", purpose: "检查发布" };
-  const schedA = {
-    id: "sched-a", botId: "bot-a", jobKind: "weekly_report", enabled: true, prompt: "日报",
-    template: "", targetRef: "", fetchBeforeRun: false, workspaceId: "ws-1",
-    deliveryMode: "run_record", originSessionId: null, notifyPolicy: "always",
-    timezone: "Asia/Shanghai", catchUpPolicy: "latest",
-    normalizedRule: { scheduleType: "daily", time: "09:00" },
-    nextDueAt: "2026-12-28T01:00:00.000Z", lastSuccessfulCursor: null, cursorGeneration: 0,
-    revision: 1, createdAt: "2026-12-27T00:00:00.000Z", updatedAt: "2026-12-27T00:00:00.000Z",
-  };
-  let resolveRunA;
-  let failUsageB = true;
-  const serverRuns = { "bot-a": [], "bot-b": [] };
-  globalThis.__projectControlWorkbench = {
-    workspaces: [{ id: "ws-1", name: "默认空间" }],
-    sessions: [],
-    activeSession: null,
-    pushToast() {},
-  };
-  globalThis.__projectControlApi = {
-    async bots() { return [botA, botB]; },
-    async botSchedules(id) { return id === "bot-a" ? [schedA] : []; },
-    async botMemories() { return []; },
-    async botMemorySuggestions() { return []; },
-    async botMemoryBudget() { return null; },
-    async executionRuns(query) { return { items: serverRuns[query?.botId] ?? [] }; },
-    async botUsage(id) {
-      if (id === "bot-a") {
-        return {
-          botId: "bot-a", day: "2026-12-27", timezone: "Asia/Shanghai",
-          calls: 78, inputTokens: 100, outputTokens: 50, durationMs: 75_000,
-          cost: { amountUsd: null, status: "unknown", unknownRecords: 0 },
-          budgets: {
-            tokens: { used: 150, limit: null, exceeded: false },
-            calls: { used: 78, limit: null, exceeded: false },
-            durationMs: { used: 75_000, limit: null, exceeded: false },
-            costUsd: { used: null, limit: null, exceeded: null },
-          },
-          exceeded: false, action: "block_new",
-        };
-      }
-      if (failUsageB) throw new Error("用量服务暂不可用");
-      return {
-        botId: "bot-b", day: "2026-12-27", timezone: "Asia/Shanghai",
-        calls: 6, inputTokens: 10, outputTokens: 5, durationMs: 12_000,
-        cost: { amountUsd: null, status: "unknown", unknownRecords: 0 },
-        budgets: {
-          tokens: { used: 15, limit: null, exceeded: false },
-          calls: { used: 6, limit: null, exceeded: false },
-          durationMs: { used: 12_000, limit: null, exceeded: false },
-          costUsd: { used: null, limit: null, exceeded: null },
-        },
-        exceeded: false, action: "block_new",
-      };
-    },
-    runBotScheduleNow() {
-      return new Promise(resolve => { resolveRunA = resolve; });
-    },
-    subscribeSessionStream() { return () => {}; },
-  };
-
-  const mod = await bundleComponent(t, "BotsPage");
-  runtime.mount(mod.BotsPage, {});
-  await waitFor(() => textContent(runtime.tree).includes("78 次"), "初始显示 Bot A 用量");
-
-  // 点击 A 的「立即运行」，响应挂起
-  const runNowBtn = findElement(runtime.tree, node =>
-    node.type === "button" && textContent(node).includes("立即运行"));
-  assert.ok(runNowBtn);
-  runNowBtn.props.onClick();
-  await waitFor(() => typeof resolveRunA === "function", "A 的立即运行请求已发出");
-
-  // 切换到 B（用量请求失败）
-  const rowB = findElement(runtime.tree, node =>
-    node.type === "button" && String(node.props?.className ?? "").includes("bot-row")
-      && textContent(node).includes("发布检查"));
-  assert.ok(rowB);
-  rowB.props.onClick();
-  await waitFor(() => textContent(runtime.tree).includes("暂时无法读取「发布检查」的用量"), "B 显示独立用量失败提示");
-  assert.equal(textContent(runtime.tree).includes("78 次"), false, "B 页面绝不能残留 A 的用量");
-
-  // 放行 A 的运行回执，B 的运行列表绝不能出现 A 的记录
-  const lateRunA = {
-    id: "run-a-late", botId: "bot-a", taskId: null, scheduleId: "sched-a",
-    jobKind: "weekly_report", status: "running", reason: "A 的执行",
-    createdAt: "2026-12-27T02:24:00.000Z", updatedAt: "2026-12-27T02:24:00.000Z",
-    evidenceRefs: [],
-  };
-  serverRuns["bot-a"].push(lateRunA);
-  resolveRunA(lateRunA);
-  await new Promise(resolve => setTimeout(resolve, 30));
-  assert.equal(textContent(runtime.tree).includes("A 的执行"), false, "B 页面绝不能混入 A 的迟到执行记录");
-
-  // 单独重试 B 用量
-  failUsageB = false;
-  const retryUsage = findElement(runtime.tree, node =>
-    node.type === "button" && textContent(node).includes("重新读取用量"));
-  retryUsage.props.onClick();
-  await waitFor(() => textContent(runtime.tree).includes("6 次"), "B 重试成功显示自己的用量");
-
-  // 切回 A，应看到 A 的迟到运行记录恰好落位在 A
-  const rowA = findElement(runtime.tree, node =>
-    node.type === "button" && String(node.props?.className ?? "").includes("bot-row")
-      && textContent(node).includes("日报助手"));
-  rowA.props.onClick();
-  await waitFor(() => textContent(runtime.tree).includes("A 的执行"), "A 保留了自己的迟到运行记录");
 });
 
 test("F01 真实 ProjectTasksPane：改写条件文本后旧验收证据自动失效，不提交到新条件", async t => {
@@ -1004,4 +602,96 @@ test("F04 真实 ProjectTasksPane：跨页跳转到不在首屏的任务 Z 时�
   searchInput.props.onChange({ target: { value: "首屏任务 A" } });
   await waitFor(() => !textContent(runtime.tree).includes("已按编号定位"), "主动搜索后退出按编号定位");
   await waitFor(() => textContent(runtime.tree).includes("首屏任务 A"), "详情回到搜索结果 A");
+});
+
+test("真实 PersonalAssistantPage：初始化加载唯一助手数据、SSE 仅订阅一次，assistant_updated 与重连均触发刷新", async t => {
+  const runtime = createHookRuntime();
+  globalThis.__projectControlHooks = runtime;
+  let handlers = null;
+  let subscribeCount = 0;
+  let profileLoads = 0;
+  const profile = {
+    id: "default",
+    name: "小一",
+    avatar: "",
+    stylePrompt: "简洁直接",
+    defaultHarnessId: "creaone-native",
+    defaultModelId: "gpt-test",
+    permissionCap: "standard",
+    authorizedWorkspaceIds: ["ws-1"],
+    ambientMemoryEnabled: true,
+    proactiveEnabled: true,
+    memoryUpkeepEnabled: true,
+    dailyTokenBudget: 100000,
+    dailyCallBudget: 50,
+    dailyDurationMsBudget: 1800000,
+    dailyCostBudgetUsd: 5,
+    proactiveDailyCap: 10,
+    budgetExceededAction: "notify",
+    revision: 1,
+    updatedAt: "2026-12-28T00:00:00.000Z",
+  };
+  globalThis.__projectControlWorkbench = {
+    workspaces: [{ id: "ws-1", name: "主项目", kind: "project" }],
+    selectSession: async () => {},
+    setMainView: () => {},
+    pushToast: () => {},
+  };
+  globalThis.__projectControlApi = {
+    async assistantProfile() {
+      profileLoads += 1;
+      return { ...profile, name: profileLoads >= 2 ? "小一 · 已刷新" : "小一" };
+    },
+    async assistantUsage() {
+      return {
+        day: "2026-12-28",
+        calls: 3,
+        totalTokens: 1200,
+        durationMs: 5000,
+        costUsd: 0.02,
+        proactiveRuns: 1,
+        dailyTokenBudget: 100000,
+        dailyCallBudget: 50,
+        dailyDurationMsBudget: 1800000,
+        dailyCostBudgetUsd: 5,
+        proactiveDailyCap: 10,
+      };
+    },
+    async assistantTopics() { return []; },
+    async assistantMemories() { return []; },
+    async assistantWatches() { return []; },
+    async assistantDrafts() { return []; },
+    subscribeSessionStream(_sessionId, next) {
+      subscribeCount += 1;
+      handlers = next;
+      return () => {};
+    },
+  };
+  t.after(() => {
+    runtime.unmount();
+    delete globalThis.__projectControlHooks;
+    delete globalThis.__projectControlApi;
+    delete globalThis.__projectControlWorkbench;
+  });
+  installWindow(t);
+
+  const mod = await bundleComponent(t, "PersonalAssistantPage");
+  runtime.mount(mod.PersonalAssistantPage, {});
+  assert.ok(handlers, "挂载后应建立全局 SSE 订阅");
+  assert.equal(subscribeCount, 1, "SSE 订阅只建立一次");
+
+  handlers.onOpen();
+  await waitFor(() => textContent(runtime.tree).includes("小一"), "渲染助手名称");
+  assert.equal(profileLoads, 1, "首次建连 onOpen 不重复拉取");
+  assert.ok(textContent(runtime.tree).includes("话题"), "应渲染话题标签页");
+  assert.ok(textContent(runtime.tree).includes("记忆"), "应渲染记忆标签页");
+  assert.ok(textContent(runtime.tree).includes("跟进与提醒"), "应渲染跟进与提醒标签页");
+  assert.ok(textContent(runtime.tree).includes("待确认"), "应渲染待确认标签页");
+
+  handlers.onAssistantUpdated({ entity: "profile", action: "updated" });
+  await waitFor(() => profileLoads >= 2 && textContent(runtime.tree).includes("小一 · 已刷新"), "assistant_updated 触发刷新");
+  assert.equal(subscribeCount, 1, "数据刷新不得重建 SSE 订阅");
+
+  handlers.onOpen();
+  await waitFor(() => profileLoads >= 3, "重连 onOpen 兜底刷新");
 });

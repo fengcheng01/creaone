@@ -36,7 +36,7 @@ import type { HarnessRegistry } from './harnesses/registry.ts';
 import { object, string } from './harnesses/types.ts';
 import type { HarnessAdapter, HarnessToolApproval, HarnessTurnCallbacks, HarnessTurnRequest, HarnessUsage } from './harnesses/types.ts';
 import type { IslandBridge } from './island-bridge.ts';
-import { buildBotIdentityContext, buildMemoryContext } from './memory-context.ts';
+import { buildMemoryContext } from './memory-context.ts';
 import { PausableTimeout } from './pausable-timeout.ts';
 import { workerToolCallId } from './permission-gate.ts';
 import type { PermissionGate } from './permission-gate.ts';
@@ -1019,9 +1019,8 @@ export class OrchestratorEngine {
               '隔离工作树中的静态只读命令与普通文件写入可按安全策略自动放行。构建和测试会执行项目代码，只有本次计划勾选并原样匹配的验证预设可免重复确认；避免变量拼接、命令替换、解释器注入和高危开关。'),
           '动态探查命令首次被拒不是执行结果：请改用 list_dir、read_file、search_text 或 search_dependency 等结构化工具；原命令再次请求才会进入人工确认。用户已拒绝后，不要通过更换变量名或拼接方式重复申请同一类探查。',
           validationGuidance,
-          work.task.workerHarness !== NATIVE_HARNESS && buildBotIdentityContext(this.store, work.session.workspaceId, work.botId ?? work.session.botId),
           work.task.workerHarness !== NATIVE_HARNESS && buildMemoryContext(
-            this.store, work.session.workspaceId, work.botId ?? work.session.botId, this.options.writer,
+            this.store, work.session.workspaceId, undefined, this.options.writer,
           ),
         ].filter(Boolean).join('\n\n'),
       };

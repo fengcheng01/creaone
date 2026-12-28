@@ -20,7 +20,6 @@ import {
   type TaskHistoryTrendPoint
 } from "../../../common/task-history";
 import { apiClient } from "../api/client";
-import { rememberBotFocus } from "../utils/botFocus";
 import { rememberTaskFocus } from "../utils/taskFocus";
 import { useWorkbench } from "../stores/workbench";
 import { useWorkbenchWindowState } from "../stores/workbenchVisibility";
@@ -864,12 +863,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
         setMainView("tasks");
         return;
       }
-      if (target.botId) {
-        rememberBotFocus(target.botId);
-        window.dispatchEvent(new CustomEvent("creaone:open-bot", { detail: { botId: target.botId } }));
-        setMainView("bots");
-        return;
-      }
+
       enqueueNavigation(target);
     });
     return () => {

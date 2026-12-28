@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
@@ -69,10 +69,58 @@ export async function runWithBusyRetry<T>(work: () => T | Promise<T>, options: B
   }
 }
 
+/** 检测老库是否仍包含旧多 Bot 或圆桌表且尚未执行 V2.1 切库。 */
+function needsAssistantV2Backup(db: DatabaseSync): boolean {
+  const hasLegacyTable = db.prepare(
+    "SELECT 1 AS found FROM sqlite_master WHERE type='table' AND name IN ('bot_profiles','bot_roundtables') LIMIT 1",
+  ).get() as { found?: number } | undefined;
+  if (!hasLegacyTable) return false;
+  const hasSettings = db.prepare(
+    "SELECT 1 AS found FROM sqlite_master WHERE type='table' AND name='app_settings' LIMIT 1",
+  ).get() as { found?: number } | undefined;
+  if (!hasSettings) return true;
+  const done = db.prepare(
+    "SELECT 1 AS found FROM app_settings WHERE key='personal-assistant-v2-cutover' LIMIT 1",
+  ).get() as { found?: number } | undefined;
+  return !done;
+}
+
+/** 切库前生成完整私有本地备份（非脱敏，0600 权限），供迁移失败时完整回滚。 */
+function createPrivatePreCutoverBackup(db: DatabaseSync, home: string): string {
+  const backupDir = join(home, 'backups');
+  mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+  const stamp = new Date().toISOString().replaceAll(/[:.]/g, '-');
+  const backupPath = join(backupDir, `pre-assistant-v2-${stamp}.sqlite`);
+  const sourcePath = join(home, 'creaone.sqlite');
+  try {
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+  } catch {
+    // 忽略 checkpoint 失败，继续尝试一致快照备份。
+  }
+  try {
+    const escaped = backupPath.replaceAll("'", "''");
+    db.exec(`VACUUM INTO '${escaped}'`);
+  } catch {
+    if (existsSync(sourcePath)) {
+      copyFileSync(sourcePath, backupPath);
+    } else {
+      throw new Error(`无法创建 V2.1 切库前完整私有备份：${backupPath}`);
+    }
+  }
+  try {
+    chmodSync(backupPath, 0o600);
+  } catch {
+    // Windows 等平台忽略 POSIX 权限位设置错误。
+  }
+  return backupPath;
+}
+
 // 预览与后台索引仅需要 SQLite，完整工作台的数据模型由 Store 按需加载。
 export class DatabaseConnection {
   readonly db: DatabaseSync;
   readonly incrementalReader: boolean;
+  /** 本次启动若触发 V2.1 切库，记录完整私有本地备份文件路径。 */
+  readonly preCutoverBackupPath?: string;
 
   constructor(home: string, migrate?: (db: DatabaseSync) => void, options: DatabaseConnectionOptions = {}) {
     mkdirSync(home, { recursive: true, mode: 0o700 });
@@ -88,8 +136,22 @@ export class DatabaseConnection {
         this.db.enableLoadExtension(false);
       }
       const busyTimeoutMs = Math.max(0, Math.trunc(options.busyTimeoutMs ?? 5000));
-      if (!migrate) this.db.exec(`PRAGMA foreign_keys=ON; PRAGMA busy_timeout=${busyTimeoutMs}; PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=8388608`);
-      else migrate(this.db);
+      if (!migrate) {
+        this.db.exec(`PRAGMA foreign_keys=ON; PRAGMA busy_timeout=${busyTimeoutMs}; PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=8388608`);
+      } else {
+        if (needsAssistantV2Backup(this.db)) {
+          this.preCutoverBackupPath = createPrivatePreCutoverBackup(this.db, home);
+        }
+        try {
+          migrate(this.db);
+        } catch (error) {
+          if (this.preCutoverBackupPath) {
+            const detail = error instanceof Error ? error.message : String(error);
+            throw new Error(`数据库迁移失败，已保留完整私有备份于 ${this.preCutoverBackupPath}：${detail}`, { cause: error });
+          }
+          throw error;
+        }
+      }
     } catch (error) {
       this.db.close();
       throw error;

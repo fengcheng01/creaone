@@ -11,8 +11,6 @@ import type { ExternalSessionLocalTurn, StoredAgentTask, StoredHarnessProbe } fr
 import { publicAgentTask, Store } from './db.ts';
 import { ProjectControlRepository } from './project-control-repository.ts';
 import type { ProjectControlWriteOp } from './project-control-repository.ts';
-import { BotRoundtableRepository } from './bot-roundtable-repository.ts';
-import type { BotRoundtableWriteOp } from './bot-roundtable-repository.ts';
 
 export type CommitTurnEventItem = {
   role: Role;
@@ -129,7 +127,6 @@ export type DatabaseWriteOp =
   | { type: 'updateWorkflowGraph'; id: string; input: UpdateWorkflowGraphInput }
   | { type: 'deleteWorkflowGraph'; id: string }
   | ProjectControlWriteOp
-  | BotRoundtableWriteOp
   | { type: 'execTransaction'; statements: Array<{ sql: string; values?: SQLInputValue[] }> };
 
 const port = parentPort!;
@@ -340,18 +337,6 @@ function executeWrite(db: Store, op: DatabaseWriteOp): unknown {
       return db.updateWorkflowGraph(op.id, op.input);
     case 'deleteWorkflowGraph':
       return db.deleteWorkflowGraph(op.id);
-    case 'createBot':
-    case 'updateBot':
-    case 'createBotSession':
-    case 'bindBotSession':
-    case 'createBotMemory':
-    case 'updateBotMemory':
-    case 'deleteBotMemory':
-    case 'touchBotMemoryUsage':
-    case 'archiveBot':
-    case 'createSchedule':
-    case 'updateSchedule':
-    case 'deleteSchedule':
     case 'createProjectTask':
     case 'updateProjectTask':
     case 'archiveProjectTask':
@@ -362,38 +347,17 @@ function executeWrite(db: Store, op: DatabaseWriteOp): unknown {
     case 'claimOutbox':
     case 'finishOutbox':
     case 'finishRun':
-    case 'claimScheduleNotification':
-    case 'retryScheduleNotification':
-    case 'completeScheduleNotification':
-    case 'failScheduleNotification':
     case 'recordSkippedRun':
     case 'clearWorktree':
     case 'cancelIdleTask':
     case 'acceptTask':
     case 'reworkTask':
-    case 'advanceSchedule':
-    case 'createConsultation':
-    case 'finishConsultation':
-    case 'recordBotUsage':
     case 'bindRunTurn':
     case 'cancelQueuedRun':
     case 'markSessionStopRequested':
     case 'reconcileAfterRestart':
     case 'recoverAmbiguousOutbox':
       return new ProjectControlRepository(db).execute(op);
-    case 'rtCreate':
-    case 'rtUpdate':
-    case 'rtAddMember':
-    case 'rtRemoveMember':
-    case 'rtCreateRound':
-    case 'rtCreateTurns':
-    case 'rtUpdateTurn':
-    case 'rtTransitionRound':
-    case 'rtSaveArtifact':
-    case 'rtConfirmArtifact':
-    case 'rtLinkArtifactTask':
-    case 'rtReconcileAfterRestart':
-      return new BotRoundtableRepository(db).execute(op);
     case 'execTransaction':
       return db.transaction(() => {
         const results: Array<{ changes: number; lastInsertRowid: number | bigint }> = [];
