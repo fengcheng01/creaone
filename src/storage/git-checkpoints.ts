@@ -1,6 +1,6 @@
 import { execFile, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, utimesSync } from 'node:fs';
+import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileInfo, hostPathProtection, isPortablePathSegment, within } from '../platform/paths.ts';
@@ -60,37 +60,104 @@ export type GitRepoProbeResult = {
   error?: unknown;
 };
 
+type GitMarkerInspection =
+  | { kind: 'broken'; message: string }
+  | { kind: 'present_intact' }
+  | { kind: 'none' };
+
 /**
- * T02：当 `git rev-parse --show-toplevel` 返回退出码 128 时，沿父目录核查是否存在失联或损坏的 `.git` 标记。
- * 区分「真正无仓库的普通目录」与「主仓库被移动导致 worktree `.git` 失联 / 格式无效 / 悬空链接」。
+ * T02/跨平台：当 `git rev-parse --show-toplevel` 返回退出码 128 时，沿父目录核查 `.git` 元数据本身。
+ * 区分「真正无仓库的普通目录」「主仓库移动/失效导致失联或损坏的 `.git` 标记」与「完好仓库因其他原因失败」，
+ * 不再依赖各平台、各版本 Git 的英文 stderr 子串。
  */
-function findBrokenGitMarker(root: string): string | null {
+function inspectGitMarker(root: string): GitMarkerInspection {
+  const detachedMsg = (candidate: string) =>
+    `发现失联的 Git 工作树元数据（${candidate}），其指向的主仓库目录不存在或不可访问，请先修复该工作树`;
+  const corruptMsg = (candidate: string) =>
+    `发现损坏或不完整的 .git 元数据（${candidate}），无法确认仓库状态，请先修复后再执行`;
+
   let dir = resolve(root);
   while (true) {
     const candidate = join(dir, '.git');
     try {
-      const stat = lstatSync(candidate);
-      if (stat.isFile()) {
-        let head = '';
+      const linkStat = lstatSync(candidate);
+      let stat = linkStat;
+      if (linkStat.isSymbolicLink()) {
         try {
-          head = readFileSync(candidate, 'utf8').slice(0, 512);
+          stat = statSync(candidate);
         } catch {
-          return `发现无法读取的 .git 文件（${candidate}），请先修复仓库元数据`;
+          return { kind: 'broken', message: `发现损坏或悬空的 .git 符号链接（${candidate}），请先修复仓库元数据` };
         }
-        if (/^\s*gitdir\s*:/iu.test(head)) {
-          return `发现失联的 Git 工作树元数据（${candidate}），其指向的主仓库目录不存在或不可访问，请先修复该工作树`;
-        }
-        return `发现格式无效的 .git 文件（${candidate}），请先修复仓库元数据`;
       }
-      return `发现损坏或不完整的 .git 元数据（${candidate}），无法确认仓库状态，请先修复后再执行`;
+      if (stat.isFile()) {
+        let firstLine = '';
+        try {
+          firstLine = (readFileSync(candidate, 'utf8').slice(0, 512).split(/\r?\n/u)[0] ?? '');
+        } catch {
+          return { kind: 'broken', message: `发现无法读取的 .git 文件（${candidate}），请先修复仓库元数据` };
+        }
+        const match = /^\s*gitdir\s*:\s*(.*)$/iu.exec(firstLine);
+        if (!match) {
+          return { kind: 'broken', message: `发现格式无效的 .git 文件（${candidate}），请先修复仓库元数据` };
+        }
+        const rawTarget = (match[1] ?? '').trim();
+        if (!rawTarget) {
+          return { kind: 'broken', message: detachedMsg(candidate) };
+        }
+        const resolvedGitDir = isAbsolute(rawTarget) ? rawTarget : resolve(dir, rawTarget);
+        try {
+          if (!statSync(resolvedGitDir).isDirectory()) {
+            return { kind: 'broken', message: detachedMsg(candidate) };
+          }
+        } catch {
+          return { kind: 'broken', message: detachedMsg(candidate) };
+        }
+        // worktree 管理目录通常带有 commondir 指向主仓库；若存在且目标失效同样判定为失联工作树。
+        const commonDirFile = join(resolvedGitDir, 'commondir');
+        let commonRaw: string | null = null;
+        try {
+          commonRaw = (readFileSync(commonDirFile, 'utf8').slice(0, 512).split(/\r?\n/u)[0] ?? '').trim();
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException)?.code;
+          if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+            return { kind: 'broken', message: detachedMsg(candidate) };
+          }
+        }
+        if (commonRaw !== null) {
+          if (!commonRaw) {
+            return { kind: 'broken', message: detachedMsg(candidate) };
+          }
+          const resolvedCommon = isAbsolute(commonRaw) ? commonRaw : resolve(resolvedGitDir, commonRaw);
+          try {
+            if (!statSync(resolvedCommon).isDirectory()) {
+              return { kind: 'broken', message: detachedMsg(candidate) };
+            }
+          } catch {
+            return { kind: 'broken', message: detachedMsg(candidate) };
+          }
+        }
+        return { kind: 'present_intact' };
+      }
+      if (stat.isDirectory()) {
+        try {
+          statSync(join(candidate, 'HEAD'));
+        } catch {
+          return { kind: 'broken', message: corruptMsg(candidate) };
+        }
+        return { kind: 'present_intact' };
+      }
+      return { kind: 'broken', message: corruptMsg(candidate) };
     } catch (error) {
       const code = (error as NodeJS.ErrnoException)?.code;
       if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-        return `无法检查 .git 元数据（${candidate}：${code ?? '权限或文件系统异常'}），已阻断派发以保护工作区`;
+        return {
+          kind: 'broken',
+          message: `无法检查 .git 元数据（${candidate}：${code ?? '权限或文件系统异常'}），已阻断派发以保护工作区`,
+        };
       }
     }
     const parent = dirname(dir);
-    if (parent === dir) return null;
+    if (parent === dir) return { kind: 'none' };
     dir = parent;
   }
 }
@@ -104,16 +171,21 @@ export function resolveGitRepoProbe(root: string | null, result: GitRepoProbeRes
   if (result.error !== undefined) throw gitFailure(result.error, 'Git 仓库探测');
   if (result.status !== 0) {
     const stderr = String(result.stderr ?? '');
-    if (result.status === 128 &&
-        /not a git repository|must be run in a work tree|not a git work tree/iu.test(stderr)) {
-      const broken = findBrokenGitMarker(root);
-      if (broken) {
-        throw new Error(`Git 仓库探测失败：${broken}`);
+    if (result.status === 128) {
+      const marker = inspectGitMarker(root);
+      if (marker.kind === 'broken') {
+        throw new ApiError(50001, `Git 仓库探测失败：${marker.message}`);
       }
       if (/not a git repository:\s*\(null\)/iu.test(stderr)) {
-        throw new Error('Git 仓库探测失败：检测到失联的 Git 工作树元数据（gitdir 无效），请先修复后再执行');
+        throw new ApiError(50001, 'Git 仓库探测失败：检测到失联的 Git 工作树元数据（gitdir 无效），请先修复后再执行');
       }
-      return null;
+      if (marker.kind === 'present_intact') {
+        throw gitFailure({ code: 128 }, 'Git 仓库探测');
+      }
+      if (/not a git repository|must be run in a work tree|not a git work tree/iu.test(stderr)) {
+        return null;
+      }
+      throw gitFailure({ code: 128 }, 'Git 仓库探测');
     }
     throw gitFailure(result.status === null ? undefined : { code: result.status }, 'Git 仓库探测');
   }

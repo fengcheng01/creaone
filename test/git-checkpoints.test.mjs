@@ -148,6 +148,85 @@ test('写入路径的仓库探测超时与异常必须显式失败，不能伪�
   );
 });
 
+test('resolveGitRepoProbe 跨平台错误文本与状态回归：按 .git 元数据诊断并保留 fail-closed', async t => {
+  const base = mkdtempSync(join(tmpdir(), 'creaone-git-probe-xplat-'));
+  t.after(() => rmSync(base, { force: true, recursive: true }));
+
+  // 1. 失联 worktree（根目录与子目录）在各种平台 Git stderr（含空/非英文）下均精确识别为失联工作树。
+  const detachedWt = join(base, 'detached-wt');
+  const detachedSub = join(detachedWt, 'packages', 'app');
+  mkdirSync(detachedSub, { recursive: true });
+  writeFileSync(join(detachedWt, '.git'), `gitdir: ${join(base, 'missing-main', '.git', 'worktrees', 'wt1')}\n`);
+  const crossPlatformStderrs = [
+    `fatal: cannot chdir to '${join(base, 'missing-main')}': No such file or directory`,
+    `fatal: failed to stat '${join(base, 'missing-main')}': No such file or directory`,
+    `fatal: not a git repository: ${join(base, 'missing-main', '.git', 'worktrees', 'wt1')}`,
+    '致命错误：无法切换到目录',
+    '',
+  ];
+  for (const target of [detachedWt, detachedSub]) {
+    for (const stderr of crossPlatformStderrs) {
+      assert.throws(
+        () => resolveGitRepoProbe(target, { status: 128, stdout: '', stderr }),
+        error => error.code === 50001 && /失联的 Git 工作树/u.test(error.message),
+      );
+    }
+  }
+
+  // 2. gitdir 存在但 commondir 失效的工作树同样精确诊断为失联工作树。
+  const brokenCommonWt = join(base, 'broken-common-wt');
+  const orphanAdmin = join(base, 'orphan-admin');
+  mkdirSync(brokenCommonWt, { recursive: true });
+  mkdirSync(orphanAdmin, { recursive: true });
+  writeFileSync(join(orphanAdmin, 'commondir'), '../nonexistent-common\n');
+  writeFileSync(join(brokenCommonWt, '.git'), `gitdir: ${orphanAdmin}\n`);
+  assert.throws(
+    () => resolveGitRepoProbe(brokenCommonWt, { status: 128, stdout: '', stderr: '' }),
+    error => error.code === 50001 && /失联的 Git 工作树/u.test(error.message),
+  );
+
+  // 3. 格式无效的 .git 文件与缺少 HEAD 的损坏 .git 目录均 fail-closed 并返回明确损坏诊断。
+  const badGitFile = join(base, 'bad-gitfile');
+  mkdirSync(badGitFile, { recursive: true });
+  writeFileSync(join(badGitFile, '.git'), 'not-a-gitdir-line\n');
+  for (const stderr of ['fatal: invalid gitfile format: .git', '']) {
+    assert.throws(
+      () => resolveGitRepoProbe(badGitFile, { status: 128, stdout: '', stderr }),
+      error => error.code === 50001 && /格式无效的 \.git 文件/u.test(error.message),
+    );
+  }
+
+  const badGitDir = join(base, 'bad-gitdir');
+  mkdirSync(join(badGitDir, '.git'), { recursive: true });
+  assert.throws(
+    () => resolveGitRepoProbe(badGitDir, { status: 128, stdout: '', stderr: 'fatal: not a git repository' }),
+    error => error.code === 50001 && /损坏或不完整的 \.git 元数据/u.test(error.message),
+  );
+
+  // 4. 完好 Git 仓库遇到 dubious ownership 或 must be run in a work tree 保持 fail-closed（退出码 128），不误判为非 Git 或失联。
+  const intactRepo = join(base, 'intact-repo');
+  mkdirSync(join(intactRepo, '.git'), { recursive: true });
+  writeFileSync(join(intactRepo, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+  for (const stderr of [
+    'fatal: detected dubious ownership in repository',
+    'fatal: this operation must be run in a work tree',
+  ]) {
+    assert.throws(
+      () => resolveGitRepoProbe(intactRepo, { status: 128, stdout: '', stderr }),
+      error => error.code === 50001 && /Git 仓库探测失败（退出码 128）/u.test(error.message),
+    );
+  }
+
+  // 5. 普通非 Git 目录：not a git repository 返回 null，未知 128 错误仍 fail-closed。
+  const plainDir = join(base, 'plain');
+  mkdirSync(plainDir, { recursive: true });
+  assert.equal(resolveGitRepoProbe(plainDir, { status: 128, stdout: '', stderr: 'fatal: not a git repository (or any of the parent directories): .git' }), null);
+  assert.throws(
+    () => resolveGitRepoProbe(plainDir, { status: 128, stdout: '', stderr: 'fatal: unexpected error' }),
+    error => error.code === 50001 && /Git 仓库探测失败（退出码 128）/u.test(error.message),
+  );
+});
+
 test('检查点保护 Git index，整轮回滚先检测所有文件，再恢复并清理 ref', async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-git-'));
   t.after(() => rmSync(home, { force: true, recursive: true }));
