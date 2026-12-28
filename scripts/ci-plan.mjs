@@ -195,6 +195,7 @@ const rules = [
     pattern: /^src\/runtime\/harnesses\/session-router\./u,
     tests: () => [
       'test/session-router.test.mjs',
+      'test/turn-reliability.test.mjs',
       'test/autonomous-collaboration-runtime.test.mjs',
       'test/project-control.test.mjs',
       'test/bot-v2-productivity.test.mjs',
@@ -284,11 +285,22 @@ const rules = [
     platform: true,
   },
   {
-    pattern: /^(?:src\/runtime\/harnesses\/(?:claude-code-adapter|codex-adapter|native-adapter|types)\.|src\/runtime\/external-sessions\.)/u,
+    pattern: /^(?:src\/runtime\/harnesses\/(?:claude-code-adapter|claude-stream-merger|turn-outcome|codex-adapter|native-adapter|types)\.|src\/runtime\/external-sessions\.|src\/runtime\/runtime-diagnostics\.)/u,
     tests: () => [
+      'test/claude-stream-merger.test.mjs',
       'test/claude-code-adapter.test.mjs',
+      'test/turn-reliability.test.mjs',
       'test/codex-adapter.test.mjs',
       'test/external-sessions.test.mjs',
+    ],
+    platform: true,
+  },
+  {
+    pattern: /^src\/runtime\/harnesses\/(?:install|install-channel|updates|cli-launch)\./u,
+    tests: () => [
+      'test/harness-install.test.mjs',
+      'test/harness-updates.test.mjs',
+      'test/cli-launch.test.mjs',
     ],
     platform: true,
   },

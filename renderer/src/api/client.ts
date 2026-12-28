@@ -1218,6 +1218,11 @@ class CreaOneApiClient {
     return this.request<HarnessUpgradeInfo[]>("/harnesses/updates");
   }
 
+  /** 获取已脱敏的运行时结构化诊断报告（仅含元信息与错误分类，不含密钥/正文/参数）。 */
+  public getRuntimeDiagnostics(): Promise<import("../../../src/shared/contract").RuntimeDiagnosticsReport> {
+    return this.request("/app/diagnostics/runtime");
+  }
+
   /** 一键安装外部 Agent 引擎（后端执行固定的 npm 全局安装命令） */
   public installHarness(id: HarnessId, upgrade = false): Promise<HarnessInstallResponse> {
     return this.request<HarnessInstallResponse>(`/harnesses/${encodeURIComponent(id)}/${upgrade ? "upgrade" : "install"}`, {

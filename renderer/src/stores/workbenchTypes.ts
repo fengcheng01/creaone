@@ -302,6 +302,14 @@ export interface WorkbenchContextValue extends ReturnType<typeof useAppearance> 
       attachments?: readonly DraftAttachment[];
       /** 仅在 isolated 为 true 时生效，用于重试等场景复用原轮次显式选择的技能。 */
       skillIds?: readonly string[];
+      /** 仅在 isolated 为 true 时生效，用于异常重试时恢复原消息的引擎、模型、思考等级与场景配置。 */
+      retryOverride?: {
+        harnessId?: HarnessId;
+        modelId?: string;
+        providerId?: string;
+        reasoning?: ReasoningLevel;
+        scene?: SceneType;
+      };
       /** 本条消息的自主协同模式；省略时取该会话记住的选择，其次取设置中的默认模式。 */
       collaborationMode?: CollaborationMode;
     }

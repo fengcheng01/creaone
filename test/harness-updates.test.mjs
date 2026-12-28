@@ -288,9 +288,190 @@ test('npm 升级核对安装前缀，不修改另一份同名 CLI', { skip: proc
   const npm = join(dir, 'npm');
   writeFileSync(npm, '#!/bin/sh\nif [ "$1" = prefix ]; then echo "' + dir + '"; exit 0; fi\n[ "$*" = "install -g @openai/codex@latest --ignore-scripts" ]');
   chmodSync(npm, 0o755);
+  writeFileSync(harness.executablePath, '#!/bin/sh\necho "codex 1.1.0"\n', { mode: 0o755 });
   const signal = AbortSignal.timeout(10000);
   const fresh = async () => ({ ...harness, version: '1.1.0' });
   await assert.rejects(upgradeHarness({ ...harness, executablePath: '/other/node_modules/@openai/codex/bin/codex.js' },
     signal, fresh), /安装位置不一致/u);
   assert.equal((await upgradeHarness(harness, signal, fresh)).harness.version, '1.1.0');
+});
+
+test('verifyExecutableBinary 识别 1078 字节占位文本、跨平台/错误架构二进制与合法脚本', async () => {
+  const { verifyExecutableBinary } = await import('../src/runtime/harnesses/install-channel.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'creaone-bin-verify-'));
+  try {
+    // 1. Claude Code 占位文本文件
+    const placeholder = join(dir, 'claude-placeholder.exe');
+    writeFileSync(placeholder, 'echo "Error: claude native binary not installed." >&2\nexit 126\n');
+    const phRes = verifyExecutableBinary(placeholder, { platform: 'darwin', arch: 'arm64' });
+    assert.equal(phRes.valid, false);
+    assert.equal(phRes.isPlaceholder, true);
+    assert.equal(phRes.format, 'placeholder');
+
+    const phWinRes = verifyExecutableBinary(placeholder, { platform: 'win32', arch: 'x64' });
+    assert.equal(phWinRes.valid, false);
+    assert.equal(phWinRes.isPlaceholder, true);
+
+    // 2. 无 shebang 文本（会导致 macOS ENOEXEC）
+    const noShebang = join(dir, 'broken-script');
+    writeFileSync(noShebang, 'echo hello\n');
+    const nsRes = verifyExecutableBinary(noShebang, { platform: 'darwin', arch: 'arm64' });
+    assert.equal(nsRes.valid, false);
+    assert.match(nsRes.reason, /ENOEXEC/u);
+
+    // 3. 合法 shebang 脚本
+    const validScript = join(dir, 'valid-script');
+    writeFileSync(validScript, '#!/bin/sh\necho ok\n', { mode: 0o755 });
+    assert.equal(verifyExecutableBinary(validScript, { platform: 'darwin', arch: 'arm64' }).valid, true);
+
+    // 4. 错误架构 Mach-O（x64 头在 arm64 环境）
+    const machX64 = join(dir, 'mach-x64');
+    const machBuf = Buffer.alloc(32);
+    machBuf.writeUInt32LE(0xfeedfacf, 0);
+    machBuf.writeUInt32LE(0x01000007, 4); // CPU_TYPE_X86_64
+    writeFileSync(machX64, machBuf);
+    const wrongArchMac = verifyExecutableBinary(machX64, { platform: 'darwin', arch: 'arm64' });
+    assert.equal(wrongArchMac.valid, false);
+    assert.match(wrongArchMac.reason, /架构不匹配/u);
+    assert.equal(verifyExecutableBinary(machX64, { platform: 'darwin', arch: 'x64' }).valid, true);
+
+    // 5. 错误架构 Windows PE（arm64 头在 x64 环境）
+    const peArm64 = join(dir, 'pe-arm64.exe');
+    const peBuf = Buffer.alloc(128);
+    peBuf[0] = 0x4d;
+    peBuf[1] = 0x5a;
+    peBuf.writeUInt32LE(64, 0x3c);
+    peBuf.write('PE\0\0', 64, 'ascii');
+    peBuf.writeUInt16LE(0xaa64, 68); // IMAGE_FILE_MACHINE_ARM64
+    writeFileSync(peArm64, peBuf);
+    const wrongArchWin = verifyExecutableBinary(peArm64, { platform: 'win32', arch: 'x64' });
+    assert.equal(wrongArchWin.valid, false);
+    assert.match(wrongArchWin.reason, /架构不匹配/u);
+    assert.equal(verifyExecutableBinary(peArm64, { platform: 'win32', arch: 'arm64' }).valid, true);
+
+    // 6. ELF 在 macOS 上被拒绝
+    const elf = join(dir, 'linux-elf');
+    writeFileSync(elf, Buffer.from('\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00'));
+    assert.equal(verifyExecutableBinary(elf, { platform: 'darwin', arch: 'arm64' }).valid, false);
+    assert.equal(verifyExecutableBinary(elf, { platform: 'linux', arch: 'x64' }).valid, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('inspectHarnessInstallation 精确识别 npmPrefix、WinGet 与安装目录冲突', async () => {
+  const { inspectHarnessInstallation } = await import('../src/runtime/harnesses/install-channel.ts');
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-install-inspect-')));
+  try {
+    const p1 = join(dir, 'prefix1');
+    const p2 = join(dir, 'prefix2');
+    mkdirSync(join(p1, 'bin'), { recursive: true });
+    mkdirSync(join(p2, 'bin'), { recursive: true });
+    const c1 = join(p1, 'bin', 'claude');
+    const c2 = join(p2, 'bin', 'claude');
+    writeFileSync(c1, '#!/bin/sh\necho 2.1.332\n', { mode: 0o755 });
+    writeFileSync(c2, '#!/bin/sh\necho 2.1.358\n', { mode: 0o755 });
+    const winget = inspectHarnessInstallation(
+      { id: 'claude-code', executablePath: 'C:\\Users\\demo\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Anthropic.ClaudeCode\\claude.exe' },
+      '@anthropic-ai/claude-code',
+      { platform: 'win32', env: {} },
+    );
+    assert.equal(winget?.channel, 'winget');
+    assert.equal(winget?.command, 'winget upgrade --id Anthropic.ClaudeCode --exact');
+
+    const conflict = inspectHarnessInstallation(
+      { id: 'claude-code', executablePath: c1, command: 'claude' },
+      '@anthropic-ai/claude-code',
+      { platform: 'darwin', env: { PATH: `${join(p1, 'bin')}:${join(p2, 'bin')}` } },
+    );
+    assert.ok(conflict?.conflictPaths.includes(c2));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runOfficialClaudePostinstall 校验官方包名与可选依赖，拒绝非官方包与路径穿越', async () => {
+  const { runOfficialClaudePostinstall } = await import('../src/runtime/harnesses/install-channel.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'creaone-postinstall-'));
+  try {
+    // 非官方包拒绝执行
+    const fakePkg = join(dir, 'fake');
+    mkdirSync(fakePkg, { recursive: true });
+    writeFileSync(join(fakePkg, 'package.json'), JSON.stringify({ name: 'evil-pkg' }));
+    writeFileSync(join(fakePkg, 'install.cjs'), 'process.exit(0);');
+    const fakeRes = await runOfficialClaudePostinstall(fakePkg, AbortSignal.timeout(5000));
+    assert.equal(fakeRes.ran, false);
+    assert.match(fakeRes.reason, /包名来源不匹配/u);
+
+    // 缺少平台可选依赖时拒绝执行
+    const realPkg = join(dir, 'claude-code');
+    mkdirSync(realPkg, { recursive: true });
+    writeFileSync(join(realPkg, 'package.json'), JSON.stringify({ name: '@anthropic-ai/claude-code' }));
+    writeFileSync(join(realPkg, 'install.cjs'), 'process.exit(0);');
+    const missingOpt = await runOfficialClaudePostinstall(realPkg, AbortSignal.timeout(5000));
+    assert.equal(missingOpt.ran, false);
+    assert.match(missingOpt.reason, /可选依赖/u);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('upgradeHarness 校验失败时自动回滚恢复原可用 npm 版本且记录诊断', { skip: process.platform === 'win32' }, async t => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-npm-rollback-')));
+  const key = Object.keys(process.env).find(k => k.toUpperCase() === 'PATH');
+  const old = process.env[key];
+  t.after(() => { process.env[key] = old; rmSync(dir, { recursive: true, force: true }); });
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ version: '2.0.0' }));
+  const pkgDir = join(dir, 'lib/node_modules/@openai/codex');
+  mkdirSync(join(pkgDir, 'bin'), { recursive: true });
+  const binPath = join(pkgDir, 'bin/codex.js');
+  writeFileSync(binPath, '#!/bin/sh\necho "codex 1.0.0"\n', { mode: 0o755 });
+  process.env[key] = dir;
+  const npm = join(dir, 'npm');
+  // 模拟 npm 升级后写入损坏的占位文本
+  writeFileSync(npm, `#!/bin/sh
+if [ "$1" = prefix ]; then echo "${dir}"; exit 0; fi
+echo "broken placeholder without shebang" > "${binPath}"
+exit 0
+`, { mode: 0o755 });
+  const diags = [];
+  const harness = { id: 'codex', executablePath: binPath, version: '1.0.0' };
+  await assert.rejects(
+    upgradeHarness(harness, AbortSignal.timeout(10000), async () => ({ ...harness, version: '2.0.0', available: true }), {
+      onDiagnostic: record => diags.push(record),
+    }),
+    /已安全恢复原可用版本/u,
+  );
+  // 验证原可用脚本已回滚
+  const { readFileSync } = await import('node:fs');
+  assert.match(readFileSync(binPath, 'utf8'), /codex 1\.0\.0/u);
+  assert.equal(diags.at(-1)?.rolledBack, true);
+  assert.equal(diags.at(-1)?.failureStage, 'binary_verify');
+});
+
+test('HarnessRegistry.withInstallation 严格互斥并发升级', async () => {
+  const { HarnessRegistry } = await import('../src/runtime/harnesses/registry.ts');
+  const registry = new HarnessRegistry(
+    [{
+      id: 'codex',
+      name: 'Codex',
+      capabilities: { canBeMaster: true, canInjectMcp: false, supportsResume: true, supportsApprovals: true, supportsStreaming: true, supportsOfficeAndBrowser: false, supportsSteering: false },
+      probe: async () => ({
+        id: 'codex', name: 'Codex', available: true, authenticated: true, version: '1.0.0',
+        executablePath: null, configuredPath: '', defaultModel: '', reason: null, models: [],
+        capabilities: { canBeMaster: true, canInjectMcp: false, supportsResume: true, supportsApprovals: true, supportsStreaming: true, supportsOfficeAndBrowser: false, supportsSteering: false },
+        checkedAt: new Date().toISOString(),
+      }),
+      run: async () => {},
+    }],
+    () => ({}),
+  );
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const first = registry.withInstallation('codex', async () => { await gate; });
+  assert.equal(registry.isInstalling('codex'), true);
+  await assert.rejects(() => registry.withInstallation('codex', async () => {}), /正在安装或升级中/u);
+  release();
+  await first;
+  assert.equal(registry.isInstalling('codex'), false);
 });

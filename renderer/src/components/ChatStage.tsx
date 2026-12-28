@@ -2416,8 +2416,20 @@ export const ChatStage: React.FC = () => {
       source,
       (id) => attachmentImageUrls[id]
     );
+    const retryOverride = {
+      ...(source.harnessId ? { harnessId: source.harnessId } : {}),
+      ...(source.modelId ? { modelId: source.modelId } : {}),
+      ...(source.providerId ? { providerId: source.providerId } : {}),
+      ...(source.reasoningLevel ? { reasoning: source.reasoningLevel } : {}),
+      ...(source.scene ? { scene: source.scene } : {}),
+    };
+    const hasRetryOverride = Object.keys(retryOverride).length > 0;
     if (candidates.length === 0 && unavailableNames.length === 0) {
-      await sendMessage(source.content, { isolated: true, skillIds: source.skillIds });
+      await sendMessage(source.content, {
+        isolated: true,
+        skillIds: source.skillIds,
+        ...(hasRetryOverride ? { retryOverride } : {}),
+      });
       return;
     }
     const sessionId = activeSession?.id;
@@ -2459,7 +2471,12 @@ export const ChatStage: React.FC = () => {
       if (missingNames.length > 0) {
         pushToast(`部分原附件已不可用，已跳过：${missingNames.join("、")}`, "info");
       }
-      await sendMessage(source.content, { isolated: true, attachments: availableDrafts, skillIds: source.skillIds });
+      await sendMessage(source.content, {
+        isolated: true,
+        attachments: availableDrafts,
+        skillIds: source.skillIds,
+        ...(hasRetryOverride ? { retryOverride } : {}),
+      });
     } finally {
       retryingRef.current = false;
     }

@@ -1476,6 +1476,11 @@ export function projectEventsToChatEntries(
         ...(attachments ? { attachments } : {}),
         ...(skillIds?.length ? { skillIds } : {}),
         attachedFiles,
+        ...(typeof p.harnessId === "string" && p.harnessId ? { harnessId: p.harnessId as HarnessId } : {}),
+        ...(typeof p.modelId === "string" && p.modelId ? { modelId: p.modelId } : {}),
+        ...(typeof p.providerId === "string" && p.providerId ? { providerId: p.providerId } : {}),
+        ...(typeof p.reasoning === "string" && p.reasoning ? { reasoningLevel: p.reasoning as ChatEntry["reasoningLevel"] } : {}),
+        ...(typeof p.scene === "string" && p.scene ? { scene: p.scene as SceneType } : {}),
         ...(imported ? { imported: true } : {}),
         ...(importSource ? { importSource } : {}),
         ...(replyTo ? { replyTo } : {}),
@@ -1819,6 +1824,15 @@ export function projectEventsToChatEntries(
     if (ev.type === "turn_error") {
       const entry = ensureAssistantEntry(turnId, ev.createdAt, ev.seq);
       entry.errorMessage = typeof p.message === "string" ? p.message : "执行过程中出现异常";
+      if (typeof p.errorCategory === "string") entry.errorCategory = p.errorCategory as ChatEntry["errorCategory"];
+      if (p.outcomeStatus === "failed" || p.outcomeStatus === "outcome_unknown") entry.outcomeStatus = p.outcomeStatus;
+      if (p.recoveryMode === "retry_original" || p.recoveryMode === "resume_or_inspect" || p.recoveryMode === "fix_config") {
+        entry.recoveryMode = p.recoveryMode;
+      }
+      if (typeof p.sideEffectsObserved === "boolean") entry.sideEffectsObserved = p.sideEffectsObserved;
+      if (typeof p.confirmedZeroExecution === "boolean") entry.confirmedZeroExecution = p.confirmedZeroExecution;
+      if (typeof p.autoRetried === "boolean") entry.autoRetried = p.autoRetried;
+      if (typeof p.diagnosticId === "string") entry.diagnosticId = p.diagnosticId;
       entry.isStreaming = false;
       entry.endedAt = ev.createdAt;
       endedEntries.add(entry);

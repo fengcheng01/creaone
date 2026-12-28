@@ -411,6 +411,22 @@ function hasRetryablePayload(entry: ChatEntry): boolean {
   );
 }
 
+/** 按异常类别生成面向用户的简洁标题，避免所有异常笼统显示为“执行异常”。 */
+export function turnErrorCategoryLabel(entry: Pick<ChatEntry, "errorCategory" | "outcomeStatus">): string {
+  if (entry.outcomeStatus === "outcome_unknown" || entry.errorCategory === "outcome_unknown") return "结果未知";
+  switch (entry.errorCategory) {
+    case "auth": return "认证失败";
+    case "quota": return "额度不足或限流";
+    case "network": return "网络异常";
+    case "model": return "模型配置异常";
+    case "api": return "API 异常";
+    case "process": return "引擎进程异常";
+    case "empty_result": return "空响应异常";
+    case "context_overflow": return "上下文超限";
+    default: return "执行异常";
+  }
+}
+
 /**
  * 为每个助手回复匹配可重试的原始用户消息：
  * 优先按 turnId 精确匹配同轮用户消息；未命中时回退到时间线上前一条有效用户消息。

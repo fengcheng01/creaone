@@ -614,3 +614,115 @@ test('Claude 经 CreaOne Relay 时由 Relay 独占请求计时，避免与原生
   });
   assert.deepEqual(metrics, []);
 });
+
+test('Claude 空 success 且 num_turns=0 不确认送达、不绑定会话并如实上报零执行证据', async () => {
+  const adapter = new ClaudeCodeAdapter(async function* () {
+    yield { type: 'system', subtype: 'init', session_id: 'claude-empty-0' };
+    yield { type: 'result', subtype: 'success', is_error: false, num_turns: 0, session_id: 'claude-empty-0', result: '' };
+  });
+  let delivered = false;
+  let bound = '';
+  let outcome;
+  await adapter.run({
+    executablePath: process.execPath, signal: new AbortController().signal,
+    input: { content: '你好' }, cwd: process.cwd(),
+  }, {
+    bind: id => { bound = id; },
+    delivered: () => { delivered = true; },
+    emit: () => {},
+    approve: () => false,
+    reportOutcome: evidence => { outcome = evidence; },
+  });
+  assert.equal(delivered, false);
+  assert.equal(bound, '');
+  assert.equal(outcome.numTurns, 0);
+  assert.equal(outcome.effectiveTextLength, 0);
+  assert.equal(outcome.toolCallCount, 0);
+  assert.equal(outcome.confirmedStarted, false);
+});
+
+test('Claude result-only 成功终态补充发射最终正文且标记 resultFallbackUsed', async () => {
+  const adapter = new ClaudeCodeAdapter(async function* () {
+    yield { type: 'system', subtype: 'init', session_id: 'claude-result-only' };
+    yield {
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      num_turns: 1,
+      session_id: 'claude-result-only',
+      result: '仅在 result 中返回的最终正文',
+    };
+  });
+  const texts = [];
+  let delivered = false;
+  let outcome;
+  await adapter.run({
+    executablePath: process.execPath, signal: new AbortController().signal,
+    input: { content: '总结一下' }, cwd: process.cwd(),
+  }, {
+    bind: () => {},
+    delivered: () => { delivered = true; },
+    emit: (type, data) => { if (type === 'text_delta') texts.push(data.delta); },
+    approve: () => false,
+    reportOutcome: evidence => { outcome = evidence; },
+  });
+  assert.equal(delivered, true);
+  assert.equal(texts.join(''), '仅在 result 中返回的最终正文');
+  assert.equal(outcome.resultFallbackUsed, true);
+  assert.ok(outcome.effectiveTextLength > 0);
+});
+
+test('Claude 工具型无正文任务正确统计工具调用与副作用工具计数', async () => {
+  const adapter = new ClaudeCodeAdapter(async function* () {
+    yield {
+      type: 'assistant',
+      session_id: 'claude-tool-only',
+      message: { id: 'm1', content: [{ type: 'tool_use', id: 'tu-1', name: 'Write', input: { file_path: 'a.txt' } }] },
+    };
+    yield {
+      type: 'user',
+      session_id: 'claude-tool-only',
+      message: { content: [{ type: 'tool_result', tool_use_id: 'tu-1', content: 'ok', is_error: false }] },
+    };
+    yield { type: 'result', subtype: 'success', is_error: false, num_turns: 1, session_id: 'claude-tool-only', result: '' };
+  });
+  let outcome;
+  await adapter.run({
+    executablePath: process.execPath, signal: new AbortController().signal,
+    input: { content: '写入文件' }, cwd: process.cwd(),
+  }, {
+    bind: () => {},
+    emit: () => {},
+    approve: () => true,
+    reportOutcome: evidence => { outcome = evidence; },
+  });
+  assert.equal(outcome.effectiveTextLength, 0);
+  assert.equal(outcome.toolCallCount, 1);
+  assert.equal(outcome.toolResultCount, 1);
+  assert.equal(outcome.sideEffectToolCount, 1);
+});
+
+test('Claude 错误 result 绝不作为正文输出并抛出分类错误', async () => {
+  const adapter = new ClaudeCodeAdapter(async function* () {
+    yield {
+      type: 'result',
+      subtype: 'error_during_execution',
+      is_error: true,
+      num_turns: 1,
+      result: 'Unauthorized: invalid api key',
+    };
+  });
+  const texts = [];
+  let outcome;
+  await assert.rejects(() => adapter.run({
+    executablePath: process.execPath, signal: new AbortController().signal,
+    input: { content: 'hi' }, cwd: process.cwd(),
+  }, {
+    bind: () => {},
+    emit: (type, data) => { if (type === 'text_delta') texts.push(data.delta); },
+    approve: () => false,
+    reportOutcome: evidence => { outcome = evidence; },
+  }), /鉴权|认证/u);
+  assert.deepEqual(texts, []);
+  assert.equal(outcome.isError, true);
+});

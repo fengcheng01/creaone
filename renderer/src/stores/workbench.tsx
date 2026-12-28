@@ -2918,6 +2918,13 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                       isStreaming: false,
                       ...(endedAt ? { endedAt } : {}),
                       errorMessage: p.message,
+                      ...(p.errorCategory ? { errorCategory: p.errorCategory } : {}),
+                      ...(p.outcomeStatus ? { outcomeStatus: p.outcomeStatus } : {}),
+                      ...(p.recoveryMode ? { recoveryMode: p.recoveryMode } : {}),
+                      ...(p.sideEffectsObserved !== undefined ? { sideEffectsObserved: p.sideEffectsObserved } : {}),
+                      ...(p.confirmedZeroExecution !== undefined ? { confirmedZeroExecution: p.confirmedZeroExecution } : {}),
+                      ...(p.autoRetried !== undefined ? { autoRetried: p.autoRetried } : {}),
+                      ...(p.diagnosticId ? { diagnosticId: p.diagnosticId } : {}),
                       ...(workersActive ? { awaitingWorkers: true } : {})
                     },
                     workersActive ? isWorkerApproval : undefined
@@ -5216,6 +5223,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         attachments?: readonly DraftAttachment[];
         /** 仅在 isolated 为 true 时生效，用于重试等场景复用原轮次显式选择的技能。 */
         skillIds?: readonly string[];
+        /** 仅在 isolated 为 true 时生效，用于异常重试时恢复原消息的引擎、模型、思考等级与场景配置。 */
+        retryOverride?: {
+          harnessId?: HarnessId;
+          modelId?: string;
+          providerId?: string;
+          reasoning?: ReasoningLevel;
+          scene?: SceneType;
+        };
         /** 本条消息的自主协同模式；省略时取该会话记住的选择，其次取设置中的默认模式。 */
         collaborationMode?: CollaborationMode;
         /** 回复引用：发送稳定消息 ID，展示快照只用于乐观显示与失败重发。 */
@@ -5459,18 +5474,19 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
 
       try {
+        const override = isolated ? options?.retryOverride : undefined;
         const input = {
           content,
-          scene: activeScene,
+          scene: override?.scene ?? activeScene,
           permissionMode: activePermissionMode,
           expectedBot,
-          providerId: effectiveProviderId,
-          ...(effectiveModelSource ? { modelSource: effectiveModelSource } : {}),
-          modelId: effectiveModelId,
-          harnessId: currentHarness,
+          providerId: override?.providerId !== undefined ? override.providerId : effectiveProviderId,
+          ...(override?.providerId ? { modelSource: "creaone" as const } : effectiveModelSource ? { modelSource: effectiveModelSource } : {}),
+          modelId: override?.modelId !== undefined ? override.modelId : effectiveModelId,
+          harnessId: override?.harnessId ?? currentHarness,
           skillIds,
           ...(toolGroups ? { toolGroups } : {}),
-          reasoning: reasoningLevel,
+          reasoning: override?.reasoning ?? reasoningLevel,
           attachments: attachmentInputs.length > 0 ? attachmentInputs : undefined,
           collaborationMode: options?.collaborationMode ?? resolveSessionCollaborationMode(targetSessionId),
           ...(options?.replyTo ? { replyToMessageId: options.replyTo.messageId } : {})

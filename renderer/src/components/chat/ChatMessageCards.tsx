@@ -43,6 +43,7 @@ import {
   splitAssistantOutput,
   partitionApprovals,
   settleEndedTurnTraces,
+  turnErrorCategoryLabel,
   summarizeTrace
 } from "../../utils/chatUi";
 import { AgentTaskCardsBlock } from "./AgentTasks";
@@ -734,8 +735,64 @@ export const AssistantMessageCard: React.FC<{
           </div>
         )}
 
-        {/* 错误与中断反馈（旧中断轮无法精确续跑，仅最新中断轮展示继续生成按钮） */}
-        {entry.errorMessage && <div className="error-banner">执行异常：{entry.errorMessage}</div>}
+        {/* 错误与中断反馈：展示分类原因与安全原地恢复入口（不要求重新输入，副作用/未知结果防盲目重放） */}
+        {entry.errorMessage && !entry.isStreaming && (
+          <div className="error-banner" role="alert">
+            <div style={{ display: "flex", flexDirection: "column", gap: 6, width: "100%" }}>
+              <div>
+                <strong>{turnErrorCategoryLabel(entry)}：</strong>
+                <span>{entry.errorMessage}</span>
+                {entry.autoRetried && (
+                  <span style={{ opacity: 0.78, marginLeft: 6 }}>（已自动重试 1 次）</span>
+                )}
+              </div>
+              {(entry.outcomeStatus === "outcome_unknown" || entry.sideEffectsObserved || entry.recoveryMode === "resume_or_inspect") && (
+                <div style={{ fontSize: "var(--ui-font-detail)", opacity: 0.85 }}>
+                  提示：本轮可能已执行写文件、命令或外部操作，请先核对工作区状态，避免重复执行。
+                </div>
+              )}
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 2 }}>
+                {(entry.outcomeStatus === "outcome_unknown" || entry.sideEffectsObserved || entry.recoveryMode === "resume_or_inspect") ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-subtle"
+                      style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)" }}
+                      disabled={streamingBusy}
+                      onClick={onContinueSteps}
+                    >
+                      基于会话继续
+                    </button>
+                    {onRetryReply && (
+                      <button
+                        type="button"
+                        className="btn btn-subtle"
+                        style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)" }}
+                        disabled={streamingBusy}
+                        title="仅在确认未生效或可重复执行时使用"
+                        onClick={() => onRetryReply(entry.id)}
+                      >
+                        <RotateCcw size={12} style={{ marginRight: 4 }} />
+                        仍要重发原消息
+                      </button>
+                    )}
+                  </>
+                ) : onRetryReply ? (
+                  <button
+                    type="button"
+                    className="btn btn-subtle"
+                    style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)" }}
+                    disabled={streamingBusy}
+                    onClick={() => onRetryReply(entry.id)}
+                  >
+                    <RotateCcw size={12} style={{ marginRight: 4 }} />
+                    重试原消息
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          </div>
+        )}
         {entry.finishReason === "aborted" && !entry.isStreaming && (
           <div className="aborted-banner" role="status">
             <span className="aborted-banner-copy">

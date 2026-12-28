@@ -1197,6 +1197,7 @@ test('只受理未送达的引导按真实进度记录：送达后才写入对�
       });
       steerReady.resolve();
       await finishTurn.promise;
+      callbacks.emit('text_delta', { delta: '引导测试完成' });
       for (const { reply } of lost) reply.resolve({ receipt: 'unknown', settled: Promise.resolve('uncertain') });
     },
   };
@@ -1720,6 +1721,7 @@ test('模型请求性能按会话与轮次独立归因，整轮降级值不伪�
         report('session-b', 0, 1_000, 6_000, 300);
         callbacks.usage?.({ inputTokens: 10, outputTokens: 300 });
       }
+      callbacks.emit('text_delta', { delta: '性能测试完成' });
       await new Promise(resolve => setTimeout(resolve, 25));
     },
   };

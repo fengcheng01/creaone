@@ -457,6 +457,23 @@ export const HarnessesTab: React.FC = () => {
   };
 
   /** 检查所有外部引擎的版本更新（联网核对最新版本，仅提示不自动安装） */
+  const handleExportDiagnostics = async () => {
+    try {
+      const report = await apiClient.getRuntimeDiagnostics();
+      const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `creaone-runtime-diagnostics-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      pushToast("已导出脱敏诊断报告");
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : "导出诊断报告失败", "error");
+    }
+  };
   const handleCheckUpdates = async () => {
     if (checkingUpdates) return;
     setCheckingUpdates(true);
@@ -559,6 +576,13 @@ export const HarnessesTab: React.FC = () => {
               onClick={handleToggleAddForm}
             >
               {addFormOpen ? "收起添加表单" : "添加 ACP"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-subtle"
+              onClick={() => void handleExportDiagnostics()}
+            >
+              导出诊断报告
             </button>
             <button
               type="button"
@@ -1148,6 +1172,14 @@ export const HarnessesTab: React.FC = () => {
                         )}
                       </dl>
                       {selectedUpdate?.note && <p className="harness-diagnostic-note">{selectedUpdate.note}</p>}
+                      {selectedUpdate?.channel && selectedUpdate.channel !== "unknown" && (
+                        <p className="harness-diagnostic-note">安装渠道：<code>{selectedUpdate.channel}</code></p>
+                      )}
+                      {selectedUpdate?.conflictPaths && selectedUpdate.conflictPaths.length > 0 && (
+                        <p className="harness-diagnostic-note">
+                          检测到其他同名安装（当前使用上方实际入口）：{selectedUpdate.conflictPaths.join("、")}
+                        </p>
+                      )}
                     </section>
                     <section className="harness-section-card">
                       <div className="harness-section-heading">

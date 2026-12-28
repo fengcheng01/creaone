@@ -434,6 +434,8 @@ export interface ChatEntry {
   loadedSkills?: LoadedSkillNotice[];
   reasoning?: string;
   modelId?: string;
+  providerId?: string;
+  reasoningLevel?: Wire.ReasoningLevel;
   harnessId?: HarnessId;
   scene?: SceneType;
   harnessSwitch?: {
@@ -459,6 +461,13 @@ export interface ChatEntry {
   subagents?: SubagentTraceItem[];
   approvals: ApprovalCardItem[];
   errorMessage?: string;
+  errorCategory?: Wire.TurnErrorCategory;
+  outcomeStatus?: "failed" | "outcome_unknown";
+  recoveryMode?: Wire.TurnRecoveryMode;
+  sideEffectsObserved?: boolean;
+  confirmedZeroExecution?: boolean;
+  autoRetried?: boolean;
+  diagnosticId?: string;
   finishReason?: "stop" | "aborted";
   /** true 表示当前轮次达到步数上限并生成阶段性总结 */
   stepLimitReached?: boolean;
