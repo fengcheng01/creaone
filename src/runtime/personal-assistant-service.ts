@@ -295,6 +295,8 @@ export class PersonalAssistantService {
   /** 记录当前活跃的完整轮次守望检查会话，以便 task_usage 准确计为 kind='watch'。 */
   private readonly watchCheckSessions = new Set<string>();
   private timer?: ReturnType<typeof setTimeout>;
+  private readonly activeTasks = new Set<Promise<void>>();
+  private readonly onAbort = () => { this.dispose(); };
   private ticking = false;
   private tickAgain = false;
   private disposed = false;
@@ -312,6 +314,20 @@ export class PersonalAssistantService {
     this.fullTurnRunner = options.fullTurnRunner;
     this.validateEngineSpec = options.validateEngineSpec;
     this.getRunningEngine = options.getRunningEngine;
+    if (this.signal?.aborted) {
+      this.disposed = true;
+    } else if (this.signal) {
+      this.signal.addEventListener('abort', this.onAbort, { once: true });
+    }
+  }
+
+  /** 追踪在途异步调度任务，保证 close() 返回前所有数据库回调均已完全结束。 */
+  private trackActiveTask<T>(promise: Promise<T>): Promise<T> {
+    const tracked: Promise<void> = promise.then(() => undefined, () => undefined).finally(() => {
+      this.activeTasks.delete(tracked);
+    });
+    this.activeTasks.add(tracked);
+    return promise;
   }
 
   /** 为话题补齐真实运行中快照与下一轮权威底座。 */
@@ -360,8 +376,18 @@ export class PersonalAssistantService {
   /** 停止调度定时器并阻止后续触发。 */
   dispose(): void {
     this.disposed = true;
+    this.tickAgain = false;
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
+    this.signal?.removeEventListener('abort', this.onAbort);
+  }
+
+  /** 停止定时器并等待所有在途异步 tickWatches/定时回调真正结束，确保随后关闭数据库安全。 */
+  async close(): Promise<void> {
+    this.dispose();
+    while (this.activeTasks.size > 0) {
+      await Promise.allSettled([...this.activeTasks]);
+    }
   }
 
   /** 根据库内最早到期守望与自动记忆整理槽位重排定时器（R06：全局关闭主动提醒时排除守望，避免空转）。 */
@@ -388,13 +414,26 @@ export class PersonalAssistantService {
     this.timer = setTimeout(() => {
       this.timer = undefined;
       if (this.disposed || this.signal?.aborted) return;
-      const runWatches = this.getProfile().proactiveEnabled
-        ? this.tickWatches().catch(() => {})
-        : Promise.resolve();
-      void runWatches.finally(() => {
-        try { this.tickMemoryUpkeep(); } catch { /* 整理异常不影响下次调度 */ }
+      void this.trackActiveTask((async () => {
+        if (this.disposed || this.signal?.aborted) return;
+        try {
+          if (this.getProfile().proactiveEnabled) {
+            await this.tickWatches();
+          }
+        } catch (error) {
+          if (this.disposed || this.signal?.aborted) return;
+          throw error;
+        }
+        if (this.disposed || this.signal?.aborted) return;
+        try {
+          this.tickMemoryUpkeep();
+        } catch (error) {
+          if (this.disposed || this.signal?.aborted) return;
+          throw error;
+        }
+        if (this.disposed || this.signal?.aborted) return;
         this.reschedule();
-      });
+      })());
     }, waitMs);
     this.timer.unref?.();
   }
@@ -1021,18 +1060,19 @@ export class PersonalAssistantService {
       return { checked: 0, triggered: 0, skipped: 0, failed: 0 };
     }
     this.ticking = true;
-    let checked = 0;
-    let triggered = 0;
-    let skipped = 0;
-    let failed = 0;
-    try {
-      do {
-        this.tickAgain = false;
-        // P1-05：全局主动提醒关闭时，不启动也不推进任何计划的 next_due_at。
-        if (!this.getProfile().proactiveEnabled) break;
-        const snapshotDue = this.repository.dueWatches(this.now().toISOString());
-        for (const candidate of snapshotDue) {
-          if (this.disposed || this.signal?.aborted) break;
+    return this.trackActiveTask((async () => {
+      let checked = 0;
+      let triggered = 0;
+      let skipped = 0;
+      let failed = 0;
+      try {
+        do {
+          this.tickAgain = false;
+          // P1-05：全局主动提醒关闭时，不启动也不推进任何计划的 next_due_at。
+          if (!this.getProfile().proactiveEnabled) break;
+          const snapshotDue = this.repository.dueWatches(this.now().toISOString());
+          for (const candidate of snapshotDue) {
+            if (this.disposed || this.signal?.aborted) break;
           // P1-06：每条执行前重新读取最新全局开关、时钟与该守望记录，防止批次内旧快照误执行。
           if (!this.getProfile().proactiveEnabled) break;
           const now = this.now();
@@ -1161,6 +1201,11 @@ export class PersonalAssistantService {
               summary: `检查执行异常：${message}`,
             };
           }
+          // 异步检查挂起期间若服务已关停/中止，立即退出，严禁继续访问已关闭的数据库或记账。
+          if (this.disposed || this.signal?.aborted) {
+            skipped += 1;
+            break;
+          }
           const durationMs = Math.max(0, Date.now() - startedAt);
           if (!outcome.usageTrackedByRuntime) {
             const usageTopicId = watch.originTopicId ?? this.ensureHomeTopic().sessionId;
@@ -1254,10 +1299,11 @@ export class PersonalAssistantService {
           }
         }
       } while (this.tickAgain && !this.disposed && !this.signal?.aborted);
-    } finally {
-      this.ticking = false;
-    }
-    return { checked, triggered, skipped, failed };
+      } finally {
+        this.ticking = false;
+      }
+      return { checked, triggered, skipped, failed };
+    })());
   }
 
   listDrafts(topicId?: string): AssistantActionDraft[] {

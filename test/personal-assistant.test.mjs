@@ -99,9 +99,13 @@ test('老库 V2.1 切库：生成完整私有备份、解除旧外键、保留�
 
     // 验证已初始化唯一默认个人助手。
     const svc = new PersonalAssistantService({ store });
-    const profile = svc.getProfile();
-    assert.equal(profile.id, 'default');
-    assert.equal(profile.name, '小一');
+    try {
+      const profile = svc.getProfile();
+      assert.equal(profile.id, 'default');
+      assert.equal(profile.name, '小一');
+    } finally {
+      svc.dispose();
+    }
     store.close();
   } finally {
     removeTempDir(home);
@@ -110,11 +114,12 @@ test('老库 V2.1 切库：生成完整私有备份、解除旧外键、保留�
 
 test('P1-1 持久化确认卡：单事务幂等闭环、双击不重复、过期/版本/撤销授权拦截', () => {
   const home = makeTempDir();
+  let svc;
   try {
     const store = new Store(home);
     seedWorkspace(store, 'ws-a', 'CreaOne');
     seedWorkspace(store, 'ws-b', '文档库');
-    const svc = new PersonalAssistantService({ store });
+    svc = new PersonalAssistantService({ store });
     const homeTopic = svc.ensureHomeTopic();
     svc.updateProfile({ authorizedWorkspaceIds: ['ws-a', 'ws-b'], permissionCap: 'standard' });
 
@@ -187,18 +192,21 @@ test('P1-1 持久化确认卡：单事务幂等闭环、双击不重复、过期
     svc.updateProfile({ authorizedWorkspaceIds: ['ws-a'] });
     assert.throws(() => svc.confirmDraft(pendingRevoked.id), /授权已被撤销/);
 
+    svc.dispose();
     store.close();
   } finally {
+    svc?.dispose();
     removeTempDir(home);
   }
 });
 
 test('P1-1 条件守望命中原子事务：同事务创建 execution_runs + outbox + 游标推进 + once_on_trigger 停用', () => {
   const home = makeTempDir();
+  let svc;
   try {
     const store = new Store(home);
     seedWorkspace(store, 'ws-a', 'CreaOne');
-    const svc = new PersonalAssistantService({ store });
+    svc = new PersonalAssistantService({ store });
     const homeTopic = svc.ensureHomeTopic();
     svc.updateProfile({ authorizedWorkspaceIds: ['ws-a'] });
 
@@ -247,19 +255,22 @@ test('P1-1 条件守望命中原子事务：同事务创建 execution_runs + out
     assert.equal(dup.duplicate, true);
     assert.equal(store.get('SELECT count(*) AS c FROM execution_outbox WHERE delivery_kind=?', 'notification').c, 1);
 
+    svc.dispose();
     store.close();
   } finally {
+    svc?.dispose();
     removeTempDir(home);
   }
 });
 
 test('P1-2 多授权项目严格隔离、撤销全链路重检、预算门禁、工具免盲猜与底座双态切换', () => {
   const home = makeTempDir();
+  let svc;
   try {
     const store = new Store(home);
     seedWorkspace(store, 'ws-a', 'CreaOne');
     seedWorkspace(store, 'ws-b', '文档库');
-    const svc = new PersonalAssistantService({ store });
+    svc = new PersonalAssistantService({ store });
     const homeTopic = svc.ensureHomeTopic();
     const boundTopic = svc.createTopic('CreaOne 专题', null);
     svc.updateProfile({
@@ -361,8 +372,10 @@ test('P1-2 多授权项目严格隔离、撤销全链路重检、预算门禁、
     });
     assert.equal(createdTask.title, '普通项目待办');
 
+    svc.dispose();
     store.close();
   } finally {
+    svc?.dispose();
     removeTempDir(home);
   }
 });
@@ -407,15 +420,19 @@ test('P1-1 真实守望调度、文件/Git 探针、补偿策略、到期停用�
       publish: () => {}, isBusy: () => false, signal: ac.signal,
     });
   };
-  t.after(() => {
+  let assistant;
+  let pc;
+  t.after(async () => {
     ac.abort();
+    pc?.dispose();
+    await assistant?.close();
     try { store.close(); } catch { /* 已关闭 */ }
     removeTempDir(home);
     removeTempDir(wsRoot);
   });
 
-  let assistant = makeSvc(store);
-  let pc = makePc(store, assistant);
+  assistant = makeSvc(store);
+  pc = makePc(store, assistant);
   const topic = assistant.ensureHomeTopic();
   assistant.updateProfile({ authorizedWorkspaceIds: [ws.id], proactiveEnabled: true, proactiveDailyCap: 20 });
 
@@ -484,6 +501,8 @@ test('P1-1 真实守望调度、文件/Git 探针、补偿策略、到期停用�
 
   // 模拟停机 3 天后重启：skip 不补跑，latest 最多补跑 1 次并推进未来。
   fakeNow = new Date('2027-01-01T12:00:00.000Z');
+  pc.dispose();
+  await assistant.close();
   store.close();
   store = new Store(home);
   assistant = makeSvc(store);
@@ -632,13 +651,15 @@ test('P1-3 真实预算事件流汇总、记忆整理记账、重启保持、门
   let store = new Store(home);
   const ws = store.createWorkspace({ name: '普通项目', kind: 'coding', rootPath: wsRoot });
   const normalSession = store.createSession({ workspaceId: ws.id, title: '普通对话' });
-  t.after(() => {
+  let assistant;
+  t.after(async () => {
+    await assistant?.close();
     try { store.close(); } catch { /* 已关闭 */ }
     removeTempDir(home);
     removeTempDir(wsRoot);
   });
 
-  let assistant = new PersonalAssistantService({ store, now });
+  assistant = new PersonalAssistantService({ store, now });
   const topic = assistant.ensureHomeTopic();
   assistant.updateProfile({
     dailyTokenBudget: 1000,
@@ -708,6 +729,7 @@ test('P1-3 真实预算事件流汇总、记忆整理记账、重启保持、门
   assert.equal(assistant.canRunProactive('watch').allowed, false, '达 proactiveDailyCap 后必须拦截');
 
   // 模拟重启：累计用量与门禁严格保持。
+  await assistant.close();
   store.close();
   store = new Store(home);
   assistant = new PersonalAssistantService({ store, now });
@@ -1097,7 +1119,11 @@ test('守望并发安全重检（编辑/暂停/删除/截止/撤权）与探针�
   const pcRepo = new ProjectControlRepository(store);
   const unauthTask = pcRepo.createProjectTask('unauth-t1', { workspaceId: wsUnauth.id, title: '机密任务' });
 
+  let svc;
+  let secSvc;
   t.after(async () => {
+    await svc?.close();
+    await secSvc?.close();
     await new Promise(resolve => httpServer.close(resolve));
     store.close();
     removeTempDir(home);
@@ -1110,7 +1136,7 @@ test('守望并发安全重检（编辑/暂停/删除/截止/撤权）与探针�
   let fakeNow = new Date('2026-12-28T10:00:00.000Z');
   let releaseGate;
   let gateStarted;
-  const svc = new PersonalAssistantService({
+  svc = new PersonalAssistantService({
     store,
     now: () => new Date(fakeNow.getTime()),
     probeRunner: async () => {
@@ -1163,7 +1189,7 @@ test('守望并发安全重检（编辑/暂停/删除/截止/撤权）与探针�
 
   // 2. 探针严格授权边界与 64KB 有界读取。
   svc.updateProfile({ authorizedWorkspaceIds: [wsAuth.id], proactiveEnabled: true, proactiveDailyCap: 50 });
-  const secSvc = new PersonalAssistantService({ store, now: () => new Date(fakeNow.getTime()) });
+  secSvc = new PersonalAssistantService({ store, now: () => new Date(fakeNow.getTime()) });
   const checkFailure = async (watchInput, expectedPattern) => {
     const { watch } = secSvc.createWatch({
       kind: 'watch', title: '边界检查', prompt: 'check',
@@ -1278,10 +1304,12 @@ test('P1 自然语言提醒工具 manageWatch 契约推导、矛盾拦截与 nor
 
   // 1. 先验证工具推导与规则冲突校验（纯提醒不拉模型、重复提醒不首次即停）。
   let store;
+  let svc;
   let db;
   let fake;
   let runtime;
   t.after(async () => {
+    await svc?.close();
     try { db?.close(); } catch { /* 已关闭 */ }
     try { store?.close(); } catch { /* 已关闭 */ }
     await runtime?.close();
@@ -1291,7 +1319,7 @@ test('P1 自然语言提醒工具 manageWatch 契约推导、矛盾拦截与 nor
   });
   store = new Store(home);
   const ws = store.createWorkspace({ name: '提醒项目', kind: 'coding', rootPath: wsRoot });
-  const svc = new PersonalAssistantService({
+  svc = new PersonalAssistantService({
     store, now,
     fullTurnRunner: async () => { throw new Error('纯提醒绝不能拉起完整检查模型'); },
   });
@@ -1357,6 +1385,7 @@ test('P1 自然语言提醒工具 manageWatch 契约推导、矛盾拦截与 nor
       stopPolicy: 'until_at', rule: { scheduleType: 'interval', everyMinutes: 30 },
     },
   ), { code: 40001 });
+  await svc.close();
   store.close();
 
   // 2. 真实 startRuntime 验证 normal + always 必通知，而 normal + on_anomaly 静默。
@@ -1837,7 +1866,9 @@ test('P0-02 助手交办 Git 任务使用独立可写工作树隔离执行（保
   const home = makeTempDir();
   const repoDir = makeTempDir();
   let store;
-  t.after(() => {
+  let assistant;
+  t.after(async () => {
+    await assistant?.close();
     try { store?.close(); } catch { /* 已关闭 */ }
     removeTempDir(home);
     removeTempDir(repoDir);
@@ -1855,7 +1886,7 @@ test('P0-02 助手交办 Git 任务使用独立可写工作树隔离执行（保
 
   store = new Store(home);
   const ws = store.createWorkspace({ name: '隔离仓库', kind: 'coding', rootPath: repoDir });
-  const assistant = new PersonalAssistantService({ store });
+  assistant = new PersonalAssistantService({ store });
   assistant.updateProfile({ authorizedWorkspaceIds: [ws.id], permissionCap: 'standard' });
 
   const capturedCwds = [];
@@ -1931,9 +1962,11 @@ test('P0-03、P1-01、P1-02、P1-05、P1-06、P1-07、P1-08 综合复现回归',
   const store = new Store(home);
   let assistantRef;
   let batchSvcRef;
-  t.after(() => {
-    assistantRef?.dispose();
-    batchSvcRef?.dispose();
+  let pcRef;
+  t.after(async () => {
+    pcRef?.dispose();
+    await assistantRef?.close();
+    await batchSvcRef?.close();
     store.close();
     removeTempDir(home);
     removeTempDir(wsARoot);
@@ -2006,6 +2039,7 @@ test('P0-03、P1-01、P1-02、P1-05、P1-06、P1-07、P1-08 综合复现回归',
     },
     isBusy: () => false, signal: new AbortController().signal, home, assistant,
   });
+  pcRef = pc;
   await pc.deliverPending();
   assert.equal(store.get('SELECT state FROM execution_outbox WHERE id=?', triggered.outboxId).state, 'failed', '撤权项目通知不得投递');
 
@@ -2537,9 +2571,11 @@ test('T01：助手待办 autoStart=false 重启后手动启动恢复助手语义
   const repoDir = makeTempDir();
   const ac = new AbortController();
   let store = new Store(home);
-  t.after(() => {
+  let assistant;
+  t.after(async () => {
     ac.abort();
-    store.close();
+    await assistant?.close();
+    try { store.close(); } catch { /* 已关闭 */ }
     removeTempDir(home);
     removeTempDir(repoDir);
   });
@@ -2550,7 +2586,7 @@ test('T01：助手待办 autoStart=false 重启后手动启动恢复助手语义
   execFileSync('git', ['-C', repoDir, '-c', 'user.name=T', '-c', 'user.email=t@t.local', 'commit', '-qm', 'init']);
 
   const ws = store.createWorkspace({ name: 'T01Repo', kind: 'coding', rootPath: repoDir });
-  let assistant = new PersonalAssistantService({ store, signal: ac.signal });
+  assistant = new PersonalAssistantService({ store, signal: ac.signal });
   const homeTopic = assistant.ensureHomeTopic();
   assistant.updateProfile({ authorizedWorkspaceIds: [ws.id], permissionCap: 'standard' });
 
@@ -2566,7 +2602,7 @@ test('T01：助手待办 autoStart=false 重启后手动启动恢复助手语义
   assert.equal(created.outboxId, undefined);
 
   // 模拟进程重启：重新打开 SQLite 并重建服务实例。
-  assistant.dispose();
+  await assistant.close();
   store.close();
   store = new Store(home);
   const started = [];
@@ -4087,4 +4123,74 @@ test('G08 & G09：失败通知不夹带无 turnId 的导入历史回答；无话
     await new Promise(resolve => setImmediate(resolve));
   }
   assert.equal(pc.runBaselineSeqs.size, 0, '无发起话题任务完成后 runBaselineSeqs 不得泄漏');
+});
+
+test('PersonalAssistantService 关停边界：close() 等待在途异步检查且中断后不撞库；dispose/abort 清零定时器', async t => {
+  const home = makeTempDir();
+  const wsRoot = makeTempDir();
+  t.after(() => {
+    removeTempDir(home);
+    removeTempDir(wsRoot);
+  });
+
+  // 1. 在途 tickWatches 挂起期间调用 close()：等待探针放行后干净退出，不记账/不通知/不撞库。
+  const store1 = new Store(home);
+  const ws1 = store1.createWorkspace({ name: 'ShutdownRepo', kind: 'coding', rootPath: wsRoot });
+  let probeStartedResolve;
+  let releaseProbe;
+  const probeStarted = new Promise(resolve => { probeStartedResolve = resolve; });
+  const probeGate = new Promise(resolve => { releaseProbe = resolve; });
+  const svc1 = new PersonalAssistantService({
+    store: store1,
+    probeRunner: async () => {
+      probeStartedResolve();
+      await probeGate;
+      return { status: 'anomaly', matched: true, anomaly: true, summary: '关停后不得写入' };
+    },
+  });
+  const topic1 = svc1.ensureHomeTopic();
+  svc1.updateProfile({ authorizedWorkspaceIds: [ws1.id], proactiveEnabled: true, proactiveDailyCap: 10 });
+  const { watch } = svc1.createWatch({
+    kind: 'watch', title: '关停在途守望', prompt: 'check',
+    workspaceId: ws1.id, originTopicId: topic1.sessionId,
+    rule: { scheduleType: 'interval', everyMinutes: 10 },
+    stopPolicy: 'once_on_trigger', notifyPolicy: 'on_anomaly', idempotencyKey: 'shutdown-inflight-1',
+  });
+  store1.run('UPDATE assistant_watches SET next_due_at=? WHERE id=?', new Date(Date.now() - 1000).toISOString(), watch.id);
+
+  const tickPromise = svc1.tickWatches();
+  await probeStarted;
+  let closeResolved = false;
+  const closePromise = svc1.close().then(() => { closeResolved = true; });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(closeResolved, false, 'close() 必须等待在途 tickWatches() 完全结束');
+
+  releaseProbe();
+  await Promise.all([tickPromise, closePromise]);
+  assert.equal(closeResolved, true);
+  assert.equal(store1.get('SELECT count(*) AS c FROM assistant_usage_turns').c, 0, '关停后中断的检查不得再写 usage');
+  assert.equal(store1.get("SELECT count(*) AS c FROM execution_outbox WHERE delivery_kind='notification'").c, 0, '关停后不得再发通知');
+  store1.close();
+
+  // 2. 分别通过 dispose() 与 AbortController.abort() 关停已排期的 50ms 定时器，立即 close store 后不得触发撞库回调。
+  for (const mode of ['dispose', 'abort']) {
+    const subHome = makeTempDir();
+    t.after(() => removeTempDir(subHome));
+    const store2 = new Store(subHome);
+    const ac = new AbortController();
+    const svc2 = new PersonalAssistantService({ store: store2, signal: ac.signal });
+    const topic2 = svc2.ensureHomeTopic();
+    svc2.updateProfile({ proactiveEnabled: true, proactiveDailyCap: 10 });
+    const w2 = svc2.createWatch({
+      kind: 'periodic', title: `timer-${mode}`, prompt: 'check',
+      originTopicId: topic2.sessionId, rule: { scheduleType: 'interval', everyMinutes: 10 },
+      notifyPolicy: 'always', idempotencyKey: `shutdown-timer-${mode}`,
+    }).watch;
+    store2.run('UPDATE assistant_watches SET next_due_at=? WHERE id=?', new Date(Date.now() - 1000).toISOString(), w2.id);
+    svc2.reschedule();
+    if (mode === 'dispose') svc2.dispose();
+    else ac.abort();
+    store2.close();
+    await new Promise(resolve => setTimeout(resolve, 120));
+  }
 });

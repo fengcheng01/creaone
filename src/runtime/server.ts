@@ -1881,6 +1881,7 @@ export async function startRuntime({
         try {
           dag?.close();
           await Promise.allSettled([
+            personalAssistant?.close(),
             idea.close(),
             magpie.close(),
             pipeline.close().then(() => agent.close()),
