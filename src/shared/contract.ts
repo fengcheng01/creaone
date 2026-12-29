@@ -2822,7 +2822,7 @@ export type TaskBudgetControlMode = 'enforced_pre_request' | 'advisory_stream';
 export type TaskBudgetStatus = 'ok' | 'warning' | 'paused';
 export type TaskBudgetDimension = 'requests' | 'total_input_tokens' | 'uncached_input_tokens' | 'cost_usd';
 export type UsageCompleteness = 'complete' | 'partial' | 'unknown';
-export type TaskCostStatus = 'exact' | 'partial' | 'unknown';
+export type TaskCostStatus = 'exact' | 'estimated' | 'partial' | 'unknown';
 
 export type CacheInvalidationReason =
   | 'none'
@@ -3028,7 +3028,7 @@ export interface TaskUsage extends Turn, UsageTotals {
   usageCompleteness?: UsageCompleteness;
   /** 已知费用（USD）；单价未知时为 null，绝不伪造 0。 */
   knownCostUsd?: number | null;
-  /** 费用状态：exact / partial / unknown。 */
+  /** 费用状态：exact（已确认费率）/ estimated（参考单价估算）/ partial（部分可估算）/ unknown（未知）。 */
   costStatus?: TaskCostStatus;
   /** 预算状态快照（含上限、剩余、预警/暂停原因、控制模式）。 */
   budget?: TaskBudgetSnapshot;

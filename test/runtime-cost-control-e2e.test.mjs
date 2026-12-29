@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { ContextDeliveryTracker } from '../src/runtime/context-delivery.ts';
+import { turnPrompt } from '../src/runtime/harnesses/types.ts';
 import { OrchestratorEngine } from '../src/runtime/orchestrator.ts';
 import { startLocalModelRelay } from '../src/runtime/local-model-relay.ts';
 import { PromptCacheDiagnosticsStore } from '../src/runtime/prompt-cache-diagnostics.ts';
@@ -1415,4 +1416,296 @@ test('第五轮P1-4回归：伪造同会话前缀但不存在的 logicalTaskId �
   });
   assert.equal(allowed.status, 200, allowed.text);
   await waitUntil(() => adapterCalls === 2);
+});
+
+test('第六轮P1回归：真实编排HTTP入口下返工Worker原生会话续接失败，补齐原始需求/附件/角色要求并重建投递记录', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-r6-worker-fallback-'));
+  const repo = join(home, 'repo');
+  const data = join(home, 'data');
+  mkdirSync(repo, { recursive: true });
+  execFileSync('git', ['-C', repo, 'init', '-q']);
+
+  const reqMarker = 'ORIGINAL_USER_REQ_R6';
+  const attachmentName = 'spec-r6.md';
+  const attachmentMarker = 'ATTACHMENT_EXCERPT_R6';
+  const planMarker = 'PLAN_GUIDANCE_R6';
+  const reviewIssueMarker = 'REVIEW_ISSUE_R6_FIX_VALIDATION';
+  const attachmentBody = `# 规格附件\n关键约束：${attachmentMarker}，必须校验空输入。\n`;
+
+  let workerAttempt = 0;
+  let reviewAttempt = 0;
+  const workerCalls = [];
+
+  const capabilities = {
+    canBeMaster: true,
+    canBeWorker: true,
+    canInjectMcp: false,
+    supportsModelOverride: true,
+    supportsReasoning: false,
+    supportsResume: true,
+    supportsSteering: false,
+    supportsSharedModel: false,
+  };
+  const makeAdapter = (id, name, onRun) => ({
+    id,
+    name,
+    kind: 'acp',
+    resumeFallbackHandoff: true,
+    capabilities,
+    async probe() {
+      return {
+        id, name, available: true, authenticated: true, nativeAuthenticated: true,
+        defaultModel: 'mock-model',
+        models: [{ id: 'mock-model', name: 'Mock Model', isDefault: true }],
+        capabilities,
+      };
+    },
+    resolveExecutable() { return process.execPath; },
+    async run(request, callbacks) { return onRun(request, callbacks); },
+  });
+
+  const plannerAdapter = makeAdapter('test-ag-plan', 'Mock Planner', async (_request, callbacks) => {
+    callbacks.bind('ag-plan-1');
+    callbacks.delivered?.();
+    callbacks.emit('text_delta', {
+      delta: `# 规格书\n${planMarker}：请实现并验证 demo.txt 导出逻辑。\n\n# 任务拆解\n统一实现写入 demo.txt。`,
+    });
+  });
+
+  // 模拟 Antigravity/ACP 引擎：第 1 轮绑定 ag-worker-1；第 2 轮返工尝试续接 ag-worker-1 时失效，
+  // 触发 callbacks.resumeFallback() 并绑定新线程 ag-worker-2，再以 resumeFallbackPrefix 构建最终提示词。
+  const unifiedAdapter = makeAdapter('test-ag-unified', 'Mock Antigravity', async (request, callbacks) => {
+    workerAttempt += 1;
+    const incomingExtId = request.externalSessionId ?? '';
+    const initialFallbackPrefix = request.resumeFallbackPrefix ?? '';
+    let effectivePrompt = turnPrompt(request);
+    let fallbackTriggered = false;
+    let boundId = incomingExtId || 'ag-worker-1';
+
+    if (workerAttempt === 2) {
+      // 模拟原生会话 ag-worker-1 已失效，新建 ag-worker-2
+      fallbackTriggered = true;
+      boundId = 'ag-worker-2';
+      callbacks.resumeFallback?.();
+      const handoffPrefix = request.resumeFallbackPrefix ?? request.handoffPrefix;
+      effectivePrompt = turnPrompt({ ...request, handoffPrefix });
+    }
+
+    callbacks.bind(boundId);
+    callbacks.delivered?.();
+    workerCalls.push({
+      attempt: workerAttempt,
+      incomingExtId,
+      boundId,
+      fallbackTriggered,
+      initialFallbackPrefix,
+      effectivePrompt,
+      taskPromptRaw: request.input.content,
+    });
+    writeFileSync(join(request.cwd, 'demo.txt'), workerAttempt === 1 ? 'v1\n' : 'v2-fixed\n');
+    callbacks.emit('text_delta', { delta: workerAttempt === 1 ? '初次实现完成' : '返工修复完成' });
+    return { externalSessionId: boundId };
+  });
+
+  const reviewerAdapter = makeAdapter('test-ag-review', 'Mock Reviewer', async (_request, callbacks) => {
+    reviewAttempt += 1;
+    callbacks.bind(`ag-review-${reviewAttempt}`);
+    callbacks.delivered?.();
+    const payload = reviewAttempt === 1
+      ? {
+          passed: false,
+          summary: '初次实现缺少校验',
+          issues: [{
+            id: 'r6-fix',
+            owner: 'backend',
+            severity: 'major',
+            file: 'demo.txt',
+            summary: reviewIssueMarker,
+          }],
+        }
+      : {
+          passed: true,
+          summary: '返工验证通过',
+          issues: [],
+        };
+    callbacks.emit('text_delta', { delta: '审测结论\n```json\n' + JSON.stringify(payload) + '\n```' });
+  });
+
+  let runtime;
+  t.after(async () => {
+    if (runtime) await runtime.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  runtime = await startRuntime({
+    home: data,
+    host: createKeychain(),
+    externalHarnesses: [plannerAdapter, unifiedAdapter, reviewerAdapter],
+  });
+
+  for (const id of ['test-ag-plan', 'test-ag-unified', 'test-ag-review']) {
+    const cfg = await apiJson(runtime, `/harnesses/${id}/config`, {
+      method: 'PATCH',
+      body: JSON.stringify({ executablePath: process.execPath }),
+    });
+    assert.equal(cfg.status, 200, cfg.text);
+  }
+  const prof = await apiJson(runtime, '/orchestration/profile', {
+    method: 'PATCH',
+    body: JSON.stringify({
+      presetId: 'unified-implementation',
+      implementationMode: 'unified',
+      requirePlanApproval: false,
+      useWorktreeForParallel: false,
+      maxReviewRounds: 2,
+      roles: {
+        planner: { harnessId: 'test-ag-plan', modelId: 'mock-model', modelSource: 'native' },
+        frontend: { harnessId: 'test-ag-unified', modelId: 'mock-model', modelSource: 'native' },
+        reviewer: { harnessId: 'test-ag-review', modelId: 'mock-model', modelSource: 'native' },
+      },
+    }),
+  });
+  assert.equal(prof.status, 200, prof.text);
+
+  const ws = (await apiJson(runtime, '/workspaces', {
+    method: 'POST',
+    body: JSON.stringify({ name: '第六轮编排回归', kind: 'coding', rootPath: repo }),
+  })).json;
+  const session = (await apiJson(runtime, '/sessions', {
+    method: 'POST',
+    body: JSON.stringify({ workspaceId: ws.id }),
+  })).json;
+  assert.equal((await apiJson(runtime, `/sessions/${session.id}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ permissionMode: 'full' }),
+  })).status, 200);
+
+  const uploaded = await apiJson(runtime, `/sessions/${session.id}/attachments`, {
+    method: 'POST',
+    body: JSON.stringify({
+      fileName: attachmentName,
+      mime: 'text/markdown',
+      size: Buffer.byteLength(attachmentBody),
+      base64Data: Buffer.from(attachmentBody).toString('base64'),
+    }),
+  });
+  assert.equal(uploaded.status, 200, uploaded.text);
+
+  const launched = await apiJson(runtime, `/sessions/${session.id}/workflows`, {
+    method: 'POST',
+    body: JSON.stringify({
+      prompt: `请按规范实现功能（${reqMarker}）`,
+      mode: 'full',
+      attachments: [{ kind: 'file', id: uploaded.json.id }],
+    }),
+  });
+  assert.equal(launched.status, 200, launched.text);
+  const runId = launched.json.id;
+
+  let finalRun;
+  await waitUntil(async () => {
+    const res = await apiJson(runtime, `/sessions/${session.id}/workflows`);
+    const found = res.json.find(item => item.id === runId);
+    if (found && ['completed', 'failed', 'cancelled', 'halted'].includes(found.status)) {
+      finalRun = found;
+      return true;
+    }
+    return false;
+  }, 30_000, 30);
+
+  assert.equal(finalRun?.status, 'completed', finalRun?.errorMessage || JSON.stringify(finalRun));
+  assert.equal(workerCalls.length, 2, '应执行初次实现与返工 2 次 Worker 调用');
+
+  // 第 1 轮实现正常收到原始需求、规划上下文和附件
+  assert.equal(workerCalls[0].incomingExtId, '');
+  assert.ok(workerCalls[0].effectivePrompt.includes(reqMarker));
+  assert.ok(workerCalls[0].effectivePrompt.includes(planMarker));
+  assert.ok(workerCalls[0].effectivePrompt.includes(attachmentName));
+  assert.ok(workerCalls[0].effectivePrompt.includes(attachmentMarker));
+
+  // 第 2 轮返工尝试续接旧会话，同时预置了完整 resumeFallbackPrefix
+  assert.equal(workerCalls[1].incomingExtId, 'ag-worker-1');
+  assert.equal(workerCalls[1].fallbackTriggered, true);
+  assert.ok(workerCalls[1].initialFallbackPrefix.length > 0, '返工复用旧会话时必须携带完整 resumeFallbackPrefix');
+  // 增量发送的 taskPrompt 原文确实省略了未变化需求，但回退后的最终 effectivePrompt 必须完整补齐！
+  assert.equal(workerCalls[1].taskPromptRaw.includes(reqMarker), false, '确认进入增量省略分支以真正复现回退场景');
+  assert.ok(workerCalls[1].effectivePrompt.includes(reqMarker), '回退新线程必须收到原始用户需求');
+  assert.ok(workerCalls[1].effectivePrompt.includes(planMarker), '回退新线程必须收到完整角色要求与规划上下文');
+  assert.ok(workerCalls[1].effectivePrompt.includes(attachmentName), '回退新线程必须收到附件清单');
+  assert.ok(workerCalls[1].effectivePrompt.includes(attachmentMarker), '回退新线程必须收到附件摘录');
+  assert.ok(workerCalls[1].effectivePrompt.includes(reviewIssueMarker), '回退新线程必须收到本轮审测返工意见');
+
+  // 核查持久化绑定与投递指纹均已切换至新线程 ag-worker-2，且无 ag-worker-1 残留
+  const verifyStore = new Store(data);
+  try {
+    const binding = verifyStore.loadWorkerSessionBinding(runId, 'unified');
+    assert.equal(binding?.externalSessionId, 'ag-worker-2', 'Worker 会话绑定应更新为新线程 ag-worker-2');
+    const delivery = verifyStore.loadContextDeliveryRecord(`worker:${runId}:unified`);
+    assert.equal(delivery?.externalSessionId, 'ag-worker-2', '投递指纹应重建并绑定到新线程 ag-worker-2');
+    assert.ok(delivery?.blocks.requirement && delivery?.blocks.plan_context && delivery?.blocks.attachments);
+  } finally {
+    verifyStore.close();
+  }
+
+  // 核查诊断事件记录了 worker_resume_failed
+  const diag = await apiJson(runtime, `/task-budgets/${encodeURIComponent(`workflow:${runId}`)}/diagnostics`);
+  assert.equal(diag.status, 200, diag.text);
+  assert.ok(
+    diag.json.continuityEvents.some(item => item.action === 'fallback_handoff' && item.reason === 'worker_resume_failed'),
+    '诊断报告应记录 worker_resume_failed 回退交接事件',
+  );
+});
+
+test('第六轮P2回归：参考单价算出的费用诚实标注为 costStatus=estimated；仅外部已确认费率标记为 exact', () => {
+  // 1) 默认内置参考单价：claude-sonnet-4-5，100,000 输入 + 50 输出 = $0.30075
+  const refLedger = new TaskBudgetLedger();
+  refLedger.ensureTask(
+    { logicalTaskId: 'r6-p2-ref', kind: 'chat_standard', modelId: 'claude-sonnet-4-5' },
+    { maxGenerationRequests: 10, maxTotalInputTokens: 1_000_000, maxUncachedInputTokens: 1_000_000 },
+  );
+  const rRef = refLedger.reserveRequest(
+    { logicalTaskId: 'r6-p2-ref', modelId: 'claude-sonnet-4-5', phase: 'main' },
+    { requestId: 'ref-1', estimatedInputTokens: 100_000, maxOutputTokens: 100 },
+  );
+  rRef.settle({
+    requestId: 'ref-1',
+    source: 'relay',
+    inputTokens: 100_000,
+    uncachedInputTokens: 100_000,
+    outputTokens: 50,
+    cacheReported: true,
+    outcome: 'complete',
+  });
+  const refSnap = refLedger.snapshot('r6-p2-ref');
+  assert.equal(refSnap.used.knownCostUsd, 0.30075);
+  assert.equal(refSnap.used.costStatus, 'estimated', '内置参考单价算出的费用必须标为 estimated，而非 exact');
+  assert.equal(refLedger.breakdowns('r6-p2-ref')[0].costStatus, 'estimated');
+
+  // 2) 注入外部已确认定价解析器（pricingResolver）且精确计数/输出上界：允许标记为 exact
+  const exactLedger = new TaskBudgetLedger({
+    pricingResolver: modelId => modelId === 'verified-model'
+      ? { inputPerMillionUsd: 3, cacheReadPerMillionUsd: 0.3, cacheCreationPerMillionUsd: 3.75, outputPerMillionUsd: 15 }
+      : undefined,
+  });
+  exactLedger.ensureTask(
+    { logicalTaskId: 'r6-p2-exact', kind: 'chat_standard', modelId: 'verified-model' },
+    { maxGenerationRequests: 10, maxTotalInputTokens: 1_000_000, maxUncachedInputTokens: 1_000_000 },
+  );
+  const rExact = exactLedger.reserveRequest(
+    { logicalTaskId: 'r6-p2-exact', modelId: 'verified-model', phase: 'main' },
+    { requestId: 'exact-1', estimatedInputTokens: 100_000, maxOutputTokens: 100, inputTokenExact: true, pricingVerified: true },
+  );
+  rExact.settle({
+    requestId: 'exact-1',
+    source: 'relay',
+    inputTokens: 100_000,
+    uncachedInputTokens: 100_000,
+    outputTokens: 50,
+    cacheReported: true,
+    outcome: 'complete',
+  });
+  const exactSnap = exactLedger.snapshot('r6-p2-exact');
+  assert.equal(exactSnap.used.knownCostUsd, 0.30075);
+  assert.equal(exactSnap.used.costStatus, 'exact', '仅外部已确认费率应标记为 exact');
+  assert.equal(exactLedger.breakdowns('r6-p2-exact')[0].costStatus, 'exact');
 });

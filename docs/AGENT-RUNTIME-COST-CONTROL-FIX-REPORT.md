@@ -245,7 +245,32 @@
 
 ---
 
-## 八、未验证事项与后续建议
+## 八、第六轮复审剩余 P1（返工 Worker 回退）与 P2（费用估算标注）修复
+
+独立复审确认提交 `8de6be6` 上轮 4 组原复现场景全部通过后，指出剩余 1 个 P1（编排返工 Worker 原生会话续接失败丢上下文）和 1 个 P2（参考单价费用仍标 `costStatus=exact` 并显示「已知费用」）。现已全部修复并通过验证：
+
+1. **P1 编排返工 Worker 原生会话续接失败（`resumeFallback`）完整补齐需求、附件、角色要求与投递记录重建**：
+   - 根因：`src/runtime/orchestrator.ts` 未向 `Work`/`dispatchTask` 透传 `resumeFallbackPrefix` 与 `onResumeFallback`，也未绑定 `callbacks.resumeFallback`；当 `src/runtime/workflow-pipeline.ts` 已在增量返工提示中省略未变化的需求/附件时，原生会话失效新建线程的 Worker 无法拿到原始用户需求与附件。
+   - 修复：
+     - `src/storage/db.ts`：新增 `deleteWorkerSessionBinding(runId, role)` 按角色精准清除失效绑定。
+     - `src/runtime/orchestrator.ts`：`Work` 与 `dispatchTask(..., authorization)` 新增 `resumeFallbackPrefix`、`onResumeFallback`；构造 `request` 后绑定 `callbacks.resumeFallback`，触发时清空旧 `externalSessionId`、将 `request.handoffPrefix` 更新为完整 `resumeFallbackPrefix` 并调用 `work.onResumeFallback?.()`（同时兼容 ACP/Codex/Pi 与直接调用 `turnPrompt(request)` 的引擎）。
+     - `src/runtime/workflow-pipeline.ts`：返工尝试复用旧原生会话时预先构造含原始用户需求、完整角色要求与规划上下文、附件清单及摘录的 `workerResumeFallbackPrefix`；触发 `onResumeFallback` 时清空旧 `boundWorkerSessionId`、删除旧绑定记录、作废并重建全量 `workerDeliveryPlan`、写入 `fallback_handoff` / `worker_resume_failed` 诊断事件；完成阶段若未拿到新线程 ID 则绝不提交旧会话指纹。
+2. **P2 参考单价费用诚实标记为 `costStatus='estimated'`，前端明确显示「估算费用」**：
+   - `src/shared/contract.ts`：`TaskCostStatus` 扩展为 `'exact' | 'estimated' | 'partial' | 'unknown'`。
+   - `src/runtime/task-budget.ts`：新增 `resolvePricingInfo(modelId)` 区分外部已确认费率（`verified=true`）与内置参考目录单价（`verified=false`），并在预留/结算/对账补差全链路记录 `unverifiedPricingSeen`；`costStatusOf` 与阶段明细 `item.costStatus` 在参考单价下统一返回 `'estimated'`（如 `$0.30075`），仅在注入外部已确认 `pricingResolver` 且无未验证单价时才返回 `'exact'`。
+   - `renderer/src/components/UsageBadge.tsx`：新增 `formatCostLabel`，参考单价/部分估算/未知统一显示「估算费用」，`estimated` 金额显示为 `约 $0.301（参考单价）`，`partial` 显示为 `约 $0.123（部分估算）`，仅 `exact` 显示「已确认费用」。同步更新弹窗控制模式括号说明。
+
+### 第六轮验证结果
+- `test/runtime-cost-control-e2e.test.mjs`：**15/15 通过（含新增第六轮 P1 真实编排 HTTP 入口回归与第六轮 P2 费用状态回归）**
+- 7 组专项及端到端测试（`special-e2e-suite`）：**39/39 通过（0 失败，0 跳过）**
+- 编排与路由交接回归（`session-router` + `handoff*` + `workflow-pipeline-recovery` + `workflow-pipeline-core` + `orchestrator` + `unified-workflow`）：**165/165 通过（0 失败）**
+- `npm run typecheck`：**通过（0 错误）**
+- `npm run lint`：**通过（0 错误）**
+- `npm run test:renderer`（含新增 `renderer/test/usage-badge-cost.test.mjs`）：**671/671 通过**
+
+---
+
+## 九、未验证事项与后续建议
 
 1. **Windows 真实 CLI / 运行时验收**：本次全部测试在 macOS（Node `v24.14.0` + 缓存的 Claude Code `2.1.337`）完成，Windows 下的实际 Claude Code / Codex CLI、路径分隔符与进程信号行为需在 Windows CI 或 Windows 实机进一步验收。
 2. **真实付费模型小额验证**：按规范要求，本次未冒用任何付费订阅执行测试；真实上游厂商（DeepSeek / MiMo / Anthropic / OpenAI）的线上缓存命中率与计费账单核对，需在用户确认小额预算后另行执行。

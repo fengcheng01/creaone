@@ -146,6 +146,10 @@ type Work = {
   externalSessionId?: string;
   persistNativeSession?: boolean;
   onExternalSessionBound?: (externalSessionId: string) => void;
+  /** 当外部原生会话续接失败新建 Worker 线程时补齐的完整任务背景（需求、角色要求、附件）。 */
+  resumeFallbackPrefix?: string;
+  /** 原生会话续接失败回退新线程时通知上游清理旧绑定与重建全量投递计划。 */
+  onResumeFallback?: () => void;
 };
 
 class TaskPersistenceError extends Error {
@@ -401,6 +405,8 @@ export class OrchestratorEngine {
     externalSessionId?: string;
     persistNativeSession?: boolean;
     onExternalSessionBound?: (externalSessionId: string) => void;
+    resumeFallbackPrefix?: string;
+    onResumeFallback?: () => void;
   }) {
     this.assertMaster(ctx);
     if (ctx.collaborationMode === 'single') throw singleModeDenied();
@@ -559,6 +565,8 @@ export class OrchestratorEngine {
       ...(authorization?.externalSessionId ? { externalSessionId: authorization.externalSessionId } : {}),
       ...(authorization?.persistNativeSession ? { persistNativeSession: true } : {}),
       ...(authorization?.onExternalSessionBound ? { onExternalSessionBound: authorization.onExternalSessionBound } : {}),
+      ...(authorization?.resumeFallbackPrefix ? { resumeFallbackPrefix: authorization.resumeFallbackPrefix } : {}),
+      ...(authorization?.onResumeFallback ? { onResumeFallback: authorization.onResumeFallback } : {}),
       ...(autonomous && { autonomous: { snapshot: autonomous, slotHeld: false } }),
     };
     // 父级执行尝试的取消信号就是全部 Worker 的停止信号。断开时等待 Worker 自己的
@@ -1169,6 +1177,7 @@ export class OrchestratorEngine {
         budgetContext: workerBudgetContext,
         budgetControlMode: workerBudgetContext.controlMode,
         ...(work.externalSessionId ? { externalSessionId: work.externalSessionId } : {}),
+        ...(work.resumeFallbackPrefix ? { resumeFallbackPrefix: work.resumeFallbackPrefix } : {}),
         ...(work.persistNativeSession ? { persistNativeSession: true } : {}),
         worker: { taskId: id, role, mode, worktreeRoot: isolated ? isolated.worktreePath : undefined, repoRoot: work.repo ?? undefined,
           hasWorkspace: Boolean(this.store.workspace(work.session.workspaceId).rootPath), approvalTimeoutMs: workerApprovalTimeoutMs,
@@ -1188,6 +1197,15 @@ export class OrchestratorEngine {
             this.store, work.session.workspaceId, undefined, this.options.writer,
           ),
         ].filter(Boolean).join('\n\n'),
+      };
+      // 原生 Worker 会话续接失败回退新建线程时，立即作废旧 externalSessionId 并补齐完整任务背景，
+      // 确保无论是读取 resumeFallbackPrefix 的 ACP/Codex/Pi 还是直接调用 turnPrompt(request) 的引擎都能拿到完整上下文。
+      callbacks.resumeFallback = () => {
+        request.externalSessionId = undefined;
+        if (work.resumeFallbackPrefix) {
+          request.handoffPrefix = work.resumeFallbackPrefix;
+        }
+        work.onResumeFallback?.();
       };
       const run = async () => {
         let modelLease: SharedModelLease | undefined;

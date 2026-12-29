@@ -705,10 +705,14 @@ export class TaskBudgetLedger {
       return { knownCostUsd: null, costStatus: 'unknown' };
     }
     const rounded = Math.round(record.knownCostSumUsd * 1_000_000) / 1_000_000;
-    return {
-      knownCostUsd: rounded,
-      costStatus: record.unknownCostRequests > 0 ? 'partial' : 'exact',
-    };
+    if (record.unknownCostRequests > 0) {
+      return { knownCostUsd: rounded, costStatus: 'partial' };
+    }
+    // 使用内置参考单价目录（非实际连接已确认费率）时必须诚实标记为 estimated，避免误作精确账单。
+    if (record.unverifiedPricingSeen || !this.pricingResolver) {
+      return { knownCostUsd: rounded, costStatus: 'estimated' };
+    }
+    return { knownCostUsd: rounded, costStatus: 'exact' };
   }
 
   private usageCompletenessOf(record: PersistedTaskBudgetRecord): UsageCompleteness {
@@ -733,8 +737,21 @@ export class TaskBudgetLedger {
     return estimatedInputTokens;
   }
 
+  /**
+   * 解析模型单价并区分来源是否经过实际供应商连接确认：
+   * - 外部注入的 pricingResolver 视为已确认费率（verified=true）；
+   * - 内置目录 resolveKnownModelPricing 仅作参考估算单价（verified=false）。
+   */
+  private resolvePricingInfo(modelId?: string): { pricing: ModelPricing; verified: boolean } | undefined {
+    const verifiedPricing = this.pricingResolver?.(modelId);
+    if (verifiedPricing) return { pricing: verifiedPricing, verified: true };
+    const refPricing = resolveKnownModelPricing(modelId);
+    if (refPricing) return { pricing: refPricing, verified: false };
+    return undefined;
+  }
+
   private resolvePricing(modelId?: string): ModelPricing | undefined {
-    return this.pricingResolver?.(modelId) ?? resolveKnownModelPricing(modelId);
+    return this.resolvePricingInfo(modelId)?.pricing;
   }
 
   /** 构建对外只读的预算状态快照。 */
@@ -995,7 +1012,11 @@ export class TaskBudgetLedger {
     if (explicitMaxOut === undefined && explicitEstOut === undefined) {
       record.estimatedOutputBoundSeen = true;
     }
-    const pricing = this.resolvePricing(ctx.modelId);
+    const pricingInfo = this.resolvePricingInfo(ctx.modelId);
+    const pricing = pricingInfo?.pricing;
+    if (pricingInfo && !pricingInfo.verified) {
+      record.unverifiedPricingSeen = true;
+    }
     const estCostUsd = pricing
       ? computeConservativeReserveCostUsd(pricing, {
           estimatedInputTokens: estInput,
@@ -1145,7 +1166,9 @@ export class TaskBudgetLedger {
         reservation.settled = true;
         this.reservations.delete(reservationId);
         this.removePersistedReservation(record, reservationId);
-        this.commitSettledRequest(record, reservation, usage, this.resolvePricing(ctx.modelId));
+        const settlePricing = this.resolvePricingInfo(ctx.modelId);
+        if (settlePricing && !settlePricing.verified) record.unverifiedPricingSeen = true;
+        this.commitSettledRequest(record, reservation, usage, settlePricing?.pricing, false, Boolean(settlePricing?.verified));
       },
       cancel: () => {
         if (reservation.settled) return;
@@ -1284,7 +1307,9 @@ export class TaskBudgetLedger {
     item.cacheReadTokens += deltaRead;
     item.cacheCreationTokens += deltaCreation;
     item.outputTokens += deltaOut;
-    const deltaCost = computeKnownRequestCostUsd(this.resolvePricing(ctx.modelId), {
+    const deltaPricing = this.resolvePricingInfo(ctx.modelId);
+    if (deltaPricing && !deltaPricing.verified) record.unverifiedPricingSeen = true;
+    const deltaCost = computeKnownRequestCostUsd(deltaPricing?.pricing, {
       inputTokens: deltaIn,
       uncachedInputTokens: deltaUncached,
       cacheReadInputTokens: deltaRead,
@@ -1294,6 +1319,10 @@ export class TaskBudgetLedger {
     if (deltaCost > 0) {
       record.knownCostSumUsd += deltaCost;
       item.knownCostUsd = Math.round(((item.knownCostUsd ?? 0) + deltaCost) * 1_000_000) / 1_000_000;
+      const deltaCostStatus: TaskCostStatus = deltaPricing?.verified && !record.unverifiedPricingSeen ? 'exact' : 'estimated';
+      if (item.costStatus === 'unknown' || (item.costStatus === 'exact' && deltaCostStatus === 'estimated')) {
+        item.costStatus = deltaCostStatus;
+      }
     }
     recon.appliedDeltaIn = deltaIn;
     recon.appliedDeltaUncached = deltaUncached;
@@ -1311,6 +1340,7 @@ export class TaskBudgetLedger {
     usage: RequestUsageInput,
     pricing: ModelPricing | undefined,
     isSynthetic = false,
+    pricingVerified = false,
   ) {
     const requestId = usage.requestId ?? reservation.requestId ?? reservation.reservationId;
     record.settledRequests ??= {};
@@ -1453,7 +1483,10 @@ export class TaskBudgetLedger {
       item.outputTokens += deltaOutput;
       if (deltaCost > 0) {
         item.knownCostUsd = Math.round(((item.knownCostUsd ?? 0) + deltaCost) * 1_000_000) / 1_000_000;
-        item.costStatus = item.costStatus === 'unknown' ? 'exact' : item.costStatus;
+        const settledCostStatus: TaskCostStatus = pricingVerified && !record.unverifiedPricingSeen ? 'exact' : 'estimated';
+        if (item.costStatus === 'unknown' || (item.costStatus === 'exact' && settledCostStatus === 'estimated')) {
+          item.costStatus = settledCostStatus;
+        }
       }
       if (existing.cacheReported && item.inputTokens > 0) {
         item.cacheHitRate = Math.min(100, Math.round((item.cacheReadTokens / item.inputTokens) * 1000) / 10);
@@ -1535,7 +1568,10 @@ export class TaskBudgetLedger {
       if (output !== undefined) item.outputTokens += output;
       if (cost !== undefined) {
         item.knownCostUsd = Math.round(((item.knownCostUsd ?? 0) + cost) * 1_000_000) / 1_000_000;
-        item.costStatus = item.costStatus === 'unknown' ? 'exact' : item.costStatus;
+        const settledCostStatus: TaskCostStatus = pricingVerified && !record.unverifiedPricingSeen ? 'exact' : 'estimated';
+        if (item.costStatus === 'unknown' || (item.costStatus === 'exact' && settledCostStatus === 'estimated')) {
+          item.costStatus = settledCostStatus;
+        }
       } else if (item.knownCostUsd !== null) {
         item.costStatus = 'partial';
       }
@@ -1710,6 +1746,8 @@ export class TaskBudgetLedger {
         updatedAt: new Date().toISOString(),
       };
       pruneMapObject(record.reconciledTurns, MAX_RECONCILED_TURNS);
+      const synPricing = this.resolvePricingInfo(observedCtx.modelId);
+      if (synPricing && !synPricing.verified) record.unverifiedPricingSeen = true;
       this.commitSettledRequest(
         record,
         synReservation,
@@ -1725,8 +1763,9 @@ export class TaskBudgetLedger {
           cacheReported,
           cacheCreationReported,
         },
-        this.resolvePricing(observedCtx.modelId),
+        synPricing?.pricing,
         true,
+        Boolean(synPricing?.verified),
       );
       deltaApplied = !prevRecon?.countedSyntheticRequest;
     } else {
@@ -1810,7 +1849,9 @@ export class TaskBudgetLedger {
       settled: true,
       at: new Date().toISOString(),
     };
-    this.commitSettledRequest(record, reservation, { ...usage, requestId }, this.resolvePricing(observedCtx.modelId));
+    const obsPricing = this.resolvePricingInfo(observedCtx.modelId);
+    if (obsPricing && !obsPricing.verified) record.unverifiedPricingSeen = true;
+    this.commitSettledRequest(record, reservation, { ...usage, requestId }, obsPricing?.pricing, false, Boolean(obsPricing?.verified));
     const snap = this.snapshot(record.logicalTaskId)!;
     if (snap.status === 'paused') {
       const error = new BudgetExhaustedError(

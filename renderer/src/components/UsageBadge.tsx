@@ -36,13 +36,21 @@ export function formatCacheHitRate(row: Pick<TaskUsage, "cacheHitRate" | "budget
   return `${rate.toFixed(1)}%`;
 }
 
-/** 格式化已知费用：单价未知时明确显示「未知」，绝不伪造 0。 */
+/** 根据费用状态返回准确的指标标签：仅已确认费率显示「已确认费用」，其余一律明确为「估算费用」。 */
+export function formatCostLabel(row: Pick<TaskUsage, "costStatus" | "budget">): string {
+  const status = row.budget?.used.costStatus ?? row.costStatus ?? "unknown";
+  return status === "exact" ? "已确认费用" : "估算费用";
+}
+
+/** 格式化费用金额：单价未知时明确显示「未知」，参考单价明确标注为估算，绝不冒充精确账单。 */
 export function formatKnownCost(row: Pick<TaskUsage, "knownCostUsd" | "costStatus" | "budget">): string {
   const status = row.budget?.used.costStatus ?? row.costStatus ?? "unknown";
   const usd = row.budget?.used.knownCostUsd ?? row.knownCostUsd;
   if (status === "unknown" || usd === null || usd === undefined) return "未知";
   const formatted = `$${usd.toFixed(usd < 0.01 ? 4 : 3)}`;
-  return status === "partial" ? `${formatted}（部分可计算）` : formatted;
+  if (status === "partial") return `约 ${formatted}（部分估算）`;
+  if (status === "estimated") return `约 ${formatted}（参考单价）`;
+  return formatted;
 }
 
 export function UsageBadge({ turnId, stopping: stopRequested = false }: { turnId: string; stopping?: boolean }) {
@@ -153,7 +161,7 @@ export function UsageBadge({ turnId, stopping: stopRequested = false }: { turnId
             <div>已记录 Token<strong>{total.toLocaleString()}</strong></div>
             <div>未命中输入<strong>{(budget?.used.uncachedInputTokens ?? row.uncachedInputTokens ?? 0).toLocaleString()}</strong></div>
             <div>加权缓存命中率<strong>{formatCacheHitRate(row)}</strong></div>
-            <div>已知费用<strong>{formatKnownCost(row)}</strong></div>
+            <div>{formatCostLabel(row)}<strong>{formatKnownCost(row)}</strong></div>
             <div>{stopping ? "已冻结执行耗时" : "执行耗时"}<strong>{duration(elapsed)}</strong></div>
           </div>
           {budget && (
@@ -164,7 +172,11 @@ export function UsageBadge({ turnId, stopping: stopRequested = false }: { turnId
               </div>
               <div>
                 控制模式：{budget.controlMode === "enforced_pre_request" ? "逐请求发送前硬保护" : "流式事后预警（原生直连）"}
-                {budget.hardCostGuaranteed ? "" : "（单价未知，不保证硬费用上限）"}
+                {budget.hardCostGuaranteed
+                  ? ""
+                  : budget.used.costStatus === "unknown"
+                    ? "（单价未知，不保证硬费用上限）"
+                    : "（参考估算保护，非账单级硬费用保证）"}
                 {" · "}输入剩余 {budget.remaining.totalInputTokens.toLocaleString()} tok
                 {" · "}未命中剩余 {budget.remaining.uncachedInputTokens.toLocaleString()} tok
               </div>

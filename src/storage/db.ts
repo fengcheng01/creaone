@@ -4120,6 +4120,11 @@ export class Store extends DatabaseConnection {
     );
   }
 
+  /** 清除指定编排运行中某一角色的失效 Worker 会话绑定。 */
+  deleteWorkerSessionBinding(runId: string, role: string) {
+    this.run('DELETE FROM worker_session_bindings WHERE run_id=? AND role=?', runId, role);
+  }
+
   /** 清除指定编排运行的全部 Worker 会话绑定。 */
   deleteWorkerSessionBindings(runId: string) {
     this.run('DELETE FROM worker_session_bindings WHERE run_id=?', runId);

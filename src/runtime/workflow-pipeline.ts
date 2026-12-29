@@ -2551,9 +2551,8 @@ export class WorkflowPipelineEngine {
       const deliveryScopeKey = `worker:${run.id}:${workerRole}`;
       let effectiveInstructions = roleInstructions;
       let workerDeliveryPlan: ReturnType<ContextDeliveryTracker['planDelivery']> | undefined;
-      if (isWritableWorker && this.options.contextDelivery) {
-        workerDeliveryPlan = this.options.contextDelivery.planDelivery(
-          {
+      const workerDeliveryScope = isWritableWorker && this.options.contextDelivery
+        ? {
             scopeKey: deliveryScopeKey,
             sessionId: run.sessionId,
             harnessId,
@@ -2563,19 +2562,34 @@ export class WorkflowPipelineEngine {
             permissionCap: '',
             cwd: workerCwd,
             compactionCursor: 0,
-          },
-          [
+          }
+        : undefined;
+      const workerDeliveryBlocks = isWritableWorker && this.options.contextDelivery
+        ? [
             { key: 'requirement', content: run.prompt },
             { key: 'plan_context', content: roleInstructions },
             ...(attachmentsContext.manifest || attachmentsContext.excerpts
               ? [{ key: 'attachments', content: [attachmentsContext.manifest, attachmentsContext.excerpts].filter(Boolean).join('\n\n') }]
               : []),
-          ],
-        );
+          ]
+        : [];
+      if (workerDeliveryScope && this.options.contextDelivery) {
+        workerDeliveryPlan = this.options.contextDelivery.planDelivery(workerDeliveryScope, workerDeliveryBlocks);
       }
       // 仅在明确确认复用同一个有效的原生会话且未发生失效重建时才允许跳过已投递块；
       // 新建 Worker（无 reuseExternalSessionId）必须完整接收需求、指令与附件摘要。
       const canReuseDelivered = Boolean(reuseExternalSessionId && workerDeliveryPlan && !workerDeliveryPlan.rebuilt);
+      // 返工尝试复用旧原生会话时，预备完整的回退交接前缀：一旦引擎原生会话失效新建线程，
+      // 立即补齐原始用户需求、完整角色要求/规划上下文及附件清单与摘录，绝不丢失上下文。
+      const workerResumeFallbackPrefix = canReuseDelivered
+        ? [
+            '[原实现会话续接失败，已新开 Worker 线程并自动补齐完整任务上下文]',
+            '【原始用户需求】\n' + run.prompt,
+            '【完整角色要求与规划上下文】\n' + roleInstructions,
+            ...(attachmentsContext.manifest ? ['【附件清单】\n' + attachmentsContext.manifest] : []),
+            ...(attachmentsContext.excerpts ? ['【附件摘录】\n' + attachmentsContext.excerpts] : []),
+          ].join('\n\n')
+        : undefined;
       if (canReuseDelivered && workerDeliveryPlan!.skippedKeys.includes('requirement')) {
         effectiveInstructions = [
           `[增量返工] 沿用原实现会话（未重复注入未变化的原始需求与规划文档，已跳过 ${workerDeliveryPlan!.skippedKeys.length} 块）`,
@@ -2618,6 +2632,7 @@ export class WorkflowPipelineEngine {
       });
       this.updateStage(execution, stage.id, { handoff });
       let boundWorkerSessionId = reuseExternalSessionId;
+      let workerResumeFallbackTriggered = false;
       task = this.orchestrator.dispatchTask({
         ...execution.context,
         budgetContext: {
@@ -2644,6 +2659,36 @@ export class WorkflowPipelineEngine {
         validationGrants: execution.validationGrants,
         modelBinding: binding,
         ...(reuseExternalSessionId ? { externalSessionId: reuseExternalSessionId } : {}),
+        ...(workerResumeFallbackPrefix ? { resumeFallbackPrefix: workerResumeFallbackPrefix } : {}),
+        ...(reuseExternalSessionId ? {
+          onResumeFallback: () => {
+            workerResumeFallbackTriggered = true;
+            // 原会话已失效：立即清掉旧绑定与旧投递指纹，按新会话重建全量待提交计划。
+            boundWorkerSessionId = undefined;
+            this.store.deleteWorkerSessionBinding(run.id, workerRole);
+            this.options.contextDelivery?.invalidateScope(deliveryScopeKey);
+            if (workerDeliveryScope && workerDeliveryBlocks.length && this.options.contextDelivery) {
+              workerDeliveryPlan = this.options.contextDelivery.planDelivery(
+                { ...workerDeliveryScope, externalSessionId: undefined },
+                workerDeliveryBlocks,
+              );
+            }
+            this.options.prefixDiagnostics?.recordContinuity({
+              at: now(),
+              logicalTaskId: `workflow:${run.id}`,
+              sessionId: run.sessionId,
+              role: workerRole,
+              harnessId,
+              action: 'fallback_handoff',
+              reason: 'worker_resume_failed',
+              modelSource: binding.source,
+              connectionIdentity: routeId,
+              skippedContextBlocks: 0,
+              deliveredContextBlocks: workerDeliveryBlocks.length,
+              savedContextBytes: 0,
+            });
+          },
+        } : {}),
         ...(isWritableWorker && !useWorktree ? {
           persistNativeSession: true,
           onExternalSessionBound: (extId: string) => {
@@ -2667,7 +2712,11 @@ export class WorkflowPipelineEngine {
         [task] = await this.orchestrator.waitTasks(execution.context, { taskIds: [task.id], timeoutMs: 120_000 });
       } while (task.status === 'queued' || task.status === 'running');
       if (task.status === 'completed' && workerDeliveryPlan && this.options.contextDelivery) {
-        this.options.contextDelivery.commitDelivery(workerDeliveryPlan, boundWorkerSessionId);
+        if (!workerResumeFallbackTriggered || boundWorkerSessionId) {
+          this.options.contextDelivery.commitDelivery(workerDeliveryPlan, boundWorkerSessionId);
+        } else {
+          this.options.contextDelivery.invalidateScope(deliveryScopeKey);
+        }
       }
       execution.controller.signal.throwIfAborted();
       this.assertStageCurrent(execution, stage.id);

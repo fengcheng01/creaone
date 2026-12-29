@@ -181,9 +181,9 @@ test('验收1c：外部原生 CLI 绕过 Relay 时标记 advisory_stream 并尽�
   );
   assert.equal(r3.paused, true);
   assert.ok(r3.error instanceof BudgetExhaustedError);
-  // 已上报已知单价（claude-sonnet-4-5）必须计算出真实非 null 费用
+  // 已上报已知参考单价（claude-sonnet-4-5）必须计算出真实非 null 费用，且诚实标为 estimated（非账单级 exact）
   assert.ok(r3.snapshot.used.knownCostUsd !== null && r3.snapshot.used.knownCostUsd > 0);
-  assert.equal(r3.snapshot.used.costStatus, 'exact');
+  assert.equal(r3.snapshot.used.costStatus, 'estimated');
 });
 
 test('验收2：精准区分本地上限、真实 429 + Retry-After、余额不足、认证失败与模型不匹配', async () => {
