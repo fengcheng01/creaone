@@ -60,6 +60,65 @@ function same(a: FileState, b: FileState) {
   return !a || !b ? a === b : a.mode === b.mode && a.bytes.equals(b.bytes);
 }
 
+/** 将路径归一化以便跨软链接（如 macOS /var ↔ /private/var）及 Windows 大小写准确比对。 */
+export function normalizeComparableWorktreePath(targetPath: string): string {
+  const abs = resolve(targetPath);
+  let normalized = abs;
+  try {
+    normalized = realpathSync.native(abs);
+  } catch {
+    let current = dirname(abs);
+    let suffix = relative(current, abs);
+    while (current && current !== dirname(current)) {
+      try {
+        normalized = join(realpathSync.native(current), suffix);
+        break;
+      } catch {
+        current = dirname(current);
+        suffix = relative(current, abs);
+      }
+    }
+  }
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+/** 仅依据双向指针定位工作树所属原仓库的 common git dir（不触碰其他工作树）。 */
+export function resolveWorktreeCommonDir(path: string): string | null {
+  return worktreeCommonDir(path);
+}
+
+/**
+ * M02：仅定向删除目标 worktreePath 对应的单一 .git/worktrees/<entry> 登记目录。
+ * 绝不执行全仓 `git worktree prune`，确保同仓库暂时离线/未挂载或锁定的其他工作树完好无损。
+ */
+export async function pruneSingleWorktreeAdminEntry(
+  commonDir: string,
+  targetWorktreePath: string,
+): Promise<boolean> {
+  const worktreesDir = join(commonDir, 'worktrees');
+  if (!existsSync(worktreesDir)) return false;
+  const targetComparable = normalizeComparableWorktreePath(targetWorktreePath);
+  let removed = false;
+  for (const entry of readdirSync(worktreesDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const entryDir = join(worktreesDir, entry.name);
+    const gitdirFile = join(entryDir, 'gitdir');
+    if (!existsSync(gitdirFile)) continue;
+    try {
+      const raw = readFileSync(gitdirFile, 'utf8').trimEnd();
+      if (!raw) continue;
+      const resolvedGitdir = resolve(entryDir, raw);
+      if (basename(resolvedGitdir) !== '.git') continue;
+      if (normalizeComparableWorktreePath(dirname(resolvedGitdir)) !== targetComparable) continue;
+      await rm(entryDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      removed = true;
+    } catch {
+      // 单条元数据损坏或暂不可读时跳过，不波及其他工作树。
+    }
+  }
+  return removed;
+}
+
 function worktreeCommonDir(path: string) {
   const pointer = join(path, '.git');
   try {
@@ -130,7 +189,8 @@ export class GitWorktrees {
       await git(repoRoot, ['worktree', 'add', '--detach', '--', worktreePath, targetSha]);
       return { worktreePath, worktreeBranch: '', baseTree: targetSha };
     } catch (error) {
-      await this.removeWorktree(repoRoot, worktreePath, 'creaone/wt/0').catch(() => {});
+      // M07：分离头指针工作树不拥有分支，回滚时显式传 null 严禁误删占位分支。
+      await this.removeWorktree(repoRoot, worktreePath, null).catch(() => {});
       throw error;
     }
   }
@@ -357,25 +417,83 @@ export class GitWorktrees {
     return files;
   }
 
-  async removeWorktree(repoRoot: string | null, worktreePath: string, branch: string) {
+  /** M02：仅定向清除目标路径对应的单一 Git worktree 登记目录（绝不执行全仓 prune）。 */
+  async removeWorktreeRegistration(repoOrCommonDir: string, worktreePath: string, isGitDir = false): Promise<boolean> {
     const path = this.pathInPool(worktreePath);
-    if (!/^creaone\/wt\/[a-z0-9_-]{1,8}$/iu.test(branch)) throw denied();
+    let commonDir: string | null = null;
+    if (isGitDir) {
+      commonDir = resolve(repoOrCommonDir);
+    } else {
+      const raw = (await git(repoOrCommonDir, ['rev-parse', '--git-common-dir'])).toString('utf8').trim();
+      if (raw) commonDir = resolve(repoOrCommonDir, raw);
+    }
+    if (!commonDir || !existsSync(commonDir)) return false;
+    return pruneSingleWorktreeAdminEntry(commonDir, path);
+  }
+
+  async removeWorktree(repoRoot: string | null, worktreePath: string, branch?: string | null) {
+    const path = this.pathInPool(worktreePath);
+    const expectedBranch = 'creaone/wt/' + basename(path).slice(0, 8);
+    const normalizedBranch = typeof branch === 'string' && branch.trim() ? branch.trim() : null;
+    if (normalizedBranch && !/^creaone\/wt\/[a-z0-9_-]{1,8}$/iu.test(normalizedBranch)) throw denied();
     const repo = repoRoot && detectGitRepo(repoRoot) === repoRoot && repoRoot !== path ? repoRoot : null;
     // 已登记的工作树可能还在，但工作区路径已指向另一个仓库。
     const common = worktreeCommonDir(path);
     const cwd = common ?? repo;
     const gitDir = common ? ['--git-dir', common] : [];
-    if (cwd) {
+
+    // M07：只有分支名严格匹配本工作树任务标识，且目标目录仍检出该分支（或目录已不存在）时才允许删除分支。
+    let canDeleteBranch = Boolean(normalizedBranch && normalizedBranch === expectedBranch);
+    if (canDeleteBranch && existsSync(path)) {
+      try {
+        const symRef = text(await git(path, ['symbolic-ref', '-q', 'HEAD'], { allowFailure: true }));
+        if (symRef !== `refs/heads/${normalizedBranch}`) {
+          canDeleteBranch = false;
+        }
+      } catch {
+        canDeleteBranch = false;
+      }
+    }
+
+    if (cwd && existsSync(path)) {
       await git(cwd, [...gitDir, 'worktree', 'remove', '--force', '--force', '--', path], { allowFailure: true });
     }
-    const shouldPrune = Boolean(common && existsSync(path));
     await rm(this.pathInPool(path), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
-    void shouldPrune;
     if (cwd) {
-      await git(cwd, [...gitDir, 'worktree', 'prune', '--expire', 'now'], { allowFailure: true });
+      // M02：只定向清除当前目标 worktreePath 对应的单一管理目录，彻底禁止全仓 git worktree prune。
+      let commonDir = common;
+      if (!commonDir) {
+        try {
+          const rawCommon = text(await git(cwd, [...gitDir, 'rev-parse', '--git-common-dir']));
+          if (rawCommon) commonDir = resolve(cwd, rawCommon);
+        } catch {
+          commonDir = null;
+        }
+      }
+      if (commonDir && existsSync(commonDir)) {
+        await pruneSingleWorktreeAdminEntry(commonDir, path);
+      }
       await git(cwd, [...gitDir, 'update-ref', '-d', this.readyRef(path)], { allowFailure: true });
       await git(cwd, [...gitDir, 'update-ref', '-d', this.candidateRef(path)], { allowFailure: true });
-      await git(cwd, [...gitDir, 'branch', '-D', '--', branch], { allowFailure: true });
+      if (canDeleteBranch && normalizedBranch) {
+        // M07：确认没有其他工作树仍检出该分支后才删除。
+        let branchCheckedOutElsewhere = false;
+        try {
+          const wtList = (await git(cwd, [...gitDir, 'worktree', 'list', '--porcelain'])).toString('utf8');
+          const needle = `branch refs/heads/${normalizedBranch}`;
+          for (const line of wtList.split(/\r?\n/u)) {
+            if (line.trim() === needle) {
+              branchCheckedOutElsewhere = true;
+              break;
+            }
+          }
+        } catch {
+          branchCheckedOutElsewhere = true;
+        }
+        if (!branchCheckedOutElsewhere) {
+          await git(cwd, [...gitDir, 'branch', '-D', '--', normalizedBranch], { allowFailure: true });
+        }
+      }
     }
     try { rmdirSync(dirname(path)); } catch { /* 同会话可能还有其他工作树。 */ }
   }

@@ -1044,15 +1044,28 @@ export async function startRuntime({
           noModelExecution: true,
         };
       }
-      const checkSession = await writer.run<{ id: string }>({
-        type: 'createSession',
-        input: {
-          workspaceId,
-          title: `守望检查 · ${watch.title}`,
-          harnessId,
-          permissionMode: 'standard',
-        },
-      });
+      let checkSession: { id: string };
+      try {
+        checkSession = await writer.run<{ id: string }>({
+          type: 'createSession',
+          input: {
+            workspaceId,
+            title: `守望检查 · ${watch.title}`,
+            harnessId,
+            permissionMode: 'standard',
+          },
+        });
+      } catch (error) {
+        // M04：创建检查会话失败时尚未发起任何模型请求，显式标记 noModelExecution=true 以释放预占。
+        const msg = error instanceof Error ? error.message : String(error);
+        return {
+          status: 'failed', matched: false, anomaly: false,
+          error: msg, summary: `创建检查会话失败：${msg}`,
+          evidence: { harnessId },
+          usageTrackedByRuntime: true,
+          noModelExecution: true,
+        };
+      }
       pa.registerWatchCheckSession(checkSession.id);
       const checkPrompt = [
         `你正在执行一项受限只读的定时/守望检查任务（scheduledFor: ${ctx.scheduledFor}）。`,
@@ -1064,6 +1077,7 @@ export async function startRuntime({
         '```',
       ].join('\n');
       let turnId = '';
+      let readyResolved = false;
       try {
         const started = agent.start(
           checkSession.id,
@@ -1081,9 +1095,8 @@ export async function startRuntime({
           { forceReadOnly: true, disableOrchestration: true },
         );
         turnId = started.turnId;
-        ctx.onRuntimeTurnStarted?.({ sessionId: checkSession.id, turnId });
         const settled = await new Promise<{
-          type: 'turn_completed' | 'turn_error' | 'aborted';
+          type: 'turn_completed' | 'turn_error' | 'aborted' | 'prestart_error';
           data: Record<string, unknown>;
           text: string;
         }>(resolve => {
@@ -1094,18 +1107,37 @@ export async function startRuntime({
           }, 120_000);
           timer.unref?.();
           watchTurnWaiters.set(turnId, { text: '', resolve, timer });
-          void started.ready.catch(error => {
-            const existing = watchTurnWaiters.get(turnId);
-            if (!existing) return;
-            clearTimeout(existing.timer);
-            watchTurnWaiters.delete(turnId);
-            resolve({
-              type: 'turn_error',
-              data: { message: error instanceof Error ? error.message : String(error) },
-              text: existing.text,
-            });
-          });
+          // M04：仅在 started.ready 完成（预检通过、即将/已启动适配器）时才绑定 runtimeTurnId；
+          // ready 拒绝证明尚未发起模型请求，显式返回 prestart_error 并豁免预占。
+          void started.ready.then(
+            () => {
+              readyResolved = true;
+              ctx.onRuntimeTurnStarted?.({ sessionId: checkSession.id, turnId });
+            },
+            error => {
+              const existing = watchTurnWaiters.get(turnId);
+              if (!existing) return;
+              clearTimeout(existing.timer);
+              watchTurnWaiters.delete(turnId);
+              resolve({
+                type: 'prestart_error',
+                data: { message: error instanceof Error ? error.message : String(error) },
+                text: existing.text,
+              });
+            },
+          );
         });
+        if (settled.type === 'prestart_error') {
+          const msg = typeof settled.data.message === 'string' && settled.data.message.trim()
+            ? settled.data.message.trim() : '完整轮次检查启动前预检失败';
+          return {
+            status: 'failed', matched: false, anomaly: false,
+            error: msg, summary: `检查启动失败：${msg}`,
+            evidence: { sessionId: checkSession.id, harnessId },
+            usageTrackedByRuntime: true,
+            noModelExecution: true,
+          };
+        }
         if (settled.type === 'aborted') {
           const msg = typeof settled.data.message === 'string' ? settled.data.message : '检查被中止';
           return {
@@ -1173,13 +1205,14 @@ export async function startRuntime({
         };
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
+        const notStarted = !turnId || !readyResolved;
         return {
           status: 'failed', matched: false, anomaly: false,
           error: msg, summary: `检查启动失败：${msg}`,
-          evidence: { sessionId: checkSession.id, ...(turnId ? { turnId } : {}), harnessId },
+          evidence: { sessionId: checkSession.id, ...(!notStarted ? { turnId } : {}), harnessId },
           usageTrackedByRuntime: true,
-          // L05：仅在未取得 turnId（agent.start 同步阶段失败、尚未发起任何模型请求）时明确标记未执行。
-          ...(!turnId ? { noModelExecution: true } : {}),
+          // L05/M04：仅在未取得 turnId 或 ready 尚未完成（尚未发起任何模型请求）时明确标记未执行。
+          ...(notStarted ? { noModelExecution: true } : {}),
         };
       } finally {
         if (turnId) {

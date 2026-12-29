@@ -714,7 +714,7 @@ const schema = /* sql */ `
   CREATE INDEX IF NOT EXISTS assistant_action_drafts_ws ON assistant_action_drafts(workspace_id, status) WHERE workspace_id IS NOT NULL;
 
   CREATE TABLE IF NOT EXISTS assistant_usage_turns (
-    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL,
     turn_id TEXT NOT NULL,
     kind TEXT NOT NULL DEFAULT 'chat' CHECK(kind IN ('chat','watch','proactive','memory_upkeep')),
     usage_day TEXT NOT NULL,
@@ -1322,6 +1322,35 @@ export function migrate(db: DatabaseSync): void {
       pause_kind: 'TEXT',
       pause_item_id: 'TEXT',
     });
+    // M03：无损迁移存量 assistant_usage_turns，移除对 sessions 的 ON DELETE CASCADE，确保删会话/删工作区不退回当日额度。
+    const usageTableMeta = db.prepare(
+      "SELECT sql FROM sqlite_master WHERE type='table' AND name='assistant_usage_turns'",
+    ).get() as { sql?: string } | undefined;
+    if (usageTableMeta?.sql && /ON\s+DELETE\s+CASCADE/i.test(usageTableMeta.sql)) {
+      db.exec(`
+        DROP TABLE IF EXISTS assistant_usage_turns_v2;
+        CREATE TABLE assistant_usage_turns_v2 (
+          session_id TEXT NOT NULL,
+          turn_id TEXT NOT NULL,
+          kind TEXT NOT NULL DEFAULT 'chat' CHECK(kind IN ('chat','watch','proactive','memory_upkeep')),
+          usage_day TEXT NOT NULL,
+          usage_timezone TEXT NOT NULL DEFAULT 'UTC',
+          usage_json TEXT NOT NULL,
+          revision INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY(session_id, turn_id)
+        );
+        INSERT INTO assistant_usage_turns_v2(
+          session_id, turn_id, kind, usage_day, usage_timezone, usage_json, revision, updated_at
+        )
+        SELECT
+          session_id, turn_id, kind, usage_day, usage_timezone, usage_json, revision, updated_at
+        FROM assistant_usage_turns;
+        DROP TABLE assistant_usage_turns;
+        ALTER TABLE assistant_usage_turns_v2 RENAME TO assistant_usage_turns;
+        CREATE INDEX IF NOT EXISTS assistant_usage_turns_daily ON assistant_usage_turns(usage_day, kind);
+      `);
+    }
     // K04/K05：升级存量 assistant_watch_occurrences，移除 ON DELETE CASCADE，补齐运行时轮次关联与独立用量状态列。
     const occTableMeta = db.prepare(
       "SELECT sql FROM sqlite_master WHERE type='table' AND name='assistant_watch_occurrences'",

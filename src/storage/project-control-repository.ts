@@ -1195,10 +1195,24 @@ export class ProjectControlRepository {
   reconcileAfterRestart(): {
     ambiguousOutbox: number;
     reconciledRuns: number;
-    cleanupWorktrees: Array<{ runId: string; workspaceId: string; worktreePath: string; worktreeBranch?: string | null }>;
+    cleanupWorktrees: Array<{
+      runId: string;
+      workspaceId: string;
+      worktreePath: string;
+      worktreeBranch?: string | null;
+      baseSha?: string | null;
+      targetSha?: string | null;
+    }>;
   } {
     const timestamp = now();
-    const cleanupWorktrees: Array<{ runId: string; workspaceId: string; worktreePath: string; worktreeBranch?: string | null }> = [];
+    const cleanupWorktrees: Array<{
+      runId: string;
+      workspaceId: string;
+      worktreePath: string;
+      worktreeBranch?: string | null;
+      baseSha?: string | null;
+      targetSha?: string | null;
+    }> = [];
     const seenWorktrees = new Set<string>();
     const collectWorktree = (run: ExecutionRun) => {
       // J02/K07：硬不变量——只回收已进入终态运行的临时工作树，严禁删除已恢复排队或仍在执行的复验工作树。
@@ -1210,6 +1224,8 @@ export class ProjectControlRepository {
           workspaceId: run.workspaceId,
           worktreePath: run.worktreePath,
           ...(run.worktreeBranch ? { worktreeBranch: run.worktreeBranch } : {}),
+          baseSha: run.baseSha ?? null,
+          targetSha: run.targetSha ?? null,
         });
       }
     };

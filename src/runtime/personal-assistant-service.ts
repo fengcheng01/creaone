@@ -1406,6 +1406,7 @@ export class PersonalAssistantService {
         scheduledFor: string,
         observedAt: string,
         outcome: WatchProbeOutcome,
+        waiveUsage = false,
       ) => {
         if (this.disposed || this.signal?.aborted || !this.getProfile().proactiveEnabled) {
           skipped += 1;
@@ -1413,7 +1414,7 @@ export class PersonalAssistantService {
         }
         const settleNow = this.now();
         // I06/P1-1：无论首次结算还是重启/退避恢复，均以当前时钟重检截止线，过期只停用不发通知；已跑探针者不得 waive 用量预占。
-        if (settleExpiredIfNeeded(watch, occurrenceKey, settleNow, false)) return;
+        if (settleExpiredIfNeeded(watch, occurrenceKey, settleNow, waiveUsage)) return;
         const settleNextDue = nextScheduleDue(watch.rule, watch.timezone, settleNow);
         const enrichedEvidence: Record<string, unknown> = {
           ...(outcome.evidence ?? {}),
@@ -1431,6 +1432,7 @@ export class PersonalAssistantService {
               evidence: enrichedEvidence,
               nextDueAt: settleNextDue,
               nowDate: settleNow,
+              ...(waiveUsage ? { waiveUsage: true } : {}),
             });
             if (failRes.recorded && failRes.watch) {
               this.emit({ entity: 'watch', action: 'updated', id: failRes.watch.id, revision: failRes.watch.revision });
@@ -1505,6 +1507,7 @@ export class PersonalAssistantService {
         runtimeSessionId?: string | null,
         runtimeTurnId?: string | null,
       ) => {
+        let waiveOnSettle = false;
         if (outcome.usageTrackedByRuntime && !usageAlreadyRecorded) {
           let effectiveSessionId = runtimeSessionId ?? (typeof outcome.evidence?.sessionId === 'string' && outcome.evidence.sessionId ? outcome.evidence.sessionId : null);
           let effectiveTurnId = runtimeTurnId ?? (typeof outcome.evidence?.turnId === 'string' && outcome.evidence.turnId ? outcome.evidence.turnId : null);
@@ -1515,15 +1518,33 @@ export class PersonalAssistantService {
               effectiveTurnId ??= latest?.runtimeTurnId ?? null;
             } catch { /* 读取失败时保守保留 pending */ }
           }
+          let hasRecorded = false;
           try {
-            if (this.repository.hasRecordedWatchUsage(occurrenceKey, effectiveSessionId, effectiveTurnId)) {
+            hasRecorded = this.repository.hasRecordedWatchUsage(occurrenceKey, effectiveSessionId, effectiveTurnId);
+          } catch { /* 读取失败时保守保留 pending */ }
+          if (hasRecorded) {
+            try {
               this.repository.markWatchOccurrenceUsageRecorded(occurrenceKey, this.now());
-            } else if (!effectiveTurnId && outcome.noModelExecution === true) {
-              // 仅正面确证启动前未执行模型且无绑定轮次时，才允许豁免 pending 预占。
+            } catch { /* 已有真实 assistant_usage_turns，容忍次生状态写错 */ }
+          } else if (!effectiveTurnId && outcome.noModelExecution === true) {
+            // M05：仅正面确证启动前未执行模型且无绑定轮次时豁免；豁免写入失败严禁吞错清空 outcome_json。
+            waiveOnSettle = true;
+            try {
               this.repository.markWatchOccurrenceUsageWaived(occurrenceKey, this.now());
+            } catch (error) {
+              firstStorageError ??= error;
+              try {
+                this.repository.recordWatchOccurrenceError(
+                  occurrenceKey,
+                  error instanceof Error ? error.message : String(error),
+                  this.now(),
+                );
+              } catch { /* 忽略次生错误 */ }
+              skipped += 1;
+              return;
             }
-            // 其余情况一律严格保持 usage_state='pending'，等待原子抵扣。
-          } catch { /* 状态推进失败不影响已存在的真实用量抵扣 */ }
+          }
+          // 其余情况一律严格保持 usage_state='pending'，等待原子抵扣。
         } else if (!usageAlreadyRecorded && !outcome.usageTrackedByRuntime) {
           try {
             const usageTopicId = this.repository.resolveValidUsageSessionId(watch.originTopicId);
@@ -1559,7 +1580,7 @@ export class PersonalAssistantService {
             return;
           }
         }
-        settleEvaluatedOutcome(watch, occurrenceKey, scheduledFor, observedAt, outcome);
+        settleEvaluatedOutcome(watch, occurrenceKey, scheduledFor, observedAt, outcome, waiveOnSettle);
       };
       try {
         do {
@@ -1861,6 +1882,8 @@ export class PersonalAssistantService {
                 anomaly: false,
                 error: message,
                 summary: `检查执行异常：${message}`,
+                // M04：full_turn 异常保留 usageTrackedByRuntime 语义，绝不落入轻探针默认 calls:1 假账分支。
+                ...(watch.checkMode === 'full_turn' ? { usageTrackedByRuntime: true } : {}),
               };
             } finally {
               this.inFlightOccurrenceKeys.delete(occurrenceKey);

@@ -437,47 +437,59 @@ function doesAutoKeyDigestMatch(
 }
 
 /**
- * K01/K03：解析草案的原始目标项目（三态：known / unspecified / unknown）。
- * 严禁将过滤后的 workspace_id=NULL 误判为「明确未指定」，也严禁把用户改选的项目当作原始值。
+ * M01：严格按自动键摘要反证原始目标项目（遍历全部候选，仅在唯一匹配时返回 known/unspecified）。
+ */
+function verifyOriginByAutoKey(
+  core: ProjectTaskOriginCore,
+  candidateWsIds: Array<string | null | undefined>,
+  getAllWsIds?: () => string[],
+): OriginWorkspaceState {
+  if (!core.parsedKey) return { kind: 'unknown' };
+  const nullMatched = doesAutoKeyDigestMatch(core.parsedKey.digest, null, core, core.allowEmptyLegacyDesc);
+  const tried = new Set<string>();
+  const matchedWsIds: string[] = [];
+  const checkCandidate = (wsId: string | null | undefined) => {
+    const normalized = normalizeOptionalText(wsId);
+    if (!normalized || tried.has(normalized)) return;
+    tried.add(normalized);
+    if (doesAutoKeyDigestMatch(core.parsedKey!.digest, normalized, core, core.allowEmptyLegacyDesc)) {
+      matchedWsIds.push(normalized);
+    }
+  };
+  for (const c of candidateWsIds) checkCandidate(c);
+  if (getAllWsIds) {
+    for (const wsId of getAllWsIds()) checkCandidate(wsId);
+  }
+  if (nullMatched && matchedWsIds.length === 0) return { kind: 'unspecified' };
+  if (!nullMatched && matchedWsIds.length === 1) return { kind: 'known', workspaceId: matchedWsIds[0] };
+  return { kind: 'unknown' };
+}
+
+/**
+ * K01/K03/M01：解析草案的原始目标项目（三态：known / unspecified / unknown）。
+ * 严禁将过滤后的 workspace_id=NULL 或历史版本误写入的矛盾 _originWorkspaceId 盲目当作「明确未指定」，
+ * 遇到自动键与 _originWorkspaceId 矛盾时必须按自动键摘要做唯一反证；无法唯一判定时返回 unknown。
  */
 function resolveDraftOriginWorkspace(
   rec: AssistantActionDraft,
   candidateWsIds: Array<string | null | undefined>,
   getAllWsIds?: () => string[],
 ): OriginWorkspaceState {
-  if (Object.prototype.hasOwnProperty.call(rec.payload, '_originWorkspaceId')) {
-    const raw = rec.payload._originWorkspaceId;
-    return typeof raw === 'string' && raw.length > 0
-      ? { kind: 'known', workspaceId: raw }
-      : { kind: 'unspecified' };
-  }
   const core = extractProjectTaskOriginCore(rec);
+  const hasOriginWs = Object.prototype.hasOwnProperty.call(rec.payload, '_originWorkspaceId');
+  if (hasOriginWs) {
+    const storedWs = normalizeOptionalText(rec.payload._originWorkspaceId);
+    if (!core.parsedKey) {
+      return storedWs ? { kind: 'known', workspaceId: storedWs } : { kind: 'unspecified' };
+    }
+    if (doesAutoKeyDigestMatch(core.parsedKey.digest, storedWs, core, core.allowEmptyLegacyDesc)) {
+      return storedWs ? { kind: 'known', workspaceId: storedWs } : { kind: 'unspecified' };
+    }
+    // M01：历史版本误将 _originWorkspaceId 写入矛盾值（如 5b93460 确认时写入 null），按自动键摘要唯一反证。
+    return verifyOriginByAutoKey(core, [rec.workspaceId, ...candidateWsIds], getAllWsIds);
+  }
   if (core.parsedKey) {
-    if (doesAutoKeyDigestMatch(core.parsedKey.digest, null, core, core.allowEmptyLegacyDesc)) {
-      return { kind: 'unspecified' };
-    }
-    const tried = new Set<string>();
-    const testCandidate = (wsId: string | null | undefined): OriginWorkspaceState | null => {
-      if (!wsId || tried.has(wsId)) return null;
-      tried.add(wsId);
-      if (doesAutoKeyDigestMatch(core.parsedKey!.digest, wsId, core, core.allowEmptyLegacyDesc)) {
-        return { kind: 'known', workspaceId: wsId };
-      }
-      return null;
-    };
-    const fromSelf = testCandidate(rec.workspaceId);
-    if (fromSelf) return fromSelf;
-    for (const c of candidateWsIds) {
-      const hit = testCandidate(c);
-      if (hit) return hit;
-    }
-    if (getAllWsIds) {
-      for (const wsId of getAllWsIds()) {
-        const hit = testCandidate(wsId);
-        if (hit) return hit;
-      }
-    }
-    return { kind: 'unknown' };
+    return verifyOriginByAutoKey(core, [rec.workspaceId, ...candidateWsIds], getAllWsIds);
   }
   if (rec.workspaceId !== null && (rec.status === 'pending' || rec.payload.directExecute === true)) {
     return { kind: 'known', workspaceId: rec.workspaceId };
@@ -1496,7 +1508,7 @@ export class PersonalAssistantRepository {
     });
   }
 
-  /** 原子记录一次守望/检查失败（并发重检版本、启用态与存在性，绝不覆盖新配置或伪装成功）。 */
+  /** 原子记录一次守望/检查失败（并发重检版本、启用态与存在性；waiveUsage=true 时同事务原子豁免 pending 预占）。 */
   recordFailedWatchRunAtomic(watchId: string, input: {
     expectedRevision: number;
     occurrenceKey: string;
@@ -1506,6 +1518,7 @@ export class PersonalAssistantRepository {
     evidence?: Record<string, unknown>;
     nextDueAt: string | null;
     nowDate?: Date;
+    waiveUsage?: boolean;
   }): { recorded: boolean; stale: boolean; watch: AssistantWatch | null; runId?: string } {
     return this.store.transaction(() => {
       const existing = this.getWatch(watchId);
@@ -1552,11 +1565,22 @@ export class PersonalAssistantRepository {
         now, existing.id, existing.revision,
       );
       if (Number(info.changes) !== 1) return { recorded: false, stale: true, watch: this.getWatch(watchId) };
-      // J07：结算后清空大载荷 outcome_json / usage_json。
-      this.store.run(
-        `UPDATE assistant_watch_occurrences SET phase='settled', outcome_json=NULL, usage_json=NULL, last_error=NULL, updated_at=? WHERE occurrence_key=?`,
-        now, input.occurrenceKey,
-      );
+      // J07/M05：结算后清空大载荷 outcome_json / usage_json；确证启动前未执行时原子豁免 pending 预占。
+      if (input.waiveUsage) {
+        this.store.run(
+          `UPDATE assistant_watch_occurrences
+           SET phase='settled',
+               usage_state=CASE WHEN usage_state='pending' THEN 'waived' ELSE usage_state END,
+               outcome_json=NULL, usage_json=NULL, last_error=NULL, updated_at=?
+           WHERE occurrence_key=?`,
+          now, input.occurrenceKey,
+        );
+      } else {
+        this.store.run(
+          `UPDATE assistant_watch_occurrences SET phase='settled', outcome_json=NULL, usage_json=NULL, last_error=NULL, updated_at=? WHERE occurrence_key=?`,
+          now, input.occurrenceKey,
+        );
+      }
       return { recorded: true, stale: false, watch: this.getWatch(watchId), runId };
     });
   }
@@ -2900,13 +2924,12 @@ export class PersonalAssistantRepository {
         [draft.workspaceId ?? null, targetWorkspaceId ?? null],
         getAllWsIds,
       );
-      const originWsPatch: Record<string, unknown> = Object.prototype.hasOwnProperty.call(draft.payload, '_originWorkspaceId')
-        ? { _originWorkspaceId: draft.payload._originWorkspaceId ?? null }
-        : draftOrigin.kind === 'known'
-          ? { _originWorkspaceId: draftOrigin.workspaceId }
-          : draftOrigin.kind === 'unspecified'
-            ? { _originWorkspaceId: null }
-            : {};
+      // M01：originWsPatch 一律由经过自动键核实的 draftOrigin 派生，禁止照抄可能被旧版污染的 _originWorkspaceId。
+      const originWsPatch: Record<string, unknown> = draftOrigin.kind === 'known'
+        ? { _originWorkspaceId: draftOrigin.workspaceId }
+        : draftOrigin.kind === 'unspecified'
+          ? { _originWorkspaceId: null }
+          : {};
       // I02：不可变原始请求元数据优先保留确认前快照，严禁 payloadOverride 覆盖幂等判等字段。
       const originMeta: Record<string, unknown> = {
         ...originWsPatch,
@@ -2944,6 +2967,13 @@ export class PersonalAssistantRepository {
         const draftCore = extractProjectTaskOriginCore(draft);
         const parsedKey = draftCore.parsedKey;
         if (parsedKey) {
+          // M01：历史草案的 _originWorkspaceId 与自动键矛盾且无法唯一核实时，拒绝自动创建/重复执行。
+          if (
+            Object.prototype.hasOwnProperty.call(draft.payload, '_originWorkspaceId')
+            && draftOrigin.kind === 'unknown'
+          ) {
+            throw new ApiError(40901, '历史任务草案的原始目标项目与请求键矛盾且无法唯一核实，请人工核对后再操作');
+          }
           const candidateKeys = new Set<string>([
             `proj:${parsedKey.turnId}:req:${parsedKey.digest}`,
             `proj:${parsedKey.turnId}:confirm:${parsedKey.digest}`,
@@ -2953,7 +2983,11 @@ export class PersonalAssistantRepository {
             ? [draftOrigin.workspaceId]
             : draftOrigin.kind === 'unspecified'
               ? [null]
-              : [];
+              : [...new Set<string | null>([
+                  draft.workspaceId ?? null,
+                  targetWorkspaceId ?? null,
+                  null,
+                ])];
           for (const wsCandidate of wsForLookup) {
             const equivalentsForWs = enumerateProjectTaskEquivalentDigests(draftCore, wsCandidate, {
               allowEmptyLegacyDescription: draftCore.allowEmptyLegacyDesc,
@@ -2977,7 +3011,33 @@ export class PersonalAssistantRepository {
               siblingRows.push(row);
             }
           }
-          const equivalents = siblingRows.map(mapDraft).filter(other => areProjectTaskDraftsEquivalent(
+          const sameCoreSiblings = siblingRows.map(mapDraft).filter(other => {
+            if ((draft.topicId ?? null) !== (other.topicId ?? null)) return false;
+            if (draft.title !== other.title) return false;
+            const coreB = extractProjectTaskOriginCore(other);
+            if (!coreB.parsedKey || coreB.parsedKey.turnId !== parsedKey.turnId) return false;
+            return (
+              draftCore.harnessId === coreB.harnessId
+              && draftCore.providerId === coreB.providerId
+              && draftCore.modelId === coreB.modelId
+              && draftCore.modelSource === coreB.modelSource
+              && draftCore.reasoning === coreB.reasoning
+              && draftCore.effectiveDescription === coreB.effectiveDescription
+            );
+          });
+          // M01：若存在同核心字段的已确认历史记录但任一侧原始项目无法唯一核实，阻止自动重复执行并提示核对。
+          for (const sib of sameCoreSiblings) {
+            if (sib.status !== 'confirmed' || sib.resultEntityKind !== 'project_task' || !sib.resultEntityId) continue;
+            const sibOrigin = resolveDraftOriginWorkspace(
+              sib,
+              [sib.workspaceId ?? null, draft.workspaceId ?? null, targetWorkspaceId ?? null],
+              getAllWsIds,
+            );
+            if (draftOrigin.kind === 'unknown' || sibOrigin.kind === 'unknown') {
+              throw new ApiError(40901, '检测到无法唯一核实原始目标项目的历史已执行记录，已阻止自动重复执行，请人工核对');
+            }
+          }
+          const equivalents = sameCoreSiblings.filter(other => areProjectTaskDraftsEquivalent(
             draft,
             other,
             [draft.workspaceId ?? null, targetWorkspaceId ?? null],
