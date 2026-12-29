@@ -229,6 +229,11 @@ test('Motion Skill 自动匹配覆盖动效与性能场景，并严防普通编�
     'add a smooth micro-interaction for this modal with AnimatePresence',
     'upgrade framer-motion to motion/react',
     '实现一个轻量的 hover 和淡入淡出过渡',
+    '请为登录权限设置弹窗优化微交互',
+    '优化 API 请求过程的按钮加载动效',
+    '给接口报错提示条加一个轻量淡入淡出过渡',
+    '给标签页切换加一个克制的弹簧动效，不要过度弹跳',
+    '给这个 PPT 做一个在线 Web 预览页，用 motion/react 做切换动效',
   ];
   for (const text of positiveCases) {
     assert.equal(matchesSkillIntent(motion, text), true, `应命中 Motion Skill：${text}`);
@@ -243,8 +248,13 @@ test('Motion Skill 自动匹配覆盖动效与性能场景，并严防普通编�
     '审查这个 React 组件的权限逻辑和鉴权流程',
     '把状态管理从 Redux 迁移到 Zustand',
     '修复分页查询的边界 bug',
+    '修复 Java Spring Boot 启动失败',
+    '优化 Agent 执行任务的卡顿',
+    '修复状态机 transition 转换错误',
+    '优化文件拖拽上传逻辑',
     '帮我优化这份 Word 文档的排版，原文不变',
     '给这个 PPT 幻灯片加切换动画和翻页效果',
+    '给 PPT 加切换动画。同时优化动画性能',
     '帮我美化 PPTX 演示文稿并调整动画节奏',
     '检查 Excel 工作簿公式和电子表格图表',
     '帮我生成一段 15 秒的产品宣传片视频，带转场动画',
@@ -252,7 +262,12 @@ test('Motion Skill 自动匹配覆盖动效与性能场景，并严防普通编�
     '给视频剪辑加 slow motion 效果和 motion blur',
     '给片头视频配音和添加 BGM 音效',
     '不要加任何动画，保持静态即可',
+    '只做 UI 布局，不做动画',
+    '优化按钮过渡，但不要用 framer-motion',
     '别用 framer-motion，直接纯静态渲染',
+    '/motion/index.ts',
+    '检查 /motion/index.ts 的导出内容',
+    '打开 /motion.ts 看一下',
     '请查阅 https://example.com/motion 里的接口说明',
     '打开 src/motion/index.ts 看一下导出内容',
     '给这段报告润色一下，去 AI 味',
@@ -336,6 +351,29 @@ test('手动选择优先、多 Skill 协同去重（含 UI 设计与 Oil UI）�
   assert.deepEqual(perfOnly.includedIds, [motionSkill.id]);
   assert.doesNotMatch(perfOnly.prompt, /UI_BODY_CONTENT/u);
   assert.doesNotMatch(perfOnly.prompt, new RegExp(COORDINATION_MARKER, 'u'));
+
+  // 只做 UI 布局、不做动画时，仅加载 UI 设计 Skill，不误加载 Motion Skill
+  const uiOnlyNoAnim = resolveSkillPrompt({
+    skills: [motionSkill, uiSkill],
+    enabledPluginIds: enabled,
+    scene: 'coding',
+    projectRoot: null,
+    userText: '只做 UI 布局，不做动画',
+  });
+  assert.deepEqual(uiOnlyNoAnim.includedIds, [uiSkill.id]);
+  assert.doesNotMatch(uiOnlyNoAnim.prompt, /MOTION_BODY_CONTENT/u);
+  assert.doesNotMatch(uiOnlyNoAnim.prompt, new RegExp(COORDINATION_MARKER, 'u'));
+
+  // 否定局部视觉属性（不要改配色）不撤回整体 UI 设计 Skill 命中
+  const uiKeepColor = resolveSkillPrompt({
+    skills: [motionSkill, uiSkill],
+    enabledPluginIds: enabled,
+    scene: 'coding',
+    projectRoot: null,
+    userText: '重构设置页面，不要改配色',
+  });
+  assert.deepEqual(uiKeepColor.includedIds, [uiSkill.id]);
+  assert.match(uiKeepColor.prompt, /UI_BODY_CONTENT/u);
 });
 
 async function startApi(t, options = {}) {

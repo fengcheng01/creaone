@@ -11,8 +11,8 @@ export const SKILL_PROMPT_BUDGET_CHARS = 32_000;
 export const SKILL_CATALOG_BUDGET_CHARS = 2_000;
 const SKILL_CATALOG_DESCRIPTION_CHARS = 160;
 
-const clauseBoundary = /[。！？，,；;.!?\n]+|\s+(?:and|but|or|then|while|whereas)\s+|(?:并且|同时|以及|然后|接着|(?<![合兼吞])并|且|而|但)/iu;
-const clauseNegation = /(?:不要|不用|不需要|无需|别|禁止|避免|不能|不可|不得|勿|不(?:修改|改动|调整|优化|美化|精修|重构|重做|设计|处理|检查|审查|评审|修复|关注|改|动|碰|弄|换)|\bdo\s+not\b|\bdon't\b|\bnever\b|\bwithout\b|\bavoid\b)/iu;
+const clauseBoundary = /[。！？，,；;!?\n]+|\.(?=\s|$)|\s+(?:and|but|or|then|while|whereas)\s+|(?:并且|同时|以及|然后|接着|(?<![合兼吞])并|且|而|但)/iu;
+const clauseNegation = /(?:不要|不用|不需要|无需|别|禁止|避免|不能|不可|不得|勿|不(?:修改|改动|调整|优化|美化|精修|重构|重做|设计|处理|检查|审查|评审|修复|关注|做|加|添加|增加|写|实现|使用|用|引入|开启|启用|保留|包含|带|改|动|碰|弄|换)|无(?:动画|动效|过渡)|免(?:动画|动效)|零(?:动画|动效)|\bdo\s+not\b|\bdon't\b|\bdoes\s+not\b|\bdoesn't\b|\bnever\b|\bwithout\b|\bavoid\b|\bno\s+(?:animation|animations|motion|transition|transitions)\b)/iu;
 
 function splitClauses(value: string): string[] {
   return value.split(clauseBoundary).map(part => part.trim()).filter(Boolean);
@@ -30,10 +30,13 @@ function termMatches(text: string, term: string): boolean {
   if (!normalized) return false;
   let pattern = termPatterns.get(normalized);
   if (!pattern) {
-    const prefix = normalized.startsWith('/')
+    const isSlash = normalized.startsWith('/');
+    const prefix = isSlash
       ? '(?:^|\\s)'
       : /^[a-z0-9]/iu.test(normalized) ? '(?:^|[^a-z0-9])' : '';
-    const suffix = /[a-z0-9]$/iu.test(normalized) ? '(?:$|[^a-z0-9])' : '';
+    const suffix = isSlash
+      ? '(?=$|[\\s，,。！？；;：:）)\\]}>])'
+      : /[a-z0-9]$/iu.test(normalized) ? '(?:$|[^a-z0-9])' : '';
     pattern = new RegExp(prefix + escapeRegExp(normalized) + suffix, 'iu');
     if (termPatterns.size >= 1024) termPatterns.clear();
     termPatterns.set(normalized, pattern);
@@ -62,24 +65,45 @@ function clauseRequestsSkill(clause: string, rules: SkillMatchRules): boolean {
   return anyTermMatches(clause, rules.actions) && anyTermMatches(clause, rules.targets);
 }
 
+function clauseNegatesSkill(clause: string, skillName: string, rules: SkillMatchRules | undefined): boolean {
+  if (!clause || !clauseNegation.test(clause)) return false;
+  if (termMatches(clause, skillName)) return true;
+  if (!rules || anyTermMatches(clause, rules.exclude)) return false;
+  return anyTermMatches(clause, rules.strongTriggers);
+}
+
 /**
  * 通用、确定性的 Skill 明确匹配，不调用模型：
- * 1. 技能名称被点名（无否定分句）时优先命中；
- * 2. 若整句命中 contextExclude（如 Word/PPT/Excel 办公语境），仅允许同分句出现 strongTriggers（且无否定与 exclude）时命中；
- * 3. 否则在同一分句内命中 strongTriggers、triggers 或动作+对象，且无否定或排除语境时命中。
+ * 1. 按分句顺序扫描：先否后肯（如“不要改 UI，但需要创建设置页面”）仍可命中；
+ *    后续分句若显式否定技能名称或强触发词（如“优化按钮过渡，但不要用 framer-motion”），则撤回命中；
+ * 2. 若整句命中 contextExclude（如 Word/PPT/Excel 办公或视频语境），仅允许同分句出现 strongTriggers（且无否定与 exclude）时命中；
+ * 3. 否则在同一分句内命中技能名称、strongTriggers、triggers 或动作+对象，且无否定或排除语境时命中。
  */
 export function matchesSkillIntent(skill: Pick<Skill, 'name' | 'match'>, text: string): boolean {
   const value = text.trim();
   if (!value) return false;
   const clauses = splitClauses(value);
-  if (clauses.some(clause => !clauseNegation.test(clause) && termMatches(clause, skill.name))) return true;
   const rules = skill.match;
-  if (!rules) return false;
-  // 若整句存在跨分句语境排除词，抑制泛用 triggers 与 actions+targets，避免办公文档排版等误触 UI 技能。
-  if (anyTermMatches(value, rules.contextExclude)) {
-    return clauses.some(clause => clauseMatchesStrongTrigger(clause, rules));
+  const hasContextExclude = Boolean(rules && anyTermMatches(value, rules.contextExclude));
+  let matched = false;
+  for (const clause of clauses) {
+    if (clauseNegatesSkill(clause, skill.name, rules)) {
+      matched = false;
+      continue;
+    }
+    if (clauseNegation.test(clause)) continue;
+    if (termMatches(clause, skill.name)) {
+      matched = true;
+      continue;
+    }
+    if (!rules) continue;
+    if (hasContextExclude) {
+      if (clauseMatchesStrongTrigger(clause, rules)) matched = true;
+    } else if (clauseRequestsSkill(clause, rules)) {
+      matched = true;
+    }
   }
-  return clauses.some(clause => clauseRequestsSkill(clause, rules));
+  return matched;
 }
 
 export type SkillRejectionReason = SkillUnavailableReason | 'budget';

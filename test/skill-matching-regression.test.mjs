@@ -132,11 +132,24 @@ test('Motion Skill 跨插件回归：办公与视频任务不误触发，与 UI 
   const negativeCases = [
     '帮我优化这份 Word 文档的排版，不要修改文字、数据和图片内容',
     '给这份 PPT 演示文稿加切换动画并美化排版',
+    '给 PPT 加切换动画。同时优化动画性能',
     '帮我做 Excel 图表和样式优化，保留原有公式',
     '帮我生成 20 秒产品宣传片视频，带转场动画和配音',
+    '修复 Java Spring Boot 启动失败',
+    '优化 Agent 执行任务的卡顿',
+    '只做 UI 布局，不做动画',
+    '检查 /motion/index.ts 的导出内容',
   ];
   for (const text of negativeCases) {
     assert.equal(matchesSkillIntent(motionSkill, text), false, `Motion Skill 不应误匹配：${text}`);
+  }
+
+  const positiveCases = [
+    '请为登录权限设置弹窗优化微交互',
+    '优化 API 请求过程的按钮加载动效',
+  ];
+  for (const text of positiveCases) {
+    assert.equal(matchesSkillIntent(motionSkill, text), true, `Motion Skill 应正常匹配：${text}`);
   }
 
   const dual = resolveSkillPrompt({
