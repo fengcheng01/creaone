@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
@@ -836,27 +836,46 @@ export class SessionRouter {
     if (exactRun?.worktreePath && !existsSync(exactRun.worktreePath)) {
       throw new ApiError(40901, '任务隔离工作树目录已不存在，已阻断启动以保护原工作区');
     }
-    // J02：固定提交复验出队前必须强校验隔离工作树存在且 HEAD 精确等于 targetSha，严禁回退到主仓库或其他提交。
-    if (exactRun?.trigger === 'review' && exactRun.targetSha) {
-      if (!exactRun.worktreePath || !existsSync(exactRun.worktreePath)) {
-        throw new ApiError(40901, '复验隔离工作树目录已缺失，已暂停队列以防止在错误提交上执行复验');
+    const needsWorktreeVerification = Boolean(
+      exactRun?.worktreePath || (exactRun?.trigger === 'review' && exactRun.targetSha),
+    );
+    const verifyExactRunWorktreeAsync = async (signal: AbortSignal): Promise<void> => {
+      if (!needsWorktreeVerification || !exactRun) return;
+      if (exactRun.worktreePath && !existsSync(exactRun.worktreePath)) {
+        throw new ApiError(40901, '任务隔离工作树目录已不存在，已阻断启动以保护原工作区');
       }
-      let actualSha = '';
-      try {
-        actualSha = execFileSync('git', ['-C', exactRun.worktreePath, 'rev-parse', '--verify', 'HEAD'], {
-          encoding: 'utf8',
-          timeout: 3000,
-        }).trim();
-      } catch {
-        throw new ApiError(40901, '无法校验复验隔离工作树提交版本，已暂停队列');
+      // K06：在全部异步预检完成、消费队首与写入用户消息之前，异步强校验复验隔离工作树路径与目标提交 SHA。
+      if (exactRun.trigger === 'review' && exactRun.targetSha) {
+        if (!exactRun.worktreePath || !existsSync(exactRun.worktreePath)) {
+          throw new ApiError(40901, '复验隔离工作树目录已缺失，已暂停队列以防止在错误提交上执行复验');
+        }
+        const worktreePath = exactRun.worktreePath;
+        const actualSha = await new Promise<string>((resolveSha, rejectSha) => {
+          execFile(
+            'git',
+            ['-C', worktreePath, 'rev-parse', '--verify', 'HEAD'],
+            { encoding: 'utf8', timeout: 3000, signal },
+            (error, stdout) => {
+              if (error) {
+                if (signal.aborted) {
+                  rejectSha(signal.reason ?? error);
+                  return;
+                }
+                rejectSha(new ApiError(40901, '无法校验复验隔离工作树提交版本，已暂停队列'));
+                return;
+              }
+              resolveSha(String(stdout ?? '').trim());
+            },
+          );
+        });
+        if (actualSha !== exactRun.targetSha) {
+          throw new ApiError(
+            40901,
+            `复验隔离工作树提交与目标提交不一致（期望 ${exactRun.targetSha.slice(0, 8)}，实际 ${actualSha.slice(0, 8)}），已暂停队列`,
+          );
+        }
       }
-      if (actualSha !== exactRun.targetSha) {
-        throw new ApiError(
-          40901,
-          `复验隔离工作树提交与目标提交不一致（期望 ${exactRun.targetSha.slice(0, 8)}，实际 ${actualSha.slice(0, 8)}），已暂停队列`,
-        );
-      }
-    }
+    };
     const executionRun = exactRun?.worktreePath ? { worktreePath: exactRun.worktreePath } : undefined;
     let rootPath = executionRun?.worktreePath ?? workspaceRoot;
     if (executionRun?.worktreePath && workspaceRoot) {
@@ -1376,7 +1395,7 @@ export class SessionRouter {
         request.systemAppend = planningSystem;
         if (adapter.kind === 'acp') release = this.registry.retain(adapter);
         const importedSessionId = request.externalSessionId;
-        const asyncReady = needsAsyncExecutable || Boolean(importedSessionId && importedHarness) || useAsyncUserCommit;
+        const asyncReady = needsAsyncExecutable || Boolean(importedSessionId && importedHarness) || useAsyncUserCommit || needsWorktreeVerification;
         if (asyncReady) {
           publishedSwitchInTask = true;
           task = Promise.resolve().then(async () => {
@@ -1404,6 +1423,8 @@ export class SessionRouter {
                   );
                 }
               }
+              controller.signal.throwIfAborted();
+              await verifyExactRunWorktreeAsync(controller.signal);
               controller.signal.throwIfAborted();
               const next = useAsyncUserCommit ? await commitUserMessageAsync() : commitUserMessage();
               if (promotedAssistantEngine) this.onAssistantTopicEnginePromoted?.(id);
@@ -1464,6 +1485,45 @@ export class SessionRouter {
             return await running;
           } catch (error) {
             readiness.reject(error);
+            throw error;
+          }
+        });
+      } else if (needsWorktreeVerification) {
+        publishedSwitchInTask = true;
+        task = Promise.resolve().then(async () => {
+          try {
+            controller.signal.throwIfAborted();
+            await verifyExactRunWorktreeAsync(controller.signal);
+            controller.signal.throwIfAborted();
+            const running = this.native.run(request, {
+              bind: synchronize,
+              delivered: () => {
+                active.delivered = true;
+                if (selectedIds.length) {
+                  if (this.writer) {
+                    this.writer.enqueue({ type: 'markHandoffDelivered', sessionId: id, selectedIds, turnId });
+                  } else {
+                    this.store.markHandoffSelectionsDelivered(id, selectedIds, turnId);
+                  }
+                }
+                emitHandoffResult();
+              },
+              approve: () => false,
+              emit: () => {},
+            }, {
+              controller, onAccept, beforeTurn, afterTurn, history, orchestration,
+              startedAt: executionStartedAt,
+              ...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
+            });
+            readiness.resolve();
+            return await running;
+          } catch (error) {
+            readiness.reject(error);
+            try {
+              rejectQueued?.(error);
+            } catch {
+              // 队列状态写入失败不能覆盖本轮真实错误；原队列项仍会保留。
+            }
             throw error;
           }
         });

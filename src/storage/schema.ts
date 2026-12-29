@@ -30,7 +30,8 @@ const schema = /* sql */ `
   );
   CREATE TABLE IF NOT EXISTS session_queues (
     session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
-    revision INTEGER NOT NULL, paused TEXT, item_count INTEGER NOT NULL, workflow_count INTEGER NOT NULL DEFAULT 0,
+    revision INTEGER NOT NULL, paused TEXT, pause_kind TEXT, pause_item_id TEXT,
+    item_count INTEGER NOT NULL, workflow_count INTEGER NOT NULL DEFAULT 0,
     items_json TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS events (
@@ -727,7 +728,7 @@ const schema = /* sql */ `
 
   CREATE TABLE IF NOT EXISTS assistant_watch_occurrences (
     occurrence_key TEXT PRIMARY KEY,
-    watch_id TEXT NOT NULL REFERENCES assistant_watches(id) ON DELETE CASCADE,
+    watch_id TEXT NOT NULL,
     watch_revision INTEGER NOT NULL,
     scheduled_for TEXT NOT NULL,
     phase TEXT NOT NULL CHECK(phase IN ('claimed','evaluated','usage_recorded','settled','abandoned')),
@@ -735,6 +736,8 @@ const schema = /* sql */ `
     observed_at TEXT,
     outcome_json TEXT,
     usage_json TEXT,
+    runtime_session_id TEXT,
+    runtime_turn_id TEXT,
     last_error TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -1311,7 +1314,66 @@ export function migrate(db: DatabaseSync): void {
     removeImportedClaudeTaskNotifications(db);
     addMissingColumns(db, 'mcp_servers', { last_error: 'TEXT', status: "TEXT NOT NULL DEFAULT 'idle'", updated_at: "TEXT NOT NULL DEFAULT ''" });
     addMissingColumns(db, 'memories', { enabled: 'INTEGER NOT NULL DEFAULT 1', pinned: 'INTEGER NOT NULL DEFAULT 0' });
-    addMissingColumns(db, 'session_queues', { workflow_count: 'INTEGER NOT NULL DEFAULT 0' });
+    addMissingColumns(db, 'session_queues', {
+      workflow_count: 'INTEGER NOT NULL DEFAULT 0',
+      pause_kind: 'TEXT',
+      pause_item_id: 'TEXT',
+    });
+    // K04/K05：升级存量 assistant_watch_occurrences，移除 ON DELETE CASCADE 并补齐运行时轮次关联列。
+    const occTableMeta = db.prepare(
+      "SELECT sql FROM sqlite_master WHERE type='table' AND name='assistant_watch_occurrences'",
+    ).get() as { sql?: string } | undefined;
+    if (occTableMeta?.sql && /ON\s+DELETE\s+CASCADE/i.test(occTableMeta.sql)) {
+      const existingOccCols = new Set(
+        (db.prepare('PRAGMA table_info(assistant_watch_occurrences)').all() as Array<{ name: string }>)
+          .map(col => col.name),
+      );
+      const runtimeSessionExpr = existingOccCols.has('runtime_session_id') ? 'runtime_session_id' : 'NULL';
+      const runtimeTurnExpr = existingOccCols.has('runtime_turn_id') ? 'runtime_turn_id' : 'NULL';
+      db.exec(`
+        DROP TABLE IF EXISTS assistant_watch_occurrences_v2;
+        CREATE TABLE assistant_watch_occurrences_v2 (
+          occurrence_key TEXT PRIMARY KEY,
+          watch_id TEXT NOT NULL,
+          watch_revision INTEGER NOT NULL,
+          scheduled_for TEXT NOT NULL,
+          phase TEXT NOT NULL CHECK(phase IN ('claimed','evaluated','usage_recorded','settled','abandoned')),
+          probe_attempts INTEGER NOT NULL DEFAULT 0,
+          observed_at TEXT,
+          outcome_json TEXT,
+          usage_json TEXT,
+          runtime_session_id TEXT,
+          runtime_turn_id TEXT,
+          last_error TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        INSERT INTO assistant_watch_occurrences_v2(
+          occurrence_key, watch_id, watch_revision, scheduled_for, phase, probe_attempts,
+          observed_at, outcome_json, usage_json, runtime_session_id, runtime_turn_id,
+          last_error, created_at, updated_at
+        )
+        SELECT
+          occurrence_key, watch_id, watch_revision, scheduled_for, phase, probe_attempts,
+          observed_at, outcome_json, usage_json, ${runtimeSessionExpr}, ${runtimeTurnExpr},
+          last_error, created_at, updated_at
+        FROM assistant_watch_occurrences;
+        DROP TABLE assistant_watch_occurrences;
+        ALTER TABLE assistant_watch_occurrences_v2 RENAME TO assistant_watch_occurrences;
+        CREATE INDEX IF NOT EXISTS assistant_watch_occurrences_watch
+          ON assistant_watch_occurrences(watch_id, watch_revision, phase);
+      `);
+    } else if (occTableMeta) {
+      addMissingColumns(db, 'assistant_watch_occurrences', {
+        runtime_session_id: 'TEXT',
+        runtime_turn_id: 'TEXT',
+      });
+    }
+    if (occTableMeta) {
+      db.exec(`CREATE INDEX IF NOT EXISTS assistant_watch_occurrences_runtime
+        ON assistant_watch_occurrences(runtime_session_id, runtime_turn_id)
+        WHERE runtime_turn_id IS NOT NULL`);
+    }
     addMissingColumns(db, 'turn_input_operations', { channel: "TEXT NOT NULL DEFAULT ''", acknowledged_at: 'TEXT' });
     // 旧 execution_runs/outbox 兼容性与 V2.1 切库已在 schema 执行前完成。
     if (upgradeQueueWorkflowCount) {

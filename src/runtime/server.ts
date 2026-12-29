@@ -1079,6 +1079,7 @@ export async function startRuntime({
           { forceReadOnly: true, disableOrchestration: true },
         );
         turnId = started.turnId;
+        ctx.onRuntimeTurnStarted?.({ sessionId: checkSession.id, turnId });
         const settled = await new Promise<{
           type: 'turn_completed' | 'turn_error' | 'aborted';
           data: Record<string, unknown>;

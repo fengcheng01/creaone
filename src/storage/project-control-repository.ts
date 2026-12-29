@@ -1195,17 +1195,22 @@ export class ProjectControlRepository {
   reconcileAfterRestart(): {
     ambiguousOutbox: number;
     reconciledRuns: number;
-    cleanupWorktrees: Array<{ runId: string; workspaceId: string; worktreePath: string }>;
+    cleanupWorktrees: Array<{ runId: string; workspaceId: string; worktreePath: string; worktreeBranch?: string | null }>;
   } {
     const timestamp = now();
-    const cleanupWorktrees: Array<{ runId: string; workspaceId: string; worktreePath: string }> = [];
+    const cleanupWorktrees: Array<{ runId: string; workspaceId: string; worktreePath: string; worktreeBranch?: string | null }> = [];
     const seenWorktrees = new Set<string>();
     const collectWorktree = (run: ExecutionRun) => {
-      // J02：硬不变量——只回收已进入终态运行的临时工作树，严禁删除已恢复排队或仍在执行的复验工作树。
+      // J02/K07：硬不变量——只回收已进入终态运行的临时工作树，严禁删除已恢复排队或仍在执行的复验工作树。
       if (!TERMINAL_RUN_STATUSES.has(run.status)) return;
       if (run.worktreeEphemeral && run.worktreePath && !seenWorktrees.has(run.id)) {
         seenWorktrees.add(run.id);
-        cleanupWorktrees.push({ runId: run.id, workspaceId: run.workspaceId, worktreePath: run.worktreePath });
+        cleanupWorktrees.push({
+          runId: run.id,
+          workspaceId: run.workspaceId,
+          worktreePath: run.worktreePath,
+          ...(run.worktreeBranch ? { worktreeBranch: run.worktreeBranch } : {}),
+        });
       }
     };
     const reconcileTurnState = (run: ExecutionRun): { status: ExecutionRunStatus; reason: string; eventMessage: string } => {
@@ -1360,8 +1365,18 @@ export class ProjectControlRepository {
             this.event(run.taskId, 'failed', outcome.eventMessage, { runId: run.id });
           }
         }
-        collectWorktree(run);
+        // K07：必须重新读取 finishRun 提交后的终态运行对象，严禁传入更新前处于 running 的旧快照。
+        collectWorktree(this.run(run.id));
         reconciledRuns += 1;
+      }
+      // K07：兜底补扫所有已处于终态但仍残留临时工作树路径的运行，确保重复重启幂等清理完成。
+      const leftoverTerminalWorktrees = this.store.all<{ id: string }>(
+        `SELECT id FROM execution_runs
+         WHERE worktree_ephemeral=1 AND worktree_path IS NOT NULL
+           AND status IN ('succeeded','failed','cancelled','interrupted','needs_review')`,
+      );
+      for (const row of leftoverTerminalWorktrees) {
+        try { collectWorktree(this.run(row.id)); } catch { /* 忽略已删除记录 */ }
       }
       // I05：重启兜底清理所有仍指向已终态或缺失运行的悬挂 active_run_id，确保状态机强不变量成立。
       const danglingTasks = this.store.all<{ id: string; activeRunId: string; runStatus: string | null }>(

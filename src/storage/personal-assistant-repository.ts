@@ -268,54 +268,191 @@ export function parseProjectTaskAutoKey(
   return { turnId: match[1], mode: match[2] as 'req' | 'confirm' | 'direct', digest: match[3] };
 }
 
-/**
- * J01：判定缺少 _originWorkspaceId 且 workspace_id=NULL 的旧库非 direct 草案，
- * 是否可通过自动键密码学摘要证明其原始申请目标项目就是 expectedOriginWsId。
- */
-function isLegacyKeyWorkspaceProvablyEquivalent(
-  rec: { idempotencyKey: string; workspaceId: string | null; payload: Record<string, unknown>; summary: string; title: string },
-  expectedOriginWsId: string | null,
-  fields: {
-    topicId: string | null;
-    title: string;
-    harnessId: string | null;
-    providerId: string | null;
-    modelId: string | null;
-    modelSource: string | null;
-    reasoning: string | null;
-    effectiveDescription: string;
-    rawDescription: string;
-  },
+/** K01/K03：个人助手项目任务原始目标项目的三态表达（严格区分已核实指定、明确未指定、历史未知）。 */
+type OriginWorkspaceState =
+  | { kind: 'known'; workspaceId: string }
+  | { kind: 'unspecified' }
+  | { kind: 'unknown' };
+
+interface ProjectTaskOriginCore {
+  topicId: string | null;
+  title: string;
+  harnessId: string | null;
+  providerId: string | null;
+  modelId: string | null;
+  modelSource: string | null;
+  reasoning: string | null;
+  hasOriginWs: boolean;
+  hasOriginDesc: boolean;
+  effectiveDescription: string;
+  rawDescription: string;
+  allowEmptyLegacyDesc: boolean;
+  parsedKey: { turnId: string; mode: 'req' | 'confirm' | 'direct'; digest: string } | null;
+}
+
+function extractProjectTaskOriginCore(rec: {
+  idempotencyKey: string;
+  topicId: string | null;
+  title: string;
+  summary: string;
+  payload: Record<string, unknown>;
+}): ProjectTaskOriginCore {
+  const hasOriginWs = Object.prototype.hasOwnProperty.call(rec.payload, '_originWorkspaceId');
+  const hasOriginDesc = Object.prototype.hasOwnProperty.call(rec.payload, '_originDescription');
+  const parsedKey = parseProjectTaskAutoKey(rec.idempotencyKey);
+  const pickStr = (originKey: string, fallbackKey: string): string | null => {
+    if (Object.prototype.hasOwnProperty.call(rec.payload, originKey)) {
+      const v = rec.payload[originKey];
+      return typeof v === 'string' && v ? v : null;
+    }
+    const f = rec.payload[fallbackKey];
+    return typeof f === 'string' && f ? f : null;
+  };
+  const effectiveDescription = hasOriginDesc
+    ? String(rec.payload._originDescription ?? '').trim()
+    : resolveEffectiveProjectTaskDescription(rec.payload, rec.summary, rec.title);
+  const rawDescription = Object.prototype.hasOwnProperty.call(rec.payload, '_originRawDescription')
+    ? (typeof rec.payload._originRawDescription === 'string' ? rec.payload._originRawDescription : '')
+    : (typeof rec.payload.description === 'string' ? rec.payload.description : '');
+  const trimmedRaw = rawDescription.trim();
+  const trimmedTitle = rec.title.trim();
+  // 仅对无 _originDescription 的非 req 历史自动键且正文等价标题时，允许兼容 e6deadd 空串摘要格式。
+  const allowEmptyLegacyDesc = Boolean(
+    !hasOriginDesc
+    && parsedKey
+    && parsedKey.mode !== 'req'
+    && effectiveDescription === trimmedTitle
+    && (
+      (trimmedRaw === '' && isLegacyTitleCompatibleSummary(rec.summary, rec.title))
+      || trimmedRaw === trimmedTitle
+    ),
+  );
+  return {
+    topicId: rec.topicId ?? null,
+    title: rec.title,
+    harnessId: pickStr('_originHarnessId', 'harnessId'),
+    providerId: pickStr('_originProviderId', 'providerId'),
+    modelId: pickStr('_originModelId', 'modelId'),
+    modelSource: pickStr('_originModelSource', 'modelSource'),
+    reasoning: pickStr('_originReasoning', 'reasoning'),
+    hasOriginWs,
+    hasOriginDesc,
+    effectiveDescription,
+    rawDescription,
+    allowEmptyLegacyDesc,
+    parsedKey,
+  };
+}
+
+function doesAutoKeyDigestMatch(
+  digest: string,
+  workspaceId: string | null,
+  core: ProjectTaskOriginCore,
+  allowEmptyLegacyDesc: boolean,
 ): boolean {
-  if (Object.prototype.hasOwnProperty.call(rec.payload, '_originWorkspaceId')) return false;
-  if (rec.workspaceId !== null || rec.payload.directExecute === true || expectedOriginWsId === null) return false;
-  const parsed = parseProjectTaskAutoKey(rec.idempotencyKey);
-  if (!parsed) return false;
-  const effDigest = computeProjectTaskAutoDigest({
-    topicId: fields.topicId,
-    workspaceId: expectedOriginWsId,
-    title: fields.title,
-    harnessId: fields.harnessId,
-    providerId: fields.providerId,
-    modelId: fields.modelId,
-    modelSource: fields.modelSource,
-    reasoning: fields.reasoning,
-    description: fields.effectiveDescription,
-  });
-  if (parsed.digest === effDigest) return true;
-  if (fields.rawDescription.trim() === '' || isLegacyTitleCompatibleSummary(rec.summary, rec.title)) {
-    const emptyDigest = computeProjectTaskAutoDigest({
-      topicId: fields.topicId,
-      workspaceId: expectedOriginWsId,
-      title: fields.title,
-      harnessId: fields.harnessId,
-      providerId: fields.providerId,
-      modelId: fields.modelId,
-      modelSource: fields.modelSource,
-      reasoning: fields.reasoning,
-      description: '',
-    });
-    if (parsed.digest === emptyDigest) return true;
+  const base = {
+    topicId: core.topicId,
+    workspaceId,
+    title: core.title,
+    harnessId: core.harnessId,
+    providerId: core.providerId,
+    modelId: core.modelId,
+    modelSource: core.modelSource,
+    reasoning: core.reasoning,
+  };
+  if (digest === computeProjectTaskAutoDigest({ ...base, description: core.effectiveDescription })) {
+    return true;
+  }
+  if (allowEmptyLegacyDesc && digest === computeProjectTaskAutoDigest({ ...base, description: '' })) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * K01/K03：解析草案的原始目标项目（三态：known / unspecified / unknown）。
+ * 严禁将过滤后的 workspace_id=NULL 误判为「明确未指定」，也严禁把用户改选的项目当作原始值。
+ */
+function resolveDraftOriginWorkspace(
+  rec: AssistantActionDraft,
+  candidateWsIds: Array<string | null | undefined>,
+  getAllWsIds?: () => string[],
+): OriginWorkspaceState {
+  if (Object.prototype.hasOwnProperty.call(rec.payload, '_originWorkspaceId')) {
+    const raw = rec.payload._originWorkspaceId;
+    return typeof raw === 'string' && raw.length > 0
+      ? { kind: 'known', workspaceId: raw }
+      : { kind: 'unspecified' };
+  }
+  const core = extractProjectTaskOriginCore(rec);
+  if (core.parsedKey) {
+    if (doesAutoKeyDigestMatch(core.parsedKey.digest, null, core, core.allowEmptyLegacyDesc)) {
+      return { kind: 'unspecified' };
+    }
+    const tried = new Set<string>();
+    const testCandidate = (wsId: string | null | undefined): OriginWorkspaceState | null => {
+      if (!wsId || tried.has(wsId)) return null;
+      tried.add(wsId);
+      if (doesAutoKeyDigestMatch(core.parsedKey!.digest, wsId, core, core.allowEmptyLegacyDesc)) {
+        return { kind: 'known', workspaceId: wsId };
+      }
+      return null;
+    };
+    const fromSelf = testCandidate(rec.workspaceId);
+    if (fromSelf) return fromSelf;
+    for (const c of candidateWsIds) {
+      const hit = testCandidate(c);
+      if (hit) return hit;
+    }
+    if (getAllWsIds) {
+      for (const wsId of getAllWsIds()) {
+        const hit = testCandidate(wsId);
+        if (hit) return hit;
+      }
+    }
+    return { kind: 'unknown' };
+  }
+  if (rec.workspaceId !== null && (rec.status === 'pending' || rec.payload.directExecute === true)) {
+    return { kind: 'known', workspaceId: rec.workspaceId };
+  }
+  return { kind: 'unknown' };
+}
+
+/**
+ * K01/K03：统一判定两份自动键项目任务草案是否代表同一次原始请求。
+ * - 允许 e6deadd 空正文旧键与 b35cd2f 标题正文旧键在原始项目严格等价时互认；
+ * - 严格隔离 known(A) / known(B) / unspecified / unknown，绝不跨目标误合并。
+ */
+function areProjectTaskDraftsEquivalent(
+  a: AssistantActionDraft,
+  b: AssistantActionDraft,
+  candidateWsIds: Array<string | null | undefined>,
+  getAllWsIds?: () => string[],
+  precomputedOriginA?: OriginWorkspaceState,
+): boolean {
+  if ((a.topicId ?? null) !== (b.topicId ?? null)) return false;
+  if (a.title !== b.title) return false;
+  const coreA = extractProjectTaskOriginCore(a);
+  const coreB = extractProjectTaskOriginCore(b);
+  if (!coreA.parsedKey || !coreB.parsedKey || coreA.parsedKey.turnId !== coreB.parsedKey.turnId) return false;
+  if (
+    coreA.harnessId !== coreB.harnessId
+    || coreA.providerId !== coreB.providerId
+    || coreA.modelId !== coreB.modelId
+    || coreA.modelSource !== coreB.modelSource
+    || coreA.reasoning !== coreB.reasoning
+  ) {
+    return false;
+  }
+  if (coreA.effectiveDescription !== coreB.effectiveDescription) return false;
+  const originA = precomputedOriginA ?? resolveDraftOriginWorkspace(a, [a.workspaceId, b.workspaceId, ...candidateWsIds], getAllWsIds);
+  const originB = resolveDraftOriginWorkspace(b, [b.workspaceId, a.workspaceId, ...candidateWsIds], getAllWsIds);
+  if (originA.kind === 'unspecified' && originB.kind === 'unspecified') return true;
+  if (originA.kind === 'known' && originB.kind === 'known') {
+    return originA.workspaceId === originB.workspaceId;
+  }
+  if (originA.kind === 'unknown' && originB.kind === 'unknown') {
+    return coreA.parsedKey.digest === coreB.parsedKey.digest;
   }
   return false;
 }
@@ -1352,6 +1489,8 @@ export class PersonalAssistantRepository {
     observedAt: string | null;
     outcome: Record<string, unknown> | null;
     usage: Record<string, unknown> | null;
+    runtimeSessionId: string | null;
+    runtimeTurnId: string | null;
     lastError: string | null;
     createdAt: string;
     updatedAt: string;
@@ -1366,6 +1505,8 @@ export class PersonalAssistantRepository {
       observedAt: string | null;
       outcomeJson: string | null;
       usageJson: string | null;
+      runtimeSessionId: string | null;
+      runtimeTurnId: string | null;
       lastError: string | null;
       createdAt: string;
       updatedAt: string;
@@ -1373,6 +1514,7 @@ export class PersonalAssistantRepository {
       `SELECT occurrence_key AS occurrenceKey, watch_id AS watchId, watch_revision AS watchRevision,
               scheduled_for AS scheduledFor, phase, probe_attempts AS probeAttempts,
               observed_at AS observedAt, outcome_json AS outcomeJson, usage_json AS usageJson,
+              runtime_session_id AS runtimeSessionId, runtime_turn_id AS runtimeTurnId,
               last_error AS lastError, created_at AS createdAt, updated_at AS updatedAt
        FROM assistant_watch_occurrences WHERE occurrence_key=? LIMIT 1`,
       occurrenceKey,
@@ -1388,10 +1530,199 @@ export class PersonalAssistantRepository {
       observedAt: row.observedAt,
       outcome: row.outcomeJson ? safeJson<Record<string, unknown> | null>(row.outcomeJson, null) : null,
       usage: row.usageJson ? safeJson<Record<string, unknown> | null>(row.usageJson, null) : null,
+      runtimeSessionId: row.runtimeSessionId ?? null,
+      runtimeTurnId: row.runtimeTurnId ?? null,
       lastError: row.lastError,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
     };
+  }
+
+  /** K04：持久绑定守望计划时点与真实运行时会话/轮次，供预算抵扣与延迟 task_usage 识别。 */
+  bindWatchOccurrenceRuntimeTurn(
+    occurrenceKey: string,
+    sessionId: string,
+    turnId: string,
+    nowDate = new Date(),
+  ): void {
+    this.store.run(
+      `UPDATE assistant_watch_occurrences
+       SET runtime_session_id=?, runtime_turn_id=?, updated_at=?
+       WHERE occurrence_key=?`,
+      sessionId, turnId, nowDate.toISOString(), occurrenceKey,
+    );
+  }
+
+  /** K04：判断指定运行轮次是否归属于某个守望检查槽位（用于 watchCheckSessions 反注册后的延迟用量识别）。 */
+  isWatchOccurrenceRuntimeTurn(sessionId: string, turnId: string): boolean {
+    const row = this.store.get<{ n: number }>(
+      `SELECT 1 AS n FROM assistant_watch_occurrences
+       WHERE runtime_turn_id=? AND (runtime_session_id IS NULL OR runtime_session_id=?)
+       LIMIT 1`,
+      turnId, sessionId,
+    );
+    return Boolean(row);
+  }
+
+  /** K04：判断指定守望槽位（及其关联运行时轮次）是否已有持久化用量记录。 */
+  hasRecordedWatchUsage(
+    occurrenceKey: string,
+    runtimeSessionId?: string | null,
+    runtimeTurnId?: string | null,
+  ): boolean {
+    const byKey = this.store.get<{ n: number }>(
+      'SELECT 1 AS n FROM assistant_usage_turns WHERE turn_id=? LIMIT 1',
+      occurrenceKey,
+    );
+    if (byKey) return true;
+    if (runtimeTurnId) {
+      if (runtimeSessionId) {
+        const bySessionTurn = this.store.get<{ n: number }>(
+          'SELECT 1 AS n FROM assistant_usage_turns WHERE session_id=? AND turn_id=? LIMIT 1',
+          runtimeSessionId, runtimeTurnId,
+        );
+        if (bySessionTurn) return true;
+      }
+      const byTurn = this.store.get<{ n: number }>(
+        'SELECT 1 AS n FROM assistant_usage_turns WHERE turn_id=? LIMIT 1',
+        runtimeTurnId,
+      );
+      if (byTurn) return true;
+    }
+    return false;
+  }
+
+  /** K05/K08：查询所有尚未结算或放弃的守望执行记录，联表携带守望最新状态。 */
+  listPendingWatchOccurrences(): Array<{
+    occurrenceKey: string;
+    watchId: string;
+    watchRevision: number;
+    scheduledFor: string;
+    phase: 'claimed' | 'evaluated' | 'usage_recorded';
+    observedAt: string | null;
+    outcome: Record<string, unknown> | null;
+    usage: Record<string, unknown> | null;
+    runtimeSessionId: string | null;
+    runtimeTurnId: string | null;
+    createdAt: string;
+    watchExists: boolean;
+    currentRevision: number | null;
+    currentEnabled: boolean;
+    currentNextDueAt: string | null;
+    currentCursorGeneration: number | null;
+    originTopicId: string | null;
+  }> {
+    const rows = this.store.all<{
+      occurrenceKey: string;
+      watchId: string;
+      watchRevision: number;
+      scheduledFor: string;
+      phase: 'claimed' | 'evaluated' | 'usage_recorded';
+      observedAt: string | null;
+      outcomeJson: string | null;
+      usageJson: string | null;
+      runtimeSessionId: string | null;
+      runtimeTurnId: string | null;
+      createdAt: string;
+      currentWatchId: string | null;
+      currentRevision: number | null;
+      currentEnabled: number | null;
+      currentNextDueAt: string | null;
+      currentCursorGeneration: number | null;
+      originTopicId: string | null;
+    }>(
+      `SELECT o.occurrence_key AS occurrenceKey, o.watch_id AS watchId, o.watch_revision AS watchRevision,
+              o.scheduled_for AS scheduledFor, o.phase, o.observed_at AS observedAt,
+              o.outcome_json AS outcomeJson, o.usage_json AS usageJson,
+              o.runtime_session_id AS runtimeSessionId, o.runtime_turn_id AS runtimeTurnId,
+              o.created_at AS createdAt,
+              w.id AS currentWatchId, w.revision AS currentRevision, w.enabled AS currentEnabled,
+              w.next_due_at AS currentNextDueAt, w.cursor_generation AS currentCursorGeneration,
+              w.origin_topic_id AS originTopicId
+       FROM assistant_watch_occurrences o
+       LEFT JOIN assistant_watches w ON w.id = o.watch_id
+       WHERE o.phase IN ('claimed', 'evaluated', 'usage_recorded')
+       ORDER BY o.created_at ASC`,
+    );
+    return rows.map(r => ({
+      occurrenceKey: r.occurrenceKey,
+      watchId: r.watchId,
+      watchRevision: r.watchRevision,
+      scheduledFor: r.scheduledFor,
+      phase: r.phase,
+      observedAt: r.observedAt,
+      outcome: r.outcomeJson ? safeJson<Record<string, unknown> | null>(r.outcomeJson, null) : null,
+      usage: r.usageJson ? safeJson<Record<string, unknown> | null>(r.usageJson, null) : null,
+      runtimeSessionId: r.runtimeSessionId ?? null,
+      runtimeTurnId: r.runtimeTurnId ?? null,
+      createdAt: r.createdAt,
+      watchExists: Boolean(r.currentWatchId),
+      currentRevision: r.currentRevision,
+      currentEnabled: Boolean(r.currentEnabled),
+      currentNextDueAt: r.currentNextDueAt,
+      currentCursorGeneration: r.currentCursorGeneration,
+      originTopicId: r.originTopicId,
+    }));
+  }
+
+  /** 解析仍存在于 sessions 表中的合法记账会话 ID（守望被删或原话题缺失时回退助手主话题）。 */
+  resolveValidUsageSessionId(preferredTopicId?: string | null): string {
+    if (preferredTopicId) {
+      const exists = this.store.get<{ id: string }>('SELECT id FROM sessions WHERE id=? LIMIT 1', preferredTopicId);
+      if (exists) return exists.id;
+    }
+    return this.ensureHomeTopic().sessionId;
+  }
+
+  /** 从守望槽位载荷提取规范化用量与冻结统计日/时区。 */
+  extractOccurrenceUsage(
+    occ: {
+      observedAt: string | null;
+      createdAt: string;
+      usage: Record<string, unknown> | null;
+      outcome: Record<string, unknown> | null;
+    },
+    fallbackTimezone?: string,
+  ): {
+    usage: { inputTokens: number; outputTokens: number; calls: number; durationMs: number; costUsd?: number | null };
+    usageDay: string;
+    usageTimezone: string;
+    observedDate: Date;
+    usageTrackedByRuntime: boolean;
+  } {
+    const profileTz = fallbackTimezone || this.getProfile().timezone;
+    const obsAt = occ.observedAt ?? occ.createdAt;
+    const observedDate = new Date(obsAt);
+    const outcomeUsage = occ.outcome && typeof occ.outcome.usage === 'object' && occ.outcome.usage
+      ? occ.outcome.usage as Record<string, unknown> : null;
+    const rawUsage = occ.usage ?? outcomeUsage ?? null;
+    const usageTimezone = (rawUsage && typeof rawUsage._usageTimezone === 'string' && rawUsage._usageTimezone)
+      ? rawUsage._usageTimezone : profileTz;
+    const usageDay = (rawUsage && typeof rawUsage._usageDay === 'string' && rawUsage._usageDay)
+      ? rawUsage._usageDay : localDay(observedDate, usageTimezone);
+    const numOr = (val: unknown, def: number) => (typeof val === 'number' && Number.isFinite(val) ? val : def);
+    const costRaw = rawUsage?.costUsd;
+    const usage = {
+      calls: numOr(rawUsage?.calls, 1),
+      inputTokens: numOr(rawUsage?.inputTokens, 0),
+      outputTokens: numOr(rawUsage?.outputTokens, 0),
+      durationMs: numOr(rawUsage?.durationMs, 0),
+      ...(typeof costRaw === 'number' && Number.isFinite(costRaw) ? { costUsd: costRaw } : {}),
+    };
+    const usageTrackedByRuntime = Boolean(occ.outcome && occ.outcome.usageTrackedByRuntime === true);
+    return { usage, usageDay, usageTimezone, observedDate, usageTrackedByRuntime };
+  }
+
+  /** K08：将已过期/被修改/被删除守望的旧槽位置为 abandoned 并清空大载荷。 */
+  abandonWatchOccurrence(occurrenceKey: string, reason: string, nowDate = new Date()): void {
+    this.store.run(
+      `UPDATE assistant_watch_occurrences
+       SET phase='abandoned', outcome_json=NULL, usage_json=NULL, last_error=?, updated_at=?
+       WHERE occurrence_key=? AND phase <> 'settled'`,
+      reason.slice(0, 500),
+      nowDate.toISOString(),
+      occurrenceKey,
+    );
   }
 
   /** 原子领取守望计划时点（phase='claimed'）；若已领取则绝不重复覆盖。 */
@@ -1424,17 +1755,24 @@ export class PersonalAssistantRepository {
       observedAt: string;
       outcome: Record<string, unknown>;
       usage?: Record<string, unknown> | null;
+      runtimeSessionId?: string | null;
+      runtimeTurnId?: string | null;
     },
     nowDate = new Date(),
   ): void {
     this.store.run(
       `UPDATE assistant_watch_occurrences
-       SET phase=CASE WHEN phase IN ('usage_recorded','settled') THEN phase ELSE 'evaluated' END,
-           observed_at=?, outcome_json=?, usage_json=?, last_error=NULL, updated_at=?
+       SET phase=CASE WHEN phase IN ('usage_recorded','settled','abandoned') THEN phase ELSE 'evaluated' END,
+           observed_at=?, outcome_json=?, usage_json=?,
+           runtime_session_id=coalesce(?, runtime_session_id),
+           runtime_turn_id=coalesce(?, runtime_turn_id),
+           last_error=NULL, updated_at=?
        WHERE occurrence_key=?`,
       input.observedAt,
       JSON.stringify(input.outcome),
       input.usage ? JSON.stringify(input.usage) : null,
+      input.runtimeSessionId ?? null,
+      input.runtimeTurnId ?? null,
       nowDate.toISOString(),
       occurrenceKey,
     );
@@ -1694,6 +2032,7 @@ export class PersonalAssistantRepository {
         throw new ApiError(40001, '单次提醒时间已过，请重新选择未来时间');
       }
       const now = nowDate.toISOString();
+      const nextRevision = existing.revision + 1;
       this.store.run(
         `UPDATE assistant_watches SET
           title=?, prompt=?, workspace_id=?, rule_json=?, timezone=?,
@@ -1714,14 +2053,136 @@ export class PersonalAssistantRepository {
         nextDueAt,
         now, id, existing.revision,
       );
+      // K08：守望配置已更新，旧版本已记账记录立即放弃并清空载荷；已评估但未记账的尝试同事务补账后放弃（失败则保留待恢复）。
+      this.store.run(
+        `UPDATE assistant_watch_occurrences
+         SET phase='abandoned', outcome_json=NULL, usage_json=NULL, last_error='watch_updated', updated_at=?
+         WHERE watch_id=? AND watch_revision < ? AND phase='usage_recorded'`,
+        now, id, nextRevision,
+      );
+      const staleEvaluated = this.store.all<{
+        occurrenceKey: string;
+        observedAt: string | null;
+        createdAt: string;
+        outcomeJson: string | null;
+        usageJson: string | null;
+        runtimeSessionId: string | null;
+        runtimeTurnId: string | null;
+      }>(
+        `SELECT occurrence_key AS occurrenceKey, observed_at AS observedAt, created_at AS createdAt,
+                outcome_json AS outcomeJson, usage_json AS usageJson,
+                runtime_session_id AS runtimeSessionId, runtime_turn_id AS runtimeTurnId
+         FROM assistant_watch_occurrences
+         WHERE watch_id=? AND watch_revision < ? AND phase='evaluated'`,
+        id, nextRevision,
+      );
+      const profileTz = this.getProfile().timezone;
+      const usageSessionId = this.resolveValidUsageSessionId(existing.originTopicId);
+      for (const row of staleEvaluated) {
+        const parsedOutcome = row.outcomeJson ? safeJson<Record<string, unknown> | null>(row.outcomeJson, null) : null;
+        const parsedUsage = row.usageJson ? safeJson<Record<string, unknown> | null>(row.usageJson, null) : null;
+        const alreadyRecorded = this.hasRecordedWatchUsage(row.occurrenceKey, row.runtimeSessionId, row.runtimeTurnId);
+        if (alreadyRecorded) {
+          this.abandonWatchOccurrence(row.occurrenceKey, 'watch_updated', nowDate);
+          continue;
+        }
+        const extracted = this.extractOccurrenceUsage(
+          { observedAt: row.observedAt, createdAt: row.createdAt, usage: parsedUsage, outcome: parsedOutcome },
+          profileTz,
+        );
+        if (extracted.usageTrackedByRuntime && extracted.usage.calls === 0) {
+          this.abandonWatchOccurrence(row.occurrenceKey, 'watch_updated', nowDate);
+          continue;
+        }
+        try {
+          this.recordUsageTurn({
+            sessionId: usageSessionId,
+            turnId: row.occurrenceKey,
+            kind: 'watch',
+            usage: extracted.usage,
+            usageDayOverride: { day: extracted.usageDay, timezone: extracted.usageTimezone },
+          }, extracted.observedDate);
+          this.abandonWatchOccurrence(row.occurrenceKey, 'watch_updated', nowDate);
+        } catch (error) {
+          this.recordWatchOccurrenceError(
+            row.occurrenceKey,
+            error instanceof Error ? error.message : String(error),
+            nowDate,
+          );
+        }
+      }
       return this.getWatch(id)!;
     });
   }
 
-  deleteWatch(id: string): { id: string } {
-    const info = this.store.run('DELETE FROM assistant_watches WHERE id=?', id);
-    if (Number(info.changes) === 0) throw new ApiError(40401, '守望或计划不存在');
-    return { id };
+  deleteWatch(id: string, nowDate = new Date()): { id: string } {
+    return this.store.transaction(() => {
+      const existing = this.getWatch(id);
+      if (!existing) throw new ApiError(40401, '守望或计划不存在');
+      // K05：删除守望前在同一事务内尽力补齐所有待入账消耗；补账失败时保留未入账 occurrence（表已无级联删除），防止退回当日额度。
+      const pendingRows = this.store.all<{
+        occurrenceKey: string;
+        phase: 'claimed' | 'evaluated';
+        observedAt: string | null;
+        createdAt: string;
+        outcomeJson: string | null;
+        usageJson: string | null;
+        runtimeSessionId: string | null;
+        runtimeTurnId: string | null;
+      }>(
+        `SELECT occurrence_key AS occurrenceKey, phase, observed_at AS observedAt, created_at AS createdAt,
+                outcome_json AS outcomeJson, usage_json AS usageJson,
+                runtime_session_id AS runtimeSessionId, runtime_turn_id AS runtimeTurnId
+         FROM assistant_watch_occurrences
+         WHERE watch_id=? AND phase IN ('claimed', 'evaluated')`,
+        id,
+      );
+      const profileTz = this.getProfile().timezone;
+      const usageSessionId = this.resolveValidUsageSessionId(existing.originTopicId);
+      for (const row of pendingRows) {
+        const alreadyRecorded = this.hasRecordedWatchUsage(row.occurrenceKey, row.runtimeSessionId, row.runtimeTurnId);
+        if (alreadyRecorded) {
+          this.store.run('DELETE FROM assistant_watch_occurrences WHERE occurrence_key=?', row.occurrenceKey);
+          continue;
+        }
+        const parsedOutcome = row.outcomeJson ? safeJson<Record<string, unknown> | null>(row.outcomeJson, null) : null;
+        const parsedUsage = row.usageJson ? safeJson<Record<string, unknown> | null>(row.usageJson, null) : null;
+        const extracted = this.extractOccurrenceUsage(
+          { observedAt: row.observedAt, createdAt: row.createdAt, usage: parsedUsage, outcome: parsedOutcome },
+          profileTz,
+        );
+        if (extracted.usageTrackedByRuntime && row.phase === 'evaluated' && extracted.usage.calls === 0) {
+          this.store.run('DELETE FROM assistant_watch_occurrences WHERE occurrence_key=?', row.occurrenceKey);
+          continue;
+        }
+        if (row.phase === 'evaluated') {
+          try {
+            this.recordUsageTurn({
+              sessionId: usageSessionId,
+              turnId: row.occurrenceKey,
+              kind: 'watch',
+              usage: extracted.usage,
+              usageDayOverride: { day: extracted.usageDay, timezone: extracted.usageTimezone },
+            }, extracted.observedDate);
+            this.store.run('DELETE FROM assistant_watch_occurrences WHERE occurrence_key=?', row.occurrenceKey);
+          } catch (error) {
+            this.recordWatchOccurrenceError(
+              row.occurrenceKey,
+              error instanceof Error ? error.message : String(error),
+              nowDate,
+            );
+          }
+        }
+        // phase='claimed' 且尚未入账时保留记录，避免执行中/崩溃后删除守望退回额度；由 reconcileStaleWatchOccurrences 统一收口。
+      }
+      this.store.run(
+        `DELETE FROM assistant_watch_occurrences WHERE watch_id=? AND phase IN ('settled','abandoned','usage_recorded')`,
+        id,
+      );
+      const info = this.store.run('DELETE FROM assistant_watches WHERE id=?', id);
+      if (Number(info.changes) === 0) throw new ApiError(40401, '守望或计划不存在');
+      return { id };
+    });
   }
 
   /**
@@ -2179,11 +2640,29 @@ export class PersonalAssistantRepository {
 
       const profile = this.getProfile();
       const targetWorkspaceId = input.workspaceId !== undefined ? input.workspaceId : draft.workspaceId;
+      let cachedAllWsIds: string[] | null = null;
+      const getAllWsIds = () => {
+        if (cachedAllWsIds === null) {
+          cachedAllWsIds = this.store.all<{ id: string }>('SELECT id FROM workspaces').map(r => r.id);
+        }
+        return cachedAllWsIds;
+      };
+      // K01/K03：确认前先基于不可变原字段与自动键摘要解析三态原始项目，严禁把过滤后的 NULL 或用户改选值写入 _originWorkspaceId。
+      const draftOrigin = resolveDraftOriginWorkspace(
+        draft,
+        [draft.workspaceId ?? null, targetWorkspaceId ?? null],
+        getAllWsIds,
+      );
+      const originWsPatch: Record<string, unknown> = Object.prototype.hasOwnProperty.call(draft.payload, '_originWorkspaceId')
+        ? { _originWorkspaceId: draft.payload._originWorkspaceId ?? null }
+        : draftOrigin.kind === 'known'
+          ? { _originWorkspaceId: draftOrigin.workspaceId }
+          : draftOrigin.kind === 'unspecified'
+            ? { _originWorkspaceId: null }
+            : {};
       // I02：不可变原始请求元数据优先保留确认前快照，严禁 payloadOverride 覆盖幂等判等字段。
       const originMeta: Record<string, unknown> = {
-        _originWorkspaceId: Object.prototype.hasOwnProperty.call(draft.payload, '_originWorkspaceId')
-          ? (draft.payload._originWorkspaceId ?? null)
-          : (draft.workspaceId ?? null),
+        ...originWsPatch,
         _originDescription: Object.prototype.hasOwnProperty.call(draft.payload, '_originDescription')
           ? (typeof draft.payload._originDescription === 'string' ? draft.payload._originDescription : '')
           : resolveEffectiveProjectTaskDescription(draft.payload, draft.summary, draft.title),
@@ -2214,43 +2693,44 @@ export class PersonalAssistantRepository {
       const now = nowDate.toISOString();
 
       if (draft.draftKind === 'project_task') {
-        // J01/J03：按精确摘要构造兄弟候选键并严格核验等价性（不再用宽泛 LIKE 全扫同轮无关请求）。
-        const parsedKey = parseProjectTaskAutoKey(draft.idempotencyKey);
+        // K01/K03：基于统一三态原始项目与等价正文构造精确兄弟候选键，互认 e6deadd 空正文与 b35cd2f 标题正文双格式，严禁跨目标误合并。
+        const draftCore = extractProjectTaskOriginCore(draft);
+        const parsedKey = draftCore.parsedKey;
         if (parsedKey) {
-          const draftHasOriginWs = Object.prototype.hasOwnProperty.call(draft.payload, '_originWorkspaceId');
-          const draftHasOriginDesc = Object.prototype.hasOwnProperty.call(draft.payload, '_originDescription');
-          const originWs = originMeta._originWorkspaceId as string | null;
-          const originDesc = String(originMeta._originDescription ?? '').trim();
-          const originRawDesc = String(originMeta._originRawDescription ?? '').trim();
-          const originHarness = (originMeta._originHarnessId as string | null) ?? null;
-          const originProvider = (originMeta._originProviderId as string | null) ?? null;
-          const originModel = (originMeta._originModelId as string | null) ?? null;
-          const originSource = (originMeta._originModelSource as string | null) ?? null;
-          const originReasoning = (originMeta._originReasoning as string | null) ?? null;
-
+          const originDesc = draftCore.effectiveDescription;
           const candidateKeys = new Set<string>([
             `proj:${parsedKey.turnId}:req:${parsedKey.digest}`,
             `proj:${parsedKey.turnId}:confirm:${parsedKey.digest}`,
             `proj:${parsedKey.turnId}:direct:${parsedKey.digest}`,
           ]);
-          // 仅对旧库非 req 键且空描述兼容场景补算对应摘要键，避免新库不同正文误碰撞。
-          if (!draftHasOriginWs && parsedKey.mode !== 'req' && originRawDesc === '') {
-            for (const wsCandidate of new Set<string | null>([originWs, targetWorkspaceId ?? null])) {
-              for (const descCandidate of [originDesc, '']) {
-                const d = computeProjectTaskAutoDigest({
-                  topicId: draft.topicId ?? null,
-                  workspaceId: wsCandidate,
-                  title: draft.title,
-                  harnessId: originHarness,
-                  providerId: originProvider,
-                  modelId: originModel,
-                  modelSource: originSource,
-                  reasoning: originReasoning,
-                  description: descCandidate,
-                });
-                for (const m of ['req', 'confirm', 'direct'] as const) {
-                  candidateKeys.add(`proj:${parsedKey.turnId}:${m}:${d}`);
-                }
+          const wsForLookup: Array<string | null> = draftOrigin.kind === 'known'
+            ? [draftOrigin.workspaceId]
+            : draftOrigin.kind === 'unspecified'
+              ? [null]
+              : [];
+          const rawTrimmed = draftCore.rawDescription.trim();
+          const descCandidates = new Set<string>([originDesc]);
+          if (
+            originDesc === draft.title.trim()
+            && (rawTrimmed === '' || rawTrimmed === draft.title.trim())
+          ) {
+            descCandidates.add('');
+          }
+          for (const wsCandidate of wsForLookup) {
+            for (const descCandidate of descCandidates) {
+              const d = computeProjectTaskAutoDigest({
+                topicId: draftCore.topicId,
+                workspaceId: wsCandidate,
+                title: draftCore.title,
+                harnessId: draftCore.harnessId,
+                providerId: draftCore.providerId,
+                modelId: draftCore.modelId,
+                modelSource: draftCore.modelSource,
+                reasoning: draftCore.reasoning,
+                description: descCandidate,
+              });
+              for (const m of ['req', 'confirm', 'direct'] as const) {
+                candidateKeys.add(`proj:${parsedKey.turnId}:${m}:${d}`);
               }
             }
           }
@@ -2266,118 +2746,13 @@ export class PersonalAssistantRepository {
               siblingRows.push(row);
             }
           }
-          const isEquivalentSibling = (other: AssistantActionDraft): boolean => {
-            if ((other.topicId ?? null) !== (draft.topicId ?? null)) return false;
-            if (other.title !== draft.title) return false;
-            const otherParsed = parseProjectTaskAutoKey(other.idempotencyKey);
-            if (!otherParsed) return false;
-            const otherHasOriginWs = Object.prototype.hasOwnProperty.call(other.payload, '_originWorkspaceId');
-            const otherHasOriginDesc = Object.prototype.hasOwnProperty.call(other.payload, '_originDescription');
-            const otherOriginWs = otherHasOriginWs
-              ? ((other.payload._originWorkspaceId as string | null) ?? null)
-              : (other.workspaceId ?? null);
-            const otherHarness = Object.prototype.hasOwnProperty.call(other.payload, '_originHarnessId')
-              ? ((other.payload._originHarnessId as string | null) ?? null) : ((other.payload.harnessId as string | null) ?? null);
-            const otherProvider = Object.prototype.hasOwnProperty.call(other.payload, '_originProviderId')
-              ? ((other.payload._originProviderId as string | null) ?? null) : ((other.payload.providerId as string | null) ?? null);
-            const otherModel = Object.prototype.hasOwnProperty.call(other.payload, '_originModelId')
-              ? ((other.payload._originModelId as string | null) ?? null) : ((other.payload.modelId as string | null) ?? null);
-            const otherSource = Object.prototype.hasOwnProperty.call(other.payload, '_originModelSource')
-              ? ((other.payload._originModelSource as string | null) ?? null) : ((other.payload.modelSource as string | null) ?? null);
-            const otherReasoning = Object.prototype.hasOwnProperty.call(other.payload, '_originReasoning')
-              ? ((other.payload._originReasoning as string | null) ?? null) : ((other.payload.reasoning as string | null) ?? null);
-            if (
-              otherHarness !== originHarness
-              || otherProvider !== originProvider
-              || otherModel !== originModel
-              || otherSource !== originSource
-              || otherReasoning !== originReasoning
-            ) {
-              return false;
-            }
-            const otherDesc = otherHasOriginDesc
-              ? String(other.payload._originDescription ?? '').trim()
-              : resolveEffectiveProjectTaskDescription(other.payload, other.summary, other.title);
-            // 正文校验：双方任一存在不可变 _originDescription 时严格相等，绝不走空正文宽松兼容（J03）。
-            if (draftHasOriginDesc || otherHasOriginDesc) {
-              if (otherDesc !== originDesc) return false;
-            } else if (otherDesc !== originDesc) {
-              const otherStoredDesc = typeof other.payload.description === 'string' ? other.payload.description.trim() : '';
-              if (!(
-                (originRawDesc === '' || otherStoredDesc === '')
-                && (otherDesc === '' || isLegacyTitleCompatibleSummary(other.summary, other.title))
-                && originDesc === draft.title.trim()
-              )) {
-                return false;
-              }
-            }
-            // 项目校验（J01 + J03）：
-            // - 双方均有 _originWorkspaceId -> 严格相等；
-            // - 新库 vs 旧库 -> 仅当旧库缺少 _originWorkspaceId 且摘要精确证明等价时允许；
-            // - 双旧库（例如未授权 A 的 confirm:<D(A)> [workspace_id=NULL] vs 授权 A 的 direct:<D(A)> [workspace_id=A]）-> 密码学摘要精确证明等价。
-            if (otherOriginWs === originWs) {
-              if (draftHasOriginWs && otherHasOriginWs) {
-                return otherParsed.digest === parsedKey.digest;
-              }
-              return true;
-            }
-            if (draftHasOriginWs && otherHasOriginWs) return false;
-            if (draftHasOriginWs && !otherHasOriginWs) {
-              return isLegacyKeyWorkspaceProvablyEquivalent(other, originWs, {
-                topicId: draft.topicId ?? null,
-                title: draft.title,
-                harnessId: originHarness,
-                providerId: originProvider,
-                modelId: originModel,
-                modelSource: originSource,
-                reasoning: originReasoning,
-                effectiveDescription: originDesc,
-                rawDescription: originRawDesc,
-              });
-            }
-            if (!draftHasOriginWs && otherHasOriginWs) {
-              return isLegacyKeyWorkspaceProvablyEquivalent(draft, otherOriginWs, {
-                topicId: draft.topicId ?? null,
-                title: draft.title,
-                harnessId: originHarness,
-                providerId: originProvider,
-                modelId: originModel,
-                modelSource: originSource,
-                reasoning: originReasoning,
-                effectiveDescription: originDesc,
-                rawDescription: originRawDesc,
-              });
-            }
-            // 双旧库：仅在一方为未授权置空的非 direct 草案且双方自动键摘要精确等于对方项目摘要时视为等价。
-            if (originWs === null && otherOriginWs !== null && draft.payload.directExecute !== true) {
-              return otherParsed.digest === parsedKey.digest && isLegacyKeyWorkspaceProvablyEquivalent(draft, otherOriginWs, {
-                topicId: draft.topicId ?? null,
-                title: draft.title,
-                harnessId: originHarness,
-                providerId: originProvider,
-                modelId: originModel,
-                modelSource: originSource,
-                reasoning: originReasoning,
-                effectiveDescription: originDesc,
-                rawDescription: originRawDesc,
-              });
-            }
-            if (otherOriginWs === null && originWs !== null && other.payload.directExecute !== true) {
-              return otherParsed.digest === parsedKey.digest && isLegacyKeyWorkspaceProvablyEquivalent(other, originWs, {
-                topicId: draft.topicId ?? null,
-                title: draft.title,
-                harnessId: originHarness,
-                providerId: originProvider,
-                modelId: originModel,
-                modelSource: originSource,
-                reasoning: originReasoning,
-                effectiveDescription: originDesc,
-                rawDescription: originRawDesc,
-              });
-            }
-            return false;
-          };
-          const equivalents = siblingRows.map(mapDraft).filter(isEquivalentSibling);
+          const equivalents = siblingRows.map(mapDraft).filter(other => areProjectTaskDraftsEquivalent(
+            draft,
+            other,
+            [draft.workspaceId ?? null, targetWorkspaceId ?? null],
+            getAllWsIds,
+            draftOrigin,
+          ));
           const confirmedEquivalents = equivalents.filter(s => s.status === 'confirmed' && s.resultEntityKind === 'project_task' && s.resultEntityId);
           const distinctTaskIds = [...new Set(confirmedEquivalents.map(s => s.resultEntityId!))];
           if (distinctTaskIds.length > 1) {
@@ -2889,45 +3264,25 @@ export class PersonalAssistantRepository {
         && getOriginField(rec, '_originModelSource', 'modelSource') === (input.modelSource ?? undefined)
         && getOriginField(rec, '_originReasoning', 'reasoning') === (input.reasoning ?? undefined)
       );
+      let cachedAllWsIds: string[] | null = null;
+      const getAllWsIds = () => {
+        if (cachedAllWsIds === null) {
+          cachedAllWsIds = this.store.all<{ id: string }>('SELECT id FROM workspaces').map(r => r.id);
+        }
+        return cachedAllWsIds;
+      };
       const originWorkspaceMatches = (rec: AssistantActionDraft) => {
-        if (Object.prototype.hasOwnProperty.call(rec.payload, '_originWorkspaceId')) {
-          return (rec.payload._originWorkspaceId ?? null) === originWsId;
-        }
-        if ((rec.workspaceId ?? null) === originWsId) return true;
-        // 历史未记录 _originWorkspaceId 的已确认待确认卡：仅当原请求未指定项目且键摘要可证明匹配时允许（含空描述旧键）。
-        if (rec.status === 'confirmed' && rec.payload.directExecute !== true && originWsId === null) {
-          const parsed = parseProjectTaskAutoKey(rec.idempotencyKey);
-          if (!parsed) return true;
-          const baseFields = {
-            topicId: input.topicId,
-            workspaceId: null,
-            title: input.title,
-            harnessId: input.harnessId ?? null,
-            providerId: input.providerId ?? null,
-            modelId: input.modelId ?? null,
-            modelSource: input.modelSource ?? null,
-            reasoning: input.reasoning ?? null,
-          };
-          const nullWsDigest = computeProjectTaskAutoDigest({ ...baseFields, description: input.effectiveDescription });
-          if (parsed.digest === nullWsDigest) return true;
-          if (input.rawDescription.trim() === '' || isLegacyTitleCompatibleSummary(rec.summary, rec.title)) {
-            const emptyNullWsDigest = computeProjectTaskAutoDigest({ ...baseFields, description: '' });
-            if (parsed.digest === emptyNullWsDigest) return true;
+        // 显式自定义键且无自动键的老行兼容语义（保留已有测试行为）。
+        if (!parseProjectTaskAutoKey(rec.idempotencyKey)) {
+          if (Object.prototype.hasOwnProperty.call(rec.payload, '_originWorkspaceId')) {
+            return (rec.payload._originWorkspaceId ?? null) === originWsId;
           }
-          return false;
+          if ((rec.workspaceId ?? null) === originWsId) return true;
+          return rec.status === 'confirmed' && rec.payload.directExecute !== true && originWsId === null;
         }
-        // J01：旧库未授权 A 生成的 confirm:<D(A)> 且 workspace_id=NULL，仅在自动键密码学摘要精确证明等于 A 时放行。
-        return isLegacyKeyWorkspaceProvablyEquivalent(rec, originWsId, {
-          topicId: input.topicId,
-          title: input.title,
-          harnessId: input.harnessId ?? null,
-          providerId: input.providerId ?? null,
-          modelId: input.modelId ?? null,
-          modelSource: input.modelSource ?? null,
-          reasoning: input.reasoning ?? null,
-          effectiveDescription: input.effectiveDescription,
-          rawDescription: input.rawDescription,
-        });
+        const resolved = resolveDraftOriginWorkspace(rec, [originWsId, rec.workspaceId ?? null], getAllWsIds);
+        if (originWsId === null) return resolved.kind === 'unspecified';
+        return resolved.kind === 'known' && resolved.workspaceId === originWsId;
       };
       const effectiveDescMatches = (rec: AssistantActionDraft, allowEmptyLegacy: boolean) => {
         if (Object.prototype.hasOwnProperty.call(rec.payload, '_originDescription')) {
@@ -3191,8 +3546,8 @@ export class PersonalAssistantRepository {
   getDailyUsageSummary(date = new Date()): AssistantUsageSummary {
     const profile = this.getProfile();
     const day = localDay(date, profile.timezone);
-    const rows = this.store.all<{ turnId: string; kind: string; usageJson: string }>(
-      'SELECT turn_id AS turnId, kind, usage_json AS usageJson FROM assistant_usage_turns WHERE usage_day=?',
+    const rows = this.store.all<{ sessionId: string; turnId: string; kind: string; usageJson: string }>(
+      'SELECT session_id AS sessionId, turn_id AS turnId, kind, usage_json AS usageJson FROM assistant_usage_turns WHERE usage_day=?',
       day,
     );
     let inputTokens = 0;
@@ -3204,9 +3559,11 @@ export class PersonalAssistantRepository {
     let proactiveRuns = 0;
     let memoryUpkeepRuns = 0;
     const recordedTurnIds = new Set<string>();
+    const recordedSessionTurns = new Set<string>();
 
     for (const row of rows) {
       recordedTurnIds.add(row.turnId);
+      recordedSessionTurns.add(`${row.sessionId}:${row.turnId}`);
       if (row.kind === 'watch' || row.kind === 'proactive') proactiveRuns++;
       if (row.kind === 'memory_upkeep') memoryUpkeepRuns++;
       const u = safeJson<{ inputTokens?: number; outputTokens?: number; calls?: number; durationMs?: number; costUsd?: number | null }>(
@@ -3221,21 +3578,29 @@ export class PersonalAssistantRepository {
       else costKnown = false;
     }
 
-    // J04：将已领取或已完成探针但尚未成功入账的当日守望消耗纳入预占统计，防止首笔写账失败后同批/次批/重启突破每日上限。
+    // J04/K04：将已领取或已完成探针但尚未成功入账的当日守望消耗纳入预占统计；
+    // 若对应计划时点或关联的运行时轮次（sessionId+turnId / turnId）已实际落账，立即抵扣预占，绝不双计。
     const pendingOccs = this.store.all<{
       occurrenceKey: string;
       phase: string;
       observedAt: string | null;
       usageJson: string | null;
+      runtimeSessionId: string | null;
+      runtimeTurnId: string | null;
       createdAt: string;
     }>(
       `SELECT occurrence_key AS occurrenceKey, phase, observed_at AS observedAt,
-              usage_json AS usageJson, created_at AS createdAt
+              usage_json AS usageJson, runtime_session_id AS runtimeSessionId,
+              runtime_turn_id AS runtimeTurnId, created_at AS createdAt
        FROM assistant_watch_occurrences
        WHERE phase IN ('claimed', 'evaluated')`,
     );
     for (const occ of pendingOccs) {
       if (recordedTurnIds.has(occ.occurrenceKey)) continue;
+      if (occ.runtimeSessionId && occ.runtimeTurnId && recordedSessionTurns.has(`${occ.runtimeSessionId}:${occ.runtimeTurnId}`)) {
+        continue;
+      }
+      if (occ.runtimeTurnId && recordedTurnIds.has(occ.runtimeTurnId)) continue;
       const u = occ.usageJson
         ? safeJson<{
             inputTokens?: number;

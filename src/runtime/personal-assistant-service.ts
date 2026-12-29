@@ -101,7 +101,13 @@ export interface PersonalAssistantServiceOptions {
   /** 受限完整轮次检查执行器（由 server.ts 真实装配至 Agent 引擎链路）。 */
   fullTurnRunner?: (
     watch: AssistantWatch,
-    ctx: { now: Date; scheduledFor: string; workspaceRootPath: string | null },
+    ctx: {
+      now: Date;
+      scheduledFor: string;
+      workspaceRootPath: string | null;
+      /** K04：启动真实运行时轮次后立即回传 sessionId/turnId，持久绑定计划时点与运行轮次。 */
+      onRuntimeTurnStarted?: (info: { sessionId: string; turnId: string }) => void;
+    },
   ) => Promise<WatchProbeOutcome>;
   /** 校验并规范化助手底座配置（禁止无效自由文本模型与空厂商共享连接）。 */
   validateEngineSpec?: (spec: AssistantEngineSpec) => AssistantEngineSpec;
@@ -340,6 +346,8 @@ export class PersonalAssistantService {
   /** 记录当前活跃的完整轮次守望检查会话，以便 task_usage 准确计为 kind='watch'。 */
   /** I07：当 saveWatchOccurrenceEvaluated 写盘失败时暂存的同进程兜底评估结果（上限 256 FIFO）。 */
   private readonly inMemoryEvaluatedOccurrences = new Map<string, CachedWatchEvaluation>();
+  /** K04/K08：记录正在异步执行 evaluateWatch 的 occurrenceKey，防止被后台旧账收口误标记 abandoned。 */
+  private readonly inFlightOccurrenceKeys = new Set<string>();
   private readonly watchCheckSessions = new Set<string>();
   private timer?: ReturnType<typeof setTimeout>;
   private readonly activeTasks = new Set<Promise<void>>();
@@ -671,6 +679,9 @@ export class PersonalAssistantService {
     let kind: 'chat' | 'watch' | 'proactive' | undefined;
     if (this.watchCheckSessions.has(sessionId)) {
       kind = 'watch';
+    } else if (this.repository.isWatchOccurrenceRuntimeTurn(sessionId, turnId)) {
+      // K04：守望会话在 finally 中反注册后，延迟到达的 task_usage 仍按持久绑定精确识别为 watch。
+      kind = 'watch';
     } else if (this.repository.getTopic(sessionId)) {
       kind = 'chat';
     } else {
@@ -885,7 +896,10 @@ export class PersonalAssistantService {
   }
 
   deleteWatch(id: string): { id: string } {
-    const result = this.repository.deleteWatch(id);
+    const result = this.repository.deleteWatch(id, this.now());
+    for (const [key, entry] of this.inMemoryEvaluatedOccurrences) {
+      if (entry.watchId === id) this.inMemoryEvaluatedOccurrences.delete(key);
+    }
     this.emit({ entity: 'watch', action: 'deleted', id: result.id });
     this.reschedule();
     return result;
@@ -914,6 +928,7 @@ export class PersonalAssistantService {
   private async evaluateWatch(
     watch: AssistantWatch,
     ctx: { now: Date; scheduledFor: string; workspaceRootPath: string | null },
+    occurrenceKey?: string,
   ): Promise<WatchProbeOutcome> {
     if (watch.checkMode === 'full_turn') {
       if (!this.fullTurnRunner) {
@@ -925,7 +940,16 @@ export class PersonalAssistantService {
           summary: '无法执行完整轮次检查，请核对运行时配置',
         };
       }
-      return this.fullTurnRunner(watch, ctx);
+      return this.fullTurnRunner(watch, {
+        ...ctx,
+        ...(occurrenceKey ? {
+          onRuntimeTurnStarted: ({ sessionId, turnId }) => {
+            try {
+              this.repository.bindWatchOccurrenceRuntimeTurn(occurrenceKey, sessionId, turnId, this.now());
+            } catch { /* 绑定失败不中断运行，后续评估结果仍携带 evidence.sessionId/turnId 兜底 */ }
+          },
+        } : {}),
+      });
     }
     if (this.probeRunner) {
       return this.probeRunner(watch, ctx);
@@ -1216,10 +1240,86 @@ export class PersonalAssistantService {
         const oldest = this.inMemoryEvaluatedOccurrences.keys().next().value;
         if (oldest !== undefined) this.inMemoryEvaluatedOccurrences.delete(oldest);
       };
-      const runAtomicOp = (occurrenceKey: string, apply: () => { triggered?: boolean; failed?: boolean; skipped?: boolean }): boolean => {
+      /** K05/K08：收口所有已删除、已改版、已暂停或已跨槽位的待恢复守望记录（补账后标记 abandoned 并清空载荷，绝不发过时通知）。 */
+      const reconcileStaleWatchOccurrences = () => {
+        const pendingList = this.repository.listPendingWatchOccurrences();
+        for (const occ of pendingList) {
+          if (this.disposed || this.signal?.aborted) break;
+          if (this.inFlightOccurrenceKeys.has(occ.occurrenceKey)) continue;
+          const currentSlotKey = occ.currentNextDueAt
+            ? `watch:${occ.watchId}:${occ.currentNextDueAt}:gen${occ.currentCursorGeneration ?? 0}`
+            : null;
+          const isStale = !occ.watchExists
+            || occ.watchRevision !== occ.currentRevision
+            || !occ.currentEnabled
+            || (currentSlotKey !== null && occ.occurrenceKey !== currentSlotKey);
+          if (!isStale) continue;
+          this.inMemoryEvaluatedOccurrences.delete(occ.occurrenceKey);
+          const staleReason = !occ.watchExists
+            ? 'watch_deleted'
+            : occ.watchRevision !== occ.currentRevision
+              ? 'watch_revision_changed'
+              : !occ.currentEnabled
+                ? 'watch_paused'
+                : 'watch_slot_superseded';
+          if (occ.phase === 'usage_recorded') {
+            try {
+              this.repository.abandonWatchOccurrence(occ.occurrenceKey, staleReason, this.now());
+            } catch (error) {
+              firstStorageError ??= error;
+            }
+            continue;
+          }
+          // claimed / evaluated：先核对或补齐已发生的消耗，补账成功后再放弃并清空载荷（失败则保留待下次重试）。
+          const alreadyRecorded = this.repository.hasRecordedWatchUsage(
+            occ.occurrenceKey, occ.runtimeSessionId, occ.runtimeTurnId,
+          );
+          if (alreadyRecorded) {
+            try {
+              this.repository.abandonWatchOccurrence(occ.occurrenceKey, staleReason, this.now());
+            } catch (error) {
+              firstStorageError ??= error;
+            }
+            continue;
+          }
+          const extracted = this.repository.extractOccurrenceUsage(occ, this.getProfile().timezone);
+          if (extracted.usageTrackedByRuntime && occ.phase === 'evaluated' && extracted.usage.calls === 0) {
+            try {
+              this.repository.abandonWatchOccurrence(occ.occurrenceKey, staleReason, this.now());
+            } catch (error) {
+              firstStorageError ??= error;
+            }
+            continue;
+          }
+          try {
+            const sessionId = this.repository.resolveValidUsageSessionId(occ.originTopicId);
+            this.repository.recordUsageTurn({
+              sessionId,
+              turnId: occ.occurrenceKey,
+              kind: 'watch',
+              usage: extracted.usage,
+              usageDayOverride: { day: extracted.usageDay, timezone: extracted.usageTimezone },
+            }, extracted.observedDate);
+            this.repository.abandonWatchOccurrence(occ.occurrenceKey, staleReason, this.now());
+          } catch (error) {
+            firstStorageError ??= error;
+            try {
+              this.repository.recordWatchOccurrenceError(
+                occ.occurrenceKey,
+                error instanceof Error ? error.message : String(error),
+                this.now(),
+              );
+            } catch { /* 忽略次生错误 */ }
+          }
+        }
+      };
+      const runAtomicOp = (occurrenceKey: string, apply: () => { triggered?: boolean; failed?: boolean; skipped?: boolean; abandonedReason?: string }): boolean => {
         try {
           const res = apply();
           this.inMemoryEvaluatedOccurrences.delete(occurrenceKey);
+          if (res.abandonedReason) {
+            try { this.repository.abandonWatchOccurrence(occurrenceKey, res.abandonedReason, this.now()); } catch { /* 忽略次生错误 */ }
+          }
           if (res.triggered) triggered += 1;
           else if (res.failed) failed += 1;
           else skipped += 1;
@@ -1227,6 +1327,13 @@ export class PersonalAssistantService {
         } catch (error) {
           if (isWatchConcurrencyError(error)) {
             this.inMemoryEvaluatedOccurrences.delete(occurrenceKey);
+            try {
+              this.repository.abandonWatchOccurrence(
+                occurrenceKey,
+                error instanceof Error ? error.message : String(error),
+                this.now(),
+              );
+            } catch { /* 忽略次生错误 */ }
             skipped += 1;
             return true;
           }
@@ -1297,7 +1404,7 @@ export class PersonalAssistantService {
               this.emit({ entity: 'watch', action: 'updated', id: failRes.watch.id, revision: failRes.watch.revision });
               return { failed: true };
             }
-            return { skipped: true };
+            return { skipped: true, ...(failRes.stale ? { abandonedReason: 'watch_stale' } : {}) };
           });
           return;
         }
@@ -1320,7 +1427,12 @@ export class PersonalAssistantService {
               this.onOutboxCreated?.();
               return { triggered: true };
             }
-            return { skipped: true };
+            return {
+              skipped: true,
+              ...(res.stale && res.reason !== 'proactive_disabled'
+                ? { abandonedReason: res.reason ?? 'watch_stale' }
+                : {}),
+            };
           });
         } else {
           const untilRaw = typeof watch.watchCondition.untilAt === 'string' ? watch.watchCondition.untilAt : '';
@@ -1358,10 +1470,18 @@ export class PersonalAssistantService {
         outcome: WatchProbeOutcome,
         usage: CachedWatchEvaluation['usage'],
         usageAlreadyRecorded: boolean,
+        runtimeSessionId?: string | null,
+        runtimeTurnId?: string | null,
       ) => {
-        if (!usageAlreadyRecorded && !outcome.usageTrackedByRuntime) {
+        if (outcome.usageTrackedByRuntime && !usageAlreadyRecorded) {
           try {
-            const usageTopicId = watch.originTopicId ?? this.ensureHomeTopic().sessionId;
+            if (this.repository.hasRecordedWatchUsage(occurrenceKey, runtimeSessionId, runtimeTurnId)) {
+              this.repository.markWatchOccurrenceUsageRecorded(occurrenceKey, this.now());
+            }
+          } catch { /* 状态推进失败不影响已存在的真实用量抵扣 */ }
+        } else if (!usageAlreadyRecorded && !outcome.usageTrackedByRuntime) {
+          try {
+            const usageTopicId = this.repository.resolveValidUsageSessionId(watch.originTopicId);
             const profileTz = this.getProfile().timezone;
             const usageTz = usage._usageTimezone || profileTz;
             const usageDay = usage._usageDay || localDay(new Date(observedAt), usageTz);
@@ -1399,6 +1519,8 @@ export class PersonalAssistantService {
       try {
         do {
           this.tickAgain = false;
+          // K05/K08：先收口已删除/已改版/已暂停守望的待补账或待清理旧记录（不受 proactiveEnabled 限制）。
+          reconcileStaleWatchOccurrences();
           // P1-05：全局主动提醒关闭时，不启动也不推进任何计划的 next_due_at。
           if (!this.getProfile().proactiveEnabled) break;
           const snapshotDue = this.repository.dueWatches(this.now().toISOString());
@@ -1454,6 +1576,8 @@ export class PersonalAssistantService {
                     recoveredOutcome,
                     recoveredUsage,
                     persisted.phase === 'usage_recorded',
+                    persisted.runtimeSessionId,
+                    persisted.runtimeTurnId,
                   );
                   continue;
                 }
@@ -1657,12 +1781,13 @@ export class PersonalAssistantService {
               : undefined;
             const startedAt = Date.now();
             let outcome: WatchProbeOutcome;
+            this.inFlightOccurrenceKeys.add(occurrenceKey);
             try {
               outcome = await this.evaluateWatch(watch, {
                 now,
                 scheduledFor,
                 workspaceRootPath: wsRow?.rootPath ?? null,
-              });
+              }, occurrenceKey);
             } catch (error) {
               const message = error instanceof Error ? error.message : String(error);
               outcome = {
@@ -1672,6 +1797,8 @@ export class PersonalAssistantService {
                 error: message,
                 summary: `检查执行异常：${message}`,
               };
+            } finally {
+              this.inFlightOccurrenceKeys.delete(occurrenceKey);
             }
             // 异步检查挂起期间若服务已关停/中止，立即退出，严禁继续访问已关闭的数据库或记账。
             if (this.disposed || this.signal?.aborted) {
@@ -1682,6 +1809,10 @@ export class PersonalAssistantService {
             const observedDate = this.now();
             const observedAt = observedDate.toISOString();
             const usageTz = this.getProfile().timezone;
+            const runtimeSessionId = typeof outcome.evidence?.sessionId === 'string' && outcome.evidence.sessionId
+              ? outcome.evidence.sessionId : null;
+            const runtimeTurnId = typeof outcome.evidence?.turnId === 'string' && outcome.evidence.turnId
+              ? outcome.evidence.turnId : null;
             const usageEntry: CachedWatchEvaluation['usage'] = {
               calls: outcome.usage?.calls ?? 1,
               inputTokens: outcome.usage?.inputTokens ?? 0,
@@ -1705,6 +1836,8 @@ export class PersonalAssistantService {
                 observedAt,
                 outcome: outcome as unknown as Record<string, unknown>,
                 usage: usageEntry as unknown as Record<string, unknown>,
+                runtimeSessionId,
+                runtimeTurnId,
               }, this.now());
             } catch (error) {
               firstStorageError ??= error;
@@ -1713,7 +1846,17 @@ export class PersonalAssistantService {
             }
 
             // 6. 记账（usage_recorded）→ 以当前时钟重检截止线/版本/开关/授权并原子结算（settled）。
-            recordUsageThenSettle(watch, occurrenceKey, scheduledFor, observedAt, outcome, usageEntry, false);
+            recordUsageThenSettle(
+              watch,
+              occurrenceKey,
+              scheduledFor,
+              observedAt,
+              outcome,
+              usageEntry,
+              false,
+              runtimeSessionId,
+              runtimeTurnId,
+            );
           }
         } while (this.tickAgain && !this.disposed && !this.signal?.aborted);
       } finally {

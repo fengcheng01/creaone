@@ -235,10 +235,10 @@ export class ProjectControlService {
     const recovered = await this.write<{
       ambiguousOutbox: number;
       reconciledRuns: number;
-      cleanupWorktrees: Array<{ runId: string; workspaceId: string; worktreePath: string }>;
+      cleanupWorktrees: Array<{ runId: string; workspaceId: string; worktreePath: string; worktreeBranch?: string | null }>;
     }>({ type: 'reconcileAfterRestart' });
     for (const item of recovered?.cleanupWorktrees ?? []) {
-      await this.cleanupWorktree(item.workspaceId, item.worktreePath);
+      await this.cleanupWorktree(item.workspaceId, item.worktreePath, item.worktreeBranch);
       await this.write({ type: 'clearWorktree', runId: item.runId }).catch(() => {});
     }
     await this.deliverPending();

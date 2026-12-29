@@ -290,9 +290,10 @@ test('编排在启动返回前结束并触发推进时，下一条仍会在启�
     get(_sql, id) { return rows.get(id); },
     run(sql, ...args) {
       if (sql.startsWith('UPDATE session_queues')) return;
-      const [sessionId, revision, paused, itemCount, workflowCount, itemsJson] = args;
+      const [sessionId, revision, paused, itemCount, workflowCount, itemsJson, pauseKind, pauseItemId] = args;
       rows.set(sessionId, {
-        revision, paused, item_count: itemCount, workflow_count: workflowCount, items_json: itemsJson,
+        revision, paused, pauseKind: pauseKind ?? null, pauseItemId: pauseItemId ?? null,
+        item_count: itemCount, workflow_count: workflowCount, items_json: itemsJson,
       });
     },
     session() { return { permissionMode: 'standard' }; },
