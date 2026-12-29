@@ -417,23 +417,23 @@ export function resolveModelOptionMeta(
     modelId.startsWith("group/") ||
     modelId.startsWith("auto/");
 
+  const stripRoutingGroupSuffix = (raw: string): string => {
+    const stripped = raw.replace(/\s*(?:[·•|/-]\s*|\(\s*)?routing\s+group\s*\)?$/iu, "").trim();
+    return stripped || raw.trim();
+  };
+
   let displayName = modelId;
   let triggerLabel = modelId;
 
   if (magpieInfo) {
-    const cleanName = magpieInfo.displayName?.trim() || modelId;
+    const cleanName = stripRoutingGroupSuffix(magpieInfo.displayName?.trim() || modelId);
     displayName = cleanName;
-    if (isRoutingGroup) {
-      triggerLabel = cleanName.includes("routing group")
-        ? cleanName
-        : `${cleanName} · routing group`;
-    } else {
-      triggerLabel = cleanName;
-    }
+    triggerLabel = cleanName;
   } else if (isRoutingGroup) {
     const shortGroup = modelId.replace(/^(group|auto)\//, "");
-    displayName = shortGroup || modelId;
-    triggerLabel = `${displayName} · routing group`;
+    const cleanName = stripRoutingGroupSuffix(shortGroup || modelId);
+    displayName = cleanName;
+    triggerLabel = cleanName;
   }
 
   const serverItem = serverContextWindowMap?.[key];

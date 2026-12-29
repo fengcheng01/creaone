@@ -4,6 +4,7 @@
  * 支持内置 ACP 预设一键填表、新增/编辑/环境变量脱敏与增量更新、重新探测及二次确认删除自定义引擎。
  */
 
+import { EngineBrandIcon } from "../icons/ModelBrandIcon";
 import { Select } from "../ui/Select";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { AcpHarnessPreset, FastshAccelerationStatus, HarnessId, HarnessInfo, HarnessUpgradeInfo } from "../../types/contract";
@@ -825,6 +826,7 @@ export const HarnessesTab: React.FC = () => {
                   onClick={() => setSelectedHarnessId(item.id)}
                 >
                   <span className={`harness-dot ${status.tone}`} aria-hidden="true" />
+                  <EngineBrandIcon harnessId={item.id} size={16} />
                   <span className="harness-list-copy">
                     <span className="harness-list-title">
                       <strong>{item.name}</strong>

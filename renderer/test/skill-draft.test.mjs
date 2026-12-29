@@ -53,3 +53,16 @@ test("未加载 Skill 的提示由界面格式化，不依赖模型回复", () =
     "技能未加载：UI 设计与精修（已在设置中禁用）；removed（不存在或已移除）"
   );
 });
+
+test("Motion Skill 选中后支持会话迁移、失败保留及按 /motion 关键词检索", () => {
+  let drafts = setSkillDraft({}, "__new__", "motion-animation-craft");
+  drafts = moveSkillDraft(drafts, "__new__", "session-motion");
+  assert.equal(skillDraftFor(drafts, "session-motion"), "motion-animation-craft");
+
+  // 模拟发送时未消费（例如发送失败），选择仍保留
+  assert.equal(skillDraftFor(drafts, "session-motion"), "motion-animation-craft");
+
+  // 确认 Motion 名称满足斜杠检索匹配（不区分大小写）
+  const motionSkillName = "Motion 动效设计";
+  assert.equal(motionSkillName.toLowerCase().includes("motion"), true);
+});

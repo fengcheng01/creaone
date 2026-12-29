@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { canonicalizeJsonValue } from './prompt-cache-diagnostics.ts';
 import { normalizeRawUsage } from './usage-normalize.ts';
 
 type JsonObject = Record<string, unknown>;
@@ -250,12 +251,13 @@ function translateTools(body: JsonObject) {
     // Anthropic 服务端工具无法在仅提供 Chat Completions 的供应商上执行，明确忽略它们而不伪造工具能力。
     if (!name || !schema) continue;
     names.add(name);
+    // 深度规范化工具 schema 键序，消除序列化键序抖动造成的假前缀变化；不改动参数语义和工具顺序。
     tools.push({
       type: 'function',
       function: {
         name,
         ...(string(tool.description) ? { description: string(tool.description) } : {}),
-        parameters: schema,
+        parameters: canonicalizeJsonValue(schema),
       },
     });
   }
@@ -280,6 +282,7 @@ export function anthropicToChatCompletionRequest(
   input: unknown,
   modelId: string,
   reasoningCache?: BoundedChatReasoningCache,
+  options?: { midSystemMode?: 'preserve' | 'merge_leading_system' },
 ): JsonObject {
   const body = object(input);
   if (!body) throw new ModelProtocolBridgeError('Claude Code 请求正文无效');
@@ -288,15 +291,41 @@ export function anthropicToChatCompletionRequest(
   const system = textFromAnthropicSystem(body.system);
   if (system) messages.push({ role: 'system', content: system });
   for (const message of body.messages) appendAnthropicMessage(messages, message, reasoningCache);
-  // Chat Completions 供应商普遍要求 system 位于对话开头。Claude Code 会把动态系统提示
-  // 放在消息序列中，这里按原顺序并入同一条 system，避免不兼容的“user 后再出现 system”。
-  const systemParts = messages.flatMap(message => message.role === 'system' && typeof message.content === 'string'
-    ? [message.content] : []);
-  const conversation = messages.filter(message => message.role !== 'system');
-  if (!conversation.length) throw new ModelProtocolBridgeError('Claude Code 请求没有可发送的消息');
-  const chatMessages = systemParts.length
-    ? [{ role: 'system' as const, content: systemParts.join('\n\n') }, ...conversation]
-    : conversation;
+  // 仅合并请求开头连续的 system（body.system 与对话开始前的 system 消息）形成稳定首部前缀。
+  // 严禁把 role: 'system' 降级成 role: 'user'！
+  // - 默认 preserve 模式：中段动态 system 保留原位（role: 'system'）；
+  // - 严格上游拒绝中段 system 时切换 merge_leading_system：保持语义等价的 role: 'system' 合并至首部 messages[0]，
+  //   诚实接受前缀重建，绝不牺牲系统指令优先级或破坏工具配对。
+  let leadingSystemEnd = 0;
+  while (leadingSystemEnd < messages.length && messages[leadingSystemEnd].role === 'system' &&
+         typeof messages[leadingSystemEnd].content === 'string') {
+    leadingSystemEnd++;
+  }
+  const leadingSystemParts = messages.slice(0, leadingSystemEnd).map(message => message.content as string);
+  const rawRestMessages = messages.slice(leadingSystemEnd);
+  if (!rawRestMessages.some(message => message.role !== 'system')) {
+    throw new ModelProtocolBridgeError('Claude Code 请求没有可发送的消息');
+  }
+  let chatMessages: ChatMessage[];
+  if (options?.midSystemMode === 'merge_leading_system') {
+    const midSystemParts: string[] = [];
+    const nonSystemRest: ChatMessage[] = [];
+    for (const message of rawRestMessages) {
+      if (message.role === 'system' && typeof message.content === 'string') {
+        midSystemParts.push(message.content);
+      } else {
+        nonSystemRest.push(message);
+      }
+    }
+    const mergedSystem = [...leadingSystemParts, ...midSystemParts].filter(Boolean).join('\n\n');
+    chatMessages = mergedSystem
+      ? [{ role: 'system' as const, content: mergedSystem }, ...nonSystemRest]
+      : nonSystemRest;
+  } else {
+    chatMessages = leadingSystemParts.length
+      ? [{ role: 'system' as const, content: leadingSystemParts.join('\n\n') }, ...rawRestMessages]
+      : rawRestMessages;
+  }
   const stream = body.stream === true;
   const request: JsonObject = { model: modelId, messages: chatMessages, stream };
   const maxTokens = positiveInteger(body.max_tokens);

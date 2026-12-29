@@ -997,7 +997,7 @@ export class PersonalAssistantRepository {
         daily_token_budget, daily_call_budget, daily_duration_ms_budget, daily_cost_budget_usd,
         budget_exceeded_action, proactive_daily_cap, memory_upkeep_daily_cap,
         ambient_memory_enabled, proactive_enabled, memory_upkeep_enabled, revision, created_at, updated_at
-      ) VALUES ('default','小一','','自然、简洁、主动跟进重要事项','creaone-native','','','default',
+      ) VALUES ('default','我的 Bot','','自然、简洁、主动跟进重要事项','creaone-native','','','default',
         'auto','standard','[]','Asia/Shanghai',
         200000,120,3600000,2.0,'pause_proactive',24,2,1,0,0,1,?,?)`,
       now, now,

@@ -45,6 +45,8 @@ export type DatabaseWriteOp =
   | { type: 'deleteSession'; id: string }
   | { type: 'appendEvent'; sessionId: string; role: Role; eventType: string; payload: object; eventId?: string; createdAt?: string; turnId?: string }
   | { type: 'saveTaskUsage'; usage: TaskUsage }
+  | { type: 'saveTaskBudgetLedger'; record: import('../runtime/task-budget.ts').PersistedTaskBudgetRecord }
+  | { type: 'saveSessionActiveLogicalTask'; anchor: import('../runtime/task-budget.ts').SessionLogicalTaskAnchor }
   | {
       type: 'commitUserMessage';
       sessionId: string;
@@ -159,6 +161,12 @@ function executeWrite(db: Store, op: DatabaseWriteOp): unknown {
       return db.append(op.sessionId, op.role, op.eventType, op.payload, op.eventId, op.createdAt);
     case 'saveTaskUsage':
       db.saveTaskUsage(op.usage);
+      return true;
+    case 'saveTaskBudgetLedger':
+      db.saveTaskBudgetLedger(op.record);
+      return true;
+    case 'saveSessionActiveLogicalTask':
+      db.saveSessionActiveLogicalTask(op.anchor);
       return true;
     case 'commitUserMessage':
       return db.transaction(() => {

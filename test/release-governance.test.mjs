@@ -1141,6 +1141,9 @@ test('CI 影响分析：纯文档最小检查、已知模块裁剪、未知或�
   assert.equal(planCi(['docs/example.js']).full, true);
   assert.equal(planCi(['src/storage/database-writer.ts']).stability, true);
   assert.equal(planCi(['assets/builtin/plugins/ui-design-craft/SKILL.md']).stability, false);
+  const motionSkillPlan = planCi(['assets/builtin/plugins/motion-animation-craft/SKILL.md']);
+  assert.equal(motionSkillPlan.stability, false);
+  assert.ok(motionSkillPlan.platformTests.includes('test/motion-animation-skill.test.mjs'));
   assert.ok(planCi(['src/runtime/fastsh.ts']).platformTests.includes('test/fastsh-acceleration.test.mjs'));
   assert.ok(planCi(['src/runtime/orchestrator-mcp.ts']).platformTests.includes('test/ui-design-skill.test.mjs'));
 });

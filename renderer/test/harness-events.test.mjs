@@ -808,11 +808,12 @@ test("前端只读展示切换结果，菜单文案自然且 SSE 已接入结果
   assert.match(workbench, /onHarnessHandoffResult:/u);
   assert.match(workbench, /applyHarnessHandoffResult\(prev, p/u);
 
-  const menuStart = chatStage.indexOf('className="dual-em-left"');
-  const menuEnd = chatStage.indexOf("dual-em-right", menuStart);
+  const modelPopover = readFileSync(new URL("../src/components/ComposerModelPopover.tsx", import.meta.url), "utf8");
+  const menuStart = modelPopover.indexOf('data-testid="dual-em-left"');
+  const menuEnd = modelPopover.indexOf("slim-mp-search-wrap", menuStart);
   assert.ok(menuStart >= 0 && menuEnd > menuStart);
-  const menuSource = chatStage.slice(menuStart, menuEnd);
-  assert.match(menuSource, />\s*选择 Agent\s*</u);
+  const menuSource = modelPopover.slice(menuStart, menuEnd);
+  assert.match(menuSource, />\s*引擎\s*</u);
   assert.doesNotMatch(menuSource, /全新起步|新开会话|选择 Agent 执行引擎/u);
   assert.doesNotMatch(menuSource, /handoff\s*\?\s*handoff\.desc/u);
 });

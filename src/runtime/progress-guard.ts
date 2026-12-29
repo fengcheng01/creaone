@@ -235,6 +235,8 @@ export class TurnProgressGuard {
   private readonly repeatedTargets = new Set<string>();
   private lastCommandSignature: string | null = null;
   private lastCommandWriteVersion = -1;
+  private lastInputTokens = 0;
+  private consecutiveInputSpikeSteps = 0;
   private browserRoute?: TaskBrowserRoute;
   private failedChannels = new Set<'work_browser' | 'desktop_browser' | 'temp_script'>();
   private channelFailureCounts = new Map<'work_browser' | 'desktop_browser' | 'temp_script', number>();
@@ -259,6 +261,41 @@ export class TurnProgressGuard {
   /** 用户中途引导继续或发生真实新写入时重置无进展计数。 */
   noteProgress() {
     this.consecutiveNoProgress = 0;
+    this.consecutiveInputSpikeSteps = 0;
+  }
+
+  /** 检测上下文输入 Token 异常暴涨且无实质推进（连续 3 次大幅增长且未产生写入）。 */
+  recordContextGrowth(inputTokens: number, hasProgress = false): ProgressAction {
+    if (!Number.isFinite(inputTokens) || inputTokens <= 0) return { action: 'continue' };
+    if (hasProgress) {
+      this.consecutiveInputSpikeSteps = 0;
+      this.lastInputTokens = inputTokens;
+      return { action: 'continue' };
+    }
+    const prev = this.lastInputTokens;
+    this.lastInputTokens = inputTokens;
+    if (prev > 0 && inputTokens >= prev * 1.5 && inputTokens - prev >= 15_000) {
+      this.consecutiveInputSpikeSteps += 1;
+      if (this.consecutiveInputSpikeSteps >= 3) {
+        this.interventions++;
+        return {
+          action: 'stop',
+          kind: 'no_progress',
+          reason: '检测到上下文输入 Token 连续异常增长且无实质进展，已主动收敛暂停；请核对当前进展后决定是否继续。',
+        };
+      }
+      if (this.consecutiveInputSpikeSteps === 2) {
+        this.interventions++;
+        return {
+          action: 'nudge',
+          kind: 'no_progress',
+          reason: '上下文输入体积持续显著膨胀且尚无新改动，请停止读取大块无关内容，直接基于已有信息收敛结果。',
+        };
+      }
+    } else {
+      this.consecutiveInputSpikeSteps = 0;
+    }
+    return { action: 'continue' };
   }
 
   /** 检查是否即将对“结果不确定”的目标执行盲目写重试，或在前一通道连续失败后盲目跨通道切换。 */
@@ -405,6 +442,15 @@ export class TurnProgressGuard {
               action: 'nudge',
               kind: 'no_progress',
               reason: `连续 3 次读取「${target}」未出现变化，请检查是否需要等待加载、翻页条件是否生效或请求人工接管，不要原样重试。`,
+            };
+          }
+          // 仅对静态文件读取工具（如 read_file）在相同参数、相同写版本且内容完全一致时提前提醒复用上下文，避免误伤目录列表等长链路检查。
+          if (cacheableStaticFileReadTools.has(record.toolName) && prev.repeatCount === 3) {
+            this.interventions++;
+            return {
+              action: 'nudge',
+              kind: 'no_progress',
+              reason: `已连续 3 次读取完全相同的「${target}」内容且无新改动，请直接复用上下文中已获取的内容，避免重复读取。`,
             };
           }
           // 仅当同一工具、同一完整参数、同一写版本且返回内容摘要也完全不变时才累计无进展；

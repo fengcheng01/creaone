@@ -9,7 +9,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   CheckCircle2,
   Clock3,
-  Cpu,
   ExternalLink,
   Pause,
   Play,
@@ -20,6 +19,8 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { EngineBrandIcon, ModelBrandIcon, ProviderBrandIcon } from "./icons/ModelBrandIcon";
+import { resolveModelBrand, resolveProviderBrand } from "./icons/brandResolve";
 import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
 import type {
@@ -37,6 +38,7 @@ import {
   findAssistantEngineChoice,
   formatAssistantEngineDisplay,
   isSameAssistantEngineSpec,
+  resolveAssistantSpecMeta,
 } from "../utils/assistantRouting";
 import { formatWatchNextDue, resolveWatchStatusLabel } from "../utils/assistantWatchFormat";
 import { createLiveOpenHandler } from "../utils/projectControlLive";
@@ -161,6 +163,24 @@ export const AssistantChatHeader: React.FC<{
   const hasTopicOverride = Boolean(topic?.overrideEngine || topic?.queuedEngine);
   const formatSpec = (spec: AssistantEngineSpec | null | undefined) =>
     formatAssistantEngineDisplay(spec, { harnesses, models, connections });
+  const activeHeaderSpec = runningEngineSpec
+    ? runningEngineSpec
+    : queuedEngineSpec
+      ? (lastExecutedEngineSpec ?? topic?.overrideEngine ?? defaultEngineSpec)
+      : lastExecutedEngineSpec && !isSameAssistantEngineSpec(lastExecutedEngineSpec, nextEngineSpec)
+        ? lastExecutedEngineSpec
+        : nextEngineSpec;
+  const activeHeaderMeta = resolveAssistantSpecMeta(activeHeaderSpec, { harnesses, models, connections });
+  const activeHeaderProviderBrand = activeHeaderMeta.providerId
+    ? resolveProviderBrand({
+        id: activeHeaderMeta.providerId,
+        name: activeHeaderMeta.providerName,
+        baseUrl: activeHeaderMeta.baseUrl,
+      })
+    : undefined;
+  const activeHeaderModelBrand = activeHeaderMeta.modelId
+    ? resolveModelBrand(activeHeaderMeta.modelId, activeHeaderProviderBrand ?? "generic")
+    : null;
   const headerPrimaryLabel = runningEngineSpec
     ? `运行中：${formatSpec(runningEngineSpec)}`
     : queuedEngineSpec
@@ -327,12 +347,29 @@ export const AssistantChatHeader: React.FC<{
   }, [harnesses]);
 
   const authorizedCount = profile?.authorizedWorkspaceIds.length ?? 0;
+  const selectedChoiceSpec = (modelChoices.find((item) => item.value === targetModelValue) ?? modelChoices[0])?.spec ?? {
+    harnessId: targetHarnessId,
+    providerId: "",
+    modelId: "",
+    modelSource: "default" as const,
+  };
+  const selectedChoiceMeta = resolveAssistantSpecMeta(selectedChoiceSpec, { harnesses, models, connections });
+  const selectedProviderBrand = selectedChoiceMeta.providerId
+    ? resolveProviderBrand({
+        id: selectedChoiceMeta.providerId,
+        name: selectedChoiceMeta.providerName,
+        baseUrl: selectedChoiceMeta.baseUrl,
+      })
+    : null;
+  const selectedModelBrand = selectedChoiceMeta.modelId
+    ? resolveModelBrand(selectedChoiceMeta.modelId, selectedProviderBrand ?? "generic")
+    : null;
 
   return (
     <header className="pa-chat-header" aria-label="个人助手对话栏">
       <div className="pa-chat-header-main">
         <div className="pa-chat-title-group">
-          <strong className="pa-chat-assistant-name">{profile?.name ?? "小一"}</strong>
+          <strong className="pa-chat-assistant-name">{profile?.name ?? "我的 Bot"}</strong>
           <span className="pa-chat-topic-pill">{topicKind === "home" ? "主对话" : "话题"}</span>
           {sessionTitle && <span className="pa-chat-topic-title" title={sessionTitle}>{sessionTitle}</span>}
         </div>
@@ -362,6 +399,7 @@ export const AssistantChatHeader: React.FC<{
                 <label className="pa-field">
                   <span>权限上限</span>
                   <select
+                    className="pa-select"
                     value={draftPermCap}
                     onChange={(e) => setDraftPermCap(e.target.value as AssistantPermissionCap)}
                   >
@@ -405,7 +443,10 @@ export const AssistantChatHeader: React.FC<{
               aria-label="切换助手底座"
               onClick={openEnginePopover}
             >
-              <Cpu size={13} aria-hidden="true" />
+              <EngineBrandIcon harnessId={activeHeaderMeta.engineId} size={13} />
+              {activeHeaderModelBrand && (
+                <ModelBrandIcon brand={activeHeaderModelBrand} size={13} />
+              )}
               <span className="pa-engine-current">{headerPrimaryLabel}</span>
               {headerSecondaryLabel && (
                 <span className="pa-engine-queued">{headerSecondaryLabel}</span>
@@ -421,7 +462,7 @@ export const AssistantChatHeader: React.FC<{
                 </div>
                 <label className="pa-field">
                   <span>引擎</span>
-                  <select aria-label="选择引擎" value={targetHarnessId} onChange={(e) => handleHarnessChange(e.target.value)}>
+                  <select className="pa-select" aria-label="选择引擎" value={targetHarnessId} onChange={(e) => handleHarnessChange(e.target.value)}>
                     {harnessOptions.map((opt) => (
                       <option key={opt.id} value={opt.id}>{opt.label}</option>
                     ))}
@@ -430,6 +471,7 @@ export const AssistantChatHeader: React.FC<{
                 <label className="pa-field">
                   <span>模型与供应商</span>
                   <select
+                    className="pa-select"
                     aria-label="选择模型"
                     value={targetModelValue}
                     onChange={(e) => setTargetModelValue(e.target.value)}
@@ -445,11 +487,28 @@ export const AssistantChatHeader: React.FC<{
                 </label>
                 <label className="pa-field">
                   <span>生效范围</span>
-                  <select value={engineScope} onChange={(e) => setEngineScope(e.target.value as "topic" | "default")}>
+                  <select className="pa-select" value={engineScope} onChange={(e) => setEngineScope(e.target.value as "topic" | "default")}>
                     <option value="topic">仅当前话题下一轮（排队待生效）</option>
                     <option value="default">修改助手默认底座</option>
                   </select>
                 </label>
+                <div className="pa-engine-preview" aria-label="当前所选执行路由预览">
+                  <EngineBrandIcon harnessId={selectedChoiceMeta.engineId} size={13} />
+                  {selectedChoiceMeta.providerId && (
+                    <ProviderBrandIcon
+                      provider={{
+                        id: selectedChoiceMeta.providerId,
+                        name: selectedChoiceMeta.providerName,
+                        baseUrl: selectedChoiceMeta.baseUrl,
+                      }}
+                      size={13}
+                    />
+                  )}
+                  {selectedModelBrand && (
+                    <ModelBrandIcon brand={selectedModelBrand} size={13} />
+                  )}
+                  <span>{formatSpec(selectedChoiceSpec)}</span>
+                </div>
                 <div className="pa-popover-actions">
                   {hasTopicOverride && (
                     <button type="button" className="btn btn-subtle" disabled={saving} onClick={() => void handleResetEngine()}>
@@ -717,6 +776,7 @@ export const AssistantTopicInlineCards: React.FC<{ sessionId: string }> = ({ ses
               <label className="pa-inline-select">
                 <span>目标项目</span>
                 <select
+                  className="pa-select"
                   aria-label="选择目标项目"
                   value={value}
                   onChange={(e) => setSelectedWsByDraft((prev) => ({ ...prev, [draft.id]: e.target.value }))}

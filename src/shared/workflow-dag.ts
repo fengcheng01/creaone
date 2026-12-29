@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { invalidatedDagNodes, validateDagStructure, type DagValidation } from '../../common/workflow-dag.ts';
-import type { WorkflowModelBinding } from './contract.ts';
+import type { WorkflowFailureCategory, WorkflowModelBinding } from './contract.ts';
 
 const id = z.string().trim().min(1).max(128);
 const prompt = z.string().max(24_000);
@@ -107,9 +107,25 @@ export interface DagWorkflowReadinessBlocker {
   nodeTitle: string;
   harnessId: string;
   modelId: string;
-  code: 'model_binding' | 'model_unavailable' | 'engine_unavailable' | 'engine_unauthenticated';
+  code:
+    | 'model_binding'
+    | 'model_unavailable'
+    | 'connection_missing'
+    | 'protocol_incompatible'
+    | 'model_not_allowed'
+    | 'engine_unavailable'
+    | 'engine_unauthenticated';
   message: string;
   settingsTab: 'models' | 'harnesses';
+}
+
+export interface DagWorkflowReadinessWarning {
+  nodeId: string;
+  nodeTitle: string;
+  harnessId: string;
+  modelId: string;
+  code: 'native_model_unverified';
+  message: string;
 }
 
 export const dagRolePresetSchema = z.strictObject({
@@ -193,6 +209,14 @@ export interface DagAttemptRecord {
   number: number;
   status: DagAttemptStatus;
   taskId?: string;
+  /** 本次尝试实际冻结的脱敏模型路由身份（不含 API Key 或 relay token）。 */
+  harnessId?: string;
+  modelId?: string;
+  modelSource?: 'native' | 'creaone';
+  sharedConnectionId?: string;
+  providerName?: string;
+  connectionName?: string;
+  failureCategory?: WorkflowFailureCategory;
   inputDigest?: string;
   inputPreview?: string;
   files?: Array<{ path: string; additions: number; deletions: number }>;
@@ -285,6 +309,19 @@ export const startDagWorkflowSchema = z.strictObject({
   triggerReason: z.string().max(2000).default('用户手动启动'),
 });
 export type StartDagWorkflowInput = z.infer<typeof startDagWorkflowSchema>;
+
+export const dagRetryNodeSchema = z.strictObject({
+  nodeId: id,
+  expectedRevision: z.number().int().min(1),
+  feedback: z.string().max(8000).optional(),
+  harnessId: id.optional(),
+  modelId: z.string().trim().max(256).optional(),
+  modelSource: z.enum(['inherit', 'native', 'creaone']).optional(),
+  sharedConnectionId: z.union([id, z.literal('')]).optional(),
+  reasoning: z.enum(['auto', 'low', 'medium', 'high']).optional(),
+  confirmRouteChange: z.boolean().optional(),
+});
+export type DagRetryNodeInput = z.infer<typeof dagRetryNodeSchema>;
 
 export const dagDecisionSchema = z.strictObject({
   nodeId: id,

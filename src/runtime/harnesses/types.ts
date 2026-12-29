@@ -131,6 +131,14 @@ export interface HarnessTurnRequest {
   replyTo?: MessageReplyReference;
   /** 已组装好的引用上下文模板，只用于模型输入，绝不写入用户消息事件正文。 */
   replyContext?: string;
+  /** 本轮所属逻辑任务 ID，供预算账本、诊断与续发关联（不改变会话历史正文）。 */
+  logicalTaskId?: string;
+  /** 本轮所属逻辑任务预算上下文，供内置 Worker、子代理和外部适配器统一记账。 */
+  budgetContext?: import('../task-budget.ts').TaskBudgetContext;
+  /** 仅当编排器明确授权可写实现 Worker 跨返工复用原生会话时置 true；只读角色禁止开启。 */
+  persistNativeSession?: boolean;
+  /** 当前任务的逻辑预算控制模式：走本机 Relay 为 enforced_pre_request，原生直连为 advisory_stream。 */
+  budgetControlMode?: 'enforced_pre_request' | 'advisory_stream';
   /** 宿主生成的短期回环路由；真实上游密钥不会传给 Adapter 或子进程。 */
   modelRoute?: {
     baseUrl: string; token: string; protocol: 'anthropic-messages' | 'openai-responses' | 'openai-chat-completions';

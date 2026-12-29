@@ -241,13 +241,13 @@ test('Claude 续接流归一化并把工具审批交给调用者', async () => {
   });
 });
 
-test('Claude Code 失败结果按统一分类给出原因，未知失败沿用兜底文案', async () => {
+test('Claude Code 失败结果按统一分类给出原因，未知失败保留脱敏真实错误而不误报登录态', async () => {
   for (const [event, expected] of [
     [{ type: 'result', subtype: 'error_during_execution', is_error: true,
       errors: ['API Error: 429 {"error":{"type":"rate_limit_error","message":"Number of requests has exceeded your rate limit"}}'] },
     '模型或引擎触发限流或额度不足，请稍后重试并检查用量'],
     [{ type: 'result', subtype: 'error_max_turns', is_error: true, result: 'Reached max turns' },
-      'Claude Code 未成功完成请求，请检查登录态或会话配置'],
+      'Claude Code 未成功完成请求：Reached max turns'],
   ]) {
     const adapter = new ClaudeCodeAdapter(async function* () { yield event; });
     await assert.rejects(adapter.run({

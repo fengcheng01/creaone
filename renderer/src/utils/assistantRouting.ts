@@ -168,6 +168,50 @@ export function findAssistantEngineChoice(
   return choices.find((item) => isSameAssistantEngineSpec(item.spec, spec));
 }
 
+export interface AssistantSpecMeta {
+  engineId: string;
+  modelId: string;
+  providerId: string;
+  providerName: string;
+  baseUrl?: string;
+}
+
+/** 解析底座规格的品牌图标元信息（仅用于视觉展示，不参与路由判断）。 */
+export function resolveAssistantSpecMeta(
+  spec: AssistantEngineSpec | null | undefined,
+  params?: {
+    harnesses?: readonly HarnessInfo[];
+    models?: readonly ModelProvider[];
+    connections?: readonly PublicAgentModelConnection[];
+  },
+): AssistantSpecMeta {
+  const models = params?.models ?? [];
+  const connections = params?.connections ?? [];
+  const engineId = spec?.harnessId ?? NATIVE_HARNESS;
+  const modelId = spec?.modelId ?? "";
+  const providerId = spec?.providerId ?? "";
+  if (engineId === NATIVE_HARNESS && providerId) {
+    const prov = models.find((p) => p.id === providerId);
+    return {
+      engineId,
+      modelId,
+      providerId,
+      providerName: prov?.name || providerId,
+      baseUrl: prov?.baseUrl,
+    };
+  }
+  if (spec?.modelSource === "creaone" && providerId) {
+    const conn = connections.find((c) => c.id === providerId);
+    return {
+      engineId,
+      modelId,
+      providerId,
+      providerName: conn ? (conn.automatic ? conn.providerName : conn.name) : providerId,
+    };
+  }
+  return { engineId, modelId, providerId, providerName: "" };
+}
+
 /** 将底座规格格式化为可读文本（使用真实供应商/连接与引擎名）。 */
 export function formatAssistantEngineDisplay(
   spec: AssistantEngineSpec | null | undefined,

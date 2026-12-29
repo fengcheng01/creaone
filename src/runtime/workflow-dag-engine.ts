@@ -5,14 +5,14 @@ import {
   composeDagPrompt, dagApprovalTargetId, invalidatedByRework, matchDagTrigger, parseStructuredJson,
   validateAssignments, validateDag, validateDagModule,
   type DagDecisionInput, type DagMergeCredential, type DagMergedFileState, type DagModule,
-  type DagNode, type DagRolePreset, type DagRunState,
-  type DagWorkflow, type DagWorkflowReadinessBlocker, type DagWorkflowRecord, type DagWorkflowRun,
+  type DagNode, type DagRetryNodeInput, type DagRolePreset, type DagRunState,
+  type DagWorkflow, type DagWorkflowReadinessBlocker, type DagWorkflowReadinessWarning, type DagWorkflowRecord, type DagWorkflowRun,
   type StartDagWorkflowInput,
 } from '../shared/workflow-dag.ts';
 import {
   DAG_BUILTIN_MODULES, DAG_BUILTIN_ROLES, DAG_BUILTIN_TEMPLATES,
 } from '../shared/workflow-dag-builtins.ts';
-import { ApiError } from '../shared/errors.ts';
+import { ApiError, classifyWorkflowFailure } from '../shared/errors.ts';
 import {
   NATIVE_HARNESS, type AgentTaskRecord, type HarnessId, type ProjectActionId, type Publish,
   type WorkflowModelBinding,
@@ -100,7 +100,9 @@ interface Options {
     harnessId: string,
     node: Pick<DagNode, 'modelSource' | 'sharedConnectionId' | 'modelId'>,
     sessionId: string,
+    nativeModelIds?: readonly string[],
   ) => { binding?: WorkflowModelBinding; reason?: string };
+  validateModelBinding?: (harnessId: HarnessId, binding: WorkflowModelBinding) => string | null;
   checkNativeModel?: (modelId: string, sessionId: string) => { ok: boolean; reason?: string };
   probeHarness?: (harnessId: HarnessId) => Promise<{
     name: string;
@@ -108,9 +110,11 @@ interface Options {
     authenticated: boolean;
     nativeAuthenticated?: boolean;
     reason?: string | null;
+    nativeModelIds?: string[];
   }>;
   onSettled?: (sessionId: string, status: DagWorkflowRun['status']) => void;
   projectActionExecutor?: ProjectActionExecutor;
+  budgetLedger?: import('./task-budget.ts').TaskBudgetLedger;
 }
 
 /**
@@ -146,8 +150,11 @@ export class DagWorkflowEngine {
     harnessId: string,
     node: Pick<DagNode, 'modelSource' | 'sharedConnectionId' | 'modelId'>,
     sessionId: string,
+    nativeModelIds?: readonly string[],
   ) {
-    if (this.options.resolveModelBinding) return this.options.resolveModelBinding(harnessId, node, sessionId);
+    if (this.options.resolveModelBinding) {
+      return this.options.resolveModelBinding(harnessId, node, sessionId, nativeModelIds);
+    }
     return { binding: { source: 'native' as const, modelId: node.modelId } };
   }
 
@@ -320,15 +327,26 @@ export class DagWorkflowEngine {
    */
   async preflight(workflow: DagWorkflow, userTask = '', sessionId = '') {
     const base = this.preview(workflow, userTask);
+    const warnings: DagWorkflowReadinessWarning[] = [];
     const blockers = (await Promise.all(workflow.nodes
       .filter(node => node.kind === 'agent')
       .map(async (node): Promise<DagWorkflowReadinessBlocker[]> => {
-        const resolved = this.resolveModelBinding(node.harnessId, node, sessionId);
+        const harness = node.harnessId !== NATIVE_HARNESS && this.options.probeHarness
+          ? await this.options.probeHarness(node.harnessId as HarnessId)
+          : undefined;
+        // 先获取引擎探测到的原生模型列表再解析继承来源，确保与前端统一识别跨渠道/同名歧义并阻断启动。
+        const resolved = this.resolveModelBinding(node.harnessId, node, sessionId, harness?.nativeModelIds);
         if (!resolved.binding) {
+          const reason = resolved.reason ?? '请检查模型来源和连接';
+          const code: DagWorkflowReadinessBlocker['code'] =
+            /连接不存在|连接已删除|供应商已删除/u.test(reason) ? 'connection_missing'
+              : /协议|不支持.*转换/u.test(reason) ? 'protocol_incompatible'
+                : /不在.*模型列表中/u.test(reason) ? 'model_not_allowed'
+                  : 'model_binding';
           return [{
             nodeId: node.id, nodeTitle: node.title, harnessId: node.harnessId,
-            modelId: node.modelId, code: 'model_binding',
-            message: `${node.title} 的模型来源无法解析：${resolved.reason ?? '请检查模型来源和连接'}`,
+            modelId: node.modelId, code,
+            message: `${node.title} 的模型来源无法解析：${reason}`,
             settingsTab: 'models',
           }];
         }
@@ -342,8 +360,7 @@ export class DagWorkflowEngine {
             settingsTab: 'models',
           }] : [];
         }
-        if (!this.options.probeHarness) return [];
-        const harness = await this.options.probeHarness(node.harnessId as HarnessId);
+        if (!harness) return [];
         const name = harness.name || node.harnessId;
         if (!harness.available) {
           return [{
@@ -355,18 +372,34 @@ export class DagWorkflowEngine {
         }
         const authenticated = binding.source === 'creaone' ||
           Boolean(harness.nativeAuthenticated ?? harness.authenticated);
-        return authenticated ? [] : [{
-          nodeId: node.id, nodeTitle: node.title, harnessId: node.harnessId,
-          modelId: binding.modelId ?? '', code: 'engine_unauthenticated',
-          message: `${node.title} 使用的 ${name} 尚未认证，或没有可用的原生模型`,
-          settingsTab: 'harnesses',
-        }];
+        if (!authenticated) {
+          return [{
+            nodeId: node.id, nodeTitle: node.title, harnessId: node.harnessId,
+            modelId: binding.modelId ?? '', code: 'engine_unauthenticated',
+            message: `${node.title} 使用的 ${name} 尚未认证，或没有可用的原生模型`,
+            settingsTab: 'harnesses',
+          }];
+        }
+        if (binding.source === 'native') {
+          warnings.push({
+            nodeId: node.id,
+            nodeTitle: node.title,
+            harnessId: node.harnessId,
+            modelId: binding.modelId ?? '',
+            code: 'native_model_unverified',
+            message: binding.modelId
+              ? `${node.title} 使用 ${name} 原生配置，模型「${binding.modelId}」待验证（引擎已认证不代表该模型在原生渠道可用）`
+              : `${node.title} 使用 ${name} 原生默认配置，具体模型待验证`,
+          });
+        }
+        return [];
       })))
       .flat();
     return {
       ...base,
       ok: base.ok && blockers.length === 0,
       blockers,
+      warnings,
     };
   }
 
@@ -515,6 +548,16 @@ export class DagWorkflowEngine {
     }
     run.revision = nextRevision;
     run.updatedAt = updatedAt;
+    if (this.options.budgetLedger) {
+      const logicalTaskId = `dag:${run.id}`;
+      const isPaused = this.options.budgetLedger.isPaused(logicalTaskId);
+      const state = isPaused
+        ? 'paused'
+        : run.status === 'completed'
+          ? 'completed'
+          : 'active';
+      this.options.budgetLedger.bindSessionLogicalTask(run.sessionId, logicalTaskId, state, 'dag');
+    }
     if (notify) this.publishRun(run);
     return run;
   }
@@ -1208,17 +1251,49 @@ export class DagWorkflowEngine {
         const resolved = this.resolveModelBinding(node.harnessId, node, run.sessionId);
         if (!resolved.binding) throw new Error(`模型无法解析：${resolved.reason ?? '请检查模型来源和连接'}`);
         frozen = run.state.bindings[nodeId] = { harnessId: node.harnessId, modelBinding: resolved.binding };
+      } else if (frozen.modelBinding.source === 'creaone' && this.options.validateModelBinding) {
+        const problem = this.options.validateModelBinding(frozen.harnessId, frozen.modelBinding);
+        if (problem) throw new ApiError(40901, problem);
       }
+      attempt.harnessId = frozen.harnessId;
+      attempt.modelId = frozen.modelBinding.modelId;
+      attempt.modelSource = frozen.modelBinding.source;
+      if (frozen.modelBinding.source === 'creaone' && frozen.modelBinding.connectionId) {
+        attempt.sharedConnectionId = frozen.modelBinding.connectionId;
+      }
+      if (frozen.modelBinding.providerName) attempt.providerName = frozen.modelBinding.providerName;
+      if (frozen.modelBinding.connectionName) attempt.connectionName = frozen.modelBinding.connectionName;
       this.save(run);
-      const task = this.options.orchestrator.dispatchTask(this.context(run, controller.signal), {
+      const logicalTaskId = `dag:${run.id}`;
+      this.options.budgetLedger?.assertNotPaused(logicalTaskId);
+      const dagProviderId = frozen.modelBinding.source === 'creaone' ? frozen.modelBinding.connectionId : undefined;
+      const dagBudgetContext: import('./task-budget.ts').TaskBudgetContext = {
+        logicalTaskId,
+        kind: 'workflow_free',
+        sessionId: run.sessionId,
+        runId: run.id,
+        rootTurnId: run.turnId,
+        turnId: run.turnId,
+        stageId: node.id,
+        phase: node.access === 'read_only' ? 'reviewing' : 'implementing',
+        attempt: nodeState.attempts.length,
+        harnessId: frozen.harnessId,
+        modelSource: frozen.modelBinding.source,
+        providerName: frozen.modelBinding.providerName,
+        modelId: frozen.modelBinding.modelId || undefined,
+        controlMode: dagProviderId ? 'enforced_pre_request' : 'advisory_stream',
+      };
+      const task = this.options.orchestrator.dispatchTask({
+        ...this.context(run, controller.signal),
+        budgetContext: dagBudgetContext,
+      }, {
         workerHarness: frozen.harnessId, role: node.title, taskPrompt: prompt,
         mode: node.access === 'read_only' ? 'read_only' : 'workspace_write',
         modelId: frozen.modelBinding.modelId || undefined,
         useWorktree: node.access === 'worktree_write',
         ...(node.reasoning ? { reasoning: node.reasoning } : {}),
       }, {
-        ...(frozen.modelBinding.source === 'creaone' && frozen.modelBinding.connectionId
-          ? { modelConnectionId: frozen.modelBinding.connectionId } : {}),
+        ...(dagProviderId ? { modelConnectionId: dagProviderId } : {}),
         modelBinding: frozen.modelBinding,
       });
       attempt.taskId = task.id;
@@ -1227,6 +1302,7 @@ export class DagWorkflowEngine {
     } catch (error) {
       attempt.status = 'failed';
       attempt.error = error instanceof Error ? error.message : String(error);
+      attempt.failureCategory = classifyWorkflowFailure(error);
       attempt.finishedAt = now();
       nodeState.status = 'failed';
       nodeState.error = attempt.error;
@@ -1265,6 +1341,9 @@ export class DagWorkflowEngine {
       if (task.status !== 'completed') {
         attempt.status = task.status === 'cancelled' ? 'cancelled' : 'failed';
         attempt.error = task.errorMessage ?? task.summary ?? `Worker 状态：${task.status}`;
+        if (attempt.status === 'failed') {
+          attempt.failureCategory = classifyWorkflowFailure(new Error(attempt.error));
+        }
         nodeState.status = attempt.status === 'cancelled' ? 'blocked' : 'failed';
         nodeState.error = attempt.error;
         run.status = 'blocked';
@@ -1381,6 +1460,7 @@ export class DagWorkflowEngine {
       if (attempt && !attempt.invalidatedAt && nodeState.status === 'running') {
         attempt.status = 'failed';
         attempt.error = error instanceof Error ? error.message : String(error);
+        attempt.failureCategory = classifyWorkflowFailure(error);
         attempt.finishedAt = now();
         nodeState.status = 'failed';
         nodeState.error = attempt.error;
@@ -1893,7 +1973,12 @@ export class DagWorkflowEngine {
     );
   }
 
-  retry(runId: string, nodeId: string, expectedRevision: number, feedback = '') {
+  retry(
+    runId: string,
+    nodeId: string,
+    expectedRevision: number,
+    optionsOrFeedback: string | Partial<Omit<DagRetryNodeInput, 'nodeId' | 'expectedRevision'>> = '',
+  ): DagWorkflowRun | Promise<DagWorkflowRun> {
     const run = this.run(runId);
     if (run.revision !== expectedRevision) throw new ApiError(40901, '运行已变化，请刷新后重试');
     if (['completed', 'cancelled'].includes(run.status)) {
@@ -1904,23 +1989,180 @@ export class DagWorkflowEngine {
     const state = run.state.nodes[nodeId];
     const node = run.workflow.nodes.find(item => item.id === nodeId);
     if (!state || !node) throw new ApiError(40001, '节点不存在');
-    if (!['failed', 'blocked'].includes(state.status)) {
-      if (!(run.status === 'blocked' && state.status === 'completed' && node.kind === 'agent')) {
-        throw new ApiError(40001, '当前节点不需要重试');
+    const options = typeof optionsOrFeedback === 'string'
+      ? { feedback: optionsOrFeedback }
+      : optionsOrFeedback;
+    const feedback = options.feedback ?? '';
+    const frozen = run.state.bindings?.[nodeId];
+    const prevHarnessId = frozen?.harnessId ?? node.harnessId;
+    const prevSource = frozen?.modelBinding.source ?? node.modelSource;
+    const prevConnectionId = frozen?.modelBinding.source === 'creaone'
+      ? (frozen.modelBinding.connectionId ?? '')
+      : (node.modelSource === 'creaone' ? (node.sharedConnectionId ?? '') : '');
+    const prevModelId = frozen?.modelBinding.modelId ?? node.modelId;
+
+    const nextHarnessId = options.harnessId ?? prevHarnessId;
+    const harnessChanged = nextHarnessId !== prevHarnessId;
+    const explicitSourceOrConnProvided =
+      options.modelSource !== undefined || options.sharedConnectionId !== undefined;
+    const hasExplicitConnection = options.sharedConnectionId !== undefined && options.sharedConnectionId !== '';
+    const nextSource = explicitSourceOrConnProvided
+      ? (options.modelSource ?? (
+        hasExplicitConnection
+          ? 'creaone'
+          : options.sharedConnectionId === ''
+            ? 'native'
+            : (harnessChanged ? (prevSource === 'native' ? 'native' : 'inherit') : prevSource)
+      ))
+      : (harnessChanged ? (prevSource === 'native' ? 'native' : 'inherit') : prevSource);
+    const nextSharedConnectionId = nextSource !== 'creaone'
+      ? undefined
+      : (options.sharedConnectionId !== undefined
+        ? options.sharedConnectionId
+        : (harnessChanged ? undefined : (prevConnectionId || undefined)));
+    const sourceChanged = explicitSourceOrConnProvided && nextSource !== prevSource;
+    const connectionChanged = explicitSourceOrConnProvided && nextSource === 'creaone' &&
+      (nextSharedConnectionId ?? '') !== prevConnectionId;
+    // 只有明确切换引擎、来源、连接 ID 或显式传 confirmRouteChange=true 才允许重绑新连接；
+    // 只改 reasoning、只改 modelId 或原样回传原连接 ID 均保留原冻结版本并严格校验。
+    const isExplicitNewRoute =
+      harnessChanged || sourceChanged || connectionChanged || options.confirmRouteChange === true;
+    const modelChanged = options.modelId !== undefined && options.modelId !== prevModelId;
+    const reasoningProvided = options.reasoning !== undefined;
+
+    const applyResolvedRoute = (
+      targetRun: DagWorkflowRun,
+      resolvedHarnessId: string,
+      binding: WorkflowModelBinding,
+    ) => {
+      const targetNode = targetRun.workflow.nodes.find(item => item.id === nodeId)!;
+      if (!targetRun.state.bindings) targetRun.state.bindings = {};
+      targetRun.state.bindings[nodeId] = { harnessId: resolvedHarnessId, modelBinding: binding };
+      // 仅更新当前运行快照中的目标节点路由，绝不改动原模板或节点权限/工作目录。
+      targetNode.harnessId = resolvedHarnessId;
+      targetNode.modelSource = binding.source;
+      targetNode.modelId = binding.modelId;
+      if (binding.source === 'creaone' && binding.connectionId) {
+        targetNode.sharedConnectionId = binding.connectionId;
+      } else {
+        delete targetNode.sharedConnectionId;
       }
-      this.invalidateAndResume(
-        run, nodeId, feedback || '请核对阻塞原因并重新完成该节点',
-        feedback || '用户基于最终验证或阻塞原因要求重新执行',
-      );
-    } else {
-      state.status = 'waiting';
-      state.error = undefined;
-      if (feedback) state.reworkFeedback = feedback;
-      this.markContinuable(run);
-      this.save(run);
-      void this.pump(runId);
+      if (options.reasoning === 'auto') delete targetNode.reasoning;
+      else if (options.reasoning) targetNode.reasoning = options.reasoning;
+    };
+    const commitRetry = (targetRun: DagWorkflowRun) => {
+      const targetState = targetRun.state.nodes[nodeId];
+      const targetNode = targetRun.workflow.nodes.find(item => item.id === nodeId)!;
+      if (!['failed', 'blocked'].includes(targetState.status)) {
+        if (!(targetRun.status === 'blocked' && targetState.status === 'completed' && targetNode.kind === 'agent')) {
+          throw new ApiError(40001, '当前节点不需要重试');
+        }
+        this.invalidateAndResume(
+          targetRun, nodeId, feedback || '请核对阻塞原因并重新完成该节点',
+          feedback || '用户基于最终验证或阻塞原因要求重新执行',
+        );
+      } else {
+        targetState.status = 'waiting';
+        targetState.error = undefined;
+        if (feedback) targetState.reworkFeedback = feedback;
+        this.markContinuable(targetRun);
+        this.save(targetRun);
+        void this.pump(runId);
+      }
+      return targetRun;
+    };
+    if (isExplicitNewRoute) {
+      if (node.kind !== 'agent') throw new ApiError(40001, '只有 Agent 节点支持切换模型或引擎重试');
+      const routeIdentityChanged =
+        harnessChanged ||
+        nextSource !== prevSource ||
+        (nextSharedConnectionId ?? '') !== prevConnectionId;
+      const nextModelId = options.modelId !== undefined
+        ? options.modelId
+        : (routeIdentityChanged ? '' : prevModelId);
+      const candidateNode: Pick<DagNode, 'modelSource' | 'sharedConnectionId' | 'modelId'> = {
+        modelSource: nextSource,
+        ...(nextSharedConnectionId ? { sharedConnectionId: nextSharedConnectionId } : {}),
+        modelId: nextModelId,
+      };
+      if (nextHarnessId === NATIVE_HARNESS) {
+        const checked = this.options.checkNativeModel?.(nextModelId, run.sessionId);
+        if (checked && !checked.ok) {
+          throw new ApiError(40001, checked.reason ?? '所选内置模型不可用');
+        }
+        const resolved = this.resolveModelBinding(nextHarnessId, candidateNode, run.sessionId);
+        if (!resolved.binding) {
+          throw new ApiError(40001, resolved.reason ?? '无法解析新的模型来源和连接');
+        }
+        applyResolvedRoute(run, nextHarnessId, resolved.binding);
+        return commitRetry(run);
+      }
+      if (this.options.probeHarness) {
+        return this.options.probeHarness(nextHarnessId as HarnessId).then(harness => {
+          // 异步探测返回后重新读取最新运行状态并校验 revision 与终态，防止探测期间取消后被复活。
+          const latest = this.run(runId);
+          if (['completed', 'cancelled'].includes(latest.status)) {
+            throw new ApiError(40901, latest.status === 'cancelled'
+              ? '运行已停止，不能重试；请重新发起一次运行'
+              : '运行已经完成，不能重试节点');
+          }
+          if (latest.revision !== expectedRevision) {
+            throw new ApiError(40901, '运行已变化，请刷新后重试');
+          }
+          if (!harness.available) {
+            throw new ApiError(40001, `${harness.name || nextHarnessId} 不可用：${harness.reason ?? '请检查引擎设置'}`);
+          }
+          const resolved = this.resolveModelBinding(
+            nextHarnessId, candidateNode, latest.sessionId, harness.nativeModelIds,
+          );
+          if (!resolved.binding) {
+            throw new ApiError(40001, resolved.reason ?? '无法解析新的模型来源和连接');
+          }
+          if (resolved.binding.source === 'native' && !(harness.nativeAuthenticated ?? harness.authenticated)) {
+            throw new ApiError(40001, `${harness.name || nextHarnessId} 原生渠道尚未认证，无法切换到原生模型`);
+          }
+          applyResolvedRoute(latest, nextHarnessId, resolved.binding);
+          return commitRetry(latest);
+        });
+      }
+      const resolved = this.resolveModelBinding(nextHarnessId, candidateNode, run.sessionId);
+      if (!resolved.binding) {
+        throw new ApiError(40001, resolved.reason ?? '无法解析新的模型来源和连接');
+      }
+      applyResolvedRoute(run, nextHarnessId, resolved.binding);
+      return commitRetry(run);
     }
-    return run;
+    // 路径 B：未确认新路由（含仅改思考等级、仅改模型名或原样回传原连接 ID），绝不重新解析连接。
+    if (reasoningProvided || modelChanged) {
+      if (node.kind !== 'agent') throw new ApiError(40001, '只有 Agent 节点支持调整模型或思考等级重试');
+    }
+    if (node.kind === 'agent' && frozen) {
+      const candidateBinding: WorkflowModelBinding = modelChanged
+        ? { ...frozen.modelBinding, modelId: options.modelId! }
+        : frozen.modelBinding;
+      if (candidateBinding.source === 'creaone' && this.options.validateModelBinding) {
+        const problem = this.options.validateModelBinding(frozen.harnessId, candidateBinding);
+        if (problem) throw new ApiError(40901, `${problem}；请在节点重试面板确认或选择新的模型与连接后重试`);
+      }
+      if (modelChanged) {
+        frozen.modelBinding = candidateBinding;
+        node.modelId = candidateBinding.modelId;
+      }
+      if (reasoningProvided) {
+        if (options.reasoning === 'auto') delete node.reasoning;
+        else if (options.reasoning) node.reasoning = options.reasoning;
+      }
+    } else if (node.kind === 'agent') {
+      if (modelChanged && prevSource !== 'native') {
+        throw new ApiError(40901, '原节点缺少冻结的模型连接版本，请显式选择模型来源与连接后重试');
+      }
+      if (modelChanged) node.modelId = options.modelId!;
+      if (reasoningProvided) {
+        if (options.reasoning === 'auto') delete node.reasoning;
+        else if (options.reasoning) node.reasoning = options.reasoning;
+      }
+    }
+    return commitRetry(run);
   }
 
   async abort(runId: string) {

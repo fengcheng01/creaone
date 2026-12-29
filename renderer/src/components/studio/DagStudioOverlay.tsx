@@ -27,6 +27,14 @@ import {
   isDagContentOverflowing,
 } from "../../utils/dagGeometry";
 import { ConfirmDialog } from "../ConfirmDialog";
+import { UnifiedModelPicker } from "../UnifiedModelPicker";
+import { useWorkbench } from "../../stores/workbench";
+import type { PublicAgentModelConnection } from "../../types/contract";
+import {
+  formatWorkflowFailureBanner,
+  formatWorkflowRouteBadge,
+  type UnifiedModelSelection,
+} from "../../utils/unifiedModelSelection";
 import { confirmAction, promptInput } from "../../utils/appDialog";
 import { registerDagStudioLeaveHandler } from "../../utils/dagStudioNavigation";
 import { isWorkbenchVisible } from "../../stores/workbenchVisibility";
@@ -268,6 +276,12 @@ function remapModule(
 export const DagStudioOverlay: React.FC<Props> = ({
   sessionId, initialRunId, initialNodeId, initialRequestId, onClose, onRunStarted, onOpenSettings,
 }) => {
+  const { harnesses, models } = useWorkbench();
+  const [agentModelConnections, setAgentModelConnections] = useState<PublicAgentModelConnection[]>([]);
+  useEffect(() => {
+    void apiClient.listAgentModelConnections().then(setAgentModelConnections).catch(() => {});
+  }, []);
+  const [dagRetrySelection, setDagRetrySelection] = useState<UnifiedModelSelection | null>(null);
   const [templates, setTemplates] = useState<DagWorkflowRecord[]>([]);
   const [roles, setRoles] = useState<DagRolePreset[]>([]);
   const [modules, setModules] = useState<DagModule[]>([]);
@@ -438,6 +452,7 @@ export const DagStudioOverlay: React.FC<Props> = ({
   }, []);
 
   useEffect(() => {
+    setDagRetrySelection(null);
     if (!selectedRun) {
       setSelectedRunNodeId(undefined);
       return;
@@ -1547,6 +1562,7 @@ export const DagStudioOverlay: React.FC<Props> = ({
 
   const selectRunNode = (nodeId: string, reveal = false) => {
     setSelectedRunNodeId(nodeId);
+    setDagRetrySelection(null);
     toggleInspector(true);
     if (!reveal) return;
     window.requestAnimationFrame(() => {
@@ -1713,10 +1729,33 @@ export const DagStudioOverlay: React.FC<Props> = ({
                   <DagField label="职责说明" wide><textarea value={editRole.description} onChange={event => setEditRole({ ...editRole, description: event.target.value })} placeholder="说明这个角色负责什么" /></DagField>
                   <DagField label="默认提示词" wide><textarea className="dag-prompt-area" value={editRole.defaultPrompt} onChange={event => setEditRole({ ...editRole, defaultPrompt: event.target.value })} placeholder="新增节点时使用的默认提示词" /></DagField>
                   <div className="dag-field-grid">
-                    <DagField label="默认引擎"><input value={editRole.defaults.harnessId} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, harnessId: event.target.value } })} /></DagField>
-                    <DagField label="默认模型"><input value={editRole.defaults.modelId} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, modelId: event.target.value } })} placeholder="继承默认" /></DagField>
-                    <DagField label="模型来源"><Select value={editRole.defaults.modelSource} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, modelSource: event.target.value as DagRolePreset["defaults"]["modelSource"] } })}><Select.Option value="inherit">继承引擎默认</Select.Option><Select.Option value="native">引擎原生模型</Select.Option><Select.Option value="creaone">CreaOne 连接</Select.Option></Select></DagField>
-                    {editRole.defaults.modelSource === "creaone" && <DagField label="共享连接 ID"><input value={editRole.defaults.sharedConnectionId ?? ""} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, sharedConnectionId: event.target.value || undefined } })} /></DagField>}
+                    <div style={{ gridColumn: "1 / -1" }}>
+                      <UnifiedModelPicker
+                        compact
+                        idPrefix={`dag-role-${editRole.roleId}`}
+                        value={{
+                          harnessId: editRole.defaults.harnessId,
+                          modelSource: editRole.defaults.modelSource,
+                          ...(editRole.defaults.sharedConnectionId ? { sharedConnectionId: editRole.defaults.sharedConnectionId } : {}),
+                          modelId: editRole.defaults.modelId,
+                        }}
+                        onChange={(next) => setEditRole({
+                          ...editRole,
+                          defaults: {
+                            ...editRole.defaults,
+                            harnessId: next.harnessId,
+                            modelSource: next.modelSource,
+                            sharedConnectionId: next.modelSource === "creaone" ? next.sharedConnectionId : undefined,
+                            modelId: next.modelId,
+                          },
+                        })}
+                        harnesses={harnesses}
+                        models={models}
+                        connections={agentModelConnections}
+                        engineLabel="默认引擎"
+                        modelLabel="默认模型（自动携带来源与连接）"
+                      />
+                    </div>
                     <DagField label="默认权限"><Select value={editRole.defaults.access} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, access: event.target.value as DagRolePreset["defaults"]["access"] } })}><Select.Option value="read_only">只读</Select.Option><Select.Option value="serial_write">串行写</Select.Option><Select.Option value="worktree_write">隔离写</Select.Option></Select></DagField>
                     <DagField label="默认输出"><Select value={editRole.defaults.outputMode} onChange={event => setEditRole({ ...editRole, defaults: { ...editRole.defaults, outputMode: event.target.value as DagRolePreset["defaults"]["outputMode"] } })}><Select.Option value="text">普通结果</Select.Option><Select.Option value="assignments">分工</Select.Option><Select.Option value="review">审查</Select.Option></Select></DagField>
                   </div>
@@ -2122,11 +2161,33 @@ export const DagStudioOverlay: React.FC<Props> = ({
                 <DagField label="节点名称" wide><input value={selectedNode.title} onChange={event => patchNode(selectedNode.id, { title: event.target.value })} /></DagField>
                 {selectedNode.kind === "agent" && <>
                   <div className="dag-field-grid">
-                    <DagField label="执行引擎"><input value={selectedNode.harnessId} onChange={event => patchNode(selectedNode.id, { harnessId: event.target.value })} /></DagField>
-                    <DagField label="模型来源"><Select value={selectedNode.modelSource} onChange={event => patchNode(selectedNode.id, { modelSource: event.target.value as DagNode["modelSource"] })}><Select.Option value="inherit">继承引擎默认</Select.Option><Select.Option value="native">引擎原生模型</Select.Option><Select.Option value="creaone">CreaOne 模型连接</Select.Option></Select></DagField>
-                    <DagField label="模型"><input value={selectedNode.modelId} onChange={event => patchNode(selectedNode.id, { modelId: event.target.value })} placeholder="留空继承默认" /></DagField>
-                    <DagField label="推理强度"><Select value={selectedNode.reasoning ?? ""} onChange={event => patchNode(selectedNode.id, { reasoning: event.target.value ? event.target.value as DagNode["reasoning"] : undefined })}><Select.Option value="">继承引擎默认</Select.Option><Select.Option value="low">低：减少等待</Select.Option><Select.Option value="medium">中：平衡质量与速度</Select.Option><Select.Option value="high">高：复杂任务</Select.Option></Select></DagField>
-                    {selectedNode.modelSource === "creaone" && <DagField label="共享连接 ID" wide><input value={selectedNode.sharedConnectionId ?? ""} onChange={event => patchNode(selectedNode.id, { sharedConnectionId: event.target.value || undefined })} /></DagField>}
+                    <div style={{ gridColumn: "1 / -1" }}>
+                      <UnifiedModelPicker
+                        compact
+                        showReasoning
+                        idPrefix={`dag-node-${selectedNode.id}`}
+                        value={{
+                          harnessId: selectedNode.harnessId,
+                          modelSource: selectedNode.modelSource,
+                          ...(selectedNode.sharedConnectionId ? { sharedConnectionId: selectedNode.sharedConnectionId } : {}),
+                          modelId: selectedNode.modelId,
+                          reasoning: selectedNode.reasoning ?? "auto",
+                        }}
+                        onChange={(next) => patchNode(selectedNode.id, {
+                          harnessId: next.harnessId,
+                          modelSource: next.modelSource,
+                          sharedConnectionId: next.modelSource === "creaone" ? next.sharedConnectionId : undefined,
+                          modelId: next.modelId,
+                          reasoning: next.reasoning && next.reasoning !== "auto" ? next.reasoning : undefined,
+                        })}
+                        harnesses={harnesses}
+                        models={models}
+                        connections={agentModelConnections}
+                        engineLabel="执行引擎"
+                        modelLabel="模型（自动携带来源与连接）"
+                        reasoningLabel="推理强度"
+                      />
+                    </div>
                     <DagField label="文件权限"><Select value={selectedNode.access} onChange={event => patchNode(selectedNode.id, { access: event.target.value as DagNode["access"] })}><Select.Option value="read_only">只读</Select.Option><Select.Option value="serial_write">串行写入</Select.Option><Select.Option value="worktree_write">隔离写入</Select.Option></Select></DagField>
                     <DagField label="输出方式"><Select value={selectedNode.outputMode} onChange={event => patchNode(selectedNode.id, { outputMode: event.target.value as DagNode["outputMode"] })}><Select.Option value="text">普通结果</Select.Option><Select.Option value="assignments">结构化分工</Select.Option><Select.Option value="review">结构化审查</Select.Option></Select></DagField>
                   </div>
@@ -2183,11 +2244,17 @@ export const DagStudioOverlay: React.FC<Props> = ({
               {preview.issues.map((issue, index) => <p key={`${issue.code}-${index}`}><span>{issue.message}</span></p>)}
               {preview.blockers.map(blocker => <div key={`${blocker.nodeId}-${blocker.code}`} className="dag-preflight-blocker">
                 <span><strong>{blocker.nodeTitle}</strong>{blocker.message.replace(`${blocker.nodeTitle} `, "")}</span>
-                <button type="button" onClick={() => openPreflightSettings(blocker.settingsTab)}>
-                  {blocker.settingsTab === "models" ? "前往模型服务" : "检查 Agent 引擎"}
-                </button>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button type="button" onClick={() => { setSelectedNodeId(blocker.nodeId); toggleInspector(true); }}>定位节点</button>
+                  <button type="button" onClick={() => openPreflightSettings(blocker.settingsTab)}>
+                    {blocker.settingsTab === "models" ? "前往模型服务" : "检查 Agent 引擎"}
+                  </button>
+                </div>
               </div>)}
-              {preview.ok && <p className="dag-preflight-note">模型与引擎已就绪；输入预览可在右侧节点检查器查看。</p>}
+              {preview.warnings?.map(warning => <p key={`${warning.nodeId}-${warning.code}`} className="dag-preflight-note" style={{ color: "var(--amber, #b76e00)" }}>
+                <span>⚠ {warning.message}</span>
+              </p>)}
+              {preview.ok && !preview.warnings?.length && <p className="dag-preflight-note">模型与引擎已就绪；输入预览可在右侧节点检查器查看。</p>}
             </section>}
             <div className="dag-dock-primary">
               <button className="dag-button is-primary" type="button" disabled={busy || dirty || !record || !task.trim() || !validation.ok || preview?.ok === false} onClick={() => void start(false)}><Play size={14} fill="currentColor" /> 启动</button>
@@ -2282,28 +2349,111 @@ export const DagStudioOverlay: React.FC<Props> = ({
                 const status = state?.status ?? "idle";
                 return <>
                   <div className="dag-pane-heading is-run-inspector"><div><span className="dag-eyebrow">节点详情</span><strong>{node.title}</strong></div><span className={`dag-status-pill is-${status}`}>{NODE_STATUS_LABELS[status] ?? status}</span></div>
+                  {node.kind === "agent" && (() => {
+                    const frozen = selectedRun.state.bindings?.[node.id];
+                    const routeInfo = {
+                      harnessId: attempt?.harnessId ?? frozen?.harnessId ?? node.harnessId,
+                      modelId: attempt?.modelId ?? frozen?.modelBinding.modelId ?? node.modelId,
+                      modelSource: attempt?.modelSource ?? frozen?.modelBinding.source ?? node.modelSource,
+                      sharedConnectionId: attempt?.sharedConnectionId ?? frozen?.modelBinding.connectionId ?? node.sharedConnectionId,
+                      providerName: attempt?.providerName ?? frozen?.modelBinding.providerName,
+                      connectionName: attempt?.connectionName ?? frozen?.modelBinding.connectionName,
+                    };
+                    return (
+                      <div style={{ fontSize: "var(--ui-font-xs)", color: "var(--text-secondary)", marginBottom: 8 }}>
+                        执行路由：{routeInfo.harnessId} · {formatWorkflowRouteBadge(routeInfo, agentModelConnections)}{routeInfo.modelId ? ` · ${routeInfo.modelId}` : ""}
+                      </div>
+                    );
+                  })()}
                   {status === "waiting" && waitingParents.length > 0 && <div className="dag-node-message is-waiting"><strong>等待上游完成</strong><span>{waitingParents.map(id => selectedRun.workflow.nodes.find(item => item.id === id)?.title ?? id).join("、")}</span></div>}
-                  {state?.error && <div className="dag-node-message is-error" role="alert"><AlertCircle size={15} /><span>{state.error}</span></div>}
+                  {state?.error && <div className="dag-node-message is-error" role="alert"><AlertCircle size={15} /><span>{(() => {
+                    const banner = formatWorkflowFailureBanner(attempt?.failureCategory);
+                    return banner ? <><strong>{banner.title}：</strong>{state.error}</> : state.error;
+                  })()}</span></div>}
                   {attempt && <details className="dag-evidence-card" open><summary><span>本次输入与执行证据</span><small>{attempt.finishedAt ? `${Math.max(0, Math.round((Date.parse(attempt.finishedAt) - Date.parse(attempt.startedAt)) / 100) / 10)} 秒` : "执行中"}</small></summary><dl className="dag-fact-list">{attempt.inputDigest && <div><dt>输入摘要</dt><dd><code>{attempt.inputDigest.slice(0, 16)}…</code></dd></div>}{attempt.files?.length ? <div><dt>改动文件</dt><dd>{attempt.files.map(file => `${file.path}（+${file.additions}/-${file.deletions}）`).join("、")}</dd></div> : null}</dl>{attempt.inputPreview && <pre>{attempt.inputPreview}</pre>}</details>}
                   {state?.output && <section className="dag-output-card"><div className="dag-section-title"><span>执行结果</span></div><pre>{state.output}</pre></section>}
                   {nodeEvidence && <details className="dag-evidence-card"><summary><span>完整 Diff</span><small>{evidence && evidence.revision < selectedRun.revision ? "结果可能已更新" : `${nodeEvidence.attempts.length} 次执行`}</small></summary>{nodeEvidence.attempts.map(item => <div key={item.attemptId} className="dag-diff-attempt"><strong>第 {item.number} 次 · {item.taskStatus}</strong>{item.files.map(file => <div key={item.attemptId + file.path} className="dag-diff-file"><div><code>{file.path}</code><span>{file.isNew ? "新增" : file.isDeleted ? "删除" : "修改"} · +{file.additions}/-{file.deletions}</span></div><pre>{file.diffText}{file.diffTruncated ? "\n…（Diff 已截断）" : ""}</pre></div>)}</div>)}{evidence?.truncated && <p className="dag-disclosure-note">本次 Diff 总量超过展示上限，后续文件请在各节点的文件视图中核对。</p>}</details>}
                   {status === "awaiting_approval" && <section className="dag-decision-card"><div className="dag-section-title"><span>等待你的决定</span></div><div className="dag-decision-actions"><button className="dag-button is-primary" type="button" disabled={busy} onClick={() => void decide(selectedRun, node.id, "approve")}>批准并继续</button><button className="dag-button is-danger-quiet" type="button" disabled={busy} onClick={() => void decide(selectedRun, node.id, "reject")}>拒绝并停止</button></div>{reworkTargets.map(target => <button key={target} className="dag-button is-quiet is-full" type="button" disabled={busy} onClick={() => void decide(selectedRun, node.id, "rework", target)}>返工给 {selectedRun.workflow.nodes.find(item => item.id === target)?.title}</button>)}{!reworkTargets.length && upstream.filter(id => selectedRun.workflow.nodes.find(item => item.id === id)?.access !== "read_only").slice(-1).map(target => <button key={target} className="dag-button is-quiet is-full" type="button" disabled={busy} onClick={() => void decide(selectedRun, node.id, "rework", target)}>要求上游修改</button>)}</section>}
-                  {!["completed", "cancelled"].includes(selectedRun.status) && (["failed", "blocked"].includes(status) || (selectedRun.status === "blocked" && status === "completed" && node.kind === "agent")) && <button className="dag-button is-primary is-full" type="button" disabled={busy} onClick={async () => {
-                    let feedback = "";
-                    if (status === "completed") {
-                      const input = await promptInput({
-                        title: "定向返工说明",
-                        description: "请说明要修改什么（只有该 Agent 及其下游会重跑）。",
-                        defaultValue: "",
-                        placeholder: "输入修改意见…",
-                        confirmLabel: "开始返工",
-                      });
-                      if (input === null) return;
-                      feedback = input;
-                    }
-                    await apiClient.retryDagNode(selectedRun.id, node.id, selectedRun.revision, feedback || undefined).catch(error => setNotice(message(error)));
-                    await refreshRuns();
-                  }}>{status === "completed" ? "定向返工并重试" : "显式重试"} </button>}
+                  {!["completed", "cancelled"].includes(selectedRun.status) && (["failed", "blocked"].includes(status) || (selectedRun.status === "blocked" && status === "completed" && node.kind === "agent")) && (() => {
+                    const frozen = selectedRun.state.bindings?.[node.id];
+                    const defaultRetry: UnifiedModelSelection = {
+                      harnessId: frozen?.harnessId ?? node.harnessId,
+                      modelSource: frozen?.modelBinding.source ?? node.modelSource,
+                      ...(frozen?.modelBinding.source === "creaone" && frozen.modelBinding.connectionId
+                        ? { sharedConnectionId: frozen.modelBinding.connectionId }
+                        : node.modelSource === "creaone" && node.sharedConnectionId
+                          ? { sharedConnectionId: node.sharedConnectionId }
+                          : {}),
+                      modelId: frozen?.modelBinding.modelId ?? node.modelId,
+                      reasoning: node.reasoning ?? "auto",
+                    };
+                    const activeRetry = dagRetrySelection ?? defaultRetry;
+                    return (
+                      <div style={{ display: "grid", gap: 8, marginTop: 8 }}>
+                        {node.kind === "agent" && (
+                          <UnifiedModelPicker
+                            compact
+                            showReasoning
+                            idPrefix={`dag-retry-${node.id}`}
+                            value={activeRetry}
+                            onChange={setDagRetrySelection}
+                            harnesses={harnesses}
+                            models={models}
+                            connections={agentModelConnections}
+                            engineLabel="重试引擎"
+                            modelLabel="重试模型（可切换来源/厂商）"
+                          />
+                        )}
+                        <button className="dag-button is-primary is-full" type="button" disabled={busy} onClick={async () => {
+                          let feedback = "";
+                          if (status === "completed") {
+                            const input = await promptInput({
+                              title: "定向返工说明",
+                              description: "请说明要修改什么（只有该 Agent 及其下游会重跑）。",
+                              defaultValue: "",
+                              placeholder: "输入修改意见…",
+                              confirmLabel: "开始返工",
+                            });
+                            if (input === null) return;
+                            feedback = input;
+                          }
+                          const defaultConnId = defaultRetry.modelSource === "creaone" ? (defaultRetry.sharedConnectionId ?? "") : "";
+                          const activeConnId = activeRetry.modelSource === "creaone" ? (activeRetry.sharedConnectionId ?? "") : "";
+                          const routeTargetChanged =
+                            activeRetry.harnessId !== defaultRetry.harnessId ||
+                            activeRetry.modelSource !== defaultRetry.modelSource ||
+                            activeConnId !== defaultConnId;
+                          const modelIdChanged = activeRetry.modelId !== defaultRetry.modelId;
+                          const reasoningChanged = (activeRetry.reasoning ?? "auto") !== (defaultRetry.reasoning ?? "auto");
+                          const needsRouteConfirm = attempt?.failureCategory === "route_changed" && !routeTargetChanged;
+                          const payload = node.kind !== "agent"
+                            ? (feedback || undefined)
+                            : routeTargetChanged || needsRouteConfirm
+                              ? {
+                                ...(feedback ? { feedback } : {}),
+                                harnessId: activeRetry.harnessId,
+                                modelSource: activeRetry.modelSource,
+                                ...(activeRetry.modelSource === "creaone"
+                                  ? { sharedConnectionId: activeRetry.sharedConnectionId ?? "" }
+                                  : { sharedConnectionId: "" }),
+                                modelId: activeRetry.modelId,
+                                ...(activeRetry.reasoning ? { reasoning: activeRetry.reasoning } : {}),
+                                ...(needsRouteConfirm ? { confirmRouteChange: true } : {}),
+                              }
+                              : modelIdChanged || reasoningChanged
+                                ? {
+                                  ...(feedback ? { feedback } : {}),
+                                  ...(modelIdChanged ? { modelId: activeRetry.modelId } : {}),
+                                  ...(reasoningChanged ? { reasoning: activeRetry.reasoning ?? "auto" } : {}),
+                                }
+                                : (feedback || undefined);
+                          await apiClient.retryDagNode(selectedRun.id, node.id, selectedRun.revision, payload).catch(error => setNotice(message(error)));
+                          setDagRetrySelection(null);
+                          await refreshRuns();
+                        }}>{status === "completed" ? "定向返工并重试" : attempt?.failureCategory === "route_changed" && !dagRetrySelection ? "确认变更后路由并重试" : dagRetrySelection ? "应用新路由并重试" : "显式重试"} </button>
+                      </div>
+                    );
+                  })()}
                 </>;
               })() : <div className="dag-inspector-empty"><Workflow size={26} /><strong>选择一个运行节点</strong><span>查看输入、输出、Diff 和恢复证据。</span></div>}
             </div>

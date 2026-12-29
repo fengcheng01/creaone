@@ -145,8 +145,7 @@
   .titlebar { gap: 12px; padding: 0 9px; }
   .tb-left { width: 201px; }
   .breadcrumb > :is(span, svg) { display: none; }
-  .titlebar .titlebar-view-tab { padding-inline: 6px; }
-  .titlebar-view-tab > svg { display: none; }
+  .titlebar .titlebar-view-tab { padding-inline: 0; }
   .sidebar .task-open { white-space: nowrap; gap: 5px; padding-inline: 5px; }
   .titlebar .icon-btn { padding: 6px; }
   .titlebar .panel-switch { margin: 0; }

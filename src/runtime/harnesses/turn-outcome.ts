@@ -197,6 +197,31 @@ export function evaluateTurnSettlement(input: TurnSettlementInput): TurnSettleme
       classified.category === 'process' ||
       classified.category === 'unknown' ||
       classified.category === 'api';
+    // 本地预算耗尽属于可恢复的成本保护暂停，严禁自动重试或误报为普通失败。
+    if (classified.category === 'budget_exhausted') {
+      return {
+        lifecycle: 'failed',
+        errorCategory: 'budget_exhausted',
+        errorMessage: classified.message,
+        recoveryMode: 'resume_or_inspect',
+        sideEffectsObserved,
+        confirmedZeroExecution,
+        canAutoRetry: false,
+        settlementReason: 'task_budget_exhausted',
+      };
+    }
+    if (classified.category === 'insufficient_balance') {
+      return {
+        lifecycle: 'failed',
+        errorCategory: 'insufficient_balance',
+        errorMessage: classified.message,
+        recoveryMode: sideEffectsObserved ? 'resume_or_inspect' : 'fix_config',
+        sideEffectsObserved,
+        confirmedZeroExecution,
+        canAutoRetry: false,
+        settlementReason: 'insufficient_balance',
+      };
+    }
     // 已触发副作用工具或存在未结算工具后遇到断流/异常：无法确认最终状态，严禁自动重放。
     if ((sideEffectsObserved || unsettledCount > 0) && uncertainCategory) {
       return {
@@ -213,7 +238,7 @@ export function evaluateTurnSettlement(input: TurnSettlementInput): TurnSettleme
     // 已派发且未获引擎确认零执行，发生连接中断/进程异常/API/未知错误：
     // 没收到开始事件绝不等于对方没执行，必须标为结果未知并禁止自动重放。
     if (dispatched && !confirmedZeroExecution && uncertainCategory &&
-        !['auth', 'quota', 'context_overflow', 'model'].includes(classified.category)) {
+        !['auth', 'quota', 'budget_exhausted', 'rate_limited', 'insufficient_balance', 'context_overflow', 'model'].includes(classified.category)) {
       return {
         lifecycle: 'outcome_unknown',
         errorCategory: 'outcome_unknown',
@@ -225,7 +250,7 @@ export function evaluateTurnSettlement(input: TurnSettlementInput): TurnSettleme
         settlementReason: `dispatched_error_unconfirmed:${classified.category}`,
       };
     }
-    const autoRetryCategory = classified.category === 'empty_result' || classified.category === 'network';
+    const autoRetryCategory = classified.category === 'empty_result' || classified.category === 'network' || classified.category === 'rate_limited';
     const canAutoRetry = confirmedZeroExecution && !sideEffectsObserved && autoRetryCategory;
     return {
       lifecycle: 'failed',

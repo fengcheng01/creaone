@@ -3,6 +3,7 @@ import type { Publish, TaskUsage, UsageSource, UsageTotals } from '../shared/con
 import { ApiError } from '../shared/errors.ts';
 import type { DatabaseWriter } from '../storage/database-writer.ts';
 import type { Store } from '../storage/db.ts';
+import type { TaskBudgetLedger } from './task-budget.ts';
 
 type Scope = Pick<TaskUsage, 'sessionId' | 'turnId'>;
 type Active = {
@@ -15,6 +16,8 @@ type Options = {
   publish: Publish;
   /** 可选专用 SQLite 写入 Worker：统计落库异步串行执行，避免写锁阻塞主进程事件循环。 */
   writer?: DatabaseWriter;
+  /** 可选统一逻辑任务预算账本：提供后自动把真实请求数、加权缓存、预算状态与阶段明细合入 TaskUsage 快照。 */
+  budgetLedger?: TaskBudgetLedger;
 };
 
 function empty(): UsageTotals {
@@ -33,9 +36,55 @@ export class TaskUsageTracker {
   /** 内存中最新快照，保证异步落库在途期间读取与下次 open 不会回退 revision。 */
   private readonly latest = new Map<string, TaskUsage>();
   private readonly retryingDeferred = new Set<string>();
+  private readonly logicalTaskIds = new Map<string, string>();
 
   constructor(options: Options) {
     this.options = options;
+  }
+
+  /** 将某个 session/turn 绑定到统一逻辑任务账本（编排用 workflow:<runId>，续发可复用旧任务 ID）。 */
+  bindLogicalTask(scope: Scope, logicalTaskId: string) {
+    const key = this.key(scope);
+    this.logicalTaskIds.set(key, logicalTaskId);
+    const active = this.active.get(key);
+    if (active) active.usage.logicalTaskId = logicalTaskId;
+  }
+
+  /** 查询某个 session/turn 绑定的逻辑任务 ID（默认 turn:<sessionId>:<turnId>）。 */
+  logicalTaskIdOf(scope: Scope): string {
+    const key = this.key(scope);
+    const bound = this.logicalTaskIds.get(key);
+    if (bound) return bound;
+    const active = this.active.get(key)?.usage.logicalTaskId;
+    if (active) return active;
+    return `turn:${scope.sessionId}:${scope.turnId}`;
+  }
+
+  private enrichWithBudget(usage: TaskUsage): TaskUsage {
+    const ledger = this.options.budgetLedger;
+    const logicalTaskId = usage.logicalTaskId ?? this.logicalTaskIds.get(this.key(usage));
+    if (!ledger || !logicalTaskId) return usage;
+    const budget = ledger.snapshot(logicalTaskId);
+    if (!budget) return { ...usage, logicalTaskId };
+    const breakdowns = ledger.breakdowns(logicalTaskId);
+    const cacheRead = budget.used.cacheReadTokens;
+    // 直接沿用账本基于已上报缓存字段计算的加权命中率，绝不把未上报当成 0%。
+    const cacheHitRate = budget.used.cacheHitRate;
+    return {
+      ...usage,
+      logicalTaskId,
+      agentExecutions: budget.used.agentExecutions,
+      generationRequests: budget.used.generationRequests,
+      cacheReadTokens: cacheRead,
+      cacheCreationTokens: budget.used.cacheCreationTokens,
+      uncachedInputTokens: budget.used.uncachedInputTokens,
+      cacheHitRate,
+      usageCompleteness: budget.used.usageCompleteness,
+      knownCostUsd: budget.used.knownCostUsd,
+      costStatus: budget.used.costStatus,
+      budget,
+      ...(breakdowns.length ? { breakdowns } : {}),
+    };
   }
 
   private key(scope: Scope) {
@@ -120,7 +169,7 @@ export class TaskUsageTracker {
     for (const usage of this.latest.values()) {
       if (usage.sessionId === sessionId && matchesTurn(usage)) consider(usage);
     }
-    return [...byKey.values()];
+    return [...byKey.values()].map(item => this.enrichWithBudget(item));
   }
 
   private commitSnapshot(snapshot: TaskUsage, suppressPublishError: boolean) {
@@ -165,7 +214,7 @@ export class TaskUsageTracker {
   private persist(state: Active) {
     const { usage } = state;
     usage.revision++;
-    const snapshot = structuredClone(usage);
+    const snapshot = this.enrichWithBudget(structuredClone(usage));
     this.commitSnapshot(snapshot, false);
   }
 

@@ -16,7 +16,7 @@ import type {
   WorkflowTraceEntry, WorkflowWorkspaceFingerprint, WorkflowWorkspaceVerification, WorkflowAttachmentRef,
   WorkflowValidationResult, ProjectActionId,
 } from '../shared/contract.ts';
-import { ApiError, apiError } from '../shared/errors.ts';
+import { ApiError, apiError, classifyDetailedErrorKind, classifyWorkflowFailure, parseRetryAfterMs } from '../shared/errors.ts';
 import {
   effectiveOrchestrationModelSource, mapOrchestrationRoles, orchestrationRoleNames, orchestrationRoles,
 } from '../shared/orchestration-profile.ts';
@@ -46,8 +46,12 @@ import { createValidationGrants, validationGrantConfigDigest } from './validatio
 import type { WorkerValidationGrant } from './worker-approval.ts';
 import { ModelRouteChangedError } from './shared-model-router.ts';
 import type { SharedModelRouter } from './shared-model-router.ts';
+import { BudgetExhaustedError, type TaskBudgetLedger } from './task-budget.ts';
+import { canReuseNativeSession, formatReworkMinimalContext } from './task-context.ts';
+import type { ContextDeliveryTracker } from './context-delivery.ts';
+import type { PromptCacheDiagnosticsStore } from './prompt-cache-diagnostics.ts';
 import {
-  captureWorkspaceFingerprint, digestRegularFile, type WorkspaceFingerprintCapture,
+  captureGitWorkspaceFingerprint, captureWorkspaceFingerprint, digestRegularFile, type WorkspaceFingerprintCapture,
 } from './workflow-workspace-fingerprint.ts';
 
 export { DEFAULT_ORCHESTRATION_PROFILE, ORCHESTRATION_PRESETS } from '../shared/orchestration-profile.ts';
@@ -69,6 +73,7 @@ const haltMessages: Record<WorkflowHaltReason, string> = {
   review_not_passed: '审测仍发现待处理问题，已暂停交付',
   plan_changed: '规划已更新，原审测结论已作废；请重新确认计划后执行',
   model_route_changed: '模型连接的地址、协议或鉴权方式已变更，本次计划已暂停；请重新启动任务并确认新路由',
+  budget_exhausted: '已达到任务预算保护上限，已暂停后续请求并保留当前改动与检查点；请确认增加预算后继续',
 };
 
 const now = () => new Date().toISOString();
@@ -163,7 +168,7 @@ type ReviewWorkspaceSnapshot = {
 async function captureReviewWorkspaceSnapshot(
   rootPath: string | null,
   changedFiles: string[],
-  preferredScope?: 'workspace' | 'changed-files',
+  preferredScope?: 'workspace' | 'git-baseline' | 'changed-files',
 ): Promise<ReviewWorkspaceSnapshot> {
   if (preferredScope === 'changed-files') {
     const scoped = await captureChangedFileFingerprint(rootPath, changedFiles);
@@ -171,24 +176,42 @@ async function captureReviewWorkspaceSnapshot(
       ? { scope: 'changed-files', fingerprint: scoped.fingerprint }
       : { scope: 'none', reason: scoped.reason };
   }
+  if (preferredScope === 'git-baseline') {
+    const gitBaseline = await captureGitWorkspaceFingerprint(rootPath, { extraRequiredFiles: changedFiles });
+    return gitBaseline.fingerprint
+      ? { scope: 'git-baseline', fingerprint: gitBaseline.fingerprint }
+      : { scope: 'none', reason: gitBaseline.reason };
+  }
   const full = await captureWorkspaceFingerprint(rootPath);
   if (full.fingerprint) return { scope: 'workspace', fingerprint: full.fingerprint };
   if (preferredScope === 'workspace') return { scope: 'none', reason: full.reason };
+  // 大型 Git 仓库超过全量扫描上限（如含 >256 MiB 的 target/build 构建产物）时，
+  // 优先基于 Git 可信基线（HEAD + status/diff + 未跟踪业务文件 + 关键配置文件）构建可验证快照，
+  // 不放宽扫描上限，也不把局部改动核验冒充全量验证。
+  const gitBaseline = await captureGitWorkspaceFingerprint(rootPath, { extraRequiredFiles: changedFiles });
+  if (gitBaseline.fingerprint) {
+    return {
+      scope: 'git-baseline',
+      fingerprint: gitBaseline.fingerprint,
+      reason: `全量目录扫描受限（${full.reason}），已使用 Git 基线与变更/配置摘要核验（${gitBaseline.fingerprint.files} 个文件）`,
+    };
+  }
   const scoped = await captureChangedFileFingerprint(rootPath, changedFiles);
   if (scoped.fingerprint) {
     return {
       scope: 'changed-files',
       fingerprint: scoped.fingerprint,
-      reason: `全量工作区无法确认（${full.reason}），已改核验本次改动的 ${scoped.fingerprint.files} 个文件`,
+      reason: `全量工作区无法确认（${full.reason}；Git 基线：${gitBaseline.reason}），已改核验本次改动的 ${scoped.fingerprint.files} 个文件`,
     };
   }
-  return { scope: 'none', reason: full.reason + '；' + scoped.reason };
+  return { scope: 'none', reason: `${full.reason}；${gitBaseline.reason}；${scoped.reason}` };
 }
 
 function changedWorkspaceFiles(run: Pick<WorkflowRun, 'stages'>, rootPath: string | null) {
+  // 无论阶段状态为 completed、failed 或 cancelled，只要记录了真实改动文件，都要纳入证据与核验范围。
   const files = [...run.stages]
     .reverse()
-    .filter(stage => stage.status === 'completed' && (stage.phase === 'implementing' || stage.phase === 'fixing'))
+    .filter(stage => (stage.phase === 'implementing' || stage.phase === 'fixing') && (stage.files?.length ?? 0) > 0)
     .flatMap(stage => (stage.files ?? []).map(file => file.filePath));
   return workspaceRelativeFiles(rootPath, files) ?? [];
 }
@@ -727,6 +750,9 @@ class ReviewWorkspaceChangedError extends Error {
 
 function failedRunEnd(error: unknown, aborted: boolean): RunEnd {
   if (aborted) return { status: 'cancelled' };
+  if (error instanceof BudgetExhaustedError || classifyDetailedErrorKind(error) === 'task_budget_exhausted') {
+    return { status: 'halted', haltReason: 'budget_exhausted', errorMessage: apiError(error).message };
+  }
   if (error instanceof ModelRouteChangedError) {
     return { status: 'halted', haltReason: 'model_route_changed', errorMessage: error.message };
   }
@@ -822,6 +848,9 @@ interface Options {
   sharedModels?: SharedModelRouter;
   /** 在合并候选上复验必需动作时使用的进程执行器；缺省走真实进程。 */
   projectActionExecutor?: ProjectActionExecutor;
+  budgetLedger?: TaskBudgetLedger;
+  contextDelivery?: ContextDeliveryTracker;
+  prefixDiagnostics?: PromptCacheDiagnosticsStore;
   assertSessionIdle(sessionId: string, ignoreQueue?: boolean): void;
   /** 一次由队列自动推进的编排真正进入终态后通知队列。 */
   onSettled?(sessionId: string, status: WorkflowRunStatus): void;
@@ -887,8 +916,9 @@ export class WorkflowPipelineEngine {
       const harnessConfig = this.store.harnessConfig(harnessId) as { sharedConnectionId?: string; sharedModelId?: string } | undefined;
       const needsShared = requestedSource === 'creaone' ||
         (requestedSource === 'inherit' && Boolean(harnessConfig?.sharedConnectionId));
+      const nativeModelIds = 'models' in info && Array.isArray(info.models) ? info.models.map(item => item.id) : undefined;
       const resolution = this.options.sharedModels
-        ? this.options.sharedModels.resolveModelBinding(harnessId, config, info.defaultModel)
+        ? this.options.sharedModels.resolveModelBinding(harnessId, config, info.defaultModel, { nativeModelIds })
         : needsShared
           ? { requestedSource, reason: '共享模型路由尚未初始化' }
           : { requestedSource, binding: { source: 'native' as const, modelId: modelId || info.defaultModel } };
@@ -906,10 +936,37 @@ export class WorkflowPipelineEngine {
       const reason = available && authenticated
         ? null
         : resolution.reason || info.reason || (available ? '引擎尚未认证' : '引擎不可用');
+      // 原生模式下「引擎已认证」并不等同于用户指定的模型在原生渠道上可用，显式标为待验证并提示核对。
+      let warning: string | null = null;
+      if (available && authenticated && binding.source === 'native' && harnessId !== NATIVE_HARNESS) {
+        const nativeModels = 'models' in info && Array.isArray(info.models) ? info.models : [];
+        const modelInNativeList = !binding.modelId || !nativeModels.length || nativeModels.some(item => item.id === binding.modelId);
+        const sharedConnections = this.options.sharedModels?.publicConnections()
+          .filter(conn => conn.supportedHarnesses.includes(harnessId)) ?? [];
+        const existsInShared = Boolean(binding.modelId && sharedConnections.some(conn => conn.models.includes(binding.modelId)));
+        if (binding.modelId && !modelInNativeList && existsInShared) {
+          warning = `当前使用 Agent 原生配置，模型「${binding.modelId}」未在原生探测列表中确认；如需使用 CreaOne 厂商模型，请从「CreaOne 模型」分组重新选择`;
+        } else if (binding.modelId && !modelInNativeList) {
+          warning = `原生模型待验证：模型「${binding.modelId}」未在 ${info.name} 原生探测列表中出现，启动后将由原生渠道校验`;
+        } else if (binding.modelId) {
+          warning = `原生模型待验证：${info.name} 已认证，具体模型「${binding.modelId}」可用性由原生渠道决定`;
+        } else {
+          warning = `原生模型待验证：将使用 ${info.name} 原生默认配置`;
+        }
+      }
+      const verificationState: OrchestrationPreflightRole['verificationState'] =
+        available && authenticated
+          ? (binding.source === 'native' && harnessId !== NATIVE_HARNESS ? 'native_unverified' : 'ready')
+          : 'blocked';
       return {
         role, harnessId, modelId: binding.modelId || modelId || info.defaultModel,
         modelSource: binding.source,
         ...(binding.source === 'creaone' && binding.connectionId ? { sharedConnectionId: binding.connectionId } : {}),
+        ...(binding.providerName ? { providerName: binding.providerName } : {}),
+        ...(binding.connectionName ? { connectionName: binding.connectionName } : {}),
+        ...(binding.protocol ? { protocol: binding.protocol } : {}),
+        verificationState,
+        warning,
         name: info.name, available, authenticated, reason, binding,
       };
     });
@@ -1133,6 +1190,20 @@ export class WorkflowPipelineEngine {
     let launched = false;
     try {
       if (original.graphSnapshot?.execution) validateWorkflowGraph(original.graphSnapshot);
+      const routeProblem = this.workflowModelProblem(original);
+      if (routeProblem) {
+        const haltedRun = this.store.updateWorkflowRun(original.id, {
+          status: 'halted',
+          currentPhase: 'halted',
+          haltReason: 'model_route_changed',
+          errorMessage: routeProblem,
+          activeEdgeIds: [],
+          loopTriggered: false,
+          finalReportMd: '## 终审报告\n\n' + routeProblem,
+        });
+        this.publish(haltedRun);
+        throw new ApiError(40901, routeProblem);
+      }
       const profile = JSON.parse(JSON.stringify(original.profileSnapshot)) as OrchestrationProfile;
       const workspace = this.store.workspace(original.workspaceId);
       const context: OrchestratorContext = {
@@ -1210,47 +1281,110 @@ export class WorkflowPipelineEngine {
     let retryRouteProblem: string | undefined;
     if (override) {
       const previous = profile.roles[role];
-      const harnessChanged = Boolean(override.harnessId && override.harnessId !== previous.harnessId);
+      const nextHarnessId = override.harnessId ?? previous.harnessId;
+      const harnessChanged = nextHarnessId !== previous.harnessId;
       const modelChanged = override.modelId !== undefined && override.modelId !== previous.modelId;
-      const previousSource = effectiveOrchestrationModelSource(previous);
-      profile.roles[role] = {
-        ...previous,
-        ...(override.harnessId ? { harnessId: override.harnessId } : {}),
-        ...(override.modelId !== undefined ? { modelId: override.modelId } : {}),
-        ...(override.reasoning ? { reasoning: override.reasoning } : {}),
-      };
-      if (harnessChanged) {
-        profile.roles[role].modelSource = previousSource === 'native' ? 'native' : 'inherit';
-        delete profile.roles[role].sharedConnectionId;
-      }
-      // 只切换模型时沿用原连接版本。连接地址、协议或鉴权方式若已变化，由后续冻结绑定校验暂停本次重跑；
-      // “换模型”不是用户对另一条连接地址的确认。
-      const retainedBinding = !harnessChanged && modelChanged ? previous.modelBinding : undefined;
-      if (retainedBinding) {
-        const binding: WorkflowModelBinding = {
-          ...retainedBinding,
-          modelId: profile.roles[role].modelId,
+      const previousSource = previous.modelBinding?.source ?? effectiveOrchestrationModelSource(previous);
+      const previousConnectionId = previous.modelBinding?.source === 'creaone'
+        ? (previous.modelBinding.connectionId ?? '')
+        : (previousSource === 'creaone' ? (previous.sharedConnectionId ?? '') : '');
+      const explicitSourceOrConnProvided =
+        override.modelSource !== undefined || override.sharedConnectionId !== undefined;
+      const hasExplicitConnection = override.sharedConnectionId !== undefined && override.sharedConnectionId !== '';
+      const nextSource = explicitSourceOrConnProvided
+        ? (override.modelSource ?? (hasExplicitConnection ? 'creaone' : (override.sharedConnectionId === '' ? 'native' : previousSource)))
+        : (harnessChanged ? (previousSource === 'native' ? 'native' : 'inherit') : previousSource);
+      const nextSharedConnectionId = nextSource !== 'creaone'
+        ? ''
+        : (override.sharedConnectionId !== undefined
+          ? override.sharedConnectionId
+          : (harnessChanged ? '' : previousConnectionId));
+      const sourceChanged = explicitSourceOrConnProvided && nextSource !== previousSource;
+      const connectionChanged = explicitSourceOrConnProvided && nextSource === 'creaone' &&
+        nextSharedConnectionId !== previousConnectionId;
+      // 仅切换引擎、来源、连接 ID 或显式传 confirmRouteChange=true 才允许重绑新路由；
+      // 仅改 reasoning / modelId 或原样回传原连接 ID 均保留原冻结版本并严格校验。
+      const isExplicitNewRoute =
+        harnessChanged || sourceChanged || connectionChanged || override.confirmRouteChange === true;
+      if (isExplicitNewRoute) {
+        const routeIdentityChanged =
+          harnessChanged ||
+          nextSource !== previousSource ||
+          nextSharedConnectionId !== previousConnectionId;
+        const nextModelId = override.modelId !== undefined
+          ? override.modelId
+          : (routeIdentityChanged ? '' : previous.modelId);
+        const nextRoleConfig: OrchestrationProfile['roles'][OrchestrationRoleId] = {
+          ...previous,
+          harnessId: nextHarnessId,
+          modelSource: nextSource,
+          modelId: nextModelId,
+          ...(nextSharedConnectionId ? { sharedConnectionId: nextSharedConnectionId } : {}),
+          ...(override.reasoning ? { reasoning: override.reasoning } : {}),
         };
-        profile.roles[role].modelBinding = binding;
-        profile.roles[role].modelSource = binding.source;
-        if (binding.source === 'creaone' && binding.connectionId) {
-          profile.roles[role].sharedConnectionId = binding.connectionId;
+        delete nextRoleConfig.modelBinding;
+        if (!nextSharedConnectionId) delete nextRoleConfig.sharedConnectionId;
+        if (nextHarnessId !== NATIVE_HARNESS) {
+          const info = await this.probe(nextHarnessId);
+          if (!info.available || !this.options.registry.has(nextHarnessId)) {
+            throw new ApiError(40001, `${info.name || nextHarnessId} 不可用：${info.reason || '请检查引擎设置'}`);
+          }
+          const needsShared = nextSource === 'creaone' ||
+            (nextSource === 'inherit' && Boolean((this.store.harnessConfig(nextHarnessId) as { sharedConnectionId?: string } | undefined)?.sharedConnectionId));
+          const nativeModelIds = 'models' in info && Array.isArray(info.models) ? info.models.map(item => item.id) : undefined;
+          const resolved = this.options.sharedModels
+            ? this.options.sharedModels.resolveModelBinding(nextHarnessId, nextRoleConfig, info.defaultModel, { nativeModelIds })
+            : needsShared
+              ? { requestedSource: nextSource, reason: '共享模型路由尚未初始化' }
+              : { requestedSource: nextSource, binding: { source: 'native' as const, modelId: nextModelId || info.defaultModel } };
+          if (!resolved.binding) {
+            throw new ApiError(40001, resolved.reason || '无法解析新的模型路由，请检查模型来源与连接');
+          }
+          if (resolved.binding.source === 'native' && !(info.nativeAuthenticated ?? info.authenticated)) {
+            throw new ApiError(40001, `${info.name || nextHarnessId} 原生渠道尚未认证，无法切换到原生模型；请选择 CreaOne 模型或完成引擎认证`);
+          }
+          nextRoleConfig.modelBinding = resolved.binding;
+          nextRoleConfig.modelSource = resolved.binding.source;
+          nextRoleConfig.modelId = resolved.binding.modelId;
+          if (resolved.binding.source === 'creaone' && resolved.binding.connectionId) {
+            nextRoleConfig.sharedConnectionId = resolved.binding.connectionId;
+          } else {
+            delete nextRoleConfig.sharedConnectionId;
+          }
         } else {
-          delete profile.roles[role].sharedConnectionId;
+          nextRoleConfig.modelSource = 'native';
+          nextRoleConfig.modelBinding = { source: 'native', modelId: nextModelId };
+          delete nextRoleConfig.sharedConnectionId;
         }
-      } else if (!harnessChanged && modelChanged && previousSource !== 'native') {
-        // 旧运行没有可核对的连接版本时，不能用当前配置补一个看似相等的绑定。
-        retryRouteProblem = '原阶段缺少冻结的模型连接版本，无法只切换模型重跑；请重新启动任务并确认当前路由';
-      } else if (harnessChanged || modelChanged) {
-        delete profile.roles[role].modelBinding;
-        const binding = this.roleModelBinding(profile.roles[role]);
-        profile.roles[role].modelBinding = binding;
-        profile.roles[role].modelSource = binding.source;
-        profile.roles[role].modelId = binding.modelId;
-        if (binding.source === 'creaone' && binding.connectionId) {
-          profile.roles[role].sharedConnectionId = binding.connectionId;
-        } else {
-          delete profile.roles[role].sharedConnectionId;
+        profile.roles[role] = nextRoleConfig;
+      } else {
+        profile.roles[role] = {
+          ...previous,
+          ...(override.modelId !== undefined ? { modelId: override.modelId } : {}),
+          ...(override.reasoning ? { reasoning: override.reasoning } : {}),
+        };
+        // 未确认新路由（含仅改思考等级/模型名或原样回传原连接 ID）时沿用原冻结连接版本，由后续校验阻断变更后的连接。
+        const retainedBinding = modelChanged ? previous.modelBinding : undefined;
+        if (retainedBinding) {
+          const binding: WorkflowModelBinding = {
+            ...retainedBinding,
+            modelId: profile.roles[role].modelId,
+          };
+          profile.roles[role].modelBinding = binding;
+          profile.roles[role].modelSource = binding.source;
+          if (binding.source === 'creaone' && binding.connectionId) {
+            profile.roles[role].sharedConnectionId = binding.connectionId;
+          } else {
+            delete profile.roles[role].sharedConnectionId;
+          }
+        } else if (modelChanged && previousSource !== 'native') {
+          // 旧运行没有可核对的连接版本时，不能用当前配置补一个看似相等的绑定。
+          retryRouteProblem = '原阶段缺少冻结的模型连接版本，无法只切换模型重跑；请显式选择模型来源与连接后再重跑';
+        }
+        const effectiveBinding = profile.roles[role].modelBinding;
+        if (!retryRouteProblem && effectiveBinding?.source === 'creaone') {
+          const problem = this.modelBindingProblem(profile.roles[role], effectiveBinding);
+          if (problem) retryRouteProblem = problem;
         }
       }
     }
@@ -1367,6 +1501,15 @@ export class WorkflowPipelineEngine {
           finalReportMd: '## 终审报告\n\n' + haltMessage,
         });
         return { run: execution.run, retryError: haltMessage };
+      }
+      if (!controller.signal.aborted && (error instanceof BudgetExhaustedError || classifyDetailedErrorKind(error) === 'task_budget_exhausted')) {
+        const retryError = apiError(error).message;
+        this.commitTerminalReport(execution, {
+          status: 'halted', currentPhase: 'halted', haltReason: 'budget_exhausted',
+          errorMessage: retryError, activeEdgeIds: [], loopTriggered: false,
+          finalReportMd: '## 终审报告\n\n' + retryError,
+        });
+        return { run: execution.run, retryError };
       }
       if (!controller.signal.aborted && error instanceof ModelRouteChangedError) {
         const retryError = error.message;
@@ -1562,6 +1705,17 @@ export class WorkflowPipelineEngine {
   }
 
   private publish(run: WorkflowRun) {
+    if (this.options.budgetLedger) {
+      const logicalTaskId = `workflow:${run.id}`;
+      const isPaused = this.options.budgetLedger.isPaused(logicalTaskId) ||
+        (run.status === 'halted' && run.haltReason === 'budget_exhausted');
+      const state = isPaused
+        ? 'paused'
+        : run.status === 'completed'
+          ? 'completed'
+          : 'active';
+      this.options.budgetLedger.bindSessionLogicalTask(run.sessionId, logicalTaskId, state, 'workflow');
+    }
     this.options.publish('workflow_updated', { sessionId: run.sessionId, turnId: run.turnId, run });
   }
 
@@ -2332,7 +2486,13 @@ export class WorkflowPipelineEngine {
     const upstream = this.currentUpstreamEvidence(run, role, phase);
     const stage: WorkflowStageRecord = {
       id: randomUUID(), attemptId: execution.attemptId, phase, role, round: run.round,
-      harnessId, modelId, status: 'queued', summary: '', queuedAt: now(),
+      harnessId, modelId,
+      modelSource: binding.source,
+      ...(binding.source === 'creaone' && binding.connectionId ? { sharedConnectionId: binding.connectionId } : {}),
+      ...(binding.providerName ? { providerName: binding.providerName } : {}),
+      ...(binding.connectionName ? { connectionName: binding.connectionName } : {}),
+      ...(binding.protocol ? { protocol: binding.protocol } : {}),
+      status: 'queued', summary: '', queuedAt: now(),
       nodeId: roleNodeId(run, role), ...meta,
     };
     this.update(execution, { stages: [...run.stages, stage] });
@@ -2353,24 +2513,211 @@ export class WorkflowPipelineEngine {
       const handoff = this.stageHandoff(execution, phase, role, instructions, meta.trigger ?? '');
       const unified = isUnifiedWorkflow(run.graphSnapshot);
       const workerRole = unified && role === 'frontend' ? 'unified' : role;
+      const isWritableWorker = (phase === 'implementing' || phase === 'fixing') && role !== 'planner' && role !== 'reviewer';
+      const routeId = binding.source === 'creaone'
+        ? (binding.connectionId ? `${binding.connectionId}:${modelId}` : modelId)
+        : `native:${modelId}`;
+      const workerCwd = this.store.workspace(run.workspaceId).rootPath ?? '';
+      let reuseExternalSessionId: string | undefined;
+      let reuseReason = 'new_worker_session';
+      if (isWritableWorker && phase === 'fixing' && !useWorktree) {
+        const prevBinding = this.store.loadWorkerSessionBinding(run.id, workerRole);
+        if (prevBinding && canReuseNativeSession(
+          {
+            role: prevBinding.role,
+            harnessId: prevBinding.harnessId,
+            modelSource: prevBinding.modelSource,
+            modelId: prevBinding.modelId,
+            connectionIdentity: prevBinding.routeId,
+            permissionCap: prevBinding.permissionCap,
+            cwd: prevBinding.cwd,
+          },
+          {
+            role: workerRole,
+            harnessId,
+            modelSource: binding.source,
+            modelId,
+            connectionIdentity: routeId,
+            permissionCap: '',
+            cwd: workerCwd,
+          },
+        )) {
+          reuseExternalSessionId = prevBinding.externalSessionId;
+          reuseReason = 'compatible_rework_reuse';
+        } else if (prevBinding) {
+          reuseReason = 'incompatible_binding_handoff';
+        }
+      }
+      const deliveryScopeKey = `worker:${run.id}:${workerRole}`;
+      let effectiveInstructions = roleInstructions;
+      let workerDeliveryPlan: ReturnType<ContextDeliveryTracker['planDelivery']> | undefined;
+      const workerDeliveryScope = isWritableWorker && this.options.contextDelivery
+        ? {
+            scopeKey: deliveryScopeKey,
+            sessionId: run.sessionId,
+            harnessId,
+            externalSessionId: reuseExternalSessionId,
+            requireExternalSessionMatch: true,
+            routeId,
+            permissionCap: '',
+            cwd: workerCwd,
+            compactionCursor: 0,
+          }
+        : undefined;
+      const workerDeliveryBlocks = isWritableWorker && this.options.contextDelivery
+        ? [
+            { key: 'requirement', content: run.prompt },
+            { key: 'plan_context', content: roleInstructions },
+            ...(attachmentsContext.manifest || attachmentsContext.excerpts
+              ? [{ key: 'attachments', content: [attachmentsContext.manifest, attachmentsContext.excerpts].filter(Boolean).join('\n\n') }]
+              : []),
+          ]
+        : [];
+      if (workerDeliveryScope && this.options.contextDelivery) {
+        workerDeliveryPlan = this.options.contextDelivery.planDelivery(workerDeliveryScope, workerDeliveryBlocks);
+      }
+      // 仅在明确确认复用同一个有效的原生会话且未发生失效重建时才允许跳过已投递块；
+      // 新建 Worker（无 reuseExternalSessionId）必须完整接收需求、指令与附件摘要。
+      const canReuseDelivered = Boolean(reuseExternalSessionId && workerDeliveryPlan && !workerDeliveryPlan.rebuilt);
+      // 返工尝试复用旧原生会话时，预备完整的回退交接前缀：一旦引擎原生会话失效新建线程，
+      // 立即补齐原始用户需求、完整角色要求/规划上下文及附件清单与摘录，绝不丢失上下文。
+      const workerResumeFallbackPrefix = canReuseDelivered
+        ? [
+            '[原实现会话续接失败，已新开 Worker 线程并自动补齐完整任务上下文]',
+            '【原始用户需求】\n' + run.prompt,
+            '【完整角色要求与规划上下文】\n' + roleInstructions,
+            ...(attachmentsContext.manifest ? ['【附件清单】\n' + attachmentsContext.manifest] : []),
+            ...(attachmentsContext.excerpts ? ['【附件摘录】\n' + attachmentsContext.excerpts] : []),
+          ].join('\n\n')
+        : undefined;
+      if (canReuseDelivered && workerDeliveryPlan!.skippedKeys.includes('requirement')) {
+        effectiveInstructions = [
+          `[增量返工] 沿用原实现会话（未重复注入未变化的原始需求与规划文档，已跳过 ${workerDeliveryPlan!.skippedKeys.length} 块）`,
+          instructions,
+        ].filter(Boolean).join('\n\n');
+      }
       const taskPrompt = composeStagePrompt({
         tag: '[' + phase + '/' + workerRole + '/' + run.round + ']',
-        requirement: run.prompt,
-        roleInstructions,
-        attachments: attachmentsContext,
+        requirement: canReuseDelivered && workerDeliveryPlan!.skippedKeys.includes('requirement')
+          ? '（延续原实现会话中的任务需求）'
+          : run.prompt,
+        roleInstructions: effectiveInstructions,
+        attachments: canReuseDelivered && workerDeliveryPlan!.skippedKeys.includes('attachments')
+          ? { manifest: '', excerpts: '' }
+          : attachmentsContext,
         footer: '编排文档与审测报告通过回复提交，禁止在工作区创建 .orchestrator/ 或保存流水线产物。',
       });
+      this.options.prefixDiagnostics?.recordContinuity({
+        at: now(),
+        logicalTaskId: `workflow:${run.id}`,
+        sessionId: run.sessionId,
+        role: workerRole,
+        harnessId,
+        ...(reuseExternalSessionId ? { externalSessionId: reuseExternalSessionId } : {}),
+        action: reuseExternalSessionId
+          ? 'resumed'
+          : reuseReason === 'incompatible_binding_handoff'
+            ? 'fallback_handoff'
+            : 'created',
+        reason: reuseReason,
+        modelSource: binding.source,
+        connectionIdentity: routeId,
+        ...(workerDeliveryPlan ? {
+          skippedContextBlocks: canReuseDelivered ? workerDeliveryPlan.skippedKeys.length : 0,
+          deliveredContextBlocks: canReuseDelivered
+            ? workerDeliveryPlan.toDeliver.length
+            : (workerDeliveryPlan.skippedKeys.length + workerDeliveryPlan.toDeliver.length),
+          savedContextBytes: canReuseDelivered ? workerDeliveryPlan.savedBytes : 0,
+        } : {}),
+      });
       this.updateStage(execution, stage.id, { handoff });
-      task = this.orchestrator.dispatchTask(execution.context, {
+      let boundWorkerSessionId = reuseExternalSessionId;
+      let workerResumeFallbackTriggered = false;
+      task = this.orchestrator.dispatchTask({
+        ...execution.context,
+        budgetContext: {
+          logicalTaskId: `workflow:${run.id}`,
+          kind: 'workflow',
+          sessionId: run.sessionId,
+          runId: run.id,
+          rootTurnId: run.turnId,
+          turnId: run.turnId,
+          stageId: stage.id,
+          phase,
+          attempt: execution.run.stages.filter(item => item.phase === phase && item.role === role).length,
+          harnessId,
+          modelSource: binding.source,
+          providerName: binding.providerName,
+          modelId,
+        },
+      }, {
         workerHarness: harnessId, role: workerRole,
         modelId, useWorktree, mode: phase === 'planning' || phase === 'reviewing' ? 'read_only' : 'workspace_write',
         ...(reasoning ? { reasoning } : {}),
         taskPrompt,
-      }, { validationGrants: execution.validationGrants, modelBinding: binding });
+      }, {
+        validationGrants: execution.validationGrants,
+        modelBinding: binding,
+        ...(reuseExternalSessionId ? { externalSessionId: reuseExternalSessionId } : {}),
+        ...(workerResumeFallbackPrefix ? { resumeFallbackPrefix: workerResumeFallbackPrefix } : {}),
+        ...(reuseExternalSessionId ? {
+          onResumeFallback: () => {
+            workerResumeFallbackTriggered = true;
+            // 原会话已失效：立即清掉旧绑定与旧投递指纹，按新会话重建全量待提交计划。
+            boundWorkerSessionId = undefined;
+            this.store.deleteWorkerSessionBinding(run.id, workerRole);
+            this.options.contextDelivery?.invalidateScope(deliveryScopeKey);
+            if (workerDeliveryScope && workerDeliveryBlocks.length && this.options.contextDelivery) {
+              workerDeliveryPlan = this.options.contextDelivery.planDelivery(
+                { ...workerDeliveryScope, externalSessionId: undefined },
+                workerDeliveryBlocks,
+              );
+            }
+            this.options.prefixDiagnostics?.recordContinuity({
+              at: now(),
+              logicalTaskId: `workflow:${run.id}`,
+              sessionId: run.sessionId,
+              role: workerRole,
+              harnessId,
+              action: 'fallback_handoff',
+              reason: 'worker_resume_failed',
+              modelSource: binding.source,
+              connectionIdentity: routeId,
+              skippedContextBlocks: 0,
+              deliveredContextBlocks: workerDeliveryBlocks.length,
+              savedContextBytes: 0,
+            });
+          },
+        } : {}),
+        ...(isWritableWorker && !useWorktree ? {
+          persistNativeSession: true,
+          onExternalSessionBound: (extId: string) => {
+            boundWorkerSessionId = extId;
+            this.store.saveWorkerSessionBinding({
+              runId: run.id,
+              role: workerRole,
+              harnessId,
+              modelSource: binding.source,
+              modelId,
+              routeId,
+              permissionCap: '',
+              cwd: workerCwd,
+              externalSessionId: extId,
+            });
+          },
+        } : {}),
+      });
       this.updateStage(execution, stage.id, { taskId: task.id });
       do {
         [task] = await this.orchestrator.waitTasks(execution.context, { taskIds: [task.id], timeoutMs: 120_000 });
       } while (task.status === 'queued' || task.status === 'running');
+      if (task.status === 'completed' && workerDeliveryPlan && this.options.contextDelivery) {
+        if (!workerResumeFallbackTriggered || boundWorkerSessionId) {
+          this.options.contextDelivery.commitDelivery(workerDeliveryPlan, boundWorkerSessionId);
+        } else {
+          this.options.contextDelivery.invalidateScope(deliveryScopeKey);
+        }
+      }
       execution.controller.signal.throwIfAborted();
       this.assertStageCurrent(execution, stage.id);
       const implementationPhase = (role === 'frontend' || role === 'backend') && (phase === 'implementing' || phase === 'fixing');
@@ -2418,9 +2765,27 @@ export class WorkflowPipelineEngine {
       return task;
     } catch (error) {
       const cancelled = execution.controller.signal.aborted || task?.status === 'cancelled';
+      const isBudgetPaused = error instanceof BudgetExhaustedError || classifyDetailedErrorKind(error) === 'task_budget_exhausted';
       const finishedAt = now();
+      const preservedFiles = task?.files?.length
+        ? task.files.map(({ filePath, additions, deletions, diffText }) => ({ filePath, additions, deletions, diffText }))
+        : undefined;
+      const implementationPhase = (role === 'frontend' || role === 'backend') && (phase === 'implementing' || phase === 'fixing');
+      const preservedFingerprints = preservedFiles?.length && implementationPhase && !useWorktree
+        ? await captureFileFingerprints(
+            this.store.workspace(execution.run.workspaceId).rootPath,
+            preservedFiles.map(file => file.filePath),
+          ).catch(() => undefined)
+        : undefined;
       if (this.isStageCurrent(execution, stage.id)) this.updateStage(execution, stage.id, {
         status: cancelled ? 'cancelled' : 'failed', summary: cancelled ? '任务已中止' : apiError(error).message, finishedAt,
+        ...(!cancelled ? { failureCategory: classifyWorkflowFailure(error, task?.errorMessage ?? undefined) } : {}),
+        ...(preservedFiles?.length ? {
+          files: preservedFiles,
+          changeSource: isBudgetPaused ? 'paused' as const : cancelled ? 'cancelled' as const : 'failed' as const,
+          ...(!useWorktree ? { changeApplied: true } : {}),
+          ...(preservedFingerprints?.length ? { fileFingerprints: preservedFingerprints } : {}),
+        } : {}),
         traces: execution.run.stages.find(item => item.id === stage.id)?.traces?.map(trace => trace.status === 'running'
           ? { ...trace, status: 'error', finishedAt, durationMs: Math.max(trace.durationMs, Date.parse(finishedAt) - Date.parse(trace.startedAt)) }
           : trace),
@@ -2500,7 +2865,11 @@ export class WorkflowPipelineEngine {
           : '手动重跑实现'
         : run.profileSnapshot.requirePlanApproval ? '规划已获批准，开始实现' : '已关闭人工确认，按规划实现');
       const findings = phase === 'fixing'
-        ? '\n\n本轮分配给你的问题：\n' + JSON.stringify(assigned).slice(0, 10_000)
+        ? '\n\n' + (formatReworkMinimalContext({
+            issues: assigned,
+            changedFiles: changedWorkspaceFiles(run, this.store.workspace(run.workspaceId).rootPath),
+            reusableValidations: run.stages.flatMap(s => s.validationResults ?? []),
+          }) || ('本轮分配给你的问题：\n' + JSON.stringify(assigned).slice(0, 10_000)))
         : '';
       const base = scope + '，遵守规格和接口契约。**必须使用文件写入/编辑工具真正修改工作区文件并落盘**，不要只回复计划或分析；若确实无需改动，请说明可核对的依据。' +
         '本轮若含多个子任务：**按复杂度分批**——简单、耗时小的小改动一次性做完，不必再拆；较大/耗时任务先完成并落盘一个“最小可用且可合并”的子集，剩余子任务在回复中逐条列明（下一轮继续），避免单个会话过长超时。完成必要的验证并汇报结果。\n\n' +
@@ -2514,9 +2883,23 @@ export class WorkflowPipelineEngine {
             { trigger: attempt > 1 ? '上次实现失败，自动重试。' + trigger : trigger });
         } catch (error) {
           execution.controller.signal.throwIfAborted();
-          if (error instanceof ModelRouteChangedError) throw error;
+          if (error instanceof ModelRouteChangedError || error instanceof BudgetExhaustedError) throw error;
+          const failureKind = classifyWorkflowFailure(error);
+          // 预算耗尽、本地票据上限、余额不足、鉴权失败、模型不匹配、协议不兼容禁止自动重试。
+          if (['budget_exhausted', 'insufficient_balance', 'auth', 'model_mismatch', 'protocol_incompatible', 'connection_missing', 'route_changed'].includes(failureKind)) {
+            throw error;
+          }
+          // 若本阶段已观测到真实文件改动（可能已产生副作用），禁止盲目从头自动重试，保留证据交给核对/审测。
+          const lastStage = [...execution.run.stages].reverse().find(item => item.phase === phase && item.role === role);
+          if ((lastStage?.files?.length ?? 0) > 0) {
+            throw error;
+          }
           lastError = error;
           if (attempt >= 2) throw error;
+          if (failureKind === 'rate_limited') {
+            const waitMs = parseRetryAfterMs(error instanceof Error ? error.message : String(error), 15_000) ?? 1_500;
+            if (waitMs > 0) await abortable(new Promise(resolve => setTimeout(resolve, waitMs)), execution.controller.signal);
+          }
         }
       }
       throw lastError;
@@ -2533,7 +2916,7 @@ export class WorkflowPipelineEngine {
           if (task) { tasks.push(task); succeeded++; }
         } catch (error) {
           execution.controller.signal.throwIfAborted();
-          if (error instanceof ModelRouteChangedError) throw error;
+          if (error instanceof ModelRouteChangedError || error instanceof BudgetExhaustedError) throw error;
           failures.push(error);
         }
       }
@@ -2541,10 +2924,11 @@ export class WorkflowPipelineEngine {
       // 并行实现：等待全部角色各自完成（含自动重试），不做「一个失败全部中止」，保留成功角色的工作树用于合并。
       const settled = await Promise.allSettled(roles.map(role => dispatch(role)));
       execution.controller.signal.throwIfAborted();
-      const routeError = settled.find(
+      const routeOrBudgetError = settled.find(
         (result): result is PromiseRejectedResult =>
-          result.status === 'rejected' && result.reason instanceof ModelRouteChangedError);
-      if (routeError) throw routeError.reason;
+          result.status === 'rejected' &&
+          (result.reason instanceof ModelRouteChangedError || result.reason instanceof BudgetExhaustedError));
+      if (routeOrBudgetError) throw routeOrBudgetError.reason;
       for (const result of settled) {
         if (result.status === 'fulfilled' && result.value) { tasks.push(result.value); succeeded++; }
         else if (result.status === 'rejected') failures.push(result.reason);
@@ -3168,8 +3552,17 @@ export class WorkflowPipelineEngine {
         task = await this.stage(execution, phase, role, instructions, false, '', { ...meta,
           trigger: attempt > 1 ? '上次执行失败或输出无效，自动重试' : meta.trigger });
       } catch (error) {
-        // 审测/规划阶段遇超时等异常自动重试 1 次（而不是一次超时即判失败）。
+        if (error instanceof BudgetExhaustedError || error instanceof ModelRouteChangedError) throw error;
+        const failureKind = classifyWorkflowFailure(error);
+        if (['budget_exhausted', 'insufficient_balance', 'auth', 'model_mismatch', 'protocol_incompatible', 'connection_missing', 'route_changed'].includes(failureKind)) {
+          throw error;
+        }
+        // 审测/规划阶段遇超时等临时异常最多重试 1 次；真实 429 尊重 Retry-After。
         if (attempt === 2 || execution.controller.signal.aborted) throw error;
+        if (failureKind === 'rate_limited') {
+          const waitMs = parseRetryAfterMs(error instanceof Error ? error.message : String(error), 15_000) ?? 1_500;
+          if (waitMs > 0) await abortable(new Promise(resolve => setTimeout(resolve, waitMs)), execution.controller.signal);
+        }
         instructions = baseInstructions +
           '\n\n注意：上次执行未成功（' + apiError(error).message + '，如超时/被中止）。请精简步骤，优先基于已有信息尽快给出结论并输出完整结果。';
         continue;

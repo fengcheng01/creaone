@@ -34,6 +34,20 @@ const MODAL_TABS: Array<{ id: SettingsTabType; label: string; icon: LucideIcon }
   { id: "about", label: "版本与更新", icon: CircleHelp }
 ];
 
+const MODAL_TAB_DESCS: Record<SettingsTabType, string> = {
+  models: "管理全局辅助模型、供应商连接与模型能力规格",
+  harnesses: "管理本地内置引擎与 Claude Code、Codex 等外部引擎",
+  preferences: "默认引擎、新会话审批策略、低内存与本机诊断",
+  appearance: "浅色/石墨暗色主题与 UI / 正文 / 代码独立字体",
+  shortcuts: "自定义全局与对话常用快捷键",
+  scenes: "配置研发、排障、评审、办公等场景提示模板",
+  memory: "管理工作空间级与用户级长期记忆",
+  plugins: "启用或配置内置工作法 Skill 与扩展插件",
+  mcp: "接入外部工具服务器与权限范围",
+  orchestration: "设置固定闭环角色池与自由流程图默认策略",
+  about: "查看当前版本、签名校验与自动更新状态"
+};
+
 export const SettingsModal: React.FC = () => {
   const { settingsOpen, settingsTab, closeSettings, setSettingsTab, updateCheckResult } = useWorkbench();
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -95,7 +109,10 @@ export const SettingsModal: React.FC = () => {
         {/* 右侧主体内容 */}
         <div className="modal-main">
           <div className="modal-head">
-            <span>{currentTabMeta.label}</span>
+            <div className="modal-head-copy">
+              <span className="modal-head-title">{currentTabMeta.label}</span>
+              <span className="modal-head-desc">{MODAL_TAB_DESCS[currentTabMeta.id]}</span>
+            </div>
             <button type="button" className="icon-btn" aria-label="关闭设置" onClick={closeSettings}>
               <X size={17} />
             </button>

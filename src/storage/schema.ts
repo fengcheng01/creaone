@@ -28,6 +28,47 @@ const schema = /* sql */ `
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     turn_id TEXT NOT NULL, usage_json TEXT NOT NULL, PRIMARY KEY(session_id, turn_id)
   );
+  CREATE TABLE IF NOT EXISTS task_budget_ledgers (
+    logical_task_id TEXT PRIMARY KEY,
+    session_id TEXT,
+    run_id TEXT,
+    ledger_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS task_budget_ledgers_session ON task_budget_ledgers(session_id, updated_at DESC);
+  CREATE TABLE IF NOT EXISTS session_active_logical_tasks (
+    session_id TEXT PRIMARY KEY,
+    logical_task_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    source_kind TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS worker_session_bindings (
+    run_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    harness_id TEXT NOT NULL,
+    model_source TEXT NOT NULL,
+    model_id TEXT NOT NULL DEFAULT '',
+    route_id TEXT NOT NULL DEFAULT '',
+    permission_cap TEXT NOT NULL DEFAULT '',
+    cwd TEXT NOT NULL,
+    external_session_id TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(run_id, role)
+  );
+  CREATE TABLE IF NOT EXISTS context_delivery_fingerprints (
+    scope_key TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    harness_id TEXT NOT NULL,
+    external_session_id TEXT NOT NULL DEFAULT '',
+    route_id TEXT NOT NULL DEFAULT '',
+    permission_cap TEXT NOT NULL DEFAULT '',
+    cwd TEXT NOT NULL DEFAULT '',
+    compaction_cursor INTEGER NOT NULL DEFAULT 0,
+    blocks_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS context_delivery_session ON context_delivery_fingerprints(session_id);
   CREATE TABLE IF NOT EXISTS session_queues (
     session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
     revision INTEGER NOT NULL, paused TEXT, pause_kind TEXT, pause_item_id TEXT,
@@ -588,7 +629,7 @@ const schema = /* sql */ `
   -- 全局唯一长期个人助手（V2.1 单助手重构：彻底替代旧多 Bot 与圆桌体系）。
   CREATE TABLE IF NOT EXISTS assistant_profile (
     id TEXT PRIMARY KEY CHECK(id='default'),
-    name TEXT NOT NULL DEFAULT '小一',
+    name TEXT NOT NULL DEFAULT '我的 Bot',
     avatar TEXT NOT NULL DEFAULT '',
     style_prompt TEXT NOT NULL DEFAULT '自然、简洁、主动跟进重要事项',
     default_harness_id TEXT NOT NULL DEFAULT 'creaone-native',
@@ -1218,11 +1259,25 @@ export function migrate(db: DatabaseSync): void {
       daily_token_budget,daily_call_budget,daily_duration_ms_budget,daily_cost_budget_usd,
       budget_exceeded_action,proactive_daily_cap,memory_upkeep_daily_cap,
       ambient_memory_enabled,proactive_enabled,memory_upkeep_enabled,revision,created_at,updated_at
-    ) VALUES ('default','小一','','自然、简洁、主动跟进重要事项','creaone-native','','','default',
+    ) VALUES ('default','我的 Bot','','自然、简洁、主动跟进重要事项','creaone-native','','','default',
       'auto','standard','[]','Asia/Shanghai',
       200000,120,3600000,2.0,
       'pause_proactive',24,2,
       1,0,0,1,?,?)`).run(cutoverNow, cutoverNow);
+    const assistantDefaultNameMigration = db.prepare(
+      "SELECT 1 AS migrated FROM app_settings WHERE key='assistant-default-name-v1'",
+    ).get();
+    if (!assistantDefaultNameMigration) {
+      // 仅迁移明确由系统初始化生成且从未被用户修改过的旧默认名称记录，绝不覆盖用户改过名的记录。
+      db.exec(`UPDATE assistant_profile
+        SET name='我的 Bot'
+        WHERE id='default'
+          AND name='小一'
+          AND revision=1
+          AND avatar=''
+          AND style_prompt='自然、简洁、主动跟进重要事项';
+        INSERT OR REPLACE INTO app_settings(key,value_json) VALUES ('assistant-default-name-v1','1')`);
+    }
     db.prepare(
       "INSERT OR REPLACE INTO app_settings(key,value_json) VALUES ('personal-assistant-v2-cutover','1')",
     ).run();
@@ -1307,6 +1362,9 @@ export function migrate(db: DatabaseSync): void {
       // 自主协同：单任务用量、声明范围、越界文件、审批次数与用户拒绝终态。
       usage_json: 'TEXT', file_scope_json: 'TEXT', out_of_scope_files_json: 'TEXT',
       approval_count: 'INTEGER NOT NULL DEFAULT 0', denial_reason: 'TEXT',
+      // 脱敏模型路由审计字段（不含 API Key 或 relay token）。
+      model_source: 'TEXT', shared_connection_id: 'TEXT',
+      provider_name: 'TEXT', connection_name: 'TEXT',
     });
     addMissingColumns(db, 'workflow_runs', {
       recovery_records_json: "TEXT NOT NULL DEFAULT '[]'", graph_snapshot_json: 'TEXT', runtime_visual_json: 'TEXT',

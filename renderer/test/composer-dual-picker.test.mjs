@@ -23,6 +23,7 @@ import {
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const chatStage = readFileSync(join(root, "src/components/ChatStage.tsx"), "utf8");
+const modelPopover = readFileSync(join(root, "src/components/ComposerModelPopover.tsx"), "utf8");
 const workbench = readFileSync(join(root, "src/stores/workbench.tsx"), "utf8");
 const css = readFileSync(join(root, "src/styles/app.css"), "utf8");
 
@@ -84,9 +85,10 @@ test("从 + 菜单打开斜杠命令与技能保留已有草稿（含 / 开头�
   assert.doesNotMatch(backSlice, /setInputText\(\s*["']\/["']\s*\)/u);
 });
 
-test("双栏引擎列表左栏不使用旧绝对定位类名，显式留在 flex 流内", () => {
-  assert.match(chatStage, /<div className="dual-em-left" data-testid="dual-em-left">/u);
-  assert.doesNotMatch(chatStage, /dual-em-left[^"]*composer-harness-popover/u);
+test("双栏引擎列表不使用旧绝对定位类名，且拆分至独立弹层组件", () => {
+  assert.match(chatStage, /<ComposerModelPopover\b/u);
+  assert.match(modelPopover, /data-testid="dual-em-left"/u);
+  assert.doesNotMatch(modelPopover, /dual-em-left[^"]*composer-harness-popover/u);
   const leftStart = css.indexOf(".dual-em-left {");
   assert.ok(leftStart >= 0, "缺少 .dual-em-left 规则");
   const leftBody = css.slice(leftStart, css.indexOf("}", leftStart));
@@ -96,7 +98,7 @@ test("双栏引擎列表左栏不使用旧绝对定位类名，显式留在 flex
 
 test("双栏选择器仅在浏览当前激活 Agent 时展示思考等级设置，且运行策略浮层不包含思考等级", () => {
   assert.match(
-    chatStage,
+    modelPopover,
     /browsingHarnessId === activeHarness && supportedReasoningLevels\.length > 0/u
   );
   const policyIdx = chatStage.indexOf("composer-perm-popover policy-hub");
@@ -257,6 +259,7 @@ test("输入框优先显示模型名，连接和供应商名称置后，悬停�
 
   assert.match(chatStage, /formatComposerModelParts\(/u);
   assert.match(chatStage, /className="model-trigger-model"/u);
-  assert.match(chatStage, /className="model-trigger-provider"/u);
+  // 轻量化改造：对话框模型触发器仅展示模型名（与图标/必要推理档位），不再拼装连接后缀
+  assert.doesNotMatch(chatStage, /className="model-trigger-provider"/u);
   assert.doesNotMatch(chatStage, /\$\{selectedSharedConnection\.name\} · \$\{selectedHarnessModelId\}/u);
 });

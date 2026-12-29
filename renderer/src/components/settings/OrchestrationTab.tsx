@@ -5,11 +5,11 @@
  */
 
 import { WorkflowIcon } from "../ui/WorkflowIcon";
-import { Select } from "../ui/Select";
+import { UnifiedModelPicker } from "../UnifiedModelPicker";
+import type { UnifiedModelSelection } from "../../utils/unifiedModelSelection";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type {
   AutonomousCollaborationConfig,
-  HarnessId,
   HarnessInfo,
   OrchestrationPreset,
   OrchestrationProfile,
@@ -125,94 +125,22 @@ export const OrchestrationTab: React.FC = () => {
     [draft, orchestrationProfile]
   );
 
-  /** 供 CreaOne 内置引擎快速挑选的已配置模型 ID 列表 */
-  const nativeModelIds = useMemo(() => {
-    const seen = new Set<string>();
-    const list: string[] = [];
-    for (const provider of models) {
-      for (const m of provider.models) {
-        if (m && !seen.has(m)) {
-          seen.add(m);
-          list.push(m);
-        }
-      }
-    }
-    return list;
-  }, [models]);
-
   const handleSelectPreset = (preset: OrchestrationPreset) => {
     setDraft((prev) => applyOrchestrationPreset(prev, preset));
   };
 
-  const handleRoleHarnessChange = (role: OrchestrationRoleId, harnessId: HarnessId) => {
-    setDraft((prev) => {
-      const previousSource = prev.roles[role].modelSource ??
-        (prev.roles[role].sharedConnectionId ? "creaone" : "inherit");
-      const next: OrchestrationProfile = {
-        ...prev,
-        presetId: prev.presetId,
-        roles: {
-          ...prev.roles,
-          [role]: {
-            ...prev.roles[role],
-            harnessId,
-            modelSource: previousSource === "native" ? "native" : "inherit",
-            modelId: "",
-            sharedConnectionId: ""
-          }
-        }
-      };
-      return next;
-    });
-  };
-
-  const handleRoleModelChange = (role: OrchestrationRoleId, modelId: string) => {
+  const handleRoleSelectionChange = (role: OrchestrationRoleId, next: UnifiedModelSelection) => {
     setDraft((prev) => ({
       ...prev,
       roles: {
         ...prev.roles,
         [role]: {
           ...prev.roles[role],
-          modelId
-        }
-      }
-    }));
-  };
-
-  const handleRoleModelSourceChange = (role: OrchestrationRoleId, modelSource: "inherit" | "native" | "creaone") => {
-    setDraft((prev) => {
-      const current = prev.roles[role];
-      const connections = agentModelConnections.filter(item =>
-        item.supportedHarnesses.includes(current.harnessId));
-      const connection = modelSource === "creaone"
-        ? connections.find(item => item.id === current.sharedConnectionId) ?? connections[0]
-        : undefined;
-      return {
-        ...prev,
-        roles: {
-          ...prev.roles,
-          [role]: {
-            ...current,
-            modelSource,
-            sharedConnectionId: connection?.id ?? "",
-            modelId: connection?.models[0] ?? ""
-          }
-        }
-      };
-    });
-  };
-
-  const handleRoleSharedConnectionChange = (role: OrchestrationRoleId, connectionId: string) => {
-    const connection = agentModelConnections.find(item => item.id === connectionId);
-    setDraft(prev => ({
-      ...prev,
-      roles: {
-        ...prev.roles,
-        [role]: {
-          ...prev.roles[role],
-          modelSource: "creaone",
-          sharedConnectionId: connection ? connection.id : "",
-          modelId: connection ? connection.models[0] ?? "" : "",
+          harnessId: next.harnessId,
+          modelSource: next.modelSource,
+          modelId: next.modelId,
+          sharedConnectionId: next.modelSource === "creaone" ? (next.sharedConnectionId ?? "") : "",
+          ...(next.reasoning && next.reasoning !== "auto" ? { reasoning: next.reasoning } : { reasoning: undefined }),
         }
       }
     }));
@@ -515,16 +443,6 @@ export const OrchestrationTab: React.FC = () => {
             : roleModelSource === "creaone" && !selectedSharedConnection
               ? { label: "连接不可用", tone: "unauth" as const }
             : resolveHarnessReadyMeta(selectedHarnessInfo);
-          const modelSuggestions =
-            roleCfg.harnessId === "creaone-native"
-              ? nativeModelIds.map((id) => ({ id, label: id }))
-              : selectedSharedConnection
-                ? selectedSharedConnection.models.map(id => ({ id, label: id }))
-              : (selectedHarnessInfo?.models ?? []).map((m) => ({
-                  id: m.id,
-                  label: m.label && m.label !== m.id ? `${m.label} (${m.id})` : m.id
-                }));
-          const datalistId = `orch-models-${roleId}`;
           const promptOpen = expandedPrompts[roleId];
           const hasExtraPrompt = Boolean(roleCfg.extraPrompt.trim());
 
@@ -554,125 +472,24 @@ export const OrchestrationTab: React.FC = () => {
               </div>
 
               <div className="orch-role-fields">
-                <div className="form-field">
-                  <label className="form-label" htmlFor={`orch-harness-${roleId}`}>
-                    执行引擎
-                  </label>
-                  <Select
-                    id={`orch-harness-${roleId}`}
-                    className="form-select"
-                    value={roleCfg.harnessId}
-                    onChange={(e) => handleRoleHarnessChange(roleId, e.target.value as HarnessId)}
-                  >
-                    {harnesses.map((h) => {
-                      const statusMeta = resolveHarnessReadyMeta(h);
-                      return (
-                        <Select.Option key={h.id} value={h.id}>
-                          {h.name}（{statusMeta.label}）
-                        </Select.Option>
-                      );
-                    })}
-                  </Select>
-                </div>
-
-                <div className="form-field">
-                  {roleCfg.harnessId !== "creaone-native" && (
-                    <>
-                      <label className="form-label" htmlFor={`orch-model-source-${roleId}`}>
-                        模型来源
-                      </label>
-                      <Select
-                        id={`orch-model-source-${roleId}`}
-                        className="form-select"
-                        value={roleModelSource}
-                        onChange={e => handleRoleModelSourceChange(
-                          roleId, e.target.value as "inherit" | "native" | "creaone"
-                        )}
-                      >
-                        <Select.Option value="inherit">继承 {selectedHarnessInfo?.name ?? roleCfg.harnessId} 的默认模型来源</Select.Option>
-                        <Select.Option value="native">使用 Agent 自己的配置（原生）</Select.Option>
-                        <Select.Option
-                          value="creaone"
-                          disabled={sharedConnections.length === 0 && !roleCfg.sharedConnectionId}
-                        >
-                          指定 CreaOne 共享模型
-                        </Select.Option>
-                      </Select>
-                    </>
-                  )}
-                  {roleCfg.harnessId !== "creaone-native" && roleModelSource === "creaone" && (
-                    <>
-                      <label className="form-label" htmlFor={`orch-shared-${roleId}`}>
-                        共享连接
-                      </label>
-                      <Select
-                        id={`orch-shared-${roleId}`}
-                        className="form-select"
-                        value={roleCfg.sharedConnectionId ?? ""}
-                        onChange={e => handleRoleSharedConnectionChange(roleId, e.target.value)}
-                      >
-                        {roleCfg.sharedConnectionId && !selectedSharedConnection && (
-                          <Select.Option value={roleCfg.sharedConnectionId} disabled>
-                            已失效的连接 · {roleCfg.sharedConnectionId}
-                          </Select.Option>
-                        )}
-                        {sharedConnections.map(connection => (
-                          <Select.Option key={connection.id} value={connection.id}>
-                            CreaOne · {connection.name}
-                          </Select.Option>
-                        ))}
-                      </Select>
-                    </>
-                  )}
-                  <label className="form-label" htmlFor={`orch-model-${roleId}`}>
-                    {selectedSharedConnection
-                      ? "共享模型"
-                      : roleModelSource === "native"
-                        ? "Agent 原生模型（留空使用默认）"
-                        : "指定模型（留空跟随默认来源）"}
-                  </label>
-                  <div className="orch-model-input-wrap">
-                    <input
-                      id={`orch-model-${roleId}`}
-                      type="text"
-                      list={modelSuggestions.length > 0 ? datalistId : undefined}
-                      className="form-input"
-                      value={roleCfg.modelId}
-                      onChange={(e) => handleRoleModelChange(roleId, e.target.value)}
-                      placeholder={
-                        selectedHarnessInfo?.defaultModel
-                          ? `默认：${selectedHarnessInfo.defaultModel}`
-                          : "留空跟随默认模型，或直接输入模型 ID"
-                      }
-                    />
-                    {modelSuggestions.length > 0 && (
-                      <Select
-                        aria-label={`${roleMeta.label}快速选择模型`}
-                        className="form-select orch-model-quick-select"
-                        value={
-                          modelSuggestions.some((item) => item.id === roleCfg.modelId)
-                            ? roleCfg.modelId
-                            : ""
-                        }
-                        onChange={(e) => handleRoleModelChange(roleId, e.target.value)}
-                      >
-                        <Select.Option value="">默认 / 列表选择</Select.Option>
-                        {modelSuggestions.map((m) => (
-                          <Select.Option key={m.id} value={m.id}>
-                            {m.label}
-                          </Select.Option>
-                        ))}
-                      </Select>
-                    )}
-                  </div>
-                  {modelSuggestions.length > 0 && (
-                    <datalist id={datalistId}>
-                      {modelSuggestions.map((m) => (
-                        <option key={m.id} value={m.id} />
-                      ))}
-                    </datalist>
-                  )}
-                </div>
+                <UnifiedModelPicker
+                  idPrefix={`orch-${roleId}`}
+                  value={{
+                    harnessId: roleCfg.harnessId,
+                    modelSource: roleModelSource,
+                    ...(roleModelSource === "creaone" && roleCfg.sharedConnectionId
+                      ? { sharedConnectionId: roleCfg.sharedConnectionId }
+                      : {}),
+                    modelId: roleCfg.modelId,
+                    reasoning: roleCfg.reasoning,
+                  }}
+                  onChange={(next) => handleRoleSelectionChange(roleId, next)}
+                  harnesses={harnesses}
+                  models={models}
+                  connections={agentModelConnections}
+                  engineLabel="执行引擎"
+                  modelLabel="模型（自动携带来源与厂商连接）"
+                />
               </div>
 
               {readyMeta.tone !== "ready" && (

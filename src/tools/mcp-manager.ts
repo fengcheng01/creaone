@@ -1,4 +1,17 @@
 import { createHash } from 'node:crypto';
+
+/** 按键名递归排序 JSON 对象（下层工具模块内联实现，避免反向依赖 src/runtime）。 */
+function canonicalizeJsonValue<T>(value: T): T {
+  if (value === null || value === undefined || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(item => canonicalizeJsonValue(item)) as unknown as T;
+  const record = value as Record<string, unknown>;
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(record).sort()) {
+    const entry = record[key];
+    if (entry !== undefined) sorted[key] = canonicalizeJsonValue(entry);
+  }
+  return sorted as T;
+}
 import { addAbortListener } from 'node:events';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
@@ -593,7 +606,29 @@ export class McpManager {
       }
     })), signal);
     const enabled = new Set(this.store.enabledMcpServers().map(server => server.id));
-    return tools.flat().filter(tool => tool.current() && enabled.has(tool.serverId));
+    return tools.flat()
+      .filter(tool => tool.current() && enabled.has(tool.serverId))
+      .map(tool => ({
+        ...tool,
+        inputSchema: canonicalizeJsonValue(tool.inputSchema),
+      }))
+      // 参考 Orca Issue #55866：MCP 工具列表与 schema 键序必须确定性排序，避免无故变动导致缓存前缀失效。
+      .sort((a, b) => {
+        if (a.serverId !== b.serverId) return a.serverId < b.serverId ? -1 : 1;
+        return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+      });
+  }
+
+  /** 计算当前 MCP 工具表的稳定摘要（用于检测工具发现/增删引发的缓存前缀变化）。 */
+  static toolSchemaDigest(tools: ReadonlyArray<{ name: string; description?: string; inputSchema?: unknown }>): string {
+    const normalized = tools
+      .map(item => ({
+        name: item.name,
+        description: item.description ?? '',
+        inputSchema: canonicalizeJsonValue(item.inputSchema ?? {}),
+      }))
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    return createHash('sha256').update(JSON.stringify(normalized)).digest('hex').slice(0, 16);
   }
 
   async callTool(serverId: string, toolName: string, args: Record<string, unknown>, signal: AbortSignal,

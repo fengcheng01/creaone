@@ -328,7 +328,14 @@ export const OrchestratorStudio: React.FC = () => {
   /** 单独重跑某个阶段（可就地覆盖引擎/模型/思考等级） */
   const handleRetryStage = async (
     role: "planner" | "frontend" | "backend" | "reviewer",
-    override: { harnessId?: string; modelId?: string; reasoning?: "auto" | "low" | "medium" | "high" }
+    override: {
+      harnessId?: string;
+      modelId?: string;
+      modelSource?: "inherit" | "native" | "creaone";
+      sharedConnectionId?: string;
+      reasoning?: "auto" | "low" | "medium" | "high";
+      confirmRouteChange?: boolean;
+    }
   ) => {
     if (!observedRun || retryingStage) return;
     setRetryingStage(true);

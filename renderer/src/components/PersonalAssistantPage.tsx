@@ -1,11 +1,12 @@
 /**
- * V2.1 全局唯一长期个人助手页面
+ * 个人 Bot 主页
  * 融入 CreaOne 现有三栏架构（无多余 Icon Rail，非对话态不展示右侧栏），
- * 集中管理话题与底座双态切换、单一权威记忆、条件守望/周期提醒与持久化确认草案。
+ * 与工作台、设置中心共用轻量化视觉语言与统一厂商/引擎/模型图标体系。
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Bot,
   CheckCircle2,
   Clock3,
   MessageSquare,
@@ -31,15 +32,21 @@ import type {
   AssistantTopic,
   AssistantUsageSummary,
   AssistantWatch,
+  HarnessInfo,
+  ModelProvider,
   ProjectTask,
+  PublicAgentModelConnection,
 } from "../types/contract";
 import {
   buildAssistantModelChoices,
   findAssistantEngineChoice,
   formatAssistantEngineDisplay,
   isSameAssistantEngineSpec,
+  resolveAssistantSpecMeta,
 } from "../utils/assistantRouting";
 import { formatWatchNextDue, resolveWatchStatusLabel } from "../utils/assistantWatchFormat";
+import { EngineBrandIcon, ModelBrandIcon, ProviderBrandIcon } from "./icons/ModelBrandIcon";
+import { resolveModelBrand, resolveProviderBrand } from "./icons/brandResolve";
 
 type AssistantTab = "topics" | "memory" | "watches" | "drafts";
 
@@ -55,7 +62,70 @@ const taskStatusLabelMap: Record<string, string> = {
   needs_review: "待核对",
 };
 
-/** 个人助手设置弹窗（包含权限上限、已授权项目、每日预算与主动频率上限）。 */
+const memoryKindLabelMap: Record<AssistantMemoryKind, string> = {
+  rule: "规则",
+  fact: "事实",
+  experience: "项目经验",
+};
+
+/** 展示执行底座的引擎、连接/供应商与模型图标。 */
+function AssistantSpecIcons({
+  spec,
+  harnesses,
+  models,
+  connections,
+  showProvider = false,
+  size = 13,
+}: {
+  spec: AssistantEngineSpec | null | undefined;
+  harnesses: readonly HarnessInfo[];
+  models: readonly ModelProvider[];
+  connections: readonly PublicAgentModelConnection[];
+  showProvider?: boolean;
+  size?: number;
+}) {
+  const meta = resolveAssistantSpecMeta(spec, { harnesses, models, connections });
+  const providerBrand = meta.providerId
+    ? resolveProviderBrand({
+        id: meta.providerId,
+        name: meta.providerName,
+        baseUrl: meta.baseUrl,
+      })
+    : null;
+  const modelBrand = meta.modelId
+    ? resolveModelBrand(meta.modelId, providerBrand ?? "generic")
+    : null;
+  return (
+    <>
+      <EngineBrandIcon harnessId={meta.engineId} size={size} />
+      {showProvider && meta.providerId && (
+        <ProviderBrandIcon
+          provider={{ id: meta.providerId, name: meta.providerName, baseUrl: meta.baseUrl }}
+          size={size}
+        />
+      )}
+      {modelBrand && <ModelBrandIcon brand={modelBrand} size={size} />}
+    </>
+  );
+}
+
+/** 根据任务状态返回轻量语义徽标样式变体。 */
+function resolveTaskBadgeTone(status: string | undefined, loadFailed: boolean): string {
+  if (loadFailed && !status) return "is-amber";
+  if (status === "done") return "is-green";
+  if (status === "failed") return "is-red";
+  if (status === "in_progress" || status === "waiting_approval") return "is-accent";
+  return "";
+}
+
+/** 根据守望状态文案返回轻量语义徽标样式变体。 */
+function resolveWatchBadgeTone(statusLabel: string): string {
+  if (statusLabel === "运行中") return "is-green";
+  if (statusLabel === "全局已暂停" || statusLabel === "已暂停") return "is-amber";
+  return "";
+}
+
+/** 个人助手设置弹窗（分组式左右对照布局，复用设置中心视觉语言）。 */
 function AssistantSettingsDialog({
   profile,
   workspaces,
@@ -156,6 +226,14 @@ function AssistantSettingsDialog({
     }
     return groups;
   }, [modelChoices]);
+  const selectedDefaultSpec: AssistantEngineSpec = (
+    modelChoices.find((item) => item.value === defaultModelValue) ?? modelChoices[0]
+  )?.spec ?? {
+    harnessId: defaultHarnessId.trim() || "creaone-native",
+    providerId: "",
+    modelId: "",
+    modelSource: "default",
+  };
   const harnessOptions = useMemo(() => {
     if (harnesses.length > 0) {
       return harnesses.map((h) => ({ id: h.id, label: h.id === "creaone-native" ? "CreaOne 内置（推荐）" : (h.name || h.id) }));
@@ -258,124 +336,219 @@ function AssistantSettingsDialog({
 
   return (
     <div className="modal-backdrop" role="presentation" onClick={(e) => e.target === e.currentTarget && onClose()}>
-      <section className="pc-dialog" role="dialog" aria-modal="true" aria-label="个人助手设置">
-        <header className="pc-dialog-head">
-          <h3>个人助手设置 · {profile.name}</h3>
-          <button type="button" className="icon-btn" aria-label="关闭设置" onClick={onClose}>
+      <section className="pa-dialog" role="dialog" aria-modal="true" aria-label="个人助手设置">
+        <header className="pa-dialog-head">
+          <h3>助手设置 · {profile.name}</h3>
+          <button type="button" className="pa-icon-btn" aria-label="关闭设置" onClick={onClose}>
             <X size={16} />
           </button>
         </header>
-        <form onSubmit={handleSave} className="pc-dialog-body">
-          <div className="pc-form-grid">
-            <label>
-              <span>助手名称</span>
-              <input value={name} onChange={(e) => setName(e.target.value)} maxLength={60} />
-            </label>
-            <label>
-              <span>默认引擎</span>
-              <select
-                value={defaultHarnessId}
-                onChange={(e) => {
-                  const nextHarness = e.target.value;
-                  setDefaultHarnessId(nextHarness);
-                  const nextChoices = buildAssistantModelChoices({ harnessId: nextHarness, harnesses, models, connections });
-                  setDefaultModelValue(nextChoices[0]?.value ?? "");
-                }}
-              >
-                {harnessOptions.map((opt) => (
-                  <option key={opt.id} value={opt.id}>{opt.label}</option>
-                ))}
-              </select>
-            </label>
-            <label>
-              <span>默认模型与供应商</span>
-              <select value={defaultModelValue} onChange={(e) => setDefaultModelValue(e.target.value)}>
-                {groupedModelChoices.map((group) => (
-                  <optgroup key={group.group} label={group.group}>
-                    {group.items.map((item) => (
-                      <option key={item.value} value={item.value}>{item.label}</option>
-                    ))}
-                  </optgroup>
-                ))}
-              </select>
-            </label>
-            <label>
-              <span>权限上限</span>
-              <select value={permissionCap} onChange={(e) => setPermissionCap(e.target.value as AssistantPermissionCap)}>
-                <option value="standard">标准审批（受工作空间与高风险门禁约束）</option>
-                <option value="read_only">只读保护（禁止修改与写入）</option>
-              </select>
-            </label>
-          </div>
-          <label className="pc-field">
-            <span>交流风格与偏好</span>
-            <textarea rows={2} value={stylePrompt} onChange={(e) => setStylePrompt(e.target.value)} />
-          </label>
-          <div className="pc-field">
-            <span>已授权项目工作空间（撤销后立即失效记忆缓存并暂停关联守望）</span>
-            {projectWorkspaces.length === 0 ? (
-              <small>暂无可授权的项目工作空间。</small>
-            ) : (
-              <div className="pc-checkbox-list">
-                {projectWorkspaces.map((ws) => (
-                  <label key={ws.id} className="pc-checkbox-row">
-                    <input
-                      type="checkbox"
-                      checked={authorizedIds.includes(ws.id)}
-                      onChange={() => toggleWorkspace(ws.id)}
-                    />
-                    <span>{ws.name}</span>
-                  </label>
-                ))}
+        <form onSubmit={handleSave} className="pa-dialog-form">
+          <div className="pa-dialog-body">
+            <div className="pa-setting-group">
+              <h4 className="pa-setting-group-title">基本信息</h4>
+              <div className="pa-setting-rows">
+                <label className="pa-setting-row">
+                  <span className="pa-setting-label">
+                    <strong>助手名称</strong>
+                    <small>将在侧栏、主页与对话顶栏同步显示</small>
+                  </span>
+                  <span className="pa-setting-control">
+                    <input className="pa-input" value={name} onChange={(e) => setName(e.target.value)} maxLength={60} />
+                  </span>
+                </label>
+                <label className="pa-setting-row is-stack">
+                  <span className="pa-setting-label">
+                    <strong>自我介绍与交流风格</strong>
+                    <small>作为助手回复语气与协作偏好的简短说明</small>
+                  </span>
+                  <span className="pa-setting-control">
+                    <textarea className="pa-textarea" rows={2} value={stylePrompt} onChange={(e) => setStylePrompt(e.target.value)} />
+                  </span>
+                </label>
               </div>
-            )}
+            </div>
+
+            <div className="pa-setting-group">
+              <h4 className="pa-setting-group-title">默认执行底座</h4>
+              <div className="pa-setting-rows">
+                <label className="pa-setting-row">
+                  <span className="pa-setting-label">
+                    <strong>默认引擎</strong>
+                    <small>新话题未单独覆盖时使用的 Agent 引擎</small>
+                  </span>
+                  <span className="pa-setting-control">
+                    <select
+                      className="pa-select"
+                      value={defaultHarnessId}
+                      onChange={(e) => {
+                        const nextHarness = e.target.value;
+                        setDefaultHarnessId(nextHarness);
+                        const nextChoices = buildAssistantModelChoices({ harnessId: nextHarness, harnesses, models, connections });
+                        setDefaultModelValue(nextChoices[0]?.value ?? "");
+                      }}
+                    >
+                      {harnessOptions.map((opt) => (
+                        <option key={opt.id} value={opt.id}>{opt.label}</option>
+                      ))}
+                    </select>
+                  </span>
+                </label>
+                <label className="pa-setting-row">
+                  <span className="pa-setting-label">
+                    <strong>默认模型与连接</strong>
+                    <small>区分实际模型品牌与 CreaOne / Magpie 路由连接</small>
+                  </span>
+                  <span className="pa-setting-control">
+                    <select className="pa-select" value={defaultModelValue} onChange={(e) => setDefaultModelValue(e.target.value)}>
+                      {groupedModelChoices.map((group) => (
+                        <optgroup key={group.group} label={group.group}>
+                          {group.items.map((item) => (
+                            <option key={item.value} value={item.value}>{item.label}</option>
+                          ))}
+                        </optgroup>
+                      ))}
+                    </select>
+                    <span className="pa-engine-preview" aria-label="默认底座路由预览">
+                      <AssistantSpecIcons
+                        spec={selectedDefaultSpec}
+                        harnesses={harnesses}
+                        models={models}
+                        connections={connections}
+                        showProvider
+                        size={13}
+                      />
+                      <span>{formatAssistantEngineDisplay(selectedDefaultSpec, { harnesses, models, connections })}</span>
+                    </span>
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            <div className="pa-setting-group">
+              <h4 className="pa-setting-group-title">权限与项目授权</h4>
+              <div className="pa-setting-rows">
+                <label className="pa-setting-row">
+                  <span className="pa-setting-label">
+                    <strong>权限上限</strong>
+                    <small>约束助手执行与派发项目任务时的最大权限</small>
+                  </span>
+                  <span className="pa-setting-control">
+                    <select className="pa-select" value={permissionCap} onChange={(e) => setPermissionCap(e.target.value as AssistantPermissionCap)}>
+                      <option value="standard">标准审批（受工作空间与高风险门禁约束）</option>
+                      <option value="read_only">只读保护（禁止修改与写入）</option>
+                    </select>
+                  </span>
+                </label>
+                <div className="pa-setting-row is-stack">
+                  <span className="pa-setting-label">
+                    <strong>已授权项目工作空间</strong>
+                    <small>撤销后立即失效对应记忆缓存并暂停关联提醒</small>
+                  </span>
+                  {projectWorkspaces.length === 0 ? (
+                    <small className="pa-muted">暂无可授权的项目工作空间。</small>
+                  ) : (
+                    <div className="pa-check-grid">
+                      {projectWorkspaces.map((ws) => (
+                        <label key={ws.id} className="pa-check-item" title={ws.name}>
+                          <input
+                            type="checkbox"
+                            checked={authorizedIds.includes(ws.id)}
+                            onChange={() => toggleWorkspace(ws.id)}
+                          />
+                          <span>{ws.name}</span>
+                        </label>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="pa-setting-group">
+              <h4 className="pa-setting-group-title">预算与主动行为</h4>
+              <div className="pa-setting-rows">
+                <label className="pa-setting-row">
+                  <span className="pa-setting-label">
+                    <strong>每日 Token 上限</strong>
+                    <small>留空表示不限制</small>
+                  </span>
+                  <span className="pa-setting-control">
+                    <input className="pa-input" type="number" min={1000} step={1000} value={dailyTokenBudget} onChange={(e) => setDailyTokenBudget(e.target.value)} />
+                  </span>
+                </label>
+                <label className="pa-setting-row">
+                  <span className="pa-setting-label">
+                    <strong>每日调用次数上限</strong>
+                    <small>限制单日总调用次数</small>
+                  </span>
+                  <span className="pa-setting-control">
+                    <input className="pa-input" type="number" min={1} value={dailyCallBudget} onChange={(e) => setDailyCallBudget(e.target.value)} />
+                  </span>
+                </label>
+                <label className="pa-setting-row">
+                  <span className="pa-setting-label">
+                    <strong>每日时长上限（分钟）</strong>
+                    <small>累计单日执行时长预算</small>
+                  </span>
+                  <span className="pa-setting-control">
+                    <input className="pa-input" type="number" min={1} value={dailyDurationMin} onChange={(e) => setDailyDurationMin(e.target.value)} />
+                  </span>
+                </label>
+                <label className="pa-setting-row">
+                  <span className="pa-setting-label">
+                    <strong>每日成本上限（USD）</strong>
+                    <small>支持 0.01 精度配置</small>
+                  </span>
+                  <span className="pa-setting-control">
+                    <input className="pa-input" type="number" min={0.01} step={0.01} value={dailyCostBudgetUsd} onChange={(e) => setDailyCostBudgetUsd(e.target.value)} />
+                  </span>
+                </label>
+                <label className="pa-setting-row">
+                  <span className="pa-setting-label">
+                    <strong>主动守望每日最高次数</strong>
+                    <small>设为 0 可禁止自动主动检查</small>
+                  </span>
+                  <span className="pa-setting-control">
+                    <input className="pa-input" type="number" min={0} value={proactiveDailyCap} onChange={(e) => setProactiveDailyCap(e.target.value)} />
+                  </span>
+                </label>
+                <label className="pa-setting-row">
+                  <span className="pa-setting-label">
+                    <strong>超限处理策略</strong>
+                    <small>达到任一预算上限后的降级行为</small>
+                  </span>
+                  <span className="pa-setting-control">
+                    <select className="pa-select" value={budgetExceededAction} onChange={(e) => setBudgetExceededAction(e.target.value as "block_new" | "pause_proactive")}>
+                      <option value="pause_proactive">仅暂停主动守望与整理</option>
+                      <option value="block_new">暂停主动与新任务</option>
+                    </select>
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            <div className="pa-setting-group">
+              <h4 className="pa-setting-group-title">记忆与自动化</h4>
+              <div className="pa-setting-rows">
+                <label className="pa-check-item">
+                  <input type="checkbox" checked={ambientMemoryEnabled} onChange={(e) => setAmbientMemoryEnabled(e.target.checked)} />
+                  <span>启用低摩擦隐式记忆（识别明确偏好时记入并提示撤销）</span>
+                </label>
+                <label className="pa-check-item">
+                  <input type="checkbox" checked={proactiveEnabled} onChange={(e) => setProactiveEnabled(e.target.checked)} />
+                  <span>启用主动发现待办（默认关闭，仅只读检查已授权范围）</span>
+                </label>
+                <label className="pa-check-item">
+                  <input type="checkbox" checked={memoryUpkeepEnabled} onChange={(e) => setMemoryUpkeepEnabled(e.target.checked)} />
+                  <span>启用定期整理记忆（仅在预算充足时生成建议）</span>
+                </label>
+              </div>
+            </div>
           </div>
-          <div className="pc-form-grid">
-            <label>
-              <span>每日 Token 上限</span>
-              <input type="number" min={1000} step={1000} value={dailyTokenBudget} onChange={(e) => setDailyTokenBudget(e.target.value)} />
-            </label>
-            <label>
-              <span>每日调用次数上限</span>
-              <input type="number" min={1} value={dailyCallBudget} onChange={(e) => setDailyCallBudget(e.target.value)} />
-            </label>
-            <label>
-              <span>每日时长上限（分钟）</span>
-              <input type="number" min={1} value={dailyDurationMin} onChange={(e) => setDailyDurationMin(e.target.value)} />
-            </label>
-            <label>
-              <span>每日成本上限（USD）</span>
-              <input type="number" min={0.01} step={0.01} value={dailyCostBudgetUsd} onChange={(e) => setDailyCostBudgetUsd(e.target.value)} />
-            </label>
-            <label>
-              <span>主动守望每日最高次数</span>
-              <input type="number" min={0} value={proactiveDailyCap} onChange={(e) => setProactiveDailyCap(e.target.value)} />
-            </label>
-            <label>
-              <span>超限处理策略</span>
-              <select value={budgetExceededAction} onChange={(e) => setBudgetExceededAction(e.target.value as "block_new" | "pause_proactive")}>
-                <option value="pause_proactive">仅暂停主动守望与整理</option>
-                <option value="block_new">暂停主动与新任务</option>
-              </select>
-            </label>
-          </div>
-          <div className="pc-checkbox-list">
-            <label className="pc-checkbox-row">
-              <input type="checkbox" checked={ambientMemoryEnabled} onChange={(e) => setAmbientMemoryEnabled(e.target.checked)} />
-              <span>启用低摩擦隐式记忆（识别明确偏好时记入并提示撤销）</span>
-            </label>
-            <label className="pc-checkbox-row">
-              <input type="checkbox" checked={proactiveEnabled} onChange={(e) => setProactiveEnabled(e.target.checked)} />
-              <span>启用主动发现待办（默认关闭，仅只读检查已授权范围）</span>
-            </label>
-            <label className="pc-checkbox-row">
-              <input type="checkbox" checked={memoryUpkeepEnabled} onChange={(e) => setMemoryUpkeepEnabled(e.target.checked)} />
-              <span>启用定期整理记忆（仅在预算充足时生成建议）</span>
-            </label>
-          </div>
-          <footer className="pc-dialog-foot">
-            <button type="button" className="btn-secondary" onClick={onClose}>取消</button>
-            <button type="submit" className="btn-primary" disabled={saving}>{saving ? "保存中…" : "保存设置"}</button>
+          <footer className="pa-dialog-foot">
+            <button type="button" className="btn btn-subtle" onClick={onClose}>取消</button>
+            <button type="submit" className="btn btn-accent" disabled={saving}>{saving ? "保存中…" : "保存设置"}</button>
           </footer>
         </form>
       </section>
@@ -383,7 +556,7 @@ function AssistantSettingsDialog({
   );
 }
 
-/** 个人助手单页主组件。 */
+/** 个人 Bot 单页主组件。 */
 export function PersonalAssistantPage() {
   const workbench = useWorkbench();
   const { workspaces, selectSession, setMainView, pushToast } = workbench;
@@ -401,6 +574,8 @@ export function PersonalAssistantPage() {
   const [taskById, setTaskById] = useState<Record<string, ProjectTask>>({});
   const [taskErrorById, setTaskErrorById] = useState<Record<string, boolean>>({});
   const [visibleTaskCount, setVisibleTaskCount] = useState(24);
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [localTab, setLocalTab] = useState<AssistantTab>(workbench.assistantActiveTab ?? "topics");
   const tab = workbench.assistantActiveTab ?? localTab;
   const setTab = useCallback((next: AssistantTab) => {
@@ -540,6 +715,8 @@ export function PersonalAssistantPage() {
       setTopics(ts);
       setWatches(ws);
       setDrafts(ds);
+      setLoadError(null);
+      setInitialLoading(false);
       // G07：trackedTaskIdsRef 保留全部关联任务 ID，首次仅按当前可见页（默认 24）入队拉取，支持“加载更多”。
       const taskIds = [...new Set(
         ds
@@ -555,7 +732,10 @@ export function PersonalAssistantPage() {
       }
     } catch (error) {
       if (!mountedRef.current || seq !== loadAllSeqRef.current) return;
-      pushToast(error instanceof Error ? error.message : "读取个人助手数据失败", "error");
+      const msg = error instanceof Error ? error.message : "读取个人助手数据失败";
+      setLoadError(msg);
+      setInitialLoading(false);
+      pushToast(msg, "error");
     }
   }, [pushToast, enqueueTaskFetch, loadMemoriesOnly]);
 
@@ -662,7 +842,7 @@ export function PersonalAssistantPage() {
       });
       setNewMemoryTitle("");
       setNewMemoryContent("");
-      pushToast("记忆已写入权威记忆表");
+      pushToast("记忆已保存");
       await loadAll();
     } catch (error) {
       pushToast(error instanceof Error ? error.message : "新增记忆失败", "error");
@@ -726,35 +906,60 @@ export function PersonalAssistantPage() {
   const pendingDraftCount = drafts.filter((d) => d.status === "pending").length;
   const authorizedWorkspaces = (profile?.authorizedWorkspaceIds ?? [])
     .map((id) => ({ id, name: workspaceMap.get(id) ?? id }));
+  const defaultSpec: AssistantEngineSpec | null = profile
+    ? {
+        harnessId: profile.defaultHarnessId,
+        providerId: profile.defaultProviderId,
+        modelId: profile.defaultModelId,
+        modelSource: profile.defaultModelSource,
+      }
+    : null;
 
   return (
-    <section className="bots-page" aria-label="个人助手">
-      <header className="pc-page-head">
-        <div>
-          <span className="pc-eyebrow">全局唯一长期个人助手</span>
-          <h2>{profile?.name ?? "小一"}</h2>
-          <p>
-            单一权威记忆、多话题独立底座、免打扰分级执行与条件守望。
-            {profile ? ` 当前默认底座：${formatSpec({ harnessId: profile.defaultHarnessId, providerId: profile.defaultProviderId, modelId: profile.defaultModelId, modelSource: profile.defaultModelSource })}` : ""}
-          </p>
+    <section className="pa-page" aria-label="个人助手">
+      <header className="pa-page-head">
+        <div className="pa-head-identity">
+          <span className="pa-avatar-lg" aria-hidden="true">
+            <Bot size={20} />
+          </span>
+          <div className="pa-head-meta">
+            <div className="pa-head-title-row">
+              <h2>{profile?.name ?? "我的 Bot"}</h2>
+              {defaultSpec && (
+                <span className="pa-engine-chip" title={`默认底座：${formatSpec(defaultSpec)}`}>
+                  <AssistantSpecIcons
+                    spec={defaultSpec}
+                    harnesses={harnesses}
+                    models={models}
+                    connections={connections}
+                    size={12}
+                  />
+                  <span>{formatSpec(defaultSpec)}</span>
+                </span>
+              )}
+            </div>
+            <p className="pa-head-desc" title={profile?.stylePrompt || "长期个人助手"}>
+              {profile?.stylePrompt || "长期个人助手"}
+            </p>
+          </div>
         </div>
-        <div className="pc-head-actions">
-          <button type="button" className="btn-secondary" onClick={() => setSettingsOpen(true)}>
-            <ShieldCheck size={14} />
+        <div className="pa-head-actions">
+          <button type="button" className="btn btn-subtle" onClick={() => setSettingsOpen(true)}>
+            <ShieldCheck size={14} aria-hidden="true" />
             授权 {profile?.authorizedWorkspaceIds.length ?? 0} 个项目 · {profile?.permissionCap === "read_only" ? "只读" : "标准"}
           </button>
-          <button type="button" className="btn-primary" onClick={() => setSettingsOpen(true)}>
-            <Settings2 size={14} />
+          <button type="button" className="btn btn-accent" onClick={() => setSettingsOpen(true)}>
+            <Settings2 size={14} aria-hidden="true" />
             助手设置
           </button>
         </div>
       </header>
 
       {usage && (
-        <div className="pc-summary-strip" style={{ display: "flex", gap: 16, padding: "8px 20px", fontSize: "var(--ui-font-sm)", opacity: 0.85 }}>
-          <span>今日 Token：{usage.totalTokens}{profile?.dailyTokenBudget ? ` / ${profile.dailyTokenBudget}` : ""}</span>
-          <span>调用：{usage.calls}{profile?.dailyCallBudget ? ` / ${profile.dailyCallBudget}` : ""}</span>
-          <span>主动守望：{usage.proactiveRuns}{profile ? ` / ${profile.proactiveDailyCap}` : ""}</span>
+        <div className="pa-usage-strip" aria-label="今日用量统计">
+          <span>今日 Token：<strong>{usage.totalTokens}</strong>{profile?.dailyTokenBudget ? ` / ${profile.dailyTokenBudget}` : ""}</span>
+          <span>调用：<strong>{usage.calls}</strong>{profile?.dailyCallBudget ? ` / ${profile.dailyCallBudget}` : ""}</span>
+          <span>主动任务：<strong>{usage.proactiveRuns}</strong>{profile ? ` / ${profile.proactiveDailyCap}` : ""}</span>
           {usage.costIncomplete
             ? (
               <span>
@@ -764,405 +969,508 @@ export function PersonalAssistantPage() {
                 {profile?.dailyCostBudgetUsd ? ` / $${profile.dailyCostBudgetUsd.toFixed(2)}` : ""}
               </span>
             )
-            : usage.costUsd !== null && <span>成本：${usage.costUsd.toFixed(2)}{profile?.dailyCostBudgetUsd ? ` / $${profile.dailyCostBudgetUsd.toFixed(2)}` : ""}</span>}
-          {usage.exceeded && <span style={{ color: "var(--danger, #c43e3b)" }}>已达预算上限</span>}
+            : usage.costUsd !== null && (
+              <span>
+                估算费用：<strong>${usage.costUsd.toFixed(2)}</strong>
+                {profile?.dailyCostBudgetUsd ? ` / $${profile.dailyCostBudgetUsd.toFixed(2)}` : ""}
+              </span>
+            )}
+          {usage.exceeded && <span className="pa-usage-alert">已达预算上限</span>}
         </div>
       )}
 
-      <div className="bots-mode-switch" role="tablist" aria-label="个人助手空间" style={{ margin: "0 20px 12px" }}>
-        <button type="button" role="tab" aria-selected={tab === "topics"} onClick={() => setTab("topics")}>
-          <MessageSquare size={14} /> 话题与底座 ({topics.length})
+      <div className="pa-tabs" role="tablist" aria-label="个人助手空间">
+        <button type="button" role="tab" className="pa-tab" aria-selected={tab === "topics"} onClick={() => setTab("topics")}>
+          <MessageSquare size={14} aria-hidden="true" /> 话题与底座 ({topics.length})
         </button>
-        <button type="button" role="tab" aria-selected={tab === "memory"} onClick={() => setTab("memory")}>
-          <Sparkles size={14} /> 记忆 ({memories.length})
+        <button type="button" role="tab" className="pa-tab" aria-selected={tab === "memory"} onClick={() => setTab("memory")}>
+          <Sparkles size={14} aria-hidden="true" /> 记忆 ({memories.length})
         </button>
-        <button type="button" role="tab" aria-selected={tab === "watches"} onClick={() => setTab("watches")}>
-          <Clock3 size={14} /> 跟进与提醒 ({watches.length})
+        <button type="button" role="tab" className="pa-tab" aria-selected={tab === "watches"} onClick={() => setTab("watches")}>
+          <Clock3 size={14} aria-hidden="true" /> 跟进与提醒 ({watches.length})
         </button>
-        <button type="button" role="tab" aria-selected={tab === "drafts"} onClick={() => setTab("drafts")}>
-          <CheckCircle2 size={14} /> 活动与待确认 {pendingDraftCount > 0 ? `(${pendingDraftCount})` : ""}
+        <button type="button" role="tab" className="pa-tab" aria-selected={tab === "drafts"} onClick={() => setTab("drafts")}>
+          <CheckCircle2 size={14} aria-hidden="true" /> 活动与待确认 {pendingDraftCount > 0 ? `(${pendingDraftCount})` : ""}
         </button>
       </div>
 
-      <div style={{ padding: "0 20px 24px", overflow: "auto", flex: 1 }}>
-        {tab === "topics" && (
-          <div>
-            <div style={{ display: "flex", gap: 8, marginBottom: 14, flexWrap: "wrap" }}>
-              <input
-                value={newTopicTitle}
-                onChange={(e) => setNewTopicTitle(e.target.value)}
-                placeholder="新话题标题…"
-                style={{ minWidth: 200 }}
-              />
-              <select value={newTopicWorkspaceId} onChange={(e) => setNewTopicWorkspaceId(e.target.value)}>
-                <option value="">不绑定项目（仅个人记忆）</option>
-                {authorizedWorkspaces.map((ws) => (
-                  <option key={ws.id} value={ws.id}>绑定：{ws.name}</option>
-                ))}
-              </select>
-              <button type="button" className="btn-primary" onClick={() => void handleCreateTopic()}>
-                <Plus size={14} /> 新建话题
+      <div className="pa-page-scroll">
+        <div className="pa-page-inner">
+          {initialLoading && !profile ? (
+            <div className="pa-state-box" role="status">正在加载个人助手数据…</div>
+          ) : loadError && !profile ? (
+            <div className="pa-state-box is-error" role="alert">
+              <span>读取个人助手失败：{loadError}</span>
+              <button
+                type="button"
+                className="btn btn-subtle"
+                onClick={() => {
+                  setInitialLoading(true);
+                  setLoadError(null);
+                  void loadAll();
+                }}
+              >
+                <RotateCcw size={13} aria-hidden="true" /> 重试
               </button>
             </div>
-            <div className="pc-list">
-              {topics.map((topic) => {
-                const defaultSpec: AssistantEngineSpec | null = profile
-                  ? {
-                      harnessId: profile.defaultHarnessId,
-                      providerId: profile.defaultProviderId,
-                      modelId: profile.defaultModelId,
-                      modelSource: profile.defaultModelSource,
-                    }
-                  : null;
-                const nextSpec = topic.nextEngine ?? topic.queuedEngine ?? topic.overrideEngine ?? defaultSpec;
-                const runningSpec = topic.runningEngine ?? null;
-                const lastSpec = topic.lastExecutedEngine ?? null;
-                const primaryText = runningSpec
-                  ? `运行中：${formatSpec(runningSpec)}`
-                  : topic.queuedEngine
-                    ? `当前：${formatSpec(lastSpec ?? topic.overrideEngine ?? defaultSpec)}`
-                    : lastSpec && !isSameAssistantEngineSpec(lastSpec, nextSpec)
-                      ? `上次运行：${formatSpec(lastSpec)}`
-                      : `下一轮：${formatSpec(nextSpec)}`;
-                const secondaryText = runningSpec
-                  ? (nextSpec && !isSameAssistantEngineSpec(runningSpec, nextSpec) ? `下一轮：${formatSpec(nextSpec)}` : null)
-                  : topic.queuedEngine
-                    ? `待生效：${formatSpec(topic.queuedEngine)}`
-                    : lastSpec && !isSameAssistantEngineSpec(lastSpec, nextSpec)
-                      ? `下一轮：${formatSpec(nextSpec)}`
-                      : null;
-                return (
-                  <div key={topic.sessionId} className="pc-list-row" style={{ display: "flex", alignItems: "center", gap: 12, padding: "10px 0", borderBottom: "1px solid var(--border, #e5e8e6)" }}>
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <strong>{topic.title}{topic.topicKind === "home" ? "（主对话）" : ""}</strong>
-                      <div style={{ fontSize: "var(--ui-font-sm)", opacity: 0.75 }}>
-                        {primaryText}
-                        {secondaryText && (
-                          <span style={{ marginLeft: 8, color: "var(--accent, #276c5a)" }}>
-                            {secondaryText}
-                          </span>
-                        )}
-                      </div>
-                      <div style={{ fontSize: "var(--ui-font-sm)", opacity: 0.65 }}>
-                        {topic.workspaceId ? `绑定项目：${workspaceMap.get(topic.workspaceId) ?? topic.workspaceId}` : "未绑定项目（仅读取个人记忆）"}
-                      </div>
-                    </div>
-                    {(topic.overrideEngine || topic.queuedEngine) && (
-                      <button type="button" className="btn-secondary" onClick={() => void handleClearEngine(topic.sessionId)}>
-                        <RotateCcw size={13} /> 恢复助手默认
-                      </button>
-                    )}
-                    <button type="button" className="btn-primary" onClick={() => void openTopic(topic.sessionId)}>
-                      进入对话
+          ) : (
+            <>
+              {tab === "topics" && (
+                <div className="pa-section">
+                  <div className="pa-toolbar">
+                    <input
+                      className="pa-input pa-grow"
+                      value={newTopicTitle}
+                      onChange={(e) => setNewTopicTitle(e.target.value)}
+                      placeholder="新话题标题…"
+                    />
+                    <select
+                      className="pa-select"
+                      value={newTopicWorkspaceId}
+                      onChange={(e) => setNewTopicWorkspaceId(e.target.value)}
+                    >
+                      <option value="">不绑定项目（仅个人记忆）</option>
+                      {authorizedWorkspaces.map((ws) => (
+                        <option key={ws.id} value={ws.id}>绑定：{ws.name}</option>
+                      ))}
+                    </select>
+                    <button type="button" className="btn btn-accent" onClick={() => void handleCreateTopic()}>
+                      <Plus size={14} aria-hidden="true" /> 新建话题
                     </button>
                   </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
 
-        {tab === "memory" && (
-          <div>
-            <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
-              <input
-                value={memoryQuery}
-                onChange={(e) => setMemoryQuery(e.target.value)}
-                placeholder="FTS 搜索记忆…"
-                style={{ flex: 1 }}
-              />
-            </div>
-            <form onSubmit={handleAddMemory} style={{ display: "flex", gap: 8, marginBottom: 16, flexWrap: "wrap" }}>
-              <select value={newMemoryKind} onChange={(e) => setNewMemoryKind(e.target.value as AssistantMemoryKind)}>
-                <option value="rule">规则</option>
-                <option value="fact">事实</option>
-                <option value="experience">项目经验</option>
-              </select>
-              <select value={newMemoryScope} onChange={(e) => setNewMemoryScope(e.target.value)}>
-                <option value="personal">个人（跨话题共享）</option>
-                {authorizedWorkspaces.map((ws) => (
-                  <option key={ws.id} value={ws.id}>项目：{ws.name}</option>
-                ))}
-              </select>
-              <input value={newMemoryTitle} onChange={(e) => setNewMemoryTitle(e.target.value)} placeholder="标题" />
-              <input value={newMemoryContent} onChange={(e) => setNewMemoryContent(e.target.value)} placeholder="内容（自动拦截密钥）" style={{ flex: 1, minWidth: 180 }} />
-              <button type="submit" className="btn-primary"><Plus size={14} /> 添加</button>
-            </form>
-            {memories.length === 0 ? (
-              <p style={{ opacity: 0.7 }}>暂无匹配记忆。</p>
-            ) : (
-              memories.map((mem) => {
-                const isEditing = editingMemory?.id === mem.id;
-                return (
-                <div key={mem.id} style={{ display: "flex", gap: 10, padding: "10px 0", borderBottom: "1px solid var(--border, #e5e8e6)" }}>
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    {isEditing ? (
-                      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                        <div style={{ display: "flex", gap: 6 }}>
-                          <select
-                            aria-label="编辑记忆类型"
-                            value={editingMemory.kind}
-                            onChange={(e) => setEditingMemory({ ...editingMemory, kind: e.target.value as AssistantMemoryKind })}
-                          >
-                            <option value="rule">规则</option>
-                            <option value="fact">事实</option>
-                            <option value="experience">项目经验</option>
-                          </select>
-                          <input
-                            aria-label="编辑记忆标题"
-                            value={editingMemory.title}
-                            onChange={(e) => setEditingMemory({ ...editingMemory, title: e.target.value })}
-                            style={{ flex: 1 }}
-                          />
-                        </div>
-                        <textarea
-                          aria-label="编辑记忆内容"
-                          rows={2}
-                          value={editingMemory.content}
-                          onChange={(e) => setEditingMemory({ ...editingMemory, content: e.target.value })}
-                        />
-                        <div style={{ display: "flex", gap: 6 }}>
-                          <button type="button" className="btn-primary" onClick={() => void handleSaveEditMemory()}>保存</button>
-                          <button type="button" className="btn-secondary" onClick={() => setEditingMemory(null)}>取消</button>
-                        </div>
-                      </div>
-                    ) : (
-                      <>
-                        <strong>{mem.pinned ? "⌖ " : ""}{mem.title}</strong>
-                        <div style={{ fontSize: "var(--ui-font-md)", opacity: 0.85 }}>{mem.content}</div>
-                        <div style={{ fontSize: "var(--ui-font-xs)", opacity: 0.6 }}>
-                          {mem.kind} · {mem.scope === "personal" ? "个人" : `项目：${workspaceMap.get(mem.scope) ?? mem.scope}`} · v{mem.revision}
-                        </div>
-                      </>
-                    )}
-                  </div>
-                  {!isEditing && (
-                    <>
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        onClick={() => setEditingMemory({ id: mem.id, title: mem.title, content: mem.content, kind: mem.kind, revision: mem.revision })}
-                      >
-                        编辑
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        onClick={() => void apiClient.updateAssistantMemory(mem.id, { pinned: !mem.pinned, expectedRevision: mem.revision }).then(() => loadMemoriesOnly(memoryQuery)).catch((err) => pushToast(err instanceof Error ? err.message : "固定状态更新失败", "error"))}
-                      >
-                        <Pin size={13} /> {mem.pinned ? "取消固定" : "固定"}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        onClick={() => void apiClient.deleteAssistantMemory(mem.id).then(() => loadMemoriesOnly(memoryQuery)).catch((err) => pushToast(err instanceof Error ? err.message : "删除记忆失败", "error"))}
-                      >
-                        <Trash2 size={13} /> 删除
-                      </button>
-                    </>
+                  {topics.length === 0 ? (
+                    <p className="pa-empty">暂无话题。点击右上角「新建话题」开始对话。</p>
+                  ) : (
+                    <div className="pa-list">
+                      {topics.map((topic) => {
+                        const nextSpec = topic.nextEngine ?? topic.queuedEngine ?? topic.overrideEngine ?? defaultSpec;
+                        const runningSpec = topic.runningEngine ?? null;
+                        const lastSpec = topic.lastExecutedEngine ?? null;
+                        const primarySpec = runningSpec
+                          ? runningSpec
+                          : topic.queuedEngine
+                            ? (lastSpec ?? topic.overrideEngine ?? defaultSpec)
+                            : lastSpec && !isSameAssistantEngineSpec(lastSpec, nextSpec)
+                              ? lastSpec
+                              : nextSpec;
+                        const primaryText = runningSpec
+                          ? `运行中：${formatSpec(runningSpec)}`
+                          : topic.queuedEngine
+                            ? `当前：${formatSpec(lastSpec ?? topic.overrideEngine ?? defaultSpec)}`
+                            : lastSpec && !isSameAssistantEngineSpec(lastSpec, nextSpec)
+                              ? `上次运行：${formatSpec(lastSpec)}`
+                              : `下一轮：${formatSpec(nextSpec)}`;
+                        const secondaryText = runningSpec
+                          ? (nextSpec && !isSameAssistantEngineSpec(runningSpec, nextSpec) ? `下一轮：${formatSpec(nextSpec)}` : null)
+                          : topic.queuedEngine
+                            ? `待生效：${formatSpec(topic.queuedEngine)}`
+                            : lastSpec && !isSameAssistantEngineSpec(lastSpec, nextSpec)
+                              ? `下一轮：${formatSpec(nextSpec)}`
+                              : null;
+                        return (
+                          <div key={topic.sessionId} className="pa-row">
+                            <div className="pa-row-main">
+                              <div className="pa-row-title">
+                                <strong>{topic.title || "未命名话题"}</strong>
+                                {topic.topicKind === "home" && (
+                                  <span className="pa-badge is-accent">主对话</span>
+                                )}
+                                {runningSpec && (
+                                  <span className="pa-badge is-green">运行中</span>
+                                )}
+                              </div>
+                              <div className="pa-row-sub">
+                                <span className="pa-engine-inline">
+                                  <AssistantSpecIcons
+                                    spec={primarySpec}
+                                    harnesses={harnesses}
+                                    models={models}
+                                    connections={connections}
+                                    size={12}
+                                  />
+                                  <span>{primaryText}</span>
+                                </span>
+                                {secondaryText && (
+                                  <span className="pa-row-accent">{secondaryText}</span>
+                                )}
+                                <span>
+                                  {topic.workspaceId ? `项目：${workspaceMap.get(topic.workspaceId) ?? topic.workspaceId}` : "仅个人记忆"}
+                                </span>
+                              </div>
+                            </div>
+                            <div className="pa-row-actions">
+                              {(topic.overrideEngine || topic.queuedEngine) && (
+                                <button type="button" className="btn btn-subtle" onClick={() => void handleClearEngine(topic.sessionId)}>
+                                  <RotateCcw size={13} aria-hidden="true" /> 恢复助手默认
+                                </button>
+                              )}
+                              <button type="button" className="btn btn-subtle" onClick={() => void openTopic(topic.sessionId)}>
+                                进入对话
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
                   )}
                 </div>
-                );
-              })
-            )}
-          </div>
-        )}
+              )}
 
-        {tab === "watches" && (
-          <div>
-            {watches.length === 0 ? (
-              <p style={{ opacity: 0.7 }}>暂无条件守望或周期检查计划。在对话中直接说“下一版发布后提醒我”即可创建。</p>
-            ) : (
-              watches.map((w) => {
-                const statusLabel = resolveWatchStatusLabel(w, profile?.proactiveEnabled ?? true);
-                const formattedDue = formatWatchNextDue(w.nextDueAt, w.timezone);
-                return (
-                <div key={w.id} style={{ display: "flex", gap: 10, alignItems: "center", padding: "10px 0", borderBottom: "1px solid var(--border, #e5e8e6)" }}>
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <strong>{w.title}</strong>
-                    <div style={{ fontSize: "var(--ui-font-sm)", opacity: 0.8 }}>{w.prompt}</div>
-                    <div style={{ fontSize: "var(--ui-font-xs)", opacity: 0.6 }}>
-                      {statusLabel} · {w.kind === "watch" ? "条件守望" : "周期计划"} · {w.checkMode === "lightweight_probe" ? "轻量探针" : "完整轮次"} · 停止策略：{w.stopPolicy} · 游标代次：{w.cursorGeneration}
-                      {formattedDue ? ` · 下次：${formattedDue}` : ""}
-                    </div>
+              {tab === "memory" && (
+                <div className="pa-section">
+                  <div className="pa-toolbar">
+                    <input
+                      className="pa-input pa-grow"
+                      value={memoryQuery}
+                      onChange={(e) => setMemoryQuery(e.target.value)}
+                      placeholder="搜索记忆…"
+                    />
                   </div>
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    onClick={() => void apiClient.updateAssistantWatch(w.id, { enabled: !w.enabled, expectedRevision: w.revision }).then(loadAll)}
-                  >
-                    {w.enabled ? "暂停" : "启用"}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    onClick={() => void apiClient.deleteAssistantWatch(w.id).then(loadAll)}
-                  >
-                    删除
-                  </button>
-                </div>
-                );
-              })
-            )}
-          </div>
-        )}
-
-        {tab === "drafts" && (() => {
-          const pendingDrafts = drafts.filter((d) => d.status === "pending");
-          const confirmedTaskDrafts = drafts.filter((d) => d.status === "confirmed" && d.resultEntityKind === "project_task");
-          const deliveredWatches = watches.filter((w) => Boolean(w.lastResult));
-          const activeWatches = watches.filter((w) => w.enabled);
-          const historicalDrafts = drafts.filter((d) => d.status !== "pending" && d.resultEntityKind !== "project_task");
-          return (
-          <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
-            <section aria-label="待确认草案">
-              <h4 style={{ margin: "0 0 8px", fontSize: "var(--ui-font-md)" }}>待确认草案（{pendingDrafts.length}）</h4>
-              {pendingDrafts.length === 0 ? (
-                <p style={{ opacity: 0.7, margin: 0 }}>暂无待确认草案。</p>
-              ) : (
-                pendingDrafts.map((d) => (
-                  <div key={d.id} style={{ padding: "12px 0", borderBottom: "1px solid var(--border, #e5e8e6)" }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                      <strong>{d.title}</strong>
-                      <span style={{ fontSize: "var(--ui-font-sm)", opacity: 0.7 }}>{d.status} · v{d.revision}</span>
+                  <form onSubmit={handleAddMemory} className="pa-memory-form">
+                    <div className="pa-toolbar">
+                      <select className="pa-select" value={newMemoryKind} onChange={(e) => setNewMemoryKind(e.target.value as AssistantMemoryKind)}>
+                        <option value="rule">规则</option>
+                        <option value="fact">事实</option>
+                        <option value="experience">项目经验</option>
+                      </select>
+                      <select className="pa-select" value={newMemoryScope} onChange={(e) => setNewMemoryScope(e.target.value)}>
+                        <option value="personal">个人（跨话题共享）</option>
+                        {authorizedWorkspaces.map((ws) => (
+                          <option key={ws.id} value={ws.id}>项目：{ws.name}</option>
+                        ))}
+                      </select>
+                      <input className="pa-input" value={newMemoryTitle} onChange={(e) => setNewMemoryTitle(e.target.value)} placeholder="标题" />
+                      <input className="pa-input pa-grow" value={newMemoryContent} onChange={(e) => setNewMemoryContent(e.target.value)} placeholder="内容（自动拦截密钥）" />
+                      <button type="submit" className="btn btn-accent">
+                        <Plus size={14} aria-hidden="true" /> 添加
+                      </button>
                     </div>
-                    <div style={{ fontSize: "var(--ui-font-sm)", opacity: 0.8, margin: "4px 0" }}>{d.summary}</div>
-                    <div style={{ fontSize: "var(--ui-font-xs)", opacity: 0.6, marginBottom: 8 }}>幂等键：{d.idempotencyKey}</div>
-                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-                      {d.draftKind === "project_task" && (
-                        <select
-                          value={selectedDraftWorkspace[d.id] ?? d.workspaceId ?? ""}
-                          onChange={(e) => setSelectedDraftWorkspace((prev) => ({ ...prev, [d.id]: e.target.value }))}
-                          aria-label="选择目标项目"
-                        >
-                          <option value="">请选择目标项目…</option>
-                          {authorizedWorkspaces.map((ws) => (
-                            <option key={ws.id} value={ws.id}>{ws.name}</option>
+                  </form>
+                  {memories.length === 0 ? (
+                    <p className="pa-empty">暂无匹配记忆。</p>
+                  ) : (
+                    <div className="pa-list">
+                      {memories.map((mem) => {
+                        const isEditing = editingMemory?.id === mem.id;
+                        return (
+                          <div key={mem.id} className={`pa-row ${isEditing ? "pa-row-stack" : ""}`}>
+                            {isEditing ? (
+                              <div className="pa-memory-editor">
+                                <div className="pa-toolbar">
+                                  <select
+                                    className="pa-select"
+                                    aria-label="编辑记忆类型"
+                                    value={editingMemory.kind}
+                                    onChange={(e) => setEditingMemory({ ...editingMemory, kind: e.target.value as AssistantMemoryKind })}
+                                  >
+                                    <option value="rule">规则</option>
+                                    <option value="fact">事实</option>
+                                    <option value="experience">项目经验</option>
+                                  </select>
+                                  <input
+                                    className="pa-input pa-grow"
+                                    aria-label="编辑记忆标题"
+                                    value={editingMemory.title}
+                                    onChange={(e) => setEditingMemory({ ...editingMemory, title: e.target.value })}
+                                  />
+                                </div>
+                                <textarea
+                                  className="pa-textarea"
+                                  aria-label="编辑记忆内容"
+                                  rows={2}
+                                  value={editingMemory.content}
+                                  onChange={(e) => setEditingMemory({ ...editingMemory, content: e.target.value })}
+                                />
+                                <div className="pa-row-actions">
+                                  <button type="button" className="btn btn-accent" onClick={() => void handleSaveEditMemory()}>保存</button>
+                                  <button type="button" className="btn btn-subtle" onClick={() => setEditingMemory(null)}>取消</button>
+                                </div>
+                              </div>
+                            ) : (
+                              <>
+                                <div className="pa-row-main">
+                                  <div className="pa-row-title">
+                                    <strong>{mem.title}</strong>
+                                    {mem.pinned && <span className="pa-badge is-accent">已固定</span>}
+                                    <span className="pa-badge">{memoryKindLabelMap[mem.kind] ?? mem.kind}</span>
+                                  </div>
+                                  <div className="pa-row-body">{mem.content}</div>
+                                  <div className="pa-row-sub">
+                                    <span>{mem.scope === "personal" ? "个人" : `项目：${workspaceMap.get(mem.scope) ?? mem.scope}`}</span>
+                                    <span>v{mem.revision}</span>
+                                  </div>
+                                </div>
+                                <div className="pa-row-actions">
+                                  <button
+                                    type="button"
+                                    className="btn btn-subtle"
+                                    onClick={() => setEditingMemory({ id: mem.id, title: mem.title, content: mem.content, kind: mem.kind, revision: mem.revision })}
+                                  >
+                                    编辑
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-subtle"
+                                    onClick={() => void apiClient.updateAssistantMemory(mem.id, { pinned: !mem.pinned, expectedRevision: mem.revision }).then(() => loadMemoriesOnly(memoryQuery)).catch((err) => pushToast(err instanceof Error ? err.message : "固定状态更新失败", "error"))}
+                                  >
+                                    <Pin size={13} aria-hidden="true" /> {mem.pinned ? "取消固定" : "固定"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-subtle"
+                                    onClick={() => void apiClient.deleteAssistantMemory(mem.id).then(() => loadMemoriesOnly(memoryQuery)).catch((err) => pushToast(err instanceof Error ? err.message : "删除记忆失败", "error"))}
+                                  >
+                                    <Trash2 size={13} aria-hidden="true" /> 删除
+                                  </button>
+                                </div>
+                              </>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {tab === "watches" && (
+                <div className="pa-section">
+                  {watches.length === 0 ? (
+                    <p className="pa-empty">暂无提醒或条件守望计划。在对话中直接说“下一版发布后提醒我”即可创建。</p>
+                  ) : (
+                    <div className="pa-list">
+                      {watches.map((w) => {
+                        const statusLabel = resolveWatchStatusLabel(w, profile?.proactiveEnabled ?? true);
+                        const formattedDue = formatWatchNextDue(w.nextDueAt, w.timezone);
+                        return (
+                          <div key={w.id} className="pa-row">
+                            <div className="pa-row-main">
+                              <div className="pa-row-title">
+                                <strong>{w.title}</strong>
+                                <span className={`pa-badge ${resolveWatchBadgeTone(statusLabel)}`}>{statusLabel}</span>
+                              </div>
+                              <div className="pa-row-body">{w.prompt}</div>
+                              <div className="pa-row-sub">
+                                <span>{formattedDue ? `下次执行：${formattedDue}` : "待调度"}</span>
+                                <span>{w.kind === "watch" ? "条件守望" : "周期计划"}</span>
+                              </div>
+                              <details className="pa-watch-details">
+                                <summary>详情</summary>
+                                <div className="pa-watch-details-body">
+                                  <span>检查模式：{w.checkMode === "lightweight_probe" ? "轻量探针" : "完整轮次"}</span>
+                                  <span>停止策略：{w.stopPolicy}</span>
+                                  <span>游标代次：{w.cursorGeneration}</span>
+                                </div>
+                              </details>
+                            </div>
+                            <div className="pa-row-actions">
+                              <button
+                                type="button"
+                                className="btn btn-subtle"
+                                onClick={() => void apiClient.updateAssistantWatch(w.id, { enabled: !w.enabled, expectedRevision: w.revision }).then(loadAll)}
+                              >
+                                {w.enabled ? "暂停" : "启用"}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-subtle"
+                                onClick={() => void apiClient.deleteAssistantWatch(w.id).then(loadAll)}
+                              >
+                                删除
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {tab === "drafts" && (() => {
+                const pendingDrafts = drafts.filter((d) => d.status === "pending");
+                const confirmedTaskDrafts = drafts.filter((d) => d.status === "confirmed" && d.resultEntityKind === "project_task");
+                const deliveredWatches = watches.filter((w) => Boolean(w.lastResult));
+                const activeWatches = watches.filter((w) => w.enabled);
+                const historicalDrafts = drafts.filter((d) => d.status !== "pending" && d.resultEntityKind !== "project_task");
+                return (
+                  <div className="pa-page-inner">
+                    <section className="pa-section" aria-label="待确认草案">
+                      <h4 className="pa-section-title">待确认草案（{pendingDrafts.length}）</h4>
+                      {pendingDrafts.length === 0 ? (
+                        <p className="pa-empty">暂无待确认草案。</p>
+                      ) : (
+                        <div className="pa-list">
+                          {pendingDrafts.map((d) => (
+                            <div key={d.id} className="pa-row pa-row-stack">
+                              <div className="pa-draft-meta">
+                                <div className="pa-row-title">
+                                  <strong>{d.title}</strong>
+                                  <span className="pa-badge is-accent">待确认</span>
+                                </div>
+                                <span className="pa-muted">{d.status} · v{d.revision}</span>
+                              </div>
+                              <div className="pa-row-body">{d.summary}</div>
+                              <div className="pa-row-sub">
+                                <span>幂等键：{d.idempotencyKey}</span>
+                              </div>
+                              <div className="pa-toolbar">
+                                {d.draftKind === "project_task" && (
+                                  <select
+                                    className="pa-select"
+                                    value={selectedDraftWorkspace[d.id] ?? d.workspaceId ?? ""}
+                                    onChange={(e) => setSelectedDraftWorkspace((prev) => ({ ...prev, [d.id]: e.target.value }))}
+                                    aria-label="选择目标项目"
+                                  >
+                                    <option value="">请选择目标项目…</option>
+                                    {authorizedWorkspaces.map((ws) => (
+                                      <option key={ws.id} value={ws.id}>{ws.name}</option>
+                                    ))}
+                                  </select>
+                                )}
+                                <button
+                                  type="button"
+                                  className="btn btn-accent"
+                                  disabled={d.draftKind === "project_task" && !(selectedDraftWorkspace[d.id] ?? d.workspaceId ?? "").trim()}
+                                  onClick={() => void handleConfirmDraft(d)}
+                                >
+                                  {d.draftKind === "project_task" ? "确认并执行" : "确认并启用"}
+                                </button>
+                                <button type="button" className="btn btn-subtle" onClick={() => void handleCancelDraft(d)}>
+                                  取消
+                                </button>
+                              </div>
+                            </div>
                           ))}
-                        </select>
+                        </div>
                       )}
-                      <button
-                        type="button"
-                        className="btn-primary"
-                        disabled={d.draftKind === "project_task" && !(selectedDraftWorkspace[d.id] ?? d.workspaceId ?? "").trim()}
-                        onClick={() => void handleConfirmDraft(d)}
-                      >
-                        {d.draftKind === "project_task" ? "确认并执行" : "确认并启用"}
-                      </button>
-                      <button type="button" className="btn-secondary" onClick={() => void handleCancelDraft(d)}>
-                        取消
-                      </button>
-                    </div>
+                    </section>
+
+                    <section className="pa-section" aria-label="已确认与交办任务">
+                      <h4 className="pa-section-title">已确认与交办任务（{confirmedTaskDrafts.length}）</h4>
+                      {confirmedTaskDrafts.length === 0 ? (
+                        <p className="pa-empty">暂无已交办的项目任务记录。</p>
+                      ) : (
+                        <>
+                          <div className="pa-list">
+                            {confirmedTaskDrafts.slice(0, visibleTaskCount).map((d) => {
+                              const taskId = d.resultEntityId ?? "";
+                              const task = taskId ? taskById[taskId] : undefined;
+                              const loadFailed = Boolean(taskId && taskErrorById[taskId]);
+                              const statusLabel = task
+                                ? `${taskStatusLabelMap[task.status] ?? task.status}${loadFailed ? "（刷新失败，可能过期）" : ""}`
+                                : loadFailed
+                                  ? "状态未知"
+                                  : "加载中…";
+                              return (
+                                <div key={d.id} className="pa-row pa-row-stack">
+                                  <div className="pa-draft-meta">
+                                    <strong>{d.title}</strong>
+                                    <span className={`pa-badge ${resolveTaskBadgeTone(task?.status, loadFailed)}`}>
+                                      {statusLabel} · v{d.revision}
+                                    </span>
+                                  </div>
+                                  <div className="pa-row-body">{d.summary}</div>
+                                  <div className="pa-row-sub">
+                                    <span>项目：{d.workspaceId ? (workspaceMap.get(d.workspaceId) ?? d.workspaceId) : "未指定"}</span>
+                                    {d.resultEntityId && <span>任务 ID：{d.resultEntityId}</span>}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                          {confirmedTaskDrafts.length > visibleTaskCount && (
+                            <div className="pa-more-wrap">
+                              <button
+                                type="button"
+                                className="btn btn-subtle"
+                                onClick={() => {
+                                  const nextCount = visibleTaskCount + 24;
+                                  setVisibleTaskCount(nextCount);
+                                  const nextIds = [...new Set(
+                                    confirmedTaskDrafts
+                                      .slice(visibleTaskCount, nextCount)
+                                      .map((d) => d.resultEntityId)
+                                      .filter((id): id is string => Boolean(id)),
+                                  )];
+                                  enqueueTaskFetch(nextIds);
+                                }}
+                              >
+                                加载更多（剩余 {confirmedTaskDrafts.length - visibleTaskCount} 条）
+                              </button>
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </section>
+
+                    <section className="pa-section" aria-label="持续跟进中">
+                      <h4 className="pa-section-title">持续跟进中（{activeWatches.length}）</h4>
+                      {activeWatches.length === 0 ? (
+                        <p className="pa-empty">暂无运行中的守望或周期提醒。</p>
+                      ) : (
+                        <div className="pa-list">
+                          {activeWatches.map((w) => {
+                            const statusLabel = resolveWatchStatusLabel(w, profile?.proactiveEnabled ?? true);
+                            const formattedDue = formatWatchNextDue(w.nextDueAt, w.timezone);
+                            return (
+                              <div key={`active-${w.id}`} className="pa-row">
+                                <div className="pa-row-main">
+                                  <div className="pa-row-title">
+                                    <strong>{w.title}</strong>
+                                    <span className={`pa-badge ${resolveWatchBadgeTone(statusLabel)}`}>{statusLabel}</span>
+                                  </div>
+                                  <div className="pa-row-sub">
+                                    <span>{formattedDue ? `下次：${formattedDue}` : "待调度"}</span>
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </section>
+
+                    <section className="pa-section" aria-label="最近交付与历史记录">
+                      <h4 className="pa-section-title">最近交付与历史记录（{deliveredWatches.length + historicalDrafts.length}）</h4>
+                      {deliveredWatches.length === 0 && historicalDrafts.length === 0 ? (
+                        <p className="pa-empty">暂无已交付记录。</p>
+                      ) : (
+                        <div className="pa-list">
+                          {deliveredWatches.map((w) => (
+                            <div key={`delivered-${w.id}`} className="pa-row">
+                              <div className="pa-row-main">
+                                <strong>{w.title}</strong>
+                                <div className="pa-row-sub">
+                                  <span>{String(w.lastResult?.summary ?? "已执行")}</span>
+                                  <span>{resolveWatchStatusLabel(w, profile?.proactiveEnabled ?? true)}</span>
+                                </div>
+                              </div>
+                            </div>
+                          ))}
+                          {historicalDrafts.map((d) => (
+                            <div key={`hist-${d.id}`} className="pa-row">
+                              <div className="pa-row-main">
+                                <div className="pa-draft-meta">
+                                  <strong>{d.title}</strong>
+                                  <span className="pa-badge">{d.status} · v{d.revision}</span>
+                                </div>
+                                <div className="pa-row-sub">
+                                  <span>幂等键：{d.idempotencyKey}</span>
+                                </div>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </section>
                   </div>
-                ))
-              )}
-            </section>
-
-            <section aria-label="已确认与交办任务">
-              <h4 style={{ margin: "0 0 8px", fontSize: "var(--ui-font-md)" }}>已确认与交办任务（{confirmedTaskDrafts.length}）</h4>
-              {confirmedTaskDrafts.length === 0 ? (
-                <p style={{ opacity: 0.7, margin: 0 }}>暂无已交办的项目任务记录。</p>
-              ) : (
-                <>
-                  {confirmedTaskDrafts.slice(0, visibleTaskCount).map((d) => {
-                    const taskId = d.resultEntityId ?? "";
-                    const task = taskId ? taskById[taskId] : undefined;
-                    const loadFailed = Boolean(taskId && taskErrorById[taskId]);
-                    const statusLabel = task
-                      ? `${taskStatusLabelMap[task.status] ?? task.status}${loadFailed ? "（刷新失败，可能过期）" : ""}`
-                      : loadFailed
-                        ? "状态未知"
-                        : "加载中…";
-                    return (
-                    <div key={d.id} style={{ padding: "10px 0", borderBottom: "1px solid var(--border, #e5e8e6)" }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                        <strong>{d.title}</strong>
-                        <span style={{ fontSize: "var(--ui-font-xs)", opacity: 0.7 }}>
-                          {statusLabel} · v{d.revision}
-                        </span>
-                      </div>
-                      <div style={{ fontSize: "var(--ui-font-sm)", opacity: 0.8, marginTop: 4 }}>{d.summary}</div>
-                      <div style={{ fontSize: "var(--ui-font-xs)", opacity: 0.6, marginTop: 4 }}>
-                        项目：{d.workspaceId ? (workspaceMap.get(d.workspaceId) ?? d.workspaceId) : "未指定"}
-                        {d.resultEntityId ? ` · 任务 ID：${d.resultEntityId}` : ""}
-                      </div>
-                    </div>
-                    );
-                  })}
-                  {confirmedTaskDrafts.length > visibleTaskCount && (
-                    <div style={{ paddingTop: 10 }}>
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        onClick={() => {
-                          const nextCount = visibleTaskCount + 24;
-                          setVisibleTaskCount(nextCount);
-                          const nextIds = [...new Set(
-                            confirmedTaskDrafts
-                              .slice(visibleTaskCount, nextCount)
-                              .map((d) => d.resultEntityId)
-                              .filter((id): id is string => Boolean(id)),
-                          )];
-                          enqueueTaskFetch(nextIds);
-                        }}
-                      >
-                        加载更多（剩余 {confirmedTaskDrafts.length - visibleTaskCount} 条）
-                      </button>
-                    </div>
-                  )}
-                </>
-              )}
-            </section>
-
-            <section aria-label="持续跟进中">
-              <h4 style={{ margin: "0 0 8px", fontSize: "var(--ui-font-md)" }}>持续跟进中（{activeWatches.length}）</h4>
-              {activeWatches.length === 0 ? (
-                <p style={{ opacity: 0.7, margin: 0 }}>暂无运行中的守望或周期提醒。</p>
-              ) : (
-                activeWatches.map((w) => {
-                  const statusLabel = resolveWatchStatusLabel(w, profile?.proactiveEnabled ?? true);
-                  const formattedDue = formatWatchNextDue(w.nextDueAt, w.timezone);
-                  return (
-                    <div key={`active-${w.id}`} style={{ padding: "8px 0", borderBottom: "1px solid var(--border, #e5e8e6)" }}>
-                      <strong>{w.title}</strong>
-                      <div style={{ fontSize: "var(--ui-font-xs)", opacity: 0.7, marginTop: 2 }}>
-                        {statusLabel}{formattedDue ? ` · 下次：${formattedDue}` : ""}
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </section>
-
-            <section aria-label="最近交付与历史记录">
-              <h4 style={{ margin: "0 0 8px", fontSize: "var(--ui-font-md)" }}>最近交付与历史记录（{deliveredWatches.length + historicalDrafts.length}）</h4>
-              {deliveredWatches.length === 0 && historicalDrafts.length === 0 ? (
-                <p style={{ opacity: 0.7, margin: 0 }}>暂无已交付记录。</p>
-              ) : (
-                <>
-                  {deliveredWatches.map((w) => (
-                    <div key={`delivered-${w.id}`} style={{ padding: "8px 0", borderBottom: "1px solid var(--border, #e5e8e6)" }}>
-                      <strong>{w.title}</strong>
-                      <div style={{ fontSize: "var(--ui-font-xs)", opacity: 0.7, marginTop: 2 }}>
-                        {String(w.lastResult?.summary ?? "已执行")} · {resolveWatchStatusLabel(w, profile?.proactiveEnabled ?? true)}
-                      </div>
-                    </div>
-                  ))}
-                  {historicalDrafts.map((d) => (
-                    <div key={`hist-${d.id}`} style={{ padding: "8px 0", borderBottom: "1px solid var(--border, #e5e8e6)" }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                        <strong>{d.title}</strong>
-                        <span style={{ fontSize: "var(--ui-font-xs)", opacity: 0.7 }}>{d.status} · v{d.revision}</span>
-                      </div>
-                      <div style={{ fontSize: "var(--ui-font-xs)", opacity: 0.6, marginTop: 2 }}>幂等键：{d.idempotencyKey}</div>
-                    </div>
-                  ))}
-                </>
-              )}
-            </section>
-          </div>
-          );
-        })()}
+                );
+              })()}
+            </>
+          )}
+        </div>
       </div>
 
       {settingsOpen && profile && (
