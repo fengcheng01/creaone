@@ -680,17 +680,22 @@ export class PersonalAssistantService {
     if (this.watchCheckSessions.has(sessionId)) {
       kind = 'watch';
     } else if (this.repository.isWatchOccurrenceRuntimeTurn(sessionId, turnId)) {
-      // K04：守望会话在 finally 中反注册后，延迟到达的 task_usage 仍按持久绑定精确识别为 watch。
+      // K04/P1-2：守望会话反注册、业务已结算或守望已删除后，延迟到达的 task_usage 仍按持久绑定精确识别为 watch。
       kind = 'watch';
-    } else if (this.repository.getTopic(sessionId)) {
-      kind = 'chat';
     } else {
-      const runRow = this.store.get<{ trigger: string }>(
-        'SELECT trigger FROM execution_runs WHERE turn_id=? ORDER BY created_at DESC LIMIT 1',
-        turnId,
-      );
-      if (runRow?.trigger === 'watch') kind = 'watch';
-      else if (runRow?.trigger === 'assistant') kind = 'proactive';
+      const existingKind = this.repository.findExistingUsageTurnKind(sessionId, turnId);
+      if (existingKind === 'watch' || existingKind === 'proactive' || existingKind === 'chat') {
+        kind = existingKind;
+      } else if (this.repository.getTopic(sessionId)) {
+        kind = 'chat';
+      } else {
+        const runRow = this.store.get<{ trigger: string }>(
+          'SELECT trigger FROM execution_runs WHERE turn_id=? ORDER BY created_at DESC LIMIT 1',
+          turnId,
+        );
+        if (runRow?.trigger === 'watch') kind = 'watch';
+        else if (runRow?.trigger === 'assistant') kind = 'proactive';
+      }
     }
     if (!kind) return { recorded: false };
 
@@ -702,7 +707,8 @@ export class PersonalAssistantService {
       ...(typeof payload.costUsd === 'number' && Number.isFinite(payload.costUsd) ? { costUsd: payload.costUsd } : {}),
     };
     const revision = typeof payload.revision === 'number' && Number.isFinite(payload.revision) ? payload.revision : 1;
-    this.repository.recordUsageTurn({ sessionId, turnId, kind, usage, revision }, this.now());
+    // P1-1/P1-2：同一事务内落盘真实用量并原子将关联守望槽位的 usage_state 置为 recorded。
+    this.repository.recordRuntimeTaskUsageAtomic({ sessionId, turnId, kind, usage, revision }, this.now());
     const summary = this.repository.getDailyUsageSummary(this.now());
     return { recorded: true, kind, exceeded: summary.exceeded };
   }
@@ -1264,17 +1270,33 @@ export class PersonalAssistantService {
                 : 'watch_slot_superseded';
           if (occ.phase === 'usage_recorded') {
             try {
-              this.repository.abandonWatchOccurrence(occ.occurrenceKey, staleReason, this.now());
+              const recorded = this.repository.hasRecordedWatchUsage(
+                occ.occurrenceKey, occ.runtimeSessionId, occ.runtimeTurnId,
+              );
+              this.repository.abandonWatchOccurrence(
+                occ.occurrenceKey,
+                staleReason,
+                this.now(),
+                recorded ? 'recorded' : undefined,
+              );
             } catch (error) {
               firstStorageError ??= error;
             }
             continue;
           }
-          // claimed / evaluated：先核对或补齐已发生的消耗，补账成功后再放弃并清空载荷（失败则保留待下次重试）。
+          // claimed / evaluated：先核对或补齐已发生的消耗；若绑定了真实运行时轮次且尚未到账，仅清业务载荷并保留 pending 等待原子抵扣。
           const alreadyRecorded = this.repository.hasRecordedWatchUsage(
             occ.occurrenceKey, occ.runtimeSessionId, occ.runtimeTurnId,
           );
           if (alreadyRecorded) {
+            try {
+              this.repository.abandonWatchOccurrence(occ.occurrenceKey, staleReason, this.now(), 'recorded');
+            } catch (error) {
+              firstStorageError ??= error;
+            }
+            continue;
+          }
+          if (occ.runtimeTurnId) {
             try {
               this.repository.abandonWatchOccurrence(occ.occurrenceKey, staleReason, this.now());
             } catch (error) {
@@ -1285,7 +1307,7 @@ export class PersonalAssistantService {
           const extracted = this.repository.extractOccurrenceUsage(occ, this.getProfile().timezone);
           if (extracted.usageTrackedByRuntime && occ.phase === 'evaluated' && extracted.usage.calls === 0) {
             try {
-              this.repository.abandonWatchOccurrence(occ.occurrenceKey, staleReason, this.now());
+              this.repository.abandonWatchOccurrence(occ.occurrenceKey, staleReason, this.now(), 'waived');
             } catch (error) {
               firstStorageError ??= error;
             }
@@ -1300,7 +1322,7 @@ export class PersonalAssistantService {
               usage: extracted.usage,
               usageDayOverride: { day: extracted.usageDay, timezone: extracted.usageTimezone },
             }, extracted.observedDate);
-            this.repository.abandonWatchOccurrence(occ.occurrenceKey, staleReason, this.now());
+            this.repository.abandonWatchOccurrence(occ.occurrenceKey, staleReason, this.now(), 'recorded');
           } catch (error) {
             firstStorageError ??= error;
             try {
@@ -1349,7 +1371,7 @@ export class PersonalAssistantService {
           return false;
         }
       };
-      const settleExpiredIfNeeded = (watch: AssistantWatch, occurrenceKey: string, nowDate: Date): boolean => {
+      const settleExpiredIfNeeded = (watch: AssistantWatch, occurrenceKey: string, nowDate: Date, waiveUsage: boolean): boolean => {
         if (watch.stopPolicy !== 'until_at') return false;
         const untilRaw = typeof watch.watchCondition.untilAt === 'string' ? watch.watchCondition.untilAt : '';
         const untilMs = untilRaw ? Date.parse(untilRaw) : NaN;
@@ -1360,6 +1382,7 @@ export class PersonalAssistantService {
             enabled: false,
             nextDueAt: null,
             occurrenceKey,
+            ...(waiveUsage ? { waiveUsage: true } : {}),
             lastResult: { at: nowDate.toISOString(), status: 'expired', summary: '已达截止时间，守望已自动停用' },
             nowDate,
           });
@@ -1380,8 +1403,8 @@ export class PersonalAssistantService {
           return;
         }
         const settleNow = this.now();
-        // I06：无论首次结算还是重启/退避恢复，均以当前时钟重检截止线，过期只停用不发通知。
-        if (settleExpiredIfNeeded(watch, occurrenceKey, settleNow)) return;
+        // I06/P1-1：无论首次结算还是重启/退避恢复，均以当前时钟重检截止线，过期只停用不发通知；已跑探针者不得 waive 用量预占。
+        if (settleExpiredIfNeeded(watch, occurrenceKey, settleNow, false)) return;
         const settleNextDue = nextScheduleDue(watch.rule, watch.timezone, settleNow);
         const enrichedEvidence: Record<string, unknown> = {
           ...(outcome.evidence ?? {}),
@@ -1477,7 +1500,11 @@ export class PersonalAssistantService {
           try {
             if (this.repository.hasRecordedWatchUsage(occurrenceKey, runtimeSessionId, runtimeTurnId)) {
               this.repository.markWatchOccurrenceUsageRecorded(occurrenceKey, this.now());
+            } else if (!runtimeTurnId && (outcome.usage?.calls ?? 0) === 0) {
+              // 启动前校验失败（未真正启动运行时轮次、零消耗），豁免预占避免无端占额度。
+              this.repository.markWatchOccurrenceUsageWaived(occurrenceKey, this.now());
             }
+            // 已启动 runtimeTurnId 但真实 task_usage 尚未到达时，严格保持 usage_state='pending'，等待原子抵扣。
           } catch { /* 状态推进失败不影响已存在的真实用量抵扣 */ }
         } else if (!usageAlreadyRecorded && !outcome.usageTrackedByRuntime) {
           try {
@@ -1672,8 +1699,8 @@ export class PersonalAssistantService {
               continue;
             }
 
-            // I06：尚未执行探针的守望，最优先实时重检截止时间，过期直接停用，既不跑探针也不记账。
-            if (settleExpiredIfNeeded(watch, occurrenceKey, now)) {
+            // I06：尚未执行探针的守望，最优先实时重检截止时间，过期直接停用，既不跑探针也不记账（waiveUsage=true）。
+            if (settleExpiredIfNeeded(watch, occurrenceKey, now, true)) {
               this.inMemoryEvaluatedOccurrences.delete(occurrenceKey);
               continue;
             }

@@ -732,6 +732,9 @@ const schema = /* sql */ `
     watch_revision INTEGER NOT NULL,
     scheduled_for TEXT NOT NULL,
     phase TEXT NOT NULL CHECK(phase IN ('claimed','evaluated','usage_recorded','settled','abandoned')),
+    usage_state TEXT NOT NULL DEFAULT 'pending' CHECK(usage_state IN ('pending','recorded','waived')),
+    usage_day TEXT,
+    usage_timezone TEXT,
     probe_attempts INTEGER NOT NULL DEFAULT 0,
     observed_at TEXT,
     outcome_json TEXT,
@@ -1319,17 +1322,23 @@ export function migrate(db: DatabaseSync): void {
       pause_kind: 'TEXT',
       pause_item_id: 'TEXT',
     });
-    // K04/K05：升级存量 assistant_watch_occurrences，移除 ON DELETE CASCADE 并补齐运行时轮次关联列。
+    // K04/K05：升级存量 assistant_watch_occurrences，移除 ON DELETE CASCADE，补齐运行时轮次关联与独立用量状态列。
     const occTableMeta = db.prepare(
       "SELECT sql FROM sqlite_master WHERE type='table' AND name='assistant_watch_occurrences'",
     ).get() as { sql?: string } | undefined;
+    let needBackfillUsageState = false;
     if (occTableMeta?.sql && /ON\s+DELETE\s+CASCADE/i.test(occTableMeta.sql)) {
       const existingOccCols = new Set(
         (db.prepare('PRAGMA table_info(assistant_watch_occurrences)').all() as Array<{ name: string }>)
           .map(col => col.name),
       );
+      const hasUsageState = existingOccCols.has('usage_state');
+      const usageStateExpr = hasUsageState ? 'usage_state' : "'pending'";
+      const usageDayExpr = existingOccCols.has('usage_day') ? 'usage_day' : 'NULL';
+      const usageTzExpr = existingOccCols.has('usage_timezone') ? 'usage_timezone' : 'NULL';
       const runtimeSessionExpr = existingOccCols.has('runtime_session_id') ? 'runtime_session_id' : 'NULL';
       const runtimeTurnExpr = existingOccCols.has('runtime_turn_id') ? 'runtime_turn_id' : 'NULL';
+      needBackfillUsageState = !hasUsageState;
       db.exec(`
         DROP TABLE IF EXISTS assistant_watch_occurrences_v2;
         CREATE TABLE assistant_watch_occurrences_v2 (
@@ -1338,6 +1347,9 @@ export function migrate(db: DatabaseSync): void {
           watch_revision INTEGER NOT NULL,
           scheduled_for TEXT NOT NULL,
           phase TEXT NOT NULL CHECK(phase IN ('claimed','evaluated','usage_recorded','settled','abandoned')),
+          usage_state TEXT NOT NULL DEFAULT 'pending' CHECK(usage_state IN ('pending','recorded','waived')),
+          usage_day TEXT,
+          usage_timezone TEXT,
           probe_attempts INTEGER NOT NULL DEFAULT 0,
           observed_at TEXT,
           outcome_json TEXT,
@@ -1349,14 +1361,16 @@ export function migrate(db: DatabaseSync): void {
           updated_at TEXT NOT NULL
         );
         INSERT INTO assistant_watch_occurrences_v2(
-          occurrence_key, watch_id, watch_revision, scheduled_for, phase, probe_attempts,
-          observed_at, outcome_json, usage_json, runtime_session_id, runtime_turn_id,
-          last_error, created_at, updated_at
+          occurrence_key, watch_id, watch_revision, scheduled_for, phase,
+          usage_state, usage_day, usage_timezone,
+          probe_attempts, observed_at, outcome_json, usage_json,
+          runtime_session_id, runtime_turn_id, last_error, created_at, updated_at
         )
         SELECT
-          occurrence_key, watch_id, watch_revision, scheduled_for, phase, probe_attempts,
-          observed_at, outcome_json, usage_json, ${runtimeSessionExpr}, ${runtimeTurnExpr},
-          last_error, created_at, updated_at
+          occurrence_key, watch_id, watch_revision, scheduled_for, phase,
+          ${usageStateExpr}, ${usageDayExpr}, ${usageTzExpr},
+          probe_attempts, observed_at, outcome_json, usage_json,
+          ${runtimeSessionExpr}, ${runtimeTurnExpr}, last_error, created_at, updated_at
         FROM assistant_watch_occurrences;
         DROP TABLE assistant_watch_occurrences;
         ALTER TABLE assistant_watch_occurrences_v2 RENAME TO assistant_watch_occurrences;
@@ -1364,15 +1378,50 @@ export function migrate(db: DatabaseSync): void {
           ON assistant_watch_occurrences(watch_id, watch_revision, phase);
       `);
     } else if (occTableMeta) {
+      const existingOccCols = new Set(
+        (db.prepare('PRAGMA table_info(assistant_watch_occurrences)').all() as Array<{ name: string }>)
+          .map(col => col.name),
+      );
+      if (!existingOccCols.has('usage_state')) needBackfillUsageState = true;
       addMissingColumns(db, 'assistant_watch_occurrences', {
         runtime_session_id: 'TEXT',
         runtime_turn_id: 'TEXT',
+        usage_state: "TEXT NOT NULL DEFAULT 'pending'",
+        usage_day: 'TEXT',
+        usage_timezone: 'TEXT',
       });
+    }
+    if (occTableMeta && needBackfillUsageState) {
+      // 存量回填：仅对已确认入账或无未入账运行时轮次的历史终态行标为 recorded，其余保守保留 pending 防提前释放预占。
+      db.exec(`
+        UPDATE assistant_watch_occurrences
+        SET usage_state = 'recorded'
+        WHERE (
+          EXISTS (
+            SELECT 1 FROM assistant_usage_turns u
+            WHERE u.turn_id = assistant_watch_occurrences.occurrence_key
+               OR (
+                 assistant_watch_occurrences.runtime_turn_id IS NOT NULL
+                 AND u.turn_id = assistant_watch_occurrences.runtime_turn_id
+                 AND (
+                   assistant_watch_occurrences.runtime_session_id IS NULL
+                   OR u.session_id = assistant_watch_occurrences.runtime_session_id
+                 )
+               )
+          )
+        ) OR (
+          phase IN ('usage_recorded', 'settled', 'abandoned')
+          AND runtime_turn_id IS NULL
+        )
+      `);
     }
     if (occTableMeta) {
       db.exec(`CREATE INDEX IF NOT EXISTS assistant_watch_occurrences_runtime
         ON assistant_watch_occurrences(runtime_session_id, runtime_turn_id)
         WHERE runtime_turn_id IS NOT NULL`);
+      db.exec(`CREATE INDEX IF NOT EXISTS assistant_watch_occurrences_pending_usage
+        ON assistant_watch_occurrences(usage_state, usage_day)
+        WHERE usage_state = 'pending'`);
     }
     addMissingColumns(db, 'turn_input_operations', { channel: "TEXT NOT NULL DEFAULT ''", acknowledged_at: 'TEXT' });
     // 旧 execution_runs/outbox 兼容性与 V2.1 切库已在 schema 执行前完成。

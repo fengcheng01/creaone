@@ -1342,7 +1342,7 @@ export class PersonalAssistantRepository {
     return row?.nextDueAt ?? null;
   }
 
-  /** 检查未命中、跳过或停用后推进守望状态，必要时幂等记录 skipped 运行，并同事务标记 occurrence 已结算。 */
+  /** 检查未命中、跳过或停用后推进守望状态，必要时幂等记录 skipped 运行，并同事务标记 occurrence 业务状态已结算（保留待到账用量状态）。 */
   advanceWatchAfterCheck(watchId: string, input: {
     expectedRevision: number;
     requireEnabled?: boolean;
@@ -1352,6 +1352,7 @@ export class PersonalAssistantRepository {
     newCondition?: Record<string, unknown>;
     nowDate?: Date;
     occurrenceKey?: string;
+    waiveUsage?: boolean;
     skipRun?: { occurrenceKey: string; scheduledFor: string; reason: string };
   }): AssistantWatch {
     return this.store.transaction(() => {
@@ -1403,11 +1404,26 @@ export class PersonalAssistantRepository {
       }
       const occKey = input.occurrenceKey ?? input.skipRun?.occurrenceKey;
       if (occKey) {
-        // J07：结算后立即清空大载荷 outcome_json / usage_json，保留状态与去重标识。
-        this.store.run(
-          `UPDATE assistant_watch_occurrences SET phase='settled', outcome_json=NULL, usage_json=NULL, last_error=NULL, updated_at=? WHERE occurrence_key=?`,
-          now, occKey,
-        );
+        // J07/P1-1：业务结算后清空大载荷 outcome_json / usage_json，但严格保留待到账的 usage_state 与运行时轮次绑定；
+        // 仅未执行探针即跳过/停用（skipRun 或 waiveUsage=true）时豁免 pending 用量预占。
+        const shouldWaive = input.waiveUsage === true || Boolean(input.skipRun);
+        if (shouldWaive) {
+          this.store.run(
+            `UPDATE assistant_watch_occurrences
+             SET phase='settled',
+                 usage_state=CASE WHEN usage_state='pending' THEN 'waived' ELSE usage_state END,
+                 outcome_json=NULL, usage_json=NULL, last_error=NULL, updated_at=?
+             WHERE occurrence_key=?`,
+            now, occKey,
+          );
+        } else {
+          this.store.run(
+            `UPDATE assistant_watch_occurrences
+             SET phase='settled', outcome_json=NULL, usage_json=NULL, last_error=NULL, updated_at=?
+             WHERE occurrence_key=?`,
+            now, occKey,
+          );
+        }
       }
       return this.getWatch(existing.id)!;
     });
@@ -1485,6 +1501,9 @@ export class PersonalAssistantRepository {
     watchRevision: number;
     scheduledFor: string;
     phase: 'claimed' | 'evaluated' | 'usage_recorded' | 'settled' | 'abandoned';
+    usageState: 'pending' | 'recorded' | 'waived';
+    usageDay: string | null;
+    usageTimezone: string | null;
     probeAttempts: number;
     observedAt: string | null;
     outcome: Record<string, unknown> | null;
@@ -1501,6 +1520,9 @@ export class PersonalAssistantRepository {
       watchRevision: number;
       scheduledFor: string;
       phase: 'claimed' | 'evaluated' | 'usage_recorded' | 'settled' | 'abandoned';
+      usageState: 'pending' | 'recorded' | 'waived';
+      usageDay: string | null;
+      usageTimezone: string | null;
       probeAttempts: number;
       observedAt: string | null;
       outcomeJson: string | null;
@@ -1512,7 +1534,9 @@ export class PersonalAssistantRepository {
       updatedAt: string;
     }>(
       `SELECT occurrence_key AS occurrenceKey, watch_id AS watchId, watch_revision AS watchRevision,
-              scheduled_for AS scheduledFor, phase, probe_attempts AS probeAttempts,
+              scheduled_for AS scheduledFor, phase,
+              usage_state AS usageState, usage_day AS usageDay, usage_timezone AS usageTimezone,
+              probe_attempts AS probeAttempts,
               observed_at AS observedAt, outcome_json AS outcomeJson, usage_json AS usageJson,
               runtime_session_id AS runtimeSessionId, runtime_turn_id AS runtimeTurnId,
               last_error AS lastError, created_at AS createdAt, updated_at AS updatedAt
@@ -1526,6 +1550,9 @@ export class PersonalAssistantRepository {
       watchRevision: row.watchRevision,
       scheduledFor: row.scheduledFor,
       phase: row.phase,
+      usageState: row.usageState ?? 'pending',
+      usageDay: row.usageDay ?? null,
+      usageTimezone: row.usageTimezone ?? null,
       probeAttempts: row.probeAttempts,
       observedAt: row.observedAt,
       outcome: row.outcomeJson ? safeJson<Record<string, unknown> | null>(row.outcomeJson, null) : null,
@@ -1536,6 +1563,90 @@ export class PersonalAssistantRepository {
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
     };
+  }
+
+  /** P1-1/P1-2：按运行时会话与轮次定位守望槽位（不限业务 phase、不依赖守望仍存在）。 */
+  findWatchOccurrenceByRuntimeTurn(sessionId: string, turnId: string): {
+    occurrenceKey: string;
+    usageState: 'pending' | 'recorded' | 'waived';
+    usageDay: string | null;
+    usageTimezone: string | null;
+    observedAt: string | null;
+    createdAt: string;
+  } | null {
+    const row = this.store.get<{
+      occurrenceKey: string;
+      usageState: 'pending' | 'recorded' | 'waived';
+      usageDay: string | null;
+      usageTimezone: string | null;
+      observedAt: string | null;
+      createdAt: string;
+    }>(
+      `SELECT occurrence_key AS occurrenceKey, usage_state AS usageState,
+              usage_day AS usageDay, usage_timezone AS usageTimezone,
+              observed_at AS observedAt, created_at AS createdAt
+       FROM assistant_watch_occurrences
+       WHERE runtime_turn_id=? AND (runtime_session_id IS NULL OR runtime_session_id=?)
+       ORDER BY updated_at DESC LIMIT 1`,
+      turnId, sessionId,
+    );
+    return row ?? null;
+  }
+
+  /** P1-2：查询已有用量记录的 kind（兜底流式多 revision 更新）。 */
+  findExistingUsageTurnKind(sessionId: string, turnId: string): 'chat' | 'watch' | 'proactive' | 'memory_upkeep' | null {
+    const row = this.store.get<{ kind: 'chat' | 'watch' | 'proactive' | 'memory_upkeep' }>(
+      'SELECT kind FROM assistant_usage_turns WHERE session_id=? AND turn_id=? LIMIT 1',
+      sessionId, turnId,
+    );
+    return row?.kind ?? null;
+  }
+
+  /** P1-1/P1-2：原子写入真实运行时用量并抵扣对应守望槽位的待记账预占（零窗口、不双计、不丢账）。 */
+  recordRuntimeTaskUsageAtomic(input: {
+    sessionId: string;
+    turnId: string;
+    kind: 'chat' | 'watch' | 'proactive' | 'memory_upkeep';
+    usage: {
+      inputTokens?: number;
+      outputTokens?: number;
+      calls?: number;
+      durationMs?: number;
+      costUsd?: number | null;
+    };
+    revision?: number;
+  }, nowDate = new Date()): void {
+    this.store.transaction(() => {
+      const occ = input.kind === 'watch'
+        ? this.findWatchOccurrenceByRuntimeTurn(input.sessionId, input.turnId)
+        : null;
+      const profileTz = this.getProfile().timezone;
+      const usageDayOverride = occ
+        ? (() => {
+            const tz = occ.usageTimezone || profileTz;
+            const day = occ.usageDay || localDay(new Date(occ.observedAt ?? occ.createdAt), tz);
+            return { day, timezone: tz };
+          })()
+        : undefined;
+      this.recordUsageTurn({
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        kind: input.kind,
+        usage: input.usage,
+        revision: input.revision,
+        ...(usageDayOverride ? { usageDayOverride } : {}),
+      }, nowDate);
+      if (occ) {
+        this.store.run(
+          `UPDATE assistant_watch_occurrences
+           SET usage_state='recorded',
+               phase=CASE WHEN phase IN ('settled','abandoned') THEN phase ELSE 'usage_recorded' END,
+               updated_at=?
+           WHERE occurrence_key=?`,
+          nowDate.toISOString(), occ.occurrenceKey,
+        );
+      }
+    });
   }
 
   /** K04：持久绑定守望计划时点与真实运行时会话/轮次，供预算抵扣与延迟 task_usage 识别。 */
@@ -1599,6 +1710,9 @@ export class PersonalAssistantRepository {
     watchRevision: number;
     scheduledFor: string;
     phase: 'claimed' | 'evaluated' | 'usage_recorded';
+    usageState: 'pending' | 'recorded' | 'waived';
+    usageDay: string | null;
+    usageTimezone: string | null;
     observedAt: string | null;
     outcome: Record<string, unknown> | null;
     usage: Record<string, unknown> | null;
@@ -1618,6 +1732,9 @@ export class PersonalAssistantRepository {
       watchRevision: number;
       scheduledFor: string;
       phase: 'claimed' | 'evaluated' | 'usage_recorded';
+      usageState: 'pending' | 'recorded' | 'waived';
+      usageDay: string | null;
+      usageTimezone: string | null;
       observedAt: string | null;
       outcomeJson: string | null;
       usageJson: string | null;
@@ -1632,7 +1749,9 @@ export class PersonalAssistantRepository {
       originTopicId: string | null;
     }>(
       `SELECT o.occurrence_key AS occurrenceKey, o.watch_id AS watchId, o.watch_revision AS watchRevision,
-              o.scheduled_for AS scheduledFor, o.phase, o.observed_at AS observedAt,
+              o.scheduled_for AS scheduledFor, o.phase,
+              o.usage_state AS usageState, o.usage_day AS usageDay, o.usage_timezone AS usageTimezone,
+              o.observed_at AS observedAt,
               o.outcome_json AS outcomeJson, o.usage_json AS usageJson,
               o.runtime_session_id AS runtimeSessionId, o.runtime_turn_id AS runtimeTurnId,
               o.created_at AS createdAt,
@@ -1650,6 +1769,9 @@ export class PersonalAssistantRepository {
       watchRevision: r.watchRevision,
       scheduledFor: r.scheduledFor,
       phase: r.phase,
+      usageState: r.usageState ?? 'pending',
+      usageDay: r.usageDay ?? null,
+      usageTimezone: r.usageTimezone ?? null,
       observedAt: r.observedAt,
       outcome: r.outcomeJson ? safeJson<Record<string, unknown> | null>(r.outcomeJson, null) : null,
       usage: r.usageJson ? safeJson<Record<string, unknown> | null>(r.usageJson, null) : null,
@@ -1713,8 +1835,25 @@ export class PersonalAssistantRepository {
     return { usage, usageDay, usageTimezone, observedDate, usageTrackedByRuntime };
   }
 
-  /** K08：将已过期/被修改/被删除守望的旧槽位置为 abandoned 并清空大载荷。 */
-  abandonWatchOccurrence(occurrenceKey: string, reason: string, nowDate = new Date()): void {
+  /** K08/P1-1：将已过期/被修改/被删除守望的旧槽位置为 abandoned 并清空大载荷（默认保留原 usage_state 与运行时轮次绑定）。 */
+  abandonWatchOccurrence(
+    occurrenceKey: string,
+    reason: string,
+    nowDate = new Date(),
+    usageState?: 'recorded' | 'waived',
+  ): void {
+    if (usageState) {
+      this.store.run(
+        `UPDATE assistant_watch_occurrences
+         SET phase='abandoned', usage_state=?, outcome_json=NULL, usage_json=NULL, last_error=?, updated_at=?
+         WHERE occurrence_key=? AND phase <> 'settled'`,
+        usageState,
+        reason.slice(0, 500),
+        nowDate.toISOString(),
+        occurrenceKey,
+      );
+      return;
+    }
     this.store.run(
       `UPDATE assistant_watch_occurrences
        SET phase='abandoned', outcome_json=NULL, usage_json=NULL, last_error=?, updated_at=?
@@ -1725,7 +1864,7 @@ export class PersonalAssistantRepository {
     );
   }
 
-  /** 原子领取守望计划时点（phase='claimed'）；若已领取则绝不重复覆盖。 */
+  /** 原子领取守望计划时点（phase='claimed', usage_state='pending'）；若已领取则绝不重复覆盖。 */
   claimWatchOccurrence(input: {
     occurrenceKey: string;
     watchId: string;
@@ -1734,12 +1873,15 @@ export class PersonalAssistantRepository {
   }, nowDate = new Date()): { record: NonNullable<ReturnType<PersonalAssistantRepository['getWatchOccurrence']>>; claimed: boolean } {
     return this.store.transaction(() => {
       const now = nowDate.toISOString();
+      const tz = this.getProfile().timezone;
+      const day = localDay(nowDate, tz);
       const inserted = this.store.run(
         `INSERT OR IGNORE INTO assistant_watch_occurrences(
-          occurrence_key, watch_id, watch_revision, scheduled_for, phase, probe_attempts,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, 'claimed', 1, ?, ?)`,
-        input.occurrenceKey, input.watchId, input.watchRevision, input.scheduledFor, now, now,
+          occurrence_key, watch_id, watch_revision, scheduled_for, phase,
+          usage_state, usage_day, usage_timezone,
+          probe_attempts, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 'claimed', 'pending', ?, ?, 1, ?, ?)`,
+        input.occurrenceKey, input.watchId, input.watchRevision, input.scheduledFor, day, tz, now, now,
       );
       return {
         record: this.getWatchOccurrence(input.occurrenceKey)!,
@@ -1748,7 +1890,7 @@ export class PersonalAssistantRepository {
     });
   }
 
-  /** 持久化守望探针或完整检查的观察结果（phase='evaluated'），供故障恢复与重启续结算复用。 */
+  /** 持久化守望探针或完整检查的观察结果（phase='evaluated'），并锁定统计日/时区（不改变 usage_state）。 */
   saveWatchOccurrenceEvaluated(
     occurrenceKey: string,
     input: {
@@ -1760,10 +1902,16 @@ export class PersonalAssistantRepository {
     },
     nowDate = new Date(),
   ): void {
+    const usageTz = (input.usage && typeof input.usage._usageTimezone === 'string' && input.usage._usageTimezone)
+      ? input.usage._usageTimezone : null;
+    const usageDay = (input.usage && typeof input.usage._usageDay === 'string' && input.usage._usageDay)
+      ? input.usage._usageDay : null;
     this.store.run(
       `UPDATE assistant_watch_occurrences
        SET phase=CASE WHEN phase IN ('usage_recorded','settled','abandoned') THEN phase ELSE 'evaluated' END,
            observed_at=?, outcome_json=?, usage_json=?,
+           usage_day=coalesce(?, usage_day),
+           usage_timezone=coalesce(?, usage_timezone),
            runtime_session_id=coalesce(?, runtime_session_id),
            runtime_turn_id=coalesce(?, runtime_turn_id),
            last_error=NULL, updated_at=?
@@ -1771,6 +1919,8 @@ export class PersonalAssistantRepository {
       input.observedAt,
       JSON.stringify(input.outcome),
       input.usage ? JSON.stringify(input.usage) : null,
+      usageDay,
+      usageTz,
       input.runtimeSessionId ?? null,
       input.runtimeTurnId ?? null,
       nowDate.toISOString(),
@@ -1778,19 +1928,32 @@ export class PersonalAssistantRepository {
     );
   }
 
-  /** 标记该计划时点的用量已持久化落库（phase='usage_recorded'）。 */
+  /** 标记该计划时点的用量已持久化落库（usage_state='recorded'，保留已终结的 settled/abandoned 业务态）。 */
   markWatchOccurrenceUsageRecorded(occurrenceKey: string, nowDate = new Date()): void {
     this.store.run(
       `UPDATE assistant_watch_occurrences
-       SET phase=CASE WHEN phase='settled' THEN phase ELSE 'usage_recorded' END,
+       SET usage_state='recorded',
+           phase=CASE WHEN phase IN ('settled','abandoned') THEN phase ELSE 'usage_recorded' END,
            last_error=NULL, updated_at=?
-       WHERE occurrence_key=? AND phase IN ('claimed','evaluated','usage_recorded','settled')`,
+       WHERE occurrence_key=?`,
       nowDate.toISOString(),
       occurrenceKey,
     );
   }
 
-  /** 标记该计划时点已最终结算完毕（phase='settled'），同时精简大载荷。 */
+  /** P1-1：标记未实际消耗模型/探针的守望槽位豁免用量预占（usage_state='waived'）。 */
+  markWatchOccurrenceUsageWaived(occurrenceKey: string, nowDate = new Date()): void {
+    this.store.run(
+      `UPDATE assistant_watch_occurrences
+       SET usage_state=CASE WHEN usage_state='pending' THEN 'waived' ELSE usage_state END,
+           updated_at=?
+       WHERE occurrence_key=?`,
+      nowDate.toISOString(),
+      occurrenceKey,
+    );
+  }
+
+  /** 标记该计划时点已最终结算完毕（phase='settled'），精简大载荷并严格保留待到账的 usage_state。 */
   markWatchOccurrenceSettled(occurrenceKey: string, nowDate = new Date()): void {
     this.store.run(
       `UPDATE assistant_watch_occurrences
@@ -1801,7 +1964,7 @@ export class PersonalAssistantRepository {
     );
   }
 
-  /** J07：有界清理超期或超单守望上限的已结算记录，严格保护待恢复记录与当前活跃槽位。 */
+  /** J07/P1-1/P1-2：有界清理超期或超单守望上限的已结算且用量已落定记录，严禁清理任何待记账（usage_state='pending'）记录。 */
   pruneSettledWatchOccurrences(
     nowDate = new Date(),
     options?: { retainDays?: number; maxSettledPerWatch?: number },
@@ -1820,7 +1983,7 @@ export class PersonalAssistantRepository {
       const rows = this.store.all<{ occurrenceKey: string; watchId: string; updatedAt: string }>(
         `SELECT occurrence_key AS occurrenceKey, watch_id AS watchId, updated_at AS updatedAt
          FROM assistant_watch_occurrences
-         WHERE phase IN ('settled', 'abandoned')
+         WHERE phase IN ('settled', 'abandoned') AND usage_state IN ('recorded', 'waived')
          ORDER BY watch_id ASC, updated_at DESC, occurrence_key DESC`,
       );
       let deleted = 0;
@@ -1831,7 +1994,8 @@ export class PersonalAssistantRepository {
         seenByWatch.set(row.watchId, count);
         if (row.updatedAt < cutoffIso || count > maxPerWatch) {
           const info = this.store.run(
-            `DELETE FROM assistant_watch_occurrences WHERE occurrence_key=? AND phase IN ('settled','abandoned')`,
+            `DELETE FROM assistant_watch_occurrences
+             WHERE occurrence_key=? AND phase IN ('settled','abandoned') AND usage_state IN ('recorded','waived')`,
             row.occurrenceKey,
           );
           deleted += Number(info.changes);
@@ -2053,7 +2217,8 @@ export class PersonalAssistantRepository {
         nextDueAt,
         now, id, existing.revision,
       );
-      // K08：守望配置已更新，旧版本已记账记录立即放弃并清空载荷；已评估但未记账的尝试同事务补账后放弃（失败则保留待恢复）。
+      // K08/P1-1/P1-2：守望配置已更新，旧版本已记账记录立即放弃并清空载荷；
+      // 已评估但未记账的记录区分运行时延迟轮次（保留 pending 等真实 task_usage）与普通探针（补账后放弃）。
       this.store.run(
         `UPDATE assistant_watch_occurrences
          SET phase='abandoned', outcome_json=NULL, usage_json=NULL, last_error='watch_updated', updated_at=?
@@ -2083,15 +2248,20 @@ export class PersonalAssistantRepository {
         const parsedUsage = row.usageJson ? safeJson<Record<string, unknown> | null>(row.usageJson, null) : null;
         const alreadyRecorded = this.hasRecordedWatchUsage(row.occurrenceKey, row.runtimeSessionId, row.runtimeTurnId);
         if (alreadyRecorded) {
-          this.abandonWatchOccurrence(row.occurrenceKey, 'watch_updated', nowDate);
+          this.abandonWatchOccurrence(row.occurrenceKey, 'watch_updated', nowDate, 'recorded');
           continue;
         }
         const extracted = this.extractOccurrenceUsage(
           { observedAt: row.observedAt, createdAt: row.createdAt, usage: parsedUsage, outcome: parsedOutcome },
           profileTz,
         );
-        if (extracted.usageTrackedByRuntime && extracted.usage.calls === 0) {
+        if (row.runtimeTurnId) {
+          // 真实运行时轮次已启动但 task_usage 尚未到账：清空业务载荷，保留 pending 与轮次绑定等待原子抵扣（不伪造假账）。
           this.abandonWatchOccurrence(row.occurrenceKey, 'watch_updated', nowDate);
+          continue;
+        }
+        if (extracted.usageTrackedByRuntime && extracted.usage.calls === 0) {
+          this.abandonWatchOccurrence(row.occurrenceKey, 'watch_updated', nowDate, 'waived');
           continue;
         }
         try {
@@ -2102,7 +2272,7 @@ export class PersonalAssistantRepository {
             usage: extracted.usage,
             usageDayOverride: { day: extracted.usageDay, timezone: extracted.usageTimezone },
           }, extracted.observedDate);
-          this.abandonWatchOccurrence(row.occurrenceKey, 'watch_updated', nowDate);
+          this.abandonWatchOccurrence(row.occurrenceKey, 'watch_updated', nowDate, 'recorded');
         } catch (error) {
           this.recordWatchOccurrenceError(
             row.occurrenceKey,
@@ -2119,10 +2289,11 @@ export class PersonalAssistantRepository {
     return this.store.transaction(() => {
       const existing = this.getWatch(id);
       if (!existing) throw new ApiError(40401, '守望或计划不存在');
-      // K05：删除守望前在同一事务内尽力补齐所有待入账消耗；补账失败时保留未入账 occurrence（表已无级联删除），防止退回当日额度。
+      // K05/P1-2：删除守望前检查全部 usage_state='pending' 的记录（含已 settled/abandoned 的延迟记账轮次）；
+      // 运行时延迟轮次严禁删除，普通探针尽力补账（失败保留），确保额度不退回且迟到 task_usage 不丢失。
       const pendingRows = this.store.all<{
         occurrenceKey: string;
-        phase: 'claimed' | 'evaluated';
+        phase: 'claimed' | 'evaluated' | 'usage_recorded' | 'settled' | 'abandoned';
         observedAt: string | null;
         createdAt: string;
         outcomeJson: string | null;
@@ -2134,7 +2305,7 @@ export class PersonalAssistantRepository {
                 outcome_json AS outcomeJson, usage_json AS usageJson,
                 runtime_session_id AS runtimeSessionId, runtime_turn_id AS runtimeTurnId
          FROM assistant_watch_occurrences
-         WHERE watch_id=? AND phase IN ('claimed', 'evaluated')`,
+         WHERE watch_id=? AND usage_state='pending'`,
         id,
       );
       const profileTz = this.getProfile().timezone;
@@ -2151,6 +2322,13 @@ export class PersonalAssistantRepository {
           { observedAt: row.observedAt, createdAt: row.createdAt, usage: parsedUsage, outcome: parsedOutcome },
           profileTz,
         );
+        if (row.runtimeTurnId) {
+          // 绑定了真实运行时轮次且用量未到账：严禁删除，保留 usage_state='pending' 与轮次关联等待迟到事件原子抵扣。
+          if (row.phase !== 'settled' && row.phase !== 'abandoned') {
+            this.abandonWatchOccurrence(row.occurrenceKey, 'watch_deleted', nowDate);
+          }
+          continue;
+        }
         if (extracted.usageTrackedByRuntime && row.phase === 'evaluated' && extracted.usage.calls === 0) {
           this.store.run('DELETE FROM assistant_watch_occurrences WHERE occurrence_key=?', row.occurrenceKey);
           continue;
@@ -2176,7 +2354,8 @@ export class PersonalAssistantRepository {
         // phase='claimed' 且尚未入账时保留记录，避免执行中/崩溃后删除守望退回额度；由 reconcileStaleWatchOccurrences 统一收口。
       }
       this.store.run(
-        `DELETE FROM assistant_watch_occurrences WHERE watch_id=? AND phase IN ('settled','abandoned','usage_recorded')`,
+        `DELETE FROM assistant_watch_occurrences
+         WHERE watch_id=? AND phase IN ('settled','abandoned','usage_recorded') AND usage_state IN ('recorded','waived')`,
         id,
       );
       const info = this.store.run('DELETE FROM assistant_watches WHERE id=?', id);
@@ -3578,22 +3757,26 @@ export class PersonalAssistantRepository {
       else costKnown = false;
     }
 
-    // J04/K04：将已领取或已完成探针但尚未成功入账的当日守望消耗纳入预占统计；
+    // J04/K04/P1-1：按独立的 usage_state='pending' 统计所有待记账预占（无论业务 phase 是否已 settled/abandoned）；
     // 若对应计划时点或关联的运行时轮次（sessionId+turnId / turnId）已实际落账，立即抵扣预占，绝不双计。
     const pendingOccs = this.store.all<{
       occurrenceKey: string;
       phase: string;
+      usageDay: string | null;
+      usageTimezone: string | null;
       observedAt: string | null;
       usageJson: string | null;
       runtimeSessionId: string | null;
       runtimeTurnId: string | null;
       createdAt: string;
     }>(
-      `SELECT occurrence_key AS occurrenceKey, phase, observed_at AS observedAt,
+      `SELECT occurrence_key AS occurrenceKey, phase,
+              usage_day AS usageDay, usage_timezone AS usageTimezone,
+              observed_at AS observedAt,
               usage_json AS usageJson, runtime_session_id AS runtimeSessionId,
               runtime_turn_id AS runtimeTurnId, created_at AS createdAt
        FROM assistant_watch_occurrences
-       WHERE phase IN ('claimed', 'evaluated')`,
+       WHERE usage_state = 'pending'`,
     );
     for (const occ of pendingOccs) {
       if (recordedTurnIds.has(occ.occurrenceKey)) continue;
@@ -3612,10 +3795,12 @@ export class PersonalAssistantRepository {
             _usageTimezone?: string;
           }>(occ.usageJson, {})
         : null;
-      const occTz = (u && typeof u._usageTimezone === 'string' && u._usageTimezone) ? u._usageTimezone : profile.timezone;
-      const occDay = (u && typeof u._usageDay === 'string' && u._usageDay)
-        ? u._usageDay
-        : localDay(new Date(occ.observedAt ?? occ.createdAt), occTz);
+      const occTz = occ.usageTimezone
+        || ((u && typeof u._usageTimezone === 'string' && u._usageTimezone) ? u._usageTimezone : profile.timezone);
+      const occDay = occ.usageDay
+        || ((u && typeof u._usageDay === 'string' && u._usageDay)
+          ? u._usageDay
+          : localDay(new Date(occ.observedAt ?? occ.createdAt), occTz));
       if (occDay !== day) continue;
       proactiveRuns += 1;
       if (u) {

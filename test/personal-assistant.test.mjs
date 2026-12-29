@@ -6979,3 +6979,280 @@ test('K06 & K07：预检等待中切换复验提交或删除目录必须阻断�
     assert.equal(second.cleanupWorktrees.length, 0);
   }
 });
+
+test('P1-1：完整轮次结束早于用量事件时保留预占，重启不退回、不超额启动且迟到事件原子抵扣不双计', async t => {
+  const home = makeTempDir();
+  let store = new Store(home);
+  let nowMs = Date.parse('2026-12-29T10:00:00.000Z');
+  let svc;
+  let modelStarts = 0;
+  let capturedSessionId = '';
+  let capturedTurnId = '';
+  t.after(async () => {
+    await svc?.close();
+    try { store.close(); } catch { /* 已关闭 */ }
+    removeTempDir(home);
+  });
+
+  const buildSvc = () => new PersonalAssistantService({
+    store,
+    now: () => new Date(nowMs),
+    fullTurnRunner: async (watch, ctx) => {
+      modelStarts += 1;
+      const sessionId = svc.ensureHomeTopic().sessionId;
+      const turnId = `p1-1-turn-${modelStarts}`;
+      capturedSessionId = sessionId;
+      capturedTurnId = turnId;
+      ctx.onRuntimeTurnStarted?.({ sessionId, turnId });
+      // 模拟真实适配器：业务结果先完成，但 task_usage 尚未到达。
+      return {
+        status: 'normal',
+        matched: false,
+        anomaly: false,
+        summary: `done-${watch.title}`,
+        evidence: { sessionId, turnId },
+        usageTrackedByRuntime: true,
+      };
+    },
+  });
+
+  svc = buildSvc();
+  const topic = svc.ensureHomeTopic();
+  svc.updateProfile({ proactiveEnabled: true, proactiveDailyCap: 1 });
+  const w1 = svc.createWatch({
+    kind: 'periodic', title: 'P1-1-first', prompt: 'c1', originTopicId: topic.sessionId,
+    rule: { scheduleType: 'interval', everyMinutes: 10 }, checkMode: 'full_turn',
+    notifyPolicy: 'on_anomaly', idempotencyKey: 'p1-1-w1',
+  }).watch;
+  const w2 = svc.createWatch({
+    kind: 'periodic', title: 'P1-1-second', prompt: 'c2', originTopicId: topic.sessionId,
+    rule: { scheduleType: 'interval', everyMinutes: 10 }, checkMode: 'full_turn',
+    notifyPolicy: 'on_anomaly', idempotencyKey: 'p1-1-w2',
+  }).watch;
+  store.run('UPDATE assistant_watches SET next_due_at=? WHERE id=?', new Date(nowMs - 1000).toISOString(), w1.id);
+  store.run('UPDATE assistant_watches SET next_due_at=? WHERE id=?', new Date(nowMs).toISOString(), w2.id);
+
+  await svc.tickWatches();
+  assert.equal(modelStarts, 1, '上限为 1 且首轮用量未到账时，第二项不得越限启动');
+  const occRow = store.get(
+    'SELECT phase, usage_state, outcome_json, usage_json, runtime_session_id, runtime_turn_id FROM assistant_watch_occurrences WHERE watch_id=?',
+    w1.id,
+  );
+  assert.equal(occRow.phase, 'settled');
+  assert.equal(occRow.usage_state, 'pending', '用量未到账前 usage_state 必须保持 pending');
+  assert.equal(occRow.outcome_json, null);
+  assert.equal(occRow.usage_json, null);
+  assert.equal(occRow.runtime_session_id, capturedSessionId);
+  assert.equal(occRow.runtime_turn_id, capturedTurnId);
+  assert.equal(svc.repository.getDailyUsageSummary(new Date(nowMs)).proactiveRuns, 1, '到账前汇总仍须保持 1 次预占');
+
+  // 即使推进 30 天执行历史清理，usage_state='pending' 的记录也不得被清除。
+  const futureDate = new Date(nowMs + 30 * 24 * 60 * 60_000);
+  assert.equal(svc.repository.pruneSettledWatchOccurrences(futureDate), 0, '待记账预占记录严禁被清理');
+
+  // 模拟服务重启，新到期守望仍必须被预算门禁阻断。
+  await svc.close();
+  store.close();
+  store = new Store(home);
+  svc = buildSvc();
+  assert.equal(svc.repository.getDailyUsageSummary(new Date(nowMs)).proactiveRuns, 1, '重启后预占仍须为 1');
+  store.run('UPDATE assistant_watches SET next_due_at=? WHERE id=?', new Date(nowMs).toISOString(), w2.id);
+  await svc.tickWatches();
+  assert.equal(modelStarts, 1, '重启后未到账前仍不得启动第二项');
+
+  // 迟到 task_usage 到达（含后续更高 revision 更新）：原子抵扣预占，总消耗严格为 1 且不双计。
+  const obs1 = svc.observeTaskUsage({
+    sessionId: capturedSessionId, turnId: capturedTurnId,
+    calls: 1, inputTokens: 120, outputTokens: 30, elapsedMs: 80, costUsd: 0.02, revision: 1,
+  });
+  assert.equal(obs1.recorded, true);
+  assert.equal(obs1.kind, 'watch');
+  const occAfter = store.get('SELECT usage_state FROM assistant_watch_occurrences WHERE watch_id=?', w1.id);
+  assert.equal(occAfter.usage_state, 'recorded', '迟到事件到达后必须原子置为 recorded');
+
+  const obs2 = svc.observeTaskUsage({
+    sessionId: capturedSessionId, turnId: capturedTurnId,
+    calls: 1, inputTokens: 120, outputTokens: 30, elapsedMs: 80, costUsd: 0.02, revision: 2,
+  });
+  assert.equal(obs2.recorded, true);
+  assert.equal(obs2.kind, 'watch');
+
+  const finalSummary = svc.repository.getDailyUsageSummary(new Date(nowMs));
+  assert.equal(finalSummary.proactiveRuns, 1, '抵扣与重复更新后 proactiveRuns 必须保持 1');
+  assert.equal(finalSummary.calls, 1, '不得双计 calls');
+  assert.equal(finalSummary.inputTokens, 120);
+  // 现已完成记账，推进 30 天后可被正常清理。
+  assert.equal(svc.repository.pruneSettledWatchOccurrences(futureDate), 1);
+});
+
+test('P1-2：full_turn 业务已结算或改名后删除守望，迟到用量事件不丢失、重启不退回且不双计', async t => {
+  // 子场景 A：full_turn 已结算但用量未到账 -> 删除守望 -> 重启 -> 投递迟到用量。
+  {
+    const home = makeTempDir();
+    let store = new Store(home);
+    const nowMs = Date.parse('2026-12-29T10:00:00.000Z');
+    let svc;
+    let modelStarts = 0;
+    let capturedSessionId = '';
+    let capturedTurnId = '';
+    t.after(async () => {
+      await svc?.close();
+      try { store.close(); } catch { /* 已关闭 */ }
+      removeTempDir(home);
+    });
+
+    const buildSvc = () => new PersonalAssistantService({
+      store,
+      now: () => new Date(nowMs),
+      fullTurnRunner: async (watch, ctx) => {
+        modelStarts += 1;
+        const sessionId = svc.ensureHomeTopic().sessionId;
+        const turnId = `p1-2-del-turn-${modelStarts}`;
+        capturedSessionId = sessionId;
+        capturedTurnId = turnId;
+        ctx.onRuntimeTurnStarted?.({ sessionId, turnId });
+        return {
+          status: 'normal',
+          matched: false,
+          anomaly: false,
+          summary: `done-${watch.title}`,
+          evidence: { sessionId, turnId },
+          usageTrackedByRuntime: true,
+        };
+      },
+    });
+    svc = buildSvc();
+    const topic = svc.ensureHomeTopic();
+    svc.updateProfile({ proactiveEnabled: true, proactiveDailyCap: 1 });
+    const w1 = svc.createWatch({
+      kind: 'periodic', title: 'P1-2-to-delete', prompt: 'c1', originTopicId: topic.sessionId,
+      rule: { scheduleType: 'interval', everyMinutes: 10 }, checkMode: 'full_turn',
+      notifyPolicy: 'on_anomaly', idempotencyKey: 'p1-2-del-w1',
+    }).watch;
+    const w2 = svc.createWatch({
+      kind: 'periodic', title: 'P1-2-other', prompt: 'c2', originTopicId: topic.sessionId,
+      rule: { scheduleType: 'interval', everyMinutes: 10 }, checkMode: 'full_turn',
+      notifyPolicy: 'on_anomaly', idempotencyKey: 'p1-2-del-w2',
+    }).watch;
+    store.run('UPDATE assistant_watches SET next_due_at=? WHERE id=?', new Date(nowMs - 1000).toISOString(), w1.id);
+    store.run('UPDATE assistant_watches SET next_due_at=? WHERE id=?', new Date(nowMs).toISOString(), w2.id);
+
+    await svc.tickWatches();
+    assert.equal(modelStarts, 1);
+
+    // 删除已完成但尚未收到用量的守望。
+    svc.deleteWatch(w1.id);
+    assert.equal(svc.repository.getWatch(w1.id), null);
+    assert.equal(svc.repository.getDailyUsageSummary(new Date(nowMs)).proactiveRuns, 1, '删除待记账守望不得退回当日额度');
+    const keptRow = store.get(
+      'SELECT phase, usage_state, runtime_session_id, runtime_turn_id FROM assistant_watch_occurrences WHERE watch_id=?',
+      w1.id,
+    );
+    assert.ok(keptRow, '删除守望后待记账轮次绑定记录必须保留');
+    assert.equal(keptRow.usage_state, 'pending');
+    assert.equal(keptRow.runtime_session_id, capturedSessionId);
+    assert.equal(keptRow.runtime_turn_id, capturedTurnId);
+
+    // 重启后 w2 仍不得超额执行。
+    await svc.close();
+    store.close();
+    store = new Store(home);
+    svc = buildSvc();
+    store.run('UPDATE assistant_watches SET next_due_at=? WHERE id=?', new Date(nowMs).toISOString(), w2.id);
+    await svc.tickWatches();
+    assert.equal(modelStarts, 1, '删除 w1 并重启后 w2 仍必须被预占阻断');
+
+    // 迟到用量到达：必须准确识别并落账为 watch，不得返回 recorded:false。
+    const obs = svc.observeTaskUsage({
+      sessionId: capturedSessionId, turnId: capturedTurnId,
+      calls: 1, inputTokens: 88, outputTokens: 22, elapsedMs: 60, costUsd: 0.01, revision: 1,
+    });
+    assert.equal(obs.recorded, true, '删除守望后迟到用量必须被识别并记录');
+    assert.equal(obs.kind, 'watch');
+    const usageRows = store.all('SELECT kind, turn_id FROM assistant_usage_turns WHERE turn_id=?', capturedTurnId);
+    assert.equal(usageRows.length, 1);
+    assert.equal(usageRows[0].kind, 'watch');
+    const finalSummary = svc.repository.getDailyUsageSummary(new Date(nowMs));
+    assert.equal(finalSummary.proactiveRuns, 1);
+    assert.equal(finalSummary.calls, 1);
+    assert.equal(finalSummary.inputTokens, 88);
+
+    // 记账完成后，超期清理可正常回收该条已删除守望的记录。
+    const pruned = svc.repository.pruneSettledWatchOccurrences(new Date(nowMs + 30 * 24 * 60 * 60_000));
+    assert.equal(pruned, 1);
+    assert.equal(store.get('SELECT COUNT(*) AS n FROM assistant_watch_occurrences WHERE watch_id=?', w1.id).n, 0);
+  }
+
+  // 子场景 B：full_turn 运行中改名 -> 业务 abandoned 但用量迟到 -> 不覆盖新配置、不发通知、迟到准确入账 1 次且不双计。
+  {
+    const home = makeTempDir();
+    const store = new Store(home);
+    const nowMs = Date.parse('2026-12-29T10:00:00.000Z');
+    let svc;
+    let releaseTurn = null;
+    let turnGate = null;
+    let capturedSessionId = '';
+    let capturedTurnId = '';
+    t.after(async () => {
+      releaseTurn?.();
+      await svc?.close();
+      try { store.close(); } catch { /* 已关闭 */ }
+      removeTempDir(home);
+    });
+    svc = new PersonalAssistantService({
+      store,
+      now: () => new Date(nowMs),
+      fullTurnRunner: async (_watch, ctx) => {
+        const sessionId = svc.ensureHomeTopic().sessionId;
+        const turnId = 'p1-2-rename-turn-1';
+        capturedSessionId = sessionId;
+        capturedTurnId = turnId;
+        ctx.onRuntimeTurnStarted?.({ sessionId, turnId });
+        if (turnGate) await turnGate;
+        return {
+          status: 'anomaly',
+          matched: true,
+          anomaly: true,
+          summary: 'stale-anomaly',
+          evidence: { sessionId, turnId },
+          usageTrackedByRuntime: true,
+        };
+      },
+    });
+    const topic = svc.ensureHomeTopic();
+    svc.updateProfile({ proactiveEnabled: true, proactiveDailyCap: 1 });
+    const w = svc.createWatch({
+      kind: 'watch', title: 'P1-2 原标题', prompt: 'c', originTopicId: topic.sessionId,
+      rule: { scheduleType: 'interval', everyMinutes: 10 }, checkMode: 'full_turn',
+      notifyPolicy: 'on_anomaly', idempotencyKey: 'p1-2-rename',
+    }).watch;
+    store.run('UPDATE assistant_watches SET next_due_at=? WHERE id=?', new Date(nowMs).toISOString(), w.id);
+
+    turnGate = new Promise(res => { releaseTurn = res; });
+    const tickPromise = svc.tickWatches();
+    await new Promise(r => setTimeout(r, 20));
+    svc.updateWatch(w.id, { title: 'P1-2 新标题' });
+    releaseTurn();
+    turnGate = null;
+    await tickPromise;
+
+    assert.equal(svc.repository.getWatch(w.id)?.title, 'P1-2 新标题');
+    assert.equal(store.get("SELECT COUNT(*) AS n FROM execution_outbox WHERE delivery_kind='notification'").n, 0);
+    const occMid = store.get('SELECT phase, usage_state, outcome_json, usage_json FROM assistant_watch_occurrences WHERE watch_id=?', w.id);
+    assert.equal(occMid.phase, 'abandoned');
+    assert.equal(occMid.usage_state, 'pending', '改名放弃业务结果后仍须保留 pending 等待迟到 task_usage');
+    assert.equal(occMid.outcome_json, null);
+    assert.equal(occMid.usage_json, null);
+    assert.equal(svc.repository.getDailyUsageSummary(new Date(nowMs)).proactiveRuns, 1);
+
+    const obs = svc.observeTaskUsage({
+      sessionId: capturedSessionId, turnId: capturedTurnId,
+      calls: 1, inputTokens: 50, outputTokens: 10, elapsedMs: 40, costUsd: 0.005, revision: 1,
+    });
+    assert.equal(obs.recorded, true);
+    assert.equal(obs.kind, 'watch');
+    assert.equal(svc.repository.getDailyUsageSummary(new Date(nowMs)).proactiveRuns, 1);
+    assert.equal(svc.repository.getDailyUsageSummary(new Date(nowMs)).calls, 1);
+    assert.equal(svc.repository.pruneSettledWatchOccurrences(new Date(nowMs + 30 * 24 * 60 * 60_000)), 1);
+  }
+});
