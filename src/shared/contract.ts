@@ -839,6 +839,9 @@ export type TurnLifecyclePhase =
 export type TurnErrorCategory =
   | 'auth'
   | 'quota'
+  | 'budget_exhausted'
+  | 'rate_limited'
+  | 'insufficient_balance'
   | 'network'
   | 'model'
   | 'api'
@@ -1319,7 +1322,7 @@ export const activeWorkflowStatuses = ['planning', 'awaiting_approval', 'impleme
 export type WorkflowRunStatus = typeof activeWorkflowStatuses[number] | 'completed' | 'halted' | 'failed' | 'cancelled';
 export type WorkflowHaltReason =
   'contract_conflict' | 'repeated_error' | 'max_rounds_exceeded' | 'merge_conflict' | 'user_rejected' | 'revision_limit' | 'route_blocked' |
-  'review_workspace_changed' | 'review_not_passed' | 'plan_changed' | 'model_route_changed';
+  'review_workspace_changed' | 'review_not_passed' | 'plan_changed' | 'model_route_changed' | 'budget_exhausted';
 
 export const workflowModelBindingSchema = z.strictObject({
   source: z.enum(['native', 'creaone']),
@@ -1631,7 +1634,7 @@ export interface WorkflowWorkspaceFingerprint {
 }
 export interface WorkflowWorkspaceVerification {
   status: 'consistent' | 'changed' | 'unverified';
-  scope: 'workspace' | 'changed-files' | 'none';
+  scope: 'workspace' | 'git-baseline' | 'changed-files' | 'none';
   files: number;
   bytes: number;
   reason?: string;
@@ -1724,7 +1727,8 @@ export interface WorkflowStageHandoff {
   verificationCommands: string[];
 }
 export type WorkflowFailureCategory =
-  'model_mismatch' | 'auth' | 'connection_missing' | 'protocol_incompatible' | 'route_changed' | 'other';
+  'model_mismatch' | 'auth' | 'connection_missing' | 'protocol_incompatible' | 'route_changed' |
+  'budget_exhausted' | 'rate_limited' | 'insufficient_balance' | 'other';
 export interface WorkflowStageRecord {
   lastActivityAt?: string;
   /** 所属执行尝试；取消与恢复按该标识隔离旧尝试留下的阶段。 */
@@ -1761,6 +1765,8 @@ export interface WorkflowStageRecord {
   traces?: WorkflowTraceEntry[];
   files?: WorkflowStageFileDiff[];
   changeApplied?: boolean;
+  /** 改动来源阶段终态：即使阶段失败、暂停或取消，仍记录真实已落盘或保留的工作树改动证据。 */
+  changeSource?: 'completed' | 'failed' | 'paused' | 'cancelled';
   fileFingerprints?: WorkflowFileFingerprint[];
   /** 本次派发实际接收的任务、契约、修改范围与获批验证命令。 */
   handoff?: WorkflowStageHandoff;
@@ -1908,6 +1914,10 @@ const messageInput = z.object({
   }).optional(),
   /** 回复引用的稳定消息 ID；仅允许引用同一会话内的可读消息。 */
   replyToMessageId: id.optional(),
+  /** 用户显式要求开启新逻辑任务时传入；未传入时按持久化锚点决定是否继承原任务预算。 */
+  newTask: z.boolean().optional(),
+  /** 显式续接指定逻辑任务 ID（例如从编排或暂停任务恢复）。 */
+  logicalTaskId: id.optional(),
   providerId: id.optional(), modelId: label.optional(), harnessId: id.optional(),
   modelSource: sessionModelSourceSchema.optional(),
   skillIds: z.array(id).max(64).optional(),
@@ -2808,6 +2818,177 @@ type Turn = { sessionId: string; turnId: string };
 /** 工具事件到达时已生成的文本长度。按 JS 字符串偏移切片，兼容无位置的旧事件。 */
 type ToolPosition = { textOffset?: number; reasoningOffset?: number };
 export type UsageSource = 'main' | 'subagent' | 'worker' | 'compaction' | 'external';
+export type TaskBudgetControlMode = 'enforced_pre_request' | 'advisory_stream';
+export type TaskBudgetStatus = 'ok' | 'warning' | 'paused';
+export type TaskBudgetDimension = 'requests' | 'total_input_tokens' | 'uncached_input_tokens' | 'cost_usd';
+export type UsageCompleteness = 'complete' | 'partial' | 'unknown';
+export type TaskCostStatus = 'exact' | 'partial' | 'unknown';
+
+export type CacheInvalidationReason =
+  | 'none'
+  | 'new_session'
+  | 'model_or_route_changed'
+  | 'prefix_changed'
+  | 'tool_schema_changed'
+  | 'context_compacted'
+  | 'possible_cache_expiry'
+  | 'unobservable_external_prefix'
+  | 'unknown';
+
+export type SessionContinuityAction =
+  | 'created'
+  | 'continued'
+  | 'resumed'
+  | 'restarted'
+  | 'compacted'
+  | 'fallback_handoff';
+
+export interface SessionContinuityEvent {
+  at: string;
+  logicalTaskId: string;
+  sessionId?: string;
+  role?: string;
+  harnessId: string;
+  externalSessionId?: string;
+  action: SessionContinuityAction;
+  reason: string;
+  modelSource?: 'native' | 'creaone';
+  protocol?: string;
+  connectionIdentity?: string;
+  skippedContextBlocks?: number;
+  deliveredContextBlocks?: number;
+  savedContextBytes?: number;
+}
+
+export interface TaskBudgetLimit {
+  maxGenerationRequests: number;
+  maxTotalInputTokens: number;
+  maxUncachedInputTokens: number;
+  /** 仅当模型单价可确定时启用；null/undefined 表示未设置费用上限。 */
+  maxCostUsd?: number | null;
+  /** 软预警百分比（0~1），默认 0.75。 */
+  warningRatio?: number;
+}
+
+export interface TaskBudgetBreakdownItem {
+  key: string;
+  phase: 'planning' | 'implementing' | 'fixing' | 'reviewing' | 'followup' | 'compaction' | 'failed_attempt' | 'main' | 'other';
+  attempt?: number;
+  stageId?: string;
+  harnessId?: string;
+  modelSource?: 'native' | 'creaone';
+  providerName?: string;
+  modelId?: string;
+  agentExecutions: number;
+  generationRequests: number;
+  inputTokens: number;
+  uncachedInputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  outputTokens: number;
+  cacheHitRate: number | null;
+  knownCostUsd: number | null;
+  costStatus: TaskCostStatus;
+  usageCompleteness: UsageCompleteness;
+  controlMode: TaskBudgetControlMode;
+}
+
+export interface TaskBudgetSnapshot {
+  logicalTaskId: string;
+  status: TaskBudgetStatus;
+  controlMode: TaskBudgetControlMode;
+  /** 模型单价是否全部已知且可提供硬费用保证；为 false 时仅保证请求数/Token 硬上限。 */
+  hardCostGuaranteed: boolean;
+  limits: TaskBudgetLimit;
+  used: {
+    agentExecutions: number;
+    generationRequests: number;
+    totalInputTokens: number;
+    reportedInputTokens: number;
+    uncachedInputTokens: number;
+    cacheReadTokens: number;
+    cacheCreationTokens: number;
+    cacheCoverage: UsageCacheCoverage;
+    cacheHitRate: number | null;
+    outputTokens: number;
+    knownCostUsd: number | null;
+    costStatus: TaskCostStatus;
+    usageCompleteness: UsageCompleteness;
+    /** 因上游缺失 usage 而按发送前预估保守计入预算守卫的输入 Token（非真实厂商上报）。 */
+    estimatedTokensIncluded?: number;
+    /** 崩溃重启后残留、尚未对账的在途预留请求数。 */
+    unreconciledInFlightRequests?: number;
+  };
+  remaining: {
+    generationRequests: number;
+    totalInputTokens: number;
+    uncachedInputTokens: number;
+    costUsd: number | null;
+  };
+  warningDimensions: TaskBudgetDimension[];
+  pauseDimension?: TaskBudgetDimension;
+  pauseReason?: string;
+  checkpointId?: string;
+  increaseHistory: Array<{
+    at: string;
+    addedRequests?: number;
+    addedInputTokens?: number;
+    addedUncachedInputTokens?: number;
+    addedCostUsd?: number;
+    reason?: string;
+  }>;
+  updatedAt: string;
+}
+
+export interface TaskBudgetDiagnosticsReport {
+  generatedAt: string;
+  appVersion: string;
+  logicalTaskId: string;
+  sessionId?: string;
+  runId?: string;
+  controlMode: TaskBudgetControlMode;
+  status: TaskBudgetStatus;
+  budget: TaskBudgetSnapshot;
+  breakdowns: TaskBudgetBreakdownItem[];
+  requests: Array<{
+    requestId: string;
+    at: string;
+    phase?: string;
+    stageId?: string;
+    harnessId?: string;
+    modelSource?: 'native' | 'creaone';
+    modelId?: string;
+    source: 'relay' | 'adapter' | 'provider' | 'cli';
+    inputTokens?: number;
+    uncachedInputTokens?: number;
+    cacheReadTokens?: number;
+    cacheCreationTokens?: number;
+    outputTokens?: number;
+    cacheReported: boolean;
+    outcome: 'complete' | 'cancelled' | 'error' | 'blocked';
+    retryReason?: string;
+    duplicateSuppressed?: boolean;
+  }>;
+  prefixDiagnostics: Array<{
+    requestId: string;
+    at: string;
+    protocol: string;
+    phase?: string;
+    modelId?: string;
+    connectionIdentity?: string;
+    invalidationReason?: CacheInvalidationReason;
+    protocolFallback?: string;
+    totalBytes: number;
+    stablePrefixBytes: number;
+    simulatedPrefixRatio: number | null;
+    firstDiffSegment: string | null;
+    segmentCount: number;
+    hasCacheControl: boolean;
+  }>;
+  continuityEvents?: SessionContinuityEvent[];
+  notice: string;
+}
+
 export interface UsageTotals {
   calls: number;
   inputTokens: number;
@@ -2827,6 +3008,30 @@ export interface TaskUsage extends Turn, UsageTotals {
   tokenIncrement: number;
   timeIncrementMs: number;
   revision: number;
+  /** 统一逻辑任务账本关联标识（跨阶段、续发、重试、切模型、重启累计）。 */
+  logicalTaskId?: string;
+  /** Agent 执行次数（区别于真实 API 生成请求次数）。 */
+  agentExecutions?: number;
+  /** 真实 API 生成请求次数（已去重）。 */
+  generationRequests?: number;
+  /** 缓存读取 Token（未上报时保持缺省）。 */
+  cacheReadTokens?: number;
+  /** 缓存创建 Token（未上报时保持缺省）。 */
+  cacheCreationTokens?: number;
+  /** 未命中缓存的输入 Token。 */
+  uncachedInputTokens?: number;
+  /** 按真实已上报输入加权计算的缓存命中率（0~100）；未上报时为 null。 */
+  cacheHitRate?: number | null;
+  /** 用量完整性：complete / partial / unknown。 */
+  usageCompleteness?: UsageCompleteness;
+  /** 已知费用（USD）；单价未知时为 null，绝不伪造 0。 */
+  knownCostUsd?: number | null;
+  /** 费用状态：exact / partial / unknown。 */
+  costStatus?: TaskCostStatus;
+  /** 预算状态快照（含上限、剩余、预警/暂停原因、控制模式）。 */
+  budget?: TaskBudgetSnapshot;
+  /** 按规划/实现/返工/审测/续发/失败尝试分组的明细。 */
+  breakdowns?: TaskBudgetBreakdownItem[];
 }
 export type SseTurnMetricsPayload = Turn & { stats: SessionStats };
 type SessionCompactedPayload = { sessionId: string; summaryText: string; compactedBeforeSeq: number; stats: SessionStats; auto?: boolean };

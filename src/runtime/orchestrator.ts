@@ -48,6 +48,7 @@ import { bindValidationGrantsToRoot, matchValidationGrant, validationGrantConfig
 import { isNpmProjectAction, npmProjectActionContext } from '../tools/project-actions.ts';
 import { ModelRouteChangedError } from './shared-model-router.ts';
 import type { SharedModelRouter, SharedModelLease } from './shared-model-router.ts';
+import type { TaskBudgetContext, TaskBudgetLedger } from './task-budget.ts';
 import { captureWorkspaceFingerprint } from './workflow-workspace-fingerprint.ts';
 
 export interface OrchestratorContext {
@@ -77,6 +78,8 @@ export interface OrchestratorContext {
   browserRoute?: TaskBrowserRoute;
   /** 主对话自身冻结的共享模型路由；自主协同派发同引擎 Worker 时自动沿用，避免误走原生渠道。 */
   masterModelBinding?: WorkflowModelBinding;
+  /** 逻辑任务预算上下文，供 Worker 走共享模型 Relay 时累计到同一账本。 */
+  budgetContext?: TaskBudgetContext;
 }
 
 const idSchema = z.string().min(1).max(128);
@@ -138,6 +141,11 @@ type Work = {
   autonomous?: { snapshot: AutonomousTurnSnapshot; slotHeld: boolean };
   /** 本次运行内累计的审批等待次数；终态落库时与 usage 一起持久化。 */
   approvalCount: number;
+  budgetContext?: TaskBudgetContext;
+  /** 可选：允许授权复用原可写实现 Worker 原生会话（仅同角色/同路由/同目录/同权限）。 */
+  externalSessionId?: string;
+  persistNativeSession?: boolean;
+  onExternalSessionBound?: (externalSessionId: string) => void;
 };
 
 class TaskPersistenceError extends Error {
@@ -164,6 +172,7 @@ interface Options {
   /** 后台 Worker 的审批等待上限，0 表示挂起到用户处理或运行被中止。 */
   workerApprovalTimeoutMs?: number;
   sharedModels?: SharedModelRouter;
+  budgetLedger?: TaskBudgetLedger;
   isMasterActive(context: OrchestratorContext): boolean;
   onTaskRunning?(task: AgentTaskRecord): void;
   onTaskTrace?(task: AgentTaskRecord, trace: WorkflowTraceEntry, output?: string): void;
@@ -389,9 +398,16 @@ export class OrchestratorEngine {
     /** 仅由服务器侧冻结的编排计划传入，不能从派单工具参数设置。 */
     modelConnectionId?: string;
     modelBinding?: WorkflowModelBinding;
+    externalSessionId?: string;
+    persistNativeSession?: boolean;
+    onExternalSessionBound?: (externalSessionId: string) => void;
   }) {
     this.assertMaster(ctx);
     if (ctx.collaborationMode === 'single') throw singleModeDenied();
+    const budgetLogicalId = ctx.budgetContext?.logicalTaskId;
+    if (budgetLogicalId && this.options.budgetLedger) {
+      this.options.budgetLedger.assertNotPaused(budgetLogicalId);
+    }
     const parsedDispatch = dispatchTaskSchema.parse(raw);
     let {
       workerHarness, role, taskPrompt, mode, modelId: requestedModelId, useWorktree, reasoning, fileScope, dependsOnTaskIds,
@@ -539,6 +555,10 @@ export class OrchestratorEngine {
       controller, pendingValidationCalls: new Map(), validationResults: [],
       dynamicProbes: { seen: new Set(), locked: false },
       done: Promise.withResolvers<void>(), approvalCount: 0,
+      ...(ctx.budgetContext ? { budgetContext: ctx.budgetContext } : {}),
+      ...(authorization?.externalSessionId ? { externalSessionId: authorization.externalSessionId } : {}),
+      ...(authorization?.persistNativeSession ? { persistNativeSession: true } : {}),
+      ...(authorization?.onExternalSessionBound ? { onExternalSessionBound: authorization.onExternalSessionBound } : {}),
       ...(autonomous && { autonomous: { snapshot: autonomous, slotHeld: false } }),
     };
     // 父级执行尝试的取消信号就是全部 Worker 的停止信号。断开时等待 Worker 自己的
@@ -714,10 +734,32 @@ export class OrchestratorEngine {
     let text = '', progress = '', lastProgress = 0, liveOutput = '';
     let outputOverflow = false;
     const reportedUsage: HarnessUsage = {};
+    // 走共享模型 Relay 时，以按 requestId 去重后的 Relay 汇总为权威值，绝不与 Adapter callbacks.usage 重复相加。
+    const relayUsageByRequestId = new Map<string, { inputTokens?: number; outputTokens?: number; cachedInputTokens?: number }>();
+    const authoritativeUsage = (): HarnessUsage => {
+      if (relayUsageByRequestId.size === 0) return reportedUsage;
+      let inputSum = 0;
+      let hasInput = false;
+      let outputSum = 0;
+      let hasOutput = false;
+      let cacheSum = 0;
+      let hasCache = false;
+      for (const entry of relayUsageByRequestId.values()) {
+        if (entry.inputTokens !== undefined) { inputSum += entry.inputTokens; hasInput = true; }
+        if (entry.outputTokens !== undefined) { outputSum += entry.outputTokens; hasOutput = true; }
+        if (entry.cachedInputTokens !== undefined) { cacheSum += entry.cachedInputTokens; hasCache = true; }
+      }
+      return {
+        ...(hasInput ? { inputTokens: inputSum } : {}),
+        ...(hasOutput ? { outputTokens: outputSum } : {}),
+        ...(hasCache ? { cachedInputTokens: cacheSum } : {}),
+      };
+    };
     const usageSummary = (): AgentTaskUsageSummary | undefined => {
+      const source = authoritativeUsage();
       const summary: AgentTaskUsageSummary = {};
       for (const key of ['inputTokens', 'outputTokens', 'cachedInputTokens'] as const) {
-        const value = reportedUsage[key];
+        const value = source[key];
         if (typeof value === 'number') summary[key] = value;
       }
       return Object.keys(summary).length ? summary : undefined;
@@ -789,6 +831,10 @@ export class OrchestratorEngine {
     let releaseWorkspaceLock: (() => void) | undefined;
     let adapterRun: Promise<void> | undefined;
     let unconfirmedAdapter = false;
+    let isolated: Awaited<ReturnType<GitWorktrees['createWorktree']>> | null = null;
+    let cwd = work.cwd;
+    let repo: string | null = null;
+    let before: Awaited<ReturnType<typeof captureTree>> | null = null;
     try {
       if (!work.executablePath && work.resolveExecutable) {
         const verified = await work.resolveExecutable(signal);
@@ -800,13 +846,13 @@ export class OrchestratorEngine {
       island?.upsertTask(id, workerHarness, role, work.cwd, preset);
       report('Worker 开始执行', '正在准备任务');
       if (onTrace) trace = recordTaskTrace((entry, output) => onTrace(publicAgentTask(work.task), entry, output));
-      const isolated = work.repo && await this.worktrees.createWorktree(work.repo, sessionId, id);
+      isolated = work.repo ? await this.worktrees.createWorktree(work.repo, sessionId, id) : null;
       if (isolated) {
         work.task = this.store.updateAgentTask(id, isolated);
         island?.upsertTask(id, workerHarness, role, isolated.worktreePath, preset);
       }
       signal.throwIfAborted();
-      const cwd = isolated && work.repo
+      cwd = isolated && work.repo
         ? workspacePath(isolated.worktreePath, relative(work.repo, work.cwd) || '.', true) : work.cwd;
       if (isolated) mkdirSync(cwd, { recursive: true });
       if (!isolated && mode === 'workspace_write' && work.workspaceRoot && this.options.acquireWorkspaceLock) {
@@ -821,9 +867,9 @@ export class OrchestratorEngine {
       if (isolated && work.validationGrants?.length) {
         work.validationGrants = bindValidationGrantsToRoot(work.validationGrants, cwd);
       }
-      const repo = !isolated && work.captureWorkspaceDiff && mode === 'workspace_write' && work.session.workspaceKind === 'coding'
+      repo = !isolated && work.captureWorkspaceDiff && mode === 'workspace_write' && work.session.workspaceKind === 'coding'
         ? await (this.options.detectWorkingTreeRepo ?? detectGitRepoStrictAsync)(cwd, signal) : null;
-      const before = repo ? await captureTree(repo, cwd, { fromCurrentIndex: true }) : null;
+      before = repo ? await captureTree(repo, cwd, { fromCurrentIndex: true }) : null;
       signal.throwIfAborted();
       this.options.onTaskRunning?.(publicAgentTask(work.task));
       trace?.finishInput('ok', isolated ? '已挂载隔离工作树' : '已准备工作目录');
@@ -868,7 +914,9 @@ export class OrchestratorEngine {
         });
       };
       const callbacks: HarnessTurnCallbacks = {
-        bind: () => {},
+        bind: externalSessionId => {
+          if (externalSessionId) work.onExternalSessionBound?.(externalSessionId);
+        },
         usage: snapshot => {
           for (const key of ['inputTokens', 'outputTokens', 'cachedInputTokens', 'contextTokens', 'contextWindow'] as const) {
             const value = snapshot[key];
@@ -1043,9 +1091,85 @@ export class OrchestratorEngine {
           ] : []),
         ].join('\n');
       })();
+      const workerBudgetContext: TaskBudgetContext = work.budgetContext
+        ? {
+            ...work.budgetContext,
+            sessionId,
+            turnId,
+            taskId: id,
+            harnessId: work.adapter.id,
+            modelSource: work.providerId ? (work.modelBinding?.source ?? 'creaone') : 'native',
+            providerName: work.modelBinding?.providerName,
+            modelId: modelId || undefined,
+            controlMode: work.providerId || workerHarness === NATIVE_HARNESS ? 'enforced_pre_request' : 'advisory_stream',
+          }
+        : {
+            logicalTaskId: `turn:${sessionId}:${turnId}`,
+            sessionId,
+            turnId,
+            taskId: id,
+            phase: 'main',
+            harnessId: work.adapter.id,
+            modelSource: work.providerId ? (work.modelBinding?.source ?? 'creaone') : 'native',
+            providerName: work.modelBinding?.providerName,
+            modelId: modelId || undefined,
+            controlMode: work.providerId || workerHarness === NATIVE_HARNESS ? 'enforced_pre_request' : 'advisory_stream',
+          };
+      const workerTurnKey = `${turnId}:worker:${id}`;
+      let observedNativeWorkerUsage = false;
+      const origUsageCallback = callbacks.usage;
+      if (!work.providerId && workerHarness !== NATIVE_HARNESS && this.options.budgetLedger) {
+        callbacks.usage = snapshot => {
+          const ledger = this.options.budgetLedger!;
+          const obsCtx: TaskBudgetContext = { ...workerBudgetContext, controlMode: 'advisory_stream' };
+          if (snapshot.requestUsage) {
+            observedNativeWorkerUsage = true;
+            const reqUsage = snapshot.requestUsage;
+            const res = ledger.recordObservedUsage(obsCtx, {
+              requestId: reqUsage.requestId ?? `${workerTurnKey}:req`,
+              turnKey: workerTurnKey,
+              source: 'cli',
+              inputTokens: reqUsage.inputTokens,
+              uncachedInputTokens: reqUsage.uncachedInputTokens,
+              cacheReadInputTokens: reqUsage.cacheReadInputTokens,
+              cacheCreationInputTokens: reqUsage.cacheCreationInputTokens,
+              outputTokens: reqUsage.outputTokens,
+              cacheReported: reqUsage.cacheReported,
+              cacheCreationReported: reqUsage.cacheCreationReported,
+              outcome: 'complete',
+            });
+            if (res.paused && !work.controller.signal.aborted) {
+              work.controller.abort(res.error);
+            }
+          }
+          if (snapshot.authoritative) {
+            observedNativeWorkerUsage = true;
+            const recon = ledger.reconcileTurnUsage(obsCtx, workerTurnKey, {
+              source: 'cli',
+              inputTokens: snapshot.inputTokens,
+              uncachedInputTokens: snapshot.uncachedInputTokens,
+              cacheReadInputTokens: snapshot.cachedInputTokens,
+              cacheCreationInputTokens: snapshot.cacheCreationInputTokens,
+              outputTokens: snapshot.outputTokens,
+              cacheReported: snapshot.cacheReported,
+              cacheCreationReported: snapshot.cacheCreationReported,
+              outcome: 'complete',
+            });
+            if (recon.paused && !work.controller.signal.aborted) {
+              work.controller.abort(recon.error);
+            }
+          }
+          origUsageCallback?.(snapshot);
+        };
+      }
       const request: HarnessTurnRequest = {
         sessionId, turnId, cwd, input: { content: work.task.taskPrompt }, signal, depth: 1,
         ...(work.botId ? { botId: work.botId } : {}),
+        logicalTaskId: workerBudgetContext.logicalTaskId,
+        budgetContext: workerBudgetContext,
+        budgetControlMode: workerBudgetContext.controlMode,
+        ...(work.externalSessionId ? { externalSessionId: work.externalSessionId } : {}),
+        ...(work.persistNativeSession ? { persistNativeSession: true } : {}),
         worker: { taskId: id, role, mode, worktreeRoot: isolated ? isolated.worktreePath : undefined, repoRoot: work.repo ?? undefined,
           hasWorkspace: Boolean(this.store.workspace(work.session.workspaceId).rootPath), approvalTimeoutMs: workerApprovalTimeoutMs,
           validationGrants: [...(work.validationGrants ?? [])], denials: this },
@@ -1068,17 +1192,62 @@ export class OrchestratorEngine {
       const run = async () => {
         let modelLease: SharedModelLease | undefined;
         try {
+          this.options.budgetLedger?.assertNotPaused(workerBudgetContext.logicalTaskId);
           if (work.providerId) {
             if (!this.options.sharedModels) throw new ApiError(50001, '共享模型路由尚未初始化');
+            this.options.budgetLedger?.recordAgentExecution(workerBudgetContext);
             modelLease = await this.options.sharedModels.issue(
               work.adapter.id, work.providerId, request.modelId, work.modelBinding,
+              event => {
+                // 按 requestId 去重记录 Relay 权威用量，防止流式多帧或与 Adapter 重复累计。
+                if (event.type === 'usage') {
+                  const prev = relayUsageByRequestId.get(event.requestId) ?? {};
+                  relayUsageByRequestId.set(event.requestId, {
+                    inputTokens: event.inputTokens ?? prev.inputTokens,
+                    outputTokens: event.outputTokens ?? prev.outputTokens,
+                    cachedInputTokens: event.cacheReadInputTokens ?? prev.cachedInputTokens,
+                  });
+                }
+              },
+              { budgetContext: workerBudgetContext, budgetLedger: this.options.budgetLedger },
             );
             request.modelRoute = modelLease;
+          } else {
+            this.options.budgetLedger?.recordAgentExecution(workerBudgetContext);
           }
           await work.adapter.run(request, callbacks);
         } finally {
           if (modelLease) this.options.sharedModels?.revoke(modelLease);
           delete request.modelRoute;
+          // 不可观测原生外部 Worker：执行结束仍无任何 usage 上报时，诚实记录一条 usage 未知记录。
+          if (!work.providerId && workerHarness !== NATIVE_HARNESS && this.options.budgetLedger && !observedNativeWorkerUsage) {
+            const finalUsage = authoritativeUsage();
+            if (finalUsage.inputTokens !== undefined || finalUsage.outputTokens !== undefined) {
+              this.options.budgetLedger.reconcileTurnUsage(
+                { ...workerBudgetContext, controlMode: 'advisory_stream' },
+                workerTurnKey,
+                {
+                  source: 'cli',
+                  inputTokens: finalUsage.inputTokens,
+                  outputTokens: finalUsage.outputTokens,
+                  cacheReadInputTokens: finalUsage.cachedInputTokens,
+                  cacheReported: finalUsage.cacheReported,
+                  outcome: signal.aborted ? 'cancelled' : 'complete',
+                },
+              );
+            } else {
+              this.options.budgetLedger.recordObservedUsage(
+                { ...workerBudgetContext, controlMode: 'advisory_stream' },
+                {
+                  requestId: `${workerTurnKey}:unobserved`,
+                  turnKey: workerTurnKey,
+                  source: 'cli',
+                  cacheReported: false,
+                  outcome: signal.aborted ? 'cancelled' : 'complete',
+                },
+              );
+            }
+          }
         }
       };
       const external = workerHarness !== NATIVE_HARNESS;
@@ -1087,8 +1256,9 @@ export class OrchestratorEngine {
         try {
           await run();
         } finally {
-          if (external && (reportedUsage.inputTokens !== undefined || reportedUsage.outputTokens !== undefined)) {
-            this.options.usage?.record({ sessionId, turnId }, 'worker', reportedUsage);
+          const finalUsage = authoritativeUsage();
+          if (external && (finalUsage.inputTokens !== undefined || finalUsage.outputTokens !== undefined)) {
+            this.options.usage?.record({ sessionId, turnId }, 'worker', finalUsage);
           }
         }
       };
@@ -1134,7 +1304,7 @@ export class OrchestratorEngine {
       }
       const files = isolated ? await this.worktrees.diffWorktree(isolated.worktreePath, isolated.baseTree) : repo && before
         ? await captureTree(repo, cwd, { fromCurrentIndex: true }).then(after =>
-          changedFiles(repo, before, after, '二进制文件内容未预览')) : [];
+          changedFiles(repo!, before!, after, '二进制文件内容未预览')) : [];
       signal.throwIfAborted();
       // Worker 收尾时冻结最终内容摘要并补进每条验证结果；与测试启动前的摘要不一致即视为验证已过期。
       if (work.validationResults.length) {
@@ -1169,12 +1339,25 @@ export class OrchestratorEngine {
       }
       disposeWatchdogs();
       finishTrace('error');
+      // 无论 Worker 因失败、超时、取消还是预算暂停退出，先捕获已产生的真实文件改动证据，禁止直接写死 files: [] 丢弃证据。
+      let preservedFiles: AgentTaskRecord['files'] = [];
+      try {
+        if (isolated) {
+          preservedFiles = await this.worktrees.diffWorktree(isolated.worktreePath, isolated.baseTree);
+        } else if (repo && before) {
+          const after = await captureTree(repo, cwd, { fromCurrentIndex: true });
+          preservedFiles = await changedFiles(repo, before, after, '二进制文件内容未预览');
+        }
+      } catch {
+        // 捕获改动失败不影响错误处理主路径，但绝不覆盖已成功捕获的文件列表。
+      }
       let cleanupError: unknown;
       let deferredWorktreeCleanup = false;
-      // 未确认退出的适配器可能仍在工作树内写入。先保留工作树，待其真正结束后再清理。
-      if (!unconfirmedAdapter) {
+      const keepWorktree = unconfirmedAdapter || (isolated && preservedFiles.length > 0);
+      // 未确认退出的适配器或存在真实未合并改动的工作树先保留，避免失败/暂停时丢失改动证据。
+      if (!keepWorktree) {
         try { await this.remove(work.task, work.repo); } catch (failure) { cleanupError = failure; }
-      } else if (work.task.worktreePath && adapterRun) {
+      } else if (unconfirmedAdapter && work.task.worktreePath && adapterRun) {
         deferredWorktreeCleanup = true;
         const task = work.task;
         const cleanup = () => this.remove(task, work.repo);
@@ -1192,8 +1375,8 @@ export class OrchestratorEngine {
         await this.complete(work, { status: !timedOut && signal.aborted ? 'cancelled' : 'failed',
           summary: outputOverflow ? null : text.trim() || null,
           errorMessage: cleanupError ? apiError(cleanupError).message : timedOut ? timeoutReason! : signal.aborted ? null : apiError(error).message,
-          files: [], ...(usageSummary() && { usage: usageSummary() }),
-          ...(!deferredWorktreeCleanup && !cleanupError && clearedWorktree) });
+          files: preservedFiles, ...(usageSummary() && { usage: usageSummary() }),
+          ...(!deferredWorktreeCleanup && !cleanupError && !keepWorktree && clearedWorktree) });
       } catch (failure) {
         work.persistenceError = new TaskPersistenceError(failure);
         throw work.persistenceError;

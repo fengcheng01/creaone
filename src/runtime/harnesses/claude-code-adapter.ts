@@ -14,7 +14,7 @@ import type {
   ExplicitReasoningLevel, ExternalSessionMessage, ExternalSessionSummary, UpdateHarnessConfigInput,
 } from '../../shared/contract.ts';
 import { normalizeExplicitReasoningLevels } from '../../shared/reasoning-capabilities.ts';
-import { ApiError, classifyTurnError, providerFailure } from '../../shared/errors.ts';
+import { ApiError, classifyDetailedErrorKind, classifyTurnError, providerFailure } from '../../shared/errors.ts';
 import { redactSensitiveText } from '../../shared/redaction.ts';
 import { ClaudeStreamMerger } from './claude-stream-merger.ts';
 import { isSideEffectToolName } from './turn-outcome.ts';
@@ -44,6 +44,7 @@ type RunnerOptions = {
   tools?: string[];
   ephemeral?: boolean;
   readOnly?: boolean;
+  maxTurns?: number;
   approve: (name: string, input: Record<string, unknown>, callId: string, signal?: AbortSignal, blockedPath?: string) => Promise<boolean>;
 };
 
@@ -312,15 +313,47 @@ function createClaudeExternalSessions(reader: () => Promise<ClaudeSessionReader>
     },
   };
 }
-// 引擎返回的失败按统一分类给出原因（限流、鉴权、模型不匹配、协议不兼容、上下文超限、进程/网络等），无法归类时沿用兜底文案。
+// 引擎返回的失败按统一细粒度分类给出原因（本地预算上限、转发票据上限、余额不足、限流、鉴权、模型不匹配、协议不兼容、上下文超限、进程/网络等）。
+// 严禁再将未知或非认证错误兜底误报为「请检查登录态或会话配置」。
 const resultError = (detail?: unknown, stderrTail = '') => {
-  const errorText = [
-    detail && typeof detail === 'object' ? JSON.stringify(detail) : String(detail ?? ''),
-    stderrTail,
-  ].filter(Boolean).join('\n');
-  const providerErr = providerFailure(detail ?? stderrTail,
-    'Claude Code 未成功完成请求，请检查登录态或会话配置');
-  if (providerErr.message !== 'Claude Code 未成功完成请求，请检查登录态或会话配置') {
+  const rawDetailText = (() => {
+    if (typeof detail === 'string') return detail;
+    if (detail && typeof detail === 'object') {
+      const obj = detail as Record<string, unknown>;
+      if (typeof obj.result === 'string' && obj.result.trim()) return obj.result;
+      if (Array.isArray(obj.errors) && obj.errors.length) return obj.errors.map(String).join('；');
+      return JSON.stringify(detail);
+    }
+    return '';
+  })();
+  const errorText = [rawDetailText, stderrTail].filter(Boolean).join('\n');
+  const detailed = classifyDetailedErrorKind(detail, errorText);
+  const sanitizedDetail = redactSensitiveText(rawDetailText || stderrTail).replace(/\s+/gu, ' ').trim().slice(0, 260);
+  if (detailed === 'task_budget_exhausted') {
+    return new ApiError(42901, sanitizedDetail
+      ? `本次任务已达到预算保护上限，已暂停后续请求：${sanitizedDetail}`
+      : '本次任务已达到预算保护上限，已暂停后续请求并保留当前改动与检查点');
+  }
+  if (detailed === 'ticket_request_limit') {
+    return new ApiError(42901, sanitizedDetail
+      ? `本机模型转发票据的生成请求次数已达上限（本地保护限制，非厂商登录态问题）：${sanitizedDetail}`
+      : '本机模型转发票据的生成请求次数已达上限（本地保护限制，非厂商登录态问题）');
+  }
+  if (detailed === 'ticket_count_limit') {
+    return new ApiError(42901, sanitizedDetail
+      ? `本机上下文计数请求次数已达上限（本地保护限制）：${sanitizedDetail}`
+      : '本机上下文计数请求次数已达上限（本地保护限制）');
+  }
+  if (detailed === 'insufficient_balance') {
+    return new ApiError(50001, sanitizedDetail
+      ? `模型服务账户余额或配额不足：${sanitizedDetail}`
+      : '模型服务账户余额或配额不足，请检查计费状态后重试');
+  }
+  const fallback = sanitizedDetail
+    ? `Claude Code 未成功完成请求：${sanitizedDetail}`
+    : 'Claude Code 未成功完成请求';
+  const providerErr = providerFailure(detail ?? stderrTail, fallback);
+  if (providerErr.message !== fallback) {
     const mismatchMatch = errorText.match(/The supported API model names[^"\r\n]{0,220}/iu)
       ?? errorText.match(/supported API model names[^"\r\n]{0,220}/iu);
     if (mismatchMatch && /模型与当前请求渠道不匹配/u.test(providerErr.message)) {
@@ -329,11 +362,11 @@ const resultError = (detail?: unknown, stderrTail = '') => {
     }
     return providerErr;
   }
-  const classified = classifyTurnError(undefined, errorText, 'Claude Code 未成功完成请求，请检查登录态或会话配置');
+  const classified = classifyTurnError(undefined, errorText, fallback);
   if (classified.category !== 'unknown') {
     return new ApiError(50001, classified.message);
   }
-  return providerErr;
+  return new ApiError(50001, fallback);
 };
 
 /** 收集有界 stderr 尾部（最多 8KB），绝不阻塞子进程输出或无限增长内存。 */
@@ -462,6 +495,7 @@ async function* runSdk(executable: string, options: RunnerOptions) {
       ...(options.modelRoute ? { settingSources: [] } : {}),
       mcpServers: options.mcpServers, tools: options.tools,
       ...(options.ephemeral && { persistSession: false }),
+      ...(options.maxTurns && options.maxTurns > 0 ? { maxTurns: options.maxTurns } : {}),
       canUseTool: (name, input, context) => approvalResponse(
         () => options.approve(name, input, context.toolUseID, context.signal, context.blockedPath), input),
     } });
@@ -503,6 +537,7 @@ async function* runCli(executable: string, options: RunnerOptions) {
     if (options.mcpServers && Object.keys(options.mcpServers).length) args.push('--mcp-config', settings.mcp);
     if (options.tools) args.push('--tools', options.tools.join(','));
     if (options.ephemeral) args.push('--no-session-persistence');
+    if (options.maxTurns && options.maxTurns > 0) args.push('--max-turns', String(options.maxTurns));
     const running = child = spawnCliProcess(executable, args, {
       cwd: options.cwd, ...(options.modelRoute ? { env: buildClaudeSharedModelEnvironment(options.modelRoute) } : {}),
     });
@@ -792,7 +827,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       ...(explicitEffort ? { effort: explicitEffort } : {}),
       modelRoute: request.modelRoute,
       signal: request.signal, resume: request.externalSessionId, includePartialMessages: true, mcpServers, tools,
-      ephemeral: worker, readOnly,
+      ephemeral: worker && !request.persistNativeSession, readOnly,
       messageUuid: sourceUserMessageId,
       approve: async (name, input, callId, signal, blockedPath) => {
         if (!readOnly && mcpServers?.[ORCHESTRATOR_MCP_NAME] && name.startsWith('mcp__' + ORCHESTRATOR_MCP_NAME + '__')) return true;

@@ -90,6 +90,7 @@ export class ModelStreamTelemetry {
   private readonly protocol: AgentModelProtocol;
   private readonly emit: Emit;
   private readonly source: CacheMetricsSource;
+  private readonly onUsageUpdate?: (snapshot: NormalizedUsageSnapshot, final: boolean) => void;
   private buffer = '';
   private anthropicStartUsage?: NormalizedUsageSnapshot;
   private finalUsage?: NormalizedUsageSnapshot;
@@ -97,11 +98,18 @@ export class ModelStreamTelemetry {
   private finished = false;
   private failed = false;
 
-  constructor(requestId: string, protocol: AgentModelProtocol, emit: Emit, source: CacheMetricsSource = 'relay') {
+  constructor(
+    requestId: string,
+    protocol: AgentModelProtocol,
+    emit: Emit,
+    source: CacheMetricsSource = 'relay',
+    onUsageUpdate?: (snapshot: NormalizedUsageSnapshot, final: boolean) => void,
+  ) {
     this.requestId = requestId;
     this.protocol = protocol;
     this.emit = emit;
     this.source = source;
+    this.onUsageUpdate = onUsageUpdate;
   }
 
   private output(delta: string) {
@@ -119,6 +127,7 @@ export class ModelStreamTelemetry {
       // message_start 的输入与缓存字段在 message_delta 往往不会重发，先暂存待终态合并；
       // 取消时不会把临时的 output_tokens 当成精确最终用量。
       this.anthropicStartUsage = mergeNormalizedUsage(this.anthropicStartUsage, usage.snapshot, false);
+      this.onUsageUpdate?.(this.anthropicStartUsage, false);
       return;
     }
     // 只有协议明确给出的最终值或完整非流式响应才能关闭估算并记为精确 usage。
@@ -128,6 +137,9 @@ export class ModelStreamTelemetry {
       } else {
         this.finalUsage = usage.snapshot;
       }
+      this.onUsageUpdate?.(this.finalUsage, true);
+    } else {
+      this.onUsageUpdate?.(usage.snapshot, false);
     }
   }
 

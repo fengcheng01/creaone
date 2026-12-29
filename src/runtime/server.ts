@@ -4,7 +4,8 @@ import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { extname, isAbsolute, join } from 'node:path';
-import { allowOrigin, badRequest, parseByteRange, send, serveDeliverableVideo, validToken } from './http-helpers.ts';
+import { z } from 'zod';
+import { allowOrigin, badRequest, parseByteRange, readBody, send, serveDeliverableVideo, validToken } from './http-helpers.ts';
 import { handleActivityWorkspaceRoutes } from './routes/activity-workspace-routes.ts';
 import { handleStorageRoutes, handleSystemRoutes } from './routes/app-routes.ts';
 import { handleExtensionsRoutes } from './routes/extensions-routes.ts';
@@ -60,6 +61,8 @@ import { TaskUsageTracker } from './task-usage.ts';
 import { MessageQueues } from './message-queue.ts';
 import { GuidanceTracker, TurnInputCoordinator } from './turn-input.ts';
 import { startLocalModelRelay } from './local-model-relay.ts';
+import { PromptCacheDiagnosticsStore } from './prompt-cache-diagnostics.ts';
+import { TaskBudgetLedger } from './task-budget.ts';
 import { AgentLoop } from './agent-loop.ts';
 import { AttachmentStore } from './attachments.ts';
 import { BrowserManager } from './browser-manager.ts';
@@ -212,11 +215,18 @@ export async function startRuntime({
   externalHarnesses ??= [new ClaudeCodeAdapter(), new CodexAdapter(), new PiAdapter(home), ...createBuiltinAcpHarnesses(home)];
   const store = new Store(home);
   const modelRelay = await startLocalModelRelay();
+  const promptCacheDiagnostics = new PromptCacheDiagnosticsStore();
   const models = new Models(store, host);
   let registryRef: HarnessRegistry | undefined;
+  const taskBudgetLedger = new TaskBudgetLedger({
+    persistence: store,
+    prefixStore: promptCacheDiagnostics,
+  });
   const sharedModels = new SharedModelRouter(store, host, modelRelay, models, {
     harnessVersion: id => registryRef?.cachedInfo(id)?.version,
     harnessNativeModels: id => registryRef?.cachedInfo(id)?.models?.map(model => model.id),
+    budgetLedger: taskBudgetLedger,
+    prefixDiagnostics: promptCacheDiagnostics,
   });
   models.setSharedUtilityResolver((connectionId, modelId) =>
     sharedModels.resolveUtilityTarget(connectionId, modelId));
@@ -704,10 +714,10 @@ export async function startRuntime({
       personalAssistant?.notifyTopicRuntimeChanged(data.sessionId);
     }
   };
-  const taskUsage = new TaskUsageTracker({ store, writer, publish: publishAll });
+  const taskUsage = new TaskUsageTracker({ store, writer, publish: publishAll, budgetLedger: taskBudgetLedger });
   const assistantTools = new AssistantToolController(() => personalAssistant);
   const loop = new AgentLoop(store, snapshots, models, publishTurn, mcp, browser, projectActionExecutor, gate, attachments, taskUsage,
-    (id, turnId) => queues.takeInstruction(id, turnId), writer, desktop, undefined, assistantTools);
+    (id, turnId) => queues.takeInstruction(id, turnId), writer, desktop, undefined, assistantTools, taskBudgetLedger, promptCacheDiagnostics);
   const native = new NativeAdapter(loop, store, models);
   const acpAdapter = ({ envCipher, ...config }: StoredAcpHarness) => new AcpAdapter({
     ...config, envKeys: Object.keys(envCipher).sort(),
@@ -819,7 +829,7 @@ export async function startRuntime({
   const dagTriggersInFlight = new Set<string>();
   const orchestrator: OrchestratorEngine = new OrchestratorEngine({
     store, writer, registry, checkpoints, gate, usage: taskUsage, publish: publishAll, home, island,
-    sharedModels,
+    sharedModels, budgetLedger: taskBudgetLedger,
     ...(Number(process.env.CREAONE_WORKER_TIMEOUT_MS) > 0 ? { workerTimeoutMs: Number(process.env.CREAONE_WORKER_TIMEOUT_MS) } : {}),
     ...(Number(process.env.CREAONE_WORKER_IDLE_TIMEOUT_MS) > 0 ? { workerIdleTimeoutMs: Number(process.env.CREAONE_WORKER_IDLE_TIMEOUT_MS) } : {}),
     isMasterActive: context => agent.isMasterActive(context) ||
@@ -844,7 +854,7 @@ export async function startRuntime({
   const diagnostics = new RuntimeDiagnosticsStore({ dataDir: home });
   const agent: SessionRouter = new SessionRouter({
     store, writer, native, registry, checkpoints, snapshots, gate, publish: publishTurn, orchestrator, orchestratorMcp, attachments, titles,
-    diagnostics,
+    diagnostics, budgetLedger: taskBudgetLedger, prefixDiagnostics: promptCacheDiagnostics,
     fastshGuidance: context => sessionHostTools.fastshGuidance(context),
     desktopGuidance: ({ sessionId }) => desktop.promptGuidance(sessionId),
     releaseFastshSession: sessionId => mcp.releaseFastshSession(sessionId),
@@ -863,7 +873,7 @@ export async function startRuntime({
   });
   const pipeline = new WorkflowPipelineEngine({
     store, registry, orchestrator, publish: publishAll, island, titles, attachments, sharedModels,
-    projectActionExecutor,
+    projectActionExecutor, budgetLedger: taskBudgetLedger,
     assertSessionIdle(id, ignoreQueue = false) {
       assertSessionAvailable(id);
       if (!ignoreQueue && queues.get(id).items.length) throw new ApiError(40301, '请先处理待发送指令再启动流水线');
@@ -878,7 +888,7 @@ export async function startRuntime({
     },
   });
   dag = new DagWorkflowEngine({
-    store, orchestrator, publish: publishAll, projectActionExecutor,
+    store, orchestrator, publish: publishAll, projectActionExecutor, budgetLedger: taskBudgetLedger,
     resolveModelBinding: (harnessId, node, sessionId, nativeModelIds) => sharedModels.resolveModelBinding(harnessId, {
       modelSource: node.modelSource,
       ...(node.sharedConnectionId ? { sharedConnectionId: node.sharedConnectionId } : {}),
@@ -1590,6 +1600,35 @@ export async function startRuntime({
     if (projectControl && await handleProjectControlRoutes({
       req, res, url, method, resource, id, action, nested, operation, count, projectControl,
     })) return;
+
+    if (resource === 'task-budgets' && id && count === 2 && method === 'GET') {
+      const logicalTaskId = decodeURIComponent(id);
+      const snapshot = taskBudgetLedger.snapshot(logicalTaskId);
+      if (!snapshot) throw new ApiError(40401, '未找到对应的任务预算账本');
+      send(res, snapshot);
+      return;
+    }
+
+    if (resource === 'task-budgets' && id && count === 3) {
+      const logicalTaskId = decodeURIComponent(id);
+      if (action === 'increase' && method === 'POST') {
+        const body = await readBody(req, z.strictObject({
+          addedRequests: z.number().int().min(0).max(5_000).optional(),
+          addedInputTokens: z.number().int().min(0).max(500_000_000).optional(),
+          addedUncachedInputTokens: z.number().int().min(0).max(200_000_000).optional(),
+          addedCostUsd: z.number().min(0).max(1_000).optional(),
+          reason: z.string().max(240).optional(),
+        }));
+        send(res, taskBudgetLedger.increaseBudget(logicalTaskId, body));
+        return;
+      }
+      if (action === 'diagnostics' && method === 'GET') {
+        const report = taskBudgetLedger.exportDiagnostics(logicalTaskId, version);
+        if (!report) throw new ApiError(40401, '未找到对应的任务预算诊断记录');
+        send(res, report);
+        return;
+      }
+    }
 
     if (await handleOrchestrationRoutes({
       req, res, url, method, resource, id, action, nested, operation, count,

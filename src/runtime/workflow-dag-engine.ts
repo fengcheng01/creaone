@@ -114,6 +114,7 @@ interface Options {
   }>;
   onSettled?: (sessionId: string, status: DagWorkflowRun['status']) => void;
   projectActionExecutor?: ProjectActionExecutor;
+  budgetLedger?: import('./task-budget.ts').TaskBudgetLedger;
 }
 
 /**
@@ -547,6 +548,16 @@ export class DagWorkflowEngine {
     }
     run.revision = nextRevision;
     run.updatedAt = updatedAt;
+    if (this.options.budgetLedger) {
+      const logicalTaskId = `dag:${run.id}`;
+      const isPaused = this.options.budgetLedger.isPaused(logicalTaskId);
+      const state = isPaused
+        ? 'paused'
+        : run.status === 'completed'
+          ? 'completed'
+          : 'active';
+      this.options.budgetLedger.bindSessionLogicalTask(run.sessionId, logicalTaskId, state, 'dag');
+    }
     if (notify) this.publishRun(run);
     return run;
   }
@@ -1253,15 +1264,36 @@ export class DagWorkflowEngine {
       if (frozen.modelBinding.providerName) attempt.providerName = frozen.modelBinding.providerName;
       if (frozen.modelBinding.connectionName) attempt.connectionName = frozen.modelBinding.connectionName;
       this.save(run);
-      const task = this.options.orchestrator.dispatchTask(this.context(run, controller.signal), {
+      const logicalTaskId = `dag:${run.id}`;
+      this.options.budgetLedger?.assertNotPaused(logicalTaskId);
+      const dagProviderId = frozen.modelBinding.source === 'creaone' ? frozen.modelBinding.connectionId : undefined;
+      const dagBudgetContext: import('./task-budget.ts').TaskBudgetContext = {
+        logicalTaskId,
+        kind: 'workflow_free',
+        sessionId: run.sessionId,
+        runId: run.id,
+        rootTurnId: run.turnId,
+        turnId: run.turnId,
+        stageId: node.id,
+        phase: node.access === 'read_only' ? 'reviewing' : 'implementing',
+        attempt: nodeState.attempts.length,
+        harnessId: frozen.harnessId,
+        modelSource: frozen.modelBinding.source,
+        providerName: frozen.modelBinding.providerName,
+        modelId: frozen.modelBinding.modelId || undefined,
+        controlMode: dagProviderId ? 'enforced_pre_request' : 'advisory_stream',
+      };
+      const task = this.options.orchestrator.dispatchTask({
+        ...this.context(run, controller.signal),
+        budgetContext: dagBudgetContext,
+      }, {
         workerHarness: frozen.harnessId, role: node.title, taskPrompt: prompt,
         mode: node.access === 'read_only' ? 'read_only' : 'workspace_write',
         modelId: frozen.modelBinding.modelId || undefined,
         useWorktree: node.access === 'worktree_write',
         ...(node.reasoning ? { reasoning: node.reasoning } : {}),
       }, {
-        ...(frozen.modelBinding.source === 'creaone' && frozen.modelBinding.connectionId
-          ? { modelConnectionId: frozen.modelBinding.connectionId } : {}),
+        ...(dagProviderId ? { modelConnectionId: dagProviderId } : {}),
         modelBinding: frozen.modelBinding,
       });
       attempt.taskId = task.id;

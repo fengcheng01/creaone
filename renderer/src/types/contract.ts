@@ -96,6 +96,8 @@ export type {
   LoadedSkillStatus, ToolMcpMeta, ToolMcpSource, TurnMcpCapabilityTotal, TurnSkillToolCapabilityTotal,
   MessageQueueMessageItem, SavedReview, SessionActivity, StreamEvents, TaskHistoryRecord,
   TaskNavigationTarget, TaskNotificationQuietHours, TaskNotificationSettings, TaskUsage, TurnActivityPage,
+  TaskBudgetBreakdownItem, TaskBudgetControlMode, TaskBudgetDiagnosticsReport, TaskBudgetDimension,
+  TaskBudgetLimit, TaskBudgetSnapshot, TaskBudgetStatus, TaskCostStatus, UsageCompleteness,
   TurnInputOperationKind, TurnInputReasonCode, UsageSource, WriteRecovery,
   PromptPolishConfirmedFallback, PromptPolishFallbackCandidate, PromptPolishReasonCode, PromptPolishRequest, PromptPolishResult,
   PromptPolishRoute, PromptPolishUsage, PromptPolishUsageCompleteness, UtilityUsageLogEntry, UtilityUsageStatus, UtilityUsageSummary,

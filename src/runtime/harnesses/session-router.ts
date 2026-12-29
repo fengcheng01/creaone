@@ -32,6 +32,8 @@ import type { Snapshots } from '../../storage/snapshots.ts';
 import { payloadDigest } from '../../storage/turn-input-operations.ts';
 import { assessShellCommand } from '../../tools/shell-tool.ts';
 import type { PermissionGate } from '../permission-gate.ts';
+import type { PromptCacheDiagnosticsStore } from '../prompt-cache-diagnostics.ts';
+import type { TaskBudgetContext, TaskBudgetLedger } from '../task-budget.ts';
 import { decideWorkerApproval } from '../worker-approval.ts';
 import type { AttachmentStore } from '../attachments.ts';
 import { defaultAttachmentPrompt, normalizeAttachments, pathAttachment } from '../attachment-prompt.ts';
@@ -173,6 +175,8 @@ export class SessionRouter {
   private readonly onAssistantTopicEnginePromoted?: (sessionId: string) => void;
   private readonly browserRoutes = new SessionBrowserRouteStore();
   private readonly diagnostics?: RuntimeDiagnosticsStore;
+  private readonly budgetLedger?: TaskBudgetLedger;
+  private readonly prefixDiagnostics?: PromptCacheDiagnosticsStore;
   readonly gate: PermissionGate;
 
   constructor(options: {
@@ -189,8 +193,12 @@ export class SessionRouter {
     sharedModels?: SharedModelRouter;
     externalSessionContinuity?: ExternalSessionContinuity;
     diagnostics?: RuntimeDiagnosticsStore;
+    budgetLedger?: TaskBudgetLedger;
+    prefixDiagnostics?: PromptCacheDiagnosticsStore;
   }) {
     this.diagnostics = options.diagnostics;
+    this.budgetLedger = options.budgetLedger;
+    this.prefixDiagnostics = options.prefixDiagnostics;
     this.onSettled = options.onSettled;
     this.onBackgroundStop = options.onBackgroundStop;
     this.onAssistantTopicEnginePromoted = options.onAssistantTopicEnginePromoted;
@@ -900,6 +908,34 @@ export class SessionRouter {
     const effectiveContent = input.content.trim()
       ? input.content
       : (refs.length ? defaultAttachmentPrompt : input.content);
+    // 在提交用户消息与启动任何 Agent（内置或外部）前统一解析持久化逻辑任务锚点并校验暂停态，
+    // 堵住增额恢复后重建账本、重启后绕过暂停、编排转普通对话分账等路径。
+    const resolvedTask = this.budgetLedger
+      ? this.budgetLedger.resolveSessionLogicalTask(id, turnId, {
+          content: effectiveContent,
+          newTask: input.newTask,
+          explicitLogicalTaskId: input.logicalTaskId,
+        })
+      : { logicalTaskId: `turn:${id}:${turnId}`, inherited: false, sourceKind: 'chat_standard' as const };
+    const logicalTaskId = resolvedTask.logicalTaskId;
+    this.budgetLedger?.assertNotPaused(logicalTaskId);
+    const turnBudgetContext: TaskBudgetContext = {
+      logicalTaskId,
+      kind: resolvedTask.sourceKind === 'workflow'
+        ? 'workflow'
+        : resolvedTask.sourceKind === 'dag'
+          ? 'workflow_free'
+          : 'chat_standard',
+      sessionId: id,
+      turnId,
+      phase: resolvedTask.inherited ? 'followup' : 'main',
+      harnessId: target,
+      modelSource: external ? (providerId ? 'creaone' : 'native') : 'creaone',
+      modelId: modelId || undefined,
+      controlMode: external && !providerId ? 'advisory_stream' : 'enforced_pre_request',
+    };
+    this.native.loop.usage?.bindLogicalTask({ sessionId: id, turnId }, logicalTaskId);
+    this.budgetLedger?.bindSessionLogicalTask(id, logicalTaskId, 'active', resolvedTask.sourceKind);
     const turnInput: Input<'message'> = {
       ...inputBase,
       content: effectiveContent,
@@ -1134,6 +1170,9 @@ export class SessionRouter {
       ...(rootPath ? { frozenRoot: rootPath } : {}),
       ...(replyTo ? { replyTo } : {}),
       ...(replyContext ? { replyContext } : {}),
+      logicalTaskId,
+      budgetContext: turnBudgetContext,
+      budgetControlMode: turnBudgetContext.controlMode,
       externalSessionId,
       depth: 0,
     };
@@ -1177,6 +1216,7 @@ export class SessionRouter {
       : undefined;
     const context = { sessionId: id, turnId, masterHarness: target, depth: 0, signal: controller.signal, permissionCap,
       autonomousSnapshot: autonomy.snapshot, collaborationMode: autonomy.mode, workspaceRoot: rootPath,
+      budgetContext: turnBudgetContext,
       ...(masterModelBinding ? { masterModelBinding } : {}),
       ...(effectiveBotId ? { botId: effectiveBotId } : {}),
       ...(botAllowed !== undefined ? { allowedHarnesses: botAllowed } : {}) };
@@ -1402,6 +1442,7 @@ export class SessionRouter {
               ...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
               precommitted: { session: next, userEventId: localUserEventId },
               orchestration,
+              budgetContext: turnBudgetContext,
             });
             readiness.resolve();
             return await running;
@@ -1430,6 +1471,7 @@ export class SessionRouter {
           {
             controller, onAccept, beforeTurn, afterTurn, history, orchestration,
             startedAt: executionStartedAt,
+            budgetContext: turnBudgetContext,
             ...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
           });
         readiness.resolve();
@@ -1443,7 +1485,9 @@ export class SessionRouter {
       releaseWorkspace?.();
       throw error;
     }
+    let turnFailed = false;
     const completion = task.catch(error => {
+      turnFailed = true;
       const failure = { sessionId: id, turnId, ...this.errorPayload(error) };
       this.publish('turn_error', failure, undefined, undefined, new Date().toISOString());
     }).finally(() => {
@@ -1458,6 +1502,17 @@ export class SessionRouter {
       releaseExternalTurn?.();
       releaseWorkspace?.();
       this.active.delete(id);
+      if (this.budgetLedger && !turnFailed && !controller.signal.aborted && !this.budgetLedger.isPaused(logicalTaskId)) {
+        const lastTurnEvent = this.store.get<{ type: string }>(
+          `SELECT type FROM events WHERE session_id=? AND json_extract(payload_json, '$.turnId')=?
+           AND type IN ('turn_completed','turn_error') ORDER BY seq DESC LIMIT 1`,
+          id, turnId,
+        );
+        const anchor = this.budgetLedger.getSessionAnchor(id);
+        if (lastTurnEvent?.type !== 'turn_error' && (!anchor || anchor.logicalTaskId === logicalTaskId)) {
+          this.budgetLedger.markSessionTaskCompleted(id, logicalTaskId);
+        }
+      }
       this.onSettled?.(id);
     });
     active.task = completion;
@@ -1920,6 +1975,31 @@ export class SessionRouter {
         }
       }
       const taskUsage = this.native.loop.usage;
+      const logicalTaskId = request.logicalTaskId ?? request.budgetContext?.logicalTaskId ?? `turn:${sessionId}:${scope.turnId}`;
+      taskUsage?.bindLogicalTask(scope, logicalTaskId);
+      const baseBudgetContext: TaskBudgetContext = request.budgetContext
+        ? {
+            ...request.budgetContext,
+            logicalTaskId,
+            sessionId,
+            turnId: scope.turnId,
+            harnessId: adapter.id,
+            modelSource: request.providerId ? 'creaone' : 'native',
+            modelId: request.modelId,
+            controlMode: request.providerId ? 'enforced_pre_request' : 'advisory_stream',
+          }
+        : {
+            logicalTaskId,
+            kind: 'chat_standard',
+            sessionId,
+            turnId: scope.turnId,
+            phase: 'main',
+            harnessId: adapter.id,
+            modelSource: request.providerId ? 'creaone' : 'native',
+            modelId: request.modelId,
+            controlMode: request.providerId ? 'enforced_pre_request' : 'advisory_stream',
+          };
+      this.budgetLedger?.recordAgentExecution(baseBudgetContext);
       let finalDecision: ReturnType<typeof evaluateTurnSettlement> | undefined;
       let currentAttemptId = 0;
       const run = async () => {
@@ -2001,6 +2081,7 @@ export class SessionRouter {
           try {
             if (request.providerId) {
               if (!this.sharedModels) throw new ApiError(50001, '共享模型路由尚未初始化');
+              this.budgetLedger?.assertNotPaused(logicalTaskId);
               // 用户消息落库到正式派发之间有异步准备：派发前再核对一次，期间改过地址、协议或连接版本就不发。
               options.verifyRoute?.();
               const providerWaitStartedAt = performance.now();
@@ -2009,9 +2090,60 @@ export class SessionRouter {
                   if (dropLateAttempt()) return;
                   meter.metric(event);
                   publishMetrics(event.type === 'usage' || event.type === 'finish');
+                },
+                {
+                  budgetContext: { ...baseBudgetContext, attempt, controlMode: 'enforced_pre_request' },
+                  budgetLedger: this.budgetLedger,
+                  prefixDiagnostics: this.prefixDiagnostics,
                 });
               meter.providerWait(performance.now() - providerWaitStartedAt);
               request.modelRoute = modelLease;
+            } else {
+              // 外部原生 CLI 绕过 Relay：先校验既有预算暂停态，并按 requestUsage / authoritative 分流对账（advisory_stream）。
+              this.budgetLedger?.assertNotPaused(logicalTaskId);
+              const prevUsageCb = attemptCallbacks.usage;
+              const turnKey = `${scope.turnId}:native:${attempt}`;
+              attemptCallbacks.usage = snapshot => {
+                if (this.budgetLedger) {
+                  const obsCtx: TaskBudgetContext = { ...baseBudgetContext, attempt, controlMode: 'advisory_stream' };
+                  const reqUsage = snapshot.requestUsage;
+                  if (reqUsage) {
+                    const res = this.budgetLedger.recordObservedUsage(obsCtx, {
+                      requestId: reqUsage.requestId ?? `${turnKey}:req`,
+                      turnKey,
+                      source: 'cli',
+                      inputTokens: reqUsage.inputTokens,
+                      uncachedInputTokens: reqUsage.uncachedInputTokens,
+                      cacheReadInputTokens: reqUsage.cacheReadInputTokens,
+                      cacheCreationInputTokens: reqUsage.cacheCreationInputTokens,
+                      outputTokens: reqUsage.outputTokens,
+                      cacheReported: reqUsage.cacheReported,
+                      cacheCreationReported: reqUsage.cacheCreationReported,
+                      outcome: 'complete',
+                    });
+                    if (res.paused && !active.controller.signal.aborted) {
+                      active.controller.abort(res.error);
+                    }
+                  }
+                  if (snapshot.authoritative) {
+                    const recon = this.budgetLedger.reconcileTurnUsage(obsCtx, turnKey, {
+                      source: 'cli',
+                      inputTokens: snapshot.inputTokens,
+                      uncachedInputTokens: snapshot.uncachedInputTokens,
+                      cacheReadInputTokens: snapshot.cachedInputTokens,
+                      cacheCreationInputTokens: snapshot.cacheCreationInputTokens,
+                      outputTokens: snapshot.outputTokens,
+                      cacheReported: snapshot.cacheReported,
+                      cacheCreationReported: snapshot.cacheCreationReported,
+                      outcome: 'complete',
+                    });
+                    if (recon.paused && !active.controller.signal.aborted) {
+                      active.controller.abort(recon.error);
+                    }
+                  }
+                }
+                prevUsageCb?.(snapshot);
+              };
             }
             // 外部引擎收到引用上下文模板；本地事件与 UI 永远只保存纯净用户正文 + 结构化 replyTo。
             const adapterRequest = request.replyContext

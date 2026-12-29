@@ -1,8 +1,18 @@
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { open, readdir, readlink } from 'node:fs/promises';
-import { join } from 'node:path';
+import { lstat, open, readdir, readlink, realpath } from 'node:fs/promises';
+import { basename, join, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import { fileInfo } from '../platform/paths.ts';
 import type { WorkflowWorkspaceFingerprint } from '../shared/contract.ts';
+
+const execFileAsync = promisify(execFile);
+
+const gitKeyConfigBasenames = new Set([
+  'pom.xml', 'build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts',
+  'package.json', 'package-lock.json', 'pnpm-lock.yaml', 'tsconfig.json',
+  'Cargo.toml', 'go.mod', 'pyproject.toml', 'requirements.txt',
+]);
 
 const fingerprintChunkSize = 1024 * 1024;
 const workspaceFingerprintIgnored = new Set([
@@ -44,9 +54,245 @@ export async function digestRegularFile(target: string, expectedSize?: number) {
   }
 }
 
+function isWithinRoot(root: string, target: string) {
+  return target === root || target.startsWith(root + '/') || target.startsWith(root + '\\');
+}
+
 export type WorkspaceFingerprintCapture =
   | { fingerprint: WorkflowWorkspaceFingerprint; reason?: string }
   | { fingerprint?: undefined; reason: string };
+
+/**
+ * 基于 Git 可信基线捕获可验证快照（诚实边界：仅覆盖 Git 追踪文件、隐藏标记文件、暂存区、全层级关键配置与显式依赖改动，
+ * 不等同全盘未追踪生成目录字节扫描）：
+ * - 通过 `git ls-files -v -z` 强制检测 `--assume-unchanged`（小写标志）与 `--skip-worktree`（`S` 标志）并强制计算真实磁盘 SHA-256；
+ * - 通过 `git write-tree` 纳入暂存区（index）树摘要；
+ * - 对全部已追踪文件做路径防逃逸与 `lstat` 元数据校验（size/mtimeNs/ctimeNs/mode），
+ *   对全层级子模块关键构建配置文件及 `extraRequiredFiles`（即使命中 `.gitignore`）强制计算真实 SHA-256；
+ * - 校验 `realpath` 防符号链接逃逸，读前读后双 `stat` 保障快照稳定性。
+ */
+export async function captureGitWorkspaceFingerprint(
+  rootPath: string | null,
+  options: { extraRequiredFiles?: string[] } = {},
+): Promise<WorkspaceFingerprintCapture> {
+  if (!rootPath) return { reason: '未配置工作区目录' };
+  const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' };
+  let repoRoot = '';
+  try {
+    const { stdout } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], {
+      cwd: rootPath, env: gitEnv, timeout: 10_000, maxBuffer: 2 * 1024 * 1024,
+    });
+    repoRoot = stdout.trim();
+  } catch {
+    return { reason: '当前目录不是可用的 Git 工作区' };
+  }
+  if (!repoRoot) return { reason: '无法定位 Git 仓库根目录' };
+
+  const resolvedRoot = resolve(repoRoot);
+  let realRoot: string;
+  try {
+    realRoot = await realpath(resolvedRoot);
+  } catch {
+    return { reason: '无法解析 Git 仓库根目录真实路径' };
+  }
+
+  let head = 'UNBORN';
+  try {
+    const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
+      cwd: rootPath, env: gitEnv, timeout: 10_000, maxBuffer: 1024 * 1024,
+    });
+    head = stdout.trim() || 'UNBORN';
+  } catch {
+    head = 'UNBORN';
+  }
+
+  // 纳入暂存区（index）树对象，确保仅改动暂存区也会被立即检出。
+  let indexTree = 'INDEX_UNAVAILABLE';
+  try {
+    const { stdout } = await execFileAsync('git', ['write-tree'], {
+      cwd: rootPath, env: gitEnv, timeout: 15_000, maxBuffer: 1024 * 1024,
+    });
+    indexTree = stdout.trim() || 'INDEX_EMPTY';
+  } catch {
+    indexTree = 'INDEX_UNAVAILABLE';
+  }
+
+  let statusRaw = '';
+  try {
+    const { stdout } = await execFileAsync(
+      'git',
+      ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--', '.'],
+      { cwd: rootPath, env: gitEnv, timeout: 20_000, maxBuffer: 16 * 1024 * 1024 },
+    );
+    statusRaw = stdout;
+  } catch {
+    return { reason: '读取 Git 工作区状态失败' };
+  }
+
+  // 使用 `git ls-files -v -z` 识别所有 assume-unchanged（小写标志）与 skip-worktree（S 标志）的已追踪文件。
+  let lsFilesRaw = '';
+  try {
+    const { stdout } = await execFileAsync(
+      'git',
+      ['ls-files', '-v', '-z', '--', '.'],
+      { cwd: rootPath, env: gitEnv, timeout: 20_000, maxBuffer: 32 * 1024 * 1024 },
+    );
+    lsFilesRaw = stdout;
+  } catch {
+    return { reason: '读取 Git 追踪文件清单失败' };
+  }
+
+  const summary = createHash('sha256');
+  summary.update(`git-baseline-v2\0${head}\0${indexTree}\n`);
+
+  const forceHashFiles = new Map<string, string>();
+  const trackedMetaFiles = new Map<string, string>();
+
+  const statusTokens = statusRaw.split('\0').filter(Boolean);
+  for (let i = 0; i < statusTokens.length; i++) {
+    const entry = statusTokens[i];
+    if (entry.length < 4) continue;
+    const code = entry.slice(0, 2);
+    const relPath = entry.slice(3);
+    forceHashFiles.set(relPath, `status:${code}`);
+    if (code.includes('R') || code.includes('C')) {
+      const prevPath = statusTokens[++i];
+      if (prevPath) forceHashFiles.set(prevPath, `status:${code}:from`);
+    }
+  }
+
+  const lsTokens = lsFilesRaw.split('\0').filter(Boolean);
+  for (const entry of lsTokens) {
+    if (entry.length < 3 || entry[1] !== ' ') continue;
+    const flag = entry[0];
+    const relPath = entry.slice(2);
+    const isAssumeUnchanged = flag >= 'a' && flag <= 'z';
+    const isSkipWorktree = flag === 'S';
+    const isKeyConfig = gitKeyConfigBasenames.has(basename(relPath));
+    if (isAssumeUnchanged || isSkipWorktree) {
+      // 对被隐藏变更标志覆盖的文件强制读取磁盘真实内容算 SHA-256，堵死绕过。
+      forceHashFiles.set(relPath, `hidden-flag:${flag}`);
+    } else if (isKeyConfig) {
+      if (!forceHashFiles.has(relPath)) forceHashFiles.set(relPath, `cfg:${flag}`);
+    } else if (!forceHashFiles.has(relPath)) {
+      trackedMetaFiles.set(relPath, flag);
+    }
+  }
+
+  for (const rawExtra of options.extraRequiredFiles ?? []) {
+    const cleaned = rawExtra.trim().replaceAll('\\', '/').replace(/^\.\/+/u, '');
+    if (!cleaned) continue;
+    if (!forceHashFiles.has(cleaned)) {
+      forceHashFiles.set(cleaned, 'explicit');
+    }
+    trackedMetaFiles.delete(cleaned);
+  }
+
+  const sortedForcePaths = [...forceHashFiles.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  if (sortedForcePaths.length > workspaceFingerprintLimits.files) {
+    return { reason: `Git 变更、隐藏标志与关键配置超过 ${workspaceFingerprintLimits.files} 个文件的核验上限` };
+  }
+
+  let files = 0;
+  let bytes = 0;
+
+  for (const relPath of sortedForcePaths) {
+    const code = forceHashFiles.get(relPath)!;
+    const target = resolve(resolvedRoot, relPath);
+    if (!isWithinRoot(resolvedRoot, target)) {
+      return { reason: '检测到越界工作区路径，无法安全核验' };
+    }
+    let st;
+    try {
+      st = await lstat(target, { bigint: true });
+    } catch {
+      summary.update(`missing\0${code}\0${relPath}\n`);
+      files += 1;
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      let link = '';
+      let linkTarget = '';
+      try {
+        link = await readlink(target);
+        linkTarget = await realpath(target);
+      } catch {
+        return { reason: `存在无法解析或目标失效的符号链接：${relPath}` };
+      }
+      if (!isWithinRoot(realRoot, linkTarget)) {
+        return { reason: `检测到指向仓库外部的符号链接：${relPath}` };
+      }
+      summary.update(`link\0${code}\0${relPath}\0${link}\0${linkTarget}\n`);
+      files += 1;
+      continue;
+    }
+    if (!st.isFile()) {
+      return { reason: `Git 核验路径包含无法核验的特殊文件：${relPath}` };
+    }
+    let targetReal: string;
+    try {
+      targetReal = await realpath(target);
+    } catch {
+      return { reason: `无法解析工作区文件真实路径：${relPath}` };
+    }
+    if (!isWithinRoot(realRoot, targetReal)) {
+      return { reason: `检测到逃逸出仓库根目录的文件路径：${relPath}` };
+    }
+    const sizeNum = Number(st.size);
+    bytes += sizeNum;
+    files += 1;
+    if (bytes > workspaceFingerprintLimits.bytes) {
+      return { reason: `Git 变更与强制核验文件体积超过 ${Math.floor(workspaceFingerprintLimits.bytes / 1024 / 1024)} MiB 上限` };
+    }
+    const digest = await digestRegularFile(target, sizeNum);
+    if (!digest) return { reason: `存在无法读取或读取期间发生变化的工作区文件：${relPath}` };
+    summary.update(`file\0${code}\0${relPath}\0${(digest.mode & 0o7777).toString(8)}\0${digest.size}\0${digest.sha256}\n`);
+  }
+
+  // 对其余全部已追踪文件核验 lstat 元数据与符号链接边界（无需全盘读字节即可及时检出 assume-unchanged/外部修改/替换）。
+  const sortedMetaPaths = [...trackedMetaFiles.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  for (const relPath of sortedMetaPaths) {
+    const flag = trackedMetaFiles.get(relPath)!;
+    const target = resolve(resolvedRoot, relPath);
+    if (!isWithinRoot(resolvedRoot, target)) {
+      return { reason: '检测到越界已追踪路径，无法安全核验' };
+    }
+    let st;
+    try {
+      st = await lstat(target, { bigint: true });
+    } catch {
+      summary.update(`meta-missing\0${flag}\0${relPath}\n`);
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      let link = '';
+      let linkTarget = '';
+      try {
+        link = await readlink(target);
+        linkTarget = await realpath(target);
+      } catch {
+        return { reason: `存在无法解析的已追踪符号链接：${relPath}` };
+      }
+      if (!isWithinRoot(realRoot, linkTarget)) {
+        return { reason: `检测到指向仓库外部的已追踪符号链接：${relPath}` };
+      }
+      summary.update(`meta-link\0${flag}\0${relPath}\0${link}\0${linkTarget}\n`);
+      continue;
+    }
+    if (!st.isFile()) {
+      return { reason: `已追踪路径包含无法核验的特殊文件：${relPath}` };
+    }
+    summary.update(`meta\0${flag}\0${relPath}\0${st.mode}\0${st.size}\0${st.mtimeNs}\0${st.ctimeNs}\n`);
+  }
+
+  return {
+    fingerprint: {
+      digest: summary.digest('hex'),
+      files,
+      bytes,
+    },
+  };
+}
 
 /**
  * 汇总工作区源文件的路径、类型与内容摘要，用于判断验证和审测所对应的文件是否仍一致。
@@ -107,11 +353,6 @@ export async function captureWorkspaceFingerprint(rootPath: string | null): Prom
     return undefined;
   };
   const failure = await walk(rootPath, '');
-  return failure ? { reason: failure } : {
-    fingerprint: {
-      digest: summary.digest('hex'),
-      files,
-      bytes,
-    }
-  };
+  if (failure) return { reason: failure };
+  return { fingerprint: { digest: summary.digest('hex'), files, bytes } };
 }

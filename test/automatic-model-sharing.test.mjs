@@ -124,7 +124,7 @@ test('模型服务供应商会自动提供给 Claude Code，不需要另建协�
   assert.notEqual(afterAddressChange.revision, beforeRotation.revision);
 });
 
-test('Claude Code 在消息序列中发送的 system 块会保留为 Chat Completions system 消息', () => {
+test('Claude Code 在消息序列中发送的动态 system 块保留在原顺序位置以保护首部前缀稳定', () => {
   const translated = anthropicToChatCompletionRequest({
     model: 'mimo-v2.6-pro',
     max_tokens: 64,
@@ -135,8 +135,9 @@ test('Claude Code 在消息序列中发送的 system 块会保留为 Chat Comple
     ],
   }, 'mimo-v2.6-pro');
   assert.deepEqual(translated.messages, [
-    { role: 'system', content: '基础系统提示\n\n动态工作区约定' },
+    { role: 'system', content: '基础系统提示' },
     { role: 'user', content: '继续任务' },
+    { role: 'system', content: '动态工作区约定' },
   ]);
 });
 

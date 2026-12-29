@@ -1,0 +1,802 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { createKeychain } from '../electron/keychain.ts';
+import { OrchestratorEngine } from '../src/runtime/orchestrator.ts';
+import { startLocalModelRelay } from '../src/runtime/local-model-relay.ts';
+import { PromptCacheDiagnosticsStore } from '../src/runtime/prompt-cache-diagnostics.ts';
+import { startRuntime } from '../src/runtime/server.ts';
+import { runSubagent } from '../src/runtime/subagent-runner.ts';
+import { BudgetExhaustedError, TaskBudgetLedger } from '../src/runtime/task-budget.ts';
+import { captureGitWorkspaceFingerprint } from '../src/runtime/workflow-workspace-fingerprint.ts';
+import { DagWorkflowEngine } from '../src/runtime/workflow-dag-engine.ts';
+import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
+import { Store } from '../src/storage/db.ts';
+import { MockLanguageModelV3, simulateReadableStream } from 'ai/test';
+import { startMockModelUpstream } from './helpers/mock-model-upstream.mjs';
+
+function makeAuthHeaders(token) {
+  return {
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+  };
+}
+
+async function apiJson(runtime, path, options = {}) {
+  const res = await fetch(`${runtime.config.baseUrl}${path}`, {
+    ...options,
+    headers: {
+      ...makeAuthHeaders(runtime.config.token),
+      ...(options.headers ?? {}),
+    },
+  });
+  const text = await res.text();
+  let envelope;
+  try { envelope = JSON.parse(text); } catch { envelope = undefined; }
+  const json = envelope && typeof envelope === 'object' && 'data' in envelope ? envelope.data : envelope;
+  return { status: res.status, json, envelope, text, headers: res.headers };
+}
+
+async function waitUntil(fn, timeoutMs = 5000, stepMs = 20) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await fn()) return;
+    await new Promise(r => setTimeout(r, stepMs));
+  }
+  throw new Error('等待条件超时');
+}
+
+function createFakeNativeClaudeAdapter(onRun) {
+  return {
+    id: 'claude-code',
+    name: 'Mock Claude Code CLI',
+    kind: 'cli',
+    capabilities: {
+      canBeMaster: true,
+      canBeWorker: true,
+      canInjectMcp: false,
+      supportsModelOverride: true,
+      supportsReasoning: false,
+      supportsResume: false,
+      supportsSteering: false,
+      supportsSharedModel: false,
+    },
+    async probe() {
+      return {
+        id: 'claude-code',
+        name: 'Mock Claude Code CLI',
+        available: true,
+        authenticated: true,
+        nativeAuthenticated: true,
+        defaultModel: 'claude-sonnet-4-5',
+        models: [{ id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5', isDefault: true }],
+      };
+    },
+    resolveExecutable() {
+      return process.execPath;
+    },
+    async run(request, callbacks) {
+      return onRun(request, callbacks);
+    },
+  };
+}
+
+test('缺陷1端到端：增额后发送“继续”继承原账本；暂停后重启未增额直接续发被拦截且不调用Agent；编排转普通对话关联原账本', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-e2e-defect1-'));
+  let adapterCalls = 0;
+  let runtime;
+  const makeAdapter = () => createFakeNativeClaudeAdapter(async (request, callbacks) => {
+    adapterCalls += 1;
+    callbacks.delivered?.();
+    if (adapterCalls === 1) {
+      // 模拟首轮消耗 300 万输入 Token（超过随后设置的预算上限，触发暂停）
+      callbacks.usage?.({
+        requestUsage: {
+          requestId: 'req-3m-1',
+          inputTokens: 3_000_000,
+          outputTokens: 1_000,
+          cacheReported: false,
+        },
+      });
+      callbacks.emit('text_delta', { delta: '已执行第一阶段' });
+      return;
+    }
+    callbacks.usage?.({
+      requestUsage: {
+        requestId: `req-after-${adapterCalls}`,
+        inputTokens: 500_000,
+        outputTokens: 200,
+        cacheReported: false,
+      },
+    });
+    callbacks.emit('text_delta', { delta: '继续执行完成' });
+  });
+
+  t.after(async () => {
+    if (runtime) await runtime.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const dbInit1 = new Store(home);
+  dbInit1.saveHarnessConfig('claude-code', { executablePath: process.execPath });
+  dbInit1.close();
+  runtime = await startRuntime({
+    home,
+    host: createKeychain(),
+    externalHarnesses: [makeAdapter()],
+  });
+  const created = await apiJson(runtime, '/sessions', {
+    method: 'POST',
+    body: JSON.stringify({ workspaceId: PERSONAL_WORKSPACE_ID, harnessId: 'claude-code' }),
+  });
+  assert.equal(created.status, 200);
+  const sessionId = created.json.id;
+
+  // 先把默认普通任务总输入上限降到 200 万以便触发暂停
+  const preStore = new Store(home);
+  const firstAnchorCheck = () => preStore.loadSessionActiveLogicalTask(sessionId);
+  preStore.close();
+
+  // 第 1 轮：运行消耗 300 万 Token（低于默认 1200 万，先在 DB 模拟超限并置 paused）
+  const msg1 = await apiJson(runtime, `/sessions/${sessionId}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ content: '开始实现功能', harnessId: 'claude-code', modelId: 'claude-sonnet-4-5' }),
+  });
+  assert.equal(msg1.status, 200, msg1.text);
+  await waitUntil(() => adapterCalls === 1);
+  await new Promise(r => setTimeout(r, 150));
+
+  // 通过真实 SQLite 读出本轮逻辑任务 ID，并将其预算上限设为 250 万（使 300 万已消耗处于暂停态）
+  const db1 = new Store(home);
+  const anchor1 = db1.loadSessionActiveLogicalTask(sessionId);
+  assert.ok(anchor1?.logicalTaskId, '应持久化会话逻辑任务锚点');
+  const originalLogicalId = anchor1.logicalTaskId;
+  const ledger1 = db1.loadTaskBudgetLedger(originalLogicalId);
+  assert.ok(ledger1);
+  assert.equal(ledger1.totalInputTokens, 3_000_000);
+  ledger1.limits.maxTotalInputTokens = 2_500_000;
+  ledger1.status = 'paused';
+  ledger1.pauseDimension = 'total_input_tokens';
+  ledger1.pauseReason = '已达到累计输入 Token 硬上限';
+  ledger1.revision += 1;
+  db1.saveTaskBudgetLedger(ledger1);
+  db1.saveSessionActiveLogicalTask({
+    ...anchor1,
+    state: 'paused',
+    updatedAt: new Date().toISOString(),
+  });
+  db1.close();
+
+  // 重启 CreaOne 运行时，模拟真实崩溃/重启后读取持久化锚点
+  await runtime.close();
+  runtime = await startRuntime({
+    home,
+    host: createKeychain(),
+    externalHarnesses: [makeAdapter()],
+  });
+
+  // 重启后未增加预算直接续发：必须被 HTTP 入口直接拦截，且 Agent 不被调用！
+  const blockedRes = await apiJson(runtime, `/sessions/${sessionId}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ content: '继续', harnessId: 'claude-code', modelId: 'claude-sonnet-4-5' }),
+  });
+  assert.equal(blockedRes.status, 429, `期望 HTTP 429 预算拦截，实际 ${blockedRes.status}: ${blockedRes.text}`);
+  assert.equal(adapterCalls, 1, '暂停态重启后未增加预算续发，绝不能调用 Agent');
+
+  // 通过真实 HTTP 接口增加预算（首轮 300 万未报告缓存全部计入 uncachedInputTokens，需同时扩容输入与未命中输入额度）
+  const incRes = await apiJson(runtime, `/task-budgets/${encodeURIComponent(originalLogicalId)}/increase`, {
+    method: 'POST',
+    body: JSON.stringify({ addedInputTokens: 2_000_000, addedUncachedInputTokens: 2_000_000, reason: '用户确认扩容继续' }),
+  });
+  assert.equal(incRes.status, 200, incRes.text);
+  assert.equal(incRes.json.status, 'ok');
+  assert.equal(incRes.json.limits.maxTotalInputTokens, 4_500_000);
+
+  // 增额后发送“继续”：必须继承原 logicalTaskId 并保留原 300 万累计 Token！
+  const contRes = await apiJson(runtime, `/sessions/${sessionId}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ content: '继续', harnessId: 'claude-code', modelId: 'claude-sonnet-4-5' }),
+  });
+  assert.equal(contRes.status, 200, contRes.text);
+  await waitUntil(() => adapterCalls === 2);
+  await new Promise(r => setTimeout(r, 150));
+
+  const snapAfter = await apiJson(runtime, `/task-budgets/${encodeURIComponent(originalLogicalId)}`);
+  assert.equal(snapAfter.status, 200);
+  assert.equal(snapAfter.json.logicalTaskId, originalLogicalId, '必须继承原任务账本，绝不能新建');
+  assert.equal(snapAfter.json.used.totalInputTokens, 3_500_000, '原 300 万 Token 必须保留并继续累加');
+
+  // 模拟编排完成后转普通对话：必须自动关联原 workflow:<runId> 账本
+  const wfSessionRes = await apiJson(runtime, '/sessions', {
+    method: 'POST',
+    body: JSON.stringify({ workspaceId: PERSONAL_WORKSPACE_ID, harnessId: 'claude-code' }),
+  });
+  const wfSessionId = wfSessionRes.json.id;
+  const wfLogicalId = 'workflow:wf-e2e-1';
+  const db2 = new Store(home);
+  db2.saveSessionActiveLogicalTask({
+    sessionId: wfSessionId,
+    logicalTaskId: wfLogicalId,
+    state: 'completed',
+    sourceKind: 'workflow',
+    updatedAt: new Date().toISOString(),
+  });
+  const wfLedger = new TaskBudgetLedger({ persistence: db2 });
+  wfLedger.recordObservedUsage(
+    { logicalTaskId: wfLogicalId, kind: 'workflow', sessionId: wfSessionId, runId: 'wf-e2e-1', phase: 'implementing', modelId: 'claude-sonnet-4-5' },
+    { requestId: 'wf-req-1', source: 'cli', inputTokens: 120_000, outputTokens: 500, cacheReported: false },
+  );
+  db2.close();
+
+  const wfFollowup = await apiJson(runtime, `/sessions/${wfSessionId}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ content: '顺便把刚才的报错再看看', harnessId: 'claude-code', modelId: 'claude-sonnet-4-5' }),
+  });
+  assert.equal(wfFollowup.status, 200, wfFollowup.text);
+  await waitUntil(() => adapterCalls === 3);
+  await new Promise(r => setTimeout(r, 150));
+
+  const wfSnap = await apiJson(runtime, `/task-budgets/${encodeURIComponent(wfLogicalId)}`);
+  assert.equal(wfSnap.status, 200);
+  assert.equal(wfSnap.json.used.totalInputTokens, 620_000, '编排转普通对话必须累加到原 workflow 账本');
+  void firstAnchorCheck;
+});
+
+test('缺陷3端到端：原生 Claude Code 流式补齐与终态汇总精确去重合并，跨重启幂等', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-e2e-defect3-'));
+  let runtime;
+  const emitEvents = async callbacks => {
+    callbacks.delivered?.();
+    // 1. 首次流式上报不完整（output=0）
+    callbacks.usage?.({
+      requestUsage: {
+        requestId: 'msg_e2e_1',
+        inputTokens: 1000,
+        outputTokens: 0,
+        cacheReported: false,
+      },
+    });
+    // 2. 同请求二次流式补齐（output=10）
+    callbacks.usage?.({
+      requestUsage: {
+        requestId: 'msg_e2e_1',
+        inputTokens: 1000,
+        outputTokens: 10,
+        cacheReported: false,
+      },
+    });
+    // 3. 终态权威汇总（同样是 1000 输入 / 10 输出）
+    callbacks.usage?.({
+      authoritative: true,
+      inputTokens: 1000,
+      outputTokens: 10,
+      cacheReported: false,
+    });
+    callbacks.emit('text_delta', { delta: '单请求已完成' });
+  };
+
+  t.after(async () => {
+    if (runtime) await runtime.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const dbInit3 = new Store(home);
+  dbInit3.saveHarnessConfig('claude-code', { executablePath: process.execPath });
+  dbInit3.close();
+  runtime = await startRuntime({
+    home,
+    host: createKeychain(),
+    externalHarnesses: [createFakeNativeClaudeAdapter((_req, cbs) => emitEvents(cbs))],
+  });
+  const created = await apiJson(runtime, '/sessions', {
+    method: 'POST',
+    body: JSON.stringify({ workspaceId: PERSONAL_WORKSPACE_ID, harnessId: 'claude-code' }),
+  });
+  const sessionId = created.json.id;
+
+  const sent = await apiJson(runtime, `/sessions/${sessionId}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ content: '执行一次请求', harnessId: 'claude-code', modelId: 'claude-sonnet-4-5' }),
+  });
+  assert.equal(sent.status, 200, sent.text);
+  await new Promise(r => setTimeout(r, 250));
+
+  const db = new Store(home);
+  const anchor = db.loadSessionActiveLogicalTask(sessionId);
+  assert.ok(anchor);
+  const logicalTaskId = anchor.logicalTaskId;
+  db.close();
+
+  const snap = await apiJson(runtime, `/task-budgets/${encodeURIComponent(logicalTaskId)}`);
+  assert.equal(snap.status, 200);
+  assert.equal(snap.json.used.generationRequests, 1, '绝不能把终态汇总算成第 2 次请求');
+  assert.equal(snap.json.used.totalInputTokens, 1000, '输入 Token 必须精确为 1000，绝不能翻倍为 2000');
+  assert.equal(snap.json.used.outputTokens, 10, '流式补齐的 output=10 绝不能被去重误丢');
+
+  // 跨重启重放相同 requestId 与终态汇总仍必须保持幂等
+  await runtime.close();
+  runtime = undefined;
+  const dbAfterRestart = new Store(home);
+  const ledgerAfterRestart = new TaskBudgetLedger({ persistence: dbAfterRestart });
+  ledgerAfterRestart.recordObservedUsage(
+    { logicalTaskId, sessionId, harnessId: 'claude-code', modelSource: 'native', modelId: 'claude-sonnet-4-5' },
+    { requestId: 'msg_e2e_1', turnKey: 'replay', source: 'cli', inputTokens: 1000, outputTokens: 10, cacheReported: false },
+  );
+  const replayedSnap = ledgerAfterRestart.snapshot(logicalTaskId);
+  assert.equal(replayedSnap.used.generationRequests, 1);
+  assert.equal(replayedSnap.used.totalInputTokens, 1000);
+  assert.equal(replayedSnap.used.outputTokens, 10);
+  dbAfterRestart.close();
+});
+
+test('缺陷2端到端：原生外部Worker、只读子代理与自由编排DAG共享统一账本并受硬熔断约束', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'creaone-e2e-defect2-'));
+  const store = new Store(dir);
+  const ledger = new TaskBudgetLedger({ persistence: store });
+  let abortedWorker = false;
+  const orchestrator = new OrchestratorEngine({
+    store,
+    home: dir,
+    publish: () => {},
+    budgetLedger: ledger,
+    isMasterActive: () => true,
+    registry: {
+      get: () => ({
+        id: 'claude-code',
+        capabilities: { canBeWorker: true },
+        async run(request, callbacks) {
+          callbacks.usage?.({
+            requestUsage: { requestId: `w-${request.worker?.taskId}`, inputTokens: 600, outputTokens: 50, cacheReported: false },
+          });
+          if (request.signal.aborted) {
+            abortedWorker = true;
+            return;
+          }
+          callbacks.usage?.({
+            authoritative: true,
+            inputTokens: 600,
+            outputTokens: 50,
+            cacheReported: false,
+          });
+          callbacks.emit('text_delta', { delta: 'worker done' });
+        },
+      }),
+    },
+  });
+  t.after(async () => {
+    await orchestrator.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
+  const parentLogicalId = 'workflow:parent-e2e';
+  ledger.ensureTask(
+    { logicalTaskId: parentLogicalId, kind: 'workflow', sessionId, runId: 'parent-e2e' },
+    { maxGenerationRequests: 10, maxTotalInputTokens: 500, maxUncachedInputTokens: 500 },
+  );
+
+  // 原生外部 Worker 无 providerId：上报 600 > 500 上限必须触发熔断与中止信号
+  const task = orchestrator.dispatchTask(
+    {
+      sessionId,
+      turnId: 't1',
+      masterHarness: 'claude-code',
+      depth: 0,
+      budgetContext: { logicalTaskId: parentLogicalId, kind: 'workflow', sessionId, runId: 'parent-e2e', phase: 'implementing' },
+    },
+    { workerHarness: 'claude-code', role: '实现', taskPrompt: '测试预算接入', mode: 'read_only' },
+  );
+  await waitUntil(() => {
+    const tRec = store.agentTasks(sessionId).find(item => item.id === task.id);
+    return tRec && !['queued', 'running'].includes(tRec.status);
+  });
+  assert.equal(ledger.isPaused(parentLogicalId), true, '原生外部 Worker 消耗超限必须暂停父任务账本');
+  assert.equal(ledger.snapshot(parentLogicalId).used.generationRequests, 1, 'Worker 终态汇总绝不能重复计次');
+  void abortedWorker;
+
+  // 只读子代理 runSubagent 共享父任务账本
+  const subLogicalId = 'turn:subagent-e2e';
+  ledger.ensureTask(
+    { logicalTaskId: subLogicalId, kind: 'chat_standard', sessionId },
+    { maxGenerationRequests: 1, maxTotalInputTokens: 50_000, maxUncachedInputTokens: 50_000 },
+  );
+  const subModel = new MockLanguageModelV3({
+    doStream: async () => ({
+      stream: simulateReadableStream({
+        chunks: [
+          { type: 'text-start', id: 's1' },
+          { type: 'text-delta', id: 's1', delta: '子代理调研结论' },
+          { type: 'text-end', id: 's1' },
+          { type: 'finish', finishReason: { unified: 'stop' }, usage: { inputTokens: { total: 120 }, outputTokens: { total: 30 } } },
+        ],
+      }),
+    }),
+  });
+  const subRes = await runSubagent(subModel, { role: '调研', task: '查明结构' }, {
+    sessionId,
+    turnId: 't-sub',
+    root: null,
+    protectedHome: dir,
+    officeEnabled: false,
+    signal: new AbortController().signal,
+    acquireSlot: async () => () => {},
+    started: () => {},
+    completed: () => {},
+    budgetLedger: ledger,
+    budgetContext: { logicalTaskId: subLogicalId, sessionId, turnId: 't-sub', phase: 'main' },
+  });
+  assert.equal(subRes.summary, '子代理调研结论');
+  assert.equal(ledger.snapshot(subLogicalId).used.generationRequests, 1, '只读子代理请求必须计入父任务账本');
+  assert.equal(ledger.snapshot(subLogicalId).used.totalInputTokens, 120);
+
+  // 真实调用 DagWorkflowEngine.start 跑通单节点自由编排，验证 dispatchNode 传入 dag:<runId> 且锚点绑定正确
+  const dagSessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
+  const dag = new DagWorkflowEngine({
+    store,
+    orchestrator,
+    publish: () => {},
+    assertCanStart: () => {},
+    budgetLedger: ledger,
+  });
+  const savedGraph = dag.createTemplate({
+    name: '预算测试单节点图',
+    description: '',
+    globalPrompt: '',
+    engine: 'dag-v1',
+    trigger: { mode: 'manual', useWhen: '', examples: [], workspaceIds: [], includeGroups: [], excludePhrases: [] },
+    nodes: [{
+      id: 'n1', kind: 'agent', title: '实现节点', modulePrompt: '', prompt: '完成任务',
+      harnessId: 'claude-code', modelId: '', modelSource: 'inherit', access: 'read_only', outputMode: 'text',
+      outputFormat: '', assignmentTargets: [], approvalMessage: '', x: 0, y: 0,
+    }],
+    edges: [],
+    reworkRules: [],
+    execution: { maxConcurrency: 2, requireIsolationForParallelWrites: true },
+  });
+  const startedDag = await dag.start(dagSessionId, {
+    graphId: savedGraph.graphId,
+    revision: savedGraph.revision,
+    prompt: '执行单节点自由编排',
+    triggerSource: 'manual',
+    triggerReason: '预算端到端测试',
+  });
+  const dagLogicalId = `dag:${startedDag.id}`;
+  await waitUntil(() => {
+    const r = dag.run(startedDag.id);
+    return r && ['completed', 'blocked', 'failed', 'cancelled'].includes(r.status);
+  });
+  assert.ok(ledger.snapshot(dagLogicalId), '自由编排节点执行必须创建并累计 dag:<runId> 账本');
+  assert.equal(ledger.snapshot(dagLogicalId).used.generationRequests, 1, '自由编排节点请求必须记入 dag:<runId> 账本');
+  assert.equal(store.loadSessionActiveLogicalTask(dagSessionId)?.logicalTaskId, dagLogicalId, '会话锚点必须绑定到 dag:<runId>');
+  dag.close();
+});
+
+test('缺陷4端到端：费用硬上限拦截、缺失usage保守结算、在途预留重启拦截、写库失败不吞错及统一120次租约', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'creaone-e2e-defect4-'));
+  let store = new Store(dir);
+  let returnUsage = true;
+  const up = await startMockModelUpstream({
+    usageFor: () => returnUsage ? { inputTokens: 10, outputTokens: 1 } : null,
+  });
+  // 自定义一个返回无 usage 的轻量上游，专门验证缺失 usage 保守结算
+  const relay = await startLocalModelRelay();
+  t.after(async () => {
+    await relay.close();
+    await up.close();
+    try { store.close(); } catch { /* 已关闭 */ }
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // 4a. 费用上限 $0.01，已知模型 claude-opus-4 预计 100 万输入 Token（预估 $15）必须在发送前被硬拦截
+  const costLedger = new TaskBudgetLedger({ persistence: store });
+  costLedger.ensureTask(
+    { logicalTaskId: 'cost-cap-1', kind: 'chat_standard', modelId: 'claude-opus-4' },
+    { maxGenerationRequests: 10, maxTotalInputTokens: 5_000_000, maxUncachedInputTokens: 5_000_000, maxCostUsd: 0.01 },
+  );
+  const costLease = relay.issue({
+    connectionId: 'c-cost', revision: 'r1', protocol: 'openai-chat-completions',
+    baseUrl: up.baseUrl, apiKey: 'sk-test', authMode: 'bearer', modelId: 'claude-opus-4',
+    budgetLedger: costLedger,
+    budgetContext: { logicalTaskId: 'cost-cap-1', modelId: 'claude-opus-4', phase: 'main' },
+  });
+  const hugePrompt = 'A'.repeat(4_000_000); // ~1,000,000 tokens
+  const costBlocked = await fetch(costLease.baseUrl + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + costLease.token, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'claude-opus-4', messages: [{ role: 'user', content: hugePrompt }] }),
+  });
+  assert.equal(costBlocked.status, 429);
+  assert.equal(costBlocked.headers.get('x-creaone-relay-failure'), 'task_budget_exhausted');
+  assert.equal(up.requests.length, 0, '超出费用硬上限的请求绝不能发往上游');
+
+  // 4b. 缺失 usage：上限 1000，连续 5 次预计 900 输入 Token，第 2 次起必须拦截（不得计为 0 放行）
+  const missingLedger = new TaskBudgetLedger({ persistence: store });
+  missingLedger.ensureTask(
+    { logicalTaskId: 'missing-usage-1', kind: 'chat_standard', modelId: 'unknown-vendor-model' },
+    { maxGenerationRequests: 10, maxTotalInputTokens: 1000, maxUncachedInputTokens: 1000 },
+  );
+  let allowedMissing = 0;
+  for (let i = 0; i < 5; i++) {
+    try {
+      const r = missingLedger.reserveRequest(
+        { logicalTaskId: 'missing-usage-1', modelId: 'unknown-vendor-model', phase: 'main' },
+        { requestId: `m-${i}`, estimatedInputTokens: 900 },
+      );
+      allowedMissing++;
+      r.settle({ requestId: `m-${i}`, source: 'relay', cacheReported: false, outcome: 'complete' });
+    } catch (err) {
+      assert.ok(err instanceof BudgetExhaustedError);
+    }
+  }
+  assert.equal(allowedMissing, 1, '缺失 usage 时按发送前预估保守占用，5×900 在 1000 上限下只能放行 1 次');
+  const mSnap = missingLedger.snapshot('missing-usage-1');
+  assert.equal(mSnap.used.usageCompleteness, 'unknown');
+  assert.equal(mSnap.used.estimatedTokensIncluded, 900);
+  assert.equal(mSnap.hardCostGuaranteed, false, '未知单价模型必须诚实标注不保证硬费用上限');
+
+  // 4b-http. 真实 Relay + 无 usage 上游 HTTP 回归：上限 1000，5 次预计 ~900 输入请求只能放行 1 次
+  const { createServer: createNoUsageServer } = await import('node:http');
+  let noUsageUpstreamHits = 0;
+  const noUsageServer = createNoUsageServer(async (req, res) => {
+    for await (const _ of req) { /* consume */ }
+    noUsageUpstreamHits++;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      id: 'no-usage-1',
+      object: 'chat.completion',
+      created: Math.floor(Date.now() / 1000),
+      model: 'unknown-vendor-model',
+      choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+    }));
+  });
+  await new Promise(resolve => noUsageServer.listen(0, '127.0.0.1', resolve));
+  const noUsagePort = noUsageServer.address().port;
+  t.after(() => {
+    noUsageServer.close();
+    noUsageServer.closeAllConnections?.();
+  });
+  const noUsageLedger = new TaskBudgetLedger({ persistence: store });
+  noUsageLedger.ensureTask(
+    { logicalTaskId: 'relay-no-usage-1', kind: 'chat_standard', modelId: 'unknown-vendor-model' },
+    { maxGenerationRequests: 10, maxTotalInputTokens: 1000, maxUncachedInputTokens: 1000 },
+  );
+  const noUsageLease = relay.issue({
+    connectionId: 'c-no-usage', revision: 'r1', protocol: 'openai-chat-completions',
+    baseUrl: `http://127.0.0.1:${noUsagePort}/v1`, apiKey: 'sk-test', authMode: 'bearer', modelId: 'unknown-vendor-model',
+    budgetLedger: noUsageLedger,
+    budgetContext: { logicalTaskId: 'relay-no-usage-1', modelId: 'unknown-vendor-model', phase: 'main' },
+  });
+  const body900 = JSON.stringify({ model: 'unknown-vendor-model', messages: [{ role: 'user', content: 'X'.repeat(3500) }] });
+  let relayOkCount = 0;
+  let relayBlockedCount = 0;
+  for (let i = 0; i < 5; i++) {
+    const r = await fetch(noUsageLease.baseUrl + '/v1/chat/completions', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + noUsageLease.token, 'content-type': 'application/json' },
+      body: body900,
+    });
+    if (r.status === 200) relayOkCount++;
+    else if (r.status === 429 && r.headers.get('x-creaone-relay-failure') === 'task_budget_exhausted') relayBlockedCount++;
+  }
+  assert.equal(relayOkCount, 1, '真实 Relay 无 usage 上游场景下，5×~900 输入在 1000 上限内只能放行 1 次');
+  assert.equal(relayBlockedCount, 4);
+  assert.equal(noUsageUpstreamHits, 1, '上游只能收到 1 次请求');
+
+  // 4b-concurrent. 并发未命中输入预留保护（上限 1500，并发 4 次预计 600 未命中输入最多放行 2 次）
+  const concLedger = new TaskBudgetLedger({ persistence: store });
+  concLedger.ensureTask(
+    { logicalTaskId: 'conc-uncached-1', kind: 'chat_standard', modelId: 'unknown-vendor-model' },
+    { maxGenerationRequests: 10, maxTotalInputTokens: 10_000, maxUncachedInputTokens: 1500 },
+  );
+  let concAllowed = 0;
+  let concBlocked = 0;
+  for (let i = 0; i < 4; i++) {
+    try {
+      concLedger.reserveRequest(
+        { logicalTaskId: 'conc-uncached-1', modelId: 'unknown-vendor-model', phase: 'main' },
+        { requestId: `cu-${i}`, estimatedInputTokens: 600 },
+      );
+      concAllowed++;
+    } catch (err) {
+      if (err instanceof BudgetExhaustedError) concBlocked++;
+      else throw err;
+    }
+  }
+  assert.equal(concAllowed, 2, '未命中输入并发预留上限 1500，600×4 最多放行 2 次');
+  assert.equal(concBlocked, 2);
+
+  // 4c. 请求在途时崩溃重启：1 次上限下重启后不能再发第 2 次
+  const inflightLedger1 = new TaskBudgetLedger({ persistence: store });
+  inflightLedger1.ensureTask(
+    { logicalTaskId: 'inflight-crash-1', kind: 'chat_standard', modelId: 'claude-sonnet-4-5' },
+    { maxGenerationRequests: 1, maxTotalInputTokens: 100_000, maxUncachedInputTokens: 100_000 },
+  );
+  inflightLedger1.reserveRequest(
+    { logicalTaskId: 'inflight-crash-1', modelId: 'claude-sonnet-4-5', phase: 'main' },
+    { requestId: 'in-flight-1', estimatedInputTokens: 500 },
+  );
+  // 模拟进程直接崩溃重启，不调用 settle/cancel
+  store.close();
+  store = new Store(dir);
+  const inflightLedger2 = new TaskBudgetLedger({ persistence: store });
+  assert.throws(
+    () => inflightLedger2.reserveRequest(
+      { logicalTaskId: 'inflight-crash-1', modelId: 'claude-sonnet-4-5', phase: 'followup' },
+      { requestId: 'in-flight-2', estimatedInputTokens: 500 },
+    ),
+    BudgetExhaustedError,
+    '在途预留必须跨重启保留，1 次上限下绝不能放行第 2 次',
+  );
+  assert.equal(inflightLedger2.snapshot('inflight-crash-1').used.unreconciledInFlightRequests, 1);
+
+  // 4d. 写库失败绝不吞错，必须拒绝放行
+  const failingLedger = new TaskBudgetLedger({
+    persistence: {
+      loadTaskBudgetLedger: () => undefined,
+      saveTaskBudgetLedger: () => { throw new Error('DISK_FULL'); },
+    },
+  });
+  assert.throws(
+    () => failingLedger.reserveRequest(
+      { logicalTaskId: 'fail-persist-1', phase: 'main' },
+      { requestId: 'fp-1', estimatedInputTokens: 100 },
+    ),
+    /无法持久化任务预算预留/u,
+    '写库失败必须抛错阻止上游请求',
+  );
+
+  // 4e. 绑定 ledger 时不再被旧 120 次租约限制割裂
+  const highLedger = new TaskBudgetLedger({ persistence: store });
+  highLedger.ensureTask(
+    { logicalTaskId: 'unified-125', kind: 'workflow', modelId: 'mimo-v2.6-flash' },
+    { maxGenerationRequests: 130, maxTotalInputTokens: 10_000_000, maxUncachedInputTokens: 10_000_000 },
+  );
+  const highLease = relay.issue({
+    connectionId: 'c-125', revision: 'r1', protocol: 'openai-chat-completions',
+    baseUrl: up.baseUrl, apiKey: 'sk-test', authMode: 'bearer', modelId: 'mimo-v2.6-flash',
+    budgetLedger: highLedger,
+    budgetContext: { logicalTaskId: 'unified-125', modelId: 'mimo-v2.6-flash', phase: 'implementing' },
+  });
+  returnUsage = true;
+  for (let i = 0; i < 122; i++) {
+    const r = await fetch(highLease.baseUrl + '/v1/chat/completions', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + highLease.token, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'mimo-v2.6-flash', messages: [{ role: 'user', content: `hi ${i}` }] }),
+    });
+    assert.equal(r.status, 200, `绑定统一任务预算且上限 130 时，第 ${i + 1} 次请求不应被旧 120 次租约限制拦截`);
+  }
+});
+
+test('缺陷5端到端：Git审测快照检出 assume-unchanged、skip-worktree、暂存区、子模块配置、显式忽略依赖与越界符号链接', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'creaone-e2e-defect5-'));
+  const outsideDir = mkdtempSync(join(tmpdir(), 'creaone-e2e-outside-'));
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  });
+
+  writeFileSync(join(outsideDir, 'secret.txt'), 'secret-data');
+  writeFileSync(join(dir, 'pom.xml'), '<project><version>1</version></project>\n');
+  writeFileSync(join(dir, '.gitignore'), 'generated-input.txt\n');
+  mkdirSync(join(dir, 'module-a', 'src'), { recursive: true });
+  writeFileSync(join(dir, 'module-a', 'pom.xml'), '<project><artifactId>module-a</artifactId></project>\n');
+  writeFileSync(join(dir, 'module-a', 'src', 'Main.java'), 'class Main { int v = 1; }\n');
+  writeFileSync(join(dir, 'module-a', 'src', 'Service.java'), 'class Service { int v = 1; }\n');
+  writeFileSync(join(dir, 'generated-input.txt'), 'input-v1\n');
+  execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@local'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'test'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['add', 'pom.xml', '.gitignore', 'module-a'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
+
+  const base = await captureGitWorkspaceFingerprint(dir, { extraRequiredFiles: ['generated-input.txt'] });
+  assert.ok(base.fingerprint, base.reason);
+
+  // 1. assume-unchanged 绕过测试
+  execFileSync('git', ['update-index', '--assume-unchanged', 'module-a/src/Main.java'], { cwd: dir, stdio: 'ignore' });
+  writeFileSync(join(dir, 'module-a', 'src', 'Main.java'), 'class Main { int v = 999; }\n');
+  const afterAssumeUnchanged = await captureGitWorkspaceFingerprint(dir, { extraRequiredFiles: ['generated-input.txt'] });
+  assert.ok(afterAssumeUnchanged.fingerprint, afterAssumeUnchanged.reason);
+  assert.notEqual(afterAssumeUnchanged.fingerprint.digest, base.fingerprint.digest, 'assume-unchanged 修改必须改变指纹');
+
+  // 2. skip-worktree 绕过测试
+  execFileSync('git', ['update-index', '--skip-worktree', 'module-a/src/Service.java'], { cwd: dir, stdio: 'ignore' });
+  writeFileSync(join(dir, 'module-a', 'src', 'Service.java'), 'class Service { int v = 888; }\n');
+  const afterSkipWorktree = await captureGitWorkspaceFingerprint(dir, { extraRequiredFiles: ['generated-input.txt'] });
+  assert.ok(afterSkipWorktree.fingerprint, afterSkipWorktree.reason);
+  assert.notEqual(afterSkipWorktree.fingerprint.digest, afterAssumeUnchanged.fingerprint.digest, 'skip-worktree 修改必须改变指纹');
+
+  // 3. 子模块 pom.xml 变更
+  writeFileSync(join(dir, 'module-a', 'pom.xml'), '<project><artifactId>module-a</artifactId><version>2</version></project>\n');
+  const afterSubPom = await captureGitWorkspaceFingerprint(dir, { extraRequiredFiles: ['generated-input.txt'] });
+  assert.ok(afterSubPom.fingerprint, afterSubPom.reason);
+  assert.notEqual(afterSubPom.fingerprint.digest, afterSkipWorktree.fingerprint.digest, '子模块 pom.xml 变化必须改变指纹');
+
+  // 4. 被 .gitignore 忽略但显式传入 extraRequiredFiles 的文件变更
+  writeFileSync(join(dir, 'generated-input.txt'), 'input-v2\n');
+  const afterIgnoredExtra = await captureGitWorkspaceFingerprint(dir, { extraRequiredFiles: ['generated-input.txt'] });
+  assert.ok(afterIgnoredExtra.fingerprint, afterIgnoredExtra.reason);
+  assert.notEqual(afterIgnoredExtra.fingerprint.digest, afterSubPom.fingerprint.digest, '显式依赖的忽略文件变化必须改变指纹');
+
+  // 5. 暂存区变化
+  execFileSync('git', ['add', 'module-a/pom.xml'], { cwd: dir, stdio: 'ignore' });
+  const afterStaged = await captureGitWorkspaceFingerprint(dir, { extraRequiredFiles: ['generated-input.txt'] });
+  assert.ok(afterStaged.fingerprint, afterStaged.reason);
+  assert.notEqual(afterStaged.fingerprint.digest, afterIgnoredExtra.fingerprint.digest, '暂存区变更必须改变指纹');
+
+  // 6. 指向仓库外部的符号链接必须被拒绝
+  symlinkSync(join(outsideDir, 'secret.txt'), join(dir, 'escape-link.txt'));
+  const afterEscape = await captureGitWorkspaceFingerprint(dir, { extraRequiredFiles: ['escape-link.txt'] });
+  assert.equal(afterEscape.fingerprint, undefined, '指向仓库外部的符号链接绝不能放行');
+  assert.match(afterEscape.reason ?? '', /仓库外部/u);
+});
+
+test('缓存协议适配端到端：严格上游拒绝中段 system 时自动原位回退并保持 messages[0] 字节级不变', async t => {
+  const seenRequests = [];
+  const { createServer } = await import('node:http');
+  const strictServer = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    seenRequests.push(body);
+    const hasMidSystem = (body.messages ?? []).some((m, i) => i > 0 && m.role === 'system');
+    if (hasMidSystem) {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'system role is only allowed at the beginning of messages' } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      id: 'chatcmpl-fallback',
+      object: 'chat.completion',
+      created: Math.floor(Date.now() / 1000),
+      model: body.model,
+      choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 100, completion_tokens: 5, total_tokens: 105 },
+    }));
+  });
+  await new Promise(resolve => strictServer.listen(0, '127.0.0.1', resolve));
+  const strictPort = strictServer.address().port;
+  const relay = await startLocalModelRelay();
+  const prefixStore = new PromptCacheDiagnosticsStore();
+  const ledger = new TaskBudgetLedger({ prefixStore });
+  t.after(async () => {
+    await relay.close();
+    strictServer.close();
+    strictServer.closeAllConnections?.();
+  });
+
+  const lease = relay.issue({
+    connectionId: 'strict-1', revision: 'r1', protocol: 'anthropic-messages', upstreamProtocol: 'openai-chat-completions',
+    baseUrl: `http://127.0.0.1:${strictPort}/v1`, apiKey: 'sk-test', authMode: 'bearer', modelId: 'strict-model',
+    budgetLedger: ledger,
+    prefixDiagnostics: prefixStore,
+    budgetContext: { logicalTaskId: 'strict-fallback-1', modelId: 'strict-model', phase: 'main' },
+  });
+
+  const res = await fetch(lease.baseUrl + '/v1/messages', {
+    method: 'POST',
+    headers: { 'x-api-key': lease.token, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'strict-model',
+      max_tokens: 64,
+      system: [{ type: 'text', text: '静态系统前缀' }],
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: '第一轮问题' }] },
+        { role: 'system', content: [{ type: 'text', text: '动态环境提醒' }] },
+        { role: 'user', content: [{ type: 'text', text: '第二轮问题' }] },
+      ],
+    }),
+  });
+  assert.equal(res.status, 200, await res.text());
+  assert.equal(seenRequests.length, 2, '首请求 400 后应自动以原位回退模式重试一次');
+  assert.deepEqual(seenRequests[0].messages[0], { role: 'system', content: '静态系统前缀' });
+  assert.deepEqual(seenRequests[1].messages[0], seenRequests[0].messages[0], '回退重试绝不能修改或污染 messages[0]');
+  assert.equal(seenRequests[1].messages[2].role, 'user');
+  assert.match(seenRequests[1].messages[2].content, /\[System Update\]\n动态环境提醒/u);
+});

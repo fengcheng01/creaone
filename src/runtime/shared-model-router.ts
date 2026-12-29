@@ -9,6 +9,8 @@ import { isLoopbackUrl } from '../shared/contract.ts';
 import type { Store } from '../storage/db.ts';
 import type { LocalModelRelay, RelayLease } from './local-model-relay.ts';
 import { Models } from './models.ts';
+import type { PromptCacheDiagnosticsStore } from './prompt-cache-diagnostics.ts';
+import type { TaskBudgetContext, TaskBudgetLedger } from './task-budget.ts';
 import {
   endpointLabel, maskModelCheckSecret, modelCheckClients, modelCheckReport, sharedHarnessesForProvider,
 } from './model-check.ts';
@@ -72,6 +74,8 @@ export class SharedModelRouter {
     Partial<Pick<Models, 'discoverConnection' | 'recordVisionVerification' | 'visionCacheKeyForSelection'>>;
   private readonly harnessVersion?: (id: HarnessId) => string | null | undefined;
   private readonly harnessNativeModels?: (id: HarnessId) => readonly string[] | undefined;
+  private readonly budgetLedger?: TaskBudgetLedger;
+  private readonly prefixDiagnostics?: PromptCacheDiagnosticsStore;
   private readonly leases = new Map<string, RelayLease>();
   private readonly leaseIds = new Map<string, string>();
 
@@ -84,6 +88,8 @@ export class SharedModelRouter {
     options: {
       harnessVersion?: (id: HarnessId) => string | null | undefined;
       harnessNativeModels?: (id: HarnessId) => readonly string[] | undefined;
+      budgetLedger?: TaskBudgetLedger;
+      prefixDiagnostics?: PromptCacheDiagnosticsStore;
     } = {},
   ) {
     this.store = store;
@@ -92,6 +98,8 @@ export class SharedModelRouter {
     this.modelLimits = modelLimits;
     this.harnessVersion = options.harnessVersion;
     this.harnessNativeModels = options.harnessNativeModels;
+    this.budgetLedger = options.budgetLedger;
+    this.prefixDiagnostics = options.prefixDiagnostics;
   }
 
   private automaticConnections(): ResolvedAgentModelConnection[] {
@@ -506,6 +514,7 @@ export class SharedModelRouter {
   async issue(
     harness: HarnessId, connectionId: string, modelId: string | undefined, expectedBinding?: WorkflowModelBinding,
     onMetric?: (event: ModelMetricEvent) => void,
+    options?: { budgetContext?: TaskBudgetContext; budgetLedger?: TaskBudgetLedger; prefixDiagnostics?: PromptCacheDiagnosticsStore },
   ): Promise<SharedModelLease> {
     const now = Date.now();
     for (const [id, lease] of this.leases) {
@@ -545,11 +554,15 @@ export class SharedModelRouter {
     } else if (!isLoopbackUrl(connection.baseUrl)) {
       throw new ApiError(40001, '远程模型连接没有可用的 API Key');
     }
+    const budgetLedger = options?.budgetLedger ?? this.budgetLedger;
+    const prefixDiagnostics = options?.prefixDiagnostics ?? this.prefixDiagnostics;
     const relayLease = this.relay.issue({
       connectionId: connection.id, revision: connection.revision, protocol: connection.protocol,
       upstreamProtocol: connection.upstreamProtocol,
       baseUrl: connection.baseUrl, apiKey, authMode: connection.authMode, modelId,
       ...(onMetric ? { onMetric } : {}),
+      ...(budgetLedger && options?.budgetContext ? { budgetLedger, budgetContext: options.budgetContext } : {}),
+      ...(prefixDiagnostics ? { prefixDiagnostics } : {}),
     });
     this.leases.set(relayLease.id, relayLease);
     this.leaseIds.set(relayLease.token, relayLease.id);

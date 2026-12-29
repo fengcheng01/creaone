@@ -1,0 +1,1670 @@
+import { randomUUID } from 'node:crypto';
+import type {
+  TaskBudgetBreakdownItem,
+  TaskBudgetControlMode,
+  TaskBudgetDiagnosticsReport,
+  TaskBudgetDimension,
+  TaskBudgetLimit,
+  TaskBudgetSnapshot,
+  TaskBudgetStatus,
+  TaskCostStatus,
+  UsageCacheCoverage,
+  UsageCompleteness,
+} from '../shared/contract.ts';
+import { VERSION } from '../shared/contract.ts';
+import { ApiError } from '../shared/errors.ts';
+import { redactSensitiveText } from '../shared/redaction.ts';
+import type { PromptCacheDiagnosticsStore } from './prompt-cache-diagnostics.ts';
+
+/** 逻辑任务预算超限错误：本地成本保护拒绝，禁止当作普通失败自动重试或换租约绕过。 */
+export class BudgetExhaustedError extends ApiError {
+  readonly logicalTaskId: string;
+  readonly dimension: TaskBudgetDimension;
+  readonly snapshot: TaskBudgetSnapshot;
+  readonly relayCode = 'task_budget_exhausted' as const;
+
+  constructor(
+    logicalTaskId: string,
+    dimension: TaskBudgetDimension,
+    snapshot: TaskBudgetSnapshot,
+    message: string,
+  ) {
+    super(42901, message);
+    this.name = 'BudgetExhaustedError';
+    this.logicalTaskId = logicalTaskId;
+    this.dimension = dimension;
+    this.snapshot = snapshot;
+  }
+}
+
+export type TaskBudgetKind = 'chat_simple' | 'chat_standard' | 'workflow' | 'workflow_free';
+
+export type SessionLogicalTaskState = 'active' | 'paused' | 'resumed_after_increase' | 'completed';
+export type SessionLogicalTaskSourceKind = 'chat_standard' | 'workflow' | 'dag';
+
+/** 会话级活跃逻辑任务锚点（跨重启持久化，防止续发/增额恢复/编排转对话绕过预算）。 */
+export interface SessionLogicalTaskAnchor {
+  sessionId: string;
+  logicalTaskId: string;
+  state: SessionLogicalTaskState;
+  sourceKind: SessionLogicalTaskSourceKind;
+  updatedAt: string;
+}
+
+export interface TaskBudgetContext {
+  logicalTaskId: string;
+  kind?: TaskBudgetKind;
+  sessionId?: string;
+  runId?: string;
+  rootTurnId?: string;
+  turnId?: string;
+  taskId?: string;
+  stageId?: string;
+  phase?: TaskBudgetBreakdownItem['phase'];
+  attempt?: number;
+  harnessId?: string;
+  modelSource?: 'native' | 'creaone';
+  providerName?: string;
+  modelId?: string;
+  controlMode?: TaskBudgetControlMode;
+  retryReason?: string;
+}
+
+export interface RequestUsageInput {
+  requestId?: string;
+  /** 本次执行尝试的稳定归属键，用于流式单请求与终态权威汇总对账补差。 */
+  turnKey?: string;
+  source: 'relay' | 'adapter' | 'provider' | 'cli';
+  inputTokens?: number;
+  uncachedInputTokens?: number;
+  cacheReadInputTokens?: number;
+  cacheCreationInputTokens?: number;
+  outputTokens?: number;
+  cacheReported?: boolean;
+  cacheCreationReported?: boolean;
+  outcome?: 'complete' | 'cancelled' | 'error' | 'blocked';
+}
+
+export interface ModelPricing {
+  /** 每百万普通未命中输入 Token 价格（USD）。 */
+  inputPerMillionUsd: number;
+  /** 每百万缓存读取 Token 价格（USD）。 */
+  cacheReadPerMillionUsd?: number;
+  /** 每百万缓存创建 Token 价格（USD）。 */
+  cacheCreationPerMillionUsd?: number;
+  /** 每百万输出 Token 价格（USD）。 */
+  outputPerMillionUsd: number;
+}
+
+/**
+ * 仅收录可明确核实的基准单价；未知模型严格返回 undefined（不伪造 0）。
+ */
+export function resolveKnownModelPricing(modelId?: string): ModelPricing | undefined {
+  if (!modelId) return undefined;
+  const id = modelId.trim().toLowerCase();
+  if (!id) return undefined;
+  if (id.includes('claude-opus-4') || id.includes('claude-4-opus')) {
+    return { inputPerMillionUsd: 15, cacheReadPerMillionUsd: 1.5, cacheCreationPerMillionUsd: 18.75, outputPerMillionUsd: 75 };
+  }
+  if (id.includes('claude-sonnet-4') || id.includes('claude-3-7-sonnet') || id.includes('claude-3-5-sonnet')) {
+    return { inputPerMillionUsd: 3, cacheReadPerMillionUsd: 0.3, cacheCreationPerMillionUsd: 3.75, outputPerMillionUsd: 15 };
+  }
+  if (id.includes('claude-haiku-4') || id.includes('claude-3-5-haiku')) {
+    return { inputPerMillionUsd: 0.8, cacheReadPerMillionUsd: 0.08, cacheCreationPerMillionUsd: 1, outputPerMillionUsd: 4 };
+  }
+  if (id === 'gpt-4o' || id.startsWith('gpt-4o-2')) {
+    return { inputPerMillionUsd: 2.5, cacheReadPerMillionUsd: 1.25, outputPerMillionUsd: 10 };
+  }
+  if (id.startsWith('gpt-4o-mini')) {
+    return { inputPerMillionUsd: 0.15, cacheReadPerMillionUsd: 0.075, outputPerMillionUsd: 0.6 };
+  }
+  return undefined;
+}
+
+/** 计算单次请求的已知费用；单价或必要 Token 字段未知时返回 undefined。 */
+export function computeKnownRequestCostUsd(
+  pricing: ModelPricing | undefined,
+  usage: Pick<RequestUsageInput, 'inputTokens' | 'uncachedInputTokens' | 'cacheReadInputTokens' | 'cacheCreationInputTokens' | 'outputTokens'>,
+): number | undefined {
+  if (!pricing) return undefined;
+  if (usage.inputTokens === undefined || usage.outputTokens === undefined) return undefined;
+  const cacheRead = usage.cacheReadInputTokens ?? 0;
+  const cacheCreation = usage.cacheCreationInputTokens ?? 0;
+  const uncached = usage.uncachedInputTokens ?? Math.max(0, usage.inputTokens - cacheRead - cacheCreation);
+  const inputCost = (uncached / 1_000_000) * pricing.inputPerMillionUsd;
+  const readCost = (cacheRead / 1_000_000) * (pricing.cacheReadPerMillionUsd ?? pricing.inputPerMillionUsd);
+  const writeCost = (cacheCreation / 1_000_000) * (pricing.cacheCreationPerMillionUsd ?? pricing.inputPerMillionUsd);
+  const outputCost = (usage.outputTokens / 1_000_000) * pricing.outputPerMillionUsd;
+  return inputCost + readCost + writeCost + outputCost;
+}
+
+/** 按任务复杂度返回合理的默认预算上限（无需用户每次填写，绝不依赖审批模式关闭）。 */
+export function defaultTaskBudgetLimits(kind: TaskBudgetKind = 'chat_standard'): TaskBudgetLimit {
+  if (kind === 'chat_simple') {
+    return {
+      maxGenerationRequests: 40,
+      maxTotalInputTokens: 6_000_000,
+      maxUncachedInputTokens: 1_500_000,
+      maxCostUsd: null,
+      warningRatio: 0.75,
+    };
+  }
+  if (kind === 'workflow' || kind === 'workflow_free') {
+    return {
+      maxGenerationRequests: 160,
+      maxTotalInputTokens: 25_000_000,
+      maxUncachedInputTokens: 6_000_000,
+      maxCostUsd: null,
+      warningRatio: 0.75,
+    };
+  }
+  return {
+    maxGenerationRequests: 80,
+    maxTotalInputTokens: 12_000_000,
+    maxUncachedInputTokens: 2_500_000,
+    maxCostUsd: null,
+    warningRatio: 0.75,
+  };
+}
+
+export interface PersistedBudgetRequestRecord {
+  requestId: string;
+  at: string;
+  phase?: string;
+  stageId?: string;
+  harnessId?: string;
+  modelSource?: 'native' | 'creaone';
+  providerName?: string;
+  modelId?: string;
+  source: 'relay' | 'adapter' | 'provider' | 'cli';
+  inputTokens?: number;
+  uncachedInputTokens?: number;
+  cacheReadTokens?: number;
+  cacheCreationTokens?: number;
+  outputTokens?: number;
+  cacheReported: boolean;
+  knownCostUsd?: number;
+  costUnknown?: boolean;
+  outcome: 'complete' | 'cancelled' | 'error' | 'blocked';
+  retryReason?: string;
+  duplicateSuppressed?: boolean;
+}
+
+/** 持久化的单请求已结算状态（支撑跨重启幂等去重与同请求流式快照合并）。 */
+export interface PersistedSettledRequestState {
+  source: 'relay' | 'adapter' | 'provider' | 'cli';
+  turnKey?: string;
+  inputTokens: number;
+  uncachedInputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  outputTokens: number;
+  costUsd: number;
+  costKnown: boolean;
+  hasUsage: boolean;
+  cacheReported: boolean;
+  cacheCreationReported: boolean;
+  estimatedFallbackInputTokens: number;
+  estimatedFallbackUncachedTokens: number;
+  estimatedFallbackCostUsd: number;
+  phase: TaskBudgetBreakdownItem['phase'];
+  breakdownKey: string;
+  updatedAt: string;
+}
+
+/** 持久化的轮次终态对账状态（防止终态权威汇总被重复累计）。 */
+export interface PersistedReconciledTurnState {
+  inputTokens: number;
+  uncachedInputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  outputTokens: number;
+  countedSyntheticRequest: boolean;
+  updatedAt: string;
+}
+
+/** 持久化的在途请求预留（防止请求在途时进程崩溃重启导致预算穿透）。 */
+export interface PersistedInFlightReservation {
+  reservationId: string;
+  requestId?: string;
+  estimatedInputTokens: number;
+  estimatedUncachedTokens: number;
+  estimatedCostUsd: number;
+  phase: TaskBudgetBreakdownItem['phase'];
+  at: string;
+}
+
+export interface PersistedTaskBudgetRecord {
+  logicalTaskId: string;
+  kind: TaskBudgetKind;
+  sessionId?: string;
+  runId?: string;
+  rootTurnId?: string;
+  turnIds: string[];
+  taskIds: string[];
+  agentExecutions: number;
+  controlMode: TaskBudgetControlMode;
+  limits: TaskBudgetLimit;
+  status: TaskBudgetStatus;
+  warningDimensions: TaskBudgetDimension[];
+  pauseDimension?: TaskBudgetDimension;
+  pauseReason?: string;
+  checkpointId?: string;
+  requests: number;
+  totalInputTokens: number;
+  reportedInputTokens: number;
+  uncachedInputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  outputTokens: number;
+  /** 因上游缺失 usage 而按发送前预估保守计入预算守卫的输入 Token（非真实厂商上报）。 */
+  estimatedFallbackInputTokens?: number;
+  estimatedFallbackUncachedTokens?: number;
+  estimatedFallbackCostUsd?: number;
+  /** 是否出现过单价未知的模型请求；为 true 时不声称硬费用上限保证。 */
+  unknownPriceSeen?: boolean;
+  knownCostSumUsd: number;
+  knownCostRequests: number;
+  unknownCostRequests: number;
+  usageKnownRequests: number;
+  usageUnknownRequests: number;
+  reportedCacheRequests: number;
+  unreportedCacheRequests: number;
+  breakdowns: Record<string, TaskBudgetBreakdownItem>;
+  increaseHistory: TaskBudgetSnapshot['increaseHistory'];
+  recentRequests: PersistedBudgetRequestRecord[];
+  settledRequests?: Record<string, PersistedSettledRequestState>;
+  reconciledTurns?: Record<string, PersistedReconciledTurnState>;
+  inFlightReservations?: PersistedInFlightReservation[];
+  updatedAt: string;
+  revision: number;
+}
+
+export interface TaskBudgetPersistence {
+  loadTaskBudgetLedger(logicalTaskId: string): PersistedTaskBudgetRecord | undefined;
+  saveTaskBudgetLedger(record: PersistedTaskBudgetRecord): void;
+  loadSessionActiveLogicalTask?(sessionId: string): SessionLogicalTaskAnchor | undefined;
+  saveSessionActiveLogicalTask?(anchor: SessionLogicalTaskAnchor): void;
+}
+
+type ActiveReservation = {
+  reservationId: string;
+  context: TaskBudgetContext;
+  requestId?: string;
+  estimatedInputTokens: number;
+  estimatedUncachedTokens: number;
+  estimatedCostUsd: number;
+  streamInputTokens: number;
+  streamUncachedTokens: number;
+  streamCacheReadTokens: number;
+  streamCacheCreationTokens: number;
+  streamOutputTokens: number;
+  streamCostUsd: number;
+  settled: boolean;
+  at: string;
+};
+
+export interface TaskBudgetReservation {
+  reservationId: string;
+  logicalTaskId: string;
+  requestId?: string;
+  updateStream(usage: Omit<RequestUsageInput, 'source' | 'outcome'>): void;
+  settle(usage: RequestUsageInput): void;
+  cancel(): void;
+}
+
+const MAX_RECENT_REQUESTS = 200;
+const MAX_SETTLED_REQUESTS = 512;
+const MAX_RECONCILED_TURNS = 128;
+
+const FOLLOWUP_INTENT_PATTERN = /^\s*(继续|继续执行|接着做|接着|往下做|恢复|continue|resume|go on|proceed|keep going)\b/iu;
+
+const dimensionLabels: Record<TaskBudgetDimension, string> = {
+  requests: '生成请求次数',
+  total_input_tokens: '累计输入 Token',
+  uncached_input_tokens: '未命中缓存输入 Token',
+  cost_usd: '已知费用(USD)',
+};
+
+function sanitizeReason(value?: string): string | undefined {
+  if (!value) return undefined;
+  const cleaned = redactSensitiveText(value).replace(/\s+/gu, ' ').trim();
+  return cleaned ? cleaned.slice(0, 240) : undefined;
+}
+
+function finiteNonNegative(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function computeWeightedHitRate(cacheReadTokens: number, reportedInputTokens: number, reportedRequests: number): number | null {
+  if (reportedRequests <= 0 || reportedInputTokens <= 0) return null;
+  return Math.min(100, Math.round((cacheReadTokens / reportedInputTokens) * 1000) / 10);
+}
+
+function inferSourceKind(logicalTaskId: string, kind?: TaskBudgetKind): SessionLogicalTaskSourceKind {
+  if (logicalTaskId.startsWith('workflow:') || kind === 'workflow') return 'workflow';
+  if (logicalTaskId.startsWith('dag:') || kind === 'workflow_free') return 'dag';
+  return 'chat_standard';
+}
+
+function pruneMapObject<T>(obj: Record<string, T>, maxEntries: number) {
+  const keys = Object.keys(obj);
+  if (keys.length <= maxEntries) return;
+  const removeCount = keys.length - maxEntries;
+  for (let i = 0; i < removeCount; i++) {
+    delete obj[keys[i]];
+  }
+}
+
+/**
+ * CreaOne 统一逻辑任务用量账本与预算熔断管理器：
+ * - 同一 logicalTaskId 跨阶段、重试、返工、恢复、切模型、更换 relay 租约与重启累计；
+ * - 持久化会话活跃逻辑任务锚点，堵住续发、增额恢复、重启及编排转对话绕过；
+ * - 对并发模型请求执行同步原子预留与严格持久化（写库失败立即拒绝发请求）；
+ * - 按 requestId 跨重启幂等去重并支持同请求流式快照差值合并，终态汇总仅对账补差；
+ * - 缺失 usage 时按发送前预估保守计入预算守卫下界，绝不归 0 放行。
+ */
+export class TaskBudgetLedger {
+  private readonly records = new Map<string, PersistedTaskBudgetRecord>();
+  private readonly reservations = new Map<string, ActiveReservation>();
+  private readonly sessionAnchors = new Map<string, SessionLogicalTaskAnchor>();
+  private readonly breakdownCacheStats = new Map<string, { reportedInputTokens: number; reportedCacheRequests: number }>();
+  private readonly persistence?: TaskBudgetPersistence;
+  private readonly defaultLimitOverride?: (kind: TaskBudgetKind, modelId?: string) => Partial<TaskBudgetLimit> | undefined;
+  private readonly pricingResolver?: (modelId?: string) => ModelPricing | undefined;
+  private readonly prefixStore?: PromptCacheDiagnosticsStore;
+  private readonly onWarning?: (snapshot: TaskBudgetSnapshot, dimension: TaskBudgetDimension) => void;
+  private readonly onPaused?: (snapshot: TaskBudgetSnapshot) => void;
+  private readonly persistAsync?: (record: PersistedTaskBudgetRecord) => void;
+
+  constructor(options: {
+    persistence?: TaskBudgetPersistence;
+    persistAsync?: (record: PersistedTaskBudgetRecord) => void;
+    defaultLimitOverride?: (kind: TaskBudgetKind, modelId?: string) => Partial<TaskBudgetLimit> | undefined;
+    pricingResolver?: (modelId?: string) => ModelPricing | undefined;
+    prefixStore?: PromptCacheDiagnosticsStore;
+    onWarning?: (snapshot: TaskBudgetSnapshot, dimension: TaskBudgetDimension) => void;
+    onPaused?: (snapshot: TaskBudgetSnapshot) => void;
+  } = {}) {
+    this.persistence = options.persistence;
+    this.persistAsync = options.persistAsync;
+    this.defaultLimitOverride = options.defaultLimitOverride;
+    this.pricingResolver = options.pricingResolver;
+    this.prefixStore = options.prefixStore;
+    this.onWarning = options.onWarning;
+    this.onPaused = options.onPaused;
+  }
+
+  private normalizeLoadedRecord(record: PersistedTaskBudgetRecord): PersistedTaskBudgetRecord {
+    const normalized = structuredClone(record);
+    normalized.settledRequests ??= {};
+    normalized.reconciledTurns ??= {};
+    normalized.inFlightReservations ??= [];
+    normalized.estimatedFallbackInputTokens ??= 0;
+    normalized.estimatedFallbackUncachedTokens ??= 0;
+    normalized.estimatedFallbackCostUsd ??= 0;
+    return normalized;
+  }
+
+  private loadRecord(logicalTaskId: string): PersistedTaskBudgetRecord | undefined {
+    let record = this.records.get(logicalTaskId);
+    if (!record) {
+      const loaded = this.persistence?.loadTaskBudgetLedger(logicalTaskId);
+      if (loaded) {
+        record = this.normalizeLoadedRecord(loaded);
+        this.records.set(logicalTaskId, record);
+      }
+    }
+    return record;
+  }
+
+  private getOrCreate(ctx: TaskBudgetContext, limitsOverride?: Partial<TaskBudgetLimit>): PersistedTaskBudgetRecord {
+    let record = this.loadRecord(ctx.logicalTaskId);
+    if (!record) {
+      const kind = ctx.kind ?? (ctx.runId ? (ctx.logicalTaskId.startsWith('dag:') ? 'workflow_free' : 'workflow') : 'chat_standard');
+      const base = defaultTaskBudgetLimits(kind);
+      const configured = this.defaultLimitOverride?.(kind, ctx.modelId);
+      const limits: TaskBudgetLimit = {
+        ...base,
+        ...(configured ?? {}),
+        ...(limitsOverride ?? {}),
+      };
+      record = {
+        logicalTaskId: ctx.logicalTaskId,
+        kind,
+        sessionId: ctx.sessionId,
+        runId: ctx.runId,
+        rootTurnId: ctx.rootTurnId ?? ctx.turnId,
+        turnIds: ctx.turnId ? [ctx.turnId] : [],
+        taskIds: ctx.taskId ? [ctx.taskId] : [],
+        agentExecutions: 0,
+        controlMode: ctx.controlMode ?? 'enforced_pre_request',
+        limits,
+        status: 'ok',
+        warningDimensions: [],
+        requests: 0,
+        totalInputTokens: 0,
+        reportedInputTokens: 0,
+        uncachedInputTokens: 0,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
+        outputTokens: 0,
+        estimatedFallbackInputTokens: 0,
+        estimatedFallbackUncachedTokens: 0,
+        estimatedFallbackCostUsd: 0,
+        knownCostSumUsd: 0,
+        knownCostRequests: 0,
+        unknownCostRequests: 0,
+        usageKnownRequests: 0,
+        usageUnknownRequests: 0,
+        reportedCacheRequests: 0,
+        unreportedCacheRequests: 0,
+        breakdowns: {},
+        increaseHistory: [],
+        recentRequests: [],
+        settledRequests: {},
+        reconciledTurns: {},
+        inFlightReservations: [],
+        updatedAt: new Date().toISOString(),
+        revision: 0,
+      };
+      this.records.set(ctx.logicalTaskId, record);
+    }
+
+    if (ctx.sessionId && !record.sessionId) record.sessionId = ctx.sessionId;
+    if (ctx.runId && !record.runId) record.runId = ctx.runId;
+    if (ctx.turnId && !record.turnIds.includes(ctx.turnId)) record.turnIds.push(ctx.turnId);
+    if (ctx.taskId && !record.taskIds.includes(ctx.taskId)) record.taskIds.push(ctx.taskId);
+    if (ctx.controlMode === 'advisory_stream') record.controlMode = 'advisory_stream';
+    return record;
+  }
+
+  /**
+   * 同步严格持久化：写库失败绝不吞错，由调用方负责回滚并阻止上游请求。
+   */
+  private persistStrict(record: PersistedTaskBudgetRecord) {
+    record.revision++;
+    record.updatedAt = new Date().toISOString();
+    const snapshot = structuredClone(record);
+    if (this.persistence) {
+      this.persistence.saveTaskBudgetLedger(snapshot);
+      return;
+    }
+    if (this.persistAsync) {
+      this.persistAsync(snapshot);
+    }
+  }
+
+  private persist(record: PersistedTaskBudgetRecord) {
+    record.revision++;
+    record.updatedAt = new Date().toISOString();
+    const snapshot = structuredClone(record);
+    if (this.persistence) {
+      this.persistence.saveTaskBudgetLedger(snapshot);
+      return;
+    }
+    if (this.persistAsync) {
+      this.persistAsync(snapshot);
+    }
+  }
+
+  /** 读取指定会话当前持久化的活跃逻辑任务锚点。 */
+  getSessionAnchor(sessionId: string): SessionLogicalTaskAnchor | undefined {
+    const persisted = this.persistence?.loadSessionActiveLogicalTask?.(sessionId);
+    if (persisted) {
+      this.sessionAnchors.set(sessionId, persisted);
+      return persisted;
+    }
+    return this.sessionAnchors.get(sessionId);
+  }
+
+  /** 绑定并同步持久化会话活跃逻辑任务锚点。 */
+  bindSessionLogicalTask(
+    sessionId: string,
+    logicalTaskId: string,
+    state: SessionLogicalTaskState,
+    sourceKind?: SessionLogicalTaskSourceKind,
+  ): SessionLogicalTaskAnchor {
+    const prev = this.getSessionAnchor(sessionId);
+    const resolvedKind = sourceKind ?? (prev?.logicalTaskId === logicalTaskId ? prev.sourceKind : inferSourceKind(logicalTaskId));
+    const anchor: SessionLogicalTaskAnchor = {
+      sessionId,
+      logicalTaskId,
+      state,
+      sourceKind: resolvedKind,
+      updatedAt: new Date().toISOString(),
+    };
+    this.sessionAnchors.set(sessionId, anchor);
+    this.persistence?.saveSessionActiveLogicalTask?.(anchor);
+    return anchor;
+  }
+
+  /**
+   * 统一解析某会话本轮消息应归属的逻辑任务 ID（堵住续发/增额恢复/重启/编排转对话绕过）：
+   * 1. 显式传入 explicitLogicalTaskId -> 强制复用；
+   * 2. 原锚点处于 paused -> 仅 newTask=true 才新建（原任务仍保持 paused），其余一律继承并触发暂停拦截；
+   * 3. 原锚点处于 resumed_after_increase / active -> 除 newTask=true 外一律继承原账本保留累计消耗；
+   * 4. 原锚点处于 completed -> 若为续发指令或上一任务为编排（workflow/dag）且未明确 newTask，自动继承关联原账本。
+   */
+  resolveSessionLogicalTask(
+    sessionId: string,
+    turnId: string,
+    options: { content?: string; newTask?: boolean; explicitLogicalTaskId?: string } = {},
+  ): { logicalTaskId: string; inherited: boolean; sourceKind: SessionLogicalTaskSourceKind } {
+    if (options.explicitLogicalTaskId) {
+      const explicitId = options.explicitLogicalTaskId;
+      const existing = this.loadRecord(explicitId);
+      const sourceKind = inferSourceKind(explicitId, existing?.kind);
+      return { logicalTaskId: explicitId, inherited: Boolean(existing), sourceKind };
+    }
+    const anchor = this.getSessionAnchor(sessionId);
+    const newLogicalId = `turn:${sessionId}:${turnId}`;
+    if (!anchor || options.newTask === true) {
+      return { logicalTaskId: newLogicalId, inherited: false, sourceKind: 'chat_standard' };
+    }
+
+    const linkedRecord = this.loadRecord(anchor.logicalTaskId);
+    const linkedPaused = linkedRecord?.status === 'paused' || anchor.state === 'paused';
+    if (linkedPaused) {
+      return {
+        logicalTaskId: anchor.logicalTaskId,
+        inherited: true,
+        sourceKind: anchor.sourceKind,
+      };
+    }
+
+    if (anchor.state === 'resumed_after_increase' || anchor.state === 'active') {
+      return {
+        logicalTaskId: anchor.logicalTaskId,
+        inherited: true,
+        sourceKind: anchor.sourceKind,
+      };
+    }
+
+    const isFollowup = Boolean(options.content && FOLLOWUP_INTENT_PATTERN.test(options.content));
+    if (anchor.sourceKind !== 'chat_standard' || isFollowup) {
+      return {
+        logicalTaskId: anchor.logicalTaskId,
+        inherited: true,
+        sourceKind: anchor.sourceKind,
+      };
+    }
+
+    return { logicalTaskId: newLogicalId, inherited: false, sourceKind: 'chat_standard' };
+  }
+
+  /** 在本轮正常结束且未触发预算暂停时，将锚点标记为 completed。 */
+  markSessionTaskCompleted(sessionId: string, logicalTaskId: string) {
+    const anchor = this.getSessionAnchor(sessionId);
+    if (anchor && anchor.logicalTaskId !== logicalTaskId) return;
+    const record = this.loadRecord(logicalTaskId);
+    if (record?.status === 'paused') {
+      this.bindSessionLogicalTask(sessionId, logicalTaskId, 'paused', inferSourceKind(logicalTaskId, record.kind));
+      return;
+    }
+    this.bindSessionLogicalTask(sessionId, logicalTaskId, 'completed', inferSourceKind(logicalTaskId, record?.kind));
+  }
+
+  /**
+   * 汇总当前在途预留（包含本进程活跃预留 + 崩溃重启后残留于 DB 中的未对账在途预留）。
+   */
+  private activeTotals(record: PersistedTaskBudgetRecord) {
+    let requests = 0;
+    let inputTokens = 0;
+    let uncachedTokens = 0;
+    let costUsd = 0;
+    let staleInFlight = 0;
+    const seenIds = new Set<string>();
+    for (const res of this.reservations.values()) {
+      if (res.settled || res.context.logicalTaskId !== record.logicalTaskId) continue;
+      seenIds.add(res.reservationId);
+      requests += 1;
+      inputTokens += Math.max(res.estimatedInputTokens, res.streamInputTokens);
+      uncachedTokens += Math.max(res.estimatedUncachedTokens, res.streamUncachedTokens);
+      costUsd += Math.max(res.estimatedCostUsd, res.streamCostUsd);
+    }
+    // 崩溃重启后 DB 中仍保留的在途预留必须计入占用下界，严禁清零穿透上限。
+    for (const persisted of record.inFlightReservations ?? []) {
+      if (seenIds.has(persisted.reservationId)) continue;
+      staleInFlight += 1;
+      requests += 1;
+      inputTokens += persisted.estimatedInputTokens;
+      uncachedTokens += persisted.estimatedUncachedTokens;
+      costUsd += persisted.estimatedCostUsd;
+    }
+    return { requests, inputTokens, uncachedTokens, costUsd, staleInFlight };
+  }
+
+  private guardedTotals(record: PersistedTaskBudgetRecord) {
+    const estIn = record.estimatedFallbackInputTokens ?? 0;
+    const estUncached = record.estimatedFallbackUncachedTokens ?? 0;
+    const estCost = record.estimatedFallbackCostUsd ?? 0;
+    return {
+      requests: record.requests,
+      inputTokens: record.totalInputTokens + estIn,
+      uncachedTokens: record.uncachedInputTokens + estUncached,
+      costUsd: record.knownCostSumUsd + estCost,
+      estimatedFallbackInputTokens: estIn,
+    };
+  }
+
+  private costStatusOf(record: PersistedTaskBudgetRecord): { knownCostUsd: number | null; costStatus: TaskCostStatus } {
+    if (record.knownCostRequests <= 0) {
+      return { knownCostUsd: null, costStatus: 'unknown' };
+    }
+    const rounded = Math.round(record.knownCostSumUsd * 1_000_000) / 1_000_000;
+    return {
+      knownCostUsd: rounded,
+      costStatus: record.unknownCostRequests > 0 ? 'partial' : 'exact',
+    };
+  }
+
+  private usageCompletenessOf(record: PersistedTaskBudgetRecord): UsageCompleteness {
+    if (record.usageKnownRequests <= 0) return 'unknown';
+    return record.usageUnknownRequests > 0 ? 'partial' : 'complete';
+  }
+
+  private cacheCoverageOf(record: PersistedTaskBudgetRecord): UsageCacheCoverage {
+    if (record.reportedCacheRequests <= 0) return 'unknown';
+    return record.unreportedCacheRequests <= 0 ? 'complete' : 'partial';
+  }
+
+  /** 保守估算单次请求的未命中输入 Token（绝不默认为 0）。 */
+  private estimateUncachedTokens(record: PersistedTaskBudgetRecord, estimatedInputTokens: number, explicit?: number): number {
+    if (explicit !== undefined && Number.isFinite(explicit) && explicit > 0) {
+      return Math.max(1, Math.trunc(explicit));
+    }
+    if (estimatedInputTokens <= 0) return 0;
+    if (record.reportedCacheRequests <= 0 || record.reportedInputTokens <= 0) {
+      // 尚无稳定缓存命中证据时，100% 保守预留为未命中输入。
+      return estimatedInputTokens;
+    }
+    const hitRate = Math.min(0.75, Math.max(0, record.cacheReadTokens / record.reportedInputTokens));
+    return Math.max(1, Math.ceil(estimatedInputTokens * (1 - hitRate)));
+  }
+
+  private resolvePricing(modelId?: string): ModelPricing | undefined {
+    return this.pricingResolver?.(modelId) ?? resolveKnownModelPricing(modelId);
+  }
+
+  /** 构建对外只读的预算状态快照。 */
+  snapshot(logicalTaskId: string): TaskBudgetSnapshot | undefined {
+    const record = this.loadRecord(logicalTaskId);
+    if (!record) return undefined;
+    const { knownCostUsd, costStatus } = this.costStatusOf(record);
+    const maxCost = record.limits.maxCostUsd ?? null;
+    const cacheCoverage = this.cacheCoverageOf(record);
+    const cacheHitRate = computeWeightedHitRate(
+      record.cacheReadTokens,
+      record.reportedInputTokens,
+      record.reportedCacheRequests,
+    );
+    const guarded = this.guardedTotals(record);
+    const inFlight = this.activeTotals(record);
+    const hardCostGuaranteed = !record.unknownPriceSeen && record.unknownCostRequests === 0;
+    return {
+      logicalTaskId: record.logicalTaskId,
+      status: record.status,
+      controlMode: record.controlMode,
+      hardCostGuaranteed,
+      limits: { ...record.limits },
+      used: {
+        agentExecutions: record.agentExecutions,
+        generationRequests: record.requests,
+        totalInputTokens: record.totalInputTokens,
+        reportedInputTokens: record.reportedInputTokens,
+        uncachedInputTokens: record.uncachedInputTokens,
+        cacheReadTokens: record.cacheReadTokens,
+        cacheCreationTokens: record.cacheCreationTokens,
+        cacheCoverage,
+        cacheHitRate,
+        outputTokens: record.outputTokens,
+        knownCostUsd,
+        costStatus,
+        usageCompleteness: this.usageCompletenessOf(record),
+        ...(guarded.estimatedFallbackInputTokens > 0 ? { estimatedTokensIncluded: guarded.estimatedFallbackInputTokens } : {}),
+        ...(inFlight.staleInFlight > 0 ? { unreconciledInFlightRequests: inFlight.staleInFlight } : {}),
+      },
+      remaining: {
+        generationRequests: Math.max(0, record.limits.maxGenerationRequests - guarded.requests - inFlight.staleInFlight),
+        totalInputTokens: Math.max(0, record.limits.maxTotalInputTokens - guarded.inputTokens - inFlight.inputTokens),
+        uncachedInputTokens: Math.max(0, record.limits.maxUncachedInputTokens - guarded.uncachedTokens - inFlight.uncachedTokens),
+        costUsd: maxCost !== null && knownCostUsd !== null
+          ? Math.max(0, Math.round((maxCost - guarded.costUsd) * 1_000_000) / 1_000_000)
+          : null,
+      },
+      warningDimensions: [...record.warningDimensions],
+      ...(record.pauseDimension ? { pauseDimension: record.pauseDimension } : {}),
+      ...(record.pauseReason ? { pauseReason: record.pauseReason } : {}),
+      ...(record.checkpointId ? { checkpointId: record.checkpointId } : {}),
+      increaseHistory: record.increaseHistory.map(item => ({ ...item })),
+      updatedAt: record.updatedAt,
+    };
+  }
+
+  /** 返回按阶段/尝试分组的用量明细。 */
+  breakdowns(logicalTaskId: string): TaskBudgetBreakdownItem[] {
+    const record = this.loadRecord(logicalTaskId);
+    if (!record) return [];
+    return Object.values(record.breakdowns).map(item => ({ ...item }));
+  }
+
+  /** 判断某逻辑任务当前是否已处于预算暂停态（用于派单/续跑前置拦截）。 */
+  isPaused(logicalTaskId: string): boolean {
+    return this.snapshot(logicalTaskId)?.status === 'paused';
+  }
+
+  /** 若已预算暂停则立即抛出 BudgetExhaustedError。 */
+  assertNotPaused(logicalTaskId: string) {
+    const snap = this.snapshot(logicalTaskId);
+    if (snap && snap.status === 'paused') {
+      throw new BudgetExhaustedError(
+        logicalTaskId,
+        snap.pauseDimension ?? 'requests',
+        snap,
+        snap.pauseReason ?? '本次任务预算已耗尽，已暂停后续执行；请确认增加预算后从检查点继续',
+      );
+    }
+  }
+
+  /** 初始化或绑定任务预算上限（仅在尚无记录时生效，重启/重试绝不归零）。 */
+  ensureTask(ctx: TaskBudgetContext, limitsOverride?: Partial<TaskBudgetLimit>): TaskBudgetSnapshot {
+    const record = this.getOrCreate(ctx, limitsOverride);
+    this.persist(record);
+    return this.snapshot(ctx.logicalTaskId)!;
+  }
+
+  /** 记录一次 Agent 执行（与内部 API 请求次数严格区分）。 */
+  recordAgentExecution(ctx: TaskBudgetContext) {
+    const record = this.getOrCreate(ctx);
+    record.agentExecutions += 1;
+    const item = this.ensureBreakdown(record, ctx);
+    item.agentExecutions += 1;
+    this.persist(record);
+  }
+
+  /** 记录可恢复检查点标识。 */
+  setCheckpoint(logicalTaskId: string, checkpointId: string) {
+    const record = this.loadRecord(logicalTaskId);
+    if (!record) return;
+    record.checkpointId = checkpointId;
+    this.persist(record);
+  }
+
+  private ensureBreakdown(record: PersistedTaskBudgetRecord, ctx: TaskBudgetContext): TaskBudgetBreakdownItem {
+    const phase = ctx.phase ?? 'main';
+    const key = [phase, ctx.stageId ?? '', ctx.attempt ?? 1, ctx.harnessId ?? '', ctx.modelId ?? ''].join('|');
+    let item = record.breakdowns[key];
+    if (!item) {
+      item = {
+        key,
+        phase,
+        ...(ctx.attempt !== undefined ? { attempt: ctx.attempt } : {}),
+        ...(ctx.stageId ? { stageId: ctx.stageId } : {}),
+        ...(ctx.harnessId ? { harnessId: ctx.harnessId } : {}),
+        ...(ctx.modelSource ? { modelSource: ctx.modelSource } : {}),
+        ...(ctx.providerName ? { providerName: ctx.providerName } : {}),
+        ...(ctx.modelId ? { modelId: ctx.modelId } : {}),
+        agentExecutions: 0,
+        generationRequests: 0,
+        inputTokens: 0,
+        uncachedInputTokens: 0,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
+        outputTokens: 0,
+        cacheHitRate: null,
+        knownCostUsd: null,
+        costStatus: 'unknown',
+        usageCompleteness: 'unknown',
+        controlMode: ctx.controlMode ?? record.controlMode,
+      };
+      record.breakdowns[key] = item;
+    }
+    return item;
+  }
+
+  private checkDimension(
+    record: PersistedTaskBudgetRecord,
+    projected: { requests: number; inputTokens: number; uncachedTokens: number; costUsd: number },
+  ): TaskBudgetDimension | undefined {
+    const { limits } = record;
+    if (projected.requests > limits.maxGenerationRequests) return 'requests';
+    if (projected.inputTokens > limits.maxTotalInputTokens) return 'total_input_tokens';
+    if (projected.uncachedTokens > limits.maxUncachedInputTokens) return 'uncached_input_tokens';
+    if (limits.maxCostUsd !== null && limits.maxCostUsd !== undefined && projected.costUsd > limits.maxCostUsd) {
+      return 'cost_usd';
+    }
+    return undefined;
+  }
+
+  private evaluateWarnings(record: PersistedTaskBudgetRecord) {
+    const ratio = record.limits.warningRatio ?? 0.75;
+    const guarded = this.guardedTotals(record);
+    const checks: Array<[TaskBudgetDimension, number, number | null | undefined]> = [
+      ['requests', guarded.requests, record.limits.maxGenerationRequests],
+      ['total_input_tokens', guarded.inputTokens, record.limits.maxTotalInputTokens],
+      ['uncached_input_tokens', guarded.uncachedTokens, record.limits.maxUncachedInputTokens],
+      ['cost_usd', guarded.costUsd, record.limits.maxCostUsd],
+    ];
+    for (const [dim, used, limit] of checks) {
+      if (limit === null || limit === undefined || limit <= 0) continue;
+      if (used >= limit * ratio && !record.warningDimensions.includes(dim)) {
+        record.warningDimensions.push(dim);
+        const snap = this.snapshot(record.logicalTaskId)!;
+        this.onWarning?.(snap, dim);
+      }
+    }
+  }
+
+  private pause(record: PersistedTaskBudgetRecord, dimension: TaskBudgetDimension, reason: string) {
+    const wasPaused = record.status === 'paused';
+    record.status = 'paused';
+    record.pauseDimension = dimension;
+    record.pauseReason = sanitizeReason(reason);
+    this.persist(record);
+    if (record.sessionId) {
+      this.bindSessionLogicalTask(
+        record.sessionId,
+        record.logicalTaskId,
+        'paused',
+        inferSourceKind(record.logicalTaskId, record.kind),
+      );
+    }
+    if (!wasPaused) {
+      this.onPaused?.(this.snapshot(record.logicalTaskId)!);
+    }
+  }
+
+  private pushRecentRequest(record: PersistedTaskBudgetRecord, entry: PersistedBudgetRequestRecord) {
+    record.recentRequests.push(entry);
+    if (record.recentRequests.length > MAX_RECENT_REQUESTS) {
+      record.recentRequests.splice(0, record.recentRequests.length - MAX_RECENT_REQUESTS);
+    }
+  }
+
+  private removePersistedReservation(record: PersistedTaskBudgetRecord, reservationId: string) {
+    if (!record.inFlightReservations?.length) return;
+    record.inFlightReservations = record.inFlightReservations.filter(item => item.reservationId !== reservationId);
+  }
+
+  /**
+   * 同步原子预留一次模型生成请求额度，并严格持久化在途预留记录。
+   * - 发送前保守估算未命中输入与已知模型费用，避免硬上限被穿透；
+   * - 写库失败立即回滚并抛错阻止上游请求。
+   */
+  reserveRequest(
+    ctx: TaskBudgetContext,
+    options: {
+      requestId?: string;
+      estimatedInputTokens?: number;
+      estimatedUncachedTokens?: number;
+      estimatedOutputTokens?: number;
+      limitsOverride?: Partial<TaskBudgetLimit>;
+    } = {},
+  ): TaskBudgetReservation {
+    const record = this.getOrCreate(ctx, options.limitsOverride);
+    const estInput = Math.max(0, Math.trunc(options.estimatedInputTokens ?? 0));
+    const estUncached = this.estimateUncachedTokens(record, estInput, options.estimatedUncachedTokens);
+    const pricing = this.resolvePricing(ctx.modelId);
+    const estCostUsd = pricing && estInput > 0
+      ? (computeKnownRequestCostUsd(pricing, {
+          inputTokens: estInput,
+          uncachedInputTokens: estUncached,
+          cacheReadInputTokens: Math.max(0, estInput - estUncached),
+          outputTokens: Math.max(0, Math.trunc(options.estimatedOutputTokens ?? 0)),
+        }) ?? 0)
+      : 0;
+    if (!pricing) {
+      record.unknownPriceSeen = true;
+    }
+
+    if (record.status === 'paused') {
+      const snap = this.snapshot(record.logicalTaskId)!;
+      this.pushRecentRequest(record, {
+        requestId: options.requestId ?? `blocked-${randomUUID()}`,
+        at: new Date().toISOString(),
+        phase: ctx.phase,
+        stageId: ctx.stageId,
+        harnessId: ctx.harnessId,
+        modelSource: ctx.modelSource,
+        providerName: ctx.providerName,
+        modelId: ctx.modelId,
+        source: 'relay',
+        cacheReported: false,
+        outcome: 'blocked',
+        retryReason: ctx.retryReason,
+      });
+      throw new BudgetExhaustedError(
+        record.logicalTaskId,
+        record.pauseDimension ?? 'requests',
+        snap,
+        record.pauseReason ?? '本次任务预算已耗尽，已拦截新模型请求；请增加预算后继续',
+      );
+    }
+
+    const guarded = this.guardedTotals(record);
+    const inFlight = this.activeTotals(record);
+    const exceeded = this.checkDimension(record, {
+      requests: guarded.requests + inFlight.requests + 1,
+      inputTokens: guarded.inputTokens + inFlight.inputTokens + estInput,
+      uncachedTokens: guarded.uncachedTokens + inFlight.uncachedTokens + estUncached,
+      costUsd: guarded.costUsd + inFlight.costUsd + estCostUsd,
+    });
+    if (exceeded) {
+      const reason = `已达到任务级${dimensionLabels[exceeded]}硬上限，已阻止新的模型生成请求并保留当前改动与恢复点。请确认增加预算后继续。`;
+      this.pause(record, exceeded, reason);
+      this.pushRecentRequest(record, {
+        requestId: options.requestId ?? `blocked-${randomUUID()}`,
+        at: new Date().toISOString(),
+        phase: ctx.phase,
+        stageId: ctx.stageId,
+        harnessId: ctx.harnessId,
+        modelSource: ctx.modelSource,
+        providerName: ctx.providerName,
+        modelId: ctx.modelId,
+        source: 'relay',
+        cacheReported: false,
+        outcome: 'blocked',
+        retryReason: ctx.retryReason,
+      });
+      throw new BudgetExhaustedError(record.logicalTaskId, exceeded, this.snapshot(record.logicalTaskId)!, reason);
+    }
+
+    const reservationId = randomUUID();
+    const at = new Date().toISOString();
+    const reservation: ActiveReservation = {
+      reservationId,
+      context: { ...ctx },
+      requestId: options.requestId,
+      estimatedInputTokens: estInput,
+      estimatedUncachedTokens: estUncached,
+      estimatedCostUsd: estCostUsd,
+      streamInputTokens: 0,
+      streamUncachedTokens: 0,
+      streamCacheReadTokens: 0,
+      streamCacheCreationTokens: 0,
+      streamOutputTokens: 0,
+      streamCostUsd: 0,
+      settled: false,
+      at,
+    };
+
+    record.inFlightReservations ??= [];
+    const persistedEntry: PersistedInFlightReservation = {
+      reservationId,
+      ...(options.requestId ? { requestId: options.requestId } : {}),
+      estimatedInputTokens: estInput,
+      estimatedUncachedTokens: estUncached,
+      estimatedCostUsd: estCostUsd,
+      phase: ctx.phase ?? 'main',
+      at,
+    };
+    this.reservations.set(reservationId, reservation);
+    record.inFlightReservations.push(persistedEntry);
+    try {
+      this.persistStrict(record);
+    } catch (error) {
+      // 写库失败立即回滚内存预留并抛出异常，严禁吞错放行上游请求。
+      this.reservations.delete(reservationId);
+      this.removePersistedReservation(record, reservationId);
+      throw new ApiError(
+        50001,
+        `无法持久化任务预算预留，已阻止模型请求以防预算失控：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
+    return {
+      reservationId,
+      logicalTaskId: record.logicalTaskId,
+      requestId: options.requestId,
+      updateStream: usage => {
+        if (reservation.settled) return;
+        const input = finiteNonNegative(usage.inputTokens);
+        const read = finiteNonNegative(usage.cacheReadInputTokens);
+        const creation = finiteNonNegative(usage.cacheCreationInputTokens);
+        const uncached = finiteNonNegative(usage.uncachedInputTokens) ??
+          (input !== undefined ? Math.max(0, input - (read ?? 0) - (creation ?? 0)) : undefined);
+        const output = finiteNonNegative(usage.outputTokens);
+        if (input !== undefined) reservation.streamInputTokens = Math.max(reservation.streamInputTokens, input);
+        if (uncached !== undefined) reservation.streamUncachedTokens = Math.max(reservation.streamUncachedTokens, uncached);
+        if (read !== undefined) reservation.streamCacheReadTokens = Math.max(reservation.streamCacheReadTokens, read);
+        if (creation !== undefined) reservation.streamCacheCreationTokens = Math.max(reservation.streamCacheCreationTokens, creation);
+        if (output !== undefined) reservation.streamOutputTokens = Math.max(reservation.streamOutputTokens, output);
+        const cost = computeKnownRequestCostUsd(this.resolvePricing(ctx.modelId), {
+          inputTokens: reservation.streamInputTokens || undefined,
+          uncachedInputTokens: reservation.streamUncachedTokens || undefined,
+          cacheReadInputTokens: reservation.streamCacheReadTokens || undefined,
+          cacheCreationInputTokens: reservation.streamCacheCreationTokens || undefined,
+          outputTokens: reservation.streamOutputTokens || undefined,
+        });
+        if (cost !== undefined) reservation.streamCostUsd = Math.max(reservation.streamCostUsd, cost);
+        const g = this.guardedTotals(record);
+        const liveTotals = this.activeTotals(record);
+        const dim = this.checkDimension(record, {
+          requests: g.requests + liveTotals.requests,
+          inputTokens: g.inputTokens + liveTotals.inputTokens,
+          uncachedTokens: g.uncachedTokens + liveTotals.uncachedTokens,
+          costUsd: g.costUsd + liveTotals.costUsd,
+        });
+        if (dim) {
+          this.pause(record, dim, `流式用量实时达到任务级${dimensionLabels[dim]}硬上限，已触发预算暂停并禁止后续请求。`);
+        }
+      },
+      settle: usage => {
+        if (reservation.settled) return;
+        reservation.settled = true;
+        this.reservations.delete(reservationId);
+        this.removePersistedReservation(record, reservationId);
+        this.commitSettledRequest(record, reservation, usage, this.resolvePricing(ctx.modelId));
+      },
+      cancel: () => {
+        if (reservation.settled) return;
+        reservation.settled = true;
+        this.reservations.delete(reservationId);
+        this.removePersistedReservation(record, reservationId);
+        this.persist(record);
+      },
+    };
+  }
+
+  private commitSettledRequest(
+    record: PersistedTaskBudgetRecord,
+    reservation: ActiveReservation,
+    usage: RequestUsageInput,
+    pricing: ModelPricing | undefined,
+  ) {
+    const requestId = usage.requestId ?? reservation.requestId ?? reservation.reservationId;
+    record.settledRequests ??= {};
+    const existing = record.settledRequests[requestId];
+
+    // 同一请求已被高权威 Relay 计量时，抑制 Adapter/CLI 重复累计。
+    if (existing && existing.source === 'relay' && usage.source !== 'relay') {
+      this.pushRecentRequest(record, {
+        requestId,
+        at: new Date().toISOString(),
+        phase: reservation.context.phase,
+        stageId: reservation.context.stageId,
+        harnessId: reservation.context.harnessId,
+        modelSource: reservation.context.modelSource,
+        providerName: reservation.context.providerName,
+        modelId: reservation.context.modelId,
+        source: usage.source,
+        cacheReported: Boolean(usage.cacheReported),
+        outcome: usage.outcome ?? 'complete',
+        duplicateSuppressed: true,
+      });
+      this.persist(record);
+      return;
+    }
+
+    const input = finiteNonNegative(usage.inputTokens);
+    const read = usage.cacheReported ? finiteNonNegative(usage.cacheReadInputTokens) : undefined;
+    const creation = usage.cacheCreationReported ? finiteNonNegative(usage.cacheCreationInputTokens) : undefined;
+    const uncached = finiteNonNegative(usage.uncachedInputTokens) ??
+      (input !== undefined ? Math.max(0, input - (read ?? 0) - (creation ?? 0)) : undefined);
+    const output = finiteNonNegative(usage.outputTokens);
+    const hasUsage = input !== undefined || output !== undefined;
+
+    const cost = computeKnownRequestCostUsd(pricing, {
+      inputTokens: input,
+      uncachedInputTokens: uncached,
+      cacheReadInputTokens: read,
+      cacheCreationInputTokens: creation,
+      outputTokens: output,
+    });
+    if (!pricing) record.unknownPriceSeen = true;
+
+    const effectivePhase = usage.outcome === 'error' ? 'failed_attempt' : (reservation.context.phase ?? 'main');
+    const item = this.ensureBreakdown(record, { ...reservation.context, phase: effectivePhase });
+
+    if (existing && existing.source === usage.source) {
+      // 同来源流式快照更新：不增加请求次数，仅合并正向差值，杜绝重复计次与漏计后续增量。
+      const newInput = input ?? existing.inputTokens;
+      const newRead = read ?? existing.cacheReadTokens;
+      const newCreation = creation ?? existing.cacheCreationTokens;
+      const newUncached = uncached ?? existing.uncachedInputTokens;
+      const newOutput = output ?? existing.outputTokens;
+      const newCost = cost ?? existing.costUsd;
+
+      const deltaInput = Math.max(0, newInput - existing.inputTokens);
+      const deltaRead = Math.max(0, newRead - existing.cacheReadTokens);
+      const deltaCreation = Math.max(0, newCreation - existing.cacheCreationTokens);
+      const deltaUncached = Math.max(0, newUncached - existing.uncachedInputTokens);
+      const deltaOutput = Math.max(0, newOutput - existing.outputTokens);
+      const deltaCost = Math.max(0, newCost - existing.costUsd);
+      const hasDelta = deltaInput > 0 || deltaRead > 0 || deltaCreation > 0 || deltaUncached > 0 || deltaOutput > 0 || deltaCost > 0;
+
+      if (!hasDelta && (existing.hasUsage || !hasUsage)) {
+        this.pushRecentRequest(record, {
+          requestId,
+          at: new Date().toISOString(),
+          phase: reservation.context.phase,
+          stageId: reservation.context.stageId,
+          harnessId: reservation.context.harnessId,
+          modelSource: reservation.context.modelSource,
+          providerName: reservation.context.providerName,
+          modelId: reservation.context.modelId,
+          source: usage.source,
+          cacheReported: Boolean(usage.cacheReported),
+          outcome: usage.outcome ?? 'complete',
+          duplicateSuppressed: true,
+        });
+        this.persist(record);
+        return;
+      }
+
+      if (!existing.hasUsage && hasUsage) {
+        record.usageUnknownRequests = Math.max(0, record.usageUnknownRequests - 1);
+        record.usageKnownRequests += 1;
+        record.estimatedFallbackInputTokens = Math.max(0, (record.estimatedFallbackInputTokens ?? 0) - existing.estimatedFallbackInputTokens);
+        record.estimatedFallbackUncachedTokens = Math.max(0, (record.estimatedFallbackUncachedTokens ?? 0) - existing.estimatedFallbackUncachedTokens);
+        record.estimatedFallbackCostUsd = Math.max(0, (record.estimatedFallbackCostUsd ?? 0) - existing.estimatedFallbackCostUsd);
+        existing.estimatedFallbackInputTokens = 0;
+        existing.estimatedFallbackUncachedTokens = 0;
+        existing.estimatedFallbackCostUsd = 0;
+        existing.hasUsage = true;
+      }
+
+      record.totalInputTokens += deltaInput;
+      record.uncachedInputTokens += deltaUncached;
+      record.cacheReadTokens += deltaRead;
+      record.cacheCreationTokens += deltaCreation;
+      record.outputTokens += deltaOutput;
+      if (usage.cacheReported && deltaInput > 0) {
+        if (!existing.cacheReported) {
+          record.reportedCacheRequests += 1;
+          record.reportedInputTokens += newInput;
+        } else {
+          record.reportedInputTokens += deltaInput;
+        }
+        existing.cacheReported = true;
+      } else if (usage.cacheReported && !existing.cacheReported && newInput > 0) {
+        record.reportedCacheRequests += 1;
+        record.reportedInputTokens += newInput;
+        existing.cacheReported = true;
+      }
+      if (deltaCost > 0) {
+        if (!existing.costKnown && cost !== undefined) {
+          record.unknownCostRequests = Math.max(0, record.unknownCostRequests - 1);
+          record.knownCostRequests += 1;
+          existing.costKnown = true;
+        }
+        record.knownCostSumUsd += deltaCost;
+      }
+
+      item.inputTokens += deltaInput;
+      item.uncachedInputTokens += deltaUncached;
+      item.cacheReadTokens += deltaRead;
+      item.cacheCreationTokens += deltaCreation;
+      item.outputTokens += deltaOutput;
+      if (deltaCost > 0) {
+        item.knownCostUsd = Math.round(((item.knownCostUsd ?? 0) + deltaCost) * 1_000_000) / 1_000_000;
+        item.costStatus = item.costStatus === 'unknown' ? 'exact' : item.costStatus;
+      }
+      if (existing.cacheReported && item.inputTokens > 0) {
+        item.cacheHitRate = Math.min(100, Math.round((item.cacheReadTokens / item.inputTokens) * 1000) / 10);
+      }
+
+      existing.inputTokens = newInput;
+      existing.uncachedInputTokens = newUncached;
+      existing.cacheReadTokens = newRead;
+      existing.cacheCreationTokens = newCreation;
+      existing.outputTokens = newOutput;
+      existing.costUsd = newCost;
+      if (usage.turnKey && !existing.turnKey) existing.turnKey = usage.turnKey;
+      existing.updatedAt = new Date().toISOString();
+
+      this.pushRecentRequest(record, {
+        requestId,
+        at: existing.updatedAt,
+        phase: reservation.context.phase,
+        stageId: reservation.context.stageId,
+        harnessId: reservation.context.harnessId,
+        modelSource: reservation.context.modelSource,
+        providerName: reservation.context.providerName,
+        modelId: reservation.context.modelId,
+        source: usage.source,
+        inputTokens: newInput,
+        uncachedInputTokens: newUncached,
+        cacheReadTokens: newRead,
+        cacheCreationTokens: newCreation,
+        outputTokens: newOutput,
+        cacheReported: existing.cacheReported,
+        ...(existing.costKnown ? { knownCostUsd: Math.round(newCost * 1_000_000) / 1_000_000 } : { costUnknown: true }),
+        outcome: usage.outcome ?? 'complete',
+      });
+    } else {
+      // 新请求首次结算
+      record.requests += 1;
+      let fallbackIn = 0;
+      let fallbackUncached = 0;
+      let fallbackCost = 0;
+      if (hasUsage) {
+        record.usageKnownRequests += 1;
+      } else {
+        // 真实 usage 缺失：标记未知，同时保守计入发送前预估作为预算守卫下界，杜绝归 0 放行。
+        record.usageUnknownRequests += 1;
+        fallbackIn = reservation.estimatedInputTokens;
+        fallbackUncached = reservation.estimatedUncachedTokens;
+        fallbackCost = reservation.estimatedCostUsd;
+        record.estimatedFallbackInputTokens = (record.estimatedFallbackInputTokens ?? 0) + fallbackIn;
+        record.estimatedFallbackUncachedTokens = (record.estimatedFallbackUncachedTokens ?? 0) + fallbackUncached;
+        record.estimatedFallbackCostUsd = (record.estimatedFallbackCostUsd ?? 0) + fallbackCost;
+      }
+
+      if (input !== undefined) {
+        record.totalInputTokens += input;
+        if (usage.cacheReported) {
+          record.reportedCacheRequests += 1;
+          record.reportedInputTokens += input;
+          record.cacheReadTokens += read ?? 0;
+        } else {
+          record.unreportedCacheRequests += 1;
+        }
+      }
+      if (creation !== undefined) record.cacheCreationTokens += creation;
+      if (uncached !== undefined) record.uncachedInputTokens += uncached;
+      if (output !== undefined) record.outputTokens += output;
+
+      if (cost !== undefined) {
+        record.knownCostSumUsd += cost;
+        record.knownCostRequests += 1;
+      } else {
+        record.unknownCostRequests += 1;
+      }
+
+      item.generationRequests += 1;
+      if (input !== undefined) item.inputTokens += input;
+      if (uncached !== undefined) item.uncachedInputTokens += uncached;
+      if (read !== undefined) item.cacheReadTokens += read;
+      if (creation !== undefined) item.cacheCreationTokens += creation;
+      if (output !== undefined) item.outputTokens += output;
+      if (cost !== undefined) {
+        item.knownCostUsd = Math.round(((item.knownCostUsd ?? 0) + cost) * 1_000_000) / 1_000_000;
+        item.costStatus = item.costStatus === 'unknown' ? 'exact' : item.costStatus;
+      } else if (item.knownCostUsd !== null) {
+        item.costStatus = 'partial';
+      }
+      if (usage.cacheReported && input !== undefined) {
+        const statKey = `${record.logicalTaskId}::${item.key}`;
+        const stat = this.breakdownCacheStats.get(statKey) ?? { reportedInputTokens: 0, reportedCacheRequests: 0 };
+        stat.reportedInputTokens += input;
+        stat.reportedCacheRequests += 1;
+        this.breakdownCacheStats.set(statKey, stat);
+        item.cacheHitRate = computeWeightedHitRate(item.cacheReadTokens, stat.reportedInputTokens, stat.reportedCacheRequests);
+      }
+      if (hasUsage) {
+        item.usageCompleteness = item.usageCompleteness === 'partial' ? 'partial' : 'complete';
+      } else {
+        item.usageCompleteness = item.generationRequests > 1 && item.usageCompleteness === 'complete' ? 'partial' : 'unknown';
+      }
+
+      const settledState: PersistedSettledRequestState = {
+        source: usage.source,
+        ...(usage.turnKey ? { turnKey: usage.turnKey } : {}),
+        inputTokens: input ?? 0,
+        uncachedInputTokens: uncached ?? 0,
+        cacheReadTokens: read ?? 0,
+        cacheCreationTokens: creation ?? 0,
+        outputTokens: output ?? 0,
+        costUsd: cost ?? 0,
+        costKnown: cost !== undefined,
+        hasUsage,
+        cacheReported: Boolean(usage.cacheReported),
+        cacheCreationReported: Boolean(usage.cacheCreationReported),
+        estimatedFallbackInputTokens: fallbackIn,
+        estimatedFallbackUncachedTokens: fallbackUncached,
+        estimatedFallbackCostUsd: fallbackCost,
+        phase: effectivePhase,
+        breakdownKey: item.key,
+        updatedAt: new Date().toISOString(),
+      };
+      record.settledRequests[requestId] = settledState;
+      pruneMapObject(record.settledRequests, MAX_SETTLED_REQUESTS);
+
+      this.pushRecentRequest(record, {
+        requestId,
+        at: settledState.updatedAt,
+        phase: reservation.context.phase,
+        stageId: reservation.context.stageId,
+        harnessId: reservation.context.harnessId,
+        modelSource: reservation.context.modelSource,
+        providerName: reservation.context.providerName,
+        modelId: reservation.context.modelId,
+        source: usage.source,
+        ...(input !== undefined ? { inputTokens: input } : {}),
+        ...(uncached !== undefined ? { uncachedInputTokens: uncached } : {}),
+        ...(read !== undefined ? { cacheReadTokens: read } : {}),
+        ...(creation !== undefined ? { cacheCreationTokens: creation } : {}),
+        ...(output !== undefined ? { outputTokens: output } : {}),
+        cacheReported: Boolean(usage.cacheReported),
+        ...(cost !== undefined ? { knownCostUsd: Math.round(cost * 1_000_000) / 1_000_000 } : { costUnknown: true }),
+        outcome: usage.outcome ?? 'complete',
+        ...(reservation.context.retryReason ? { retryReason: reservation.context.retryReason } : {}),
+      });
+    }
+
+    this.evaluateWarnings(record);
+    const guarded = this.guardedTotals(record);
+    const exceeded = this.checkDimension(record, {
+      requests: guarded.requests,
+      inputTokens: guarded.inputTokens,
+      uncachedTokens: guarded.uncachedTokens,
+      costUsd: guarded.costUsd,
+    });
+    if (exceeded && record.status !== 'paused') {
+      this.pause(record, exceeded, `任务已达到${dimensionLabels[exceeded]}硬上限，已停止后续请求并保留当前改动与检查点。`);
+      return;
+    }
+    if (record.warningDimensions.length > 0 && record.status === 'ok') {
+      record.status = 'warning';
+    }
+    this.persist(record);
+  }
+
+  /**
+   * 终态权威汇总对账：
+   * - 若本 turnKey 已有单请求明细入账且汇总未超过已入账值，不新增请求数也不重复加 Token；
+   * - 若流式阶段遗漏部分尾量，仅补正向缺口；
+   * - 若完全无单请求明细（纯汇总引擎），仅首次计 1 次请求并持久化防重启重复。
+   */
+  reconcileTurnUsage(
+    ctx: TaskBudgetContext,
+    turnKey: string,
+    totals: Omit<RequestUsageInput, 'requestId' | 'turnKey'>,
+  ): { paused: boolean; error?: BudgetExhaustedError; snapshot: TaskBudgetSnapshot; deltaApplied: boolean } {
+    const observedCtx: TaskBudgetContext = {
+      ...ctx,
+      controlMode: ctx.controlMode ?? 'advisory_stream',
+    };
+    const record = this.getOrCreate(observedCtx);
+    record.settledRequests ??= {};
+    record.reconciledTurns ??= {};
+
+    let summedCount = 0;
+    let summedIn = 0;
+    let summedUncached = 0;
+    let summedRead = 0;
+    let summedCreation = 0;
+    let summedOut = 0;
+    for (const item of Object.values(record.settledRequests)) {
+      if (item.turnKey !== turnKey) continue;
+      summedCount += 1;
+      summedIn += item.inputTokens;
+      summedUncached += item.uncachedInputTokens;
+      summedRead += item.cacheReadTokens;
+      summedCreation += item.cacheCreationTokens;
+      summedOut += item.outputTokens;
+    }
+
+    const prevRecon = record.reconciledTurns[turnKey];
+    const targetIn = finiteNonNegative(totals.inputTokens) ?? 0;
+    const targetRead = totals.cacheReported ? (finiteNonNegative(totals.cacheReadInputTokens) ?? 0) : 0;
+    const targetCreation = totals.cacheCreationReported ? (finiteNonNegative(totals.cacheCreationInputTokens) ?? 0) : 0;
+    const targetUncached = finiteNonNegative(totals.uncachedInputTokens) ?? Math.max(0, targetIn - targetRead - targetCreation);
+    const targetOut = finiteNonNegative(totals.outputTokens) ?? 0;
+
+    if (summedCount === 0 && !prevRecon?.countedSyntheticRequest) {
+      // 完全没有单请求明细，按合成 ID 首次记账并标记已对账。
+      const syntheticId = `${turnKey}:final`;
+      const res = this.recordObservedUsage(observedCtx, { ...totals, requestId: syntheticId, turnKey });
+      record.reconciledTurns[turnKey] = {
+        inputTokens: targetIn,
+        uncachedInputTokens: targetUncached,
+        cacheReadTokens: targetRead,
+        cacheCreationTokens: targetCreation,
+        outputTokens: targetOut,
+        countedSyntheticRequest: true,
+        updatedAt: new Date().toISOString(),
+      };
+      pruneMapObject(record.reconciledTurns, MAX_RECONCILED_TURNS);
+      this.persist(record);
+      return { ...res, deltaApplied: true };
+    }
+
+    const baseIn = Math.max(summedIn, prevRecon?.inputTokens ?? 0);
+    const baseUncached = Math.max(summedUncached, prevRecon?.uncachedInputTokens ?? 0);
+    const baseRead = Math.max(summedRead, prevRecon?.cacheReadTokens ?? 0);
+    const baseCreation = Math.max(summedCreation, prevRecon?.cacheCreationTokens ?? 0);
+    const baseOut = Math.max(summedOut, prevRecon?.outputTokens ?? 0);
+
+    const deltaIn = Math.max(0, targetIn - baseIn);
+    const deltaUncached = Math.max(0, targetUncached - baseUncached);
+    const deltaRead = Math.max(0, targetRead - baseRead);
+    const deltaCreation = Math.max(0, targetCreation - baseCreation);
+    const deltaOut = Math.max(0, targetOut - baseOut);
+    const deltaApplied = deltaIn > 0 || deltaUncached > 0 || deltaRead > 0 || deltaCreation > 0 || deltaOut > 0;
+
+    if (deltaApplied) {
+      record.totalInputTokens += deltaIn;
+      record.uncachedInputTokens += deltaUncached;
+      record.cacheReadTokens += deltaRead;
+      record.cacheCreationTokens += deltaCreation;
+      record.outputTokens += deltaOut;
+      if (totals.cacheReported && deltaIn > 0) {
+        record.reportedInputTokens += deltaIn;
+      }
+      const item = this.ensureBreakdown(record, observedCtx);
+      item.inputTokens += deltaIn;
+      item.uncachedInputTokens += deltaUncached;
+      item.cacheReadTokens += deltaRead;
+      item.cacheCreationTokens += deltaCreation;
+      item.outputTokens += deltaOut;
+      const deltaCost = computeKnownRequestCostUsd(this.resolvePricing(observedCtx.modelId), {
+        inputTokens: deltaIn,
+        uncachedInputTokens: deltaUncached,
+        cacheReadInputTokens: deltaRead,
+        cacheCreationInputTokens: deltaCreation,
+        outputTokens: deltaOut,
+      });
+      if (deltaCost !== undefined && deltaCost > 0) {
+        record.knownCostSumUsd += deltaCost;
+        item.knownCostUsd = Math.round(((item.knownCostUsd ?? 0) + deltaCost) * 1_000_000) / 1_000_000;
+      }
+    }
+
+    record.reconciledTurns[turnKey] = {
+      inputTokens: Math.max(baseIn, targetIn),
+      uncachedInputTokens: Math.max(baseUncached, targetUncached),
+      cacheReadTokens: Math.max(baseRead, targetRead),
+      cacheCreationTokens: Math.max(baseCreation, targetCreation),
+      outputTokens: Math.max(baseOut, targetOut),
+      countedSyntheticRequest: Boolean(prevRecon?.countedSyntheticRequest),
+      updatedAt: new Date().toISOString(),
+    };
+    pruneMapObject(record.reconciledTurns, MAX_RECONCILED_TURNS);
+
+    this.evaluateWarnings(record);
+    const guarded = this.guardedTotals(record);
+    const exceeded = this.checkDimension(record, {
+      requests: guarded.requests,
+      inputTokens: guarded.inputTokens,
+      uncachedTokens: guarded.uncachedTokens,
+      costUsd: guarded.costUsd,
+    });
+    if (exceeded && record.status !== 'paused') {
+      this.pause(record, exceeded, `终态对账用量达到任务级${dimensionLabels[exceeded]}硬上限，已停止后续执行。`);
+    } else {
+      this.persist(record);
+    }
+    const snap = this.snapshot(record.logicalTaskId)!;
+    if (snap.status === 'paused') {
+      return {
+        paused: true,
+        error: new BudgetExhaustedError(
+          record.logicalTaskId,
+          snap.pauseDimension ?? 'requests',
+          snap,
+          snap.pauseReason ?? '外部引擎终态用量已达到任务预算上限',
+        ),
+        snapshot: snap,
+        deltaApplied,
+      };
+    }
+    return { paused: false, snapshot: snap, deltaApplied };
+  }
+
+  /**
+   * 供外部原生 CLI（绕过本机 Relay）在流式回调中实时入账。
+   * 强制标记 controlMode='advisory_stream'，按 requestId 跨重启幂等合并去重。
+   */
+  recordObservedUsage(
+    ctx: TaskBudgetContext,
+    usage: RequestUsageInput,
+  ): { paused: boolean; error?: BudgetExhaustedError; snapshot: TaskBudgetSnapshot } {
+    const observedCtx: TaskBudgetContext = {
+      ...ctx,
+      controlMode: ctx.controlMode ?? 'advisory_stream',
+    };
+    const record = this.getOrCreate(observedCtx);
+    const requestId = usage.requestId ?? randomUUID();
+    const reservation: ActiveReservation = {
+      reservationId: randomUUID(),
+      context: observedCtx,
+      requestId,
+      estimatedInputTokens: 0,
+      estimatedUncachedTokens: 0,
+      estimatedCostUsd: 0,
+      streamInputTokens: 0,
+      streamUncachedTokens: 0,
+      streamCacheReadTokens: 0,
+      streamCacheCreationTokens: 0,
+      streamOutputTokens: 0,
+      streamCostUsd: 0,
+      settled: true,
+      at: new Date().toISOString(),
+    };
+    this.commitSettledRequest(record, reservation, { ...usage, requestId }, this.resolvePricing(observedCtx.modelId));
+    const snap = this.snapshot(record.logicalTaskId)!;
+    if (snap.status === 'paused') {
+      const error = new BudgetExhaustedError(
+        record.logicalTaskId,
+        snap.pauseDimension ?? 'requests',
+        snap,
+        snap.pauseReason ?? '外部引擎实时用量已达到任务预算上限，已尽早中止执行并保留当前进度',
+      );
+      return { paused: true, error, snapshot: snap };
+    }
+    return { paused: false, snapshot: snap };
+  }
+
+  /**
+   * 仅允许在用户明确增加预算后提升硬上限并解除暂停状态。
+   * 同步将对应会话锚点写为 resumed_after_increase，后续“继续”必继承原任务账本。
+   */
+  increaseBudget(
+    logicalTaskId: string,
+    delta: {
+      addedRequests?: number;
+      addedInputTokens?: number;
+      addedUncachedInputTokens?: number;
+      addedCostUsd?: number;
+      reason?: string;
+    },
+  ): TaskBudgetSnapshot {
+    const record = this.loadRecord(logicalTaskId);
+    if (!record) throw new ApiError(40401, '未找到对应的任务预算账本');
+    const addReq = Math.max(0, Math.trunc(delta.addedRequests ?? 0));
+    const addIn = Math.max(0, Math.trunc(delta.addedInputTokens ?? 0));
+    const addUncached = Math.max(0, Math.trunc(delta.addedUncachedInputTokens ?? 0));
+    const addCost = typeof delta.addedCostUsd === 'number' && Number.isFinite(delta.addedCostUsd) && delta.addedCostUsd > 0
+      ? delta.addedCostUsd : 0;
+    if (!addReq && !addIn && !addUncached && !addCost) {
+      throw new ApiError(40001, '请至少增加一项正数预算额度后再继续任务');
+    }
+    if (addReq) record.limits.maxGenerationRequests += addReq;
+    if (addIn) record.limits.maxTotalInputTokens += addIn;
+    if (addUncached) record.limits.maxUncachedInputTokens += addUncached;
+    if (addCost) record.limits.maxCostUsd = (record.limits.maxCostUsd ?? record.knownCostSumUsd) + addCost;
+    record.increaseHistory.push({
+      at: new Date().toISOString(),
+      ...(addReq ? { addedRequests: addReq } : {}),
+      ...(addIn ? { addedInputTokens: addIn } : {}),
+      ...(addUncached ? { addedUncachedInputTokens: addUncached } : {}),
+      ...(addCost ? { addedCostUsd: addCost } : {}),
+      ...(delta.reason ? { reason: sanitizeReason(delta.reason) } : {}),
+    });
+    const guarded = this.guardedTotals(record);
+    const stillExceeded = this.checkDimension(record, {
+      requests: guarded.requests,
+      inputTokens: guarded.inputTokens,
+      uncachedTokens: guarded.uncachedTokens,
+      costUsd: guarded.costUsd,
+    });
+    if (!stillExceeded) {
+      record.status = 'ok';
+      record.pauseDimension = undefined;
+      record.pauseReason = undefined;
+      if (record.sessionId) {
+        this.bindSessionLogicalTask(
+          record.sessionId,
+          record.logicalTaskId,
+          'resumed_after_increase',
+          inferSourceKind(record.logicalTaskId, record.kind),
+        );
+      }
+    } else {
+      record.pauseDimension = stillExceeded;
+      record.pauseReason = `增加预算后仍超出${dimensionLabels[stillExceeded]}上限，请继续提高对应额度。`;
+    }
+    this.persist(record);
+    return this.snapshot(logicalTaskId)!;
+  }
+
+  /** 导出脱敏后的成本与缓存前缀诊断 JSON（严禁含 API Key、鉴权头、源码或工具正文）。 */
+  exportDiagnostics(logicalTaskId: string, appVersion = VERSION): TaskBudgetDiagnosticsReport | undefined {
+    const snap = this.snapshot(logicalTaskId);
+    const record = this.loadRecord(logicalTaskId);
+    if (!snap || !record) return undefined;
+    const prefixEntries = this.prefixStore?.list(logicalTaskId) ?? [];
+    return {
+      generatedAt: new Date().toISOString(),
+      appVersion,
+      logicalTaskId: record.logicalTaskId,
+      ...(record.sessionId ? { sessionId: record.sessionId } : {}),
+      ...(record.runId ? { runId: record.runId } : {}),
+      controlMode: record.controlMode,
+      status: record.status,
+      budget: snap,
+      breakdowns: this.breakdowns(logicalTaskId),
+      requests: record.recentRequests.map(item => ({
+        requestId: item.requestId,
+        at: item.at,
+        ...(item.phase ? { phase: item.phase } : {}),
+        ...(item.stageId ? { stageId: item.stageId } : {}),
+        ...(item.harnessId ? { harnessId: item.harnessId } : {}),
+        ...(item.modelSource ? { modelSource: item.modelSource } : {}),
+        ...(item.modelId ? { modelId: item.modelId } : {}),
+        source: item.source,
+        ...(item.inputTokens !== undefined ? { inputTokens: item.inputTokens } : {}),
+        ...(item.uncachedInputTokens !== undefined ? { uncachedInputTokens: item.uncachedInputTokens } : {}),
+        ...(item.cacheReadTokens !== undefined ? { cacheReadTokens: item.cacheReadTokens } : {}),
+        ...(item.cacheCreationTokens !== undefined ? { cacheCreationTokens: item.cacheCreationTokens } : {}),
+        ...(item.outputTokens !== undefined ? { outputTokens: item.outputTokens } : {}),
+        cacheReported: item.cacheReported,
+        outcome: item.outcome,
+        ...(item.retryReason ? { retryReason: sanitizeReason(item.retryReason) } : {}),
+        ...(item.duplicateSuppressed ? { duplicateSuppressed: true } : {}),
+      })),
+      prefixDiagnostics: prefixEntries.map(item => ({
+        requestId: item.requestId,
+        at: item.at,
+        protocol: item.protocol,
+        ...(item.phase ? { phase: item.phase } : {}),
+        ...(item.modelId ? { modelId: item.modelId } : {}),
+        ...(item.connectionIdentity ? { connectionIdentity: item.connectionIdentity } : {}),
+        invalidationReason: item.invalidationReason,
+        ...(item.protocolFallback ? { protocolFallback: item.protocolFallback } : {}),
+        totalBytes: item.totalBytes,
+        stablePrefixBytes: item.stablePrefixBytes,
+        simulatedPrefixRatio: item.simulatedPrefixRatio,
+        firstDiffSegment: item.firstDiffSegment,
+        segmentCount: item.segmentCount,
+        hasCacheControl: item.hasCacheControl,
+      })),
+      continuityEvents: this.prefixStore?.listContinuity(logicalTaskId) ?? [],
+      notice: '本报告已脱敏，不含 API Key、鉴权头、源码正文或工具正文；simulatedPrefixRatio 为本地出站前缀模拟比对指标，真实缓存命中率以厂商 usage 上报为准。' +
+        (snap.hardCostGuaranteed ? '' : ' 当前存在未知单价模型请求，无法提供硬费用上限保证。'),
+    };
+  }
+}

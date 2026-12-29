@@ -5,6 +5,7 @@ import { redactSensitiveText } from '../shared/redaction.ts';
 import type { Store } from '../storage/db.ts';
 import { COMPACTION_SYSTEM_PROMPT, uncompressedMessages } from './history-messages.ts';
 import type { Models, ModelTransportOverride } from './models.ts';
+import type { TaskBudgetLedger, TaskBudgetReservation } from './task-budget.ts';
 import { filterCurrentWorkflowReports } from './workflow-report-history.ts';
 
 type Selection = { id: string; provider: ModelProvider; transport?: ModelTransportOverride };
@@ -40,6 +41,8 @@ type Deps = {
   signal: AbortSignal;
   /** 历史消息少于此值时没必要预生成摘要，与自动压缩触发门槛保持一致。 */
   minHistory?: number;
+  /** 可选任务预算账本：后台压缩同样是付费请求，必须受同一逻辑任务预算约束。 */
+  budgetLedger?: TaskBudgetLedger;
 };
 
 type InFlightEntry = {
@@ -57,6 +60,7 @@ export class BackgroundSummarizer {
   private readonly models: Models;
   private readonly signal: AbortSignal;
   private readonly minHistory: number;
+  private readonly budgetLedger?: TaskBudgetLedger;
   private readonly cache = new Map<string, BackgroundSummary>();
   private readonly inFlight = new Map<string, InFlightEntry>();
   private readonly sessionGenerations = new Map<string, number>();
@@ -68,11 +72,12 @@ export class BackgroundSummarizer {
     inputTokens: 0, outputTokens: 0, totalMs: 0,
   };
 
-  constructor({ store, models, signal, minHistory = 4 }: Deps) {
+  constructor({ store, models, signal, minHistory = 4, budgetLedger }: Deps) {
     this.store = store;
     this.models = models;
     this.signal = signal;
     this.minHistory = minHistory;
+    this.budgetLedger = budgetLedger;
   }
 
   private currentGeneration(sessionId: string): number {
@@ -256,24 +261,55 @@ export class BackgroundSummarizer {
       let text = '';
       let inputTokens: number | undefined;
       let outputTokens: number | undefined;
+      let reservation: TaskBudgetReservation | undefined;
+      let budgetLogicalId: string | undefined;
       const requestStartedAt = performance.now();
       try {
         // 取得模型名额后再次核对开关、取消信号与代次，避免排队期间失效后仍发起请求。
         if (this.isStale(sessionId, controller, enforceEnabled, gen, globalGen)) return;
         const current = this.models.utility();
         if (!current || this.connectionVersion(current) !== version) return;
+        const promptPayload = JSON.stringify({
+          已有摘要: cursor > 0 && session.summaryText ? redactSensitiveText(session.summaryText) : null,
+          新增对话: history.map(({ role, content }) => ({ role, content })),
+        });
+        if (this.budgetLedger) {
+          budgetLogicalId = this.budgetLedger.getSessionAnchor(sessionId)?.logicalTaskId ?? `turn:${sessionId}:bg-compact`;
+          if (this.budgetLedger.isPaused(budgetLogicalId)) return;
+          const estInput = Math.max(64, Math.ceil((COMPACTION_SYSTEM_PROMPT.length + promptPayload.length) / 4));
+          reservation = this.budgetLedger.reserveRequest(
+            {
+              logicalTaskId: budgetLogicalId,
+              sessionId,
+              phase: 'compaction',
+              harnessId: 'creaone-native',
+              modelSource: 'creaone',
+              providerName: current.provider.name,
+              modelId: current.id,
+              controlMode: 'enforced_pre_request',
+            },
+            { requestId: `bg-compact:${sessionId}:${latestSeq}`, estimatedInputTokens: estInput },
+          );
+        }
         const result = await generateText({
           model: this.models.connect(current), maxOutputTokens: 2048, maxRetries: 0,
           abortSignal: AbortSignal.any([this.signal, controller.signal, AbortSignal.timeout(60_000)]),
           system: COMPACTION_SYSTEM_PROMPT,
-          prompt: JSON.stringify({
-            已有摘要: cursor > 0 && session.summaryText ? redactSensitiveText(session.summaryText) : null,
-            新增对话: history.map(({ role, content }) => ({ role, content })),
-          }),
+          prompt: promptPayload,
         });
         text = result.text;
         inputTokens = result.usage?.inputTokens;
         outputTokens = result.usage?.outputTokens;
+        reservation?.settle({
+          requestId: reservation.requestId,
+          source: 'provider',
+          inputTokens: inputTokens ?? undefined,
+          outputTokens: outputTokens ?? undefined,
+          cacheReadInputTokens: result.usage?.cachedInputTokens ?? undefined,
+          cacheReported: result.usage?.cachedInputTokens !== undefined,
+          outcome: 'complete',
+        });
+        reservation = undefined;
         this.store.recordUtilityUsage({
           kind: 'background_summary', sessionId, workspaceId: session.workspaceId,
           providerId: current.provider.id, modelId: current.id, route: 'utility', status: 'ok',
@@ -282,6 +318,15 @@ export class BackgroundSummarizer {
           firstTokenMs: null, latencyMs: performance.now() - requestStartedAt,
         });
       } catch (error) {
+        if (reservation) {
+          reservation.settle({
+            requestId: reservation.requestId,
+            source: 'provider',
+            cacheReported: false,
+            outcome: this.signal.aborted || controller.signal.aborted ? 'cancelled' : 'error',
+          });
+          reservation = undefined;
+        }
         this.store.recordUtilityUsage({
           kind: 'background_summary', sessionId, workspaceId: session.workspaceId,
           providerId: selection.provider.id, modelId: selection.id, route: 'utility',

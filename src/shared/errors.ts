@@ -325,6 +325,83 @@ function collectErrorText(error: unknown, detail?: string): string {
   return parts.join('\n');
 }
 
+/** 细粒度错误子分类，严格区分本地成本上限、真实厂商429限流、余额不足、认证、模型不匹配与网络异常。 */
+export type DetailedErrorKind =
+  | 'task_budget_exhausted'
+  | 'ticket_request_limit'
+  | 'ticket_count_limit'
+  | 'ticket_concurrency_limit'
+  | 'insufficient_balance'
+  | 'rate_limited'
+  | 'context_overflow'
+  | 'auth_failed'
+  | 'model_mismatch'
+  | 'protocol_incompatible'
+  | 'network'
+  | 'unknown';
+
+const localBudgetExhaustedPattern = /task_budget_exhausted|任务级.*硬上限|任务预算已耗尽/iu;
+const localTicketRequestLimitPattern = /ticket_request_limit|本次任务的模型生成请求次数已达上限|本机模型转发.*请求次数已达上限/iu;
+const localTicketCountLimitPattern = /ticket_count_limit|上下文计数请求次数已达上限/iu;
+const localTicketConcurrencyPattern = /ticket_concurrency_limit|该模型路由的并发请求已达上限/iu;
+const insufficientBalancePattern = /insufficient[_ ]?quota|insufficient[_ ]?balance|credit balance|billing|余额不足|账户余额|额度已用尽|欠费/iu;
+
+/** 解析 Retry-After 响应头或文本（秒数或 HTTP 日期），返回安全上限内的毫秒等待时间。 */
+export function parseRetryAfterMs(raw: unknown, maxMs = 30_000): number | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const text = String(raw).trim();
+  if (!text) return undefined;
+  const seconds = Number(text);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(maxMs, Math.round(seconds * 1000));
+  }
+  const dateMs = Date.parse(text);
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - Date.now();
+    if (delta >= 0) return Math.min(maxMs, delta);
+  }
+  const embedded = text.match(/retry[- ]after\s*[:=]\s*(\d+(?:\.\d+)?)/iu);
+  if (embedded) {
+    const val = Number(embedded[1]);
+    if (Number.isFinite(val) && val >= 0) return Math.min(maxMs, Math.round(val * 1000));
+  }
+  return undefined;
+}
+
+/** 对错误对象或文本执行细粒度分类，不吞掉既有 classifyProviderError 兼容语义。 */
+export function classifyDetailedErrorKind(error: unknown, detail?: string): DetailedErrorKind {
+  const combined = collectErrorText(error, detail);
+  const name = error && typeof error === 'object' && 'name' in error ? String((error as { name?: unknown }).name ?? '') : '';
+  const relayCode = error && typeof error === 'object' && 'relayCode' in error ? String((error as { relayCode?: unknown }).relayCode ?? '') : '';
+  if (name === 'BudgetExhaustedError' || relayCode === 'task_budget_exhausted' || localBudgetExhaustedPattern.test(combined)) {
+    return 'task_budget_exhausted';
+  }
+  if (relayCode === 'ticket_request_limit' || localTicketRequestLimitPattern.test(combined)) {
+    return 'ticket_request_limit';
+  }
+  if (relayCode === 'ticket_count_limit' || localTicketCountLimitPattern.test(combined)) {
+    return 'ticket_count_limit';
+  }
+  if (relayCode === 'ticket_concurrency_limit' || localTicketConcurrencyPattern.test(combined)) {
+    return 'ticket_concurrency_limit';
+  }
+  if (insufficientBalancePattern.test(combined)) {
+    return 'insufficient_balance';
+  }
+  const providerKind = classifyProviderError(error ?? detail);
+  if (providerKind === 'auth_failed') return 'auth_failed';
+  if (providerKind === 'rate_limited') return 'rate_limited';
+  if (providerKind === 'context_overflow') return 'context_overflow';
+  if (providerKind === 'model_mismatch') return 'model_mismatch';
+  if (providerKind === 'protocol_incompatible') return 'protocol_incompatible';
+  if (providerKind === 'retryable_stream') return 'network';
+  if ([...errorDetails(error)].some(({ name: n, code }) => n === 'TimeoutError' || timeoutCodes.has(code) || networkCodes.has(code) || interruptedCodes.has(code)) ||
+      /超时|timeout|timed out|无法连接|econn|enotfound|fetch failed/iu.test(combined)) {
+    return 'network';
+  }
+  return 'unknown';
+}
+
 /**
  * 将引擎/模型/进程异常统一归类为面向用户的类别与恢复模式。
  * 保留既有 ApiError 的中文消息（不吞掉上游真实错误），仅补充结构化分类信息。
@@ -337,9 +414,47 @@ export function classifyTurnError(
   const existingCode = error instanceof ApiError ? error.code : undefined;
   const existingMessage = error instanceof ApiError ? error.message : '';
   const combined = collectErrorText(error, detail);
+  const detailed = classifyDetailedErrorKind(error, detail);
   const providerKind = classifyProviderError(error ?? detail);
   const defaultMessage = existingMessage || apiError(error ?? new Error(fallbackMessage)).message || fallbackMessage;
 
+  if (detailed === 'task_budget_exhausted') {
+    return {
+      category: 'budget_exhausted',
+      recoveryMode: 'resume_or_inspect',
+      message: existingMessage || '本次任务已达到预算保护上限，已暂停后续请求并保留当前改动与检查点；请确认增加预算后继续',
+    };
+  }
+  if (detailed === 'ticket_request_limit') {
+    return {
+      category: 'budget_exhausted',
+      recoveryMode: 'resume_or_inspect',
+      message: existingMessage || '本机模型转发票据的生成请求次数已达上限（本地保护限制，非厂商登录态问题）',
+    };
+  }
+  if (detailed === 'ticket_count_limit') {
+    return {
+      category: 'budget_exhausted',
+      recoveryMode: 'fix_config',
+      message: existingMessage || '本机模型转发票据的上下文计数请求次数已达上限（本地保护限制）',
+    };
+  }
+  if (detailed === 'insufficient_balance') {
+    return {
+      category: 'insufficient_balance',
+      recoveryMode: 'fix_config',
+      message: existingMessage || '模型服务账户余额或配额不足，请检查计费状态后重试',
+    };
+  }
+  if (detailed === 'rate_limited' && providerKind === 'rate_limited') {
+    const retryMs = parseRetryAfterMs(combined);
+    const waitHint = retryMs !== undefined ? `（建议等待 ${Math.ceil(retryMs / 1000)} 秒）` : '';
+    return {
+      category: 'rate_limited',
+      recoveryMode: 'retry_original',
+      message: existingMessage || `模型服务返回限流（HTTP 429）${waitHint}，请稍后重试`,
+    };
+  }
   if (providerKind === 'auth_failed' || existingCode === 40100 || /鉴权|认证|登录态|api key|unauthori[sz]ed|forbidden|invalid x-api-key|auth login/iu.test(combined)) {
     return {
       category: 'auth',
@@ -414,11 +529,21 @@ export type WorkflowFailureKind =
   | 'connection_missing'
   | 'protocol_incompatible'
   | 'route_changed'
+  | 'budget_exhausted'
+  | 'rate_limited'
+  | 'insufficient_balance'
   | 'other';
 
 export function classifyWorkflowFailure(error: unknown, detail?: string): WorkflowFailureKind {
   const combined = collectErrorText(error, detail);
   const name = error && typeof error === 'object' && 'name' in error ? String((error as { name?: unknown }).name ?? '') : '';
+  const detailed = classifyDetailedErrorKind(error, detail);
+  if (detailed === 'task_budget_exhausted' || detailed === 'ticket_request_limit' || detailed === 'ticket_count_limit') {
+    return 'budget_exhausted';
+  }
+  if (detailed === 'insufficient_balance') {
+    return 'insufficient_balance';
+  }
   if (/连接不存在|连接已删除|供应商已删除|缺少.*连接/iu.test(combined)) {
     return 'connection_missing';
   }
@@ -434,6 +559,9 @@ export function classifyWorkflowFailure(error: unknown, detail?: string): Workfl
   }
   if (providerKind === 'auth_failed' || /鉴权|认证失败|登录态|HTTP 401|HTTP 403|api key/iu.test(combined)) {
     return 'auth';
+  }
+  if (detailed === 'rate_limited') {
+    return 'rate_limited';
   }
   return 'other';
 }

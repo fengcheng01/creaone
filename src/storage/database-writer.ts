@@ -21,6 +21,10 @@ function sessionIdOfWriteOp(op: DatabaseWriteOp): string | undefined {
       return op.sessionId;
     case 'saveTaskUsage':
       return op.usage.sessionId;
+    case 'saveTaskBudgetLedger':
+      return op.record.sessionId;
+    case 'saveSessionActiveLogicalTask':
+      return op.anchor.sessionId;
     case 'updateSession':
     case 'deleteSession':
       return op.id;

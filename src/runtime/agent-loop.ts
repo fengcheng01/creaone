@@ -1,5 +1,8 @@
 import { assessRemoteMcp } from './mcp-risk.ts';
 import { FastshRuntime, type FastshExecutionMetadata } from './fastsh.ts';
+import type { PromptCacheDiagnosticsStore } from './prompt-cache-diagnostics.ts';
+import type { ContextDeliveryTracker } from './context-delivery.ts';
+import { BudgetExhaustedError, type TaskBudgetContext, type TaskBudgetLedger, type TaskBudgetReservation } from './task-budget.ts';
 import {
   countFastshCommands, fastshBatchOutcome, fastshReportedDurationMs, parseFastshToolCall,
 } from '../tools/fastsh-protocol.ts';
@@ -184,6 +187,8 @@ interface Turn {
   progressGuard?: TurnProgressGuard;
   readCache?: TurnReadCache;
   diagnostics?: TurnDiagnosticsMeter;
+  /** 本轮所属逻辑任务预算上下文，供主循环与子代理统一记账。 */
+  budgetContext?: TaskBudgetContext;
   /** 本轮待注入模型的结构化进度提醒或收敛停止原因。 */
   pendingProgressNotices?: string[];
   progressStopReason?: string;
@@ -234,6 +239,8 @@ export interface NativeTurnOptions {
   replyTo?: MessageReplyReference;
   /** 引用上下文模板，仅在本轮模型输入前前置，不写入事件正文。 */
   replyContext?: string;
+  /** 本轮所属逻辑任务预算上下文，由 SessionRouter 统一解析并注入。 */
+  budgetContext?: TaskBudgetContext;
 }
 
 type ToolAssessment = {
@@ -420,12 +427,16 @@ export class AgentLoop {
   private readonly desktop?: DesktopControlManager;
   private readonly removeTurnTempDir: (path: string) => Promise<void>;
   private readonly assistantTools?: AssistantToolController;
+  readonly budgetLedger?: TaskBudgetLedger;
+  readonly prefixDiagnostics?: PromptCacheDiagnosticsStore;
+  readonly contextDelivery?: ContextDeliveryTracker;
 
   constructor(store: Store, snapshots: Snapshots, models: Models, publish: Publish, mcp?: McpManager, browser?: BrowserManager,
     projectActionExecutor?: ProjectActionExecutor, gate?: PermissionGate, attachments?: AttachmentStore, usage?: TaskUsageTracker,
     takeInstruction?: (sessionId: string, turnId: string) => string | undefined, writer?: DatabaseWriter,
     desktop?: DesktopControlManager, removeTurnTempDir?: (path: string) => Promise<void>,
-    assistantTools?: AssistantToolController) {
+    assistantTools?: AssistantToolController, budgetLedger?: TaskBudgetLedger, prefixDiagnostics?: PromptCacheDiagnosticsStore,
+    contextDelivery?: ContextDeliveryTracker) {
     this.takeInstruction = takeInstruction;
     this.usage = usage;
     this.store = store;
@@ -439,11 +450,14 @@ export class AgentLoop {
     this.desktop = desktop;
     this.removeTurnTempDir = removeTurnTempDir ?? removePathWhenReleased;
     this.assistantTools = assistantTools;
+    this.budgetLedger = budgetLedger;
+    this.prefixDiagnostics = prefixDiagnostics;
+    this.contextDelivery = contextDelivery;
     this.projectActionExecutor = projectActionExecutor;
     this.attachments = attachments;
     this.gate = gate ?? persistentPermissionGate(store, publish, undefined, writer);
     this.titles = new SessionTitleService({ store, writer, models, publish, signal: this.shutdown.signal });
-    this.backgroundSummaries = new BackgroundSummarizer({ store, models, signal: this.shutdown.signal });
+    this.backgroundSummaries = new BackgroundSummarizer({ store, models, signal: this.shutdown.signal, budgetLedger });
   }
 
   private appendEvent(sessionId: string, role: Role, type: string, payload: object): string {
@@ -581,6 +595,7 @@ export class AgentLoop {
       orchestration: options.orchestration,
       permissionCap: options.permissionCap,
       botId: options.botId,
+      budgetContext: options.budgetContext,
     };
     const run = () => this.run(turn, input, model, past, root, workspaceFiles, { content, textBlocks, imageAttachments }, options);
     const task = Promise.resolve().then(() =>
@@ -661,14 +676,67 @@ export class AgentLoop {
       } = {
         inputTokens: 0, outputTokens: 0, cacheReported: false,
       };
+      const workerBudgetContext: TaskBudgetContext = request.budgetContext
+        ? {
+            ...request.budgetContext,
+            sessionId,
+            turnId,
+            taskId: worker.taskId,
+            harnessId: 'creaone-native',
+            modelSource: 'creaone',
+            providerName: selection.provider.name,
+            modelId: selection.id,
+            controlMode: 'enforced_pre_request',
+          }
+        : {
+            logicalTaskId: request.logicalTaskId ?? this.usage?.logicalTaskIdOf({ sessionId, turnId }) ?? `turn:${sessionId}:${turnId}`,
+            kind: 'workflow',
+            sessionId,
+            turnId,
+            taskId: worker.taskId,
+            phase: 'implementing',
+            harnessId: 'creaone-native',
+            modelSource: 'creaone',
+            providerName: selection.provider.name,
+            modelId: selection.id,
+            controlMode: 'enforced_pre_request',
+          };
+      turn.budgetContext = workerBudgetContext;
+      const workerSystem = [this.systemPrompt(session, root, skills, enabled, [], request.depth,
+        worker.mode !== 'workspace_write', request.input.content, undefined, undefined,
+        request.permissionCap, request.botId), request.systemAppend]
+        .filter(Boolean).join('\n\n');
+      let workerStepSeq = 0;
+      let activeWorkerReservation: TaskBudgetReservation | undefined;
       try {
         executionSignal.throwIfAborted();
+        if (this.budgetLedger) {
+          this.budgetLedger.assertNotPaused(workerBudgetContext.logicalTaskId);
+          this.budgetLedger.recordAgentExecution(workerBudgetContext);
+        }
         const result = streamText({
-          prepareStep: async () => {
+          prepareStep: async ({ messages: stepMessages }) => {
             // 每个模型步骤单独排队；工具执行、审批等待和下一步之间不占用供应商并发名额。
+            if (activeWorkerReservation) {
+              activeWorkerReservation.settle({
+                requestId: activeWorkerReservation.requestId,
+                source: 'provider',
+                cacheReported: false,
+                outcome: 'error',
+              });
+              activeWorkerReservation = undefined;
+            }
             releaseModelSlot();
             releaseModelSlot = await this.acquireModelRequestSlot(selection.provider.id, 'background', executionSignal);
             turn.releaseModelSlot = releaseModelSlot;
+            if (this.budgetLedger) {
+              const stepReqId = `${worker.taskId ?? turnId}:step:${workerStepSeq++}`;
+              const estInput = estimateTokens(workerSystem) + estimateTokens(JSON.stringify(stepMessages ?? request.input.content));
+              activeWorkerReservation = this.budgetLedger.reserveRequest(workerBudgetContext, {
+                requestId: stepReqId,
+                estimatedInputTokens: estInput,
+              });
+            }
             this.usage?.before(request, 'worker');
             return {};
           },
@@ -688,6 +756,22 @@ export class AgentLoop {
               workerUsage.cacheReported = true;
               workerUsage.cachedInputTokens = (workerUsage.cachedInputTokens ?? 0) + (normalized.cacheReadInputTokens ?? 0);
             }
+            if (activeWorkerReservation) {
+              const res = activeWorkerReservation;
+              activeWorkerReservation = undefined;
+              res.settle({
+                requestId: res.requestId,
+                source: 'provider',
+                inputTokens: normalized.inputTokens,
+                uncachedInputTokens: normalized.uncachedInputTokens,
+                cacheReadInputTokens: normalized.cacheReadInputTokens,
+                cacheCreationInputTokens: normalized.cacheCreationInputTokens,
+                outputTokens: normalized.outputTokens,
+                cacheReported: normalized.cacheReported,
+                cacheCreationReported: normalized.cacheCreationReported,
+                outcome: 'complete',
+              });
+            }
             callbacks.usage?.({
               inputTokens: workerUsage.inputTokens,
               outputTokens: workerUsage.outputTokens,
@@ -699,10 +783,7 @@ export class AgentLoop {
           model, tools, abortSignal: executionSignal, stopWhen: stepCountIs(agentSafetyStepLimit),
           maxRetries: 0, maxOutputTokens: this.models.maxOutputTokens(selection),
           providerOptions: workerProviderOptions as Parameters<typeof streamText>[0]['providerOptions'],
-          system: [this.systemPrompt(session, root, skills, enabled, [], request.depth,
-            worker.mode !== 'workspace_write', request.input.content, undefined, undefined,
-            request.permissionCap, request.botId), request.systemAppend]
-            .filter(Boolean).join('\n\n'),
+          system: workerSystem,
           prompt: request.input.content,
           onError: () => { /* 原始供应商错误可能包含请求头，统一由运行时处理。 */ },
         });
@@ -716,6 +797,15 @@ export class AgentLoop {
           throw new ApiError(50001, 'Worker 模型未能返回可用响应');
         }
       } finally {
+        if (activeWorkerReservation) {
+          activeWorkerReservation.settle({
+            requestId: activeWorkerReservation.requestId,
+            source: 'provider',
+            cacheReported: false,
+            outcome: executionSignal.aborted ? 'cancelled' : 'error',
+          });
+          activeWorkerReservation = undefined;
+        }
         turn.releaseModelSlot = undefined;
         releaseModelSlot();
       }
@@ -760,19 +850,49 @@ export class AgentLoop {
     }
     let text: string;
     const startedAt = performance.now();
+    const compactLogicalTaskId = this.budgetLedger?.getSessionAnchor(session.id)?.logicalTaskId ?? `turn:${session.id}:compact`;
+    const promptPayload = JSON.stringify({
+      已有摘要: (session.compactedBeforeSeq ?? 0) > 0 && session.summaryText
+        ? redactSensitiveText(session.summaryText) : null,
+      新增对话: history.map(({ role, content }) => ({ role, content })),
+    });
+    let compactReservation: TaskBudgetReservation | undefined;
     try {
+      if (this.budgetLedger) {
+        this.budgetLedger.assertNotPaused(compactLogicalTaskId);
+        const estInput = Math.max(64, Math.ceil((COMPACTION_SYSTEM_PROMPT.length + promptPayload.length) / 4));
+        compactReservation = this.budgetLedger.reserveRequest(
+          {
+            logicalTaskId: compactLogicalTaskId,
+            sessionId: session.id,
+            phase: 'compaction',
+            harnessId: NATIVE_HARNESS,
+            modelSource: 'creaone',
+            providerName: utility.provider.name,
+            modelId: utility.id,
+            controlMode: 'enforced_pre_request',
+          },
+          { requestId: `compact:${session.id}:${compactedBeforeSeq}`, estimatedInputTokens: estInput },
+        );
+      }
       const result = await generateText({
         model: this.models.connect(utility), maxOutputTokens: 2048, maxRetries: 0,
         abortSignal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
         system: COMPACTION_SYSTEM_PROMPT,
-        prompt: JSON.stringify({
-          已有摘要: (session.compactedBeforeSeq ?? 0) > 0 && session.summaryText
-            ? redactSensitiveText(session.summaryText) : null,
-          新增对话: history.map(({ role, content }) => ({ role, content })),
-        }),
+        prompt: promptPayload,
       });
       text = result.text;
       signal.throwIfAborted();
+      compactReservation?.settle({
+        requestId: compactReservation.requestId,
+        source: 'provider',
+        inputTokens: result.usage?.inputTokens ?? undefined,
+        outputTokens: result.usage?.outputTokens ?? undefined,
+        cacheReadInputTokens: result.usage?.cachedInputTokens ?? undefined,
+        cacheReported: result.usage?.cachedInputTokens !== undefined,
+        outcome: 'complete',
+      });
+      compactReservation = undefined;
       this.store.recordUtilityUsage({
         kind: 'agent_compaction', sessionId: session.id, workspaceId: session.workspaceId,
         providerId: utility.provider.id, modelId: utility.id, route: 'utility', status: 'ok',
@@ -782,6 +902,15 @@ export class AgentLoop {
         firstTokenMs: null, latencyMs: performance.now() - startedAt,
       });
     } catch (error) {
+      if (compactReservation) {
+        compactReservation.settle({
+          requestId: compactReservation.requestId,
+          source: 'provider',
+          cacheReported: false,
+          outcome: signal.aborted ? 'cancelled' : 'error',
+        });
+        compactReservation = undefined;
+      }
       this.store.recordUtilityUsage({
         kind: 'agent_compaction', sessionId: session.id, workspaceId: session.workspaceId,
         providerId: utility.provider.id, modelId: utility.id, route: 'utility',
@@ -828,9 +957,22 @@ export class AgentLoop {
     this.publish('session_compacted', event, autoTurnId, eventId);
     this.publish('turn_metrics', { sessionId, turnId: autoTurnId ?? history.at(-1)!.turnId,
       stats: autoTurnId ? { ...stats, lastTurnTelemetry: undefined } : stats });
-    // 游标已经前移：取消仍在途的旧后台摘要并清空缓存，防止旧游标结果迟到回写。
+    // 游标已经前移：取消仍在途的旧后台摘要、清空上下文投递指纹并标记下次前缀归因为 context_compacted。
     this.backgroundSummaries.cancelInFlight(sessionId);
     this.backgroundSummaries.invalidate(sessionId);
+    this.contextDelivery?.invalidateSession(sessionId);
+    const compactLogicalId = this.budgetLedger?.getSessionAnchor(sessionId)?.logicalTaskId;
+    if (compactLogicalId) {
+      this.prefixDiagnostics?.markCompacted(compactLogicalId);
+      this.prefixDiagnostics?.recordContinuity({
+        at: new Date().toISOString(),
+        logicalTaskId: compactLogicalId,
+        sessionId,
+        harnessId: NATIVE_HARNESS,
+        action: 'compacted',
+        reason: `压缩归档 ${history.length} 条历史消息，游标推进至 ${compactedBeforeSeq}`,
+      });
+    }
     this.publishCompactionStatus(sessionId, autoTurnId, 'completed',
       { stats, detail: `归档 ${history.length} 条历史消息，上下文约 ${stats.lastContextTokens.toLocaleString()} tok` });
     return { ...event, compactedCount: history.length };
@@ -1031,8 +1173,12 @@ export class AgentLoop {
       const toolBuildStartedAt = performance.now();
       let tools = await (async () => {
         try {
-          return await this.tools(turn, root, model, selection.provider.id, enabledPlugins, executedCallIds,
+          const built = await this.tools(turn, root, model, selection.provider.id, enabledPlugins, executedCallIds,
             enabledPlugins.has('coding-essentials') ? files : undefined);
+          // 按工具名稳定排序，消除插件/MCP 注册顺序抖动导致的前缀缓存失效。
+          const sorted: ToolSet = {};
+          for (const key of Object.keys(built).sort()) sorted[key] = built[key];
+          return sorted;
         } finally {
           diagnostics.recordToolBuild(performance.now() - toolBuildStartedAt);
         }
@@ -1228,6 +1374,42 @@ export class AgentLoop {
           let releaseModelSlot = () => {};
           let releaseTurnSlot: (() => void) | undefined;
           let endRequest: (() => void) | undefined;
+          let budgetReservation: TaskBudgetReservation | undefined;
+          const logicalTaskId = turn.budgetContext?.logicalTaskId ?? this.usage?.logicalTaskIdOf(scope) ?? `turn:${sessionId}:${turnId}`;
+          const budgetContext: TaskBudgetContext = turn.budgetContext
+            ? {
+                ...turn.budgetContext,
+                logicalTaskId,
+                sessionId,
+                turnId,
+                phase: turn.worker ? 'implementing' : (step === 0 ? turn.budgetContext.phase ?? 'main' : 'followup'),
+                attempt: streamRetries + 1,
+                harnessId: 'creaone-native',
+                modelSource: 'creaone',
+                providerName: selection.provider.name,
+                modelId: selection.id,
+                controlMode: 'enforced_pre_request',
+              }
+            : {
+                logicalTaskId,
+                kind: turn.worker ? 'workflow' : (taskProfile.tier === 'light' ? 'chat_simple' : 'chat_standard'),
+                sessionId,
+                turnId,
+                phase: turn.worker ? 'implementing' : (step === 0 ? 'main' : 'followup'),
+                attempt: streamRetries + 1,
+                harnessId: 'creaone-native',
+                modelSource: 'creaone',
+                providerName: selection.provider.name,
+                modelId: selection.id,
+                controlMode: 'enforced_pre_request',
+              };
+          let stepInputTokens: number | undefined;
+          let stepOutputTokens: number | undefined;
+          let stepCacheReadTokens: number | undefined;
+          let stepCacheCreationTokens: number | undefined;
+          let stepUncachedTokens: number | undefined;
+          let stepCacheReported = false;
+          let stepCacheCreationReported = false;
           const beginModelRequest = () => {
             endRequest?.();
             endRequest = diagnostics.beginModelRequest(retryRequest);
@@ -1270,11 +1452,40 @@ export class AgentLoop {
             const looseSchemaOptions: ProviderOptionsMap | undefined =
               stepTools && needsLooseSchema ? { openai: { strictJsonSchema: false } } : undefined;
             const reasoningOptions = reasoningProviderOptions(selection, input.reasoning) ?? {};
-            const providerOptions = mergeProviderOptions(looseSchemaOptions, reasoningOptions) as
+            // 仅在 Anthropic 协议直连时启用 ephemeral cacheControl；其他厂商绝不透传专有字段。
+            const anthropicCacheOptions: ProviderOptionsMap | undefined =
+              selection.provider.apiType === 'anthropic'
+                ? { anthropic: { cacheControl: { type: 'ephemeral' } } }
+                : undefined;
+            const providerOptions = mergeProviderOptions(looseSchemaOptions, reasoningOptions, anthropicCacheOptions) as
               Parameters<typeof streamText>[0]['providerOptions'];
             // start-step 要等上游响应头到达后才出现；请求起点必须落在取得模型名额、
             // 即将调用 streamText 发起 HTTP 请求的位置，否则长首字等待会被漏掉。
             beginModelRequest();
+            if (this.budgetLedger) {
+              const estInput = messages.reduce((sum, msg) => {
+                const raw = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content);
+                return sum + estimateTokens(raw ?? '');
+              }, estimateTokens(system));
+              budgetReservation = this.budgetLedger.reserveRequest(budgetContext, {
+                requestId: modelRequestId,
+                estimatedInputTokens: estInput,
+              });
+            }
+            if (this.prefixDiagnostics) {
+              this.prefixDiagnostics.record({
+                logicalTaskId,
+                requestId: modelRequestId,
+                protocol: 'internal',
+                phase: budgetContext.phase,
+                modelId: selection.id,
+                body: {
+                  staticSystem: system,
+                  tools: stepTools ? Object.keys(stepTools) : [],
+                  messages: [...messages, ...projectedFrames],
+                },
+              });
+            }
             const result = streamText({
               onStepFinish: ({ usage }) => this.usage?.record(scope, 'main', usage),
               model, tools: stepTools, system, messages: [...messages, ...projectedFrames], abortSignal: stepSignal,
@@ -1397,8 +1608,24 @@ export class AgentLoop {
             }
             const finishedStats = applyTurnThroughput(pendingToolCalls > 0 ? 'tool' : 'waiting');
             stats = await collectStepStats(stats, result, generatedCharacters, generationMs, finishedStats.throughput,
-              stepTokens => diagnostics.recordStepTokens(stepTokens),
+              stepTokens => {
+                diagnostics.recordStepTokens(stepTokens);
+                stepInputTokens = stepTokens.inputTokens;
+                stepOutputTokens = stepTokens.outputTokens;
+                stepCacheReadTokens = stepTokens.cachedInputTokens;
+                stepCacheCreationTokens = stepTokens.cacheCreationInputTokens;
+                stepUncachedTokens = stepTokens.uncachedInputTokens;
+                stepCacheReported = Boolean(stepTokens.cacheReported);
+                stepCacheCreationReported = Boolean(stepTokens.cacheCreationReported);
+              },
               { ...(modelRequestId ? { requestId: modelRequestId } : {}), source: 'provider' });
+            if (stepInputTokens !== undefined) {
+              const growth = progressGuard.recordContextGrowth(stepInputTokens, toolCount > 0 && !stepText);
+              if (growth.action === 'nudge') {
+                turn.pendingProgressNotices ??= [];
+                turn.pendingProgressNotices.push(growth.reason);
+              }
+            }
             // 当前轮首个模型用量取得后才提供本轮明细，避免流式快照沿用上一轮。
             stats = { ...stats, lastTurnTelemetry: diagnostics.snapshot({
               progressInterventions: progressGuard.interventionCount,
@@ -1412,6 +1639,7 @@ export class AgentLoop {
             streamSucceeded = true;
             return { result, toolCount, stepText, finish };
           } catch (error) {
+            if (error instanceof BudgetExhaustedError) throw error;
             if (stepTimedOut && !signal.aborted) {
               throw new ApiError(50001, '模型响应超时，请稍后重试');
             }
@@ -1453,6 +1681,18 @@ export class AgentLoop {
             }
             throw error;
           } finally {
+            budgetReservation?.settle({
+              requestId: modelRequestId,
+              source: 'provider',
+              inputTokens: stepInputTokens,
+              uncachedInputTokens: stepUncachedTokens,
+              cacheReadInputTokens: stepCacheReadTokens,
+              cacheCreationInputTokens: stepCacheCreationTokens,
+              outputTokens: stepOutputTokens,
+              cacheReported: stepCacheReported,
+              cacheCreationReported: stepCacheCreationReported,
+              outcome: signal.aborted ? 'cancelled' : streamSucceeded ? 'complete' : 'error',
+            });
             if (modelRequestId && !modelRequestFinished) {
               turnPerformance.accept({ type: 'finish', requestId: modelRequestId,
                 outcome: signal.aborted ? 'cancelled' : streamSucceeded ? 'complete' : 'error' });
@@ -2504,7 +2744,18 @@ export class AgentLoop {
         : undefined;
       const task = runSubagent(model, input, {
         ...scope, root, protectedHome: this.snapshots.home, files: root ? files?.forWorkspace() : undefined, officeEnabled,
-        usage: this.usage, signal: AbortSignal.any([signal, turn.subagentController.signal]),
+        usage: this.usage,
+        budgetLedger: this.budgetLedger,
+        budgetContext: turn.budgetContext ?? {
+          logicalTaskId: this.usage?.logicalTaskIdOf(scope) ?? `turn:${session.id}:${scope.turnId}`,
+          sessionId: session.id,
+          turnId: scope.turnId,
+          phase: 'main',
+          harnessId: 'creaone-native',
+          modelSource: 'creaone',
+          controlMode: 'enforced_pre_request',
+        },
+        signal: AbortSignal.any([signal, turn.subagentController.signal]),
         acquireSlot: subagentSignal => this.acquireModelRequestSlot(providerId, 'background', subagentSignal),
         started: event => {
           const eventId = this.appendEvent(session.id, 'tool', 'subagent_started', event);

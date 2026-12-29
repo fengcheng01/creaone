@@ -3983,6 +3983,213 @@ export class Store extends DatabaseConnection {
     usage.sessionId, usage.turnId, JSON.stringify(usage));
   }
 
+  /** 读取持久化的统一逻辑任务预算账本。 */
+  loadTaskBudgetLedger(logicalTaskId: string) {
+    const row = this.get<{ json: string }>(
+      'SELECT ledger_json AS json FROM task_budget_ledgers WHERE logical_task_id=?',
+      logicalTaskId,
+    );
+    if (!row) return undefined;
+    try {
+      return JSON.parse(row.json) as import('../runtime/task-budget.ts').PersistedTaskBudgetRecord;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** 持久化统一逻辑任务预算账本；带 revision 守卫防止旧快照覆盖新状态。 */
+  saveTaskBudgetLedger(record: import('../runtime/task-budget.ts').PersistedTaskBudgetRecord) {
+    this.run(`INSERT INTO task_budget_ledgers(logical_task_id,session_id,run_id,ledger_json,updated_at) VALUES(?,?,?,?,?)
+      ON CONFLICT(logical_task_id) DO UPDATE SET
+        session_id = excluded.session_id,
+        run_id = excluded.run_id,
+        ledger_json = excluded.ledger_json,
+        updated_at = excluded.updated_at
+      WHERE COALESCE(CAST(json_extract(task_budget_ledgers.ledger_json, '$.revision') AS INTEGER), 0)
+            <= COALESCE(CAST(json_extract(excluded.ledger_json, '$.revision') AS INTEGER), 0)`,
+    record.logicalTaskId, record.sessionId ?? null, record.runId ?? null, JSON.stringify(record), record.updatedAt);
+  }
+
+  /** 读取会话当前绑定的活跃逻辑任务锚点（跨重启持久）。 */
+  loadSessionActiveLogicalTask(sessionId: string): import('../runtime/task-budget.ts').SessionLogicalTaskAnchor | undefined {
+    const row = this.get<{
+      sessionId: string;
+      logicalTaskId: string;
+      state: string;
+      sourceKind: string;
+      updatedAt: string;
+    }>(
+      `SELECT session_id AS sessionId, logical_task_id AS logicalTaskId, state,
+              source_kind AS sourceKind, updated_at AS updatedAt
+       FROM session_active_logical_tasks WHERE session_id=?`,
+      sessionId,
+    );
+    if (!row) return undefined;
+    const state = (row.state === 'active' || row.state === 'paused' ||
+      row.state === 'resumed_after_increase' || row.state === 'completed') ? row.state : 'active';
+    const sourceKind = (row.sourceKind === 'chat_standard' || row.sourceKind === 'workflow' ||
+      row.sourceKind === 'dag') ? row.sourceKind : 'chat_standard';
+    return {
+      sessionId: row.sessionId,
+      logicalTaskId: row.logicalTaskId,
+      state,
+      sourceKind,
+      updatedAt: row.updatedAt,
+    };
+  }
+
+  /** 同步写入或更新会话当前绑定的活跃逻辑任务锚点。 */
+  saveSessionActiveLogicalTask(anchor: import('../runtime/task-budget.ts').SessionLogicalTaskAnchor) {
+    this.run(
+      `INSERT INTO session_active_logical_tasks(session_id,logical_task_id,state,source_kind,updated_at)
+       VALUES(?,?,?,?,?)
+       ON CONFLICT(session_id) DO UPDATE SET
+         logical_task_id = excluded.logical_task_id,
+         state = excluded.state,
+         source_kind = excluded.source_kind,
+         updated_at = excluded.updated_at`,
+      anchor.sessionId, anchor.logicalTaskId, anchor.state, anchor.sourceKind, anchor.updatedAt,
+    );
+  }
+
+  /** 清除指定会话的活跃逻辑任务锚点。 */
+  clearSessionActiveLogicalTask(sessionId: string) {
+    this.run('DELETE FROM session_active_logical_tasks WHERE session_id=?', sessionId);
+  }
+
+  /** 读取编排运行中某可写角色已绑定的原生 Worker 会话。 */
+  loadWorkerSessionBinding(runId: string, role: string): {
+    runId: string;
+    role: string;
+    harnessId: string;
+    modelSource: 'native' | 'creaone';
+    modelId: string;
+    routeId: string;
+    permissionCap: string;
+    cwd: string;
+    externalSessionId: string;
+    updatedAt: string;
+  } | undefined {
+    const row = this.get<{
+      runId: string; role: string; harnessId: string; modelSource: string;
+      modelId: string; routeId: string; permissionCap: string; cwd: string;
+      externalSessionId: string; updatedAt: string;
+    }>(
+      `SELECT run_id AS runId, role, harness_id AS harnessId, model_source AS modelSource,
+              model_id AS modelId, route_id AS routeId, permission_cap AS permissionCap,
+              cwd, external_session_id AS externalSessionId, updated_at AS updatedAt
+       FROM worker_session_bindings WHERE run_id=? AND role=?`,
+      runId, role,
+    );
+    if (!row) return undefined;
+    return {
+      ...row,
+      modelSource: row.modelSource === 'creaone' ? 'creaone' : 'native',
+    };
+  }
+
+  /** 持久化编排运行中某可写角色的原生 Worker 会话绑定。 */
+  saveWorkerSessionBinding(record: {
+    runId: string;
+    role: string;
+    harnessId: string;
+    modelSource: 'native' | 'creaone';
+    modelId?: string;
+    routeId?: string;
+    permissionCap?: string;
+    cwd: string;
+    externalSessionId: string;
+    updatedAt?: string;
+  }) {
+    this.run(
+      `INSERT INTO worker_session_bindings(
+         run_id, role, harness_id, model_source, model_id, route_id, permission_cap, cwd, external_session_id, updated_at
+       ) VALUES(?,?,?,?,?,?,?,?,?,?)
+       ON CONFLICT(run_id, role) DO UPDATE SET
+         harness_id = excluded.harness_id,
+         model_source = excluded.model_source,
+         model_id = excluded.model_id,
+         route_id = excluded.route_id,
+         permission_cap = excluded.permission_cap,
+         cwd = excluded.cwd,
+         external_session_id = excluded.external_session_id,
+         updated_at = excluded.updated_at`,
+      record.runId, record.role, record.harnessId, record.modelSource,
+      record.modelId ?? '', record.routeId ?? '', record.permissionCap ?? '',
+      record.cwd, record.externalSessionId, record.updatedAt ?? now(),
+    );
+  }
+
+  /** 清除指定编排运行的全部 Worker 会话绑定。 */
+  deleteWorkerSessionBindings(runId: string) {
+    this.run('DELETE FROM worker_session_bindings WHERE run_id=?', runId);
+  }
+
+  /** 读取指定作用域已确认送达的上下文块指纹记录。 */
+  loadContextDeliveryRecord(scopeKey: string): import('../runtime/context-delivery.ts').PersistedContextDeliveryRecord | undefined {
+    const row = this.get<{
+      scopeKey: string; sessionId: string; harnessId: string; externalSessionId: string;
+      routeId: string; permissionCap: string; cwd: string; compactionCursor: number;
+      blocksJson: string; updatedAt: string;
+    }>(
+      `SELECT scope_key AS scopeKey, session_id AS sessionId, harness_id AS harnessId,
+              external_session_id AS externalSessionId, route_id AS routeId, permission_cap AS permissionCap,
+              cwd, compaction_cursor AS compactionCursor, blocks_json AS blocksJson, updated_at AS updatedAt
+       FROM context_delivery_fingerprints WHERE scope_key=?`,
+      scopeKey,
+    );
+    if (!row) return undefined;
+    try {
+      const blocks = JSON.parse(row.blocksJson) as Record<string, string>;
+      return {
+        scopeKey: row.scopeKey,
+        sessionId: row.sessionId,
+        harnessId: row.harnessId,
+        externalSessionId: row.externalSessionId,
+        routeId: row.routeId,
+        permissionCap: row.permissionCap,
+        cwd: row.cwd,
+        compactionCursor: row.compactionCursor,
+        blocks: blocks && typeof blocks === 'object' ? blocks : {},
+        updatedAt: row.updatedAt,
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** 持久化已确认送达的上下文块指纹记录。 */
+  saveContextDeliveryRecord(record: import('../runtime/context-delivery.ts').PersistedContextDeliveryRecord) {
+    this.run(
+      `INSERT INTO context_delivery_fingerprints(
+         scope_key, session_id, harness_id, external_session_id, route_id, permission_cap, cwd, compaction_cursor, blocks_json, updated_at
+       ) VALUES(?,?,?,?,?,?,?,?,?,?)
+       ON CONFLICT(scope_key) DO UPDATE SET
+         session_id = excluded.session_id,
+         harness_id = excluded.harness_id,
+         external_session_id = excluded.external_session_id,
+         route_id = excluded.route_id,
+         permission_cap = excluded.permission_cap,
+         cwd = excluded.cwd,
+         compaction_cursor = excluded.compaction_cursor,
+         blocks_json = excluded.blocks_json,
+         updated_at = excluded.updated_at`,
+      record.scopeKey, record.sessionId, record.harnessId, record.externalSessionId,
+      record.routeId, record.permissionCap, record.cwd, record.compactionCursor,
+      JSON.stringify(record.blocks), record.updatedAt,
+    );
+  }
+
+  /** 按会话清除全部已投递上下文块指纹（压缩、回滚或切换项目时调用）。 */
+  deleteContextDeliveryBySession(sessionId: string) {
+    this.run('DELETE FROM context_delivery_fingerprints WHERE session_id=?', sessionId);
+  }
+
+  /** 按单个作用域清除已投递上下文块指纹。 */
+  deleteContextDeliveryByScope(scopeKey: string) {
+    this.run('DELETE FROM context_delivery_fingerprints WHERE scope_key=?', scopeKey);
+  }
+
   private eventInsert?: StatementSync;
   private touchSession?: StatementSync;
 

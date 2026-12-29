@@ -256,14 +256,19 @@ const rules = [
     platform: true,
   },
   {
-    pattern: /^src\/runtime\/(?:execution-policy|progress-guard)\./u,
+    pattern: /^src\/runtime\/(?:execution-policy|progress-guard|task-budget|prompt-cache-diagnostics|task-context)\./u,
     tests: () => [
       'test/agent-efficiency.test.mjs',
       'test/agent-loop-errors.test.mjs',
       'test/agent-loop-telemetry.test.mjs',
       'test/scenes-agent.test.mjs',
+      'test/task-budget-control.test.mjs',
+      'test/cache-prefix-stability.test.mjs',
+      'test/large-workspace-review-recovery.test.mjs',
+      'test/context-efficiency-benchmark.test.mjs',
+      'test/usage-diagnostics-export.test.mjs',
     ],
-    platform: false,
+    platform: true,
   },
   {
     pattern: /^(?:src\/tools\/(?:office-tools|ooxml-utils|docx-editor|pptx-tools|xlsx-editor)\.|src\/shared\/office-format\.)/u,

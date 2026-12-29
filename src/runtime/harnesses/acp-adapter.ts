@@ -544,6 +544,21 @@ function prepareGeminiNotificationIsolation(baseEnv: NodeJS.ProcessEnv) {
   };
 }
 
+export type AcpAdapterOptions = {
+  /** 可复用 ACP 空闲连接窗口（毫秒）；0 表示每轮结束后立即销毁（保持默认单测兼容）。 */
+  idleTimeoutMs?: number;
+  /** 允许常驻的最大空闲 ACP 连接数，默认 4。 */
+  maxIdleConnections?: number;
+};
+
+type PooledAcpEntry = {
+  key: string;
+  rpc: JsonRpcStdio;
+  init: Awaited<ReturnType<AcpAdapter['initialize']>>;
+  lastIdleAt: number;
+  idleTimer?: NodeJS.Timeout;
+};
+
 export class AcpAdapter implements HarnessAdapter {
   readonly kind = 'acp' as const;
   readonly resumeFallbackHandoff = true;
@@ -554,15 +569,20 @@ export class AcpAdapter implements HarnessAdapter {
   private readonly omp: boolean;
   private readonly mimo: boolean;
   private readonly processFactory: ProcessFactory;
+  private readonly idleTimeoutMs: number;
+  private readonly maxIdleConnections: number;
   private readonly connections = new Set<JsonRpcStdio>();
+  private readonly idlePool = new Map<string, PooledAcpEntry>();
   private readonly processObservations = new WeakMap<JsonRpcStdio, CliLaunchObservation>();
   private stopped = false;
 
-  constructor(config: AcpConfig, processFactory: ProcessFactory = spawnCliProcess) {
+  constructor(config: AcpConfig, processFactory: ProcessFactory = spawnCliProcess, options: AcpAdapterOptions = {}) {
     this.config = config;
     this.id = config.id;
     this.name = config.name;
     this.processFactory = processFactory;
+    this.idleTimeoutMs = Math.max(0, Math.trunc(options.idleTimeoutMs ?? 0));
+    this.maxIdleConnections = Math.max(1, Math.trunc(options.maxIdleConnections ?? 4));
     this.omp = isOmpCommand(config.command);
     this.mimo = config.presetId === 'mimo-code';
     // 写入约束只取决于启动命令与参数，不等探测：重启后尚未探测时也不能把 OMP 派成写入型 Worker。
@@ -1249,18 +1269,40 @@ export class AcpAdapter implements HarnessAdapter {
         ...acpRuntimeArgs(this.config, depth, isolatedGeminiDir, isReadOnlyTurn, Boolean(request.isolatedStateDir)),
         ...sharedExtraArgs,
       ];
-      rpc = this.connect(executable, cwd, handlers, extraArgs, runtimeEnv);
+      const canPool = this.idleTimeoutMs > 0 && !openCodeRuntime && !geminiRuntime &&
+        !sharedRuntime && !request.isolatedStateDir && !ompOverlay && !isolatedGeminiDir;
+      const poolKey = canPool
+        ? JSON.stringify([executable, cwd, extraArgs, isReadOnlyTurn, request.permissionCap ?? '', request.sessionId, request.worker?.taskId ?? ''])
+        : '';
       let init: Awaited<ReturnType<AcpAdapter['initialize']>>;
-      try {
-        init = await this.initialize(rpc, signal);
-      } catch (error) {
-        // 每轮都要重新拉起引擎进程，冷启动遇到机器繁忙时可能在握手上超时；换一个新进程重试一次，
-        // 避免整轮对话白跑（第二次通常能命中系统已缓存的引擎文件）。
-        if (signal.aborted || !isHandshakeTimeout(error)) throw error;
-        await this.disconnect(rpc);
-        signal.throwIfAborted();
+      let reusedPooled = false;
+      const existingPooled = poolKey ? this.idlePool.get(poolKey) : undefined;
+      if (existingPooled) {
+        if (existingPooled.idleTimer) clearTimeout(existingPooled.idleTimer);
+        this.idlePool.delete(poolKey);
+        if (existingPooled.rpc.alive) {
+          rpc = existingPooled.rpc;
+          init = existingPooled.init;
+          reusedPooled = true;
+        } else {
+          await this.disconnect(existingPooled.rpc);
+        }
+      }
+      if (!reusedPooled) {
         rpc = this.connect(executable, cwd, handlers, extraArgs, runtimeEnv);
-        init = await this.initialize(rpc, signal);
+        try {
+          init = await this.initialize(rpc, signal);
+        } catch (error) {
+          // 每轮都要重新拉起引擎进程，冷启动遇到机器繁忙时可能在握手上超时；换一个新进程重试一次，
+          // 避免整轮对话白跑（第二次通常能命中系统已缓存的引擎文件）。
+          if (signal.aborted || !isHandshakeTimeout(error)) throw error;
+          await this.disconnect(rpc);
+          signal.throwIfAborted();
+          rpc = this.connect(executable, cwd, handlers, extraArgs, runtimeEnv);
+          init = await this.initialize(rpc, signal);
+        }
+      } else {
+        init = existingPooled!.init;
       }
       signal.throwIfAborted();
       if (route && this.config.presetId === 'opencode') {
@@ -1273,7 +1315,7 @@ export class AcpAdapter implements HarnessAdapter {
       let session: Record<string, unknown> = {};
       let resumed = false;
       let loadedAt = 0;
-      let allowResume = Boolean(externalSessionId && init.capabilities.supportsResume && !(request.depth && request.depth > 0));
+      let allowResume = Boolean(externalSessionId && init.capabilities.supportsResume && (!(request.depth && request.depth > 0) || request.persistNativeSession));
       if (allowResume && this.config.presetId === 'deepseek-harness' && dshPolicy && externalSessionId) {
         // DSH 续接会话会沿用会话日志里记录的旧权限；不一致、超界或无法确认时拒绝续接，安全新建并带入交接上下文。
         signal.throwIfAborted();
@@ -1513,7 +1555,37 @@ export class AcpAdapter implements HarnessAdapter {
       prompting = false;
       approvals.abort();
       try {
-        if (rpc) await this.disconnect(rpc);
+        if (rpc) {
+          const shouldKeepPooled = canPool && !this.stopped && !signal.aborted && rpc.alive &&
+            sessionId.length > 0 && !request.worker && this.idleTimeoutMs > 0;
+          if (shouldKeepPooled) {
+            const entry: PooledAcpEntry = {
+              key: poolKey,
+              rpc,
+              init: init!,
+              lastIdleAt: Date.now(),
+            };
+            entry.idleTimer = setTimeout(() => {
+              if (this.idlePool.get(poolKey) === entry) {
+                this.idlePool.delete(poolKey);
+                void this.disconnect(entry.rpc);
+              }
+            }, this.idleTimeoutMs);
+            entry.idleTimer.unref?.();
+            this.idlePool.set(poolKey, entry);
+            // 超出空闲连接上限时仅回收最久未活动连接，保留系统资源回收边界。
+            if (this.idlePool.size > this.maxIdleConnections) {
+              const oldest = [...this.idlePool.values()].sort((a, b) => a.lastIdleAt - b.lastIdleAt)[0];
+              if (oldest && oldest !== entry) {
+                if (oldest.idleTimer) clearTimeout(oldest.idleTimer);
+                this.idlePool.delete(oldest.key);
+                void this.disconnect(oldest.rpc);
+              }
+            }
+          } else {
+            await this.disconnect(rpc);
+          }
+        }
       } finally {
         if (ompOverlay) await removePathWhenReleased(ompOverlay).catch(() => {});
         if (isolatedGeminiDir && ownsIsolatedGeminiDir) {
@@ -1528,6 +1600,10 @@ export class AcpAdapter implements HarnessAdapter {
 
   async close() {
     this.stopped = true;
+    for (const entry of this.idlePool.values()) {
+      if (entry.idleTimer) clearTimeout(entry.idleTimer);
+    }
+    this.idlePool.clear();
     await Promise.allSettled([...this.connections].map(rpc => this.disconnect(rpc)));
   }
 }

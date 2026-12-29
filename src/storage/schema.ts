@@ -28,6 +28,47 @@ const schema = /* sql */ `
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     turn_id TEXT NOT NULL, usage_json TEXT NOT NULL, PRIMARY KEY(session_id, turn_id)
   );
+  CREATE TABLE IF NOT EXISTS task_budget_ledgers (
+    logical_task_id TEXT PRIMARY KEY,
+    session_id TEXT,
+    run_id TEXT,
+    ledger_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS task_budget_ledgers_session ON task_budget_ledgers(session_id, updated_at DESC);
+  CREATE TABLE IF NOT EXISTS session_active_logical_tasks (
+    session_id TEXT PRIMARY KEY,
+    logical_task_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    source_kind TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS worker_session_bindings (
+    run_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    harness_id TEXT NOT NULL,
+    model_source TEXT NOT NULL,
+    model_id TEXT NOT NULL DEFAULT '',
+    route_id TEXT NOT NULL DEFAULT '',
+    permission_cap TEXT NOT NULL DEFAULT '',
+    cwd TEXT NOT NULL,
+    external_session_id TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(run_id, role)
+  );
+  CREATE TABLE IF NOT EXISTS context_delivery_fingerprints (
+    scope_key TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    harness_id TEXT NOT NULL,
+    external_session_id TEXT NOT NULL DEFAULT '',
+    route_id TEXT NOT NULL DEFAULT '',
+    permission_cap TEXT NOT NULL DEFAULT '',
+    cwd TEXT NOT NULL DEFAULT '',
+    compaction_cursor INTEGER NOT NULL DEFAULT 0,
+    blocks_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS context_delivery_session ON context_delivery_fingerprints(session_id);
   CREATE TABLE IF NOT EXISTS session_queues (
     session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
     revision INTEGER NOT NULL, paused TEXT, item_count INTEGER NOT NULL, workflow_count INTEGER NOT NULL DEFAULT 0,

@@ -808,11 +808,14 @@ type PooledCodexConnection = {
   residentSessions: Set<string>;
   idleTimer?: NodeJS.Timeout;
   closing?: Promise<void>;
+  lastIdleAt: number;
 };
 
 export type CodexAdapterOptions = {
   /** 可恢复普通连接无活动时的回收延迟；0 表示全局保持常驻，显式会话常驻仍单独豁免。 */
   idleTimeoutMs?: number;
+  /** 允许保留的最大空闲连接数（超过时优先回收最久未活动的非驻留空闲连接），默认 4。 */
+  maxIdleConnections?: number;
 };
 
 export class CodexAdapter implements HarnessAdapter {
@@ -825,6 +828,7 @@ export class CodexAdapter implements HarnessAdapter {
   };
   private readonly spawn: CodexProcessFactory;
   private readonly idleTimeoutMs: number;
+  private readonly maxIdleConnections: number;
   private readonly connections = new Map<string, PooledCodexConnection>();
   private readonly sessionConnections = new Map<string, PooledCodexConnection>();
   private readonly residentSessions = new Set<string>();
@@ -839,6 +843,7 @@ export class CodexAdapter implements HarnessAdapter {
     this.spawn = spawn;
     // 默认不回收：只有部署方明确启用，并完成后台任务与原生线程恢复验证后，才允许空闲连接回收。
     this.idleTimeoutMs = Math.max(0, Math.trunc(options.idleTimeoutMs ?? 0));
+    this.maxIdleConnections = Math.max(1, Math.trunc(options.maxIdleConnections ?? 4));
     this.externalSessions = {
       harnessId: 'codex',
       list: async (_config, options, signal) => {
@@ -925,9 +930,12 @@ export class CodexAdapter implements HarnessAdapter {
 
   private scheduleIdleClose(key: string, connection: PooledCodexConnection) {
     this.clearIdleTimer(connection);
-    if (this.stopped || this.idleTimeoutMs <= 0 || connection.closing ||
-        connection.users > 0 || connection.residentSessions.size > 0 ||
+    // 参考 T3 Code PR #10689：空闲计时严格从任务真正结束时刻起算，给予完整空闲窗口。
+    connection.lastIdleAt = Date.now();
+    if (this.stopped || connection.closing || connection.users > 0 ||
         this.connections.get(key) !== connection) return;
+    this.evictExcessIdleConnections(key);
+    if (this.idleTimeoutMs <= 0 || connection.residentSessions.size > 0) return;
     connection.idleTimer = setTimeout(() => {
       connection.idleTimer = undefined;
       if (connection.users > 0 || connection.residentSessions.size > 0 ||
@@ -935,6 +943,18 @@ export class CodexAdapter implements HarnessAdapter {
       void this.closeConnection(key, connection);
     }, this.idleTimeoutMs);
     connection.idleTimer.unref?.();
+  }
+
+  /** 当空闲非驻留连接超出上限时，仅回收最久未活动连接，禁止无限常驻。 */
+  private evictExcessIdleConnections(keepKey?: string) {
+    const candidates = [...this.connections.entries()]
+      .filter(([key, conn]) =>
+        key !== keepKey && !conn.closing && conn.users === 0 && conn.residentSessions.size === 0)
+      .sort((a, b) => a[1].lastIdleAt - b[1].lastIdleAt);
+    while (this.connections.size > this.maxIdleConnections && candidates.length > 0) {
+      const [evictKey, evictConn] = candidates.shift()!;
+      void this.closeConnection(evictKey, evictConn);
+    }
   }
 
   setAgentKeepAlive(sessionId: string, keepAlive: boolean) {
@@ -1023,7 +1043,7 @@ export class CodexAdapter implements HarnessAdapter {
     let connection = this.connections.get(key);
     if (!connection?.value.alive) {
       const value = new CodexConnection(this.spawn(path));
-      connection = { value, users: 0, idleWaiters: new Set(), residentSessions: new Set() };
+      connection = { value, users: 0, idleWaiters: new Set(), residentSessions: new Set(), lastIdleAt: Date.now() };
       this.connections.set(key, connection);
       void value.ready.catch(() => value.close());
     }

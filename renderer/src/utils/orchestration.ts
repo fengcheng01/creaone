@@ -529,8 +529,8 @@ export function resolveWorkflowStatusMeta(status: WorkflowRunStatus, haltReason?
       return { label: "已完成交付", tone: "completed", isActive: false };
     case "halted":
       if (haltReason === "user_rejected") return { label: "已拒绝", tone: "cancelled", isActive: false };
-      if (haltReason === "review_workspace_changed" || haltReason === "model_route_changed") {
-        return { label: "已暂停待复查", tone: "halted", isActive: false };
+      if (haltReason === "review_workspace_changed" || haltReason === "model_route_changed" || haltReason === "budget_exhausted") {
+        return { label: haltReason === "budget_exhausted" ? "预算已暂停" : "已暂停待复查", tone: "halted", isActive: false };
       }
       return { label: "已触发熔断", tone: "halted", isActive: false };
     case "failed":
@@ -570,6 +570,8 @@ export function resolveWorkflowHaltReasonLabel(reason: WorkflowHaltReason | null
       return "审测期间检测到工作区持续变化，已暂停交付，请完成编辑后重新审测";
     case "model_route_changed":
       return "模型连接的地址、协议或鉴权方式已变化，本次计划已暂停，请重新启动并确认模型来源";
+    case "budget_exhausted":
+      return "已达到任务预算保护上限，已暂停后续请求并保留当前改动与恢复点；请确认增加预算后继续";
     case "contract_conflict":
       return "审测发现跨端接口契约冲突，已自动熔断并交由人工裁决";
     case "repeated_error":

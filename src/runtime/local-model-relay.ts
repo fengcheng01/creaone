@@ -8,6 +8,10 @@ import {
   chatCompletionToAnthropic, estimateAnthropicInputTokens, ModelProtocolBridgeError,
 } from './anthropic-chat-bridge.ts';
 import { ModelStreamTelemetry } from './model-stream-telemetry.ts';
+import type { PromptCacheDiagnosticsStore } from './prompt-cache-diagnostics.ts';
+import {
+  BudgetExhaustedError, type TaskBudgetContext, type TaskBudgetLedger, type TaskBudgetReservation,
+} from './task-budget.ts';
 import type { ModelMetricEvent } from './telemetry.ts';
 
 const maxRequestBytes = 16 * 1024 * 1024;
@@ -52,6 +56,11 @@ export interface RelayGrantInput {
   maxConcurrent?: number;
   /** 仅在本次轮次凭据内使用的请求级遥测回调；不携带上游凭据或响应正文。 */
   onMetric?: (event: ModelMetricEvent) => void;
+  /** 统一逻辑任务预算账本与上下文；提供后每个生成请求在发往上游前执行原子预留和流式对账。 */
+  budgetLedger?: TaskBudgetLedger;
+  budgetContext?: TaskBudgetContext;
+  /** 可选的脱敏前缀诊断记录器（仅保存分段长度和短摘要）。 */
+  prefixDiagnostics?: PromptCacheDiagnosticsStore;
 }
 
 export interface RelayLease {
@@ -81,14 +90,21 @@ type Grant = Omit<RelayGrantInput, 'upstreamProtocol'> & {
   requestSequence: number;
   controllers: Set<AbortController>;
   reasoningCache: BoundedChatReasoningCache;
+  /** 中段 system 角色适配模式：默认原位保留，遇严格上游拒绝时自动降级为原位标记块。 */
+  midSystemMode?: 'preserve' | 'inline_user_tag';
 };
 
-function sendError(response: ServerResponse, status: number, code: string, message: string) {
+function sendError(response: ServerResponse, status: number, code: string, message: string, extraHeaders?: Record<string, string>) {
   if (response.headersSent) {
     response.destroy();
     return;
   }
-  response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  response.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-creaone-relay-failure': code,
+    ...(extraHeaders ?? {}),
+  });
   response.end(JSON.stringify({ error: { type: 'creaone_model_relay', code, message } }));
 }
 
@@ -121,7 +137,9 @@ function anthropicErrorType(status: number) {
 }
 
 function sendAnthropicError(
-  response: ServerResponse, status: number, message: string, type = anthropicErrorType(status), relayFailure?: RelayFailureCode,
+  response: ServerResponse, status: number, message: string, type = anthropicErrorType(status),
+  relayFailure?: RelayFailureCode | 'task_budget_exhausted' | 'ticket_request_limit' | 'ticket_count_limit' | 'ticket_concurrency_limit',
+  extraHeaders?: Record<string, string>,
 ) {
   if (response.headersSent) {
     response.end();
@@ -130,6 +148,7 @@ function sendAnthropicError(
   response.writeHead(status, {
     'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store',
     ...(relayFailure ? { 'x-creaone-relay-failure': relayFailure } : {}),
+    ...(extraHeaders ?? {}),
   });
   response.end(JSON.stringify({ type: 'error', error: { type, message } }));
 }
@@ -282,7 +301,7 @@ async function writeResponseBody(response: ServerResponse, body: AsyncIterable<s
 async function forwardAnthropicToChat(
   grant: Grant, response: ServerResponse, baseUrl: string,
   parsedBody: Record<string, unknown>, suffix: string, controller: AbortController,
-  requestId?: string,
+  requestId?: string, reservation?: TaskBudgetReservation,
 ) {
   if (suffix === '/v1/messages/count_tokens') {
     const body = JSON.stringify({ input_tokens: estimateAnthropicInputTokens(parsedBody) });
@@ -290,10 +309,14 @@ async function forwardAnthropicToChat(
     response.end(body);
     return;
   }
+  const initialMode = grant.midSystemMode ?? 'preserve';
   let chatBody: Record<string, unknown>;
   try {
-    chatBody = anthropicToChatCompletionRequest(parsedBody, grant.modelId, grant.reasoningCache);
+    chatBody = anthropicToChatCompletionRequest(parsedBody, grant.modelId, grant.reasoningCache, {
+      midSystemMode: initialMode,
+    });
   } catch (error) {
+    reservation?.cancel();
     if (error instanceof ModelProtocolBridgeError) {
       sendAnthropicError(response, error.status, error.message, error.type);
       return;
@@ -301,19 +324,47 @@ async function forwardAnthropicToChat(
     sendAnthropicError(response, 400, '无法转换 Claude Code 模型请求');
     return;
   }
+  const hasMidSystem = (chatBody.messages as Array<{ role?: string }> | undefined)?.some(
+    (msg, index) => index > 0 && msg.role === 'system',
+  ) ?? false;
   const destination = providerEndpoint(grant.baseUrl, 'chat/completions');
   if (isSameRelayEndpoint(destination, baseUrl)) {
+    reservation?.cancel();
     sendAnthropicError(response, 400, '模型连接不能指向 CreaOne 的本机模型转发地址', 'invalid_request_error', 'relay_loop');
     return;
   }
+  const recordPrefix = (protocolBody: Record<string, unknown>, protocolFallback?: string) => {
+    if (grant.prefixDiagnostics && grant.budgetContext) {
+      grant.prefixDiagnostics.record({
+        logicalTaskId: grant.budgetContext.logicalTaskId,
+        requestId: requestId ?? `${grant.lease.id}:bridge`,
+        protocol: 'openai-chat-completions',
+        phase: grant.budgetContext.phase,
+        stageId: grant.budgetContext.stageId,
+        modelId: grant.modelId,
+        body: protocolFallback ? { ...protocolBody, _protocolFallback: protocolFallback } : protocolBody,
+      });
+    }
+  };
+  recordPrefix(chatBody, initialMode === 'inline_user_tag' ? 'inline_user_tag' : undefined);
   const watchdog = attachUpstreamIdleWatchdog(controller);
-  const telemetry = requestId && grant.onMetric
-    ? new ModelStreamTelemetry(requestId, grant.upstreamProtocol, grant.onMetric)
+  let lastUsage: import('./usage-normalize.ts').NormalizedUsageSnapshot | undefined;
+  const telemetry = (requestId && grant.onMetric) || reservation
+    ? new ModelStreamTelemetry(
+        requestId ?? `${grant.lease.id}:bridge`,
+        grant.upstreamProtocol,
+        event => { if (requestId && grant.onMetric) grant.onMetric(event); },
+        'relay',
+        snapshot => {
+          lastUsage = snapshot;
+          reservation?.updateStream(snapshot);
+        },
+      )
     : undefined;
   let outcome: 'complete' | 'cancelled' | 'error' = 'complete';
   try {
-    if (telemetry) grant.onMetric?.({ type: 'start', requestId: requestId!, source: 'relay' });
-    const upstream = await fetch(destination, {
+    if (requestId && grant.onMetric) grant.onMetric({ type: 'start', requestId, source: 'relay' });
+    let upstream = await fetch(destination, {
       method: 'POST', headers: chatUpstreamHeaders(grant), redirect: 'manual',
       body: JSON.stringify(chatBody), signal: controller.signal,
     });
@@ -324,8 +375,51 @@ async function forwardAnthropicToChat(
       sendAnthropicError(response, 502, '上游要求重定向，已阻止以免把凭据发送到其他地址', 'api_error', 'redirect_blocked');
       return;
     }
+    if (!upstream.ok && hasMidSystem && initialMode === 'preserve' && (upstream.status === 400 || upstream.status === 422)) {
+      let rejectText = '';
+      try { rejectText = await boundedText(upstream, 256 * 1024); } catch {
+        await upstream.body?.cancel();
+      }
+      const rejectsMidSystem = /system.*(only|first|beginning|start|not allowed|unsupported|invalid)|role.*system|non-leading\s+system/iu.test(rejectText);
+      if (rejectsMidSystem) {
+        // 严格上游拒绝中段 system 角色：固定按连接切换为原位封装回退模式并复用同一次预留重试一次，绝不回迁 messages[0]。
+        grant.midSystemMode = 'inline_user_tag';
+        chatBody = anthropicToChatCompletionRequest(parsedBody, grant.modelId, grant.reasoningCache, {
+          midSystemMode: 'inline_user_tag',
+        });
+        recordPrefix(chatBody, 'inline_user_tag');
+        upstream = await fetch(destination, {
+          method: 'POST', headers: chatUpstreamHeaders(grant), redirect: 'manual',
+          body: JSON.stringify(chatBody), signal: controller.signal,
+        });
+        watchdog.reset();
+        if (upstream.status >= 300 && upstream.status < 400) {
+          outcome = 'error';
+          await upstream.body?.cancel();
+          sendAnthropicError(response, 502, '上游要求重定向，已阻止以免把凭据发送到其他地址', 'api_error', 'redirect_blocked');
+          return;
+        }
+      } else {
+        outcome = 'error';
+        const retryAfter = upstream.headers.get('retry-after');
+        const extraHeaders: Record<string, string> = {};
+        if (retryAfter) extraHeaders['retry-after'] = retryAfter;
+        sendAnthropicError(
+          response, upstream.status,
+          errorMessage(rejectText, grant.apiKey, `模型服务返回 HTTP ${upstream.status}`),
+          anthropicErrorType(upstream.status),
+          undefined,
+          extraHeaders,
+        );
+        return;
+      }
+    }
     if (!upstream.ok) {
       outcome = 'error';
+      const retryAfter = upstream.headers.get('retry-after');
+      const extraHeaders: Record<string, string> = {};
+      if (retryAfter) extraHeaders['retry-after'] = retryAfter;
+      if (upstream.status === 429) extraHeaders['x-creaone-upstream-status'] = '429';
       let text = '';
       try { text = await boundedText(upstream, 256 * 1024); } catch {
         await upstream.body?.cancel();
@@ -334,6 +428,8 @@ async function forwardAnthropicToChat(
         response, upstream.status,
         errorMessage(text, grant.apiKey, `模型服务返回 HTTP ${upstream.status}`),
         anthropicErrorType(upstream.status),
+        undefined,
+        extraHeaders,
       );
       return;
     }
@@ -403,7 +499,24 @@ async function forwardAnthropicToChat(
     }
     sendAnthropicError(response, 502, '无法连接配置的模型服务', 'api_error', 'upstream_unavailable');
   } finally {
+    watchdog.stop();
     telemetry?.end(outcome);
+    if (reservation) {
+      reservation.settle({
+        requestId,
+        source: 'relay',
+        ...(lastUsage ? {
+          inputTokens: lastUsage.inputTokens,
+          uncachedInputTokens: lastUsage.uncachedInputTokens,
+          cacheReadInputTokens: lastUsage.cacheReadInputTokens,
+          cacheCreationInputTokens: lastUsage.cacheCreationInputTokens,
+          outputTokens: lastUsage.outputTokens,
+          cacheReported: lastUsage.cacheReported,
+          cacheCreationReported: lastUsage.cacheCreationReported,
+        } : { cacheReported: false }),
+        outcome,
+      });
+    }
   }
 }
 
@@ -480,6 +593,8 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
     }
   }
   const isCountRequest = suffix === '/v1/messages/count_tokens';
+  let reservation: TaskBudgetReservation | undefined;
+  let requestId: string | undefined;
   if (isCountRequest) {
     if (grant.countRequests >= Math.max(1, grant.maxCountRequests ?? 600)) {
       sendError(response, 429, 'ticket_count_limit', '本次任务的上下文计数请求次数已达上限');
@@ -487,11 +602,39 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
     }
     grant.countRequests++;
   } else {
-    if (grant.generationRequests >= Math.max(1, grant.maxRequests ?? 120)) {
+    const hasLedgerControl = Boolean(grant.budgetLedger && grant.budgetContext);
+    if (hasLedgerControl) {
+      requestId = `${grant.lease.id}:${++grant.requestSequence}`;
+      const estimatedInputTokens = Math.max(1, Math.ceil(body.length / 4));
+      try {
+        // 由统一任务账本保守估算未命中输入与费用，杜绝 estimatedUncachedTokens: 0 穿透。
+        reservation = grant.budgetLedger!.reserveRequest(grant.budgetContext!, {
+          requestId,
+          estimatedInputTokens,
+        });
+      } catch (error) {
+        if (error instanceof BudgetExhaustedError) {
+          if (grant.protocol === 'anthropic-messages') {
+            sendAnthropicError(response, 429, error.message, 'rate_limit_error', 'task_budget_exhausted');
+          } else {
+            sendError(response, 429, 'task_budget_exhausted', error.message);
+          }
+          return;
+        }
+        throw error;
+      }
+    }
+    // 已接入统一任务账本时由任务预算权威管控请求次数，不再被孤立的 120 次租约限制割裂；
+    // 未绑定账本（兼容旧单测）或显式指定了租约上限时保留 ticket_request_limit 兜底。
+    const enforceLeaseLimit = !hasLedgerControl || grant.maxRequests !== undefined;
+    if (enforceLeaseLimit && grant.generationRequests >= Math.max(1, grant.maxRequests ?? 120)) {
+      reservation?.cancel();
       sendError(response, 429, 'ticket_request_limit', '本次任务的模型生成请求次数已达上限');
       return;
     }
     grant.generationRequests++;
+    requestId ??= !isCountRequest && (grant.onMetric || grant.prefixDiagnostics)
+      ? `${grant.lease.id}:${++grant.requestSequence}` : undefined;
   }
   response.once('close', () => {
     if (!response.writableEnded) controller.abort();
@@ -500,23 +643,43 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
   if (grant.upstreamProtocol !== grant.protocol) {
     if (grant.protocol === 'anthropic-messages' && grant.upstreamProtocol === 'openai-chat-completions' &&
         parsedBody) {
-      const requestId = !isCountRequest && grant.onMetric
-        ? `${grant.lease.id}:${++grant.requestSequence}` : undefined;
-      await forwardAnthropicToChat(grant, response, baseUrl, parsedBody, suffix, controller, requestId);
+      await forwardAnthropicToChat(grant, response, baseUrl, parsedBody, suffix, controller, requestId, reservation);
       return;
     }
+    reservation?.cancel();
     sendError(response, 400, 'protocol_bridge_unsupported', '该模型连接暂不支持此协议转换');
     return;
   }
+  if (!isCountRequest && grant.prefixDiagnostics && grant.budgetContext && parsedBody) {
+    grant.prefixDiagnostics.record({
+      logicalTaskId: grant.budgetContext.logicalTaskId,
+      requestId: requestId ?? `${grant.lease.id}:direct`,
+      protocol: grant.upstreamProtocol,
+      phase: grant.budgetContext.phase,
+      stageId: grant.budgetContext.stageId,
+      modelId: grant.modelId,
+      body: parsedBody,
+    });
+  }
   const watchdog = attachUpstreamIdleWatchdog(controller);
-  const requestId = !isCountRequest && request.method === 'POST' && grant.onMetric
-    ? `${grant.lease.id}:${++grant.requestSequence}` : undefined;
-  const telemetry = requestId && grant.onMetric
-    ? new ModelStreamTelemetry(requestId, grant.upstreamProtocol, grant.onMetric)
+  const directRequestId = !isCountRequest && request.method === 'POST' && (grant.onMetric || reservation)
+    ? (requestId ?? `${grant.lease.id}:${++grant.requestSequence}`) : undefined;
+  let lastUsage: import('./usage-normalize.ts').NormalizedUsageSnapshot | undefined;
+  const telemetry = directRequestId
+    ? new ModelStreamTelemetry(
+        directRequestId,
+        grant.upstreamProtocol,
+        event => { if (grant.onMetric) grant.onMetric(event); },
+        'relay',
+        snapshot => {
+          lastUsage = snapshot;
+          reservation?.updateStream(snapshot);
+        },
+      )
     : undefined;
   let outcome: 'complete' | 'cancelled' | 'error' = 'complete';
   try {
-    if (telemetry) grant.onMetric?.({ type: 'start', requestId: requestId!, source: 'relay' });
+    if (directRequestId && grant.onMetric) grant.onMetric({ type: 'start', requestId: directRequestId, source: 'relay' });
     const upstream = await fetch(destination, {
       method: request.method, headers: upstreamHeaders(grant.protocol, grant, request),
       body: body.length && request.method !== 'GET' && request.method !== 'HEAD'
@@ -531,25 +694,25 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
       return;
     }
     const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
+    const retryAfter = upstream.headers.get('retry-after');
+    const passthroughHeaders: Record<string, string> = {
+      'content-type': contentType,
+      'cache-control': upstream.headers.get('cache-control') || 'no-store',
+      'x-creaone-model-relay': '1',
+      ...(retryAfter ? { 'retry-after': retryAfter } : {}),
+      ...(upstream.status === 429 ? { 'x-creaone-upstream-status': '429' } : {}),
+    };
     if (!upstream.ok && grant.apiKey) {
       let text = '';
       try { text = await boundedText(upstream, 256 * 1024); } catch {
         await upstream.body?.cancel().catch(() => {});
       }
       const sanitized = safeErrorMessage(text, grant.apiKey);
-      response.writeHead(upstream.status, {
-        'content-type': contentType,
-        'cache-control': upstream.headers.get('cache-control') || 'no-store',
-        'x-creaone-model-relay': '1',
-      });
+      response.writeHead(upstream.status, passthroughHeaders);
       response.end(sanitized);
       return;
     }
-    response.writeHead(upstream.status, {
-      'content-type': contentType,
-      'cache-control': upstream.headers.get('cache-control') || 'no-store',
-      'x-creaone-model-relay': '1',
-    });
+    response.writeHead(upstream.status, passthroughHeaders);
     response.flushHeaders();
     let bytes = 0;
     if (upstream.body) {
@@ -579,6 +742,22 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
   } finally {
     watchdog.stop();
     telemetry?.end(outcome);
+    if (reservation) {
+      reservation.settle({
+        requestId: directRequestId,
+        source: 'relay',
+        ...(lastUsage ? {
+          inputTokens: lastUsage.inputTokens,
+          uncachedInputTokens: lastUsage.uncachedInputTokens,
+          cacheReadInputTokens: lastUsage.cacheReadInputTokens,
+          cacheCreationInputTokens: lastUsage.cacheCreationInputTokens,
+          outputTokens: lastUsage.outputTokens,
+          cacheReported: lastUsage.cacheReported,
+          cacheCreationReported: lastUsage.cacheCreationReported,
+        } : { cacheReported: false }),
+        outcome,
+      });
+    }
   }
 }
 
