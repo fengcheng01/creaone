@@ -90,8 +90,8 @@ type Grant = Omit<RelayGrantInput, 'upstreamProtocol'> & {
   requestSequence: number;
   controllers: Set<AbortController>;
   reasoningCache: BoundedChatReasoningCache;
-  /** 中段 system 角色适配模式：默认原位保留，遇严格上游拒绝时自动降级为原位标记块。 */
-  midSystemMode?: 'preserve' | 'inline_user_tag';
+  /** 中段 system 角色适配模式：默认原位保留，遇严格上游拒绝时语义等价合并至首部 system（绝不降权为 user）。 */
+  midSystemMode?: 'preserve' | 'merge_leading_system';
 };
 
 function sendError(response: ServerResponse, status: number, code: string, message: string, extraHeaders?: Record<string, string>) {
@@ -333,37 +333,47 @@ async function forwardAnthropicToChat(
     sendAnthropicError(response, 400, '模型连接不能指向 CreaOne 的本机模型转发地址', 'invalid_request_error', 'relay_loop');
     return;
   }
-  const recordPrefix = (protocolBody: Record<string, unknown>, protocolFallback?: string) => {
+  let activeReservation = reservation;
+  let activeRequestId = requestId;
+  const extractMaxOutputTokens = (body: Record<string, unknown>) => {
+    const raw = body.max_tokens ?? body.max_completion_tokens;
+    return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : undefined;
+  };
+  const recordPrefix = (protocolBody: Record<string, unknown>, reqId?: string, protocolFallback?: string) => {
     if (grant.prefixDiagnostics && grant.budgetContext) {
       grant.prefixDiagnostics.record({
         logicalTaskId: grant.budgetContext.logicalTaskId,
-        requestId: requestId ?? `${grant.lease.id}:bridge`,
+        requestId: reqId ?? `${grant.lease.id}:bridge`,
         protocol: 'openai-chat-completions',
         phase: grant.budgetContext.phase,
         stageId: grant.budgetContext.stageId,
         modelId: grant.modelId,
-        body: protocolFallback ? { ...protocolBody, _protocolFallback: protocolFallback } : protocolBody,
+        modelSource: 'creaone',
+        connectionIdentity: grant.lease.identity,
+        ...(protocolFallback ? { protocolFallback } : {}),
+        body: protocolBody,
       });
     }
   };
-  recordPrefix(chatBody, initialMode === 'inline_user_tag' ? 'inline_user_tag' : undefined);
+  recordPrefix(chatBody, activeRequestId, initialMode === 'merge_leading_system' ? 'merge_leading_system' : undefined);
   const watchdog = attachUpstreamIdleWatchdog(controller);
   let lastUsage: import('./usage-normalize.ts').NormalizedUsageSnapshot | undefined;
-  const telemetry = (requestId && grant.onMetric) || reservation
+  const makeTelemetry = (reqId?: string) => ((reqId && grant.onMetric) || activeReservation
     ? new ModelStreamTelemetry(
-        requestId ?? `${grant.lease.id}:bridge`,
+        reqId ?? `${grant.lease.id}:bridge`,
         grant.upstreamProtocol,
-        event => { if (requestId && grant.onMetric) grant.onMetric(event); },
+        event => { if (reqId && grant.onMetric) grant.onMetric(event); },
         'relay',
         snapshot => {
           lastUsage = snapshot;
-          reservation?.updateStream(snapshot);
+          activeReservation?.updateStream(snapshot);
         },
       )
-    : undefined;
+    : undefined);
+  let telemetry = makeTelemetry(activeRequestId);
   let outcome: 'complete' | 'cancelled' | 'error' = 'complete';
   try {
-    if (requestId && grant.onMetric) grant.onMetric({ type: 'start', requestId, source: 'relay' });
+    if (activeRequestId && grant.onMetric) grant.onMetric({ type: 'start', requestId: activeRequestId, source: 'relay' });
     let upstream = await fetch(destination, {
       method: 'POST', headers: chatUpstreamHeaders(grant), redirect: 'manual',
       body: JSON.stringify(chatBody), signal: controller.signal,
@@ -382,12 +392,56 @@ async function forwardAnthropicToChat(
       }
       const rejectsMidSystem = /system.*(only|first|beginning|start|not allowed|unsupported|invalid)|role.*system|non-leading\s+system/iu.test(rejectText);
       if (rejectsMidSystem) {
-        // 严格上游拒绝中段 system 角色：固定按连接切换为原位封装回退模式并复用同一次预留重试一次，绝不回迁 messages[0]。
-        grant.midSystemMode = 'inline_user_tag';
+        // 先如实结算第 1 次已发往上游的失败请求（绝不让第 2 次 HTTP 重试绕过请求预算！）。
+        telemetry?.end('error');
+        if (activeReservation) {
+          activeReservation.settle({
+            requestId: activeRequestId,
+            source: 'relay',
+            cacheReported: false,
+            outcome: 'error',
+          });
+          activeReservation = undefined;
+        }
+        grant.midSystemMode = 'merge_leading_system';
+        const hasLedgerControl = Boolean(grant.budgetLedger && grant.budgetContext);
+        const retryRequestId = `${grant.lease.id}:${++grant.requestSequence}`;
+        if (hasLedgerControl) {
+          const estInput = Math.max(1, Math.ceil(Buffer.byteLength(JSON.stringify(parsedBody), 'utf8') / 4));
+          try {
+            activeReservation = grant.budgetLedger!.reserveRequest(
+              { ...grant.budgetContext!, connectionIdentity: grant.lease.identity },
+              {
+                requestId: retryRequestId,
+                estimatedInputTokens: estInput,
+                maxOutputTokens: extractMaxOutputTokens(parsedBody),
+              },
+            );
+          } catch (error) {
+            if (error instanceof BudgetExhaustedError) {
+              sendAnthropicError(response, 429, error.message, 'rate_limit_error', 'task_budget_exhausted');
+              return;
+            }
+            throw error;
+          }
+        }
+        const enforceLeaseLimit = !hasLedgerControl || grant.maxRequests !== undefined;
+        if (enforceLeaseLimit && grant.generationRequests >= Math.max(1, grant.maxRequests ?? 120)) {
+          activeReservation?.cancel();
+          activeReservation = undefined;
+          sendAnthropicError(response, 429, '本次任务的模型生成请求次数已达上限', 'rate_limit_error', 'ticket_request_limit');
+          return;
+        }
+        grant.generationRequests++;
+        activeRequestId = retryRequestId;
+        lastUsage = undefined;
+        telemetry = makeTelemetry(activeRequestId);
+        // 严格上游拒绝中段 system：语义等价合并至首部 system（绝不降权成 user），诚实接受前缀重建。
         chatBody = anthropicToChatCompletionRequest(parsedBody, grant.modelId, grant.reasoningCache, {
-          midSystemMode: 'inline_user_tag',
+          midSystemMode: 'merge_leading_system',
         });
-        recordPrefix(chatBody, 'inline_user_tag');
+        recordPrefix(chatBody, activeRequestId, 'merge_leading_system');
+        if (activeRequestId && grant.onMetric) grant.onMetric({ type: 'start', requestId: activeRequestId, source: 'relay' });
         upstream = await fetch(destination, {
           method: 'POST', headers: chatUpstreamHeaders(grant), redirect: 'manual',
           body: JSON.stringify(chatBody), signal: controller.signal,
@@ -501,9 +555,9 @@ async function forwardAnthropicToChat(
   } finally {
     watchdog.stop();
     telemetry?.end(outcome);
-    if (reservation) {
-      reservation.settle({
-        requestId,
+    if (activeReservation) {
+      activeReservation.settle({
+        requestId: activeRequestId,
         source: 'relay',
         ...(lastUsage ? {
           inputTokens: lastUsage.inputTokens,
@@ -607,11 +661,18 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
       requestId = `${grant.lease.id}:${++grant.requestSequence}`;
       const estimatedInputTokens = Math.max(1, Math.ceil(body.length / 4));
       try {
-        // 由统一任务账本保守估算未命中输入与费用，杜绝 estimatedUncachedTokens: 0 穿透。
-        reservation = grant.budgetLedger!.reserveRequest(grant.budgetContext!, {
-          requestId,
-          estimatedInputTokens,
-        });
+        const rawMaxOut = parsedBody?.max_tokens ?? parsedBody?.max_completion_tokens;
+        const maxOutputTokens = typeof rawMaxOut === 'number' && Number.isFinite(rawMaxOut) && rawMaxOut > 0
+          ? Math.trunc(rawMaxOut) : undefined;
+        // 由统一任务账本按冷启动保守估算未命中输入与输出费用上限，杜绝穿透。
+        reservation = grant.budgetLedger!.reserveRequest(
+          { ...grant.budgetContext!, connectionIdentity: grant.lease.identity },
+          {
+            requestId,
+            estimatedInputTokens,
+            maxOutputTokens,
+          },
+        );
       } catch (error) {
         if (error instanceof BudgetExhaustedError) {
           if (grant.protocol === 'anthropic-messages') {
@@ -658,6 +719,8 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
       phase: grant.budgetContext.phase,
       stageId: grant.budgetContext.stageId,
       modelId: grant.modelId,
+      modelSource: 'creaone',
+      connectionIdentity: grant.lease.identity,
       body: parsedBody,
     });
   }

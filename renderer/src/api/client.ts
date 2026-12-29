@@ -958,6 +958,10 @@ class CreaOneApiClient {
     return this.request<TaskBudgetDiagnosticsReport>(`/task-budgets/${encodeURIComponent(logicalTaskId)}/diagnostics`);
   }
 
+  public startNewSessionTask(sessionId: string): Promise<{ ok: true; sessionId: string; previousLogicalTaskId: string | null }> {
+    return this.request(`/sessions/${encodeURIComponent(sessionId)}/new-task`, { method: 'POST' });
+  }
+
   public getQueue(sessionId: string) {
     return this.request<MessageQueue>(`/sessions/${encodeURIComponent(sessionId)}/queue`);
   }

@@ -1,5 +1,17 @@
-import { canonicalizeJsonValue } from '../runtime/prompt-cache-diagnostics.ts';
 import { createHash } from 'node:crypto';
+
+/** 按键名递归排序 JSON 对象（下层工具模块内联实现，避免反向依赖 src/runtime）。 */
+function canonicalizeJsonValue<T>(value: T): T {
+  if (value === null || value === undefined || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(item => canonicalizeJsonValue(item)) as unknown as T;
+  const record = value as Record<string, unknown>;
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(record).sort()) {
+    const entry = record[key];
+    if (entry !== undefined) sorted[key] = canonicalizeJsonValue(entry);
+  }
+  return sorted as T;
+}
 import { addAbortListener } from 'node:events';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';

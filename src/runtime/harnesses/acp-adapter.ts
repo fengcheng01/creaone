@@ -555,6 +555,7 @@ type PooledAcpEntry = {
   key: string;
   rpc: JsonRpcStdio;
   init: Awaited<ReturnType<AcpAdapter['initialize']>>;
+  handlerRef: { current: RpcHandlers };
   lastIdleAt: number;
   idleTimer?: NodeJS.Timeout;
 };
@@ -1182,6 +1183,15 @@ export class AcpAdapter implements HarnessAdapter {
       closed: () => { if (prompting) approvals.abort(); },
     };
     let rpc: JsonRpcStdio | undefined;
+    let canPool = false;
+    let poolKey = '';
+    let pooledInit: Awaited<ReturnType<AcpAdapter['initialize']>> | undefined;
+    let handlerRef: { current: RpcHandlers } = { current: handlers };
+    const proxyHandlers: RpcHandlers = {
+      notify: (method, params) => handlerRef.current.notify(method, params),
+      request: (method, params) => handlerRef.current.request(method, params),
+      closed: error => handlerRef.current.closed(error),
+    };
     let offeredServers: HarnessTurnRequest['mcpServers'];
     const setupSession = (canInjectMcp: boolean) => {
       const servers = !request.worker && !request.disableOrchestration && request.permissionCap !== 'read_only'
@@ -1269,9 +1279,9 @@ export class AcpAdapter implements HarnessAdapter {
         ...acpRuntimeArgs(this.config, depth, isolatedGeminiDir, isReadOnlyTurn, Boolean(request.isolatedStateDir)),
         ...sharedExtraArgs,
       ];
-      const canPool = this.idleTimeoutMs > 0 && !openCodeRuntime && !geminiRuntime &&
+      canPool = this.idleTimeoutMs > 0 && !openCodeRuntime && !geminiRuntime &&
         !sharedRuntime && !request.isolatedStateDir && !ompOverlay && !isolatedGeminiDir;
-      const poolKey = canPool
+      poolKey = canPool
         ? JSON.stringify([executable, cwd, extraArgs, isReadOnlyTurn, request.permissionCap ?? '', request.sessionId, request.worker?.taskId ?? ''])
         : '';
       let init: Awaited<ReturnType<AcpAdapter['initialize']>>;
@@ -1283,13 +1293,15 @@ export class AcpAdapter implements HarnessAdapter {
         if (existingPooled.rpc.alive) {
           rpc = existingPooled.rpc;
           init = existingPooled.init;
+          handlerRef = existingPooled.handlerRef;
+          handlerRef.current = handlers;
           reusedPooled = true;
         } else {
           await this.disconnect(existingPooled.rpc);
         }
       }
       if (!reusedPooled) {
-        rpc = this.connect(executable, cwd, handlers, extraArgs, runtimeEnv);
+        rpc = this.connect(executable, cwd, proxyHandlers, extraArgs, runtimeEnv);
         try {
           init = await this.initialize(rpc, signal);
         } catch (error) {
@@ -1298,12 +1310,14 @@ export class AcpAdapter implements HarnessAdapter {
           if (signal.aborted || !isHandshakeTimeout(error)) throw error;
           await this.disconnect(rpc);
           signal.throwIfAborted();
-          rpc = this.connect(executable, cwd, handlers, extraArgs, runtimeEnv);
+          rpc = this.connect(executable, cwd, proxyHandlers, extraArgs, runtimeEnv);
           init = await this.initialize(rpc, signal);
         }
       } else {
         init = existingPooled!.init;
       }
+      pooledInit = init;
+      const activeRpc = rpc!;
       signal.throwIfAborted();
       if (route && this.config.presetId === 'opencode') {
         const actualVersion = init.version || await this.cliVersion(executable, signal);
@@ -1330,17 +1344,18 @@ export class AcpAdapter implements HarnessAdapter {
       if (allowResume && externalSessionId) {
         try {
           const resumeMethod = init.canLoad ? 'session/load' : 'session/resume';
-          session = object(await rpc.request(resumeMethod, { ...setup, sessionId: externalSessionId }, signal, sessionCreateTimeout));
+          session = object(await rpc!.request(resumeMethod, { ...setup, sessionId: externalSessionId }, signal, sessionCreateTimeout));
           sessionId = externalSessionId;
           resumed = true;
           loadedAt = Date.now();
         } catch (error) {
           if (signal.aborted || this.stopped) throw error;
-          if (!rpc.alive) {
-            await this.disconnect(rpc);
+          if (!rpc!.alive) {
+            await this.disconnect(rpc!);
             signal.throwIfAborted();
             rpc = this.connect(executable, cwd, handlers, extraArgs, runtimeEnv);
             init = await this.initialize(rpc, signal);
+            pooledInit = init;
             setup = setupSession(init.capabilities.canInjectMcp);
           }
         }
@@ -1349,7 +1364,7 @@ export class AcpAdapter implements HarnessAdapter {
         if (externalSessionId && request.fallbackRequiresHandoff && !request.resumeFallbackPrefix) {
           throw new ApiError(50001, '原会话无法续接，且目标模型上下文不足以建立带历史的新会话');
         }
-        session = object(await rpc.request('session/new', setup, signal, sessionCreateTimeout));
+        session = object(await rpc!.request('session/new', setup, signal, sessionCreateTimeout));
         sessionId = string(session.sessionId);
         if (!sessionId) throw new ApiError(50001, 'ACP 引擎未返回有效的会话标识');
         if (externalSessionId) trackedCallbacks.resumeFallback?.();
@@ -1364,7 +1379,7 @@ export class AcpAdapter implements HarnessAdapter {
           throw new ApiError(40301, 'Antigravity 未提供 plan 只读模式，已阻止在只读保护下执行');
         }
         if (string(modes.currentModeId) !== 'plan') {
-          await rpc.request('session/set_mode', { sessionId, modeId: 'plan' }, signal, sessionCreateTimeout);
+          await rpc!.request('session/set_mode', { sessionId, modeId: 'plan' }, signal, sessionCreateTimeout);
         }
       }
       if (route && expectedSharedAcpModelId) {
@@ -1382,13 +1397,13 @@ export class AcpAdapter implements HarnessAdapter {
         if (initialCurrentModelId !== matched && normalize(initialCurrentModelId) !== normalize(matched)) {
           observedAcpModelId = '';
           const setResult = selection && selection.id
-            ? object(await rpc.request(
+            ? object(await rpc!.request(
               'session/set_config_option',
               { sessionId, configId: selection.id, value: matched },
               signal,
               sessionCreateTimeout,
             ))
-            : object(await rpc.request(
+            : object(await rpc!.request(
               'session/set_model',
               { sessionId, modelId: matched },
               signal,
@@ -1418,13 +1433,14 @@ export class AcpAdapter implements HarnessAdapter {
             if (!matched) throw new ApiError(40001, '所选模型不在该引擎的可用模型列表中：' + requestedModelId);
             valueToSet = matched;
           }
-          await rpc.request('session/set_config_option', { sessionId, configId: selection.id, value: valueToSet }, signal, sessionCreateTimeout);
+          await rpc!.request('session/set_config_option', { sessionId, configId: selection.id, value: valueToSet }, signal, sessionCreateTimeout);
         } else if (!selection && session.models && currentModelId !== requestedModelId) {
-          await rpc.request('session/set_model', { sessionId, modelId: requestedModelId }, signal, sessionCreateTimeout);
+          await rpc!.request('session/set_model', { sessionId, modelId: requestedModelId }, signal, sessionCreateTimeout);
         }
       }
       signal.throwIfAborted();
-      const connection = rpc;
+      const connection = rpc!;
+      void activeRpc;
       const promptSignal = new AbortController();
       promptIdleTimeout = new PausableTimeout(promptTimeout,
         () => promptSignal.abort(new ApiError(50001,
@@ -1557,12 +1573,14 @@ export class AcpAdapter implements HarnessAdapter {
       try {
         if (rpc) {
           const shouldKeepPooled = canPool && !this.stopped && !signal.aborted && rpc.alive &&
-            sessionId.length > 0 && !request.worker && this.idleTimeoutMs > 0;
+            sessionId.length > 0 && !request.worker && this.idleTimeoutMs > 0 && Boolean(pooledInit);
           if (shouldKeepPooled) {
+            handlerRef.current = { notify: () => {}, request: async () => cancelled, closed: () => {} };
             const entry: PooledAcpEntry = {
               key: poolKey,
               rpc,
-              init: init!,
+              init: pooledInit!,
+              handlerRef,
               lastIdleAt: Date.now(),
             };
             entry.idleTimer = setTimeout(() => {

@@ -2566,7 +2566,9 @@ export class WorkflowPipelineEngine {
           [
             { key: 'requirement', content: run.prompt },
             { key: 'plan_context', content: roleInstructions },
-            ...(attachmentsContext ? [{ key: 'attachments', content: attachmentsContext }] : []),
+            ...(attachmentsContext.manifest || attachmentsContext.excerpts
+              ? [{ key: 'attachments', content: [attachmentsContext.manifest, attachmentsContext.excerpts].filter(Boolean).join('\n\n') }]
+              : []),
           ],
         );
         if (reuseExternalSessionId && !workerDeliveryPlan.rebuilt && workerDeliveryPlan.skippedKeys.includes('requirement')) {
@@ -2582,7 +2584,9 @@ export class WorkflowPipelineEngine {
           ? '（延续原实现会话中的任务需求）'
           : run.prompt,
         roleInstructions: effectiveInstructions,
-        attachments: workerDeliveryPlan && workerDeliveryPlan.skippedKeys.includes('attachments') ? '' : attachmentsContext,
+        attachments: workerDeliveryPlan && workerDeliveryPlan.skippedKeys.includes('attachments')
+          ? { manifest: '', excerpts: '' }
+          : attachmentsContext,
         footer: '编排文档与审测报告通过回复提交，禁止在工作区创建 .orchestrator/ 或保存流水线产物。',
       });
       this.options.prefixDiagnostics?.recordContinuity({

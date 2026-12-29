@@ -15,6 +15,7 @@ const phaseLabels: Record<TaskBudgetBreakdownItem["phase"], string> = {
   fixing: "返工",
   reviewing: "审测",
   followup: "续发",
+  compaction: "上下文压缩",
   failed_attempt: "失败尝试",
   main: "主对话",
   other: "其他",
@@ -168,6 +169,9 @@ export function UsageBadge({ turnId, stopping: stopRequested = false }: { turnId
                 {" · "}未命中剩余 {budget.remaining.uncachedInputTokens.toLocaleString()} tok
               </div>
               {budget.pauseReason && <div>暂停原因：{budget.pauseReason}</div>}
+              <div className="usage-meta-note">
+                缓存说明：命中率仅统计上游真实上报字段；导出诊断可查看每轮会话连续性（延续/恢复/压缩/回退）与前缀失效归因。
+              </div>
             </div>
           )}
           <table>
@@ -207,6 +211,24 @@ export function UsageBadge({ turnId, stopping: stopRequested = false }: { turnId
                   <PlusCircle size={14} /> 增加预算并准备继续
                 </button>
               )}
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={busy}
+                onClick={() => void (async () => {
+                  setBusy(true);
+                  try {
+                    await apiClient.startNewSessionTask(row.sessionId);
+                    setActionMessage("已开启新任务边界，下一条消息将建立独立预算账本（当前账本保留存档）。");
+                  } catch (error) {
+                    setActionMessage(error instanceof Error ? error.message : "开启新任务失败");
+                  } finally {
+                    setBusy(false);
+                  }
+                })()}
+              >
+                <PlusCircle size={14} /> 开启新任务
+              </button>
               <button type="button" className="btn-secondary" disabled={busy} onClick={() => void handleExportDiagnostics()}>
                 <Download size={14} /> 导出脱敏诊断
               </button>

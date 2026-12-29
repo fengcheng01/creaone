@@ -33,6 +33,7 @@ import { payloadDigest } from '../../storage/turn-input-operations.ts';
 import { assessShellCommand } from '../../tools/shell-tool.ts';
 import type { PermissionGate } from '../permission-gate.ts';
 import type { PromptCacheDiagnosticsStore } from '../prompt-cache-diagnostics.ts';
+import type { ContextBlock, ContextDeliveryPlan, ContextDeliveryTracker } from '../context-delivery.ts';
 import type { TaskBudgetContext, TaskBudgetLedger } from '../task-budget.ts';
 import { decideWorkerApproval } from '../worker-approval.ts';
 import type { AttachmentStore } from '../attachments.ts';
@@ -177,6 +178,7 @@ export class SessionRouter {
   private readonly diagnostics?: RuntimeDiagnosticsStore;
   private readonly budgetLedger?: TaskBudgetLedger;
   private readonly prefixDiagnostics?: PromptCacheDiagnosticsStore;
+  private readonly contextDelivery?: ContextDeliveryTracker;
   readonly gate: PermissionGate;
 
   constructor(options: {
@@ -195,10 +197,12 @@ export class SessionRouter {
     diagnostics?: RuntimeDiagnosticsStore;
     budgetLedger?: TaskBudgetLedger;
     prefixDiagnostics?: PromptCacheDiagnosticsStore;
+    contextDelivery?: ContextDeliveryTracker;
   }) {
     this.diagnostics = options.diagnostics;
     this.budgetLedger = options.budgetLedger;
     this.prefixDiagnostics = options.prefixDiagnostics;
+    this.contextDelivery = options.contextDelivery;
     this.onSettled = options.onSettled;
     this.onBackgroundStop = options.onBackgroundStop;
     this.onAssistantTopicEnginePromoted = options.onAssistantTopicEnginePromoted;
@@ -981,7 +985,7 @@ export class SessionRouter {
     const externalPrompt = external ? this.externalSystemPrompt(planningSession, rootPath, attachedPaths,
       !execution?.disableOrchestration && adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp), 0, autonomy,
       input.skillIds ?? [], effectiveContent, turnId, effectiveBotId, permissionCap, execution?.systemAppendExtra)
-      : { text: undefined, unavailable: [], loaded: [], timing: { skillMatchMs: 0, memoryQueryMs: 0 } };
+      : { text: undefined, blocks: [] as ContextBlock[], unavailable: [], loaded: [], timing: { skillMatchMs: 0, memoryQueryMs: 0 } };
     const planningSystem = externalPrompt.text ?? '';
     const fullHandoffBytes = external ? handoffMaxBytes({
       contextWindow, systemText: planningSystem, currentInput: effectiveContent, extraContext: selectedContext,
@@ -1264,6 +1268,7 @@ export class SessionRouter {
         startedAt: executionStartedAt, systemTiming: externalPrompt.timing,
         skillUnavailable: externalPrompt.unavailable,
         skillsLoaded: externalPrompt.loaded,
+        contextBlocks: externalPrompt.blocks,
         ...(contextFallback ? {
           contextFallback: {
             reason: 'context_window',
@@ -1364,7 +1369,69 @@ export class SessionRouter {
           if (!this.attachments) throw new ApiError(50001, '附件存储未初始化');
           materializedTemps = this.attachments.materializeTemps(id, tempAttachmentIds);
         }
-        request.systemAppend = planningSystem;
+        // 参考 Orca PR #71711：仅在原生会话续接（resume）时按持久化指纹跳过未变化块；
+        // 计划阶段绝不提前标记已送达，待引擎触发 delivered 回调后才提交。
+        let pendingDeliveryPlan: ContextDeliveryPlan | undefined;
+        if (this.contextDelivery && externalPrompt.blocks.length) {
+          const deliveryScope = {
+            scopeKey: `chat:${id}:${target}`,
+            sessionId: id,
+            harnessId: target,
+            externalSessionId: actualMode === 'resume' ? request.externalSessionId : undefined,
+            routeId,
+            permissionCap: permissionCap ?? '',
+            cwd,
+            compactionCursor: session.compactedBeforeSeq ?? 0,
+          };
+          const plan = this.contextDelivery.planDelivery(deliveryScope, externalPrompt.blocks);
+          pendingDeliveryPlan = plan;
+          if (actualMode === 'resume' && request.externalSessionId && !plan.rebuilt) {
+            request.systemAppend = plan.toDeliver.map(item => item.content).join('\n\n') || undefined;
+          } else {
+            request.systemAppend = planningSystem;
+          }
+        } else {
+          request.systemAppend = planningSystem;
+        }
+        this.prefixDiagnostics?.recordContinuity({
+          at: new Date().toISOString(),
+          logicalTaskId,
+          sessionId: id,
+          harnessId: target,
+          ...(request.externalSessionId ? { externalSessionId: request.externalSessionId } : {}),
+          action: contextFallback
+            ? 'fallback_handoff'
+            : actualMode === 'resume' && request.externalSessionId
+              ? 'resumed'
+              : 'created',
+          reason: contextFallback
+            ? 'context_window_fallback'
+            : actualMode === 'resume' && request.externalSessionId
+              ? 'compatible_native_resume'
+              : actualMode,
+          modelSource: modelSource === 'creaone' ? 'creaone' : 'native',
+          connectionIdentity: routeId || undefined,
+          ...(pendingDeliveryPlan ? {
+            skippedContextBlocks: actualMode === 'resume' && !pendingDeliveryPlan.rebuilt ? pendingDeliveryPlan.skippedKeys.length : 0,
+            deliveredContextBlocks: actualMode === 'resume' && !pendingDeliveryPlan.rebuilt ? pendingDeliveryPlan.toDeliver.length : externalPrompt.blocks.length,
+            savedContextBytes: actualMode === 'resume' && !pendingDeliveryPlan.rebuilt ? pendingDeliveryPlan.savedBytes : 0,
+          } : {}),
+        });
+        if (!providerId && this.prefixDiagnostics) {
+          // 外部原生 CLI 绕过本机 Relay：诚实标注无法观测完整出站前缀，不伪造稳定率或命中率。
+          this.prefixDiagnostics.record({
+            logicalTaskId,
+            requestId: `${turnId}:external-cli`,
+            protocol: 'external_cli',
+            phase: turnBudgetContext.phase,
+            modelId: modelId || undefined,
+            modelSource: 'native',
+            unobservableExternal: true,
+          });
+        }
+        if (pendingDeliveryPlan) {
+          (request as HarnessTurnRequest & { _deliveryPlan?: ContextDeliveryPlan })._deliveryPlan = pendingDeliveryPlan;
+        }
         if (adapter.kind === 'acp') release = this.registry.retain(adapter);
         const importedSessionId = request.externalSessionId;
         const asyncReady = needsAsyncExecutable || Boolean(importedSessionId && importedHarness) || useAsyncUserCommit;
@@ -1538,6 +1605,7 @@ export class SessionRouter {
     permissionCap?: 'read_only', extraSystemAppend?: string):
     {
       text: string | undefined;
+      blocks: ContextBlock[];
       unavailable: SkillUnavailableNotice[];
       loaded: LoadedSkillNotice[];
       timing: { skillMatchMs: number; memoryQueryMs: number };
@@ -1566,33 +1634,44 @@ export class SessionRouter {
         ? singleAgentInstructions + '（如引擎自身带有原生子代理能力，请本轮不要使用，与用户保持单 Agent 执行。）'
         : hostToolInstructions)
       : orchestrated && orchestrationInstructions;
-    const text = [
-      this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
-      depth === 0 && (() => {
-        const route = resolveTaskBrowserRoute({
-          userText,
-          preferWorkBrowser: session.preferWorkBrowser,
-          previousRoute: this.browserRoutes.get(session.id),
-        });
-        const workAvailable = ready.has('work-browser');
-        if (hasTaskBrowserRouteConstraint(route)) return formatTaskBrowserRouteGuidance(route, workAvailable);
-        return session.preferWorkBrowser
-          ? workBrowserPreference(true)
-          : (orchestrated && defaultWorkBrowserGuidance(workAvailable));
-      })(),
-      isAssistantTopic ? buildAssistantIdentityContext(this.store, session.assistantWorkspaceId ?? null) : '',
-      memoryContext,
-      extraSystemAppend,
-      skillPrompt.prompt,
-      attached.length && '用户附加文件：\n' + attached.join('\n'),
-      orchestrated && depth === 0 && orchestration,
-      orchestrated && depth === 0 && turnId && permissionCap !== 'read_only' && this.fastshGuidance?.({ sessionId: session.id, turnId }),
-      orchestrated && depth === 0 && turnId && permissionCap !== 'read_only' && !isAssistantTopic && this.desktopGuidance?.({ sessionId: session.id, turnId }),
-      // 单 Agent 模式不注入派单分工规则，避免提示模型使用不存在的派单能力。
-      depth === 0 && autonomy?.mode !== 'single' && formatOrchestrationPrompt(this.store.orchestrationProfile()),
-    ].filter(Boolean).join('\n\n') || undefined;
+    const sceneText = this.store.scenes().find(scene => scene.id === session.scene)?.instruction || '';
+    const browserText = depth === 0 ? (() => {
+      const route = resolveTaskBrowserRoute({
+        userText,
+        preferWorkBrowser: session.preferWorkBrowser,
+        previousRoute: this.browserRoutes.get(session.id),
+      });
+      const workAvailable = ready.has('work-browser');
+      if (hasTaskBrowserRouteConstraint(route)) return formatTaskBrowserRouteGuidance(route, workAvailable);
+      return session.preferWorkBrowser
+        ? workBrowserPreference(true)
+        : (orchestrated && defaultWorkBrowserGuidance(workAvailable) || '');
+    })() : '';
+    const identityText = isAssistantTopic ? buildAssistantIdentityContext(this.store, session.assistantWorkspaceId ?? null) : '';
+    const attachedText = attached.length ? '用户附加文件：\n' + attached.join('\n') : '';
+    const orchText = orchestrated && depth === 0 && orchestration ? orchestration : '';
+    const fastshText = orchestrated && depth === 0 && turnId && permissionCap !== 'read_only'
+      ? (this.fastshGuidance?.({ sessionId: session.id, turnId }) ?? '') : '';
+    const desktopText = orchestrated && depth === 0 && turnId && permissionCap !== 'read_only' && !isAssistantTopic
+      ? (this.desktopGuidance?.({ sessionId: session.id, turnId }) ?? '') : '';
+    const profileText = depth === 0 && autonomy?.mode !== 'single'
+      ? (formatOrchestrationPrompt(this.store.orchestrationProfile()) ?? '') : '';
+    const blocks: ContextBlock[] = [
+      { key: 'scene', content: sceneText },
+      { key: 'browser_route', content: browserText },
+      { key: 'assistant_identity', content: identityText },
+      { key: 'memory', content: memoryContext || '' },
+      { key: 'extra_system', content: extraSystemAppend || '' },
+      { key: 'skills', content: skillPrompt.prompt || '' },
+      { key: 'attached_files', content: attachedText },
+      { key: 'orchestration_guidance', content: orchText },
+      { key: 'fastsh_guidance', content: fastshText },
+      { key: 'desktop_guidance', content: desktopText },
+      { key: 'orchestration_profile', content: profileText },
+    ].filter(block => block.content.trim().length > 0);
+    const text = blocks.map(block => block.content).join('\n\n') || undefined;
     return {
-      text, unavailable: skillPrompt.unavailable, loaded: skillPrompt.included,
+      text, blocks, unavailable: skillPrompt.unavailable, loaded: skillPrompt.included,
       timing: { skillMatchMs, memoryQueryMs },
     };
   }
@@ -1624,6 +1703,7 @@ export class SessionRouter {
       autonomyPrompt: string;
       skillUnavailable: SkillUnavailableNotice[];
       skillsLoaded: LoadedSkillNotice[];
+      contextBlocks?: ContextBlock[];
     }) {
     const sessionId = session.id;
     const importedHarness = adapter.id === 'claude-code' ? 'claude-code' as const
@@ -1828,6 +1908,7 @@ export class SessionRouter {
       },
       resumeFallback: () => {
         if (dropLateIfStale()) return;
+        this.contextDelivery?.invalidateScope(`chat:${sessionId}:${adapter.id}`);
         meter.begin(turnPrompt({ ...request, handoffPrefix: request.resumeFallbackPrefix ?? request.handoffPrefix }), 0);
         fallbackNotice ??= {
           reason: 'resume_failed',
@@ -1845,6 +1926,12 @@ export class SessionRouter {
         confirmedStartedAtIso ??= new Date().toISOString();
         updateSteering(active.steer);
         deliveredExternalId ||= externalId || request.externalSessionId || '';
+        // 仅在引擎确认接收本轮输入后，才提交已送达上下文块指纹（失败/中止绝不提前标记）。
+        const plan = (request as HarnessTurnRequest & { _deliveryPlan?: ContextDeliveryPlan })._deliveryPlan;
+        if (plan && this.contextDelivery) {
+          this.contextDelivery.commitDelivery(plan, deliveredExternalId || undefined);
+          delete (request as HarnessTurnRequest & { _deliveryPlan?: ContextDeliveryPlan })._deliveryPlan;
+        }
         // 确认请求真正送达外部引擎后，才把已准备的 Skill 正文标记为已送达并落库发布。
         if (options.skillsLoaded.length) {
           const loaded = {

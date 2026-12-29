@@ -732,10 +732,14 @@ export class AgentLoop {
             if (this.budgetLedger) {
               const stepReqId = `${worker.taskId ?? turnId}:step:${workerStepSeq++}`;
               const estInput = estimateTokens(workerSystem) + estimateTokens(JSON.stringify(stepMessages ?? request.input.content));
-              activeWorkerReservation = this.budgetLedger.reserveRequest(workerBudgetContext, {
-                requestId: stepReqId,
-                estimatedInputTokens: estInput,
-              });
+              activeWorkerReservation = this.budgetLedger.reserveRequest(
+                { ...workerBudgetContext, connectionIdentity: `${selection.provider.id}:${selection.id}` },
+                {
+                  requestId: stepReqId,
+                  estimatedInputTokens: estInput,
+                  maxOutputTokens: this.models.maxOutputTokens(selection),
+                },
+              );
             }
             this.usage?.before(request, 'worker');
             return {};
@@ -1467,10 +1471,14 @@ export class AgentLoop {
                 const raw = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content);
                 return sum + estimateTokens(raw ?? '');
               }, estimateTokens(system));
-              budgetReservation = this.budgetLedger.reserveRequest(budgetContext, {
-                requestId: modelRequestId,
-                estimatedInputTokens: estInput,
-              });
+              budgetReservation = this.budgetLedger.reserveRequest(
+                { ...budgetContext, connectionIdentity: `${selection.provider.id}:${selection.id}` },
+                {
+                  requestId: modelRequestId,
+                  estimatedInputTokens: estInput,
+                  maxOutputTokens,
+                },
+              );
             }
             if (this.prefixDiagnostics) {
               this.prefixDiagnostics.record({

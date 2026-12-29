@@ -736,7 +736,7 @@ test('缺陷5端到端：Git审测快照检出 assume-unchanged、skip-worktree�
   assert.match(afterEscape.reason ?? '', /仓库外部/u);
 });
 
-test('缓存协议适配端到端：严格上游拒绝中段 system 时自动原位回退并保持 messages[0] 字节级不变', async t => {
+test('第四轮P1-3回归：严格上游拒绝中段 system 时逐次独立预留预算，且语义等价保留 role=system 不降权成 user', async t => {
   const seenRequests = [];
   const { createServer } = await import('node:http');
   const strictServer = createServer(async (req, res) => {
@@ -763,40 +763,264 @@ test('缓存协议适配端到端：严格上游拒绝中段 system 时自动原
   await new Promise(resolve => strictServer.listen(0, '127.0.0.1', resolve));
   const strictPort = strictServer.address().port;
   const relay = await startLocalModelRelay();
-  const prefixStore = new PromptCacheDiagnosticsStore();
-  const ledger = new TaskBudgetLedger({ prefixStore });
   t.after(async () => {
     await relay.close();
     strictServer.close();
     strictServer.closeAllConnections?.();
   });
 
-  const lease = relay.issue({
-    connectionId: 'strict-1', revision: 'r1', protocol: 'anthropic-messages', upstreamProtocol: 'openai-chat-completions',
+  const payload = {
+    model: 'strict-model',
+    max_tokens: 64,
+    system: [{ type: 'text', text: '静态系统前缀' }],
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: '第一轮问题' }] },
+      { role: 'system', content: [{ type: 'text', text: '动态环境提醒' }] },
+      { role: 'user', content: [{ type: 'text', text: '第二轮问题' }] },
+    ],
+  };
+
+  // 子场景1：请求上限 = 1 时，第 1 次被 400 拒绝后绝不绕过上限发出第 2 次 HTTP 请求！
+  const ledgerCap1 = new TaskBudgetLedger({ prefixStore: new PromptCacheDiagnosticsStore() });
+  ledgerCap1.ensureTask(
+    { logicalTaskId: 'strict-cap-1', modelId: 'strict-model', phase: 'main' },
+    { maxGenerationRequests: 1, maxTotalInputTokens: 100_000, maxUncachedInputTokens: 100_000 },
+  );
+  const leaseCap1 = relay.issue({
+    connectionId: 'strict-cap1', revision: 'r1', protocol: 'anthropic-messages', upstreamProtocol: 'openai-chat-completions',
     baseUrl: `http://127.0.0.1:${strictPort}/v1`, apiKey: 'sk-test', authMode: 'bearer', modelId: 'strict-model',
-    budgetLedger: ledger,
-    prefixDiagnostics: prefixStore,
-    budgetContext: { logicalTaskId: 'strict-fallback-1', modelId: 'strict-model', phase: 'main' },
+    budgetLedger: ledgerCap1,
+    budgetContext: { logicalTaskId: 'strict-cap-1', modelId: 'strict-model', phase: 'main' },
+  });
+  const resCap1 = await fetch(leaseCap1.baseUrl + '/v1/messages', {
+    method: 'POST',
+    headers: { 'x-api-key': leaseCap1.token, 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  assert.equal(resCap1.status, 429, '上限 1 次时第 2 次兼容重试必须被预算硬拦截');
+  assert.equal(resCap1.headers.get('x-creaone-relay-failure'), 'task_budget_exhausted');
+  assert.equal(seenRequests.length, 1, '绝不能在上限 1 次时向严格上游发出第 2 次 HTTP 请求');
+  assert.equal(ledgerCap1.snapshot('strict-cap-1').used.generationRequests, 1);
+
+  // 子场景2：请求上限 = 2 时，第 2 次兼容重试成功，且所有 system 指令均保持 role=system（绝不降权成 user）
+  seenRequests.length = 0;
+  const prefixStore2 = new PromptCacheDiagnosticsStore();
+  const ledgerCap2 = new TaskBudgetLedger({ prefixStore: prefixStore2 });
+  ledgerCap2.ensureTask(
+    { logicalTaskId: 'strict-cap-2', modelId: 'strict-model', phase: 'main' },
+    { maxGenerationRequests: 2, maxTotalInputTokens: 100_000, maxUncachedInputTokens: 100_000 },
+  );
+  const leaseCap2 = relay.issue({
+    connectionId: 'strict-cap2', revision: 'r1', protocol: 'anthropic-messages', upstreamProtocol: 'openai-chat-completions',
+    baseUrl: `http://127.0.0.1:${strictPort}/v1`, apiKey: 'sk-test', authMode: 'bearer', modelId: 'strict-model',
+    budgetLedger: ledgerCap2,
+    prefixDiagnostics: prefixStore2,
+    budgetContext: { logicalTaskId: 'strict-cap-2', modelId: 'strict-model', phase: 'main' },
+  });
+  const resCap2 = await fetch(leaseCap2.baseUrl + '/v1/messages', {
+    method: 'POST',
+    headers: { 'x-api-key': leaseCap2.token, 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  assert.equal(resCap2.status, 200, await resCap2.text());
+  assert.equal(seenRequests.length, 2, '上限 2 次时第 1 次 400 后应允许第 2 次语义等价重试');
+  assert.equal(ledgerCap2.snapshot('strict-cap-2').used.generationRequests, 2, '两次上游 HTTP 请求必须如实记 2 次');
+  assert.deepEqual(seenRequests[1].messages[0], { role: 'system', content: '静态系统前缀\n\n动态环境提醒' });
+  assert.equal(seenRequests[1].messages.filter(m => m.role === 'user').length, 2, '绝不能把动态 system 降权成 user 消息');
+  const lastDiag = prefixStore2.list('strict-cap-2').at(-1);
+  assert.equal(lastDiag.protocolFallback, 'merge_leading_system');
+});
+
+test('第四轮P1-1回归：已完成普通任务中文续发（继续/继续执行/接着做）不重置预算；跨会话显式账本拒绝；new-task 开启新账本', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-p1-1-zh-'));
+  const dbInit = new Store(home);
+  dbInit.saveHarnessConfig('claude-code', { executablePath: process.execPath });
+  dbInit.close();
+
+  let seq = 0;
+  let runtime;
+  const makeAdapter = () => createFakeNativeClaudeAdapter(async (_req, cbs) => {
+    const n = ++seq;
+    cbs.delivered?.();
+    cbs.usage?.({
+      requestUsage: { requestId: `zh-req-${n}`, inputTokens: 1000, outputTokens: 10, cacheReported: false },
+    });
+    cbs.emit('text_delta', { delta: `ok-${n}` });
+  });
+  t.after(async () => {
+    if (runtime) await runtime.close();
+    rmSync(home, { recursive: true, force: true });
   });
 
-  const res = await fetch(lease.baseUrl + '/v1/messages', {
+  runtime = await startRuntime({ home, host: createKeychain(), externalHarnesses: [makeAdapter()] });
+  const s1 = (await apiJson(runtime, '/sessions', {
     method: 'POST',
-    headers: { 'x-api-key': lease.token, 'content-type': 'application/json' },
-    body: JSON.stringify({
-      model: 'strict-model',
-      max_tokens: 64,
-      system: [{ type: 'text', text: '静态系统前缀' }],
-      messages: [
-        { role: 'user', content: [{ type: 'text', text: '第一轮问题' }] },
-        { role: 'system', content: [{ type: 'text', text: '动态环境提醒' }] },
-        { role: 'user', content: [{ type: 'text', text: '第二轮问题' }] },
-      ],
-    }),
+    body: JSON.stringify({ workspaceId: PERSONAL_WORKSPACE_ID, harnessId: 'claude-code' }),
+  })).json.id;
+  const s2 = (await apiJson(runtime, '/sessions', {
+    method: 'POST',
+    body: JSON.stringify({ workspaceId: PERSONAL_WORKSPACE_ID, harnessId: 'claude-code' }),
+  })).json.id;
+
+  // 第 1 轮完成
+  const r1 = await apiJson(runtime, `/sessions/${s1}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ content: '开始任务', harnessId: 'claude-code', modelId: 'claude-sonnet-4-5' }),
   });
-  assert.equal(res.status, 200, await res.text());
-  assert.equal(seenRequests.length, 2, '首请求 400 后应自动以原位回退模式重试一次');
-  assert.deepEqual(seenRequests[0].messages[0], { role: 'system', content: '静态系统前缀' });
-  assert.deepEqual(seenRequests[1].messages[0], seenRequests[0].messages[0], '回退重试绝不能修改或污染 messages[0]');
-  assert.equal(seenRequests[1].messages[2].role, 'user');
-  assert.match(seenRequests[1].messages[2].content, /\[System Update\]\n动态环境提醒/u);
+  assert.equal(r1.status, 200);
+  await waitUntil(() => seq === 1);
+  await new Promise(r => setTimeout(r, 120));
+
+  const dbCheck = new Store(home);
+  const firstLogicalId = dbCheck.loadSessionActiveLogicalTask(s1)?.logicalTaskId;
+  assert.ok(firstLogicalId);
+  assert.equal(dbCheck.loadSessionActiveLogicalTask(s1)?.state, 'completed');
+  dbCheck.close();
+
+  // 中文连续续发：「继续」「继续执行」「接着做」绝不重置账本
+  for (const [idx, text] of ['继续', '继续执行', '接着做'].entries()) {
+    const res = await apiJson(runtime, `/sessions/${s1}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ content: text, harnessId: 'claude-code', modelId: 'claude-sonnet-4-5' }),
+    });
+    assert.equal(res.status, 200, res.text);
+    await waitUntil(() => seq === idx + 2);
+    await new Promise(r => setTimeout(r, 100));
+  }
+  const snapAfterZh = await apiJson(runtime, `/task-budgets/${encodeURIComponent(firstLogicalId)}`);
+  assert.equal(snapAfterZh.status, 200);
+  assert.equal(snapAfterZh.json.used.generationRequests, 4, '中文续发必须全部累计到原账本');
+  assert.equal(snapAfterZh.json.used.totalInputTokens, 4000);
+
+  // 跨会话显式引用 s1 的 logicalTaskId 必须返回 HTTP 403
+  const hijack = await apiJson(runtime, `/sessions/${s2}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ content: '窃取引用', logicalTaskId: firstLogicalId, harnessId: 'claude-code', modelId: 'claude-sonnet-4-5' }),
+  });
+  assert.equal(hijack.status, 403, `跨会话引用账本必须被拒绝，实际 ${hijack.status}: ${hijack.text}`);
+
+  // 显式调用 POST /sessions/:id/new-task 开启新账本，且旧账本存档不变
+  const nt = await apiJson(runtime, `/sessions/${s1}/new-task`, { method: 'POST' });
+  assert.equal(nt.status, 200, nt.text);
+  assert.equal(nt.json.previousLogicalTaskId, firstLogicalId);
+
+  const afterNewTask = await apiJson(runtime, `/sessions/${s1}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ content: '全新任务', harnessId: 'claude-code', modelId: 'claude-sonnet-4-5' }),
+  });
+  assert.equal(afterNewTask.status, 200);
+  await waitUntil(() => seq === 5);
+  await new Promise(r => setTimeout(r, 120));
+
+  const dbAfterNew = new Store(home);
+  const newLogicalId = dbAfterNew.loadSessionActiveLogicalTask(s1)?.logicalTaskId;
+  dbAfterNew.close();
+  assert.ok(newLogicalId && newLogicalId !== firstLogicalId, '开启新任务后应创建独立新账本');
+  assert.equal((await apiJson(runtime, `/task-budgets/${encodeURIComponent(firstLogicalId)}`)).json.used.generationRequests, 4, '旧账本必须完整保留存档');
+  assert.equal((await apiJson(runtime, `/task-budgets/${encodeURIComponent(newLogicalId)}`)).json.used.generationRequests, 1);
+});
+
+test('第四轮P1-2回归：乱序用量（终态先到、明细后到及多请求乱序、重放、重启）严格守恒绝不重复记账', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'creaone-p1-2-ooo-'));
+  let store = new Store(dir);
+  t.after(() => {
+    try { store.close(); } catch { /* 已关闭 */ }
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // 场景1：单请求乱序（终态 1000/10 先到，真实明细 1000/10 后到，再跨重启重放）
+  let ledger = new TaskBudgetLedger({ persistence: store });
+  const ctx1 = { logicalTaskId: 'ooo-single', harnessId: 'claude-code', modelSource: 'native', modelId: 'claude-sonnet-4-5' };
+  ledger.reconcileTurnUsage(ctx1, 'turn-1', { source: 'cli', inputTokens: 1000, outputTokens: 10, cacheReported: false });
+  assert.equal(ledger.snapshot('ooo-single').used.generationRequests, 1);
+  assert.equal(ledger.snapshot('ooo-single').used.totalInputTokens, 1000);
+  assert.equal(ledger.snapshot('ooo-single').used.outputTokens, 10);
+
+  ledger.recordObservedUsage(ctx1, { requestId: 'real-1', turnKey: 'turn-1', source: 'cli', inputTokens: 1000, outputTokens: 10, cacheReported: false });
+  assert.equal(ledger.snapshot('ooo-single').used.generationRequests, 1, '终态先到明细后到必须替换合成记录，绝不能变成 2 次');
+  assert.equal(ledger.snapshot('ooo-single').used.totalInputTokens, 1000, '输入 Token 绝不能翻倍成 2000');
+  assert.equal(ledger.snapshot('ooo-single').used.outputTokens, 10, '输出 Token 绝不能翻倍成 20');
+
+  // 重启后重放终态与明细依然幂等
+  store.close();
+  store = new Store(dir);
+  ledger = new TaskBudgetLedger({ persistence: store });
+  ledger.reconcileTurnUsage(ctx1, 'turn-1', { source: 'cli', inputTokens: 1000, outputTokens: 10, cacheReported: false });
+  ledger.recordObservedUsage(ctx1, { requestId: 'real-1', turnKey: 'turn-1', source: 'cli', inputTokens: 1000, outputTokens: 10, cacheReported: false });
+  assert.equal(ledger.snapshot('ooo-single').used.generationRequests, 1);
+  assert.equal(ledger.snapshot('ooo-single').used.totalInputTokens, 1000);
+  assert.equal(ledger.snapshot('ooo-single').used.outputTokens, 10);
+
+  // 场景2：多请求乱序（终态 1000/10 先到 -> 明细1 600/5 -> 明细2 400/5）
+  const ctx2 = { logicalTaskId: 'ooo-multi', harnessId: 'claude-code', modelSource: 'native', modelId: 'claude-sonnet-4-5' };
+  ledger.reconcileTurnUsage(ctx2, 'turn-2', { source: 'cli', inputTokens: 1000, outputTokens: 10, cacheReported: false });
+  ledger.recordObservedUsage(ctx2, { requestId: 'm-1', turnKey: 'turn-2', source: 'cli', inputTokens: 600, outputTokens: 5, cacheReported: false });
+  assert.equal(ledger.snapshot('ooo-multi').used.generationRequests, 1);
+  assert.equal(ledger.snapshot('ooo-multi').used.totalInputTokens, 1000);
+  assert.equal(ledger.snapshot('ooo-multi').used.outputTokens, 10);
+
+  ledger.recordObservedUsage(ctx2, { requestId: 'm-2', turnKey: 'turn-2', source: 'cli', inputTokens: 400, outputTokens: 5, cacheReported: false });
+  assert.equal(ledger.snapshot('ooo-multi').used.generationRequests, 2);
+  assert.equal(ledger.snapshot('ooo-multi').used.totalInputTokens, 1000);
+  assert.equal(ledger.snapshot('ooo-multi').used.outputTokens, 10);
+});
+
+test('第四轮P1-4回归：切冷缓存新模型禁止沿用旧 100% 缓存率；maxOutputTokens 纳入发送前费用硬上限校验', () => {
+  const ledger = new TaskBudgetLedger();
+  const id = 'p1-4-cold-switch';
+  ledger.ensureTask(
+    { logicalTaskId: id, kind: 'chat_standard', modelId: 'claude-sonnet-4-5', connectionIdentity: 'conn-warm' },
+    { maxGenerationRequests: 10, maxTotalInputTokens: 100_000, maxUncachedInputTokens: 500 },
+  );
+  // 旧模型缓存 100%（10,000 输入 / 10,000 缓存读 / 0 未命中）
+  const rWarm = ledger.reserveRequest(
+    { logicalTaskId: id, modelId: 'claude-sonnet-4-5', connectionIdentity: 'conn-warm', phase: 'main' },
+    { requestId: 'warm-1', estimatedInputTokens: 400, maxOutputTokens: 100 },
+  );
+  rWarm.settle({
+    requestId: 'warm-1', source: 'relay',
+    inputTokens: 10_000, cacheReadInputTokens: 10_000, uncachedInputTokens: 0, outputTokens: 20,
+    cacheReported: true, outcome: 'complete',
+  });
+  assert.equal(ledger.snapshot(id).used.uncachedInputTokens, 0);
+  assert.equal(ledger.snapshot(id).remaining.uncachedInputTokens, 500);
+
+  // 切换到冷缓存新模型：剩余未命中仅 500，1000 Token 请求必须在发送前被硬拦截！
+  assert.throws(
+    () => ledger.reserveRequest(
+      { logicalTaskId: id, modelId: 'claude-opus-4', connectionIdentity: 'conn-cold', phase: 'followup' },
+      { requestId: 'cold-1', estimatedInputTokens: 1000, maxOutputTokens: 100 },
+    ),
+    BudgetExhaustedError,
+    '切换模型后绝不能借用旧模型 100% 缓存命中率放行超额未命中请求',
+  );
+
+  // 输出成本上限纳入发送前硬校验：claude-opus-4 输出 $75/M，max_tokens=10000 => 预估输出 $0.75 > $0.01
+  const outLedger = new TaskBudgetLedger();
+  outLedger.ensureTask(
+    { logicalTaskId: 'p1-4-max-out', kind: 'chat_standard', modelId: 'claude-opus-4' },
+    { maxGenerationRequests: 10, maxTotalInputTokens: 100_000, maxUncachedInputTokens: 100_000, maxCostUsd: 0.01 },
+  );
+  assert.throws(
+    () => outLedger.reserveRequest(
+      { logicalTaskId: 'p1-4-max-out', modelId: 'claude-opus-4', phase: 'main' },
+      { requestId: 'out-1', estimatedInputTokens: 10, maxOutputTokens: 10_000 },
+    ),
+    BudgetExhaustedError,
+    '超出费用上限的 maxOutputTokens 预留必须在发送前拦截',
+  );
+
+  // 未提供 maxOutputTokens 时诚实标注 estimated_pre_request（非精确费用保证）
+  const estLedger = new TaskBudgetLedger();
+  estLedger.ensureTask(
+    { logicalTaskId: 'p1-4-est', kind: 'chat_standard', modelId: 'claude-sonnet-4-5' },
+    { maxGenerationRequests: 10, maxTotalInputTokens: 100_000, maxUncachedInputTokens: 100_000 },
+  );
+  estLedger.reserveRequest(
+    { logicalTaskId: 'p1-4-est', modelId: 'claude-sonnet-4-5', phase: 'main' },
+    { requestId: 'est-1', estimatedInputTokens: 50 },
+  );
+  const estSnap = estLedger.snapshot('p1-4-est');
+  assert.equal(estSnap.hardCostGuaranteed, false);
+  assert.equal(estSnap.budgetGuardKind, 'estimated_pre_request');
 });

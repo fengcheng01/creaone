@@ -316,6 +316,10 @@ export interface WorkbenchContextValue extends ReturnType<typeof useAppearance> 
       };
       /** 本条消息的自主协同模式；省略时取该会话记住的选择，其次取设置中的默认模式。 */
       collaborationMode?: CollaborationMode;
+      /** 显式开启新逻辑任务账本（旧账本保留存档）。 */
+      newTask?: boolean;
+      /** 显式续接指定逻辑任务账本（仅限当前会话归属）。 */
+      logicalTaskId?: string;
     }
   ) => Promise<boolean>;
   /** 主 Agent 提前退出且后台 Worker 全部落定后，由用户确认发起收口汇总。 */

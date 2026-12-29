@@ -282,7 +282,7 @@ export function anthropicToChatCompletionRequest(
   input: unknown,
   modelId: string,
   reasoningCache?: BoundedChatReasoningCache,
-  options?: { midSystemMode?: 'preserve' | 'inline_user_tag' },
+  options?: { midSystemMode?: 'preserve' | 'merge_leading_system' },
 ): JsonObject {
   const body = object(input);
   if (!body) throw new ModelProtocolBridgeError('Claude Code 请求正文无效');
@@ -292,9 +292,10 @@ export function anthropicToChatCompletionRequest(
   if (system) messages.push({ role: 'system', content: system });
   for (const message of body.messages) appendAnthropicMessage(messages, message, reasoningCache);
   // 仅合并请求开头连续的 system（body.system 与对话开始前的 system 消息）形成稳定首部前缀。
-  // 出现在 user/assistant/tool 之后的动态 system 消息严禁回迁到 messages[0]：
-  // - 默认 preserve 模式原位保留 role: 'system'；
-  // - 若严格上游明确拒绝中段 system，inline_user_tag 模式在原位封装为带边界标记的 user 消息，不动 messages[0]。
+  // 严禁把 role: 'system' 降级成 role: 'user'！
+  // - 默认 preserve 模式：中段动态 system 保留原位（role: 'system'）；
+  // - 严格上游拒绝中段 system 时切换 merge_leading_system：保持语义等价的 role: 'system' 合并至首部 messages[0]，
+  //   诚实接受前缀重建，绝不牺牲系统指令优先级或破坏工具配对。
   let leadingSystemEnd = 0;
   while (leadingSystemEnd < messages.length && messages[leadingSystemEnd].role === 'system' &&
          typeof messages[leadingSystemEnd].content === 'string') {
@@ -305,14 +306,26 @@ export function anthropicToChatCompletionRequest(
   if (!rawRestMessages.some(message => message.role !== 'system')) {
     throw new ModelProtocolBridgeError('Claude Code 请求没有可发送的消息');
   }
-  const restMessages = options?.midSystemMode === 'inline_user_tag'
-    ? rawRestMessages.map(message => message.role === 'system' && typeof message.content === 'string'
-        ? { role: 'user' as const, content: `[System Update]\n${message.content}` }
-        : message)
-    : rawRestMessages;
-  const chatMessages = leadingSystemParts.length
-    ? [{ role: 'system' as const, content: leadingSystemParts.join('\n\n') }, ...restMessages]
-    : restMessages;
+  let chatMessages: ChatMessage[];
+  if (options?.midSystemMode === 'merge_leading_system') {
+    const midSystemParts: string[] = [];
+    const nonSystemRest: ChatMessage[] = [];
+    for (const message of rawRestMessages) {
+      if (message.role === 'system' && typeof message.content === 'string') {
+        midSystemParts.push(message.content);
+      } else {
+        nonSystemRest.push(message);
+      }
+    }
+    const mergedSystem = [...leadingSystemParts, ...midSystemParts].filter(Boolean).join('\n\n');
+    chatMessages = mergedSystem
+      ? [{ role: 'system' as const, content: mergedSystem }, ...nonSystemRest]
+      : nonSystemRest;
+  } else {
+    chatMessages = leadingSystemParts.length
+      ? [{ role: 'system' as const, content: leadingSystemParts.join('\n\n') }, ...rawRestMessages]
+      : rawRestMessages;
+  }
   const stream = body.stream === true;
   const request: JsonObject = { model: modelId, messages: chatMessages, stream };
   const maxTokens = positiveInteger(body.max_tokens);

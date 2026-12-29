@@ -2899,6 +2899,8 @@ export interface TaskBudgetSnapshot {
   controlMode: TaskBudgetControlMode;
   /** 模型单价是否全部已知且可提供硬费用保证；为 false 时仅保证请求数/Token 硬上限。 */
   hardCostGuaranteed: boolean;
+  /** 预算守卫能力标识：exact_known_pricing / estimated_pre_request / advisory_stream。 */
+  budgetGuardKind?: 'exact_known_pricing' | 'estimated_pre_request' | 'advisory_stream';
   limits: TaskBudgetLimit;
   used: {
     agentExecutions: number;

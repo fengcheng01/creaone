@@ -256,7 +256,7 @@ const rules = [
     platform: true,
   },
   {
-    pattern: /^src\/runtime\/(?:execution-policy|progress-guard|task-budget|prompt-cache-diagnostics|task-context)\./u,
+    pattern: /^src\/runtime\/(?:execution-policy|progress-guard|task-budget|prompt-cache-diagnostics|task-context|context-delivery|compaction-policy)\./u,
     tests: () => [
       'test/agent-efficiency.test.mjs',
       'test/agent-loop-errors.test.mjs',
@@ -264,6 +264,8 @@ const rules = [
       'test/scenes-agent.test.mjs',
       'test/task-budget-control.test.mjs',
       'test/cache-prefix-stability.test.mjs',
+      'test/cache-continuity-optimization.test.mjs',
+      'test/runtime-cost-control-e2e.test.mjs',
       'test/large-workspace-review-recovery.test.mjs',
       'test/context-efficiency-benchmark.test.mjs',
       'test/usage-diagnostics-export.test.mjs',

@@ -62,6 +62,7 @@ import { MessageQueues } from './message-queue.ts';
 import { GuidanceTracker, TurnInputCoordinator } from './turn-input.ts';
 import { startLocalModelRelay } from './local-model-relay.ts';
 import { PromptCacheDiagnosticsStore } from './prompt-cache-diagnostics.ts';
+import { ContextDeliveryTracker } from './context-delivery.ts';
 import { TaskBudgetLedger } from './task-budget.ts';
 import { AgentLoop } from './agent-loop.ts';
 import { AttachmentStore } from './attachments.ts';
@@ -212,10 +213,16 @@ export async function startRuntime({
 }: RuntimeOptions): Promise<Runtime> {
   mkdirSync(home, { recursive: true, mode: 0o700 });
   home = realpathSync.native(home);
-  externalHarnesses ??= [new ClaudeCodeAdapter(), new CodexAdapter(), new PiAdapter(home), ...createBuiltinAcpHarnesses(home)];
+  externalHarnesses ??= [
+    new ClaudeCodeAdapter(),
+    new CodexAdapter(undefined, { idleTimeoutMs: 5 * 60_000, maxIdleConnections: 4 }),
+    new PiAdapter(home),
+    ...createBuiltinAcpHarnesses(home),
+  ];
   const store = new Store(home);
   const modelRelay = await startLocalModelRelay();
   const promptCacheDiagnostics = new PromptCacheDiagnosticsStore();
+  const contextDelivery = new ContextDeliveryTracker(store);
   const models = new Models(store, host);
   let registryRef: HarnessRegistry | undefined;
   const taskBudgetLedger = new TaskBudgetLedger({
@@ -717,7 +724,7 @@ export async function startRuntime({
   const taskUsage = new TaskUsageTracker({ store, writer, publish: publishAll, budgetLedger: taskBudgetLedger });
   const assistantTools = new AssistantToolController(() => personalAssistant);
   const loop = new AgentLoop(store, snapshots, models, publishTurn, mcp, browser, projectActionExecutor, gate, attachments, taskUsage,
-    (id, turnId) => queues.takeInstruction(id, turnId), writer, desktop, undefined, assistantTools, taskBudgetLedger, promptCacheDiagnostics);
+    (id, turnId) => queues.takeInstruction(id, turnId), writer, desktop, undefined, assistantTools, taskBudgetLedger, promptCacheDiagnostics, contextDelivery);
   const native = new NativeAdapter(loop, store, models);
   const acpAdapter = ({ envCipher, ...config }: StoredAcpHarness) => new AcpAdapter({
     ...config, envKeys: Object.keys(envCipher).sort(),
@@ -854,7 +861,7 @@ export async function startRuntime({
   const diagnostics = new RuntimeDiagnosticsStore({ dataDir: home });
   const agent: SessionRouter = new SessionRouter({
     store, writer, native, registry, checkpoints, snapshots, gate, publish: publishTurn, orchestrator, orchestratorMcp, attachments, titles,
-    diagnostics, budgetLedger: taskBudgetLedger, prefixDiagnostics: promptCacheDiagnostics,
+    diagnostics, budgetLedger: taskBudgetLedger, prefixDiagnostics: promptCacheDiagnostics, contextDelivery,
     fastshGuidance: context => sessionHostTools.fastshGuidance(context),
     desktopGuidance: ({ sessionId }) => desktop.promptGuidance(sessionId),
     releaseFastshSession: sessionId => mcp.releaseFastshSession(sessionId),
@@ -873,7 +880,7 @@ export async function startRuntime({
   });
   const pipeline = new WorkflowPipelineEngine({
     store, registry, orchestrator, publish: publishAll, island, titles, attachments, sharedModels,
-    projectActionExecutor, budgetLedger: taskBudgetLedger,
+    projectActionExecutor, budgetLedger: taskBudgetLedger, contextDelivery, prefixDiagnostics: promptCacheDiagnostics,
     assertSessionIdle(id, ignoreQueue = false) {
       assertSessionAvailable(id);
       if (!ignoreQueue && queues.get(id).items.length) throw new ApiError(40301, '请先处理待发送指令再启动流水线');
@@ -1600,6 +1607,16 @@ export async function startRuntime({
     if (projectControl && await handleProjectControlRoutes({
       req, res, url, method, resource, id, action, nested, operation, count, projectControl,
     })) return;
+
+    if (resource === 'sessions' && id && count === 3 && action === 'new-task' && method === 'POST') {
+      store.session(id);
+      send(res, {
+        ok: true,
+        sessionId: id,
+        ...taskBudgetLedger.startNewSessionTask(id),
+      });
+      return;
+    }
 
     if (resource === 'task-budgets' && id && count === 2 && method === 'GET') {
       const logicalTaskId = decodeURIComponent(id);
