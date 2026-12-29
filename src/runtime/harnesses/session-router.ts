@@ -27,7 +27,7 @@ import {
 import type { CheckpointRecord, Store, StoredHandoffSelection } from '../../storage/db.ts';
 import type { CommitTurnEventItem, CommitTurnExternalSync } from '../../storage/database-write-worker.ts';
 import type { DatabaseWriter } from '../../storage/database-writer.ts';
-import { detectGitRepo, ensureRepoIdentity, gitStatus, resolveGitCommonDir } from '../../storage/git-checkpoints.ts';
+import { detectGitRepo, ensureRepoIdentity, gitStatus, hasSessionCheckpointRefs, resolveGitCommonDir } from '../../storage/git-checkpoints.ts';
 import type { GitCheckpoints } from '../../storage/git-checkpoints.ts';
 import type { Snapshots } from '../../storage/snapshots.ts';
 import { payloadDigest } from '../../storage/turn-input-operations.ts';
@@ -3070,20 +3070,49 @@ export class SessionRouter {
         await Promise.all(sessions.map(session => orchestrator.waitForSessionDiscards(session.id)));
         await orchestrator.assertSessionsCleanupAllowed(sessions.map(session => session.id));
       }
-      // S01：在进入数据库事务前异步收集并固化每个待删检查点仓库的私有身份标记（creaone-repo-id），
-      // 供重启续做时区分「仓库暂离线」与「原路径被替换仓库占用」。
+      // S01/S02：在进入数据库事务前收集并固化每个待删检查点仓库的私有身份标记（creaone-repo-id）；
+      // 优先使用创建检查点时持久化的 repoId，存量无 repoId 记录仅在真实命中该会话引用时绑定当前仓库身份，
+      // 供重启续做时区分「仓库暂离线」「身份未知」与「原路径被替换仓库占用」。
       const sessionCheckpointTargets = new Map<string, Array<{ repoRoot: string; expectedRepoId: string | null }>>();
       for (const session of sessions) {
         const records = this.store.checkpointRecords(session.id);
-        const roots = new Set(records.map(record => record.repoRoot));
+        const recordedIdsByRoot = new Map<string, Set<string>>();
+        const rootsWithLegacyRecords = new Set<string>();
+        for (const record of records) {
+          if (record.repoId) {
+            let ids = recordedIdsByRoot.get(record.repoRoot);
+            if (!ids) {
+              ids = new Set<string>();
+              recordedIdsByRoot.set(record.repoRoot, ids);
+            }
+            ids.add(record.repoId);
+          } else {
+            rootsWithLegacyRecords.add(record.repoRoot);
+          }
+        }
+        const targets: Array<{ repoRoot: string; expectedRepoId: string | null }> = [];
+        for (const [repoRoot, ids] of recordedIdsByRoot) {
+          for (const repoId of ids) {
+            targets.push({ repoRoot, expectedRepoId: repoId });
+          }
+        }
+        for (const repoRoot of rootsWithLegacyRecords) {
+          if (recordedIdsByRoot.has(repoRoot)) continue;
+          const hasRefs = await hasSessionCheckpointRefs(session.id, repoRoot);
+          if (hasRefs) {
+            const commonDir = await resolveGitCommonDir(repoRoot);
+            const expectedRepoId = commonDir ? ensureRepoIdentity(commonDir) : null;
+            targets.push({ repoRoot, expectedRepoId });
+          } else {
+            targets.push({ repoRoot, expectedRepoId: null });
+          }
+        }
         const workspaceRoot = session.workspaceKind === 'coding' ? this.store.workspace(session.workspaceId).rootPath : null;
         const workspaceRepo = workspaceRoot && detectGitRepo(workspaceRoot);
-        if (workspaceRepo) roots.add(workspaceRepo);
-        const targets: Array<{ repoRoot: string; expectedRepoId: string | null }> = [];
-        for (const repoRoot of roots) {
-          const commonDir = await resolveGitCommonDir(repoRoot);
+        if (workspaceRepo && !recordedIdsByRoot.has(workspaceRepo) && !rootsWithLegacyRecords.has(workspaceRepo)) {
+          const commonDir = await resolveGitCommonDir(workspaceRepo);
           const expectedRepoId = commonDir ? ensureRepoIdentity(commonDir) : null;
-          targets.push({ repoRoot, expectedRepoId });
+          targets.push({ repoRoot: workspaceRepo, expectedRepoId });
         }
         sessionCheckpointTargets.set(session.id, targets);
       }
@@ -3132,9 +3161,10 @@ export class SessionRouter {
           try {
             const result = await this.checkpoints.cleanupSessionRepo(item.sessionId, item.repoRoot, {
               expectedRepoId: item.expectedRepoId,
+              requireRepoIdentity: true,
             });
             if (result === 'unverifiable') {
-              throw new ApiError(40901, '检查点原仓库暂离线或身份不匹配，已保留清理记录待原仓库恢复后续做');
+              throw new ApiError(40901, '检查点原仓库暂离线、身份未知或与当前仓库不匹配，已保留清理记录待原仓库恢复后续做');
             }
             this.store.deletePendingWorktreeCleanup(item.id);
           } catch (error) {

@@ -316,11 +316,11 @@ export interface RecordExternalSessionTurnResult {
   assistantComplete: boolean;
 }
 export type CheckpointRecord = Omit<GitCheckpoint, 'afterTree'> & {
-  repoRoot: string; beforeRef: string; afterRef: string | null; afterTree: string | null;
+  repoRoot: string; repoId?: string | null; beforeRef: string; afterRef: string | null; afterTree: string | null;
 };
 type CheckpointRow = Omit<CheckpointRecord, 'files' | 'reverted'> & { filesJson: string; reverted: number };
 const checkpointColumns = 'id, session_id AS sessionId, turn_id AS turnId, harness_id AS harnessId, repo_root AS repoRoot, ' +
-  'before_ref AS beforeRef, before_tree AS beforeTree, after_ref AS afterRef, after_tree AS afterTree, ' +
+  'repo_id AS repoId, before_ref AS beforeRef, before_tree AS beforeTree, after_ref AS afterRef, after_tree AS afterTree, ' +
   'files_json AS filesJson, reverted, created_at AS createdAt';
 
 export type StoredAgentTask = AgentTaskRecord & {
@@ -440,7 +440,7 @@ function checkpointValue({ filesJson, reverted, ...row }: CheckpointRow): Checkp
   return { ...row, reverted: Boolean(reverted), files: JSON.parse(filesJson) as GitCheckpointFile[] };
 }
 
-function publicCheckpoint({ repoRoot: _root, beforeRef: _before, afterRef: _after, afterTree, ...record }: CheckpointRecord): GitCheckpoint {
+function publicCheckpoint({ repoRoot: _root, repoId: _repoId, beforeRef: _before, afterRef: _after, afterTree, ...record }: CheckpointRecord): GitCheckpoint {
   return { ...record, afterTree: afterTree! };
 }
 export type LoadedPlugin = Pick<Plugin, 'id' | 'name' | 'version' | 'source' | 'description' | 'lastError'> & {
@@ -2028,8 +2028,11 @@ export class Store extends DatabaseConnection {
   }
 
   insertCheckpoint(row: CheckpointRecord) {
-    this.run('INSERT INTO git_checkpoints VALUES (?,?,?,?,?,?,?,?,?,?,?,?)', row.id, row.sessionId, row.turnId, row.harnessId,
-      row.repoRoot, row.beforeRef, row.beforeTree, row.afterRef, row.afterTree, JSON.stringify(row.files), Number(row.reverted), row.createdAt);
+    this.run(
+      'INSERT INTO git_checkpoints(id, session_id, turn_id, harness_id, repo_root, repo_id, before_ref, before_tree, after_ref, after_tree, files_json, reverted, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      row.id, row.sessionId, row.turnId, row.harnessId, row.repoRoot, row.repoId ?? null,
+      row.beforeRef, row.beforeTree, row.afterRef, row.afterTree, JSON.stringify(row.files), Number(row.reverted), row.createdAt,
+    );
   }
 
   completeCheckpoint(id: string, afterRef: string, afterTree: string, files: GitCheckpointFile[]) {

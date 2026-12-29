@@ -230,7 +230,7 @@ const schema = /* sql */ `
     id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     turn_id TEXT NOT NULL, harness_id TEXT NOT NULL, repo_root TEXT NOT NULL, before_ref TEXT NOT NULL,
     before_tree TEXT NOT NULL, after_ref TEXT, after_tree TEXT, files_json TEXT NOT NULL DEFAULT '[]',
-    reverted INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, UNIQUE(session_id, turn_id)
+    reverted INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, repo_id TEXT, UNIQUE(session_id, turn_id)
   );
   CREATE TABLE IF NOT EXISTS agent_tasks (
     id TEXT PRIMARY KEY,
@@ -1431,6 +1431,8 @@ export function migrate(db: DatabaseSync): void {
     // N06/P01/P02：记录建树时的原仓库与单棵工作树实例唯一身份标记，清理前严格核验归属。
     addMissingColumns(db, 'execution_runs', { worktree_repo_id: 'TEXT', worktree_instance_id: 'TEXT' });
     addMissingColumns(db, 'agent_tasks', { worktree_repo_id: 'TEXT', worktree_instance_id: 'TEXT' });
+    // S02：记录检查点创建时的原仓库私有身份标记，确保原仓库离线后删会话仍可核验归属。
+    addMissingColumns(db, 'git_checkpoints', { repo_id: 'TEXT' });
     // M03：无损迁移存量 assistant_usage_turns，移除对 sessions 的 ON DELETE CASCADE，确保删会话/删工作区不退回当日额度。
     const usageTableMeta = db.prepare(
       "SELECT sql FROM sqlite_master WHERE type='table' AND name='assistant_usage_turns'",

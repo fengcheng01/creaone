@@ -337,6 +337,7 @@ test('缺陷3端到端：原生 Claude Code 流式补齐与终态汇总精确去
 test('缺陷2端到端：原生外部Worker、只读子代理与自由编排DAG共享统一账本并受硬熔断约束', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'creaone-e2e-defect2-'));
   const store = new Store(dir);
+  store.saveHarnessConfig('claude-code', { executablePath: process.execPath });
   const ledger = new TaskBudgetLedger({ persistence: store });
   let abortedWorker = false;
   const orchestrator = new OrchestratorEngine({
@@ -346,6 +347,7 @@ test('缺陷2端到端：原生外部Worker、只读子代理与自由编排DAG�
     budgetLedger: ledger,
     isMasterActive: () => true,
     registry: {
+      resolveExecutable: () => process.execPath,
       get: () => ({
         id: 'claude-code',
         capabilities: { canBeWorker: true },

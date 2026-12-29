@@ -335,7 +335,7 @@ export class OrchestratorEngine {
   private checkpointCleaner?: (
     sessionId: string,
     repoRoot: string,
-    options?: { expectedRepoId?: string | null },
+    options?: { expectedRepoId?: string | null; requireRepoIdentity?: boolean },
   ) => Promise<'cleaned' | 'unverifiable' | void>;
   private closed = false;
 
@@ -344,12 +344,12 @@ export class OrchestratorEngine {
     this.worktrees = new GitWorktrees(options.home);
   }
 
-  /** R01/S01：注入单仓库检查点引用清理器，供持久化清理队列与重启续做调用。 */
+  /** R01/S01/S02：注入单仓库检查点引用清理器，供持久化清理队列与重启续做调用。 */
   setCheckpointCleaner(
     cleaner: (
       sessionId: string,
       repoRoot: string,
-      options?: { expectedRepoId?: string | null },
+      options?: { expectedRepoId?: string | null; requireRepoIdentity?: boolean },
     ) => Promise<'cleaned' | 'unverifiable' | void>,
   ): void {
     this.checkpointCleaner = cleaner;
@@ -2226,7 +2226,7 @@ export class OrchestratorEngine {
     cleanupCheckpointRepo?: (
       sessionId: string,
       repoRoot: string,
-      options?: { expectedRepoId?: string | null },
+      options?: { expectedRepoId?: string | null; requireRepoIdentity?: boolean },
     ) => Promise<'cleaned' | 'unverifiable' | void>;
   }): Promise<{ completed: number; failed: number }> {
     const items = this.store.listPendingWorktreeCleanups(options?.ids);
@@ -2303,9 +2303,10 @@ export class OrchestratorEngine {
           }
           const result = await checkpointCleaner(item.sessionId, item.repoRoot, {
             expectedRepoId: item.expectedRepoId,
+            requireRepoIdentity: true,
           });
           if (result === 'unverifiable') {
-            throw new ApiError(40901, '检查点原仓库暂离线或身份不匹配，已保留清理记录待原仓库恢复后续做');
+            throw new ApiError(40901, '检查点原仓库暂离线、身份未知或与当前仓库不匹配，已保留清理记录待原仓库恢复后续做');
           }
           this.store.deletePendingWorktreeCleanup(item.id);
           completed += 1;

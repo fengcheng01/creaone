@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSy
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileInfo, hostPathProtection, isPortablePathSegment, within } from '../platform/paths.ts';
-import { resolveCliExecutable } from '../platform/process.ts';
+import { cliCommand, resolveCliExecutable } from '../platform/process.ts';
 import type {
   GitCheckpointFile, HarnessId, RevertCheckpointResult, RevertSkippedDetail, RevertSkippedReason,
 } from '../shared/contract.ts';
@@ -43,6 +43,10 @@ const repositoryProbes = new Map<string, InFlightRepositoryProbe>();
 function gitArgs(args: string[]) {
   return ['--literal-pathspecs', '-c', 'core.fsmonitor=false', '-c', 'core.quotePath=false',
     '-c', 'core.hooksPath=' + (process.platform === 'win32' ? 'NUL' : '/dev/null'), ...args];
+}
+
+function gitLaunch(executable: string, args: string[]) {
+  return cliCommand(executable, gitArgs(args));
 }
 
 function repositoryCacheKey(root: string) {
@@ -201,8 +205,10 @@ export function detectGitRepoStrict(root: string | null): string | null {
   if (!root) return null;
   const executable = findGit();
   if (!executable) throw gitFailure({ code: 'ENOENT' }, 'Git 仓库探测');
-  const result = spawnSync(executable, gitArgs(['rev-parse', '--show-toplevel']), {
+  const launch = gitLaunch(executable, ['rev-parse', '--show-toplevel']);
+  const result = spawnSync(launch.executable, launch.args, {
     cwd: root, env: { ...gitEnv, LC_ALL: 'C', LANG: 'C' }, encoding: 'utf8', timeout: 3000, windowsHide: true,
+    windowsVerbatimArguments: launch.windowsVerbatimArguments,
   });
   return resolveGitRepoProbe(root, result);
 }
@@ -219,9 +225,11 @@ export function detectGitRepoStrictAsync(root: string | null, signal?: AbortSign
   const executable = findGit();
   if (!executable) return Promise.reject(gitFailure({ code: 'ENOENT' }, 'Git 仓库探测'));
   return new Promise((resolveProbe, rejectProbe) => {
-    execFile(executable, gitArgs(['rev-parse', '--show-toplevel']), {
+    const launch = gitLaunch(executable, ['rev-parse', '--show-toplevel']);
+    execFile(launch.executable, launch.args, {
       cwd: root, env: { ...gitEnv, LC_ALL: 'C', LANG: 'C' },
-      encoding: 'utf8', timeout: 10_000, windowsHide: true, ...(signal && { signal }),
+      encoding: 'utf8', timeout: 10_000, windowsHide: true, windowsVerbatimArguments: launch.windowsVerbatimArguments,
+      ...(signal && { signal }),
     }, (error, stdout, stderr) => {
       if (signal?.aborted) {
         rejectProbe(signal.reason ?? new DOMException('Aborted', 'AbortError'));
@@ -252,8 +260,10 @@ function probeGitRepo(root: string): Promise<string | null> {
   const executable = findGit();
   if (!executable) return Promise.resolve(null);
   return new Promise(resolveProbe => {
-    execFile(executable, gitArgs(['rev-parse', '--show-toplevel']), {
+    const launch = gitLaunch(executable, ['rev-parse', '--show-toplevel']);
+    execFile(launch.executable, launch.args, {
       cwd: root, env: gitEnv, encoding: 'utf8', timeout: 3000, windowsHide: true,
+      windowsVerbatimArguments: launch.windowsVerbatimArguments,
     }, (error, stdout) => {
       if (error) {
         resolveProbe(null);
@@ -332,9 +342,10 @@ export function git(cwd: string, args: string[], options: {
   if (!executable) throw gitFailure();
   return new Promise<Buffer>((resolve, reject) => {
     const env = { ...gitEnv, ...(options.env ?? {}), ...(options.index ? { GIT_INDEX_FILE: options.index } : {}) };
-    const child = execFile(executable, gitArgs(args), {
+    const launch = gitLaunch(executable, args);
+    const child = execFile(launch.executable, launch.args, {
       cwd, env, encoding: 'buffer', maxBuffer: options.preview ? previewLimit : maxBlob,
-      timeout: options.timeoutMs ?? 60_000, windowsHide: true,
+      timeout: options.timeoutMs ?? 60_000, windowsHide: true, windowsVerbatimArguments: launch.windowsVerbatimArguments,
     }, (error, stdout) => {
       if (!error || (options.preview && error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')) resolve(stdout);
       else if (options.allowFailure && typeof error.code === 'number') resolve(Buffer.alloc(0));
@@ -581,8 +592,10 @@ export class GitCheckpoints {
     const beforeRef = refPrefix(sessionId) + turnId + '/before';
     const beforeTree = await this.captureCheckpointTree(repoRoot, scope, mergeFiles);
     await git(repoRoot, ['update-ref', beforeRef, beforeTree]);
+    const commonDir = await resolveGitCommonDir(repoRoot);
+    const repoId = commonDir ? ensureRepoIdentity(commonDir) : null;
     const row: CheckpointRecord = {
-      id: randomUUID(), sessionId, turnId, harnessId, repoRoot, beforeRef, beforeTree,
+      id: randomUUID(), sessionId, turnId, harnessId, repoRoot, repoId, beforeRef, beforeTree,
       afterRef: null, afterTree: null, files: [], reverted: false, createdAt: new Date().toISOString(),
     };
     try {
@@ -677,9 +690,13 @@ export class GitCheckpoints {
     const executable = findGit();
     if (!executable) return false;
     const path = relative(record.repoRoot, target).split(sep).join('/');
-    const run = (args: string[]) => spawnSync(executable, gitArgs(args), {
-      cwd: record.repoRoot, env: gitEnv, stdio: 'ignore', timeout: 3000, windowsHide: true,
-    }).status;
+    const run = (args: string[]) => {
+      const launch = gitLaunch(executable, args);
+      return spawnSync(launch.executable, launch.args, {
+        cwd: record.repoRoot, env: gitEnv, stdio: 'ignore', timeout: 3000, windowsHide: true,
+        windowsVerbatimArguments: launch.windowsVerbatimArguments,
+      }).status;
+    };
     const ignored = run(['check-ignore', '--no-index', '-q', '--', path]);
     return ignored === 1 || ignored === 0 && run(['cat-file', '-e', record.beforeTree + ':' + path]) === 0;
   }
@@ -862,11 +879,11 @@ export class GitCheckpoints {
     }
   }
 
-  /** R01/S01：按单仓库定向清理指定会话的检查点引用；离线或身份不匹配时返回 'unverifiable' 以保留队列记录。 */
+  /** R01/S01/S02：按单仓库定向清理指定会话的检查点引用；离线、身份不匹配或身份未知且无匹配引用时返回 'unverifiable' 以保留队列记录。 */
   async cleanupSessionRepo(
     sessionId: string,
     repoRoot: string,
-    options?: { expectedRepoId?: string | null },
+    options?: { expectedRepoId?: string | null; requireRepoIdentity?: boolean },
   ): Promise<CheckpointCleanupStatus> {
     if (detectGitRepo(repoRoot) !== repoRoot) return 'unverifiable';
     if (options?.expectedRepoId) {
@@ -876,10 +893,20 @@ export class GitCheckpoints {
       }
     }
     const refs = await gitText(repoRoot, ['for-each-ref', '--format=%(refname)', refPrefix(sessionId)]);
-    if (!refs) return 'cleaned';
+    if (!refs) {
+      if (options?.requireRepoIdentity && !options.expectedRepoId) return 'unverifiable';
+      return 'cleaned';
+    }
     await git(repoRoot, ['update-ref', '--stdin'], { input: Buffer.from(refs.split('\n').map(ref => 'delete ' + ref + '\n').join('')) });
     return 'cleaned';
   }
+}
+
+/** 检查指定仓库当前是否真实存在该会话的检查点引用（用于存量无 repoId 记录防误绑替换仓库）。 */
+export async function hasSessionCheckpointRefs(sessionId: string, repoRoot: string): Promise<boolean> {
+  if (detectGitRepo(repoRoot) !== repoRoot) return false;
+  const refs = await gitText(repoRoot, ['for-each-ref', '--format=%(refname)', refPrefix(sessionId)]);
+  return Boolean(refs);
 }
 
 const REPO_IDENTITY_FILE = 'creaone-repo-id';

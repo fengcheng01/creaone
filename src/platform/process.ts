@@ -532,7 +532,7 @@ export function isWindowsBatch(executable: string) {
   return windows && /\.(?:cmd|bat)$/iu.test(executable);
 }
 
-function cliCommand(executable: string, args: string[]) {
+export function cliCommand(executable: string, args: string[]) {
   if (!isWindowsBatch(executable)) return { executable, args, windowsVerbatimArguments: false };
   // 批处理 shim 会再次解析 %*，用户对话需走 stdin。拒绝会改变批处理解析的引号和变量展开。
   const quote = (value: string) => {

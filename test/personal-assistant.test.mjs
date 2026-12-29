@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { resolveCliExecutable } from '../src/platform/process.ts';
 import { Store } from '../src/storage/db.ts';
 import { PersonalAssistantService } from '../src/runtime/personal-assistant-service.ts';
 import { AssistantToolController } from '../src/runtime/assistant-tools.ts';
 import { buildAssistantIdentityContext, buildAssistantMemoryContext } from '../src/runtime/memory-context.ts';
+import { normalizeComparableWorktreePath } from '../src/storage/git-worktrees.ts';
 import { ProjectControlRepository } from '../src/storage/project-control-repository.ts';
+import { writeNodeCli } from './fixtures/node-cli.mjs';
 
 function makeTempDir() {
   return mkdtempSync(join(tmpdir(), 'creaone-pa-v2-'));
@@ -17,6 +21,27 @@ function makeTempDir() {
 /** 清理临时目录，对 Windows 上句柄刚关闭后的瞬态 EPERM/EBUSY 做有界重试（不替代显式 close）。 */
 function removeTempDir(dir) {
   rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+}
+
+function listRegisteredWorktreePaths(repoDir) {
+  const output = execFileSync('git', ['-C', repoDir, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' });
+  return output
+    .split(/\r?\n/u)
+    .filter(line => line.startsWith('worktree '))
+    .map(line => normalizeComparableWorktreePath(line.slice('worktree '.length).trim()));
+}
+
+function hasRegisteredWorktree(repoDir, targetPath) {
+  return listRegisteredWorktreePaths(repoDir).includes(normalizeComparableWorktreePath(targetPath));
+}
+
+function withPrependedPath(baseEnv, dir) {
+  const next = { ...baseEnv };
+  const pathKeys = Object.keys(next).filter(key => key.toUpperCase() === 'PATH');
+  const existing = pathKeys.map(key => next[key]).find(Boolean) ?? '';
+  for (const key of pathKeys) delete next[key];
+  next[process.platform === 'win32' ? 'Path' : 'PATH'] = [dir, existing].filter(Boolean).join(delimiter);
+  return next;
 }
 
 function seedWorkspace(store, id, name = id) {
@@ -6970,8 +6995,7 @@ test('K06 & K07：预检等待中切换复验提交或删除目录必须阻断�
     assert.equal(afterRun.status, 'interrupted');
     assert.equal(afterRun.worktreePath, null, '已中断复验必须清空 worktree_path');
     assert.equal(existsSync(wtPath), false, '已中断复验必须删除临时工作树目录');
-    const wtList = execFileSync('git', ['-C', repoDir, 'worktree', 'list'], { encoding: 'utf8' });
-    assert.equal(wtList.includes(wtPath), false, 'git worktree list 不得残留已中断复验条目');
+    assert.equal(hasRegisteredWorktree(repoDir, wtPath), false, 'git worktree list 不得残留已中断复验条目');
     assert.ok(existsSync(queuedRun.worktreePath), '仍处于 queued 的复验工作树必须保留');
 
     // 二次重启幂等。
@@ -8663,9 +8687,8 @@ test('L08：重启清理临时工作树失败时必须保留数据库路径，�
   assert.equal(pc.repository.run(run1.id).worktreePath, null);
   assert.equal(existsSync(wt1), false);
   assert.equal(pc.repository.run(run2.id).worktreePath, null);
-  const wtList = execFileSync('git', ['-C', repoDir, 'worktree', 'list'], { encoding: 'utf8' });
-  assert.equal(wtList.includes(wt1), false);
-  assert.equal(wtList.includes(wt2), false);
+  assert.equal(hasRegisteredWorktree(repoDir, wt1), false);
+  assert.equal(hasRegisteredWorktree(repoDir, wt2), false);
   assert.equal(existsSync(wt3), true);
   assert.equal(pc.repository.run(run3.id).worktreePath, wt3);
 });
@@ -8948,12 +8971,11 @@ test('M02 & M06 & M07：定向清理不注销同仓离线/锁定工作树、原�
 
   // M02 核验：恢复挂载后，在线、离线（含暂存改动）、锁定三棵工作树全部完好无损。
   renameSync(userOfflineMovedDir, userOfflineOrigDir);
-  const wtListAfter = execFileSync('git', ['-C', repoDir, 'worktree', 'list'], { encoding: 'utf8' });
-  assert.equal(wtListAfter.includes(wt1), false);
-  assert.equal(wtListAfter.includes(wt2), false);
-  assert.equal(wtListAfter.includes('wt-online'), true);
-  assert.equal(wtListAfter.includes('wt-offline'), true, '离线用户工作树登记不得被全仓 prune 注销');
-  assert.equal(wtListAfter.includes('wt-locked'), true);
+  assert.equal(hasRegisteredWorktree(repoDir, wt1), false);
+  assert.equal(hasRegisteredWorktree(repoDir, wt2), false);
+  assert.equal(hasRegisteredWorktree(repoDir, userOnlineDir), true);
+  assert.equal(hasRegisteredWorktree(repoDir, userOfflineOrigDir), true, '离线用户工作树登记不得被全仓 prune 注销');
+  assert.equal(hasRegisteredWorktree(repoDir, userLockedDir), true);
   const offlineStatus = execFileSync('git', ['-C', userOfflineOrigDir, 'status', '--short'], { encoding: 'utf8' });
   assert.match(offlineStatus, /A\s+staged\.txt/u, '离线工作树恢复挂载后 git status 与暂存状态必须保持可用');
 
@@ -9605,7 +9627,7 @@ test('N03 & N06：目录消失时分支改指/克隆同名分支绝不误删；�
   await restartStack();
   await pc.start();
   assert.equal(pc.repository.run(run.id).worktreePath, null);
-  assert.equal(execFileSync('git', ['-C', repoDir, 'worktree', 'list'], { encoding: 'utf8' }).includes(wtPath), false);
+  assert.equal(hasRegisteredWorktree(repoDir, wtPath), false);
 });
 
 test('N04：豁免写入短暂失败时暂缓同批次一次性检查（不写 budget_blocked 停用），恢复后自动执行恰好一次', async t => {
@@ -10018,7 +10040,7 @@ test('O02 & O07 & O08：克隆复用同路径保目录保文件、无标记旧�
   await pc.start();
   assert.equal(existsSync(join(wtPathO02, 'local-note.txt')), true, '有不同身份的克隆 B 目录与文件严禁被删除');
   assert.equal(readFileSync(join(wtPathO02, 'local-note.txt'), 'utf8'), 'keep-clone-marked\n');
-  assert.equal(execFileSync('git', ['-C', cloneMarkedDir, 'worktree', 'list'], { encoding: 'utf8' }).includes(wtPathO02), true);
+  assert.equal(hasRegisteredWorktree(cloneMarkedDir, wtPathO02), true);
   assert.equal(pc.repository.run(runO02.id).worktreePath, wtPathO02, '数据库必须保留恢复路径');
 
   // 清理克隆 B 后测 O02b：无身份标记的克隆 C 复用原路径。
@@ -10045,14 +10067,14 @@ test('O02 & O07 & O08：克隆复用同路径保目录保文件、无标记旧�
   store.run('UPDATE workspaces SET root_path=? WHERE id=?', cloneMarkedDir, ws.id);
   await restartStack();
   await pc.start();
+  assert.equal(hasRegisteredWorktree(repoDir, wtPathO02), true);
   assert.equal(pc.repository.run(runO02.id).worktreePath, wtPathO02, '无标记旧记录改指同历史克隆必须保留恢复路径');
-  assert.equal(execFileSync('git', ['-C', repoDir, 'worktree', 'list'], { encoding: 'utf8' }).includes(wtPathO02), true);
 
   store.run('UPDATE workspaces SET root_path=? WHERE id=?', repoDir, ws.id);
   await restartStack();
   await pc.start();
   assert.equal(pc.repository.run(runO02.id).worktreePath, null, '切回原仓后应定向清除登记并清空路径');
-  assert.equal(execFileSync('git', ['-C', repoDir, 'worktree', 'list'], { encoding: 'utf8' }).includes(wtPathO02), false);
+  assert.equal(hasRegisteredWorktree(repoDir, wtPathO02), false);
 
   // O08：分支引用锁冲突 -> 第一次清理保留 baseRef 且抛错；解锁后第二次清理成功删除未改指分支与 baseRef。
   const wt = new GitWorktrees(home);
@@ -10712,7 +10734,7 @@ test('P02：异仓库克隆替换复验路径后，SessionRouter.forget（有/�
     'cleanupSession 严禁绕过归属核验删除克隆工作树',
   );
   assert.equal(readFileSync(join(wtPath, 'local-note.txt'), 'utf8'), 'keep-on-forget\n');
-  assert.equal(execFileSync('git', ['-C', cloneDir, 'worktree', 'list'], { encoding: 'utf8' }).includes(wtPath), true);
+  assert.equal(hasRegisteredWorktree(cloneDir, wtPath), true);
 
   // 3) 有 Worker 任务：给同一会话插入一条指向该替换目录的 Worker 记录，forget 依然保留文件并阻断删会话。
   store.createAgentTask({
@@ -11330,7 +11352,7 @@ test('Q01：删会话或删工作区被拒时零部分删除（排队复验/克�
     await assert.rejects(() => router.forget([sess.id], () => { deleted = true; }), err => err?.code === 40901);
     assert.equal(deleted, false);
     assert.equal(readFileSync(join(worker.worktreePath, 'result.txt'), 'utf8'), 'keep-queued\n');
-    assert.equal(execFileSync('git', ['-C', repoDir, 'worktree', 'list'], { encoding: 'utf8' }).includes(worker.worktreePath), true);
+    assert.equal(hasRegisteredWorktree(repoDir, worker.worktreePath), true);
     assert.equal(execFileSync('git', ['-C', repoDir, 'branch', '--list', worker.worktreeBranch], { encoding: 'utf8' }).trim(), `+ ${worker.worktreeBranch}`);
   }
 
@@ -11391,19 +11413,18 @@ test('Q01：删会话或删工作区被拒时零部分删除（排队复验/克�
     await assert.rejects(() => router.forget([sess.id], () => { deleted = true; }), err => err?.code === 40901);
     assert.equal(deleted, false);
     assert.equal(store.get('SELECT worktree_path FROM execution_runs WHERE id=?', 'q01-run-miss').worktree_path, rev.worktreePath, '不可核实时严禁清空运行路径');
-    assert.equal(execFileSync('git', ['-C', repoDir, 'worktree', 'list'], { encoding: 'utf8' }).includes(rev.worktreePath), true);
+    assert.equal(hasRegisteredWorktree(repoDir, rev.worktreePath), true);
 
     store.run('UPDATE workspaces SET root_path=? WHERE id=?', repoDir, ws.id);
     await router.forget([sess.id], () => { deleted = true; store.deleteSession(sess.id); });
     assert.equal(deleted, true);
     assert.equal(store.get('SELECT worktree_path FROM execution_runs WHERE id=?', 'q01-run-miss').worktree_path, null);
-    assert.equal(execFileSync('git', ['-C', repoDir, 'worktree', 'list'], { encoding: 'utf8' }).includes(rev.worktreePath), false);
+    assert.equal(hasRegisteredWorktree(repoDir, rev.worktreePath), false);
   }
 });
 
 test('Q02：createWorktree 在预检后并发出现普通目录或同仓 detached 树时，失败回滚严禁误删目标目录', async t => {
-  const { execFileSync } = await import('node:child_process');
-  const { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } = await import('node:fs');
+  const { existsSync, mkdirSync, readFileSync, writeFileSync } = await import('node:fs');
   const { join } = await import('node:path');
   const { canonicalDirectory } = await import('../src/platform/paths.ts');
   const { detectGitRepo } = await import('../src/storage/git-checkpoints.ts');
@@ -11419,10 +11440,9 @@ test('Q02：createWorktree 在预检后并发出现普通目录或同仓 detache
   execFileSync('git', ['-C', repoDir, 'add', '.']);
   execFileSync('git', ['-C', repoDir, 'commit', '-m', 'init']);
   const initSha = execFileSync('git', ['-C', repoDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
-  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
-  const origPath = process.env.PATH ?? '';
+  const realGit = resolveCliExecutable('git');
+  assert.ok(realGit, '测试环境必须存在 git 可执行文件');
   t.after(() => {
-    process.env.PATH = origPath;
     removeTempDir(home);
     removeTempDir(repoDir);
     removeTempDir(binDir);
@@ -11447,17 +11467,32 @@ test('Q02：createWorktree 在预检后并发出现普通目录或同仓 detache
     const targetPath = join(home, 'worktrees', 'sess-q02', taskId);
     const branch = `creaone/wt/${taskId.slice(0, 8)}`;
     const baseRef = `refs/creaone/worktree-bases/sess-q02/${taskId}`;
+    const iterBinDir = join(binDir, kind);
+    mkdirSync(iterBinDir, { recursive: true });
     const flagFile = join(binDir, `injected-${kind}`);
-    const wrapper = join(binDir, 'git');
-    const injectCmd = kind === 'plain'
-      ? `mkdir -p "${targetPath}" && printf "keep-plain\\n" > "${targetPath}/note.txt"`
-      : `"${realGit}" -C "${repoDir}" worktree add --detach "${targetPath}" "${initSha}" >/dev/null && printf "keep-detach\\n" > "${targetPath}/note.txt"`;
-    writeFileSync(
-      wrapper,
-      `#!/bin/sh\nif [ ! -f "${flagFile}" ]; then\n  case "$*" in\n    *"update-ref --stdin"*)\n      touch "${flagFile}"\n      "${realGit}" "$@"\n      rc=$?\n      ${injectCmd}\n      exit $rc\n      ;;\n  esac\nfi\nexec "${realGit}" "$@"\n`,
-      'utf8',
-    );
-    chmodSync(wrapper, 0o755);
+    const injectSnippet = kind === 'plain'
+      ? `mkdirSync(${JSON.stringify(targetPath)}, { recursive: true });\n      writeFileSync(join(${JSON.stringify(targetPath)}, 'note.txt'), 'keep-plain\\n', 'utf8');`
+      : `const add = spawnSync(realGit, ['-C', ${JSON.stringify(repoDir)}, 'worktree', 'add', '--detach', ${JSON.stringify(targetPath)}, ${JSON.stringify(initSha)}], { stdio: 'ignore' });\n      if (add.status !== 0) process.exit(add.status ?? 1);\n      writeFileSync(join(${JSON.stringify(targetPath)}, 'note.txt'), 'keep-detach\\n', 'utf8');`;
+    const wrapperSource = `'use strict';
+const { spawnSync } = require('node:child_process');
+const { existsSync, mkdirSync, writeFileSync } = require('node:fs');
+const { join } = require('node:path');
+const realGit = ${JSON.stringify(realGit)};
+const flagFile = ${JSON.stringify(flagFile)};
+const args = process.argv.slice(2);
+const matchIndex = args.findIndex((arg, idx) => arg === 'update-ref' && args[idx + 1] === '--stdin');
+if (matchIndex !== -1 && !existsSync(flagFile)) {
+  const res = spawnSync(realGit, args, { stdio: 'inherit' });
+  if (res.status === 0) {
+    ${injectSnippet}
+    writeFileSync(flagFile, ${JSON.stringify(`injected:${kind}`)}, 'utf8');
+  }
+  process.exit(res.status ?? 1);
+}
+const res = spawnSync(realGit, args, { stdio: 'inherit' });
+process.exit(res.status ?? 1);
+`;
+    writeNodeCli(iterBinDir, 'git', wrapperSource);
     // 在独立子进程中运行，确保 git-checkpoints.ts 首次解析 git 时命中临时 PATH 包装脚本。
     const script = `
       import assert from 'node:assert/strict';
@@ -11470,27 +11505,30 @@ test('Q02：createWorktree 在预检后并发出现普通目录或同仓 detache
         err = e;
       }
       assert.ok(err, 'createWorktree 必须失败');
-      process.stdout.write(String(err?.message ?? err));
+      process.stdout.write(JSON.stringify({ code: err?.code ?? null, message: String(err?.message ?? err) }));
     `;
-    let errMsg = '';
+    let errInfo = { code: null, message: '' };
     const { fileURLToPath } = await import('node:url');
     const repoCwd = fileURLToPath(new URL('..', import.meta.url));
     try {
-      errMsg = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      const stdout = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
         cwd: repoCwd,
-        env: { ...process.env, PATH: `${binDir}:${origPath}` },
+        env: withPrependedPath(process.env, iterBinDir),
         encoding: 'utf8',
       });
+      errInfo = JSON.parse(stdout);
     } finally {
-      rmSync(wrapper, { force: true });
+      removeTempDir(iterBinDir);
     }
-    assert.equal(existsSync(flagFile), true, `${kind}：必须命中 update-ref --stdin 并发注入点（实际错误：${errMsg}）`);
-    assert.equal(existsSync(join(targetPath, 'note.txt')), true, `${kind}：并发出现的目录与文件严禁被回滚误删（实际错误：${errMsg}）`);
+    assert.equal(existsSync(flagFile), true, `${kind}：必须命中 update-ref --stdin 并发注入点（实际错误：${errInfo.message}）`);
+    assert.equal(readFileSync(flagFile, 'utf8'), `injected:${kind}`, `${kind}：必须真实完成故障注入`);
+    assert.notEqual(errInfo.code, 'EINVAL', `${kind}：不得因夹具启动异常误判失败（实际错误：${errInfo.message}）`);
+    assert.equal(existsSync(join(targetPath, 'note.txt')), true, `${kind}：并发出现的目录与文件严禁被回滚误删（实际错误：${errInfo.message}）`);
     assert.equal(readFileSync(join(targetPath, 'note.txt'), 'utf8'), kind === 'plain' ? 'keep-plain\n' : 'keep-detach\n');
     assert.equal(execFileSync('git', ['-C', repoDir, 'branch', '--list', branch], { encoding: 'utf8' }).trim(), '', `${kind}：本次创建的分支必须干净回滚`);
     assert.throws(() => execFileSync('git', ['-C', repoDir, 'rev-parse', '--verify', baseRef], { stdio: 'ignore' }), `${kind}：本次创建的 baseRef 必须干净回滚`);
     if (kind === 'detached') {
-      assert.equal(execFileSync('git', ['-C', repoDir, 'worktree', 'list'], { encoding: 'utf8' }).includes(targetPath), true);
+      assert.equal(hasRegisteredWorktree(repoDir, targetPath), true);
       execFileSync('git', ['-C', repoDir, 'worktree', 'remove', '--force', targetPath]);
     }
   }
@@ -12054,7 +12092,7 @@ test('R01：会话删除与工作区批量删除采用 Commit-First 持久化清
           sessionActive: () => false,
           acquireWorkspaceLock: async () => () => {},
         });
-        restartedOrchestrator.setCheckpointCleaner((sid, rp) => checkpoints.cleanupSessionRepo(sid, rp));
+        restartedOrchestrator.setCheckpointCleaner((sid, rp, opts) => checkpoints.cleanupSessionRepo(sid, rp, opts));
         await restartedOrchestrator.recoverInterruptedTasks();
         assert.equal(hasRef(repoDir, readyRef), false, `${label}：续做后 readyRef 清理完毕`);
         assert.equal(hasRef(repoDir, baseRef), false, `${label}：续做后 baseRef 清理完毕`);
@@ -12165,8 +12203,7 @@ test('R02：两个不同项目均使用形似自动键的旧显式键时直接�
 });
 
 test('Q02 补充：git worktree add 成功但写入单树标记失败时，完整回滚目录、登记、分支与基线引用', async t => {
-  const { execFileSync } = await import('node:child_process');
-  const { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } = await import('node:fs');
+  const { existsSync, readFileSync, writeFileSync } = await import('node:fs');
   const { join } = await import('node:path');
   const { canonicalDirectory } = await import('../src/platform/paths.ts');
 
@@ -12179,10 +12216,9 @@ test('Q02 补充：git worktree add 成功但写入单树标记失败时，完�
   writeFileSync(join(repoDir, 'a.txt'), 'init\n', 'utf8');
   execFileSync('git', ['-C', repoDir, 'add', '.']);
   execFileSync('git', ['-C', repoDir, 'commit', '-m', 'init']);
-  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
-  const origPath = process.env.PATH ?? '';
+  const realGit = resolveCliExecutable('git');
+  assert.ok(realGit, '测试环境必须存在 git 可执行文件');
   t.after(() => {
-    process.env.PATH = origPath;
     removeTempDir(home);
     removeTempDir(repoDir);
     removeTempDir(binDir);
@@ -12193,13 +12229,33 @@ test('Q02 补充：git worktree add 成功但写入单树标记失败时，完�
   const branch = `creaone/wt/${taskId.slice(0, 8)}`;
   const baseRef = `refs/creaone/worktree-bases/sess-q02m/${taskId}`;
   const flagFile = join(binDir, 'injected-marker-fail');
-  const wrapper = join(binDir, 'git');
-  writeFileSync(
-    wrapper,
-    `#!/bin/sh\nif [ ! -f "${flagFile}" ]; then\n  case "$*" in\n    *"worktree add --"*)\n      touch "${flagFile}"\n      "${realGit}" "$@"\n      rc=$?\n      if [ $rc -eq 0 ] && [ -f "${targetPath}/.git" ]; then\n        ad=$(sed -n 's/^gitdir: //p' "${targetPath}/.git")\n        mkdir -p "$ad/creaone-worktree-id"\n      fi\n      exit $rc\n      ;;\n  esac\nfi\nexec "${realGit}" "$@"\n`,
-    'utf8',
-  );
-  chmodSync(wrapper, 0o755);
+  const wrapperSource = `'use strict';
+const { spawnSync } = require('node:child_process');
+const { existsSync, mkdirSync, readFileSync, writeFileSync } = require('node:fs');
+const { isAbsolute, join, resolve } = require('node:path');
+const realGit = ${JSON.stringify(realGit)};
+const targetPath = ${JSON.stringify(targetPath)};
+const flagFile = ${JSON.stringify(flagFile)};
+const args = process.argv.slice(2);
+const matchIndex = args.findIndex((arg, idx) => arg === 'worktree' && args[idx + 1] === 'add' && args[idx + 2] === '--');
+if (matchIndex !== -1 && !existsSync(flagFile)) {
+  const res = spawnSync(realGit, args, { stdio: 'inherit' });
+  const gitFile = join(targetPath, '.git');
+  if (res.status === 0 && existsSync(gitFile)) {
+    const match = /^gitdir:\\s*(.+)$/mu.exec(readFileSync(gitFile, 'utf8'));
+    if (match) {
+      const rawAdminDir = match[1].trim();
+      const adminDir = isAbsolute(rawAdminDir) ? rawAdminDir : resolve(targetPath, rawAdminDir);
+      mkdirSync(join(adminDir, 'creaone-worktree-id'), { recursive: true });
+      writeFileSync(flagFile, 'injected:marker-dir', 'utf8');
+    }
+  }
+  process.exit(res.status ?? 1);
+}
+const res = spawnSync(realGit, args, { stdio: 'inherit' });
+process.exit(res.status ?? 1);
+`;
+  writeNodeCli(binDir, 'git', wrapperSource);
 
   const script = `
     import assert from 'node:assert/strict';
@@ -12212,22 +12268,22 @@ test('Q02 补充：git worktree add 成功但写入单树标记失败时，完�
       err = e;
     }
     assert.ok(err, '写标记失败时 createWorktree 必须抛错');
+    process.stdout.write(JSON.stringify({ code: err?.code ?? null, message: String(err?.message ?? err) }));
   `;
   const { fileURLToPath } = await import('node:url');
   const repoCwd = fileURLToPath(new URL('..', import.meta.url));
-  try {
-    execFileSync(process.execPath, ['--input-type=module', '-e', script], {
-      cwd: repoCwd,
-      env: { ...process.env, PATH: `${binDir}:${origPath}` },
-      encoding: 'utf8',
-    });
-  } finally {
-    rmSync(wrapper, { force: true });
-  }
+  const stdout = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: repoCwd,
+    env: withPrependedPath(process.env, binDir),
+    encoding: 'utf8',
+  });
+  const errInfo = JSON.parse(stdout);
 
-  assert.equal(existsSync(flagFile), true, '必须命中 worktree add 成功后注入标记目录故障点');
+  assert.equal(existsSync(flagFile), true, `必须命中 worktree add 成功后注入标记目录故障点（实际错误：${errInfo.message}）`);
+  assert.equal(readFileSync(flagFile, 'utf8'), 'injected:marker-dir', '必须真实完成标记目录故障注入');
+  assert.ok(['EISDIR', 'EPERM', 'EACCES'].includes(errInfo.code), `应为写身份标记遇到同名目录触发的真实失败，实际：${JSON.stringify(errInfo)}`);
   assert.equal(existsSync(targetPath), false, '刚建目录必须干净回滚移除');
-  assert.equal(execFileSync('git', ['-C', repoDir, 'worktree', 'list'], { encoding: 'utf8' }).includes(targetPath), false, 'Git 工作树登记必须回滚移除');
+  assert.equal(hasRegisteredWorktree(repoDir, targetPath), false, 'Git 工作树登记必须回滚移除');
   assert.equal(execFileSync('git', ['-C', repoDir, 'branch', '--list', branch], { encoding: 'utf8' }).trim(), '', '本次创建分支必须回滚');
   assert.throws(() => execFileSync('git', ['-C', repoDir, 'rev-parse', '--verify', baseRef], { stdio: 'ignore' }), '本次创建 baseRef 必须回滚');
 });
@@ -12456,7 +12512,7 @@ test('S01：检查点恢复清理区分仓库离线、替换仓库保护与原�
   const listCheckpointRefs = (dir) => execFileSync(
     'git', ['-C', dir, 'for-each-ref', '--format=%(refname)', `refs/creaone/checkpoints/${sess.id}/`],
     { encoding: 'utf8' },
-  ).trim().split('\n').filter(Boolean);
+  ).trim().split(/\r?\n/u).filter(Boolean);
   const beforeRefs = listCheckpointRefs(repoDir);
   assert.equal(beforeRefs.length, 2, '应生成 before/after 两条检查点引用');
 
@@ -12506,4 +12562,167 @@ test('S01：检查点恢复清理区分仓库离线、替换仓库保护与原�
   await buildRestarted().recoverInterruptedTasks();
   assert.deepEqual(listCheckpointRefs(repoDir), [], '原仓库回归后检查点引用必须清理干净');
   assert.equal(store.listPendingWorktreeCleanups().length, 0, '全部恢复完成后清理队列必须清空');
+});
+
+test('S02：原仓库离线或身份未知时删会话保留检查点清理边界，严禁误标完成或误绑替换仓库', async t => {
+  const { execFileSync } = await import('node:child_process');
+  const { existsSync, renameSync, writeFileSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { canonicalDirectory } = await import('../src/platform/paths.ts');
+  const { DatabaseWriter } = await import('../src/storage/database-writer.ts');
+  const { detectGitRepo, ensureRepoIdentity, GitCheckpoints } = await import('../src/storage/git-checkpoints.ts');
+  const { Snapshots } = await import('../src/storage/snapshots.ts');
+  const { PermissionGate } = await import('../src/runtime/permission-gate.ts');
+  const { HarnessRegistry } = await import('../src/runtime/harnesses/registry.ts');
+  const { NativeAdapter } = await import('../src/runtime/harnesses/native-adapter.ts');
+  const { OrchestratorEngine } = await import('../src/runtime/orchestrator.ts');
+  const { SessionRouter } = await import('../src/runtime/harnesses/session-router.ts');
+
+  const initRepo = (dir) => {
+    execFileSync('git', ['init', '-b', 'main', dir]);
+    execFileSync('git', ['-C', dir, 'config', 'user.email', 'test@example.com']);
+    execFileSync('git', ['-C', dir, 'config', 'user.name', 'Test']);
+    writeFileSync(join(dir, 'a.txt'), 'init\n', 'utf8');
+    execFileSync('git', ['-C', dir, 'add', '.']);
+    execFileSync('git', ['-C', dir, 'commit', '-m', 'init']);
+    return execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  };
+  const listCheckpointRefs = (dir, sessionId) => execFileSync(
+    'git', ['-C', dir, 'for-each-ref', '--format=%(refname)', `refs/creaone/checkpoints/${sessionId}/`],
+    { encoding: 'utf8' },
+  ).trim().split(/\r?\n/u).filter(Boolean);
+
+  const setup = async (tag) => {
+    const home = canonicalDirectory(makeTempDir());
+    const parent = canonicalDirectory(makeTempDir());
+    const repoDir = join(parent, `${tag}-repo`);
+    const backupDir = join(parent, `${tag}-offline`);
+    const initSha = initRepo(repoDir);
+    const origRepoId = ensureRepoIdentity(join(repoDir, '.git'));
+    assert.ok(origRepoId);
+
+    const store = new Store(home);
+    const writer = new DatabaseWriter(home);
+    const ws = store.createWorkspace({ name: `S02-${tag}`, kind: 'coding', rootPath: repoDir });
+    const sess = store.createSession({ workspaceId: ws.id, title: `S02-${tag}`, harnessId: 'creaone-native', permissionMode: 'standard' });
+    const fakeNativeLoop = { isActive: () => false, run: () => {}, close: async () => {}, forget: () => {} };
+    const nativeAdapter = new NativeAdapter(fakeNativeLoop, store, {
+      select: () => ({ id: 'm1', provider: { id: 'p1', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1:1', models: ['m1'] } }),
+    });
+    const registry = new HarnessRegistry([nativeAdapter], () => ({}));
+    const snapshots = new Snapshots(store, home);
+    const checkpoints = new GitCheckpoints(store, home);
+    const gate = new PermissionGate(store, () => {});
+    const orchestrator = new OrchestratorEngine({
+      store, registry, checkpoints, snapshots, gate, home, publish: () => {},
+      sessionActive: () => false,
+      acquireWorkspaceLock: async () => () => {},
+    });
+    const router = new SessionRouter({
+      store, writer, native: nativeAdapter, registry, checkpoints, snapshots, gate, orchestrator, publish: () => {},
+    });
+    const buildRestarted = () => {
+      const restarted = new OrchestratorEngine({
+        store, registry, checkpoints, snapshots, gate, home, publish: () => {},
+        sessionActive: () => false,
+        acquireWorkspaceLock: async () => () => {},
+      });
+      restarted.setCheckpointCleaner((sid, rp, opts) => checkpoints.cleanupSessionRepo(sid, rp, opts));
+      return restarted;
+    };
+    const cleanup = async () => {
+      await router.close();
+      await writer.close();
+      try { store.close(); } catch { /* 已关闭 */ }
+      removeTempDir(home);
+      removeTempDir(parent);
+    };
+    const repo = detectGitRepo(repoDir);
+    assert.ok(repo);
+    const before = await checkpoints.captureBefore(sess.id, 'savedturn', 'creaone-native', repo);
+    writeFileSync(join(repoDir, 'a.txt'), 'after\n', 'utf8');
+    await checkpoints.captureAfter(before, repo);
+    assert.equal(listCheckpointRefs(repoDir, sess.id).length, 2);
+    return { repoDir, backupDir, initSha, origRepoId, store, sess, checkpoints, router, buildRestarted, cleanup };
+  };
+
+  // 场景 1：新检查点固化 git_checkpoints.repo_id，原仓库已离线后删会话仍能保护替换仓库并在回归后清理。
+  {
+    const ctx = await setup('persisted-id');
+    t.after(ctx.cleanup);
+    const saved = ctx.store.checkpointRecords(ctx.sess.id);
+    assert.equal(saved[0].repoId, ctx.origRepoId, '创建检查点时必须持久化原仓库私有身份标记');
+
+    renameSync(ctx.repoDir, ctx.backupDir);
+    await ctx.router.forget([ctx.sess.id], () => ctx.store.deleteSession(ctx.sess.id));
+    const queued = ctx.store.listPendingWorktreeCleanups().filter(item => item.kind === 'checkpoints');
+    assert.equal(queued.length, 1);
+    assert.equal(queued[0].expectedRepoId, ctx.origRepoId, '原仓库离线后删会话仍须从检查点记录读取精确 expectedRepoId');
+
+    execFileSync('git', ['clone', ctx.backupDir, ctx.repoDir]);
+    const replacedRepoId = ensureRepoIdentity(join(ctx.repoDir, '.git'));
+    assert.notEqual(replacedRepoId, ctx.origRepoId);
+    const probeRef = `refs/creaone/checkpoints/${ctx.sess.id}/savedturn/before`;
+    execFileSync('git', ['-C', ctx.repoDir, 'update-ref', probeRef, ctx.initSha]);
+    await ctx.buildRestarted().recoverInterruptedTasks();
+    assert.deepEqual(listCheckpointRefs(ctx.repoDir, ctx.sess.id), [probeRef], '替换仓库中的同名检查点引用必须受到保护');
+    assert.equal(ctx.store.listPendingWorktreeCleanups().filter(item => item.kind === 'checkpoints').length, 1);
+
+    removeTempDir(ctx.repoDir);
+    renameSync(ctx.backupDir, ctx.repoDir);
+    assert.equal(existsSync(ctx.repoDir), true);
+    await ctx.buildRestarted().recoverInterruptedTasks();
+    assert.deepEqual(listCheckpointRefs(ctx.repoDir, ctx.sess.id), []);
+    assert.equal(ctx.store.listPendingWorktreeCleanups().length, 0);
+  }
+
+  // 场景 2：存量旧检查点（repo_id 为 NULL）在原仓库离线后删会话，恢复时遇到无引用的替换仓库严禁误标完成。
+  {
+    const ctx = await setup('legacy-offline');
+    t.after(ctx.cleanup);
+    ctx.store.run('UPDATE git_checkpoints SET repo_id=NULL WHERE session_id=?', ctx.sess.id);
+
+    renameSync(ctx.repoDir, ctx.backupDir);
+    await ctx.router.forget([ctx.sess.id], () => ctx.store.deleteSession(ctx.sess.id));
+    const queued = ctx.store.listPendingWorktreeCleanups().filter(item => item.kind === 'checkpoints');
+    assert.equal(queued.length, 1);
+    assert.equal(queued[0].expectedRepoId, null, '存量旧检查点在原仓库离线时 expectedRepoId 应保持为 null');
+
+    initRepo(ctx.repoDir);
+    ensureRepoIdentity(join(ctx.repoDir, '.git'));
+    assert.deepEqual(listCheckpointRefs(ctx.repoDir, ctx.sess.id), []);
+    const attemptsBefore = queued[0].attempts;
+    await ctx.buildRestarted().recoverInterruptedTasks();
+    const afterReplaced = ctx.store.listPendingWorktreeCleanups().filter(item => item.kind === 'checkpoints');
+    assert.equal(afterReplaced.length, 1, '身份未知且无匹配引用时严禁误标完成并删除队列记录');
+    assert.equal(afterReplaced[0].attempts, attemptsBefore + 1, '恢复尝试失败必须递增 attempts');
+
+    removeTempDir(ctx.repoDir);
+    renameSync(ctx.backupDir, ctx.repoDir);
+    await ctx.buildRestarted().recoverInterruptedTasks();
+    assert.deepEqual(listCheckpointRefs(ctx.repoDir, ctx.sess.id), []);
+    assert.equal(ctx.store.listPendingWorktreeCleanups().length, 0);
+  }
+
+  // 场景 3：存量旧检查点（repo_id 为 NULL）在删会话前原路径已被替换仓库占位，绝不误绑替换仓库身份提前销账。
+  {
+    const ctx = await setup('legacy-replaced-before-forget');
+    t.after(ctx.cleanup);
+    ctx.store.run('UPDATE git_checkpoints SET repo_id=NULL WHERE session_id=?', ctx.sess.id);
+
+    renameSync(ctx.repoDir, ctx.backupDir);
+    initRepo(ctx.repoDir);
+    ensureRepoIdentity(join(ctx.repoDir, '.git'));
+
+    await ctx.router.forget([ctx.sess.id], () => ctx.store.deleteSession(ctx.sess.id));
+    const queued = ctx.store.listPendingWorktreeCleanups().filter(item => item.kind === 'checkpoints');
+    assert.equal(queued.length, 1, '原路径被替换仓库占位时严禁提前销账');
+    assert.equal(queued[0].expectedRepoId, null, '未命中该会话检查点引用时绝不能把替换仓库身份误绑为 expectedRepoId');
+
+    removeTempDir(ctx.repoDir);
+    renameSync(ctx.backupDir, ctx.repoDir);
+    await ctx.buildRestarted().recoverInterruptedTasks();
+    assert.deepEqual(listCheckpointRefs(ctx.repoDir, ctx.sess.id), []);
+    assert.equal(ctx.store.listPendingWorktreeCleanups().length, 0);
+  }
 });
