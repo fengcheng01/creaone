@@ -750,6 +750,28 @@ const schema = /* sql */ `
   CREATE INDEX IF NOT EXISTS assistant_watch_occurrences_watch
     ON assistant_watch_occurrences(watch_id, watch_revision, phase);
 
+  -- Q03：独立持久化守望记账恢复证据表，确保写入故障/改名/删除/关停重启后仍可完整对账豁免或校正跨午夜统计日。
+  CREATE TABLE IF NOT EXISTS assistant_watch_recovery_evidence (
+    occurrence_key TEXT PRIMARY KEY,
+    watch_id TEXT NOT NULL,
+    watch_revision INTEGER NOT NULL,
+    scheduled_for TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    usage_day TEXT NOT NULL,
+    usage_timezone TEXT NOT NULL,
+    usage_tracked_by_runtime INTEGER NOT NULL DEFAULT 0,
+    no_model_execution INTEGER NOT NULL DEFAULT 0,
+    prestart_failed INTEGER NOT NULL DEFAULT 0,
+    runtime_session_id TEXT,
+    runtime_turn_id TEXT,
+    outcome_json TEXT NOT NULL,
+    usage_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS assistant_watch_recovery_evidence_watch
+    ON assistant_watch_recovery_evidence(watch_id);
+
   CREATE TABLE IF NOT EXISTS project_tasks (
     id TEXT PRIMARY KEY,
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,

@@ -542,12 +542,24 @@ export class PersonalAssistantService {
     this.signal?.removeEventListener('abort', this.onAbort);
   }
 
-  /** 停止定时器并等待所有在途异步 tickWatches/定时回调真正结束，确保随后关闭数据库安全。 */
+  /** 停止定时器并等待所有在途异步 tickWatches/定时回调真正结束，关闭前补刷独立恢复证据，确保重启零丢失。 */
   async close(): Promise<void> {
     this.dispose();
     while (this.activeTasks.size > 0) {
       await Promise.allSettled([...this.activeTasks]);
     }
+    // Q03：优雅关闭前尽量把内存或独立恢复证据表中未收口的守望证据补刷入槽位表；失败时不阻断关停并保留独立证据供重启恢复。
+    try {
+      const mergedKeys = new Set<string>(this.inMemoryEvaluatedOccurrences.keys());
+      for (const ev of this.repository.listWatchRecoveryEvidence()) {
+        mergedKeys.add(ev.occurrenceKey);
+      }
+      for (const occurrenceKey of mergedKeys) {
+        const entry = this.loadCachedEvaluation(occurrenceKey);
+        if (!entry) continue;
+        this.reconcileSingleCachedEvidence(occurrenceKey, entry);
+      }
+    } catch { /* 数据库可能已由调用方关闭或仍处于只读/故障态，忽略以不阻断退出 */ }
   }
 
   /** 根据库内最早到期守望与自动记忆整理槽位重排定时器（R06：全局关闭主动提醒时排除守望，避免空转）。返回是否正常完成排期。 */
@@ -900,40 +912,184 @@ export class PersonalAssistantService {
     return result;
   }
 
-  /**
-   * P04/P05：修改或删除守望前，先尽力把内存中未落盘的检查结果/轮次绑定刷入持久化存储；
-   * 若落盘失败则绝不丢弃缓存条目，返回受保护的 occurrenceKey 集合供仓储跳过提前 abandon/删除。
-   */
-  private flushCachedWatchOccurrencesForWatch(watchId: string): Set<string> {
-    const deferred = new Set<string>();
-    for (const [occurrenceKey, entry] of this.inMemoryEvaluatedOccurrences) {
-      if (entry.watchId !== watchId) continue;
-      let persisted: ReturnType<PersonalAssistantRepository['getWatchOccurrence']>;
-      try {
-        persisted = this.repository.getWatchOccurrence(occurrenceKey);
-      } catch {
-        deferred.add(occurrenceKey);
-        continue;
-      }
-      if (!persisted || persisted.usageState === 'recorded' || persisted.usageState === 'waived') {
-        this.inMemoryEvaluatedOccurrences.delete(occurrenceKey);
-        continue;
-      }
+  /** Q03：从内存缓存或独立持久化恢复证据表读取守望未收口证据。 */
+  private loadCachedEvaluation(occurrenceKey: string): CachedWatchEvaluation | undefined {
+    const inMem = this.inMemoryEvaluatedOccurrences.get(occurrenceKey);
+    if (inMem) return inMem;
+    try {
+      const ev = this.repository.getWatchRecoveryEvidence(occurrenceKey);
+      if (!ev) return undefined;
+      const rawUsage = ev.usage as Partial<CachedWatchEvaluation['usage']> | null;
+      return {
+        watchId: ev.watchId,
+        expectedRevision: ev.watchRevision,
+        scheduledFor: ev.scheduledFor,
+        observedAt: ev.observedAt,
+        outcome: ev.outcome as unknown as WatchProbeOutcome,
+        runtimeSessionId: ev.runtimeSessionId,
+        runtimeTurnId: ev.runtimeTurnId,
+        usage: {
+          calls: rawUsage?.calls ?? 1,
+          inputTokens: rawUsage?.inputTokens ?? 0,
+          outputTokens: rawUsage?.outputTokens ?? 0,
+          durationMs: rawUsage?.durationMs ?? 0,
+          ...(rawUsage?.costUsd !== undefined ? { costUsd: rawUsage.costUsd } : {}),
+          _usageDay: ev.usageDay,
+          _usageTimezone: ev.usageTimezone,
+        },
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Q03：将内存守望评估证据同步落盘到独立恢复证据表（返回是否落盘成功）。 */
+  private persistWatchRecoveryEvidence(occurrenceKey: string, entry: CachedWatchEvaluation): boolean {
+    try {
       const evidenceSessionId = typeof entry.outcome.evidence?.sessionId === 'string' && entry.outcome.evidence.sessionId
         ? entry.outcome.evidence.sessionId : null;
       const evidenceTurnId = typeof entry.outcome.evidence?.turnId === 'string' && entry.outcome.evidence.turnId
         ? entry.outcome.evidence.turnId : null;
-      const rtSessionId = persisted.runtimeSessionId ?? entry.runtimeSessionId ?? evidenceSessionId;
-      const rtTurnId = persisted.runtimeTurnId ?? entry.runtimeTurnId ?? evidenceTurnId;
+      const rtSessionId = entry.runtimeSessionId ?? evidenceSessionId;
+      const rtTurnId = entry.runtimeTurnId ?? evidenceTurnId;
+      const usageTimezone = entry.usage._usageTimezone || this.getProfile().timezone;
+      const usageDay = entry.usage._usageDay || localDay(new Date(entry.observedAt), usageTimezone);
+      this.repository.upsertWatchRecoveryEvidence({
+        occurrenceKey,
+        watchId: entry.watchId,
+        watchRevision: entry.expectedRevision,
+        scheduledFor: entry.scheduledFor,
+        observedAt: entry.observedAt,
+        usageDay,
+        usageTimezone,
+        usageTrackedByRuntime: entry.outcome.usageTrackedByRuntime === true,
+        noModelExecution: entry.outcome.noModelExecution === true,
+        prestartFailed: entry.outcome.prestartFailed === true,
+        runtimeSessionId: rtSessionId,
+        runtimeTurnId: rtTurnId,
+        outcome: entry.outcome as unknown as Record<string, unknown>,
+        usage: entry.usage as unknown as Record<string, unknown>,
+      }, this.now());
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Q03：单条守望证据的统一补刷与 stale 收口逻辑（供改名/删除、关闭前补刷、重启恢复共用）。 */
+  private reconcileSingleCachedEvidence(occurrenceKey: string, entry: CachedWatchEvaluation): {
+    deferred: boolean;
+    settled: boolean;
+  } {
+    let persisted: ReturnType<PersonalAssistantRepository['getWatchOccurrence']>;
+    try {
+      persisted = this.repository.getWatchOccurrence(occurrenceKey);
+    } catch {
+      return { deferred: true, settled: false };
+    }
+    if (!persisted || persisted.usageState === 'recorded' || persisted.usageState === 'waived') {
+      this.inMemoryEvaluatedOccurrences.delete(occurrenceKey);
+      try { this.repository.deleteWatchRecoveryEvidence(occurrenceKey); } catch { /* 忽略次生清理异常 */ }
+      return { deferred: false, settled: true };
+    }
+    const evidenceSessionId = typeof entry.outcome.evidence?.sessionId === 'string' && entry.outcome.evidence.sessionId
+      ? entry.outcome.evidence.sessionId : null;
+    const evidenceTurnId = typeof entry.outcome.evidence?.turnId === 'string' && entry.outcome.evidence.turnId
+      ? entry.outcome.evidence.turnId : null;
+    const rtSessionId = persisted.runtimeSessionId ?? entry.runtimeSessionId ?? evidenceSessionId;
+    const rtTurnId = persisted.runtimeTurnId ?? entry.runtimeTurnId ?? evidenceTurnId;
+    try {
+      this.repository.saveWatchOccurrenceEvaluated(occurrenceKey, {
+        observedAt: entry.observedAt,
+        outcome: entry.outcome as unknown as Record<string, unknown>,
+        usage: entry.usage as unknown as Record<string, unknown>,
+        runtimeSessionId: rtSessionId,
+        runtimeTurnId: rtTurnId,
+      }, this.now());
+    } catch {
+      return { deferred: true, settled: false };
+    }
+    // 槽位若已因改名/暂停/删除变为 stale，在成功落盘后立即完成最终收口并释放独立证据表。
+    let watch: AssistantWatch | null = null;
+    try { watch = this.repository.getWatch(persisted.watchId); } catch { /* 忽略 */ }
+    const isStale = !watch || !watch.enabled || watch.revision !== persisted.watchRevision;
+    if (!isStale) return { deferred: false, settled: false };
+    const staleReason = !watch ? 'watch_deleted' : watch.revision !== persisted.watchRevision ? 'watch_revision_changed' : 'watch_paused';
+    let refreshed: ReturnType<PersonalAssistantRepository['getWatchOccurrence']>;
+    try {
+      refreshed = this.repository.getWatchOccurrence(occurrenceKey);
+    } catch {
+      return { deferred: true, settled: false };
+    }
+    if (!refreshed || refreshed.usageState === 'recorded' || refreshed.usageState === 'waived') {
       try {
-        this.repository.saveWatchOccurrenceEvaluated(occurrenceKey, {
-          observedAt: entry.observedAt,
-          outcome: entry.outcome as unknown as Record<string, unknown>,
-          usage: entry.usage as unknown as Record<string, unknown>,
-          runtimeSessionId: rtSessionId,
-          runtimeTurnId: rtTurnId,
-        }, this.now());
+        this.repository.abandonWatchOccurrence(occurrenceKey, staleReason, this.now(), refreshed?.usageState === 'waived' ? 'waived' : 'recorded');
       } catch {
+        return { deferred: true, settled: false };
+      }
+      this.inMemoryEvaluatedOccurrences.delete(occurrenceKey);
+      try { this.repository.deleteWatchRecoveryEvidence(occurrenceKey); } catch { /* 忽略 */ }
+      return { deferred: false, settled: true };
+    }
+    if (this.repository.hasRecordedWatchUsage(occurrenceKey, rtSessionId, rtTurnId)) {
+      try {
+        this.repository.abandonWatchOccurrence(occurrenceKey, staleReason, this.now(), 'recorded');
+      } catch {
+        return { deferred: true, settled: false };
+      }
+      this.inMemoryEvaluatedOccurrences.delete(occurrenceKey);
+      try { this.repository.deleteWatchRecoveryEvidence(occurrenceKey); } catch { /* 忽略 */ }
+      return { deferred: false, settled: true };
+    }
+    if (isProvenPrestartNoModelOutcome(entry.outcome as unknown as Record<string, unknown>, rtTurnId)) {
+      try {
+        this.repository.abandonWatchOccurrence(occurrenceKey, staleReason, this.now(), 'waived', Boolean(rtTurnId));
+      } catch {
+        return { deferred: true, settled: false };
+      }
+      this.inMemoryEvaluatedOccurrences.delete(occurrenceKey);
+      try { this.repository.deleteWatchRecoveryEvidence(occurrenceKey); } catch { /* 忽略 */ }
+      return { deferred: false, settled: true };
+    }
+    if (rtTurnId) {
+      try {
+        this.repository.abandonWatchOccurrence(occurrenceKey, staleReason, this.now());
+      } catch {
+        return { deferred: true, settled: false };
+      }
+      this.inMemoryEvaluatedOccurrences.delete(occurrenceKey);
+      try { this.repository.deleteWatchRecoveryEvidence(occurrenceKey); } catch { /* 忽略 */ }
+      return { deferred: false, settled: true };
+    }
+    return { deferred: false, settled: false };
+  }
+
+  /**
+   * P04/P05/Q03：修改或删除守望前，先尽力把内存及独立证据表中的结果刷入槽位表；
+   * 若落盘失败但独立证据表持久化成功，则返回受保护集合供仓储跳过提前 abandon/删除；
+   * 若连独立证据表也无法可靠保存，明确抛 50301 阻止丢失记账依据。
+   */
+  private flushCachedWatchOccurrencesForWatch(watchId: string): Set<string> {
+    const deferred = new Set<string>();
+    const candidateKeys = new Set<string>();
+    for (const [k, entry] of this.inMemoryEvaluatedOccurrences) {
+      if (entry.watchId === watchId) candidateKeys.add(k);
+    }
+    try {
+      for (const ev of this.repository.listWatchRecoveryEvidence(watchId)) {
+        candidateKeys.add(ev.occurrenceKey);
+      }
+    } catch { /* 独立表暂时不可读时继续处理内存项 */ }
+
+    for (const occurrenceKey of candidateKeys) {
+      const entry = this.loadCachedEvaluation(occurrenceKey);
+      if (!entry) continue;
+      const res = this.reconcileSingleCachedEvidence(occurrenceKey, entry);
+      if (res.deferred) {
+        const persistedDurably = this.persistWatchRecoveryEvidence(occurrenceKey, entry);
+        if (!persistedDurably) {
+          throw new ApiError(40901, '守望记账证据暂无法可靠落盘，请稍后重试修改或删除');
+        }
         deferred.add(occurrenceKey);
       }
     }
@@ -1295,6 +1451,8 @@ export class PersonalAssistantService {
       let firstStorageError: unknown;
       const rememberEvaluation = (occurrenceKey: string, entry: CachedWatchEvaluation) => {
         this.inMemoryEvaluatedOccurrences.set(occurrenceKey, entry);
+        // Q03：同步尽力落盘至独立恢复证据表，确保关闭/重启/改名/删除均不丢失记账依据。
+        this.persistWatchRecoveryEvidence(occurrenceKey, entry);
         if (this.inMemoryEvaluatedOccurrences.size <= 256) return;
         const oldest = this.inMemoryEvaluatedOccurrences.keys().next().value;
         if (oldest !== undefined) this.inMemoryEvaluatedOccurrences.delete(oldest);
@@ -1360,7 +1518,7 @@ export class PersonalAssistantService {
               : !occ.currentEnabled
                 ? 'watch_paused'
                 : 'watch_slot_superseded';
-          const cached = this.inMemoryEvaluatedOccurrences.get(occ.occurrenceKey);
+          const cached = this.loadCachedEvaluation(occ.occurrenceKey);
           let effectivePhase = occ.phase;
           let effectiveUsageState = occ.usageState;
           let effectiveOutcome = (occ.outcome as WatchProbeOutcome | null) ?? cached?.outcome ?? null;
@@ -1436,6 +1594,7 @@ export class PersonalAssistantService {
             try {
               this.repository.abandonWatchOccurrence(occ.occurrenceKey, staleReason, this.now(), 'waived');
               this.inMemoryEvaluatedOccurrences.delete(occ.occurrenceKey);
+              try { this.repository.deleteWatchRecoveryEvidence(occ.occurrenceKey); } catch { /* 忽略 */ }
             } catch (error) {
               firstStorageError ??= error;
             }
@@ -1447,6 +1606,7 @@ export class PersonalAssistantService {
             try {
               this.repository.abandonWatchOccurrence(occ.occurrenceKey, staleReason, this.now(), 'recorded');
               this.inMemoryEvaluatedOccurrences.delete(occ.occurrenceKey);
+              try { this.repository.deleteWatchRecoveryEvidence(occ.occurrenceKey); } catch { /* 忽略 */ }
             } catch (error) {
               firstStorageError ??= error;
             }
@@ -1466,6 +1626,7 @@ export class PersonalAssistantService {
                 Boolean(effectiveRt.turnId),
               );
               this.inMemoryEvaluatedOccurrences.delete(occ.occurrenceKey);
+              try { this.repository.deleteWatchRecoveryEvidence(occ.occurrenceKey); } catch { /* 忽略 */ }
               waivedInBatch = true;
             } catch (error) {
               budgetStateUncertain = true;
@@ -1484,6 +1645,7 @@ export class PersonalAssistantService {
             try {
               this.repository.abandonWatchOccurrence(occ.occurrenceKey, staleReason, this.now());
               this.inMemoryEvaluatedOccurrences.delete(occ.occurrenceKey);
+              try { this.repository.deleteWatchRecoveryEvidence(occ.occurrenceKey); } catch { /* 忽略 */ }
             } catch (error) {
               firstStorageError ??= error;
             }
@@ -1509,6 +1671,7 @@ export class PersonalAssistantService {
             }, extracted.observedDate);
             this.repository.abandonWatchOccurrence(occ.occurrenceKey, staleReason, this.now(), 'recorded');
             this.inMemoryEvaluatedOccurrences.delete(occ.occurrenceKey);
+            try { this.repository.deleteWatchRecoveryEvidence(occ.occurrenceKey); } catch { /* 忽略 */ }
           } catch (error) {
             firstStorageError ??= error;
             try {
@@ -1525,6 +1688,7 @@ export class PersonalAssistantService {
         try {
           const res = apply();
           this.inMemoryEvaluatedOccurrences.delete(occurrenceKey);
+          try { this.repository.deleteWatchRecoveryEvidence(occurrenceKey); } catch { /* 忽略 */ }
           if (res.abandonedReason) {
             try { this.repository.abandonWatchOccurrence(occurrenceKey, res.abandonedReason, this.now()); } catch { /* 忽略次生错误 */ }
           }
@@ -1791,7 +1955,7 @@ export class PersonalAssistantService {
             // I07/J05：先检查是否已有已完成但待补账/待结算的记录；
             // 已发生的消耗必须先按原检查统计日补账，再在 settleEvaluatedOutcome 内按当前时钟重检截止线停用（绝不漏记也绝不发过期通知）。
             const persisted = this.repository.getWatchOccurrence(occurrenceKey);
-            const cachedEval = this.inMemoryEvaluatedOccurrences.get(occurrenceKey);
+            const cachedEval = this.loadCachedEvaluation(occurrenceKey);
             if (persisted && persisted.watchRevision === watch.revision) {
               const usageAlreadyRecorded = persisted.usageState === 'recorded' || persisted.usageState === 'waived';
               if (persisted.phase === 'evaluated' || persisted.phase === 'usage_recorded') {
@@ -2019,6 +2183,7 @@ export class PersonalAssistantService {
               if (
                 budgetStateUncertain
                 || hasInMemoryPendingReconcilableUsage(todayDay, todayTz)
+                || this.repository.hasPendingReconcilableRecoveryEvidence(todayDay, todayTz)
                 || this.repository.hasPendingWaivableWatchOccurrence(todayDay, todayTz)
               ) {
                 deferredDueToUncertainBudget = true;

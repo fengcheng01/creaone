@@ -386,10 +386,12 @@ function extractProjectTaskOriginCore(rec: {
   title: string;
   summary: string;
   payload: Record<string, unknown>;
-}): ProjectTaskOriginCore {
+}, allowMisclassifiedExplicit = false): ProjectTaskOriginCore {
   const hasOriginWs = Object.prototype.hasOwnProperty.call(rec.payload, '_originWorkspaceId');
   const hasOriginDesc = Object.prototype.hasOwnProperty.call(rec.payload, '_originDescription');
-  const parsedKey = parseProjectTaskAutoKeyForRecord(rec);
+  const parsedKey = allowMisclassifiedExplicit
+    ? parseProjectTaskAutoKey(rec.idempotencyKey)
+    : parseProjectTaskAutoKeyForRecord(rec);
   const pickStr = (originKey: string, fallbackKey: string): string | null => {
     if (Object.prototype.hasOwnProperty.call(rec.payload, originKey)) {
       return normalizeOptionalText(rec.payload[originKey]);
@@ -484,8 +486,9 @@ function resolveDraftOriginWorkspace(
   rec: AssistantActionDraft,
   candidateWsIds: Array<string | null | undefined>,
   getAllWsIds?: () => string[],
+  allowMisclassifiedExplicit = false,
 ): OriginWorkspaceState {
-  const core = extractProjectTaskOriginCore(rec);
+  const core = extractProjectTaskOriginCore(rec, allowMisclassifiedExplicit);
   const hasOriginWs = Object.prototype.hasOwnProperty.call(rec.payload, '_originWorkspaceId');
   if (hasOriginWs) {
     const storedWs = normalizeOptionalText(rec.payload._originWorkspaceId);
@@ -518,11 +521,13 @@ function areProjectTaskDraftsEquivalent(
   candidateWsIds: Array<string | null | undefined>,
   getAllWsIds?: () => string[],
   precomputedOriginA?: OriginWorkspaceState,
+  allowMisclassifiedExplicitA = false,
+  allowMisclassifiedExplicitB = false,
 ): boolean {
   if ((a.topicId ?? null) !== (b.topicId ?? null)) return false;
   if (a.title !== b.title) return false;
-  const coreA = extractProjectTaskOriginCore(a);
-  const coreB = extractProjectTaskOriginCore(b);
+  const coreA = extractProjectTaskOriginCore(a, allowMisclassifiedExplicitA);
+  const coreB = extractProjectTaskOriginCore(b, allowMisclassifiedExplicitB);
   if (!coreA.parsedKey || !coreB.parsedKey || coreA.parsedKey.turnId !== coreB.parsedKey.turnId) return false;
   if (
     coreA.harnessId !== coreB.harnessId
@@ -534,8 +539,8 @@ function areProjectTaskDraftsEquivalent(
     return false;
   }
   if (coreA.effectiveDescription !== coreB.effectiveDescription) return false;
-  const originA = precomputedOriginA ?? resolveDraftOriginWorkspace(a, [a.workspaceId, b.workspaceId, ...candidateWsIds], getAllWsIds);
-  const originB = resolveDraftOriginWorkspace(b, [b.workspaceId, a.workspaceId, ...candidateWsIds], getAllWsIds);
+  const originA = precomputedOriginA ?? resolveDraftOriginWorkspace(a, [a.workspaceId, b.workspaceId, ...candidateWsIds], getAllWsIds, allowMisclassifiedExplicitA);
+  const originB = resolveDraftOriginWorkspace(b, [b.workspaceId, a.workspaceId, ...candidateWsIds], getAllWsIds, allowMisclassifiedExplicitB);
   if (originA.kind === 'unspecified' && originB.kind === 'unspecified') return true;
   if (originA.kind === 'known' && originB.kind === 'known') {
     return originA.workspaceId === originB.workspaceId;
@@ -555,9 +560,46 @@ export function isProvenPrestartNoModelOutcome(
 }
 
 /**
- * P03/P06/O06：统一判定项目任务草案幂等键来源（单一权威规则）。
- * - 'auto'：已显式标记为 auto，或无标记但按原始快照可匹配任一历史自动键摘要；
- * - 'explicit'：已显式标记为 explicit，或格式不是自动键，或无标记且严格排除全部自动键摘要后具有完整原始快照与匹配 v2 指纹；
+ * Q04：密码学检测形似自动键的记录是否确实能匹配任一历史自动键 SHA-256 摘要
+ * （用于精准自愈中间版本 cd3ff56 误标为 explicit 的旧自动键卡，绝不影响真实自定义显式键）。
+ */
+function matchesAnyHistoricalAutoKeyDigest(
+  draft: AssistantActionDraft,
+  extraCandidateWsIds?: Array<string | null | undefined>,
+  getAllWsIds?: () => string[],
+): boolean {
+  const parsed = parseProjectTaskAutoKey(draft.idempotencyKey);
+  if (!parsed) return false;
+  const core = extractProjectTaskOriginCore(draft, true);
+  const candidateWsSet = new Set<string | null>([null]);
+  if (Object.prototype.hasOwnProperty.call(draft.payload, '_originWorkspaceId')) {
+    candidateWsSet.add(normalizeOptionalText(draft.payload._originWorkspaceId));
+  }
+  candidateWsSet.add(normalizeOptionalText(draft.workspaceId));
+  for (const ws of extraCandidateWsIds ?? []) {
+    candidateWsSet.add(normalizeOptionalText(ws));
+  }
+  if (getAllWsIds) {
+    for (const ws of getAllWsIds()) {
+      candidateWsSet.add(normalizeOptionalText(ws));
+    }
+  }
+  for (const wsCandidate of candidateWsSet) {
+    const equivalents = enumerateProjectTaskEquivalentDigests(core, wsCandidate, {
+      allowEmptyLegacyDescription: true,
+      allowLegacyEmptyProviderModel: true,
+    });
+    if (equivalents.some(entry => entry.digest === parsed.digest)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * P03/P06/O06/Q04：统一判定项目任务草案幂等键来源（单一权威规则）。
+ * - 'auto'：已标记为 auto，或（含被 cd3ff56 误标为 explicit 的旧卡）按原始快照密码学匹配任一历史自动键摘要；
+ * - 'explicit'：格式不是自动键，或排除全部自动键摘要后确系真实/证据充分的旧版显式键；
  * - 'ambiguous'：其余无法证明来源的情况，必须阻止自动放行或降级。
  */
 function classifyLegacyProjectTaskKeySource(
@@ -568,33 +610,19 @@ function classifyLegacyProjectTaskKeySource(
     getAllWsIds?: () => string[];
   } = {},
 ): 'explicit' | 'auto' | 'ambiguous' {
-  if (draft.payload._idempotencyKeySource === 'explicit') return 'explicit';
+  if (draft.payload._idempotencyKeySource === 'explicit') {
+    // Q04：若已标记为 explicit 但密码学命中历史自动键 SHA-256 摘要，判定为被中间版本污染的自动键。
+    if (matchesAnyHistoricalAutoKeyDigest(draft, options.extraCandidateWsIds, options.getAllWsIds)) {
+      return 'auto';
+    }
+    return 'explicit';
+  }
   if (draft.payload._idempotencyKeySource === 'auto') return 'auto';
   const parsed = parseProjectTaskAutoKey(draft.idempotencyKey);
   if (!parsed) return 'explicit';
 
-  const core = extractProjectTaskOriginCore(draft);
-  const candidateWsSet = new Set<string | null>([null]);
-  if (Object.prototype.hasOwnProperty.call(draft.payload, '_originWorkspaceId')) {
-    candidateWsSet.add(normalizeOptionalText(draft.payload._originWorkspaceId));
-  }
-  candidateWsSet.add(normalizeOptionalText(draft.workspaceId));
-  for (const ws of options.extraCandidateWsIds ?? []) {
-    candidateWsSet.add(normalizeOptionalText(ws));
-  }
-  if (options.getAllWsIds) {
-    for (const ws of options.getAllWsIds()) {
-      candidateWsSet.add(normalizeOptionalText(ws));
-    }
-  }
-  for (const wsCandidate of candidateWsSet) {
-    const equivalents = enumerateProjectTaskEquivalentDigests(core, wsCandidate, {
-      allowEmptyLegacyDescription: true,
-      allowLegacyEmptyProviderModel: true,
-    });
-    if (equivalents.some(entry => entry.digest === parsed.digest)) {
-      return 'auto';
-    }
+  if (matchesAnyHistoricalAutoKeyDigest(draft, options.extraCandidateWsIds, options.getAllWsIds)) {
+    return 'auto';
   }
 
   const hasOriginWs = Object.prototype.hasOwnProperty.call(draft.payload, '_originWorkspaceId');
@@ -1949,6 +1977,163 @@ export class PersonalAssistantRepository {
     return row?.usageDay ?? null;
   }
 
+  /** Q03：持久化独立的守望记账恢复证据（不随守望改名/暂停/删除丢失）。 */
+  upsertWatchRecoveryEvidence(input: {
+    occurrenceKey: string;
+    watchId: string;
+    watchRevision: number;
+    scheduledFor: string;
+    observedAt: string;
+    usageDay: string;
+    usageTimezone: string;
+    usageTrackedByRuntime: boolean;
+    noModelExecution: boolean;
+    prestartFailed: boolean;
+    runtimeSessionId?: string | null;
+    runtimeTurnId?: string | null;
+    outcome: Record<string, unknown>;
+    usage?: Record<string, unknown> | null;
+  }, nowDate = new Date()): void {
+    const now = nowDate.toISOString();
+    this.store.run(
+      `INSERT INTO assistant_watch_recovery_evidence(
+        occurrence_key, watch_id, watch_revision, scheduled_for, observed_at,
+        usage_day, usage_timezone, usage_tracked_by_runtime, no_model_execution, prestart_failed,
+        runtime_session_id, runtime_turn_id, outcome_json, usage_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(occurrence_key) DO UPDATE SET
+        observed_at=excluded.observed_at,
+        usage_day=coalesce(assistant_watch_recovery_evidence.usage_day, excluded.usage_day),
+        usage_timezone=coalesce(assistant_watch_recovery_evidence.usage_timezone, excluded.usage_timezone),
+        usage_tracked_by_runtime=excluded.usage_tracked_by_runtime,
+        no_model_execution=excluded.no_model_execution,
+        prestart_failed=excluded.prestart_failed,
+        runtime_session_id=coalesce(excluded.runtime_session_id, assistant_watch_recovery_evidence.runtime_session_id),
+        runtime_turn_id=coalesce(excluded.runtime_turn_id, assistant_watch_recovery_evidence.runtime_turn_id),
+        outcome_json=excluded.outcome_json,
+        usage_json=excluded.usage_json,
+        updated_at=excluded.updated_at`,
+      input.occurrenceKey,
+      input.watchId,
+      input.watchRevision,
+      input.scheduledFor,
+      input.observedAt,
+      input.usageDay,
+      input.usageTimezone,
+      input.usageTrackedByRuntime ? 1 : 0,
+      input.noModelExecution ? 1 : 0,
+      input.prestartFailed ? 1 : 0,
+      input.runtimeSessionId ?? null,
+      input.runtimeTurnId ?? null,
+      JSON.stringify(input.outcome),
+      input.usage ? JSON.stringify(input.usage) : null,
+      now,
+      now,
+    );
+  }
+
+  /** Q03：按 occurrenceKey 读取独立守望恢复证据。 */
+  getWatchRecoveryEvidence(occurrenceKey: string): {
+    occurrenceKey: string;
+    watchId: string;
+    watchRevision: number;
+    scheduledFor: string;
+    observedAt: string;
+    usageDay: string;
+    usageTimezone: string;
+    usageTrackedByRuntime: boolean;
+    noModelExecution: boolean;
+    prestartFailed: boolean;
+    runtimeSessionId: string | null;
+    runtimeTurnId: string | null;
+    outcome: Record<string, unknown>;
+    usage: Record<string, unknown> | null;
+  } | null {
+    const row = this.store.get<{
+      occurrenceKey: string;
+      watchId: string;
+      watchRevision: number;
+      scheduledFor: string;
+      observedAt: string;
+      usageDay: string;
+      usageTimezone: string;
+      usageTrackedByRuntime: number;
+      noModelExecution: number;
+      prestartFailed: number;
+      runtimeSessionId: string | null;
+      runtimeTurnId: string | null;
+      outcomeJson: string;
+      usageJson: string | null;
+    }>(
+      `SELECT occurrence_key AS occurrenceKey, watch_id AS watchId, watch_revision AS watchRevision,
+              scheduled_for AS scheduledFor, observed_at AS observedAt,
+              usage_day AS usageDay, usage_timezone AS usageTimezone,
+              usage_tracked_by_runtime AS usageTrackedByRuntime,
+              no_model_execution AS noModelExecution, prestart_failed AS prestartFailed,
+              runtime_session_id AS runtimeSessionId, runtime_turn_id AS runtimeTurnId,
+              outcome_json AS outcomeJson, usage_json AS usageJson
+       FROM assistant_watch_recovery_evidence WHERE occurrence_key=? LIMIT 1`,
+      occurrenceKey,
+    );
+    if (!row) return null;
+    return {
+      occurrenceKey: row.occurrenceKey,
+      watchId: row.watchId,
+      watchRevision: row.watchRevision,
+      scheduledFor: row.scheduledFor,
+      observedAt: row.observedAt,
+      usageDay: row.usageDay,
+      usageTimezone: row.usageTimezone,
+      usageTrackedByRuntime: row.usageTrackedByRuntime === 1,
+      noModelExecution: row.noModelExecution === 1,
+      prestartFailed: row.prestartFailed === 1,
+      runtimeSessionId: row.runtimeSessionId ?? null,
+      runtimeTurnId: row.runtimeTurnId ?? null,
+      outcome: safeJson<Record<string, unknown>>(row.outcomeJson, {}),
+      usage: row.usageJson ? safeJson<Record<string, unknown> | null>(row.usageJson, null) : null,
+    };
+  }
+
+  /** Q03：列出全部（或指定守望）待恢复的独立证据记录。 */
+  listWatchRecoveryEvidence(watchId?: string): Array<NonNullable<ReturnType<PersonalAssistantRepository['getWatchRecoveryEvidence']>>> {
+    const keys = watchId
+      ? this.store.all<{ occurrenceKey: string }>(
+          'SELECT occurrence_key AS occurrenceKey FROM assistant_watch_recovery_evidence WHERE watch_id=? ORDER BY created_at ASC',
+          watchId,
+        )
+      : this.store.all<{ occurrenceKey: string }>(
+          'SELECT occurrence_key AS occurrenceKey FROM assistant_watch_recovery_evidence ORDER BY created_at ASC',
+        );
+    const out: Array<NonNullable<ReturnType<PersonalAssistantRepository['getWatchRecoveryEvidence']>>> = [];
+    for (const k of keys) {
+      const item = this.getWatchRecoveryEvidence(k.occurrenceKey);
+      if (item) out.push(item);
+    }
+    return out;
+  }
+
+  /** Q03：仅在对应槽位真正完成豁免/补绑/结算/放弃后删除独立恢复证据。 */
+  deleteWatchRecoveryEvidence(occurrenceKey: string): void {
+    this.store.run('DELETE FROM assistant_watch_recovery_evidence WHERE occurrence_key=?', occurrenceKey);
+  }
+
+  /** Q03：检查独立证据表中是否存在待豁免的预检未执行记录，或正误占 day 额度的跨午夜早到快照。 */
+  hasPendingReconcilableRecoveryEvidence(day: string, fallbackTimezone: string): boolean {
+    const rows = this.listWatchRecoveryEvidence();
+    for (const ev of rows) {
+      const tz = ev.usageTimezone || fallbackTimezone;
+      const evDay = ev.usageDay || localDay(new Date(ev.observedAt), tz);
+      if (isProvenPrestartNoModelOutcome(ev.outcome, ev.runtimeTurnId) && evDay === day) {
+        return true;
+      }
+      if (ev.usageTrackedByRuntime && ev.runtimeTurnId && evDay !== day) {
+        const recordedDay = this.getRecordedWatchUsageDay(ev.runtimeSessionId, ev.runtimeTurnId);
+        if (recordedDay === day) return true;
+      }
+    }
+    return false;
+  }
+
   /** K04：判断指定守望槽位（及其关联运行时轮次）是否已有持久化用量记录。 */
   hasRecordedWatchUsage(
     occurrenceKey: string,
@@ -3153,11 +3338,16 @@ export class PersonalAssistantRepository {
         }
         return cachedAllWsIds;
       };
+      // Q04：若旧卡被中间版本 cd3ff56 误标为 explicit 但密码学命中历史自动键 SHA-256 摘要，恢复按自动键查重收敛。
+      const isDraftMisclassifiedAuto = draft.draftKind === 'project_task'
+        && draft.payload._idempotencyKeySource === 'explicit'
+        && matchesAnyHistoricalAutoKeyDigest(draft, [draft.workspaceId ?? null, targetWorkspaceId ?? null], getAllWsIds);
       // K01/K03：确认前先基于不可变原字段与自动键摘要解析三态原始项目，严禁把过滤后的 NULL 或用户改选值写入 _originWorkspaceId。
       const draftOrigin = resolveDraftOriginWorkspace(
         draft,
         [draft.workspaceId ?? null, targetWorkspaceId ?? null],
         getAllWsIds,
+        isDraftMisclassifiedAuto,
       );
       // M01：originWsPatch 一律由经过自动键核实的 draftOrigin 派生，禁止照抄可能被旧版污染的 _originWorkspaceId。
       const originWsPatch: Record<string, unknown> = draftOrigin.kind === 'known'
@@ -3165,8 +3355,8 @@ export class PersonalAssistantRepository {
         : draftOrigin.kind === 'unspecified'
           ? { _originWorkspaceId: null }
           : {};
-      // I02/N05：不可变原始请求元数据优先保留确认前快照与键来源标记，严禁 payloadOverride 覆盖幂等判等字段。
-      const keySource = draft.payload._idempotencyKeySource;
+      // I02/N05/Q04：不可变原始请求元数据优先保留确认前快照与键来源标记，严禁 payloadOverride 覆盖幂等判等字段。
+      const keySource = isDraftMisclassifiedAuto ? 'auto' : draft.payload._idempotencyKeySource;
       const originMeta: Record<string, unknown> = {
         ...originWsPatch,
         ...(keySource === 'explicit' || keySource === 'auto' ? { _idempotencyKeySource: keySource } : {}),
@@ -3200,12 +3390,12 @@ export class PersonalAssistantRepository {
       const now = nowDate.toISOString();
 
       if (draft.draftKind === 'project_task') {
-        // K01/K03：基于统一三态原始项目与等价正文构造精确兄弟候选键，互认 e6deadd 空正文与 b35cd2f 标题正文双格式，严禁跨目标误合并。
-        const draftCore = extractProjectTaskOriginCore(draft);
+        // K01/K03/Q04：基于统一三态原始项目与等价正文构造精确兄弟候选键，互认 e6deadd 空正文与 b35cd2f 标题正文双格式，严禁跨目标误合并。
+        const draftCore = extractProjectTaskOriginCore(draft, isDraftMisclassifiedAuto);
         const parsedKey = draftCore.parsedKey;
         if (parsedKey) {
           let treatAsLegacyExplicit = false;
-          // M01/O06/P06：历史草案的 _originWorkspaceId 与自动键矛盾时，先用单一权威分类核验是否为证据充分的旧版显式键。
+          // M01/O06/P06/Q04：历史草案的 _originWorkspaceId 与自动键矛盾时，先用单一权威分类核验是否为证据充分的旧版显式键。
           if (
             Object.prototype.hasOwnProperty.call(draft.payload, '_originWorkspaceId')
             && draftOrigin.kind === 'unknown'
@@ -3228,7 +3418,10 @@ export class PersonalAssistantRepository {
                 draft.id,
                 `proj:${escapeLike(parsedKey.turnId)}:%`,
               );
-              // P06：仅拦截同话题同轮次同核心语义字段的非显式键已确认兄弟卡；无关不同标题/正文的显式键任务绝不互相阻断。
+              // P06/Q04：仅拦截同话题同轮次同核心语义字段且无法证明为不同项目的非显式键已确认兄弟卡；
+              // 跨项目（原项目与执行项目均不同）或无关不同标题/正文的旧任务绝不互相阻断。
+              const draftOriginWs = normalizeOptionalText(draft.payload._originWorkspaceId);
+              const effectiveTargetWs = normalizeOptionalText(targetWorkspaceId ?? draft.workspaceId);
               const hasConflictingSameCoreSibling = sameTurnConfirmedRows.some(r => {
                 const other = mapDraft(r);
                 if (other.title !== draft.title) return false;
@@ -3240,6 +3433,20 @@ export class PersonalAssistantRepository {
                   && draftCore.reasoning === coreB.reasoning
                   && draftCore.effectiveDescription === coreB.effectiveDescription;
                 if (!sameCore) return false;
+                const otherOrigin = resolveDraftOriginWorkspace(
+                  other,
+                  [other.workspaceId ?? null, draftOriginWs, effectiveTargetWs],
+                  getAllWsIds,
+                );
+                const otherTargetWs = normalizeOptionalText(other.workspaceId);
+                if (
+                  draftOriginWs !== null
+                  && otherOrigin.kind === 'known'
+                  && otherOrigin.workspaceId !== draftOriginWs
+                  && otherTargetWs !== effectiveTargetWs
+                ) {
+                  return false;
+                }
                 return classifyLegacyProjectTaskKeySource(other, r, {
                   extraCandidateWsIds: [other.workspaceId ?? null, draft.workspaceId ?? null, targetWorkspaceId ?? null],
                   getAllWsIds,
@@ -3311,10 +3518,14 @@ export class PersonalAssistantRepository {
               }
             }
           }
+          const misclassifiedSibIds = new Set<string>();
           const sameCoreSiblings = siblingRows.map(mapDraft).filter(other => {
             if ((draft.topicId ?? null) !== (other.topicId ?? null)) return false;
             if (draft.title !== other.title) return false;
-            const coreB = extractProjectTaskOriginCore(other);
+            const otherMisclassified = other.payload._idempotencyKeySource === 'explicit'
+              && matchesAnyHistoricalAutoKeyDigest(other, [draft.workspaceId ?? null, targetWorkspaceId ?? null], getAllWsIds);
+            if (otherMisclassified) misclassifiedSibIds.add(other.id);
+            const coreB = extractProjectTaskOriginCore(other, otherMisclassified);
             if (!coreB.parsedKey || coreB.parsedKey.turnId !== parsedKey.turnId) return false;
             return (
               draftCore.harnessId === coreB.harnessId
@@ -3340,7 +3551,7 @@ export class PersonalAssistantRepository {
           const expandedCandidates = [...expandedCandidateWsIds];
           let effectiveDraftOrigin: OriginWorkspaceState = draftOrigin;
           if (draftOrigin.kind === 'unknown' && expandedCandidates.length > 0) {
-            const reResolved = resolveDraftOriginWorkspace(draft, expandedCandidates, getAllWsIds);
+            const reResolved = resolveDraftOriginWorkspace(draft, expandedCandidates, getAllWsIds, isDraftMisclassifiedAuto);
             if (reResolved.kind !== 'unknown') {
               effectiveDraftOrigin = reResolved;
               if (effectiveDraftOrigin.kind === 'known') {
@@ -3353,7 +3564,7 @@ export class PersonalAssistantRepository {
           // M01/N01/O01：若本卡与某条同核心字段已确认历史记录双方均无法唯一核实原始目标项目，阻止自动重复执行并提示人工核对。
           for (const sib of sameCoreSiblings) {
             if (sib.status !== 'confirmed' || sib.resultEntityKind !== 'project_task' || !sib.resultEntityId) continue;
-            const sibOrigin = resolveDraftOriginWorkspace(sib, expandedCandidates, getAllWsIds);
+            const sibOrigin = resolveDraftOriginWorkspace(sib, expandedCandidates, getAllWsIds, misclassifiedSibIds.has(sib.id));
             if (effectiveDraftOrigin.kind === 'unknown' && sibOrigin.kind === 'unknown') {
               throw new ApiError(40901, '检测到无法唯一核实原始目标项目的历史已执行记录，已阻止自动重复执行，请人工核对');
             }
@@ -3364,6 +3575,8 @@ export class PersonalAssistantRepository {
             expandedCandidates,
             getAllWsIds,
             effectiveDraftOrigin,
+            isDraftMisclassifiedAuto,
+            misclassifiedSibIds.has(other.id),
           ));
           const confirmedEquivalents = equivalents.filter(s => s.status === 'confirmed' && s.resultEntityKind === 'project_task' && s.resultEntityId);
           const distinctTaskIds = [...new Set(confirmedEquivalents.map(s => s.resultEntityId!))];
@@ -3920,7 +4133,8 @@ export class PersonalAssistantRepository {
           if ((rec.workspaceId ?? null) === originWsId) return true;
           return rec.status === 'confirmed' && rec.payload.directExecute !== true && originWsId === null;
         }
-        const resolved = resolveDraftOriginWorkspace(rec, [originWsId, rec.workspaceId ?? null], getAllWsIds);
+        const allowMisclassified = rec.payload._idempotencyKeySource === 'explicit' && classified === 'auto';
+        const resolved = resolveDraftOriginWorkspace(rec, [originWsId, rec.workspaceId ?? null], getAllWsIds, allowMisclassified);
         if (originWsId === null) return resolved.kind === 'unspecified';
         return resolved.kind === 'known' && resolved.workspaceId === originWsId;
       };
@@ -3994,9 +4208,30 @@ export class PersonalAssistantRepository {
                     payload: mapped.payload,
                     directExecute: mapped.payload.directExecute === true,
                   });
-              if (existingRow.requestFingerprint !== expectedFp) {
+              const matchesCleanLegacy = !hasOriginWs && mapped.payload._idempotencyKeySource === 'explicit'
+                && existingRow.requestFingerprint === computeAssistantDraftFingerprint({
+                  topicId: mapped.topicId,
+                  draftKind: mapped.draftKind,
+                  workspaceId: mapped.workspaceId,
+                  title: mapped.title,
+                  summary: normalizedSummary,
+                  payload: Object.fromEntries(
+                    Object.entries(mapped.payload).filter(([k]) => k !== '_idempotencyKeySource'),
+                  ),
+                  directExecute: mapped.payload.directExecute === true,
+                });
+              if (existingRow.requestFingerprint !== expectedFp && !matchesCleanLegacy) {
                 throw new ApiError(40901, '相同请求键已被不同内容的请求占用，请使用新的请求键');
               }
+            }
+            // Q04：仅针对密码学正面证明被中间版本 cd3ff56 误标为 explicit 的旧自动键自愈恢复为 auto。
+            if (mapped.payload._idempotencyKeySource === 'explicit') {
+              const healedPayload = { ...mapped.payload, _idempotencyKeySource: 'auto' };
+              this.store.run(
+                'UPDATE assistant_action_drafts SET payload_json=? WHERE id=?',
+                JSON.stringify(healedPayload), mapped.id,
+              );
+              mapped.payload = healedPayload;
             }
             return toResultByStatus(mapped);
           }

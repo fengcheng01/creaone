@@ -2739,8 +2739,10 @@ export class SessionRouter {
       const orchestrator = this.orchestrator;
       if (orchestrator) {
         for (const session of sessions) orchestrator.assertSessionCleanupReady(session.id);
+        // Q01：先对整批全部会话做只读预检，杜绝任一会话被拒时其他会话已被部分删除。
+        await orchestrator.assertSessionsCleanupAllowed(sessions.map(session => session.id));
         await Promise.all(sessions.map(session => orchestrator.abortSessionTasks(session.id)));
-        for (const session of sessions) orchestrator.assertSessionCleanupReady(session.id);
+        await orchestrator.assertSessionsCleanupAllowed(sessions.map(session => session.id));
       }
       for (const session of sessions) {
         await this.orchestrator?.cleanupSession(session.id);

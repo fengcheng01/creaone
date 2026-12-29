@@ -1752,12 +1752,82 @@ export class OrchestratorEngine {
     }
   }
 
+  /**
+   * Q01：两阶段删除预检——在开始任何不可逆清理前，先对本次全部待删会话完成
+   * Worker 退出态、排队/运行中执行记录与全部工作树归属核验，杜绝部分删除。
+   */
+  async assertSessionsCleanupAllowed(sessionIds: string[]): Promise<void> {
+    const terminalRunStatuses = new Set(['succeeded', 'failed', 'cancelled', 'skipped', 'interrupted', 'needs_review']);
+    for (const sessionId of sessionIds) {
+      this.assertSessionCleanupReady(sessionId);
+      const rootPath = this.scope(sessionId);
+      const repo = detectGitRepo(rootPath);
+
+      const activeRun = this.store.get<{ id: string; status: string }>(
+        `SELECT id, status FROM execution_runs
+         WHERE session_id=? AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')
+         LIMIT 1`,
+        sessionId,
+      );
+      if (activeRun) {
+        throw new ApiError(40901, '会话仍有排队或运行中的项目任务/复验，请等待完成或取消后再删除');
+      }
+
+      const runRows = this.store.all<{
+        id: string;
+        status: string;
+        worktreePath: string;
+        worktreeBranch: string | null;
+        worktreeRepoId: string | null;
+        worktreeInstanceId: string | null;
+      }>(
+        `SELECT id, status, worktree_path AS worktreePath, worktree_branch AS worktreeBranch,
+                worktree_repo_id AS worktreeRepoId, worktree_instance_id AS worktreeInstanceId
+         FROM execution_runs
+         WHERE session_id=? AND worktree_path IS NOT NULL`,
+        sessionId,
+      );
+      for (const runRow of runRows) {
+        if (!terminalRunStatuses.has(runRow.status)) {
+          throw new ApiError(40901, '会话仍有未结束的隔离复验工作树，请等待完成后再删除');
+        }
+        const safeBranch = runRow.worktreeBranch && runRow.worktreeBranch.trim() ? runRow.worktreeBranch.trim() : null;
+        const check = await this.worktrees.inspectWorktreeOwnership(repo, runRow.worktreePath, safeBranch, {
+          expectedRepoId: runRow.worktreeRepoId ?? null,
+          expectedWorktreeId: runRow.worktreeInstanceId ?? null,
+          strictDirectoryOwnership: true,
+          expectedDetached: !safeBranch,
+          requireRepoWhenAbsent: Boolean(rootPath),
+        });
+        if (!check.ok) {
+          throw new ApiError(40901, `会话存在归属异常或受保护的复验工作树，已保留目录与恢复记录，请人工核对后再删除：${check.reason}`);
+        }
+      }
+
+      const tasks = this.store.agentTasks(sessionId);
+      for (const task of tasks) {
+        if (!task.worktreePath || !task.worktreeBranch) continue;
+        const check = await this.worktrees.inspectWorktreeOwnership(repo, task.worktreePath, task.worktreeBranch, {
+          expectedRepoId: task.worktreeRepoId ?? null,
+          expectedWorktreeId: task.worktreeInstanceId ?? null,
+          expectedDetached: false,
+          requireRepoWhenAbsent: false,
+        });
+        if (!check.ok && (check.status === 'blocked' || Boolean(task.worktreeRepoId))) {
+          throw new ApiError(40901, `会话存在归属异常或受保护的 Worker 工作树，已保留目录与记录，请人工核对后再删除：${check.reason}`);
+        }
+      }
+    }
+  }
+
   async cleanupSession(sessionId: string) {
-    this.assertSessionCleanupReady(sessionId);
+    // Q01：单独调用 cleanupSession 时同样先完成全量只读预检，杜绝先删 Worker 后拒绝复验树。
+    await this.assertSessionsCleanupAllowed([sessionId]);
     await this.abortSessionTasks(sessionId);
-    this.assertSessionCleanupReady(sessionId);
+    await this.assertSessionsCleanupAllowed([sessionId]);
     const tasks = this.store.agentTasks(sessionId);
-    const repo = detectGitRepo(this.scope(sessionId));
+    const rootPath = this.scope(sessionId);
+    const repo = detectGitRepo(rootPath);
     await Promise.allSettled(tasks.map(task => this.discarding.get(task.id)));
     const trees = tasks.flatMap(({ worktreePath, worktreeBranch, worktreeRepoId, worktreeInstanceId }) =>
       worktreePath && worktreeBranch
@@ -1772,7 +1842,7 @@ export class OrchestratorEngine {
         : []);
     await this.worktrees.cleanupSession(sessionId, trees, repo);
 
-    // P02：会话删除同样必须严格核查挂在该会话上的复验/项目任务隔离工作树，严禁绕过归属保护误删或吞掉恢复路径。
+    // P02/Q01：仅当底层明确返回 'cleaned' 或 'already_absent' 时才清空复验记录路径，绝不将 'unverifiable' 误判为已清理。
     const runRows = this.store.all<{
       id: string;
       status: string;
@@ -1793,16 +1863,22 @@ export class OrchestratorEngine {
         throw new ApiError(40901, '会话仍有未结束的隔离复验工作树，请等待完成后再删除');
       }
       const safeBranch = runRow.worktreeBranch && runRow.worktreeBranch.trim() ? runRow.worktreeBranch.trim() : null;
+      let status: 'cleaned' | 'already_absent' | 'unverifiable' | 'blocked';
       try {
-        await this.worktrees.removeWorktree(repo, runRow.worktreePath, safeBranch, {
+        status = await this.worktrees.removeWorktree(repo, runRow.worktreePath, safeBranch, {
           expectedRepoId: runRow.worktreeRepoId ?? null,
           expectedWorktreeId: runRow.worktreeInstanceId ?? null,
           strictDirectoryOwnership: true,
           expectedDetached: !safeBranch,
+          requireRepoWhenAbsent: Boolean(rootPath),
+          throwOnUnverifiable: true,
         });
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
         throw new ApiError(40901, `会话存在归属异常或受保护的复验工作树，已保留目录与恢复记录，请人工核对后再删除：${reason}`);
+      }
+      if (status !== 'cleaned' && status !== 'already_absent') {
+        throw new ApiError(40901, '无法确认复验工作树原仓库登记已清理，已保留目录与恢复记录');
       }
       this.store.run(
         'UPDATE execution_runs SET worktree_id=NULL, worktree_path=NULL, worktree_repo_id=NULL, worktree_instance_id=NULL, updated_at=? WHERE id=?',

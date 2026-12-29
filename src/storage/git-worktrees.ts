@@ -232,6 +232,18 @@ export async function pruneSingleWorktreeAdminEntry(
   return removed;
 }
 
+/** Q01：明确区分工作树清理结果，防止将「无法核实/身份不符跳过」误判为已清理并清空恢复记录。 */
+export type WorktreeCleanupStatus = 'cleaned' | 'already_absent' | 'unverifiable' | 'blocked';
+
+export interface WorktreeOwnershipOptions {
+  expectedRepoId?: string | null;
+  expectedWorktreeId?: string | null;
+  strictDirectoryOwnership?: boolean;
+  expectedDetached?: boolean;
+  requireRepoWhenAbsent?: boolean;
+  throwOnUnverifiable?: boolean;
+}
+
 export class GitWorktrees {
   private readonly pool: string;
   private readonly home: string;
@@ -247,28 +259,13 @@ export class GitWorktrees {
     await git(repoRoot, ['update-ref', '--stdin'], { input: Buffer.from(tx, 'utf8') });
   }
 
-  /** P07a：仅在本次创建分支/基线后 worktree add 或写标记失败时，条件回滚本次新建且未改指的引用。 */
-  private async rollbackCreatedRefsIfUnchanged(
+  /** Q02：仅回滚本次引用事务创建且未被改指/未检出的分支与基线锚点，绝不触碰任何磁盘目录。 */
+  private async rollbackCreatedRefsOnly(
     repoRoot: string,
-    commonDir: string | null,
-    worktreePath: string,
     branch: string,
     baseRef: string,
     expectedCommit: string,
   ): Promise<void> {
-    // 若 worktree add 已部分建立目录且确实没有外部标记冲突，仅清除刚刚创建的本目录与单一管理项。
-    if (existsSync(worktreePath)) {
-      const link = resolveWorktreeAdminLink(worktreePath);
-      if (link && commonDir && normalizeComparableWorktreePath(link.commonDir) === normalizeComparableWorktreePath(commonDir)) {
-        await git(repoRoot, ['worktree', 'remove', '--force', '--force', '--', worktreePath], { allowFailure: true });
-      }
-      if (existsSync(worktreePath) && (!link || (commonDir && normalizeComparableWorktreePath(link.commonDir) === normalizeComparableWorktreePath(commonDir)))) {
-        await rm(worktreePath, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => {});
-      }
-    }
-    if (commonDir && existsSync(commonDir)) {
-      await pruneSingleWorktreeAdminEntry(commonDir, worktreePath).catch(() => false);
-    }
     let checkedOutElsewhere = false;
     try {
       const wtList = (await git(repoRoot, ['worktree', 'list', '--porcelain'])).toString('utf8');
@@ -283,6 +280,37 @@ export class GitWorktrees {
     const afterBranch = text(await git(repoRoot, ['rev-parse', '--verify', `refs/heads/${branch}`], { allowFailure: true }));
     if (!afterBranch) {
       await git(repoRoot, ['update-ref', '-d', baseRef, expectedCommit], { allowFailure: true });
+    }
+  }
+
+  /** Q02：仅在 git worktree add 成功返回后（后续写标记失败时）正面核验确系本次新建树再清理目录与单条管理项。 */
+  private async rollbackJustAddedWorktree(
+    repoRoot: string,
+    commonDir: string | null,
+    worktreePath: string,
+    expectedBranch: string | null,
+    expectedCommit: string,
+  ): Promise<void> {
+    if (!commonDir || !existsSync(worktreePath)) return;
+    const link = resolveWorktreeAdminLink(worktreePath);
+    if (!link || normalizeComparableWorktreePath(link.commonDir) !== normalizeComparableWorktreePath(commonDir)) {
+      return;
+    }
+    // 若已写入其他身份标记，说明目录已被其他操作接管，严禁误删。
+    if (link.marker) return;
+    const symRef = text(await git(worktreePath, ['symbolic-ref', '-q', 'HEAD'], { allowFailure: true }));
+    const headOid = text(await git(worktreePath, ['rev-parse', '--verify', 'HEAD'], { allowFailure: true }));
+    if (expectedBranch) {
+      if (symRef !== `refs/heads/${expectedBranch}` || headOid !== expectedCommit) return;
+    } else if (symRef || headOid !== expectedCommit) {
+      return;
+    }
+    await git(repoRoot, ['worktree', 'remove', '--force', '--force', '--', worktreePath], { allowFailure: true });
+    if (existsSync(worktreePath)) {
+      await rm(worktreePath, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => {});
+    }
+    if (existsSync(commonDir)) {
+      await pruneSingleWorktreeAdminEntry(commonDir, worktreePath).catch(() => false);
     }
   }
 
@@ -305,11 +333,13 @@ export class GitWorktrees {
     const worktreeRepoId = commonDir ? ensureRepoIdentity(commonDir) : null;
     const worktreeInstanceId = randomUUID();
     let refsCommitted = false;
+    let worktreeAdded = false;
     try {
       // P07a：单事务原子创建分支与基线锚点；既有同名分支或任意引用锁冲突直接失败且零残留。
       await this.createBranchAndBaseAtomic(repoRoot, worktreeBranch, baseRef, commit);
       refsCommitted = true;
       await git(repoRoot, ['worktree', 'add', '--', worktreePath, worktreeBranch]);
+      worktreeAdded = true;
       const link = resolveWorktreeAdminLink(worktreePath);
       if (!link) throw new ApiError(50001, '无法解析新建工作树的 Git 管理目录');
       writeWorktreeIdentity(link.adminDir, {
@@ -322,8 +352,13 @@ export class GitWorktrees {
       });
       return { worktreePath, worktreeBranch, baseTree, worktreeRepoId, worktreeInstanceId };
     } catch (error) {
+      // Q02：仅当 git worktree add 本身已成功返回时，才允许正面核验并清理刚建目录；
+      // 并发期间出现的普通目录或同仓 detached 树绝不触碰。
+      if (worktreeAdded) {
+        await this.rollbackJustAddedWorktree(repoRoot, commonDir, worktreePath, worktreeBranch, commit);
+      }
       if (refsCommitted) {
-        await this.rollbackCreatedRefsIfUnchanged(repoRoot, commonDir, worktreePath, worktreeBranch, baseRef, commit);
+        await this.rollbackCreatedRefsOnly(repoRoot, worktreeBranch, baseRef, commit);
       }
       throw error;
     }
@@ -346,10 +381,10 @@ export class GitWorktrees {
     const commonDir = await resolveGitCommonDir(repoRoot);
     const worktreeRepoId = commonDir ? ensureRepoIdentity(commonDir) : null;
     const worktreeInstanceId = randomUUID();
-    let created = false;
+    let worktreeAdded = false;
     try {
       await git(repoRoot, ['worktree', 'add', '--detach', '--', worktreePath, targetSha]);
-      created = true;
+      worktreeAdded = true;
       const link = resolveWorktreeAdminLink(worktreePath);
       if (!link) throw new ApiError(50001, '无法解析新建审查工作树的 Git 管理目录');
       writeWorktreeIdentity(link.adminDir, {
@@ -362,13 +397,8 @@ export class GitWorktrees {
       });
       return { worktreePath, worktreeBranch: '', baseTree: targetSha, worktreeRepoId, worktreeInstanceId };
     } catch (error) {
-      if (created && existsSync(worktreePath)) {
-        const link = resolveWorktreeAdminLink(worktreePath);
-        if (link && commonDir && normalizeComparableWorktreePath(link.commonDir) === normalizeComparableWorktreePath(commonDir)) {
-          await git(repoRoot, ['worktree', 'remove', '--force', '--force', '--', worktreePath], { allowFailure: true });
-          await rm(worktreePath, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => {});
-          await pruneSingleWorktreeAdminEntry(commonDir, worktreePath).catch(() => false);
-        }
+      if (worktreeAdded) {
+        await this.rollbackJustAddedWorktree(repoRoot, commonDir, worktreePath, null, targetSha);
       }
       throw error;
     }
@@ -614,21 +644,32 @@ export class GitWorktrees {
     return pruneSingleWorktreeAdminEntry(commonDir, path);
   }
 
-  async removeWorktree(
+  /** Q01：只读核验目标工作树的完整单树归属与可清理状态（不执行任何删除动作）。 */
+  async inspectWorktreeOwnership(
     repoRoot: string | null,
     worktreePath: string,
     branch?: string | null,
-    options?: {
-      expectedRepoId?: string | null;
-      expectedWorktreeId?: string | null;
-      strictDirectoryOwnership?: boolean;
-      expectedDetached?: boolean;
-    },
-  ) {
+    options?: WorktreeOwnershipOptions,
+  ): Promise<
+    | {
+        ok: true;
+        pathExists: boolean;
+        common: string | null;
+        commonDir: string | null;
+        repo: string | null;
+        normalizedBranch: string | null;
+      }
+    | {
+        ok: false;
+        status: 'blocked' | 'unverifiable';
+        reason: string;
+      }
+  > {
     const path = this.pathInPool(worktreePath);
-    const expectedBranch = 'creaone/wt/' + basename(path).slice(0, 8);
     const normalizedBranch = typeof branch === 'string' && branch.trim() ? branch.trim() : null;
-    if (normalizedBranch && !/^creaone\/wt\/[a-z0-9_-]{1,8}$/iu.test(normalizedBranch)) throw denied();
+    if (normalizedBranch && !/^creaone\/wt\/[a-z0-9_-]{1,8}$/iu.test(normalizedBranch)) {
+      return { ok: false, status: 'blocked', reason: '工作树分支标识不合法，已保留目录' };
+    }
     const repo = repoRoot && detectGitRepo(repoRoot) === repoRoot && repoRoot !== path ? repoRoot : null;
     const pathExists = existsSync(path);
     const link = pathExists ? resolveWorktreeAdminLink(path) : null;
@@ -636,64 +677,108 @@ export class GitWorktrees {
     const repoCommon = repo ? await resolveGitCommonDir(repo) : null;
     const commonDir: string | null = common ?? repoCommon;
 
-    // P01/P02：只要目录仍存在于磁盘，无论调用方是否传 options，都必须先验证完整单树归属证据；
-    // 严禁仅凭仓库 ID 相同或目录名匹配就强删同仓库手动分支、替换 detached 树或异仓库克隆。
     if (pathExists) {
       if (!link || !common || !existsSync(common)) {
-        throw new ApiError(40901, '临时工作树目录指针失效或已被其他目录替换，已保留目录待人工核对');
+        return { ok: false, status: 'blocked', reason: '临时工作树目录指针失效或已被其他目录替换，已保留目录待人工核对' };
       }
       const marker = link.marker;
       if (!marker) {
-        throw new ApiError(40901, '临时工作树目录缺少 CreaOne 工作树归属标记，已保留目录待人工核对');
+        return { ok: false, status: 'blocked', reason: '临时工作树目录缺少 CreaOne 工作树归属标记，已保留目录待人工核对' };
       }
       if (normalizeComparableWorktreePath(marker.worktreePath) !== normalizeComparableWorktreePath(path)) {
-        throw new ApiError(40901, '临时工作树归属标记路径与目标目录不一致，已保留目录待人工核对');
+        return { ok: false, status: 'blocked', reason: '临时工作树归属标记路径与目标目录不一致，已保留目录待人工核对' };
       }
       const actualRepoId = readRepoIdentity(common);
       if (marker.repoId && actualRepoId !== marker.repoId) {
-        throw new ApiError(40901, '临时工作树所属仓库与建树时的原仓库身份不一致，已保留目录');
+        return { ok: false, status: 'blocked', reason: '临时工作树所属仓库与建树时的原仓库身份不一致，已保留目录' };
       }
       if (options?.expectedRepoId) {
         if (actualRepoId !== options.expectedRepoId || marker.repoId !== options.expectedRepoId) {
-          throw new ApiError(40901, '临时工作树目录所属仓库与建树时的原仓库身份不一致，已保留目录');
+          return { ok: false, status: 'blocked', reason: '临时工作树目录所属仓库与建树时的原仓库身份不一致，已保留目录' };
         }
       } else if (options?.strictDirectoryOwnership) {
         if (!repoCommon || normalizeComparableWorktreePath(common) !== normalizeComparableWorktreePath(repoCommon)) {
-          throw new ApiError(40901, '临时工作树目录所属仓库与当前仓库不一致，已保留目录');
+          return { ok: false, status: 'blocked', reason: '临时工作树目录所属仓库与当前仓库不一致，已保留目录' };
         }
       }
       if (options?.expectedWorktreeId && marker.instanceId !== options.expectedWorktreeId) {
-        throw new ApiError(40901, '临时工作树实例身份与运行记录不一致，已保留目录待人工核对');
+        return { ok: false, status: 'blocked', reason: '临时工作树实例身份与运行记录不一致，已保留目录待人工核对' };
       }
       const wantDetached = options?.expectedDetached === true || !normalizedBranch;
       if (wantDetached) {
         if (!marker.detached || marker.branch !== null) {
-          throw new ApiError(40901, '目标工作树并非预期的分离头指针复验树，已保留目录待人工核对');
+          return { ok: false, status: 'blocked', reason: '目标工作树并非预期的分离头指针复验树，已保留目录待人工核对' };
         }
         const symRef = text(await git(path, ['symbolic-ref', '-q', 'HEAD'], { allowFailure: true }));
         if (symRef) {
-          throw new ApiError(40901, `目标工作树当前检出分支 ${symRef}（非分离头指针），已保留目录待人工核对`);
+          return { ok: false, status: 'blocked', reason: `目标工作树当前检出分支 ${symRef}（非分离头指针），已保留目录待人工核对` };
         }
       } else {
         if (marker.detached || marker.branch !== normalizedBranch) {
-          throw new ApiError(40901, '目标工作树分支归属与运行记录不一致，已保留目录待人工核对');
+          return { ok: false, status: 'blocked', reason: '目标工作树分支归属与运行记录不一致，已保留目录待人工核对' };
         }
         const symRef = text(await git(path, ['symbolic-ref', '-q', 'HEAD'], { allowFailure: true }));
         if (symRef !== `refs/heads/${normalizedBranch}`) {
-          throw new ApiError(40901, `目标工作树当前 HEAD（${symRef || 'detached'}）与预期分支不符，已保留目录待人工核对`);
+          return { ok: false, status: 'blocked', reason: `目标工作树当前 HEAD（${symRef || 'detached'}）与预期分支不符，已保留目录待人工核对` };
         }
       }
+      return { ok: true, pathExists: true, common, commonDir, repo, normalizedBranch };
     }
-    // N03/N06：目录已消失且提供了 expectedRepoId 时，必须先确认当前仓库就是建树时的原仓库；
-    // 身份不匹配（如相同提交历史的克隆或被替换仓库）绝不触碰该仓库的任何分支、ref 或登记。
-    if (!pathExists && options?.expectedRepoId) {
-      if (!commonDir || readRepoIdentity(commonDir) !== options.expectedRepoId) {
-        console.warn('[GitWorktrees] 跳过清理：当前仓库与建树时的原仓库身份不一致', {
-          worktreePath: path,
-          expectedRepoId: options.expectedRepoId,
-        });
-        return;
+
+    if (repo) {
+      if (options?.expectedRepoId) {
+        if (!commonDir || readRepoIdentity(commonDir) !== options.expectedRepoId) {
+          return { ok: false, status: 'unverifiable', reason: '当前仓库与建树时的原仓库身份不一致，保留路径待原仓库恢复' };
+        }
+      } else if (options?.strictDirectoryOwnership) {
+        try {
+          const target = normalizeComparableWorktreePath(path);
+          const out = (await git(repo, ['worktree', 'list', '--porcelain'])).toString('utf8');
+          const registered = out.split(/\r?\n/u).some(line => (
+            line.startsWith('worktree ')
+            && normalizeComparableWorktreePath(line.slice('worktree '.length).trim()) === target
+          ));
+          if (!registered) {
+            return { ok: false, status: 'unverifiable', reason: '缺少原仓库身份标记且当前仓库未登记该工作树，保留路径待原仓库恢复' };
+          }
+        } catch {
+          return { ok: false, status: 'unverifiable', reason: '读取 Git 工作树列表失败且缺少原仓库身份标记，保留路径待核验' };
+        }
       }
+      return { ok: true, pathExists: false, common: null, commonDir, repo, normalizedBranch };
+    }
+
+    if (options?.requireRepoWhenAbsent) {
+      return { ok: false, status: 'unverifiable', reason: '原 Git 仓库不可用，无法核验工作树登记是否已清理' };
+    }
+    return { ok: true, pathExists: false, common: null, commonDir: null, repo: null, normalizedBranch };
+  }
+
+  async removeWorktree(
+    repoRoot: string | null,
+    worktreePath: string,
+    branch?: string | null,
+    options?: WorktreeOwnershipOptions,
+  ): Promise<WorktreeCleanupStatus> {
+    const path = this.pathInPool(worktreePath);
+    const expectedBranch = 'creaone/wt/' + basename(path).slice(0, 8);
+    // Q01：删除动作前再次做完整只读归属核验，防止预检与删除之间发生替换。
+    const check = await this.inspectWorktreeOwnership(repoRoot, path, branch, options);
+    if (!check.ok) {
+      if (check.status === 'blocked' || options?.throwOnUnverifiable) {
+        throw new ApiError(40901, check.reason);
+      }
+      console.warn('[GitWorktrees] 跳过清理：无法核验原仓库归属', {
+        worktreePath: path,
+        expectedRepoId: options?.expectedRepoId ?? null,
+        reason: check.reason,
+      });
+      return 'unverifiable';
+    }
+    const { pathExists, common, commonDir, repo, normalizedBranch } = check;
+    if (!pathExists && !repo) {
+      try { rmdirSync(dirname(path)); } catch { /* 同会话可能还有其他工作树。 */ }
+      return 'already_absent';
     }
     const cwd = common ?? repo;
     const gitDir = common ? ['--git-dir', common] : [];
@@ -796,9 +881,10 @@ export class GitWorktrees {
       if (refErrors.length > 0) {
         throw new ApiError(40901, `工作树专属引用因引用锁冲突暂无法删除，已保留重试记录：${refErrors.join('; ')}`);
       }
-      return;
+      return pathExists ? 'cleaned' : 'already_absent';
     }
     try { rmdirSync(dirname(path)); } catch { /* 同会话可能还有其他工作树。 */ }
+    return pathExists ? 'cleaned' : 'already_absent';
   }
 
   async removeTaskRemainder(repoRoot: string | null, sessionId: string, taskId: string) {
