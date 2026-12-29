@@ -27,7 +27,7 @@ import {
 import type { CheckpointRecord, Store, StoredHandoffSelection } from '../../storage/db.ts';
 import type { CommitTurnEventItem, CommitTurnExternalSync } from '../../storage/database-write-worker.ts';
 import type { DatabaseWriter } from '../../storage/database-writer.ts';
-import { detectGitRepo, gitStatus } from '../../storage/git-checkpoints.ts';
+import { detectGitRepo, ensureRepoIdentity, gitStatus, resolveGitCommonDir } from '../../storage/git-checkpoints.ts';
 import type { GitCheckpoints } from '../../storage/git-checkpoints.ts';
 import type { Snapshots } from '../../storage/snapshots.ts';
 import { payloadDigest } from '../../storage/turn-input-operations.ts';
@@ -245,7 +245,7 @@ export class SessionRouter {
     this.publish = options.publish;
     this.gate = options.gate;
     this.orchestrator = options.orchestrator;
-    this.orchestrator?.setCheckpointCleaner((sessionId, repoRoot) => this.checkpoints.cleanupSessionRepo(sessionId, repoRoot));
+    this.orchestrator?.setCheckpointCleaner((sessionId, repoRoot, opts) => this.checkpoints.cleanupSessionRepo(sessionId, repoRoot, opts));
     this.orchestratorMcp = options.orchestratorMcp;
     this.fastshGuidance = options.fastshGuidance;
     this.desktopGuidance = options.desktopGuidance;
@@ -3070,29 +3070,43 @@ export class SessionRouter {
         await Promise.all(sessions.map(session => orchestrator.waitForSessionDiscards(session.id)));
         await orchestrator.assertSessionsCleanupAllowed(sessions.map(session => session.id));
       }
+      // S01：在进入数据库事务前异步收集并固化每个待删检查点仓库的私有身份标记（creaone-repo-id），
+      // 供重启续做时区分「仓库暂离线」与「原路径被替换仓库占用」。
+      const sessionCheckpointTargets = new Map<string, Array<{ repoRoot: string; expectedRepoId: string | null }>>();
+      for (const session of sessions) {
+        const records = this.store.checkpointRecords(session.id);
+        const roots = new Set(records.map(record => record.repoRoot));
+        const workspaceRoot = session.workspaceKind === 'coding' ? this.store.workspace(session.workspaceId).rootPath : null;
+        const workspaceRepo = workspaceRoot && detectGitRepo(workspaceRoot);
+        if (workspaceRepo) roots.add(workspaceRepo);
+        const targets: Array<{ repoRoot: string; expectedRepoId: string | null }> = [];
+        for (const repoRoot of roots) {
+          const commonDir = await resolveGitCommonDir(repoRoot);
+          const expectedRepoId = commonDir ? ensureRepoIdentity(commonDir) : null;
+          targets.push({ repoRoot, expectedRepoId });
+        }
+        sessionCheckpointTargets.set(session.id, targets);
+      }
+
       // R01：Commit-First 原子删除——在单一数据库事务内登记工作树与检查点清理队列并执行 remove()；
       // 事务提交前绝不删除任何磁盘文件或引用，若 remove() 抛错则整事务回滚，所有成果 100% 保留。
       const enqueuedIds: string[] = [];
-      const fallbackCheckpoints: Array<{ id: string; sessionId: string; repoRoot: string }> = [];
+      const fallbackCheckpoints: Array<{ id: string; sessionId: string; repoRoot: string; expectedRepoId: string | null }> = [];
       this.store.transaction(() => {
         for (const session of sessions) {
           if (orchestrator) {
             enqueuedIds.push(...orchestrator.enqueueSessionCleanupRecords(session.id));
           }
-          const records = this.store.checkpointRecords(session.id);
-          const roots = new Set(records.map(record => record.repoRoot));
-          const workspaceRoot = session.workspaceKind === 'coding' ? this.store.workspace(session.workspaceId).rootPath : null;
-          const workspaceRepo = workspaceRoot && detectGitRepo(workspaceRoot);
-          if (workspaceRepo) roots.add(workspaceRepo);
-          for (const repoRoot of roots) {
+          for (const { repoRoot, expectedRepoId } of sessionCheckpointTargets.get(session.id) ?? []) {
             const cid = this.store.enqueuePendingWorktreeCleanup({
               sessionId: session.id,
               kind: 'checkpoints',
               repoRoot,
+              expectedRepoId,
             });
             enqueuedIds.push(cid);
             if (!orchestrator) {
-              fallbackCheckpoints.push({ id: cid, sessionId: session.id, repoRoot });
+              fallbackCheckpoints.push({ id: cid, sessionId: session.id, repoRoot, expectedRepoId });
             }
           }
         }
@@ -3111,12 +3125,17 @@ export class SessionRouter {
       if (orchestrator) {
         await orchestrator.drainPendingWorktreeCleanups({
           ids: enqueuedIds,
-          cleanupCheckpointRepo: (sessionId, repoRoot) => this.checkpoints.cleanupSessionRepo(sessionId, repoRoot),
+          cleanupCheckpointRepo: (sessionId, repoRoot, opts) => this.checkpoints.cleanupSessionRepo(sessionId, repoRoot, opts),
         });
       } else {
         for (const item of fallbackCheckpoints) {
           try {
-            await this.checkpoints.cleanupSessionRepo(item.sessionId, item.repoRoot);
+            const result = await this.checkpoints.cleanupSessionRepo(item.sessionId, item.repoRoot, {
+              expectedRepoId: item.expectedRepoId,
+            });
+            if (result === 'unverifiable') {
+              throw new ApiError(40901, '检查点原仓库暂离线或身份不匹配，已保留清理记录待原仓库恢复后续做');
+            }
             this.store.deletePendingWorktreeCleanup(item.id);
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);

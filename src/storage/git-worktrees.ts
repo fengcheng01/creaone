@@ -6,7 +6,10 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { fileInfo, hostPathProtection, within, workspacePath } from '../platform/paths.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { MergeFileState } from '../shared/contract.ts';
-import { captureTree, changedFiles, detectGitRepo, entries, git } from './git-checkpoints.ts';
+import {
+  captureTree, changedFiles, detectGitRepo, ensureRepoIdentity, entries, git, readRepoIdentity, resolveGitCommonDir,
+} from './git-checkpoints.ts';
+export { ensureRepoIdentity, readRepoIdentity, resolveGitCommonDir };
 import { readFileState, replaceFile } from './snapshots.ts';
 
 const conflict = () => new ApiError(40901, '主工作区存在冲突文件，是否确认强制覆盖合并？');
@@ -82,7 +85,6 @@ export function normalizeComparableWorktreePath(targetPath: string): string {
   return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
 }
 
-const REPO_IDENTITY_FILE = 'creaone-repo-id';
 const WORKTREE_IDENTITY_FILE = 'creaone-worktree-id';
 
 /** P01/P02：单棵工作树私有身份标记（保存在 .git/worktrees/<name>/ 内，不污染工作区文件与 refs/creaone/worktrees/）。 */
@@ -93,42 +95,6 @@ export interface WorktreeIdentityMarker {
   worktreePath: string;
   branch: string | null;
   detached: boolean;
-}
-
-/** 通过 git rev-parse --git-common-dir 解析仓库的绝对 common dir（无 allowFailure，失败返回 null）。 */
-export async function resolveGitCommonDir(repoRoot: string): Promise<string | null> {
-  try {
-    const raw = (await git(repoRoot, ['rev-parse', '--git-common-dir'])).toString('utf8').trim();
-    return raw ? resolve(repoRoot, raw) : null;
-  } catch {
-    return null;
-  }
-}
-
-/** 只读读取原仓库私有身份标记（位于 .git/ 下，绝不会被 git clone 复制）。 */
-export function readRepoIdentity(commonDir: string): string | null {
-  try {
-    const file = join(commonDir, REPO_IDENTITY_FILE);
-    if (!existsSync(file)) return null;
-    const value = readFileSync(file, 'utf8').trim();
-    return value || null;
-  } catch {
-    return null;
-  }
-}
-
-/** 确保原仓库存在唯一的私有身份标记（wx 原子创建，防止并发覆盖）。 */
-export function ensureRepoIdentity(commonDir: string): string | null {
-  const existing = readRepoIdentity(commonDir);
-  if (existing) return existing;
-  try {
-    const file = join(commonDir, REPO_IDENTITY_FILE);
-    const created = randomUUID();
-    writeFileSync(file, `${created}\n`, { encoding: 'utf8', flag: 'wx' });
-    return created;
-  } catch {
-    return readRepoIdentity(commonDir);
-  }
 }
 
 /** P01/P02：读取单棵工作树专属 Git 管理目录内的身份标记。 */

@@ -859,7 +859,7 @@ export async function startRuntime({
   const orchestratorMcp = new OrchestratorMcpServer(
     orchestrator, context => agent.isMasterActive(context), sessionHostTools);
   const diagnostics = new RuntimeDiagnosticsStore({ dataDir: home });
-  orchestrator.setCheckpointCleaner((sessionId, repoRoot) => checkpoints.cleanupSessionRepo(sessionId, repoRoot));
+  orchestrator.setCheckpointCleaner((sessionId, repoRoot, opts) => checkpoints.cleanupSessionRepo(sessionId, repoRoot, opts));
   const agent: SessionRouter = new SessionRouter({
     store, writer, native, registry, checkpoints, snapshots, gate, publish: publishTurn, orchestrator, orchestratorMcp, attachments, titles,
     diagnostics, budgetLedger: taskBudgetLedger, prefixDiagnostics: promptCacheDiagnostics, contextDelivery,

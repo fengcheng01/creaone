@@ -12389,3 +12389,121 @@ test('Q03 补充：改名 A 重启对账、主表与独立证据表双写失败�
     assert.equal(bStarts, 1, '次日 B 必须正常执行一次');
   }
 });
+
+test('S01：检查点恢复清理区分仓库离线、替换仓库保护与原仓库回归续做', async t => {
+  const { execFileSync } = await import('node:child_process');
+  const { existsSync, renameSync, writeFileSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { canonicalDirectory } = await import('../src/platform/paths.ts');
+  const { DatabaseWriter } = await import('../src/storage/database-writer.ts');
+  const { detectGitRepo, ensureRepoIdentity, GitCheckpoints } = await import('../src/storage/git-checkpoints.ts');
+  const { Snapshots } = await import('../src/storage/snapshots.ts');
+  const { PermissionGate } = await import('../src/runtime/permission-gate.ts');
+  const { HarnessRegistry } = await import('../src/runtime/harnesses/registry.ts');
+  const { NativeAdapter } = await import('../src/runtime/harnesses/native-adapter.ts');
+  const { OrchestratorEngine } = await import('../src/runtime/orchestrator.ts');
+  const { SessionRouter } = await import('../src/runtime/harnesses/session-router.ts');
+
+  const home = canonicalDirectory(makeTempDir());
+  const parent = canonicalDirectory(makeTempDir());
+  const repoDir = join(parent, 'repo');
+  const backupDir = join(parent, 'repo-offline');
+  execFileSync('git', ['init', '-b', 'main', repoDir]);
+  execFileSync('git', ['-C', repoDir, 'config', 'user.email', 'test@example.com']);
+  execFileSync('git', ['-C', repoDir, 'config', 'user.name', 'Test']);
+  writeFileSync(join(repoDir, 'a.txt'), 'init\n', 'utf8');
+  execFileSync('git', ['-C', repoDir, 'add', '.']);
+  execFileSync('git', ['-C', repoDir, 'commit', '-m', 'init']);
+  const initSha = execFileSync('git', ['-C', repoDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const origRepoId = ensureRepoIdentity(join(repoDir, '.git'));
+  assert.ok(origRepoId);
+
+  const store = new Store(home);
+  const writer = new DatabaseWriter(home);
+  const ws = store.createWorkspace({ name: 'S01Repo', kind: 'coding', rootPath: repoDir });
+  const sess = store.createSession({ workspaceId: ws.id, title: 'S01-session', harnessId: 'creaone-native', permissionMode: 'standard' });
+
+  const fakeNativeLoop = { isActive: () => false, run: () => {}, close: async () => {}, forget: () => {} };
+  const nativeAdapter = new NativeAdapter(fakeNativeLoop, store, {
+    select: () => ({ id: 'm1', provider: { id: 'p1', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1:1', models: ['m1'] } }),
+  });
+  const registry = new HarnessRegistry([nativeAdapter], () => ({}));
+  const snapshots = new Snapshots(store, home);
+  const checkpoints = new GitCheckpoints(store, home);
+  const gate = new PermissionGate(store, () => {});
+  const orchestrator = new OrchestratorEngine({
+    store, registry, checkpoints, snapshots, gate, home, publish: () => {},
+    sessionActive: () => false,
+    acquireWorkspaceLock: async () => () => {},
+  });
+  const router = new SessionRouter({
+    store, writer, native: nativeAdapter, registry, checkpoints, snapshots, gate, orchestrator, publish: () => {},
+  });
+  t.after(async () => {
+    await router.close();
+    await writer.close();
+    try { store.close(); } catch { /* 已关闭 */ }
+    removeTempDir(home);
+    removeTempDir(parent);
+  });
+
+  // 1) 真实生成 before/after 检查点引用。
+  const repo = detectGitRepo(repoDir);
+  assert.ok(repo);
+  const before = await checkpoints.captureBefore(sess.id, 'savedturn', 'creaone-native', repo);
+  writeFileSync(join(repoDir, 'a.txt'), 'after\n', 'utf8');
+  await checkpoints.captureAfter(before, repo);
+  const listCheckpointRefs = (dir) => execFileSync(
+    'git', ['-C', dir, 'for-each-ref', '--format=%(refname)', `refs/creaone/checkpoints/${sess.id}/`],
+    { encoding: 'utf8' },
+  ).trim().split('\n').filter(Boolean);
+  const beforeRefs = listCheckpointRefs(repoDir);
+  assert.equal(beforeRefs.length, 2, '应生成 before/after 两条检查点引用');
+
+  // 2) 通过 SessionRouter.forget 提交删除，但模拟首次物理清理前进程中断。
+  const origDrain = orchestrator.drainPendingWorktreeCleanups.bind(orchestrator);
+  orchestrator.drainPendingWorktreeCleanups = async () => ({ completed: 0, failed: 0 });
+  await router.forget([sess.id], () => store.deleteSession(sess.id));
+  orchestrator.drainPendingWorktreeCleanups = origDrain;
+  assert.equal(store.get('SELECT id FROM sessions WHERE id=?', sess.id), undefined);
+  const queued = store.listPendingWorktreeCleanups().filter(item => item.kind === 'checkpoints');
+  assert.equal(queued.length, 1);
+  assert.equal(queued[0].expectedRepoId, origRepoId, '入队时必须固化原仓库私有身份标记');
+
+  // 3) 仓库离线场景：移走原仓库后连续恢复两次，清理记录必须保留且尝试次数递增。
+  renameSync(repoDir, backupDir);
+  const buildRestarted = () => {
+    const restarted = new OrchestratorEngine({
+      store, registry, checkpoints, snapshots, gate, home, publish: () => {},
+      sessionActive: () => false,
+      acquireWorkspaceLock: async () => () => {},
+    });
+    restarted.setCheckpointCleaner((sid, rp, opts) => checkpoints.cleanupSessionRepo(sid, rp, opts));
+    return restarted;
+  };
+  await buildRestarted().recoverInterruptedTasks();
+  await buildRestarted().recoverInterruptedTasks();
+  const afterOffline = store.listPendingWorktreeCleanups().filter(item => item.kind === 'checkpoints');
+  assert.equal(afterOffline.length, 1, '仓库离线时严禁误删 checkpoints 清理记录');
+  assert.equal(afterOffline[0].attempts, 2, '连续两次恢复均应保留并累加尝试次数');
+  assert.ok(afterOffline[0].lastError);
+
+  // 4) 替换仓库保护：在原路径放置带不同 creaone-repo-id 且含同名检查点探针引用的克隆/独立仓库。
+  execFileSync('git', ['clone', backupDir, repoDir]);
+  const replacedRepoId = ensureRepoIdentity(join(repoDir, '.git'));
+  assert.notEqual(replacedRepoId, origRepoId);
+  const probeRef = `refs/creaone/checkpoints/${sess.id}/savedturn/before`;
+  execFileSync('git', ['-C', repoDir, 'update-ref', probeRef, initSha]);
+  await buildRestarted().recoverInterruptedTasks();
+  assert.deepEqual(listCheckpointRefs(repoDir), [probeRef], '原路径被替换仓库占用时严禁改动替换仓库检查点引用');
+  const afterReplaced = store.listPendingWorktreeCleanups().filter(item => item.kind === 'checkpoints');
+  assert.equal(afterReplaced.length, 1, '身份不匹配时必须继续保留清理记录');
+
+  // 5) 原仓库回归：移回原仓库并执行恢复，原仓库检查点引用彻底清理完毕且队列归零。
+  removeTempDir(repoDir);
+  renameSync(backupDir, repoDir);
+  assert.equal(existsSync(repoDir), true);
+  await buildRestarted().recoverInterruptedTasks();
+  assert.deepEqual(listCheckpointRefs(repoDir), [], '原仓库回归后检查点引用必须清理干净');
+  assert.equal(store.listPendingWorktreeCleanups().length, 0, '全部恢复完成后清理队列必须清空');
+});

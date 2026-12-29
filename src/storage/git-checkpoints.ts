@@ -1,6 +1,6 @@
 import { execFile, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileInfo, hostPathProtection, isPortablePathSegment, within } from '../platform/paths.ts';
@@ -862,11 +862,63 @@ export class GitCheckpoints {
     }
   }
 
-  /** R01：按单仓库定向清理指定会话的检查点引用，供持久化清理队列与重启续做复用。 */
-  async cleanupSessionRepo(sessionId: string, repoRoot: string): Promise<void> {
-    if (detectGitRepo(repoRoot) !== repoRoot) return;
+  /** R01/S01：按单仓库定向清理指定会话的检查点引用；离线或身份不匹配时返回 'unverifiable' 以保留队列记录。 */
+  async cleanupSessionRepo(
+    sessionId: string,
+    repoRoot: string,
+    options?: { expectedRepoId?: string | null },
+  ): Promise<CheckpointCleanupStatus> {
+    if (detectGitRepo(repoRoot) !== repoRoot) return 'unverifiable';
+    if (options?.expectedRepoId) {
+      const commonDir = await resolveGitCommonDir(repoRoot);
+      if (!commonDir || readRepoIdentity(commonDir) !== options.expectedRepoId) {
+        return 'unverifiable';
+      }
+    }
     const refs = await gitText(repoRoot, ['for-each-ref', '--format=%(refname)', refPrefix(sessionId)]);
-    if (!refs) return;
+    if (!refs) return 'cleaned';
     await git(repoRoot, ['update-ref', '--stdin'], { input: Buffer.from(refs.split('\n').map(ref => 'delete ' + ref + '\n').join('')) });
+    return 'cleaned';
+  }
+}
+
+const REPO_IDENTITY_FILE = 'creaone-repo-id';
+
+/** S01：检查点清理结果（区分已清理/确认无引用 与 仓库离线或身份不符）。 */
+export type CheckpointCleanupStatus = 'cleaned' | 'unverifiable';
+
+/** 通过 git rev-parse --git-common-dir 解析仓库的绝对 common dir（无 allowFailure，失败返回 null）。 */
+export async function resolveGitCommonDir(repoRoot: string): Promise<string | null> {
+  try {
+    const raw = (await git(repoRoot, ['rev-parse', '--git-common-dir'])).toString('utf8').trim();
+    return raw ? resolve(repoRoot, raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 只读读取原仓库私有身份标记（位于 .git/ 下，绝不会被 git clone 复制）。 */
+export function readRepoIdentity(commonDir: string): string | null {
+  try {
+    const file = join(commonDir, REPO_IDENTITY_FILE);
+    if (!existsSync(file)) return null;
+    const value = readFileSync(file, 'utf8').trim();
+    return value || null;
+  } catch {
+    return null;
+  }
+}
+
+/** 确保原仓库存在唯一的私有身份标记（wx 原子创建，防止并发覆盖）。 */
+export function ensureRepoIdentity(commonDir: string): string | null {
+  const existing = readRepoIdentity(commonDir);
+  if (existing) return existing;
+  try {
+    const file = join(commonDir, REPO_IDENTITY_FILE);
+    const created = randomUUID();
+    writeFileSync(file, `${created}\n`, { encoding: 'utf8', flag: 'wx' });
+    return created;
+  } catch {
+    return readRepoIdentity(commonDir);
   }
 }

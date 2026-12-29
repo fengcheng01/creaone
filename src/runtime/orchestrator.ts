@@ -332,7 +332,11 @@ export class OrchestratorEngine {
     sessionId => this.schedule(sessionId));
   /** 同一轮次内用户明确拒绝过的操作指纹；等价的重试不再弹审批，直接拒绝。 */
   private readonly deniedOperations = new Map<string, Set<string>>();
-  private checkpointCleaner?: (sessionId: string, repoRoot: string) => Promise<void>;
+  private checkpointCleaner?: (
+    sessionId: string,
+    repoRoot: string,
+    options?: { expectedRepoId?: string | null },
+  ) => Promise<'cleaned' | 'unverifiable' | void>;
   private closed = false;
 
   constructor(options: Options) {
@@ -340,8 +344,14 @@ export class OrchestratorEngine {
     this.worktrees = new GitWorktrees(options.home);
   }
 
-  /** R01：注入单仓库检查点引用清理器，供持久化清理队列与重启续做调用。 */
-  setCheckpointCleaner(cleaner: (sessionId: string, repoRoot: string) => Promise<void>): void {
+  /** R01/S01：注入单仓库检查点引用清理器，供持久化清理队列与重启续做调用。 */
+  setCheckpointCleaner(
+    cleaner: (
+      sessionId: string,
+      repoRoot: string,
+      options?: { expectedRepoId?: string | null },
+    ) => Promise<'cleaned' | 'unverifiable' | void>,
+  ): void {
     this.checkpointCleaner = cleaner;
   }
 
@@ -2213,7 +2223,11 @@ export class OrchestratorEngine {
    */
   async drainPendingWorktreeCleanups(options?: {
     ids?: string[];
-    cleanupCheckpointRepo?: (sessionId: string, repoRoot: string) => Promise<void>;
+    cleanupCheckpointRepo?: (
+      sessionId: string,
+      repoRoot: string,
+      options?: { expectedRepoId?: string | null },
+    ) => Promise<'cleaned' | 'unverifiable' | void>;
   }): Promise<{ completed: number; failed: number }> {
     const items = this.store.listPendingWorktreeCleanups(options?.ids);
     const kindOrder: Record<string, number> = {
@@ -2287,7 +2301,12 @@ export class OrchestratorEngine {
             // 未装配检查点清理器时保留记录，待完整运行时启动后续做。
             continue;
           }
-          await checkpointCleaner(item.sessionId, item.repoRoot);
+          const result = await checkpointCleaner(item.sessionId, item.repoRoot, {
+            expectedRepoId: item.expectedRepoId,
+          });
+          if (result === 'unverifiable') {
+            throw new ApiError(40901, '检查点原仓库暂离线或身份不匹配，已保留清理记录待原仓库恢复后续做');
+          }
           this.store.deletePendingWorktreeCleanup(item.id);
           completed += 1;
           continue;
