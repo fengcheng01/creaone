@@ -12,6 +12,8 @@ export interface ContextDeliveryScope {
   sessionId: string;
   harnessId: string;
   externalSessionId?: string;
+  /** 为 true 时必须明确匹配同一个非空原生会话 ID，否则一律判定失效并全量重投。 */
+  requireExternalSessionMatch?: boolean;
   routeId?: string;
   permissionCap?: string;
   cwd?: string;
@@ -89,7 +91,12 @@ export class ContextDeliveryTracker {
     if (!existing) return 'no_history';
     if (existing.harnessId !== scope.harnessId) return 'harness_changed';
     const nextExt = scope.externalSessionId ?? '';
-    if (nextExt && existing.externalSessionId && existing.externalSessionId !== nextExt) {
+    const prevExt = existing.externalSessionId ?? '';
+    // 新建 Worker 或缺失原生会话 ID 时严禁沿用旧原生会话的已投递记录。
+    if (scope.requireExternalSessionMatch && !nextExt) {
+      return 'external_session_changed';
+    }
+    if (prevExt !== nextExt) {
       return 'external_session_changed';
     }
     if ((scope.routeId ?? '') !== existing.routeId) return 'route_changed';
@@ -142,6 +149,12 @@ export class ContextDeliveryTracker {
    */
   commitDelivery(plan: ContextDeliveryPlan, actualExternalSessionId?: string) {
     const existing = plan.rebuilt ? undefined : this.load(plan.scope.scopeKey);
+    const resolvedExt = actualExternalSessionId ?? plan.scope.externalSessionId ?? (plan.rebuilt ? '' : existing?.externalSessionId) ?? '';
+    // 要求原生会话匹配的作用域若未能取得真实原生会话 ID，严禁写入空会话 ID 记录污染后续新建 Worker。
+    if (plan.scope.requireExternalSessionMatch && !resolvedExt) {
+      this.invalidateScope(plan.scope.scopeKey);
+      return;
+    }
     const mergedBlocks: Record<string, string> = {
       ...(existing?.blocks ?? {}),
       ...plan.pendingHashes,
@@ -150,7 +163,7 @@ export class ContextDeliveryTracker {
       scopeKey: plan.scope.scopeKey,
       sessionId: plan.scope.sessionId,
       harnessId: plan.scope.harnessId,
-      externalSessionId: actualExternalSessionId ?? plan.scope.externalSessionId ?? existing?.externalSessionId ?? '',
+      externalSessionId: resolvedExt,
       routeId: plan.scope.routeId ?? '',
       permissionCap: plan.scope.permissionCap ?? '',
       cwd: plan.scope.cwd ?? '',

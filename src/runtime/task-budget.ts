@@ -276,6 +276,10 @@ export interface PersistedTaskBudgetRecord {
   estimatedFallbackCostUsd?: number;
   /** 是否出现过单价未知的模型请求；为 true 时不声称硬费用上限保证。 */
   unknownPriceSeen?: boolean;
+  /** 是否出现过近似估算的输入 Token（非精确 tokenizer 计数）。 */
+  estimatedInputSeen?: boolean;
+  /** 是否使用过未经实际供应商连接确认的目录参考单价。 */
+  unverifiedPricingSeen?: boolean;
   /** 是否使用过未界定输出上限的估算预留；为 true 时仅提供估算保护而非精确费用保证。 */
   estimatedOutputBoundSeen?: boolean;
   /** 按实际模型路由记录真实缓存统计（禁止跨模型/跨路由复用旧命中率）。 */
@@ -335,6 +339,33 @@ const MAX_RECENT_REQUESTS = 200;
 const MAX_SETTLED_REQUESTS = 512;
 const MAX_RECONCILED_TURNS = 128;
 const DEFAULT_CONSERVATIVE_OUTPUT_RESERVE = 1024;
+/** 字节近似估算（bytes/4）面对中文、JSON 与工具 schema 易低估，发送前按 1.2x 上浮预留。 */
+const INPUT_ESTIMATE_SAFETY_FACTOR = 1.2;
+
+/**
+ * 计算发送前保守费用上界：
+ * - 输入单价取普通输入、缓存写入、缓存读取三者最高值（把缓存创建溢价如 1.25x 完整纳入预留）；
+ * - 非精确输入 Token（近似估算）按 1.2x 安全系数上浮，避免估小穿透费用上限。
+ */
+function computeConservativeReserveCostUsd(
+  pricing: ModelPricing,
+  params: {
+    estimatedInputTokens: number;
+    estimatedUncachedTokens: number;
+    conservativeOutputTokens: number;
+    inputTokenExact: boolean;
+  },
+): number {
+  const worstInputPerMillion = Math.max(
+    pricing.inputPerMillionUsd,
+    pricing.cacheCreationPerMillionUsd ?? 0,
+    pricing.cacheReadPerMillionUsd ?? 0,
+  );
+  const baseInput = Math.max(0, params.estimatedInputTokens, params.estimatedUncachedTokens);
+  const guardedInput = params.inputTokenExact ? baseInput : Math.ceil(baseInput * INPUT_ESTIMATE_SAFETY_FACTOR);
+  return (guardedInput / 1_000_000) * worstInputPerMillion +
+    (Math.max(0, params.conservativeOutputTokens) / 1_000_000) * pricing.outputPerMillionUsd;
+}
 
 function routeCacheKey(ctx: TaskBudgetContext): string {
   return [ctx.harnessId ?? '', ctx.modelSource ?? '', ctx.providerName ?? '', ctx.modelId ?? '', ctx.connectionIdentity ?? ''].join('|');
@@ -586,22 +617,21 @@ export class TaskBudgetLedger {
     if (options.explicitLogicalTaskId) {
       const explicitId = options.explicitLogicalTaskId;
       const existing = this.loadRecord(explicitId);
+      // 显式续接只接受数据库中真实已存在且归属当前会话的账本；
+      // 严禁按会话前缀放行不存在的 ID，防止伪造 ID 绕过暂停。
+      if (!existing) {
+        throw new ApiError(40401, '指定的逻辑任务账本不存在，无法续接；如需开启新任务请使用明确的新任务入口');
+      }
       const anchor = this.getSessionAnchor(sessionId);
       const belongsByPrefix = explicitId.startsWith(`turn:${sessionId}:`);
       const belongsByAnchor = anchor?.logicalTaskId === explicitId;
-      if (existing) {
-        if (existing.sessionId && existing.sessionId !== sessionId) {
-          throw new ApiError(40301, '指定的逻辑任务账本不属于当前会话，禁止跨会话引用');
-        }
-        if (!existing.sessionId && !belongsByPrefix && !belongsByAnchor) {
-          throw new ApiError(40301, '无法确认该逻辑任务账本归属当前会话，禁止引用');
-        }
-        return { logicalTaskId: explicitId, inherited: true, sourceKind: inferSourceKind(explicitId, existing.kind) };
+      if (existing.sessionId && existing.sessionId !== sessionId) {
+        throw new ApiError(40301, '指定的逻辑任务账本不属于当前会话，禁止跨会话引用');
       }
-      if (!belongsByPrefix && !belongsByAnchor) {
-        throw new ApiError(40401, '指定的逻辑任务账本不存在或不属于当前会话');
+      if (!existing.sessionId && !belongsByPrefix && !belongsByAnchor) {
+        throw new ApiError(40301, '无法确认该逻辑任务账本归属当前会话，禁止引用');
       }
-      return { logicalTaskId: explicitId, inherited: false, sourceKind: inferSourceKind(explicitId) };
+      return { logicalTaskId: explicitId, inherited: true, sourceKind: inferSourceKind(explicitId, existing.kind) };
     }
     const anchor = this.getSessionAnchor(sessionId);
     const newLogicalId = `turn:${sessionId}:${turnId}`;
@@ -721,10 +751,15 @@ export class TaskBudgetLedger {
     );
     const guarded = this.guardedTotals(record);
     const inFlight = this.activeTotals(record);
+    const hasVerifiedPricingSource = Boolean(this.pricingResolver) ||
+      (record.requests > 0 && !record.unverifiedPricingSeen);
     const hardCostGuaranteed = record.controlMode === 'enforced_pre_request' &&
+      hasVerifiedPricingSource &&
       !record.unknownPriceSeen &&
-      record.unknownCostRequests === 0 &&
+      !record.unverifiedPricingSeen &&
+      !record.estimatedInputSeen &&
       !record.estimatedOutputBoundSeen &&
+      record.unknownCostRequests === 0 &&
       record.usageUnknownRequests === 0;
     const budgetGuardKind: TaskBudgetSnapshot['budgetGuardKind'] =
       record.controlMode === 'advisory_stream'
@@ -931,11 +966,23 @@ export class TaskBudgetLedger {
       estimatedUncachedTokens?: number;
       estimatedOutputTokens?: number;
       maxOutputTokens?: number;
+      /** 是否来自精确 tokenizer 计数；默认 false（近似估算将按保守安全系数上浮并禁用硬保证宣称）。 */
+      inputTokenExact?: boolean;
+      /** 单价是否来自实际供应商连接的已确认费率；默认 false（参考目录单价仅作估算保护）。 */
+      pricingVerified?: boolean;
       limitsOverride?: Partial<TaskBudgetLimit>;
     } = {},
   ): TaskBudgetReservation {
     const record = this.getOrCreate(ctx, options.limitsOverride);
     const estInput = Math.max(0, Math.trunc(options.estimatedInputTokens ?? 0));
+    const inputTokenExact = options.inputTokenExact === true;
+    const pricingVerified = options.pricingVerified === true || Boolean(this.pricingResolver);
+    if (!inputTokenExact) {
+      record.estimatedInputSeen = true;
+    }
+    if (!pricingVerified) {
+      record.unverifiedPricingSeen = true;
+    }
     // 发送前硬预算一律按冷启动 100% 未命中保守预留，禁止借用旧模型高缓存命中率。
     const estUncached = this.estimateUncachedTokens(record, estInput, options.estimatedUncachedTokens);
     const explicitMaxOut = typeof options.maxOutputTokens === 'number' && Number.isFinite(options.maxOutputTokens) && options.maxOutputTokens > 0
@@ -950,12 +997,12 @@ export class TaskBudgetLedger {
     }
     const pricing = this.resolvePricing(ctx.modelId);
     const estCostUsd = pricing
-      ? (computeKnownRequestCostUsd(pricing, {
-          inputTokens: estInput,
-          uncachedInputTokens: estUncached,
-          cacheReadInputTokens: 0,
-          outputTokens: conservativeOutput,
-        }) ?? 0)
+      ? computeConservativeReserveCostUsd(pricing, {
+          estimatedInputTokens: estInput,
+          estimatedUncachedTokens: estUncached,
+          conservativeOutputTokens: conservativeOutput,
+          inputTokenExact,
+        })
       : 0;
     if (!pricing) {
       record.unknownPriceSeen = true;
@@ -1893,7 +1940,9 @@ export class TaskBudgetLedger {
       })),
       continuityEvents: this.prefixStore?.listContinuity(logicalTaskId) ?? [],
       notice: '本报告已脱敏，不含 API Key、鉴权头、源码正文或工具正文；simulatedPrefixRatio 为本地出站前缀模拟比对指标，真实缓存命中率以厂商 usage 上报为准。' +
-        (snap.hardCostGuaranteed ? '' : ' 当前存在未知单价模型请求，无法提供硬费用上限保证。'),
+        (snap.hardCostGuaranteed
+          ? ''
+          : ' 当前费用保护基于参考单价与发送前保守估算（含缓存写入溢价）或存在未知单价/缺失 usage，不构成账单级精确硬费用保证。'),
     };
   }
 }

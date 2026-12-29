@@ -2558,6 +2558,7 @@ export class WorkflowPipelineEngine {
             sessionId: run.sessionId,
             harnessId,
             externalSessionId: reuseExternalSessionId,
+            requireExternalSessionMatch: true,
             routeId,
             permissionCap: '',
             cwd: workerCwd,
@@ -2571,20 +2572,23 @@ export class WorkflowPipelineEngine {
               : []),
           ],
         );
-        if (reuseExternalSessionId && !workerDeliveryPlan.rebuilt && workerDeliveryPlan.skippedKeys.includes('requirement')) {
-          effectiveInstructions = [
-            `[增量返工] 沿用原实现会话（未重复注入未变化的原始需求与规划文档，已跳过 ${workerDeliveryPlan.skippedKeys.length} 块）`,
-            instructions,
-          ].filter(Boolean).join('\n\n');
-        }
+      }
+      // 仅在明确确认复用同一个有效的原生会话且未发生失效重建时才允许跳过已投递块；
+      // 新建 Worker（无 reuseExternalSessionId）必须完整接收需求、指令与附件摘要。
+      const canReuseDelivered = Boolean(reuseExternalSessionId && workerDeliveryPlan && !workerDeliveryPlan.rebuilt);
+      if (canReuseDelivered && workerDeliveryPlan!.skippedKeys.includes('requirement')) {
+        effectiveInstructions = [
+          `[增量返工] 沿用原实现会话（未重复注入未变化的原始需求与规划文档，已跳过 ${workerDeliveryPlan!.skippedKeys.length} 块）`,
+          instructions,
+        ].filter(Boolean).join('\n\n');
       }
       const taskPrompt = composeStagePrompt({
         tag: '[' + phase + '/' + workerRole + '/' + run.round + ']',
-        requirement: reuseExternalSessionId && workerDeliveryPlan && workerDeliveryPlan.skippedKeys.includes('requirement')
+        requirement: canReuseDelivered && workerDeliveryPlan!.skippedKeys.includes('requirement')
           ? '（延续原实现会话中的任务需求）'
           : run.prompt,
         roleInstructions: effectiveInstructions,
-        attachments: workerDeliveryPlan && workerDeliveryPlan.skippedKeys.includes('attachments')
+        attachments: canReuseDelivered && workerDeliveryPlan!.skippedKeys.includes('attachments')
           ? { manifest: '', excerpts: '' }
           : attachmentsContext,
         footer: '编排文档与审测报告通过回复提交，禁止在工作区创建 .orchestrator/ 或保存流水线产物。',
@@ -2605,9 +2609,11 @@ export class WorkflowPipelineEngine {
         modelSource: binding.source,
         connectionIdentity: routeId,
         ...(workerDeliveryPlan ? {
-          skippedContextBlocks: workerDeliveryPlan.skippedKeys.length,
-          deliveredContextBlocks: workerDeliveryPlan.toDeliver.length,
-          savedContextBytes: workerDeliveryPlan.savedBytes,
+          skippedContextBlocks: canReuseDelivered ? workerDeliveryPlan.skippedKeys.length : 0,
+          deliveredContextBlocks: canReuseDelivered
+            ? workerDeliveryPlan.toDeliver.length
+            : (workerDeliveryPlan.skippedKeys.length + workerDeliveryPlan.toDeliver.length),
+          savedContextBytes: canReuseDelivered ? workerDeliveryPlan.savedBytes : 0,
         } : {}),
       });
       this.updateStage(execution, stage.id, { handoff });

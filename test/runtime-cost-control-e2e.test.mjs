@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
+import { ContextDeliveryTracker } from '../src/runtime/context-delivery.ts';
 import { OrchestratorEngine } from '../src/runtime/orchestrator.ts';
 import { startLocalModelRelay } from '../src/runtime/local-model-relay.ts';
 import { PromptCacheDiagnosticsStore } from '../src/runtime/prompt-cache-diagnostics.ts';
@@ -1023,4 +1024,395 @@ test('第四轮P1-4回归：切冷缓存新模型禁止沿用旧 100% 缓存率�
   const estSnap = estLedger.snapshot('p1-4-est');
   assert.equal(estSnap.hardCostGuaranteed, false);
   assert.equal(estSnap.budgetGuardKind, 'estimated_pre_request');
+});
+
+test('第五轮P1-1回归：resumeFallback当轮还原完整上下文、失败不误标已送达；原生切换模型不复用旧会话与指纹', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-r5-p1-1-'));
+  const marker = 'CREAONE_R5_MEMORY_MARKER';
+  const longMemory = `${marker}：` + '项目规范约束条目；'.repeat(90);
+  const dbInit = new Store(home);
+  dbInit.saveHarnessConfig('claude-code', { executablePath: process.execPath });
+  dbInit.createMemory({
+    scope: 'user',
+    title: '第五轮长上下文规范',
+    content: longMemory,
+    pinned: true,
+  });
+  dbInit.close();
+
+  const seen = [];
+  let behavior = 'normal';
+  let nextBoundId = 'ext-1';
+  let runtime;
+  const makeAdapter = () => ({
+    id: 'claude-code',
+    name: 'Mock Resumable Native Claude',
+    kind: 'cli',
+    resumeFallbackHandoff: true,
+    capabilities: {
+      canBeMaster: true,
+      canBeWorker: true,
+      canInjectMcp: false,
+      supportsModelOverride: true,
+      supportsReasoning: false,
+      supportsResume: true,
+      supportsSteering: false,
+      supportsSharedModel: false,
+    },
+    async probe() {
+      return {
+        id: 'claude-code',
+        name: 'Mock Resumable Native Claude',
+        available: true,
+        authenticated: true,
+        nativeAuthenticated: true,
+        defaultModel: 'claude-sonnet-4-5',
+        models: [
+          { id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5', isDefault: true },
+          { id: 'claude-opus-4-6', name: 'Claude Opus 4.6', isDefault: false },
+        ],
+      };
+    },
+    resolveExecutable() {
+      return process.execPath;
+    },
+    async run(request, callbacks) {
+      const incomingExtId = request.externalSessionId ?? '';
+      if (behavior === 'fallback_and_deliver') {
+        callbacks.resumeFallback?.();
+        const afterFallbackSystem = request.systemAppend ?? '';
+        callbacks.bind(nextBoundId);
+        callbacks.delivered?.();
+        seen.push({
+          incomingExtId,
+          boundExtId: nextBoundId,
+          systemAppend: afterFallbackSystem,
+          modelId: request.modelId ?? '',
+          fallback: true,
+        });
+        callbacks.emit('text_delta', { delta: 'fallback-delivered' });
+        return { externalSessionId: nextBoundId };
+      }
+      if (behavior === 'fallback_and_fail') {
+        callbacks.resumeFallback?.();
+        const afterFallbackSystem = request.systemAppend ?? '';
+        seen.push({
+          incomingExtId,
+          boundExtId: '',
+          systemAppend: afterFallbackSystem,
+          modelId: request.modelId ?? '',
+          fallback: true,
+          failed: true,
+        });
+        throw new Error('模拟回退新线程后发送失败');
+      }
+      const sys = request.systemAppend ?? '';
+      const bound = incomingExtId || nextBoundId;
+      callbacks.bind(bound);
+      callbacks.delivered?.();
+      seen.push({
+        incomingExtId,
+        boundExtId: bound,
+        systemAppend: sys,
+        modelId: request.modelId ?? '',
+        fallback: false,
+      });
+      callbacks.emit('text_delta', { delta: `ok-${seen.length}` });
+      return { externalSessionId: bound };
+    },
+  });
+
+  t.after(async () => {
+    if (runtime) await runtime.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  runtime = await startRuntime({ home, host: createKeychain(), externalHarnesses: [makeAdapter()] });
+
+  // 子场景A：首轮注入 >1000 字符 -> 第2轮 resumeFallback 当轮即收到完整上下文 -> 第3轮续接新线程跳过未变块
+  const sA = (await apiJson(runtime, '/sessions', {
+    method: 'POST',
+    body: JSON.stringify({ workspaceId: PERSONAL_WORKSPACE_ID, harnessId: 'claude-code' }),
+  })).json.id;
+
+  behavior = 'normal';
+  nextBoundId = 'ext-1';
+  assert.equal((await apiJson(runtime, `/sessions/${sA}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ content: '第一轮初始化', harnessId: 'claude-code', modelId: 'claude-sonnet-4-5' }),
+  })).status, 200);
+  await waitUntil(() => seen.length === 1);
+  assert.ok(seen[0].systemAppend.length > 1000, `首轮应注入 >1000 字符上下文，实际 ${seen[0].systemAppend.length}`);
+  assert.ok(seen[0].systemAppend.includes(marker));
+  await new Promise(r => setTimeout(r, 120));
+
+  behavior = 'fallback_and_deliver';
+  nextBoundId = 'ext-2';
+  assert.equal((await apiJson(runtime, `/sessions/${sA}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ content: '第二轮续接失败回退', harnessId: 'claude-code', modelId: 'claude-sonnet-4-5' }),
+  })).status, 200);
+  await waitUntil(() => seen.length === 2);
+  assert.equal(seen[1].incomingExtId, 'ext-1');
+  assert.ok(seen[1].systemAppend.length > 1000, `resumeFallback 后新线程当轮必须拿到完整上下文，实际 ${seen[1].systemAppend.length}`);
+  assert.ok(seen[1].systemAppend.includes(marker), 'resumeFallback 后新线程当轮必须包含完整项目记忆内容');
+  await new Promise(r => setTimeout(r, 120));
+
+  behavior = 'normal';
+  assert.equal((await apiJson(runtime, `/sessions/${sA}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ content: '第三轮正常续接新线程', harnessId: 'claude-code', modelId: 'claude-sonnet-4-5' }),
+  })).status, 200);
+  await waitUntil(() => seen.length === 3);
+  assert.equal(seen[2].incomingExtId, 'ext-2', '第3轮应续接已成功绑定的 ext-2');
+  assert.equal(seen[2].systemAppend.includes(marker), false, '第2轮已向 ext-2 完整送达后，第3轮未变化记忆块应增量跳过');
+  await new Promise(r => setTimeout(r, 120));
+
+  // 子场景B：resumeFallback 后中途报错未送达，绝不能误标已送达，下一轮须完整补投
+  behavior = 'fallback_and_fail';
+  nextBoundId = 'ext-3-never';
+  assert.equal((await apiJson(runtime, `/sessions/${sA}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ content: '第四轮回退但失败', harnessId: 'claude-code', modelId: 'claude-sonnet-4-5' }),
+  })).status, 200);
+  await waitUntil(() => seen.length === 4);
+  await new Promise(r => setTimeout(r, 120));
+
+  behavior = 'normal';
+  nextBoundId = 'ext-4';
+  assert.equal((await apiJson(runtime, `/sessions/${sA}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ content: '第五轮失败后恢复', harnessId: 'claude-code', modelId: 'claude-sonnet-4-5' }),
+  })).status, 200);
+  await waitUntil(() => seen.length === 5);
+  assert.ok(seen[4].systemAppend.length > 1000, `回退失败后下一轮必须完整补投上下文，实际 ${seen[4].systemAppend.length}`);
+  assert.ok(seen[4].systemAppend.includes(marker));
+  await new Promise(r => setTimeout(r, 120));
+
+  // 子场景C：原生模式从 Sonnet 切换至 Opus（无 providerId），严禁沿用旧原生会话与去重指纹
+  assert.equal((await apiJson(runtime, `/sessions/${sA}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ content: '第六轮原生切Opus', harnessId: 'claude-code', modelId: 'claude-opus-4-6' }),
+  })).status, 200);
+  await waitUntil(() => seen.length === 6);
+  assert.equal(seen[5].modelId, 'claude-opus-4-6');
+  assert.equal(seen[5].incomingExtId, '', '原生切模型（Sonnet→Opus）必须新建原生会话，绝不能沿用旧会话ID');
+  assert.ok(seen[5].systemAppend.length > 1000, '原生切模型后必须完整重投上下文，绝不能沿用旧去重指纹');
+  assert.ok(seen[5].systemAppend.includes(marker));
+});
+
+test('第五轮P1-2回归：编排新建Worker（无原生会话ID）绝不复用旧Worker附件指纹，也不得写入空会话污染记录', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'creaone-r5-p1-2-'));
+  const store = new Store(dir);
+  t.after(() => {
+    try { store.close(); } catch { /* 已关闭 */ }
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const tracker = new ContextDeliveryTracker(store);
+  const scopeKey = 'worker:wf-r5:unified';
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, harnessId: 'claude-code' }).id;
+  const attachmentText = '附件摘要：src/core/invoice.ts 与 design-spec.md 核心约束';
+  const blocks = [
+    { key: 'requirement', content: '实现发票导出功能' },
+    { key: 'plan_context', content: '按照规划修改导出模块并补单测' },
+    { key: 'attachments', content: attachmentText },
+  ];
+
+  // 旧 Worker 绑定真实原生会话 ext-worker-1 并提交指纹
+  const firstPlan = tracker.planDelivery({
+    scopeKey,
+    sessionId,
+    harnessId: 'claude-code',
+    externalSessionId: 'ext-worker-1',
+    requireExternalSessionMatch: true,
+    routeId: 'conn-1:claude-sonnet-4-5',
+    permissionCap: '',
+    cwd: dir,
+    compactionCursor: 0,
+  }, blocks);
+  tracker.commitDelivery(firstPlan, 'ext-worker-1');
+
+  // 确认同一个原生会话确实可以复用
+  const sameWorkerPlan = tracker.planDelivery({
+    scopeKey,
+    sessionId,
+    harnessId: 'claude-code',
+    externalSessionId: 'ext-worker-1',
+    requireExternalSessionMatch: true,
+    routeId: 'conn-1:claude-sonnet-4-5',
+    permissionCap: '',
+    cwd: dir,
+    compactionCursor: 0,
+  }, blocks);
+  assert.equal(sameWorkerPlan.rebuilt, false);
+  assert.ok(sameWorkerPlan.skippedKeys.includes('attachments'));
+
+  // 全新 Worker（无 externalSessionId）：必须判定失效并完整重投附件！
+  const newWorkerPlan = tracker.planDelivery({
+    scopeKey,
+    sessionId,
+    harnessId: 'claude-code',
+    externalSessionId: undefined,
+    requireExternalSessionMatch: true,
+    routeId: 'conn-1:claude-sonnet-4-5',
+    permissionCap: '',
+    cwd: dir,
+    compactionCursor: 0,
+  }, blocks);
+  assert.equal(newWorkerPlan.rebuilt, true, '新建 Worker 无原生会话 ID 必须触发失效重建');
+  assert.equal(newWorkerPlan.invalidateReason, 'external_session_changed');
+  assert.ok(newWorkerPlan.toDeliver.some(b => b.key === 'attachments'), '新建 Worker 必须完整包含 attachments 块');
+  assert.equal(newWorkerPlan.skippedKeys.includes('attachments'), false, '新建 Worker 严禁跳过 attachments 块');
+
+  // 无原生会话 ID 时尝试提交：严禁写入空会话 ID 记录污染作用域
+  tracker.commitDelivery(newWorkerPlan, undefined);
+  assert.equal(store.loadContextDeliveryRecord(scopeKey), undefined, '缺失原生会话 ID 的提交必须拒绝落库并清理作用域');
+});
+
+test('第五轮P1-3回归：缓存写入溢价纳入费用硬上限发送前拦截；估算保护诚实标注 hardCostGuaranteed=false', () => {
+  const ledger = new TaskBudgetLedger();
+  const id = 'r5-cache-write-cap';
+  // Sonnet 4：普通输入 $3/M，缓存写入 $3.75/M；设置硬上限 $3.10
+  ledger.ensureTask(
+    { logicalTaskId: id, kind: 'chat_standard', modelId: 'claude-sonnet-4-5' },
+    { maxGenerationRequests: 10, maxTotalInputTokens: 5_000_000, maxUncachedInputTokens: 5_000_000, maxCostUsd: 3.10 },
+  );
+
+  // 即使声称精确输入 1,000,000 Token，也必须按缓存写入溢价 $3.75/M 预留并在发送前拦截（$3.75 > $3.10）
+  assert.throws(
+    () => ledger.reserveRequest(
+      { logicalTaskId: id, modelId: 'claude-sonnet-4-5', phase: 'main' },
+      { requestId: 'cw-exact-1', estimatedInputTokens: 1_000_000, maxOutputTokens: 1, inputTokenExact: true, pricingVerified: true },
+    ),
+    err => err instanceof BudgetExhaustedError && err.dimension === 'cost_usd',
+    '缓存写入溢价 $3.75/M 超过 $3.10 上限时必须在发送前拦截',
+  );
+
+  // 近似估算模式下（默认 1.2x 安全余量）：900,000 * 1.2 = 1,080,000 * $3.75/M = $4.05 > $3.10
+  const estLedger = new TaskBudgetLedger();
+  estLedger.ensureTask(
+    { logicalTaskId: 'r5-est-factor', kind: 'chat_standard', modelId: 'claude-sonnet-4-5' },
+    { maxGenerationRequests: 10, maxTotalInputTokens: 5_000_000, maxUncachedInputTokens: 5_000_000, maxCostUsd: 3.10 },
+  );
+  assert.throws(
+    () => estLedger.reserveRequest(
+      { logicalTaskId: 'r5-est-factor', modelId: 'claude-sonnet-4-5', phase: 'main' },
+      { requestId: 'cw-est-1', estimatedInputTokens: 900_000, maxOutputTokens: 1 },
+    ),
+    err => err instanceof BudgetExhaustedError && err.dimension === 'cost_usd',
+    '近似估算输入按保守误差系数上浮与缓存写入溢价后必须在发送前拦截',
+  );
+
+  // 限额宽松放行后，默认参考目录单价 + 字节估算绝不得宣称 hardCostGuaranteed=true
+  const honestyLedger = new TaskBudgetLedger();
+  honestyLedger.ensureTask(
+    { logicalTaskId: 'r5-honest-guard', kind: 'chat_standard', modelId: 'claude-sonnet-4-5' },
+    { maxGenerationRequests: 10, maxTotalInputTokens: 5_000_000, maxUncachedInputTokens: 5_000_000, maxCostUsd: 10.0 },
+  );
+  const res = honestyLedger.reserveRequest(
+    { logicalTaskId: 'r5-honest-guard', modelId: 'claude-sonnet-4-5', phase: 'main' },
+    { requestId: 'honest-1', estimatedInputTokens: 100_000, maxOutputTokens: 100 },
+  );
+  res.settle({
+    requestId: 'honest-1',
+    source: 'relay',
+    inputTokens: 100_000,
+    uncachedInputTokens: 100_000,
+    outputTokens: 50,
+    cacheReported: true,
+    outcome: 'complete',
+  });
+  const snap = honestyLedger.snapshot('r5-honest-guard');
+  assert.equal(snap.hardCostGuaranteed, false, '基于参考目录单价与近似估算的保护严禁宣称为精确硬费用保证');
+  assert.equal(snap.budgetGuardKind, 'estimated_pre_request');
+  const exported = honestyLedger.exportDiagnostics('r5-honest-guard');
+  assert.match(exported.notice, /参考单价|保守估算|不构成账单级精确硬费用保证/u);
+});
+
+test('第五轮P1-4回归：伪造同会话前缀但不存在的 logicalTaskId 返回 404 且绝不绕过暂停启动 Agent', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-r5-p1-4-'));
+  let adapterCalls = 0;
+  let runtime;
+  const makeAdapter = () => createFakeNativeClaudeAdapter(async (_request, callbacks) => {
+    adapterCalls += 1;
+    callbacks.delivered?.();
+    callbacks.usage?.({
+      requestUsage: {
+        requestId: `forged-check-${adapterCalls}`,
+        inputTokens: 2_000,
+        outputTokens: 50,
+        cacheReported: false,
+      },
+    });
+    callbacks.emit('text_delta', { delta: `done-${adapterCalls}` });
+  });
+
+  t.after(async () => {
+    if (runtime) await runtime.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const dbInit = new Store(home);
+  dbInit.saveHarnessConfig('claude-code', { executablePath: process.execPath });
+  dbInit.close();
+  runtime = await startRuntime({ home, host: createKeychain(), externalHarnesses: [makeAdapter()] });
+
+  const sessionId = (await apiJson(runtime, '/sessions', {
+    method: 'POST',
+    body: JSON.stringify({ workspaceId: PERSONAL_WORKSPACE_ID, harnessId: 'claude-code' }),
+  })).json.id;
+
+  assert.equal((await apiJson(runtime, `/sessions/${sessionId}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ content: '启动原始任务', harnessId: 'claude-code', modelId: 'claude-sonnet-4-5' }),
+  })).status, 200);
+  await waitUntil(() => adapterCalls === 1);
+  await new Promise(r => setTimeout(r, 120));
+
+  // 在 DB 中将原任务置为 paused 并重启运行时（真实加载持久化暂停态，避免命中内存旧缓存）
+  await runtime.close();
+  const dbPause = new Store(home);
+  const anchor = dbPause.loadSessionActiveLogicalTask(sessionId);
+  assert.ok(anchor?.logicalTaskId);
+  const rec = dbPause.loadTaskBudgetLedger(anchor.logicalTaskId);
+  rec.status = 'paused';
+  rec.pauseDimension = 'requests';
+  rec.pauseReason = '已达到请求次数硬上限';
+  rec.revision += 1;
+  dbPause.saveTaskBudgetLedger(rec);
+  dbPause.saveSessionActiveLogicalTask({ ...anchor, state: 'paused', updatedAt: new Date().toISOString() });
+  dbPause.close();
+  runtime = await startRuntime({ home, host: createKeychain(), externalHarnesses: [makeAdapter()] });
+
+  // 正常“继续”必须被拦截（429）
+  const blockedNormal = await apiJson(runtime, `/sessions/${sessionId}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ content: '继续', harnessId: 'claude-code', modelId: 'claude-sonnet-4-5' }),
+  });
+  assert.equal(blockedNormal.status, 429, `已暂停任务继续应返回 429，实际 ${blockedNormal.status}: ${blockedNormal.text}`);
+  assert.equal(adapterCalls, 1);
+
+  // 伪造同会话前缀但不存在的 logicalTaskId：必须返回 404 且绝不启动 Agent
+  const forged = await apiJson(runtime, `/sessions/${sessionId}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({
+      content: '伪造账本绕过暂停',
+      harnessId: 'claude-code',
+      modelId: 'claude-sonnet-4-5',
+      logicalTaskId: `turn:${sessionId}:forged-999`,
+    }),
+  });
+  assert.equal(forged.status, 404, `伪造不存在的同会话前缀 logicalTaskId 必须返回 404，实际 ${forged.status}: ${forged.text}`);
+  assert.equal(adapterCalls, 1, '伪造账本 ID 绝不得启动 Agent');
+
+  // 显式开启新任务后才允许运行
+  const startNew = await apiJson(runtime, `/sessions/${sessionId}/new-task`, { method: 'POST' });
+  assert.equal(startNew.status, 200);
+  const allowed = await apiJson(runtime, `/sessions/${sessionId}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ content: '明确开启的新任务', harnessId: 'claude-code', modelId: 'claude-sonnet-4-5' }),
+  });
+  assert.equal(allowed.status, 200, allowed.text);
+  await waitUntil(() => adapterCalls === 2);
 });

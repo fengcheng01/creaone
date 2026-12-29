@@ -204,7 +204,48 @@
 
 ---
 
-## 七、未验证事项与后续建议
+## 七、第五轮复审 4 组边界 P1 缺陷修复与真实 CLI 多轮返工回归
+
+独立复审对提交 `7ec4352` 再次复现了 4 组边界 P1，并提出补充真实 Claude Code CLI 多轮返工离线回归。现已全部修复并通过验证：
+
+1. **P1-1 原生会话恢复失败丢失上下文 + 原生切换模型未纳入路由身份**：
+   - 根因：
+     - `src/runtime/harnesses/session-router.ts` 在 `resumeFallback()` 时虽调用 `invalidateScope`，但未清除原增量 `_deliveryPlan`、也未将 `request.systemAppend` 恢复为完整上下文；随后 `delivered()` 提交旧计划并回退绑定已失效的旧 `request.externalSessionId`，导致新线程当轮和下一轮均丢失上下文（0 字符）。
+     - `routeId` 原先仅在存在 `providerId` 时计算，原生外部引擎切换模型（如 Sonnet → Opus）时 `routeId` 恒为空串，仍沿用旧原生会话 ID 与上下文去重指纹。
+   - 修复：
+     - 新增私有方法 `deliveryRouteIdentity` 与 `harnessRouteIdentity` 解耦去重指纹与线程绑定身份：所有外部引擎（含原生模式）的 `deliveryRouteId` 只要指定具体模型（非空且非 `default`）均纳入 `native:${modelId}`，确保任何引擎切模型都绝不沿用旧上下文去重指纹；线程绑定 `harnessRouteIdentity` 对 `claude-code` 等原生切模型（如 Sonnet → Opus）断开旧原生会话，同时保留原生 `codex`（支持 `turn/start` 逐轮切模型）由 `resumeFitsContextWindow` 窗口检查控制「放得下续接、放不下重建或拒绝」的既有契约。
+     - `send()` 保存完整 `_fullSystemAppend`、`_initialSystemAppend`、`_deliveryScope`、`_deliveryBlocks` 并启用 `requireExternalSessionMatch: true`；`resumeFallback()` 触发后立即作废作用域、清除旧计划、将 `request.systemAppend` 还原为完整上下文（同时无损保留 `appendHostGuidance` 追加的宿主提示后缀），并重建全量待提交计划。
+     - `delivered()` 在触发 `resumeFallback` 后严禁回落使用旧 `request.externalSessionId`；若先触发 `delivered()` 后到达 `bind(newExtId)`，通过 `deferredCommitPlan` 暂存待收到真实新线程 ID 后再提交，失败或未获得新线程 ID 时绝不误标已送达。
+2. **P1-2 编排新建 Worker 丢失附件**：
+   - 根因：`src/runtime/context-delivery.ts` 的 `checkInvalidation` 仅在 `nextExt && existing.externalSessionId` 双方均非空时比较；新建 Worker 无 `externalSessionId` 时未判定失效，且 `src/runtime/workflow-pipeline.ts` 省略附件时缺少 `reuseExternalSessionId` 守卫。
+   - 修复：`ContextDeliveryScope` 新增 `requireExternalSessionMatch?: boolean`；`checkInvalidation` 在 `requireExternalSessionMatch && !nextExt` 或 `prevExt !== nextExt` 时一律判定 `external_session_changed` 全量重投；`commitDelivery` 在要求匹配但无真实原生会话 ID 时拒绝落库并清理作用域；`workflow-pipeline.ts` 统一以 `canReuseDelivered = Boolean(reuseExternalSessionId && workerDeliveryPlan && !workerDeliveryPlan.rebuilt)` 控制需求、指令、附件省略与连续性统计，新建 Worker 永远完整携带附件摘要。
+3. **P1-3 费用硬上限被缓存创建溢价穿透 + 估算保护误宣称为 `hardCostGuaranteed=true`**：
+   - 根因：`src/runtime/task-budget.ts` 的 `reserveRequest` 发送前仅按普通输入单价 `inputPerMillionUsd` 估算费用，未纳入缓存写入溢价（如 Sonnet 4 为 `$3.75/M`、Opus 4 为 `$18.75/M`），`$3.10` 上限会放行 100 万输入 Token 请求并结算至 `$3.750015`；同时 `snapshot()` 对参考目录单价与字节近似估算误标 `hardCostGuaranteed: true`。
+   - 修复：新增 `computeConservativeReserveCostUsd`，输入单价取 `max(inputPerMillionUsd, cacheCreationPerMillionUsd, cacheReadPerMillionUsd)`，非精确输入估算（`inputTokenExact !== true`）按 `1.2x` 安全余量上浮预留；`PersistedTaskBudgetRecord` 新增 `estimatedInputSeen`、`unverifiedPricingSeen`；收紧 `snapshot().hardCostGuaranteed`，在默认参考目录单价或近似输入估算下严格返回 `false`、`budgetGuardKind: 'estimated_pre_request'`，并同步更新导出诊断 `notice` 说明。
+4. **P1-4 伪造同会话前缀但不存在的 `logicalTaskId` 绕过暂停**：
+   - 根因：`resolveSessionLogicalTask` 对数据库中不存在但符合 `turn:${sessionId}:` 前缀的显式 `logicalTaskId` 直接放行新建账本，可绕过已暂停任务返回 HTTP 200 并启动 Agent。
+   - 修复：显式续接只接受数据库中真实已存在且归属当前会话的账本；`!existing` 时无论是否带会话前缀一律抛出 `ApiError(40401)`。开启新任务必须走显式 `newTask: true` 或 `POST /sessions/:id/new-task`。
+
+### 真实 Claude Code 2.1.337 CLI 多轮返工离线回归（验收 3d）
+- 在 `test/cache-prefix-stability.test.mjs` 新增「验收 3d」，使用本机缓存的真实原生二进制 `/Users/tangh/.cache/magpie/claude-code/2.1.337/claude`、真实 `startLocalModelRelay`、`TaskBudgetLedger`、`PromptCacheDiagnosticsStore`、`ContextDeliveryTracker` 与本地可控 mock OpenAI Chat 上游，跑通「第 1 轮实现 → 第 2 轮返工（`--resume`）→ 第 3 轮返工（`--resume`）」3 轮完整链路：
+  - 3 轮严格复用同一原生会话 ID（`sid1 === sid2 === sid3`）；
+  - 上游总请求数 `>= 6`，全部出站请求的 `messages[0]` 与工具 schema 跨 3 轮字节一致；
+  - 后续请求 `firstDiffSegment === 'append_only'`，不含专有 `cache_control`，离线模拟前缀稳定率 `>= 90%`；
+  - `ContextDeliveryTracker` 在第 2/3 轮跳过未变化基础块（`skippedKeys.length >= 2` / `>= 3`、`savedBytes > 0`）；
+  - `TaskBudgetLedger` 的 `generationRequests` 与上游实际收到的 HTTP 请求数 **1:1 严格吻合**，无重复计量。
+  - **口径说明**：本用例验证的是本地模拟上游下的真实出站前缀稳定率、工具 schema 稳定性与会话/预算一致性，**不代表真实厂商线上的 KV Cache 命中率**。
+
+### 第五轮验证结果
+- `test/session-router.test.mjs` 与 `test/handoff*.test.mjs`：**66/66 通过（0 失败）**
+- 全部 7 组专项与端到端测试（含新增第五轮 P1-1~P1-4 端到端回归与真实 Claude Code `2.1.337` CLI 3 轮返工离线回归）：**37/37 通过（0 失败，0 跳过）**
+- 核心既有回归套件（15 组，含 `turn-input`）：**301/303 通过（0 失败，2 跳过）**
+- `npm run typecheck`（主进程 + renderer）：**通过（0 错误）**
+- `npm run lint`：**通过（0 错误）**
+- `npm run test:renderer`：**670/670 通过**
+
+---
+
+## 八、未验证事项与后续建议
 
 1. **Windows 真实 CLI / 运行时验收**：本次全部测试在 macOS（Node `v24.14.0` + 缓存的 Claude Code `2.1.337`）完成，Windows 下的实际 Claude Code / Codex CLI、路径分隔符与进程信号行为需在 Windows CI 或 Windows 实机进一步验收。
 2. **真实付费模型小额验证**：按规范要求，本次未冒用任何付费订阅执行测试；真实上游厂商（DeepSeek / MiMo / Anthropic / OpenAI）的线上缓存命中率与计费账单核对，需在用户确认小额预算后另行执行。
