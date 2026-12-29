@@ -366,6 +366,34 @@ const schema = /* sql */ `
   );
   CREATE UNIQUE INDEX IF NOT EXISTS model_default ON model_providers(is_default) WHERE is_default = 1;
   CREATE UNIQUE INDEX IF NOT EXISTS model_utility ON model_providers(is_utility) WHERE is_utility = 1;
+  CREATE TABLE IF NOT EXISTS model_spec_overrides (
+    provider_id TEXT NOT NULL,
+    connection_id TEXT NOT NULL DEFAULT 'provider',
+    model_id TEXT NOT NULL,
+    override_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(provider_id, connection_id, model_id)
+  );
+  CREATE TABLE IF NOT EXISTS model_pricing_configs (
+    provider_id TEXT NOT NULL,
+    connection_id TEXT NOT NULL DEFAULT 'provider',
+    model_id TEXT NOT NULL,
+    pricing_json TEXT NOT NULL,
+    effective_from TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(provider_id, connection_id, model_id)
+  );
+  CREATE TABLE IF NOT EXISTS model_lifecycle_states (
+    provider_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    availability TEXT NOT NULL DEFAULT 'available',
+    hidden INTEGER NOT NULL DEFAULT 0,
+    custom_name TEXT,
+    unavailable_since TEXT,
+    last_seen_at TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(provider_id, model_id)
+  );
   CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS workflow_runs (
     id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,

@@ -573,12 +573,15 @@ export async function collectStepStats(
     source?: CacheMetricsSource;
     outputTokens: number;
     reasoningTokens?: number;
+    inputReported?: boolean;
+    outputReported?: boolean;
     estimated?: boolean;
   }) => void,
   options?: { requestId?: string; source?: CacheMetricsSource },
 ): Promise<SessionStats> {
   const [usage, totalUsage, metadata] = await Promise.all([result.usage, result.totalUsage, result.providerMetadata]);
-  const inputTokens = [usage.inputTokens, totalUsage.inputTokens].find(validTokens) ?? 0;
+  const reportedInput = [usage.inputTokens, totalUsage.inputTokens].find(validTokens);
+  const inputTokens = reportedInput ?? 0;
   const reportedOutput = [usage.outputTokens, totalUsage.outputTokens].find(validTokens);
   const outputTokens = reportedOutput ?? estimateOutputTokens(generatedCharacters);
   const normalized = normalizeAiSdkStepUsage(
@@ -635,7 +638,9 @@ export async function collectStepStats(
     source: stepSource,
     outputTokens,
     ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
-    estimated: reportedOutput === undefined,
+    inputReported: reportedInput !== undefined,
+    outputReported: reportedOutput !== undefined,
+    estimated: reportedOutput === undefined || reportedInput === undefined,
   });
   const baseCache = deriveLegacyCacheBreakdown(stats);
   const mergedCache = mergeCacheBreakdowns(baseCache, stepCache);

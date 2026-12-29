@@ -62,6 +62,8 @@ export function formatContextWindowSourceLabel(source: ContextWindowSource): str
       return "接口上报";
     case "official":
       return "官方规格";
+    case "models_dev":
+      return "models.dev 参考";
     case "fallback":
       return "未知 · 估算";
   }
@@ -79,6 +81,8 @@ export function formatContextWindowBadge(
       return { text: "配置", tone: "provider" };
     case "official":
       return { text: "官方", tone: "official" };
+    case "models_dev":
+      return { text: "参考", tone: "models_dev" };
     case "fallback":
       return { text: "估算", tone: "fallback" };
   }

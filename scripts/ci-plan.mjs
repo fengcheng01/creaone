@@ -256,6 +256,18 @@ const rules = [
     platform: true,
   },
   {
+    pattern: /^(?:common\/(?:model-specs|model-pricing|models-dev-match|reasoning-capabilities)\.|src\/runtime\/(?:models|models-dev-catalog|routes\/models-routes)\.)/u,
+    tests: () => [
+      'test/model-spec-v2-discovery.test.mjs',
+      'test/models-dev-catalog.test.mjs',
+      'test/model-sync-and-protection.test.mjs',
+      'test/unified-pricing-and-cost-ledger.test.mjs',
+      'test/model-capabilities.test.mjs',
+      'test/model-vision-detection.test.mjs',
+    ],
+    platform: true,
+  },
+  {
     pattern: /^src\/runtime\/(?:execution-policy|progress-guard|task-budget|prompt-cache-diagnostics|task-context|context-delivery|compaction-policy)\./u,
     tests: () => [
       'test/agent-efficiency.test.mjs',

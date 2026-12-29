@@ -383,6 +383,72 @@ export function describeStreamRate({
   return { compact, detail };
 }
 
+/** 精简底栏单行速度标签：生成中显实时，结束显上轮平均，无数据绝不伪造 0。 */
+export function formatCompactSpeedLabel({
+  throughput,
+  isStreaming,
+  isStopping,
+  serverTokensPerSec = 0,
+  rateEstimated = false,
+}: {
+  throughput?: SessionThroughputStats;
+  isStreaming: boolean;
+  isStopping?: boolean;
+  serverTokensPerSec?: number;
+  rateEstimated?: boolean;
+}): { text: string; live: boolean; hasValue: boolean; detailLabel: string } {
+  const model = throughput?.model;
+  const phase = isStopping ? "stopped" : throughput?.phase ?? model?.phase;
+  const modelRate = model?.tokensPerSec;
+  const turnRate = throughput?.turnAverage?.tokensPerSec ??
+    (serverTokensPerSec > 0 ? serverTokensPerSec : undefined);
+  const turnEstimated = throughput?.turnAverage?.estimated ?? rateEstimated;
+
+  if (isStopping) {
+    return { text: "正在停止…", live: false, hasValue: false, detailLabel: "正在停止…" };
+  }
+  if (phase === "stopped" && isStreaming) {
+    return { text: "已停止", live: false, hasValue: false, detailLabel: "已停止" };
+  }
+  if (isStreaming && phase === "tool") {
+    return { text: "工具执行中", live: true, hasValue: false, detailLabel: "工具执行中" };
+  }
+  if (isStreaming && phase === "waiting") {
+    return { text: "等待首字…", live: true, hasValue: false, detailLabel: "等待首字…" };
+  }
+  if (modelRate !== undefined && modelRate > 0) {
+    const value = `${model?.estimated ? "≈" : ""}${formatTokensPerSec(modelRate)} tok/s`;
+    return {
+      text: value,
+      live: isStreaming,
+      hasValue: true,
+      detailLabel: `${isStreaming ? "实时" : "上轮"} ${value}`,
+    };
+  }
+  if (turnRate !== undefined && turnRate > 0) {
+    const value = `${turnEstimated ? "≈" : ""}${formatTokensPerSec(turnRate)} tok/s`;
+    return {
+      text: value,
+      live: isStreaming,
+      hasValue: true,
+      detailLabel: `${isStreaming ? "本轮" : "上轮平均"} ${value}`,
+    };
+  }
+  return isStreaming
+    ? { text: "等待首字…", live: true, hasValue: false, detailLabel: "等待首字…" }
+    : { text: "—", live: false, hasValue: false, detailLabel: "—" };
+}
+
+/** 精简底栏单行缓存命中标签：未知绝不伪造 0%。 */
+export function formatCompactCacheLabel(cacheDisplay: CacheTelemetryDisplay, stats?: SessionStats): string {
+  const rate = resolveSessionCacheBreakdown(stats ?? ({ inputTokens: 0, cachedInputTokens: 0 } as SessionStats)).hitRate;
+  if (cacheDisplay.state === "hit" && rate !== null) return `命中 ${rate}%`;
+  if (cacheDisplay.state === "zero") return "命中 0%";
+  if (cacheDisplay.state === "partial" && rate !== null) return `命中 ${rate}%`;
+  if (cacheDisplay.state === "pending") return "命中统计中";
+  return "命中未知";
+}
+
 /** 判断供应商是否指向本地 Magpie 网关 */
 export function isMagpieModelProvider(provider: Pick<ModelProvider, "id" | "baseUrl">): boolean {
   return (

@@ -14,6 +14,15 @@ import type {
 import { VERSION } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import { redactSensitiveText } from '../shared/redaction.ts';
+import {
+  addBreakdownToCostSummary,
+  computeNormalizedRequestCost,
+  emptyMultiCurrencyCostSummary,
+  mergeMultiCurrencyCostSummaries,
+  type ModelPricingRecord,
+  type MultiCurrencyCostSummary,
+  type RequestCostBreakdown,
+} from '../../common/model-pricing.ts';
 import type { PromptCacheDiagnosticsStore } from './prompt-cache-diagnostics.ts';
 
 /** 逻辑任务预算超限错误：本地成本保护拒绝，禁止当作普通失败自动重试或换租约绕过。 */
@@ -64,8 +73,12 @@ export interface TaskBudgetContext {
   attempt?: number;
   harnessId?: string;
   modelSource?: 'native' | 'creaone';
+  providerId?: string;
+  connectionId?: string;
   providerName?: string;
   modelId?: string;
+  /** 动态路由或网关响应中实际报告的模型 ID。 */
+  actualModelId?: string;
   /** 实际连接路由身份，按路由隔离缓存统计与估算。 */
   connectionIdentity?: string;
   controlMode?: TaskBudgetControlMode;
@@ -76,7 +89,11 @@ export interface RequestUsageInput {
   requestId?: string;
   /** 本次执行尝试的稳定归属键，用于流式单请求与终态权威汇总对账补差。 */
   turnKey?: string;
-  source: 'relay' | 'adapter' | 'provider' | 'cli';
+  /** 响应中实际报告的模型 ID（用于代理/动态路由精确选价）。 */
+  actualModelId?: string;
+  source: 'relay' | 'adapter' | 'provider' | 'cli' | 'estimated';
+  /** 用量包含本地估算而非供应商实报（禁止标为 provider/exact）。 */
+  usageEstimated?: boolean;
   inputTokens?: number;
   uncachedInputTokens?: number;
   cacheReadInputTokens?: number;
@@ -178,7 +195,8 @@ export interface PersistedBudgetRequestRecord {
   modelSource?: 'native' | 'creaone';
   providerName?: string;
   modelId?: string;
-  source: 'relay' | 'adapter' | 'provider' | 'cli';
+  source: 'relay' | 'adapter' | 'provider' | 'cli' | 'estimated';
+  usageEstimated?: boolean;
   inputTokens?: number;
   uncachedInputTokens?: number;
   cacheReadTokens?: number;
@@ -187,6 +205,10 @@ export interface PersistedBudgetRequestRecord {
   cacheReported: boolean;
   knownCostUsd?: number;
   costUnknown?: boolean;
+  /** 冻结的请求级费用分项快照（含币种、来源、状态）。 */
+  costBreakdown?: RequestCostBreakdown;
+  /** 实际报告的模型 ID。 */
+  actualModelId?: string;
   outcome: 'complete' | 'cancelled' | 'error' | 'blocked';
   retryReason?: string;
   duplicateSuppressed?: boolean;
@@ -194,8 +216,12 @@ export interface PersistedBudgetRequestRecord {
 
 /** 持久化的单请求已结算状态（支撑跨重启幂等去重、乱序合成回滚与同请求流式快照合并）。 */
 export interface PersistedSettledRequestState {
-  source: 'relay' | 'adapter' | 'provider' | 'cli';
+  source: 'relay' | 'adapter' | 'provider' | 'cli' | 'estimated';
+  usageEstimated?: boolean;
   turnKey?: string;
+  turnId?: string;
+  modelId?: string;
+  actualModelId?: string;
   isSynthetic?: boolean;
   inputTokens: number;
   uncachedInputTokens: number;
@@ -204,6 +230,10 @@ export interface PersistedSettledRequestState {
   outputTokens: number;
   costUsd: number;
   costKnown: boolean;
+  /** 冻结的价格快照：null 明确表示启动时价格未知（禁止回溯套用新价），undefined 仅用于旧记录兼容。 */
+  pricingSnapshot?: ModelPricingRecord | null;
+  /** 冻结的请求级费用分项（用于多币种总账与明细严格守恒）。 */
+  costBreakdown?: RequestCostBreakdown;
   hasUsage: boolean;
   cacheReported: boolean;
   cacheCreationReported: boolean;
@@ -236,10 +266,14 @@ export interface PersistedReconciledTurnState {
   updatedAt: string;
 }
 
-/** 持久化的在途请求预留（防止请求在途时进程崩溃重启导致预算穿透）。 */
+/** 持久化的在途请求预留（防止请求在途时进程崩溃重启导致预算穿透，并冻结启动时计价快照）。 */
 export interface PersistedInFlightReservation {
   reservationId: string;
   requestId?: string;
+  modelId?: string;
+  /** 请求启动时冻结的价格快照（null 表示启动时价格未知）。 */
+  pricingSnapshot?: ModelPricingRecord | null;
+  pricingFrozenAt?: string;
   estimatedInputTokens: number;
   estimatedUncachedTokens: number;
   estimatedCostUsd: number;
@@ -284,6 +318,8 @@ export interface PersistedTaskBudgetRecord {
   estimatedOutputBoundSeen?: boolean;
   /** 按实际模型路由记录真实缓存统计（禁止跨模型/跨路由复用旧命中率）。 */
   routeCacheStats?: Record<string, { reportedRequests: number; reportedInputTokens: number; cacheReadTokens: number }>;
+  /** 按币种分桶的权威费用汇总（严格由冻结快照聚合，不直接跨币种相加）。 */
+  costSummary?: MultiCurrencyCostSummary;
   knownCostSumUsd: number;
   knownCostRequests: number;
   unknownCostRequests: number;
@@ -316,6 +352,9 @@ type ActiveReservation = {
   estimatedInputTokens: number;
   estimatedUncachedTokens: number;
   estimatedCostUsd: number;
+  /** 请求启动时冻结的价格快照；null 表示启动时未知，undefined 表示无预留路径。 */
+  pricingSnapshot?: ModelPricingRecord | null;
+  pricingFrozenAt?: string;
   streamInputTokens: number;
   streamUncachedTokens: number;
   streamCacheReadTokens: number;
@@ -424,6 +463,13 @@ export class TaskBudgetLedger {
   private readonly persistence?: TaskBudgetPersistence;
   private readonly defaultLimitOverride?: (kind: TaskBudgetKind, modelId?: string) => Partial<TaskBudgetLimit> | undefined;
   private readonly pricingResolver?: (modelId?: string) => ModelPricing | undefined;
+  private readonly unifiedPricingResolver?: (ctx: {
+    providerId?: string;
+    connectionId?: string;
+    providerName?: string;
+    modelId?: string;
+    modelSource?: 'native' | 'creaone';
+  }) => ModelPricingRecord | undefined;
   private readonly prefixStore?: PromptCacheDiagnosticsStore;
   private readonly onWarning?: (snapshot: TaskBudgetSnapshot, dimension: TaskBudgetDimension) => void;
   private readonly onPaused?: (snapshot: TaskBudgetSnapshot) => void;
@@ -434,6 +480,13 @@ export class TaskBudgetLedger {
     persistAsync?: (record: PersistedTaskBudgetRecord) => void;
     defaultLimitOverride?: (kind: TaskBudgetKind, modelId?: string) => Partial<TaskBudgetLimit> | undefined;
     pricingResolver?: (modelId?: string) => ModelPricing | undefined;
+    unifiedPricingResolver?: (ctx: {
+      providerId?: string;
+      connectionId?: string;
+      providerName?: string;
+      modelId?: string;
+      modelSource?: 'native' | 'creaone';
+    }) => ModelPricingRecord | undefined;
     prefixStore?: PromptCacheDiagnosticsStore;
     onWarning?: (snapshot: TaskBudgetSnapshot, dimension: TaskBudgetDimension) => void;
     onPaused?: (snapshot: TaskBudgetSnapshot) => void;
@@ -442,6 +495,7 @@ export class TaskBudgetLedger {
     this.persistAsync = options.persistAsync;
     this.defaultLimitOverride = options.defaultLimitOverride;
     this.pricingResolver = options.pricingResolver;
+    this.unifiedPricingResolver = options.unifiedPricingResolver;
     this.prefixStore = options.prefixStore;
     this.onWarning = options.onWarning;
     this.onPaused = options.onPaused;
@@ -709,7 +763,7 @@ export class TaskBudgetLedger {
       return { knownCostUsd: rounded, costStatus: 'partial' };
     }
     // 使用内置参考单价目录（非实际连接已确认费率）时必须诚实标记为 estimated，避免误作精确账单。
-    if (record.unverifiedPricingSeen || !this.pricingResolver) {
+    if (record.unverifiedPricingSeen || (!this.pricingResolver && !this.unifiedPricingResolver)) {
       return { knownCostUsd: rounded, costStatus: 'estimated' };
     }
     return { knownCostUsd: rounded, costStatus: 'exact' };
@@ -750,8 +804,111 @@ export class TaskBudgetLedger {
     return undefined;
   }
 
-  private resolvePricing(modelId?: string): ModelPricing | undefined {
-    return this.resolvePricingInfo(modelId)?.pricing;
+  /**
+   * 解析完整的统一模型价格记录（支持多币种、阶梯费率、订阅制、来源与 verified 标注）。
+   * 优先级：unifiedPricingResolver > 旧 pricingResolver > 内置参考价 > undefined。
+   */
+  private resolvePricingRecord(ctx: Pick<TaskBudgetContext, 'providerId' | 'connectionId' | 'providerName' | 'modelId' | 'actualModelId' | 'modelSource'>): ModelPricingRecord | undefined {
+    const effectiveModelId = ctx.actualModelId?.trim() || ctx.modelId?.trim();
+    if (this.unifiedPricingResolver) {
+      const resolved = this.unifiedPricingResolver({
+        providerId: ctx.providerId,
+        connectionId: ctx.connectionId,
+        providerName: ctx.providerName,
+        modelId: effectiveModelId,
+        modelSource: ctx.modelSource,
+      });
+      if (resolved) return resolved;
+    }
+    const legacy = this.resolvePricingInfo(effectiveModelId);
+    if (legacy) {
+      return {
+        currency: 'USD',
+        billingMode: 'payg',
+        inputPerMillion: legacy.pricing.inputPerMillionUsd,
+        outputPerMillion: legacy.pricing.outputPerMillionUsd,
+        ...(legacy.pricing.cacheReadPerMillionUsd !== undefined ? { cacheReadPerMillion: legacy.pricing.cacheReadPerMillionUsd } : {}),
+        ...(legacy.pricing.cacheCreationPerMillionUsd !== undefined ? { cacheWritePerMillion: legacy.pricing.cacheCreationPerMillionUsd } : {}),
+        source: legacy.verified ? 'provider_quote' : 'official',
+        verified: legacy.verified,
+      };
+    }
+    return undefined;
+  }
+
+  /**
+   * 从已结算请求的冻结快照严格重算记录级与阶段级多币种费用汇总。
+   * 数学上保证总账恒等于请求明细之和，且后续目录更新/改价绝不改变历史金额。
+   */
+  private recomputeCostSummaries(record: PersistedTaskBudgetRecord): void {
+    const totalSummary = emptyMultiCurrencyCostSummary();
+    const byBreakdown = new Map<string, MultiCurrencyCostSummary>();
+    const settledList = Object.values(record.settledRequests ?? {});
+    for (const s of settledList) {
+      if (!s.costBreakdown) continue;
+      addBreakdownToCostSummary(totalSummary, s.costBreakdown, 1);
+      let bSummary = byBreakdown.get(s.breakdownKey);
+      if (!bSummary) {
+        bSummary = emptyMultiCurrencyCostSummary();
+        byBreakdown.set(s.breakdownKey, bSummary);
+      }
+      addBreakdownToCostSummary(bSummary, s.costBreakdown, 1);
+    }
+    // 兼容无冻结快照的旧历史账本（不伪造扣费，仅在有明细时回写）
+    if (settledList.some(s => s.costBreakdown)) {
+      record.costSummary = totalSummary;
+      for (const [key, item] of Object.entries(record.breakdowns)) {
+        item.costSummary = byBreakdown.get(key) ?? emptyMultiCurrencyCostSummary();
+      }
+    }
+  }
+
+  /**
+   * 基于单一账本汇总指定会话的累计费用与当前轮次费用（严格按币种分桶，绝不跨币种相加）。
+   * 若当前轮次尚无已结算请求则返回空汇总，绝不把上一轮当成本轮。
+   */
+  sessionCostSummary(sessionId: string, activeTurnId?: string): {
+    sessionCostSummary: MultiCurrencyCostSummary;
+    turnCostSummary: MultiCurrencyCostSummary;
+  } {
+    const recordsById = new Map<string, PersistedTaskBudgetRecord>();
+    const persisted = (this.persistence as { listSessionTaskBudgetLedgers?: (sid: string) => PersistedTaskBudgetRecord[] } | undefined)
+      ?.listSessionTaskBudgetLedgers?.(sessionId) ?? [];
+    for (const rec of persisted) recordsById.set(rec.logicalTaskId, this.normalizeLoadedRecord(rec));
+    for (const rec of this.records.values()) {
+      if (rec.sessionId === sessionId) recordsById.set(rec.logicalTaskId, rec);
+    }
+
+    let sessionSummary = emptyMultiCurrencyCostSummary();
+    let turnSummary = emptyMultiCurrencyCostSummary();
+    for (const rec of recordsById.values()) {
+      if (rec.costSummary) {
+        sessionSummary = mergeMultiCurrencyCostSummaries(sessionSummary, rec.costSummary);
+      } else if (rec.knownCostRequests > 0 && rec.knownCostSumUsd > 0) {
+        // 旧记录未含多币种快照时，标记为估算下界 USD（兼容升级前的历史账本）
+        addBreakdownToCostSummary(sessionSummary, {
+          currency: 'USD',
+          total: Math.round(rec.knownCostSumUsd * 1_000_000) / 1_000_000,
+          inputCost: 0,
+          outputCost: 0,
+          cacheReadCost: 0,
+          cacheWriteCost: 0,
+          status: rec.unknownCostRequests > 0 ? 'partial' : 'estimated',
+          billingMode: 'payg',
+          source: 'official',
+          verified: false,
+        }, 1);
+      }
+      if (activeTurnId) {
+        for (const s of Object.values(rec.settledRequests ?? {})) {
+          if (s.turnId !== activeTurnId) continue;
+          if (s.costBreakdown) {
+            addBreakdownToCostSummary(turnSummary, s.costBreakdown, 1);
+          }
+        }
+      }
+    }
+    return { sessionCostSummary: sessionSummary, turnCostSummary: turnSummary };
   }
 
   /** 构建对外只读的预算状态快照。 */
@@ -768,7 +925,7 @@ export class TaskBudgetLedger {
     );
     const guarded = this.guardedTotals(record);
     const inFlight = this.activeTotals(record);
-    const hasVerifiedPricingSource = Boolean(this.pricingResolver) ||
+    const hasVerifiedPricingSource = Boolean(this.pricingResolver || this.unifiedPricingResolver) ||
       (record.requests > 0 && !record.unverifiedPricingSeen);
     const hardCostGuaranteed = record.controlMode === 'enforced_pre_request' &&
       hasVerifiedPricingSource &&
@@ -804,6 +961,7 @@ export class TaskBudgetLedger {
         outputTokens: record.outputTokens,
         knownCostUsd,
         costStatus,
+        ...(record.costSummary ? { costSummary: structuredClone(record.costSummary) } : {}),
         usageCompleteness: this.usageCompletenessOf(record),
         ...(guarded.estimatedFallbackInputTokens > 0 ? { estimatedTokensIncluded: guarded.estimatedFallbackInputTokens } : {}),
         ...(inFlight.staleInFlight > 0 ? { unreconciledInFlightRequests: inFlight.staleInFlight } : {}),
@@ -993,12 +1151,8 @@ export class TaskBudgetLedger {
     const record = this.getOrCreate(ctx, options.limitsOverride);
     const estInput = Math.max(0, Math.trunc(options.estimatedInputTokens ?? 0));
     const inputTokenExact = options.inputTokenExact === true;
-    const pricingVerified = options.pricingVerified === true || Boolean(this.pricingResolver);
     if (!inputTokenExact) {
       record.estimatedInputSeen = true;
-    }
-    if (!pricingVerified) {
-      record.unverifiedPricingSeen = true;
     }
     // 发送前硬预算一律按冷启动 100% 未命中保守预留，禁止借用旧模型高缓存命中率。
     const estUncached = this.estimateUncachedTokens(record, estInput, options.estimatedUncachedTokens);
@@ -1012,10 +1166,46 @@ export class TaskBudgetLedger {
     if (explicitMaxOut === undefined && explicitEstOut === undefined) {
       record.estimatedOutputBoundSeen = true;
     }
-    const pricingInfo = this.resolvePricingInfo(ctx.modelId);
-    const pricing = pricingInfo?.pricing;
-    if (pricingInfo && !pricingInfo.verified) {
+    const pricingRecord = this.resolvePricingRecord(ctx);
+    // 请求启动时立即冻结价格快照（null 明确表示启动时价格未知）；后续 settle/updateStream/重启恢复一律沿用。
+    const frozenSnapshot: ModelPricingRecord | null =
+      pricingRecord && pricingRecord.source !== 'unknown'
+        ? structuredClone(pricingRecord)
+        : null;
+    const pricingVerified = options.pricingVerified === true || Boolean(
+      frozenSnapshot && frozenSnapshot.verified && frozenSnapshot.billingMode !== 'subscription',
+    );
+    if (!pricingVerified) {
       record.unverifiedPricingSeen = true;
+    }
+    // 仅 USD 费率参与既有 USD 硬费用预留；阶梯价取各档最保守最高单价，避免超配穿透上限。
+    let pricing: ModelPricing | undefined;
+    if (frozenSnapshot && frozenSnapshot.currency === 'USD' && frozenSnapshot.billingMode !== 'unknown') {
+      const tiers = frozenSnapshot.tiers?.length ? frozenSnapshot.tiers : [];
+      const inRate = Math.max(
+        frozenSnapshot.inputPerMillion ?? 0,
+        ...tiers.map(t => t.inputPerMillion),
+      );
+      const outRate = Math.max(
+        frozenSnapshot.outputPerMillion ?? 0,
+        ...tiers.map(t => t.outputPerMillion),
+      );
+      const readCandidates = [
+        ...(frozenSnapshot.cacheReadPerMillion !== undefined ? [frozenSnapshot.cacheReadPerMillion] : []),
+        ...tiers.flatMap(t => t.cacheReadPerMillion !== undefined ? [t.cacheReadPerMillion] : []),
+      ];
+      const writeCandidates = [
+        ...(frozenSnapshot.cacheWritePerMillion !== undefined ? [frozenSnapshot.cacheWritePerMillion] : []),
+        ...tiers.flatMap(t => t.cacheWritePerMillion !== undefined ? [t.cacheWritePerMillion] : []),
+      ];
+      if (frozenSnapshot.billingMode === 'free' || inRate > 0 || outRate > 0 || frozenSnapshot.inputPerMillion !== undefined || frozenSnapshot.outputPerMillion !== undefined) {
+        pricing = {
+          inputPerMillionUsd: inRate,
+          outputPerMillionUsd: outRate,
+          ...(readCandidates.length ? { cacheReadPerMillionUsd: Math.max(...readCandidates) } : {}),
+          ...(writeCandidates.length ? { cacheCreationPerMillionUsd: Math.max(...writeCandidates) } : {}),
+        };
+      }
     }
     const estCostUsd = pricing
       ? computeConservativeReserveCostUsd(pricing, {
@@ -1090,6 +1280,8 @@ export class TaskBudgetLedger {
       estimatedInputTokens: estInput,
       estimatedUncachedTokens: estUncached,
       estimatedCostUsd: estCostUsd,
+      pricingSnapshot: frozenSnapshot,
+      pricingFrozenAt: at,
       streamInputTokens: 0,
       streamUncachedTokens: 0,
       streamCacheReadTokens: 0,
@@ -1104,6 +1296,9 @@ export class TaskBudgetLedger {
     const persistedEntry: PersistedInFlightReservation = {
       reservationId,
       ...(options.requestId ? { requestId: options.requestId } : {}),
+      ...(ctx.modelId ? { modelId: ctx.modelId } : {}),
+      pricingSnapshot: frozenSnapshot ? structuredClone(frozenSnapshot) : null,
+      pricingFrozenAt: at,
       estimatedInputTokens: estInput,
       estimatedUncachedTokens: estUncached,
       estimatedCostUsd: estCostUsd,
@@ -1141,14 +1336,19 @@ export class TaskBudgetLedger {
         if (read !== undefined) reservation.streamCacheReadTokens = Math.max(reservation.streamCacheReadTokens, read);
         if (creation !== undefined) reservation.streamCacheCreationTokens = Math.max(reservation.streamCacheCreationTokens, creation);
         if (output !== undefined) reservation.streamOutputTokens = Math.max(reservation.streamOutputTokens, output);
-        const cost = computeKnownRequestCostUsd(this.resolvePricing(ctx.modelId), {
+        // 流式阶段严格沿用请求启动时冻结的价格快照，禁止重查最新费率。
+        const streamCostResult = computeNormalizedRequestCost(reservation.pricingSnapshot ?? undefined, {
           inputTokens: reservation.streamInputTokens || undefined,
           uncachedInputTokens: reservation.streamUncachedTokens || undefined,
           cacheReadInputTokens: reservation.streamCacheReadTokens || undefined,
           cacheCreationInputTokens: reservation.streamCacheCreationTokens || undefined,
           outputTokens: reservation.streamOutputTokens || undefined,
+          cacheReported: Boolean(usage.cacheReported),
+          cacheCreationReported: Boolean(usage.cacheCreationReported),
         });
-        if (cost !== undefined) reservation.streamCostUsd = Math.max(reservation.streamCostUsd, cost);
+        if (reservation.pricingSnapshot?.currency === 'USD' && streamCostResult.total !== null) {
+          reservation.streamCostUsd = Math.max(reservation.streamCostUsd, streamCostResult.total);
+        }
         const g = this.guardedTotals(record);
         const liveTotals = this.activeTotals(record);
         const dim = this.checkDimension(record, {
@@ -1166,9 +1366,10 @@ export class TaskBudgetLedger {
         reservation.settled = true;
         this.reservations.delete(reservationId);
         this.removePersistedReservation(record, reservationId);
-        const settlePricing = this.resolvePricingInfo(ctx.modelId);
-        if (settlePricing && !settlePricing.verified) record.unverifiedPricingSeen = true;
-        this.commitSettledRequest(record, reservation, usage, settlePricing?.pricing, false, Boolean(settlePricing?.verified));
+        // 结算时严格沿用启动时冻结的 pricingSnapshot（含 null 未知态），绝不重新查价。
+        const frozenSnap = reservation.pricingSnapshot ?? undefined;
+        if (frozenSnap && !frozenSnap.verified) record.unverifiedPricingSeen = true;
+        this.commitSettledRequest(record, reservation, usage, undefined, false, Boolean(frozenSnap?.verified));
       },
       cancel: () => {
         if (reservation.settled) return;
@@ -1225,6 +1426,7 @@ export class TaskBudgetLedger {
       }
     }
     delete record.settledRequests![syntheticId];
+    this.recomputeCostSummaries(record);
   }
 
   /** 回滚某 turnKey 此前已提前应用的终态汇总残差。 */
@@ -1387,16 +1589,84 @@ export class TaskBudgetLedger {
     const uncached = finiteNonNegative(usage.uncachedInputTokens) ??
       (input !== undefined ? Math.max(0, input - (read ?? 0) - (creation ?? 0)) : undefined);
     const output = finiteNonNegative(usage.outputTokens);
-    const hasUsage = input !== undefined || output !== undefined;
+    const isEstimatedUsage = usage.source === 'estimated' || usage.usageEstimated === true;
+    // 无供应商实报 usage 的纯本地估算结果不计入“已实报”，以完整保留保守预算守卫下界。
+    const hasUsage = (input !== undefined || output !== undefined) && !isEstimatedUsage;
 
-    const cost = computeKnownRequestCostUsd(pricing, {
-      inputTokens: input,
-      uncachedInputTokens: uncached,
-      cacheReadInputTokens: read,
-      cacheCreationInputTokens: creation,
-      outputTokens: output,
+    // 重启恢复闭环：若调用方未携带内存预留快照，从持久化在途预留记录中按 requestId 恢复启动时冻结的费率（并清理已结算预留）。
+    let recoveredInFlight: PersistedInFlightReservation | undefined;
+    if (reservation.pricingSnapshot === undefined && record.inFlightReservations?.length) {
+      const idx = record.inFlightReservations.findIndex(item => item.requestId === requestId);
+      if (idx >= 0) {
+        recoveredInFlight = record.inFlightReservations[idx];
+        record.inFlightReservations.splice(idx, 1);
+      }
+    }
+    const inFlightFrozenSnapshot = reservation.pricingSnapshot !== undefined
+      ? reservation.pricingSnapshot
+      : recoveredInFlight?.pricingSnapshot;
+    const launchModelId = (recoveredInFlight?.modelId || reservation.context.modelId || '').trim().toLowerCase();
+    const isDynamicLaunchModel = launchModelId.startsWith('auto/') || launchModelId.startsWith('group/');
+    const reportedActualModel = usage.actualModelId?.trim() || reservation.context.actualModelId?.trim();
+    const effectiveModelId = reportedActualModel || reservation.context.modelId || recoveredInFlight?.modelId;
+
+    // 冻结优先级：
+    // 1. 同一 requestId 已结算记录中已冻结的快照（含显式 null 未知）；
+    // 2. 请求启动时预留冻结的快照（仅动态路由 auto/*、group/* 在启动未知且首次报出明确 actualModelId 时允许按实际模型解析一次）；
+    // 3. 既无已结算也无在途预留（无预留观察/合成对账）时，按当前上下文解析并冻结。
+    let frozenPricingRecord: ModelPricingRecord | null | undefined;
+    if (existing && existing.pricingSnapshot !== undefined) {
+      frozenPricingRecord = existing.pricingSnapshot;
+    } else if (inFlightFrozenSnapshot !== undefined) {
+      if (
+        inFlightFrozenSnapshot === null &&
+        isDynamicLaunchModel &&
+        reportedActualModel &&
+        reportedActualModel.toLowerCase() !== launchModelId
+      ) {
+        const resolvedActual = this.resolvePricingRecord({ ...reservation.context, actualModelId: reportedActualModel });
+        frozenPricingRecord = resolvedActual && resolvedActual.source !== 'unknown' ? structuredClone(resolvedActual) : null;
+      } else {
+        frozenPricingRecord = inFlightFrozenSnapshot;
+      }
+    } else {
+      const resolvedNow = this.resolvePricingRecord({ ...reservation.context, actualModelId: reportedActualModel });
+      if (resolvedNow && resolvedNow.source !== 'unknown') {
+        frozenPricingRecord = structuredClone(resolvedNow);
+      } else if (pricing) {
+        frozenPricingRecord = {
+          currency: 'USD',
+          billingMode: 'payg',
+          inputPerMillion: pricing.inputPerMillionUsd,
+          outputPerMillion: pricing.outputPerMillionUsd,
+          ...(pricing.cacheReadPerMillionUsd !== undefined ? { cacheReadPerMillion: pricing.cacheReadPerMillionUsd } : {}),
+          ...(pricing.cacheCreationPerMillionUsd !== undefined ? { cacheWritePerMillion: pricing.cacheCreationPerMillionUsd } : {}),
+          source: pricingVerified ? 'provider_quote' : 'official',
+          verified: pricingVerified,
+        };
+      } else {
+        frozenPricingRecord = null;
+      }
+    }
+    const costBreakdown: RequestCostBreakdown = computeNormalizedRequestCost(frozenPricingRecord ?? undefined, {
+      inputTokens: input ?? existing?.inputTokens,
+      uncachedInputTokens: uncached ?? existing?.uncachedInputTokens,
+      cacheReadInputTokens: read ?? (existing?.cacheReported ? existing.cacheReadTokens : undefined),
+      cacheCreationInputTokens: creation ?? (existing?.cacheCreationReported ? existing.cacheCreationTokens : undefined),
+      outputTokens: output ?? existing?.outputTokens,
+      cacheReported: Boolean(usage.cacheReported || existing?.cacheReported),
+      cacheCreationReported: Boolean(usage.cacheCreationReported || existing?.cacheCreationReported),
+      usageEstimated: isEstimatedUsage,
     });
-    if (!pricing) record.unknownPriceSeen = true;
+    if ((frozenPricingRecord && !frozenPricingRecord.verified) || isEstimatedUsage) {
+      record.unverifiedPricingSeen = true;
+    }
+
+    // 兼容旧账本字段：严格基于冻结快照计算，仅 USD 且有确切金额时并入 knownCostSumUsd，绝不回退动态 pricing。
+    const cost = frozenPricingRecord && frozenPricingRecord.currency === 'USD' && costBreakdown.total !== null
+      ? costBreakdown.total
+      : undefined;
+    if (!frozenPricingRecord) record.unknownPriceSeen = true;
 
     const effectivePhase = usage.outcome === 'error' ? 'failed_attempt' : (reservation.context.phase ?? 'main');
     const item = this.ensureBreakdown(record, { ...reservation.context, phase: effectivePhase });
@@ -1498,8 +1768,16 @@ export class TaskBudgetLedger {
       existing.cacheCreationTokens = newCreation;
       existing.outputTokens = newOutput;
       existing.costUsd = newCost;
+      if (existing.pricingSnapshot === undefined) {
+        existing.pricingSnapshot = frozenPricingRecord ? structuredClone(frozenPricingRecord) : null;
+      }
+      existing.costBreakdown = costBreakdown;
+      existing.usageEstimated = isEstimatedUsage ? true : undefined;
+      if (usage.actualModelId) existing.actualModelId = usage.actualModelId;
+      if (reservation.context.turnId && !existing.turnId) existing.turnId = reservation.context.turnId;
       if (usage.turnKey && !existing.turnKey) existing.turnKey = usage.turnKey;
       existing.updatedAt = new Date().toISOString();
+      this.recomputeCostSummaries(record);
 
       this.pushRecentRequest(record, {
         requestId,
@@ -1568,7 +1846,7 @@ export class TaskBudgetLedger {
       if (output !== undefined) item.outputTokens += output;
       if (cost !== undefined) {
         item.knownCostUsd = Math.round(((item.knownCostUsd ?? 0) + cost) * 1_000_000) / 1_000_000;
-        const settledCostStatus: TaskCostStatus = pricingVerified && !record.unverifiedPricingSeen ? 'exact' : 'estimated';
+        const settledCostStatus: TaskCostStatus = pricingVerified && !record.unverifiedPricingSeen && !isEstimatedUsage ? 'exact' : 'estimated';
         if (item.costStatus === 'unknown' || (item.costStatus === 'exact' && settledCostStatus === 'estimated')) {
           item.costStatus = settledCostStatus;
         }
@@ -1591,7 +1869,11 @@ export class TaskBudgetLedger {
 
       const settledState: PersistedSettledRequestState = {
         source: usage.source,
+        ...(isEstimatedUsage ? { usageEstimated: true } : {}),
         ...(usage.turnKey ? { turnKey: usage.turnKey } : {}),
+        ...(reservation.context.turnId ? { turnId: reservation.context.turnId } : {}),
+        ...(effectiveModelId ? { modelId: effectiveModelId } : {}),
+        ...(usage.actualModelId ? { actualModelId: usage.actualModelId } : {}),
         ...(isSynthetic ? { isSynthetic: true } : {}),
         inputTokens: input ?? 0,
         uncachedInputTokens: uncached ?? 0,
@@ -1600,6 +1882,8 @@ export class TaskBudgetLedger {
         outputTokens: output ?? 0,
         costUsd: cost ?? 0,
         costKnown: cost !== undefined,
+        pricingSnapshot: frozenPricingRecord ? structuredClone(frozenPricingRecord) : null,
+        costBreakdown,
         hasUsage,
         cacheReported: Boolean(usage.cacheReported),
         cacheCreationReported: Boolean(usage.cacheCreationReported),
@@ -1612,6 +1896,7 @@ export class TaskBudgetLedger {
       };
       record.settledRequests[requestId] = settledState;
       pruneMapObject(record.settledRequests, MAX_SETTLED_REQUESTS);
+      this.recomputeCostSummaries(record);
 
       // 按实际路由隔离记录真实缓存统计
       if (!isSynthetic && usage.cacheReported && input !== undefined) {
@@ -1634,6 +1919,7 @@ export class TaskBudgetLedger {
         providerName: reservation.context.providerName,
         modelId: reservation.context.modelId,
         source: usage.source,
+        ...(isEstimatedUsage ? { usageEstimated: true } : {}),
         ...(input !== undefined ? { inputTokens: input } : {}),
         ...(uncached !== undefined ? { uncachedInputTokens: uncached } : {}),
         ...(read !== undefined ? { cacheReadTokens: read } : {}),
@@ -1641,6 +1927,8 @@ export class TaskBudgetLedger {
         ...(output !== undefined ? { outputTokens: output } : {}),
         cacheReported: Boolean(usage.cacheReported),
         ...(cost !== undefined ? { knownCostUsd: Math.round(cost * 1_000_000) / 1_000_000 } : { costUnknown: true }),
+        costBreakdown,
+        ...(usage.actualModelId ? { actualModelId: usage.actualModelId } : {}),
         outcome: usage.outcome ?? 'complete',
         ...(reservation.context.retryReason ? { retryReason: reservation.context.retryReason } : {}),
       });

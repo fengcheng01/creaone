@@ -471,6 +471,7 @@ export interface WorkbenchContextValue extends ReturnType<typeof useAppearance> 
   deleteModel: (id: string) => Promise<void>;
   testModel: (id: string, modelId?: string) => Promise<ModelCheckReport | null>;
   discoverModels: (input: DiscoverModelsInput) => Promise<DiscoverModelsResult | null>;
+  reloadModels?: () => Promise<void>;
   magpieStatus: MagpieStatusData | null;
   refreshMagpieStatus: (silent?: boolean, force?: boolean) => Promise<MagpieStatusData | null>;
   syncMagpieModels: (input: SyncMagpieInput) => Promise<boolean>;

@@ -19,6 +19,8 @@ import type {
   WorkflowAttachmentRef, WorkflowGraphRecord, WorkflowGraphsState, WorkflowRun, WorkflowStageRecord, SessionHandoffSelection,
   UtilityModelTarget, UtilityUsageLogEntry, UtilityUsageStatus, UtilityUsageSummary,
   StoredVisionCapabilityRecord, AgentModelProtocol,
+  ModelDependencyItem, ModelLifecycleState, ModelPricingRecord, ModelSpecOverrideRecord,
+  RawProviderPricingMetadata,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import { aggregateToolCallCapabilities } from '../shared/mcp-tool-meta.ts';
@@ -3221,7 +3223,8 @@ export class Store extends DatabaseConnection {
   /** 最近一条带 turnId 的事件所属轮次；会话没有活跃轮次时用于确定遥测归属。 */
   latestEventTurnId(id: string) {
     return this.get<{ turnId: string }>('SELECT json_extract(payload_json,\'$.turnId\') AS turnId FROM events WHERE session_id=? ' +
-      'AND json_valid(payload_json) AND typeof(json_extract(payload_json,\'$.turnId\'))=\'text\' ORDER BY seq DESC LIMIT 1', id)?.turnId;
+      'AND json_valid(payload_json) AND typeof(json_extract(payload_json,\'$.turnId\'))=\'text\' ' +
+      'AND json_extract(payload_json,\'$.turnId\')!=\'\' ORDER BY seq DESC LIMIT 1', id)?.turnId;
   }
 
   deleteSession(id: string) {
@@ -4016,6 +4019,23 @@ export class Store extends DatabaseConnection {
     usage.sessionId, usage.turnId, JSON.stringify(usage));
   }
 
+  /** 读取某会话关联的全部统一逻辑任务预算账本（单账本权威费用汇总来源）。 */
+  listSessionTaskBudgetLedgers(sessionId: string): import('../runtime/task-budget.ts').PersistedTaskBudgetRecord[] {
+    const rows = this.all<{ json: string }>(
+      'SELECT ledger_json AS json FROM task_budget_ledgers WHERE session_id=? ORDER BY updated_at ASC',
+      sessionId,
+    );
+    const out: import('../runtime/task-budget.ts').PersistedTaskBudgetRecord[] = [];
+    for (const row of rows) {
+      try {
+        out.push(JSON.parse(row.json) as import('../runtime/task-budget.ts').PersistedTaskBudgetRecord);
+      } catch {
+        // 损坏记录安全跳过，不阻断会话加载
+      }
+    }
+    return out;
+  }
+
   /** 读取持久化的统一逻辑任务预算账本。 */
   loadTaskBudgetLedger(logicalTaskId: string) {
     const row = this.get<{ json: string }>(
@@ -4310,9 +4330,10 @@ export class Store extends DatabaseConnection {
         this.invalidateModelConnectionSpecs(id, removedModels);
         this.invalidateModelVisionCapabilities(id, { removedModels });
       }
-      // 协议、地址或凭据变化时清理该供应商的全部旧视觉测试结果，防止错继承。
+      // 协议、地址或凭据变化时清理该供应商的全部旧视觉测试结果，防止错继承，并递增规格世代号使在途旧请求失效。
       if (old && (old.apiType !== input.apiType || old.baseUrl !== input.baseUrl || old.keyCipher !== key)) {
         this.invalidateModelVisionCapabilities(id);
+        this.bumpProviderSpecGeneration(id);
       }
     });
     return this.provider(id);
@@ -4485,6 +4506,10 @@ export class Store extends DatabaseConnection {
       }
       this.invalidateModelConnectionSpecs(id);
       this.invalidateModelVisionCapabilities(id);
+      this.run('DELETE FROM model_spec_overrides WHERE provider_id=?', id);
+      this.run('DELETE FROM model_pricing_configs WHERE provider_id=?', id);
+      this.run('DELETE FROM model_lifecycle_states WHERE provider_id=?', id);
+      this.bumpProviderSpecGeneration(id);
     });
   }
 
@@ -4574,6 +4599,27 @@ export class Store extends DatabaseConnection {
           }
           if (typeof raw.supportsVision === 'boolean') {
             metadata.supportsVision = raw.supportsVision;
+          }
+          if (Array.isArray(raw.inputModalities)) {
+            const list = raw.inputModalities.filter((item): item is string => typeof item === 'string' && Boolean(item.trim()));
+            if (list.length) metadata.inputModalities = list;
+          }
+          if (Array.isArray(raw.outputModalities)) {
+            const list = raw.outputModalities.filter((item): item is string => typeof item === 'string' && Boolean(item.trim()));
+            if (list.length) metadata.outputModalities = list;
+          }
+          if (typeof raw.supportsTools === 'boolean') metadata.supportsTools = raw.supportsTools;
+          if (typeof raw.supportsStructuredOutput === 'boolean') metadata.supportsStructuredOutput = raw.supportsStructuredOutput;
+          if (typeof raw.supportsReasoning === 'boolean') metadata.supportsReasoning = raw.supportsReasoning;
+          if (Array.isArray(raw.supportedReasoningLevels)) {
+            const levels = normalizeExplicitReasoningLevels(raw.supportedReasoningLevels.filter((item): item is string => typeof item === 'string'));
+            if (levels.length) metadata.supportedReasoningLevels = levels;
+          }
+          if (raw.routingMemberCapabilities && typeof raw.routingMemberCapabilities === 'object' && !Array.isArray(raw.routingMemberCapabilities)) {
+            metadata.routingMemberCapabilities = raw.routingMemberCapabilities as ModelConnectionMetadata['routingMemberCapabilities'];
+          }
+          if (raw.providerPricing && typeof raw.providerPricing === 'object' && !Array.isArray(raw.providerPricing)) {
+            metadata.providerPricing = raw.providerPricing as RawProviderPricingMetadata;
           }
           if (Object.keys(metadata).length) models[modelId] = metadata;
         }
@@ -4754,6 +4800,375 @@ export class Store extends DatabaseConnection {
         JSON.stringify(cache),
       );
     }
+  }
+
+  /** 查询供应商规格配置世代号（地址、协议、Key 变更或删除时递增，废止在途旧探测/旧请求）。 */
+  providerSpecGeneration(providerId: string): number {
+    const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='provider_spec_generations_v1'");
+    if (!row) return 0;
+    try {
+      const map = JSON.parse(row.value) as Record<string, unknown>;
+      const val = map[providerId];
+      return typeof val === 'number' && Number.isSafeInteger(val) && val >= 0 ? val : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  bumpProviderSpecGeneration(providerId: string): number {
+    const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='provider_spec_generations_v1'");
+    let map: Record<string, number> = {};
+    if (row) {
+      try {
+        const parsed = JSON.parse(row.value) as Record<string, unknown>;
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) map[k] = v;
+        }
+      } catch { map = {}; }
+    }
+    const next = (map[providerId] ?? 0) + 1;
+    map[providerId] = next;
+    this.run(
+      "INSERT INTO app_settings VALUES ('provider_spec_generations_v1',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+      JSON.stringify(map),
+    );
+    return next;
+  }
+
+  /** 读取单模型统一规格覆盖（兼容回落旧 model_context_overrides）。 */
+  modelSpecOverride(providerId: string, modelId: string, connectionId = 'provider'): ModelSpecOverrideRecord | undefined {
+    const row = this.get<{ json: string }>(
+      'SELECT override_json AS json FROM model_spec_overrides WHERE provider_id=? AND connection_id=? AND model_id=?',
+      providerId, connectionId, modelId,
+    );
+    let override: ModelSpecOverrideRecord | undefined;
+    if (row) {
+      try {
+        override = JSON.parse(row.json) as ModelSpecOverrideRecord;
+      } catch { override = undefined; }
+    }
+    // 兼容旧版上下文覆盖（仅在连接级为 provider 或新表无 totalContextWindow 时合并）
+    if (connectionId === 'provider') {
+      const legacyCtx = this.modelContextOverrides()[providerId]?.[modelId];
+      if (legacyCtx !== undefined && override?.totalContextWindow === undefined) {
+        override = {
+          ...(override ?? {}),
+          totalContextWindow: legacyCtx,
+          lockedFields: [...new Set([...(override?.lockedFields ?? []), 'totalContextWindow'])],
+        };
+      }
+    }
+    return override;
+  }
+
+  /** 保存单模型统一规格覆盖，并同步维护旧上下文覆盖与兼容推理档位以保持完全兼容。 */
+  saveModelSpecOverride(
+    providerId: string,
+    modelId: string,
+    override: ModelSpecOverrideRecord,
+    connectionId = 'provider',
+  ): ModelSpecOverrideRecord {
+    const now = new Date().toISOString();
+    const record: ModelSpecOverrideRecord = { ...override, updatedAt: now };
+    this.transaction(() => {
+      this.run(
+        `INSERT INTO model_spec_overrides(provider_id, connection_id, model_id, override_json, updated_at)
+         VALUES(?,?,?,?,?)
+         ON CONFLICT(provider_id, connection_id, model_id) DO UPDATE SET
+           override_json=excluded.override_json, updated_at=excluded.updated_at`,
+        providerId, connectionId, modelId, JSON.stringify(record), now,
+      );
+      if (connectionId === 'provider') {
+        if (record.totalContextWindow !== undefined) {
+          this.setModelContextOverride(providerId, modelId, record.totalContextWindow);
+        } else {
+          this.setModelContextOverride(providerId, modelId, 0);
+        }
+        if (record.reasoningLevels !== undefined) {
+          try {
+            const p = this.provider(providerId);
+            if (p.apiType === 'openai-compatible' && p.models.includes(modelId)) {
+              this.setProviderReasoning(providerId, modelId, record.reasoningLevels);
+            }
+          } catch { /* 非兼容协议或未加入列表时忽略 */ }
+        }
+      }
+    });
+    return record;
+  }
+
+  /** 清除单模型统一规格覆盖（恢复自动识别）。 */
+  deleteModelSpecOverride(providerId: string, modelId: string, connectionId = 'provider'): void {
+    this.transaction(() => {
+      this.run(
+        'DELETE FROM model_spec_overrides WHERE provider_id=? AND connection_id=? AND model_id=?',
+        providerId, connectionId, modelId,
+      );
+      if (connectionId === 'provider') {
+        this.setModelContextOverride(providerId, modelId, 0);
+      }
+    });
+  }
+
+  /** 读取单模型价格配置。 */
+  modelPricingConfig(providerId: string, modelId: string, connectionId = 'provider'): ModelPricingRecord | undefined {
+    const row = this.get<{ json: string }>(
+      'SELECT pricing_json AS json FROM model_pricing_configs WHERE provider_id=? AND connection_id=? AND model_id=?',
+      providerId, connectionId, modelId,
+    );
+    if (!row) return undefined;
+    try {
+      return JSON.parse(row.json) as ModelPricingRecord;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** 保存单模型价格配置。 */
+  saveModelPricingConfig(
+    providerId: string,
+    modelId: string,
+    pricing: ModelPricingRecord,
+    connectionId = 'provider',
+  ): ModelPricingRecord {
+    const now = new Date().toISOString();
+    const record: ModelPricingRecord = { ...pricing, updatedAt: now };
+    this.run(
+      `INSERT INTO model_pricing_configs(provider_id, connection_id, model_id, pricing_json, effective_from, updated_at)
+       VALUES(?,?,?,?,?,?)
+       ON CONFLICT(provider_id, connection_id, model_id) DO UPDATE SET
+         pricing_json=excluded.pricing_json, effective_from=excluded.effective_from, updated_at=excluded.updated_at`,
+      providerId, connectionId, modelId, JSON.stringify(record), record.effectiveFrom ?? now, now,
+    );
+    return record;
+  }
+
+  /** 删除单模型价格配置（恢复自动识别）。 */
+  deleteModelPricingConfig(providerId: string, modelId: string, connectionId = 'provider'): void {
+    this.run(
+      'DELETE FROM model_pricing_configs WHERE provider_id=? AND connection_id=? AND model_id=?',
+      providerId, connectionId, modelId,
+    );
+  }
+
+  /** 读取供应商下所有模型的生命周期状态。 */
+  modelLifecycleStates(providerId: string): Record<string, ModelLifecycleState> {
+    const rows = this.all<{
+      modelId: string; availability: string; hidden: number;
+      customName: string | null; unavailableSince: string | null; lastSeenAt: string | null;
+    }>(
+      `SELECT model_id AS modelId, availability, hidden, custom_name AS customName,
+              unavailable_since AS unavailableSince, last_seen_at AS lastSeenAt
+       FROM model_lifecycle_states WHERE provider_id=?`,
+      providerId,
+    );
+    const out: Record<string, ModelLifecycleState> = {};
+    for (const row of rows) {
+      out[row.modelId] = {
+        availability: row.availability === 'unavailable' ? 'unavailable' : 'available',
+        hidden: Boolean(row.hidden),
+        ...(row.customName ? { customName: row.customName } : {}),
+        ...(row.unavailableSince ? { unavailableSince: row.unavailableSince } : {}),
+        ...(row.lastSeenAt ? { lastSeenAt: row.lastSeenAt } : {}),
+      };
+    }
+    return out;
+  }
+
+  /** 保存单个模型的生命周期状态（可用/暂不可用/隐藏/自定义名称）。 */
+  saveModelLifecycleState(
+    providerId: string,
+    modelId: string,
+    patch: Partial<ModelLifecycleState>,
+  ): ModelLifecycleState {
+    const current = this.modelLifecycleStates(providerId)[modelId] ?? {
+      availability: 'available' as const,
+      hidden: false,
+    };
+    const next: ModelLifecycleState = {
+      availability: patch.availability ?? current.availability,
+      hidden: patch.hidden ?? current.hidden,
+      ...(patch.customName !== undefined
+        ? (patch.customName ? { customName: patch.customName } : {})
+        : (current.customName ? { customName: current.customName } : {})),
+      ...(patch.unavailableSince !== undefined
+        ? (patch.unavailableSince ? { unavailableSince: patch.unavailableSince } : {})
+        : (current.unavailableSince ? { unavailableSince: current.unavailableSince } : {})),
+      ...(patch.lastSeenAt !== undefined
+        ? (patch.lastSeenAt ? { lastSeenAt: patch.lastSeenAt } : {})
+        : (current.lastSeenAt ? { lastSeenAt: current.lastSeenAt } : {})),
+    };
+    const now = new Date().toISOString();
+    this.run(
+      `INSERT INTO model_lifecycle_states(provider_id, model_id, availability, hidden, custom_name, unavailable_since, last_seen_at, updated_at)
+       VALUES(?,?,?,?,?,?,?,?)
+       ON CONFLICT(provider_id, model_id) DO UPDATE SET
+         availability=excluded.availability, hidden=excluded.hidden, custom_name=excluded.custom_name,
+         unavailable_since=excluded.unavailable_since, last_seen_at=excluded.last_seen_at, updated_at=excluded.updated_at`,
+      providerId, modelId, next.availability, Number(next.hidden),
+      next.customName ?? null, next.unavailableSince ?? null, next.lastSeenAt ?? null, now,
+    );
+    return next;
+  }
+
+  /**
+   * 全面检索指定供应商模型被哪些会话、辅助模型、视觉定位、个人 Bot、固定/自由编排及外部 Agent 配置引用。
+   * 用于下架/删除前的依赖风险展示，绝不破坏已有引用。
+   */
+  findModelDependencies(providerId: string, modelIds: readonly string[]): Record<string, ModelDependencyItem[]> {
+    const result: Record<string, ModelDependencyItem[]> = {};
+    const targetSet = new Set(modelIds);
+    for (const modelId of modelIds) result[modelId] = [];
+    if (!targetSet.size) return result;
+
+    const push = (modelId: string | null | undefined, item: ModelDependencyItem) => {
+      if (!modelId || !targetSet.has(modelId)) return;
+      const list = result[modelId] ??= [];
+      if (!list.some(existing => existing.kind === item.kind && existing.id === item.id)) {
+        list.push(item);
+      }
+    };
+
+    // 1. 会话（直连 active_provider 与共享连接 ID）
+    const providerConnectionIds = new Set<string>();
+    try {
+      for (const conn of this.agentModelConnections()) {
+        if (conn.providerId === providerId) providerConnectionIds.add(conn.id);
+      }
+    } catch { /* 容错 */ }
+    try {
+      const sessionRows = this.all<{ id: string; title: string; modelId: string }>(
+        'SELECT id, title, active_model AS modelId FROM sessions WHERE active_provider=?',
+        providerId,
+      );
+      for (const row of sessionRows) {
+        push(row.modelId, { kind: 'session', id: row.id, label: `会话：${row.title || row.id}` });
+      }
+      const allSessionRefs = this.all<{ id: string; title: string; activeProvider: string; modelId: string }>(
+        "SELECT id, title, active_provider AS activeProvider, active_model AS modelId FROM sessions WHERE active_provider LIKE 'automatic:%' OR active_provider != ''",
+      );
+      for (const row of allSessionRefs) {
+        if (row.activeProvider.endsWith(`:${providerId}`) || providerConnectionIds.has(row.activeProvider)) {
+          push(row.modelId, { kind: 'session', id: row.id, label: `会话：${row.title || row.id}` });
+        }
+      }
+    } catch { /* 表结构旧版本容错 */ }
+
+    // 2. 全局辅助模型
+    const utility = this.utilityModelSelection();
+    if (utility && utility.providerId === providerId) {
+      push(utility.modelId, { kind: 'utility', id: 'utility', label: '全局辅助模型' });
+    }
+
+    // 3. Computer Use 视觉模型
+    const cu = this.computerUseConfig();
+    if (cu.visionModel && cu.visionModel.providerId === providerId) {
+      push(cu.visionModel.modelId, { kind: 'computer_use', id: 'computer-use', label: '电脑操作视觉模型' });
+    }
+
+    // 4. 个人 Bot 默认底座与话题覆盖
+    try {
+      const botProfile = this.get<{ providerId: string; modelId: string; name: string }>(
+        "SELECT default_provider_id AS providerId, default_model_id AS modelId, name FROM assistant_profile WHERE id='default'",
+      );
+      if (botProfile && botProfile.providerId === providerId) {
+        push(botProfile.modelId, { kind: 'bot_profile', id: 'default', label: `个人 Bot 默认底座（${botProfile.name}）` });
+      }
+      const topicRows = this.all<{ sessionId: string; modelId: string; title: string | null }>(
+        `SELECT t.session_id AS sessionId, t.override_model_id AS modelId, s.title AS title
+         FROM assistant_topics t LEFT JOIN sessions s ON s.id=t.session_id
+         WHERE t.override_provider_id=?`,
+        providerId,
+      );
+      for (const row of topicRows) {
+        push(row.modelId, { kind: 'bot_topic', id: row.sessionId, label: `Bot 话题：${row.title || row.sessionId}` });
+      }
+    } catch { /* 表不存在容错 */ }
+
+    const matchesProviderAndModel = (raw: string, modelId: string) => {
+      if (!raw.includes(modelId)) return false;
+      if (raw.includes(providerId)) return true;
+      for (const connId of providerConnectionIds) {
+        if (raw.includes(connId)) return true;
+      }
+      return false;
+    };
+
+    // 5. 固定编排配置、模板与运行中任务
+    try {
+      const orchRow = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='orchestration_profile'");
+      if (orchRow) {
+        for (const modelId of targetSet) {
+          if (matchesProviderAndModel(orchRow.value, modelId)) {
+            push(modelId, { kind: 'orchestration_profile', id: 'orchestration_profile', label: '固定编排角色配置' });
+          }
+        }
+      }
+      const graphsRow = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='workflow_graphs'");
+      if (graphsRow) {
+        for (const modelId of targetSet) {
+          if (matchesProviderAndModel(graphsRow.value, modelId)) {
+            push(modelId, { kind: 'workflow_template', id: 'workflow_graphs', label: '固定编排模板' });
+          }
+        }
+      }
+      const wfRows = this.all<{ id: string; prompt: string; snapshot: string; status: string }>(
+        `SELECT id, prompt, profile_snapshot_json AS snapshot, status FROM workflow_runs
+         WHERE status IN ('running','awaiting_approval','paused','pending','queued')`,
+      );
+      for (const row of wfRows) {
+        for (const modelId of targetSet) {
+          if (matchesProviderAndModel(row.snapshot, modelId)) {
+            push(modelId, { kind: 'workflow_run', id: row.id, label: `编排运行：${(row.prompt || row.id).slice(0, 24)}` });
+          }
+        }
+      }
+    } catch { /* 容错 */ }
+
+    // 6. 自由 DAG 模板与运行中任务
+    try {
+      const dagTemplates = this.all<{ graphId: string; revision: number; json: string }>(
+        'SELECT graph_id AS graphId, revision, workflow_json AS json FROM dag_workflow_versions',
+      );
+      for (const row of dagTemplates) {
+        for (const modelId of targetSet) {
+          if (matchesProviderAndModel(row.json, modelId)) {
+            push(modelId, { kind: 'dag_template', id: `${row.graphId}@${row.revision}`, label: `自由流程模板：${row.graphId}` });
+          }
+        }
+      }
+      const dagRuns = this.all<{ id: string; prompt: string; snapshot: string }>(
+        `SELECT id, prompt, graph_snapshot_json AS snapshot FROM dag_workflow_runs
+         WHERE status IN ('running','awaiting_approval','paused','pending','queued')`,
+      );
+      for (const row of dagRuns) {
+        for (const modelId of targetSet) {
+          if (matchesProviderAndModel(row.snapshot, modelId)) {
+            push(modelId, { kind: 'dag_run', id: row.id, label: `自由流程运行：${(row.prompt || row.id).slice(0, 24)}` });
+          }
+        }
+      }
+    } catch { /* 容错 */ }
+
+    // 7. 外部 Agent 共享连接默认模型
+    try {
+      const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='harness_configs'");
+      if (row) {
+        const configs = JSON.parse(row.value) as Record<string, { sharedConnectionId?: string; sharedModelId?: string }>;
+        const providerConnections = new Set(
+          this.agentModelConnections().filter(c => c.providerId === providerId).map(c => c.id),
+        );
+        for (const [harnessId, cfg] of Object.entries(configs)) {
+          if (!cfg?.sharedModelId || !cfg.sharedConnectionId) continue;
+          const matchesAuto = cfg.sharedConnectionId.endsWith(`:${providerId}`);
+          if (matchesAuto || providerConnections.has(cfg.sharedConnectionId)) {
+            push(cfg.sharedModelId, { kind: 'harness_config', id: harnessId, label: `外部 Agent 默认模型：${harnessId}` });
+          }
+        }
+      }
+    } catch { /* 容错 */ }
+
+    return result;
   }
 
   extensions(): ExtensionsData {

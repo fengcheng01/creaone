@@ -3,15 +3,23 @@
  */
 
 import brandIcon from "../../../../build/icon.png";
-import React, { memo, useEffect, useMemo, useState } from "react";
+import React, { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity, ArrowDown, ChevronDown, Check, CirclePause, Copy, CornerUpLeft, FileDiff, LoaderCircle, Quote, RotateCcw, ShieldAlert, Table2
+  Activity, ArrowDown, ChevronDown, Check, CirclePause, Copy, CornerUpLeft, FileDiff, LoaderCircle, Quote, RotateCcw, ShieldAlert, Table2, X
 } from "lucide-react";
 import { requestDockApprovalFocus } from "../../utils/approvalDecision";
 import type { TurnEvidenceSummary } from "../../utils/turnEvidence";
 import { useHistoryState } from "./HistoryState";
 import { TurnActivity } from "./TurnActivity";
 import { UsageBadge } from "../UsageBadge";
+import {
+  formatCurrencyAmount,
+  formatFooterCostChip,
+  formatMultiCurrencyCostSummary,
+  formatPricingSourceLabel,
+  hasCostSummaryData,
+  resolveEffectiveTurnCostSummary,
+} from "../../utils/costFormat";
 import {
   resolveSceneMeta,
   type AgentTaskRecord,
@@ -36,7 +44,15 @@ import {
   canAllowSessionForApproval,
   resolveSessionGrantLabel
 } from "../../utils/permissions";
-import { describeCacheTelemetry, describeStreamRate, formatCompactTokens, resolveSessionRateTelemetry } from "../../utils/telemetry";
+import {
+  describeCacheTelemetry,
+  describeStreamRate,
+  formatCompactCacheLabel,
+  formatCompactSpeedLabel,
+  formatCompactTokens,
+  resolveSessionCacheBreakdown,
+  resolveSessionRateTelemetry,
+} from "../../utils/telemetry";
 import {
   copyTextToClipboard,
   replyEndTime,
@@ -94,19 +110,21 @@ export const StreamRateReadout = memo(function StreamRateReadout({
   );
 });
 
-/** 轮次、步数、用量和缓存共同订阅遥测 store，只重渲染这一小段底栏。 */
+/** 轮次、步数、速度、缓存与费用合并为单行摘要按钮，点击向上展开明细浮层。 */
 export const SessionStatsReadout = memo(function SessionStatsReadout({
   sessionId,
   isStreaming,
   isStopping,
   fallbackStats,
-  harness
+  harness,
+  contextSummaryText
 }: {
   sessionId: string | null;
   isStreaming: boolean;
   isStopping: boolean;
   fallbackStats: SessionStats;
   harness: string;
+  contextSummaryText?: string;
 }) {
   const live = useSessionTelemetry(isStreaming ? sessionId : null);
   const stats = live?.stats ?? fallbackStats;
@@ -115,32 +133,219 @@ export const SessionStatsReadout = memo(function SessionStatsReadout({
     stats, isStreaming, harness,
     currentTurnStatsAvailable: live?.currentTurnStatsAvailable === true
   });
-  return (
-    <>
-      <div className="telemetry-item" title="本轮/会话轮次、工具或推理步数，以及按单次模型请求计算的生成速度">
-        <span className="telemetry-session-count">{stats.rounds} 轮 {stats.steps} 步</span>
-        <span className="telemetry-sep telemetry-session-count">·</span>
-        <StreamRateReadout
-          isStreaming={isStreaming}
-          isStopping={isStopping}
-          serverTokensPerSec={rateTelemetry.serverTokensPerSec}
-          rateEstimated={rateTelemetry.rateEstimated}
-          usageDetail={`${stats.rounds} 轮 · ${stats.steps} 步 · 累计输入 ${stats.inputTokens.toLocaleString()} · 累计输出 ${stats.outputTokens.toLocaleString()}`}
-          throughput={rateTelemetry.throughput}
-        />
-      </div>
+  const speed = formatCompactSpeedLabel({
+    throughput: rateTelemetry.throughput,
+    isStreaming,
+    isStopping,
+    serverTokensPerSec: rateTelemetry.serverTokensPerSec,
+    rateEstimated: rateTelemetry.rateEstimated,
+  });
+  const compactCache = formatCompactCacheLabel(cacheDisplay, stats);
+  const cacheBreakdown = resolveSessionCacheBreakdown(stats);
+  const [detailOpen, setDetailOpen] = useState(false);
+  const anchorRef = useRef<HTMLDivElement>(null);
+  const popoverId = `telemetry-detail-${sessionId ?? "default"}`;
 
-      <span
-        className="telemetry-item telemetry-usage"
-        title={cacheDisplay.tooltip}
+  // 切换会话时自动收起明细浮层
+  useEffect(() => {
+    setDetailOpen(false);
+  }, [sessionId]);
+
+  // 展开状态下支持点击外部或按 Escape 收起浮层
+  useEffect(() => {
+    if (!detailOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (anchorRef.current && !anchorRef.current.contains(event.target as Node)) {
+        setDetailOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setDetailOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [detailOpen]);
+
+  // 流式阶段若后端尚未推送本轮新统计，严禁把上一轮 turnCostSummary 当成本轮。
+  const effectiveTurnCost = resolveEffectiveTurnCostSummary({
+    stats,
+    isStreaming,
+    currentTurnStatsAvailable: live?.currentTurnStatsAvailable === true,
+  });
+  const costChip = formatFooterCostChip(effectiveTurnCost, stats.sessionCostSummary, { streaming: isStreaming });
+  const sessionBuckets = stats.sessionCostSummary ? Object.values(stats.sessionCostSummary.byCurrency) : [];
+  const primarySources = Array.from(new Set(sessionBuckets.flatMap(b => b.sources))).map(formatPricingSourceLabel);
+  const currencyList = sessionBuckets.map(b => b.currency);
+  const headerBadge = hasCostSummaryData(stats.sessionCostSummary) || hasCostSummaryData(effectiveTurnCost)
+    ? [
+        effectiveTurnCost?.hasSubscriptionReference || stats.sessionCostSummary?.hasSubscriptionReference
+          ? "订阅参考"
+          : (costChip.isEstimated || stats.sessionCostSummary?.hasEstimated ? "估算" : (primarySources.join("/") || "计价")),
+        currencyList.length ? currencyList.join(" / ") : "",
+      ].filter(Boolean).join(" · ")
+    : "费用未知";
+  const summaryTooltip = [
+    `${speed.detailLabel} · ${cacheDisplay.compactLabel}`,
+    `本轮费用：${hasCostSummaryData(effectiveTurnCost) ? formatMultiCurrencyCostSummary(isStreaming && effectiveTurnCost ? { ...effectiveTurnCost, provisional: true } : effectiveTurnCost) : (isStreaming ? "计费中…" : "未知")}`,
+    `会话累计：${formatMultiCurrencyCostSummary(stats.sessionCostSummary)}`,
+    `执行：${stats.rounds} 轮 ${stats.steps} 步`,
+    ...(contextSummaryText ? [`上下文：${contextSummaryText}`] : []),
+    "点击展开完整用量与费用明细",
+  ].join("\n");
+  const ttftMs = rateTelemetry.throughput?.model?.ttftMs;
+  const hitRateText = cacheBreakdown.coverage !== "unknown" && cacheBreakdown.hitRate !== null
+    ? `${cacheBreakdown.hitRate}%${cacheBreakdown.coverage === "partial" ? "（部分）" : ""}`
+    : (isStreaming ? "统计中" : "未知");
+  const cacheReadText = cacheBreakdown.coverage !== "unknown"
+    ? formatCompactTokens(cacheBreakdown.cacheReadTokens)
+    : "未上报";
+  const cacheWriteText = cacheBreakdown.cacheCreationReported
+    ? formatCompactTokens(cacheBreakdown.cacheCreationTokens)
+    : "未上报";
+  const tokenPrefix = stats.usageEstimated ? "≈" : "";
+  const showEstimatedUsageNote = Boolean(
+    stats.usageEstimated ||
+    effectiveTurnCost?.hasEstimated ||
+    stats.sessionCostSummary?.hasEstimated,
+  );
+  const showSubscriptionNote = Boolean(
+    effectiveTurnCost?.hasSubscriptionReference ||
+    stats.sessionCostSummary?.hasSubscriptionReference,
+  );
+
+  return (
+    <div className="telemetry-summary-anchor" ref={anchorRef}>
+      <button
+        type="button"
+        className={`telemetry-summary-trigger ${detailOpen ? "is-open" : ""}`}
+        data-testid="session-cost-pill"
+        aria-expanded={detailOpen}
+        aria-haspopup="dialog"
+        aria-controls={detailOpen ? popoverId : undefined}
+        title={summaryTooltip}
+        onClick={() => setDetailOpen(open => !open)}
       >
-        <span>{stats.usageEstimated ? "≈" : ""}{stats.totalTokens ? formatCompactTokens(stats.totalTokens) : "—"} tok</span>
-        <span className="telemetry-sep telemetry-cache">·</span>
-        <span className={`telemetry-cache ${cacheDisplay.highlightHit ? "hit" : ""} ${cacheDisplay.state}`}>
-          {cacheDisplay.compactLabel}
+        <Activity
+          size={13}
+          aria-hidden
+          className={`telemetry-speed-icon ${speed.live ? "is-live" : ""}`}
+        />
+        <span
+          className={`telemetry-speed ${speed.live ? "is-live" : ""}`}
+          data-testid="telemetry-speed"
+        >
+          {speed.text}
         </span>
-      </span>
-    </>
+        <span className="telemetry-dot telemetry-cache-part" aria-hidden>·</span>
+        <span className={`telemetry-cache telemetry-cache-part ${cacheDisplay.highlightHit ? "hit" : ""} ${cacheDisplay.state}`}>
+          {compactCache}
+        </span>
+        <span className="telemetry-dot" aria-hidden>·</span>
+        <span className={`telemetry-cost-chip ${costChip.tone}`}>
+          {costChip.text}
+        </span>
+        <ChevronDown
+          size={12}
+          aria-hidden
+          className={`telemetry-chevron ${detailOpen ? "open" : ""}`}
+        />
+      </button>
+
+      {detailOpen && (
+        <div
+          id={popoverId}
+          className="telemetry-detail-popover telemetry-rate-detail-panel"
+          role="dialog"
+          aria-label="用量与费用明细"
+          data-testid="telemetry-detail-popover"
+        >
+          <div className="telemetry-pop-head">
+            <div className="telemetry-pop-title">
+              <strong>用量与费用</strong>
+              <small>{headerBadge}</small>
+            </div>
+            <button
+              type="button"
+              className="telemetry-pop-close"
+              aria-label="关闭用量明细"
+              onClick={() => setDetailOpen(false)}
+            >
+              <X size={14} />
+            </button>
+          </div>
+
+          <div className="telemetry-pop-costs">
+            <div>
+              <span>本轮费用</span>
+              <strong>
+                {hasCostSummaryData(effectiveTurnCost)
+                  ? formatMultiCurrencyCostSummary(isStreaming && effectiveTurnCost ? { ...effectiveTurnCost, provisional: true } : effectiveTurnCost)
+                  : (isStreaming ? "计费中…" : "未知")}
+              </strong>
+            </div>
+            <div>
+              <span>会话累计</span>
+              <strong>{formatMultiCurrencyCostSummary(stats.sessionCostSummary)}</strong>
+            </div>
+          </div>
+
+          {sessionBuckets.length > 0 && (
+            <div className="telemetry-pop-table-wrap">
+              <table className="telemetry-pop-table">
+                <thead>
+                  <tr><th>币种</th><th>输入</th><th>输出</th><th>缓存读</th><th>缓存写</th><th>小计</th><th>来源</th></tr>
+                </thead>
+                <tbody>
+                  {sessionBuckets.map(bucket => (
+                    <tr key={bucket.currency}>
+                      <td>{bucket.currency}</td>
+                      <td>{formatCurrencyAmount(bucket.inputCost, bucket.currency)}</td>
+                      <td>{formatCurrencyAmount(bucket.outputCost, bucket.currency)}</td>
+                      <td>{formatCurrencyAmount(bucket.cacheReadCost, bucket.currency)}</td>
+                      <td>{formatCurrencyAmount(bucket.cacheWriteCost, bucket.currency)}</td>
+                      <td>
+                        {bucket.incomplete
+                          ? (bucket.total > 0 ? `至少 ${formatCurrencyAmount(bucket.total, bucket.currency)}` : "部分未知")
+                          : formatCurrencyAmount(bucket.total, bucket.currency)}
+                      </td>
+                      <td>{bucket.sources.map(formatPricingSourceLabel).join(" / ") || "未知"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          <div className="telemetry-pop-grid">
+            <div><span>输入</span><b>{stats.inputTokens > 0 ? `${tokenPrefix}${formatCompactTokens(stats.inputTokens)}` : "—"}</b></div>
+            <div><span>输出</span><b>{stats.outputTokens > 0 ? `${tokenPrefix}${formatCompactTokens(stats.outputTokens)}` : "—"}</b></div>
+            <div><span>缓存读取</span><b className={cacheDisplay.highlightHit ? "hit" : undefined}>{cacheReadText}</b></div>
+            <div><span>缓存写入</span><b>{cacheWriteText}</b></div>
+            <div><span>命中率</span><b>{hitRateText}</b></div>
+            <div><span>累计 Token</span><b>{stats.totalTokens > 0 ? `${tokenPrefix}${formatCompactTokens(stats.totalTokens)}` : "—"}</b></div>
+            <div><span>生成速度</span><b>{speed.detailLabel}</b></div>
+            <div><span>执行</span><b>{stats.rounds} 轮 {stats.steps} 步</b></div>
+            {ttftMs !== undefined && (
+              <div><span>首字延迟</span><b>{ttftMs >= 1000 ? `${(ttftMs / 1000).toFixed(2)}s` : `${Math.round(ttftMs)}ms`}</b></div>
+            )}
+          </div>
+
+          <div className="telemetry-pop-footnote">
+            {contextSummaryText && <div>上下文 {contextSummaryText}</div>}
+            <div>
+              汇总自统一任务账本的冻结价格快照；多币种分开展示，绝不直接相加。
+              {showSubscriptionNote ? "订阅制按量参考估算，非实际扣费。" : (showEstimatedUsageNote ? "含估算用量或参考单价，非实际账单。" : "估算金额不等同于渠道实际账单。")}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
   );
 });
 

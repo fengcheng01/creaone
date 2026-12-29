@@ -316,7 +316,331 @@ html[data-theme="dark"] .titlebar .panel-switch[aria-expanded="true"] {
 }
 .telemetry-bar {
   font-variant-numeric: tabular-nums;
-  min-height: 24px;
+  height: 30px;
+  min-height: 30px;
+}
+.telemetry-summary-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+}
+.telemetry-summary-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 6px 0 2px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--ui-font-sm);
+  cursor: pointer;
+  white-space: nowrap;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  transition: background 140ms var(--ease), color 140ms var(--ease);
+}
+.telemetry-summary-trigger:hover,
+.telemetry-summary-trigger:focus-visible,
+.telemetry-summary-trigger.is-open {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.telemetry-summary-trigger:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+}
+.telemetry-speed-icon {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+}
+.telemetry-speed-icon.is-live {
+  color: var(--accent);
+}
+.telemetry-speed {
+  flex: 0 0 auto;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+.telemetry-speed.is-live {
+  color: var(--accent);
+  font-weight: 600;
+}
+.telemetry-dot {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+  opacity: 0.65;
+}
+.telemetry-cost-chip {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-primary);
+}
+.telemetry-cost-chip.estimated {
+  color: var(--text-secondary);
+}
+.telemetry-cost-chip.muted {
+  color: var(--text-muted);
+}
+.telemetry-chevron {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+  transition: transform 140ms var(--ease);
+}
+.telemetry-chevron.open {
+  transform: rotate(180deg);
+}
+.telemetry-detail-popover.telemetry-rate-detail-panel {
+  position: absolute;
+  left: -4px;
+  bottom: calc(100% + 8px);
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(376px, calc(100cqi - 8px));
+  max-width: calc(100vw - 24px);
+  max-height: min(440px, 65vh);
+  overflow-y: auto;
+  padding: 12px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  opacity: 1;
+  box-shadow: var(--shadow-md);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: var(--ui-font-xs);
+  line-height: 1.45;
+  white-space: normal;
+}
+.telemetry-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.telemetry-pop-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.telemetry-pop-title strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.telemetry-pop-title small {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.telemetry-pop-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.telemetry-pop-close:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.telemetry-pop-costs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+.telemetry-pop-costs > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.telemetry-pop-costs span {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.telemetry-pop-costs strong {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  word-break: break-word;
+}
+.telemetry-pop-table-wrap {
+  overflow-x: auto;
+  border-bottom: 1px solid var(--border-hairline);
+  padding-bottom: 8px;
+}
+.telemetry-pop-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.telemetry-pop-table th,
+.telemetry-pop-table td {
+  padding: 3px 4px;
+  text-align: left;
+  border-bottom: 1px solid var(--border-hairline);
+  white-space: nowrap;
+}
+.telemetry-pop-table th {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+.telemetry-pop-table td {
+  color: var(--text-secondary);
+}
+.telemetry-pop-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+.telemetry-pop-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 16px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.telemetry-pop-grid > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+.telemetry-pop-grid span {
+  color: var(--text-muted);
+}
+.telemetry-pop-grid b {
+  font-weight: 500;
+  color: var(--text-primary);
+}
+.telemetry-pop-grid b.hit {
+  color: var(--green);
+}
+.telemetry-pop-footnote {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-hairline);
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+.telemetry-ctx-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.telemetry-cost-btn {
+  background: transparent;
+  border: 0;
+  padding: 0 4px;
+  border-radius: 4px;
+  color: var(--text-secondary);
+  font: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.telemetry-cost-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+/* ================= 模型配置详情响应式网格与长名保护 ================= */
+.pd-model-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+.pd-model-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 160px;
+  min-width: 0;
+  overflow: hidden;
+}
+.pd-model-id {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pd-model-right {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+  margin-left: auto;
+  white-space: nowrap;
+}
+.ms-editor-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 8px;
+}
+.ms-editor-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: var(--ui-font-xs);
+  color: var(--text-secondary);
+}
+.ms-editor-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 8px 10px;
+}
+.ms-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.ms-field > label {
+  font-size: var(--ui-font-xxs);
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ms-field .form-input,
+.ms-field .model-ctx-input,
+.ms-field .model-test-select {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.ms-editor-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 /* ================= 4. 双栏模型选择器（slim-mp） ================= */

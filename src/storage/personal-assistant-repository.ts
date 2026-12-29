@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { SQLInputValue } from 'node:sqlite';
+import { emptyMultiCurrencyCostSummary, mergeMultiCurrencyCostSummaries, type MultiCurrencyCostSummary } from '../../common/model-pricing.ts';
 import { PERSONAL_WORKSPACE_ID } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import {
@@ -4497,6 +4498,8 @@ export class PersonalAssistantRepository {
     let durationMs = 0;
     let costKnown = true;
     let costTotal = 0;
+    let mergedCostSummary = emptyMultiCurrencyCostSummary();
+    let hasCostSummary = false;
     let proactiveRuns = 0;
     let memoryUpkeepRuns = 0;
     const recordedTurnIds = new Set<string>();
@@ -4507,13 +4510,18 @@ export class PersonalAssistantRepository {
       recordedSessionTurns.add(`${row.sessionId}:${row.turnId}`);
       if (row.kind === 'watch' || row.kind === 'proactive') proactiveRuns++;
       if (row.kind === 'memory_upkeep') memoryUpkeepRuns++;
-      const u = safeJson<{ inputTokens?: number; outputTokens?: number; calls?: number; durationMs?: number; costUsd?: number | null }>(
-        row.usageJson, {},
-      );
+      const u = safeJson<{
+        inputTokens?: number; outputTokens?: number; calls?: number; durationMs?: number;
+        costUsd?: number | null; costSummary?: MultiCurrencyCostSummary;
+      }>(row.usageJson, {});
       inputTokens += Number(u.inputTokens ?? 0);
       outputTokens += Number(u.outputTokens ?? 0);
       calls += Number(u.calls ?? 1);
       durationMs += Number(u.durationMs ?? 0);
+      if (u.costSummary && typeof u.costSummary === 'object') {
+        mergedCostSummary = mergeMultiCurrencyCostSummaries(mergedCostSummary, u.costSummary);
+        hasCostSummary = true;
+      }
       if (typeof u.costUsd === 'number' && Number.isFinite(u.costUsd)) costTotal += u.costUsd;
       // R10：缺价与是否设置每日成本上限无关，只要任一调用缺乏有限数字成本即标记成本不完整。
       else costKnown = false;
@@ -4612,6 +4620,7 @@ export class PersonalAssistantRepository {
       costUsd: costKnown ? Number(costTotal.toFixed(4)) : null,
       knownCostUsd: Number(costTotal.toFixed(4)),
       costIncomplete,
+      ...(hasCostSummary ? { costSummary: mergedCostSummary } : {}),
       proactiveRuns,
       memoryUpkeepRuns,
       exceeded: reasons.length > 0,

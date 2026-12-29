@@ -34,8 +34,9 @@ import {
 import { VERSION } from '../shared/contract.ts';
 import type {
   ArtifactPreview, DeliverableContext, DesktopConfig, HostBridge, ModelContextWindowItem, PreviewResource, Publish, RuntimeConfig,
-  SessionStats, StreamEvents, UpdateCheckResult, VersionDiffCellChange, VersionDiffExportField, WorkbookFilterPortable,
+  Session, SessionStats, StreamEvents, UpdateCheckResult, VersionDiffCellChange, VersionDiffExportField, WorkbookFilterPortable,
 } from '../shared/contract.ts';
+import type { MultiCurrencyCostSummary } from '../../common/model-pricing.ts';
 import { deliverableFileRevision, deliverableVideoMime } from '../../common/deliverable.ts';
 import type { ComputerUseVisionStatus, VisionCapabilitySupport } from '../../common/computer-use.ts';
 import { decodeWorkbookFilterBundle, encodeWorkbookFilterBundle } from '../../common/workbook-filters.ts';
@@ -81,6 +82,7 @@ import { IslandBridge } from './island-bridge.ts';
 import { MagpieStatusMonitor } from './magpie.ts';
 import { IdeaIntegration } from '../integrations/idea/integration.ts';
 import { Models } from './models.ts';
+import { ModelsDevCatalog } from './models-dev-catalog.ts';
 import { OrchestratorEngine, summarizeToolAction } from './orchestrator.ts';
 import { OrchestratorMcpServer } from './orchestrator-mcp.ts';
 import { SessionHostTools } from './session-host-tools.ts';
@@ -223,11 +225,14 @@ export async function startRuntime({
   const modelRelay = await startLocalModelRelay();
   const promptCacheDiagnostics = new PromptCacheDiagnosticsStore();
   const contextDelivery = new ContextDeliveryTracker(store);
-  const models = new Models(store, host);
+  const modelsDevCatalog = new ModelsDevCatalog(home);
+  modelsDevCatalog.warmUp();
+  const models = new Models(store, host, {}, { catalog: modelsDevCatalog });
   let registryRef: HarnessRegistry | undefined;
   const taskBudgetLedger = new TaskBudgetLedger({
     persistence: store,
     prefixStore: promptCacheDiagnostics,
+    unifiedPricingResolver: ctx => models.resolvePricingForLedger(ctx),
   });
   const sharedModels = new SharedModelRouter(store, host, modelRelay, models, {
     harnessVersion: id => registryRef?.cachedInfo(id)?.version,
@@ -320,7 +325,55 @@ export async function startRuntime({
     resolve: (ev: { type: 'turn_completed' | 'turn_error' | 'aborted'; data: Record<string, unknown>; text: string }) => void;
     timer: ReturnType<typeof setTimeout>;
   }>();
+  // 在 agent/pipeline/dag 完成初始化后挂载活跃轮次解析器，避免 TDZ。
+  let resolveActiveTurnId: (sessionId: string) => string | undefined = () => undefined;
+  const hasCostSummaryEntries = (summary?: MultiCurrencyCostSummary): boolean => Boolean(
+    summary && (Object.keys(summary.byCurrency).length > 0 || summary.unknownRequests > 0 || summary.partialRequests > 0),
+  );
+  /** 统一解析会话费用投影对应的 turnId：显式事件 turnId > 当前活跃轮次 > 最近事件轮次。 */
+  const resolveSessionCostTurnId = (sessionId: string, explicitTurnId?: string): string | undefined => {
+    const explicit = typeof explicitTurnId === 'string' && explicitTurnId.trim() ? explicitTurnId.trim() : undefined;
+    if (explicit) return explicit;
+    const active = resolveActiveTurnId(sessionId);
+    if (active) return active;
+    const latest = store.latestEventTurnId(sessionId);
+    return latest && latest.trim() ? latest.trim() : undefined;
+  };
+  /** 统一从 TaskBudgetLedger 为 stats 注入会话累计与本轮费用（不改写原对象，无本轮数据时显式清除残留）。 */
+  const attachSessionCostStats = (sessionId: string, stats: SessionStats, explicitTurnId?: string): SessionStats => {
+    const turnId = resolveSessionCostTurnId(sessionId, explicitTurnId);
+    const costs = taskBudgetLedger.sessionCostSummary(sessionId, turnId);
+    const next: SessionStats = { ...stats };
+    if (hasCostSummaryEntries(costs.sessionCostSummary)) {
+      next.sessionCostSummary = costs.sessionCostSummary;
+    } else {
+      delete next.sessionCostSummary;
+    }
+    if (turnId && hasCostSummaryEntries(costs.turnCostSummary)) {
+      next.turnCostSummary = costs.turnCostSummary;
+    } else {
+      delete next.turnCostSummary;
+    }
+    return next;
+  };
+  /** 为 HTTP 返回的会话对象注入统一的累计与本轮费用投影。 */
+  const enrichSessionCost = (session: Session): Session => (
+    session?.stats ? { ...session, stats: attachSessionCostStats(session.id, session.stats) } : session
+  );
   const publishAll: Publish = (type, data, replayTurnId, eventId, createdAt) => {
+    // 统一为所有携带 sessionId 与 stats 的实时事件注入单一 TaskBudgetLedger 的多币种费用汇总（避免终态事件抹掉本轮费用）。
+    if (
+      (type === 'turn_metrics' || type === 'turn_completed' || type === 'turn_error' || type === 'session_compacted')
+      && data && typeof data === 'object'
+    ) {
+      const m = data as { sessionId?: string; turnId?: string; stats?: SessionStats };
+      if (m.sessionId && m.stats) {
+        data = {
+          ...m,
+          stats: attachSessionCostStats(m.sessionId, m.stats, m.turnId),
+        } as typeof data;
+      }
+    }
     streams.publish(type, data, replayTurnId, eventId, createdAt);
     if (data && typeof data === 'object') {
       const record = data as Record<string, unknown>;
@@ -943,6 +996,8 @@ export async function startRuntime({
       else queues.pause(id, '自由编排执行失败');
     },
   });
+  resolveActiveTurnId = (sessionId: string) =>
+    agent.activeTurnId(sessionId) ?? pipeline.activeTurnId(sessionId) ?? dag?.activeTurnId(sessionId);
   const seededDagApprovals = new Map<string, string[]>();
   for (const target of dag.pendingApprovalTargets()) {
     if (!target.dagRunId) continue;
@@ -1503,9 +1558,9 @@ export async function startRuntime({
           ? { contextInputLimit: resolution.effectiveInputLimit } : {}),
       };
       store.updateSessionStats(session.id, stats);
-      const turnId = agent.activeTurnId(session.id) ?? pipeline.activeTurnId(session.id) ??
-        dag?.activeTurnId(session.id) ?? store.latestEventTurnId(session.id) ?? '';
-      publishAll('turn_metrics', { sessionId: session.id, turnId, stats });
+      const turnId = resolveSessionCostTurnId(session.id) ?? '';
+      const statsWithCost = attachSessionCostStats(session.id, stats, turnId || undefined);
+      publishAll('turn_metrics', { sessionId: session.id, turnId, stats: statsWithCost });
     }
   }
 
@@ -1704,7 +1759,8 @@ export async function startRuntime({
     if (await handleSessionsRoutes({
       req, res, url, parts, method, resource, id, action, nested, operation, count,
       compact, streaming, attachmentPreview, deliverablePreview, maxAttachmentBodyBytes,
-      home, store, writer, jobs, snapshots, attachments, browser, streams, gate, taskUsage,
+      home, store, writer, jobs, snapshots, attachments, browser, streams, gate, taskUsage, taskBudgetLedger,
+      enrichSessionCost, attachSessionCostStats,
       externalSessions, queues, turnInputOperations, turnInput, orchestrator, pipeline, dag, agent,
       deletingWorkspaces, deletingSessions, updatingVersions, shutdownSignal: shutdown.signal,
       getMutations: () => mutations,

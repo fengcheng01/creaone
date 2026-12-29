@@ -170,13 +170,19 @@ export class SharedModelRouter {
   }
 
   publicConnections(): PublicAgentModelConnection[] {
+    const hiddenFor = (providerId: string): string[] => {
+      const states = this.store.modelLifecycleStates?.(providerId) ?? {};
+      return Object.entries(states).filter(([, st]) => st.hidden).map(([id]) => id);
+    };
     const automatic = this.automaticConnections().flatMap(connection => {
       try {
         const provider = this.store.provider(connection.providerId);
+        const hiddenModels = hiddenFor(provider.id);
         return [{
           ...connection,
           providerName: provider.name,
           models: [...provider.models],
+          ...(hiddenModels.length ? { hiddenModels } : {}),
           hasApiKey: Boolean(provider.keyCipher),
           supportedHarnesses: compatibleHarnesses(connection.protocol),
           upstreamProtocol: connection.upstreamProtocol,
@@ -188,10 +194,12 @@ export class SharedModelRouter {
     const saved = this.store.agentModelConnections().flatMap(connection => {
       try {
         const provider = this.store.provider(connection.providerId);
+        const hiddenModels = hiddenFor(provider.id);
         return [{
           ...connection,
           providerName: provider.name,
           models: [...provider.models],
+          ...(hiddenModels.length ? { hiddenModels } : {}),
           hasApiKey: Boolean(provider.keyCipher),
           supportedHarnesses: compatibleHarnesses(connection.protocol),
           upstreamProtocol: connection.protocol,
@@ -561,7 +569,16 @@ export class SharedModelRouter {
       upstreamProtocol: connection.upstreamProtocol,
       baseUrl: connection.baseUrl, apiKey, authMode: connection.authMode, modelId,
       ...(onMetric ? { onMetric } : {}),
-      ...(budgetLedger && options?.budgetContext ? { budgetLedger, budgetContext: options.budgetContext } : {}),
+      ...(budgetLedger && options?.budgetContext ? {
+        budgetLedger,
+        budgetContext: {
+          ...options.budgetContext,
+          providerId: provider.id,
+          providerName: provider.name,
+          connectionId: connection.id,
+          modelId,
+        },
+      } : {}),
       ...(prefixDiagnostics ? { prefixDiagnostics } : {}),
     });
     this.leases.set(relayLease.id, relayLease);

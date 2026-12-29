@@ -18,7 +18,10 @@ import type {
   PublicAgentModelConnection,
   ReasoningLevel,
   SettingsTabType,
+  UnifiedModelSpecItem,
 } from "../types/contract";
+import { apiClient } from "../api/client";
+import { formatModelPriceTag } from "../utils/costFormat";
 import type { SwitchSessionHarnessOptions } from "../utils/harnessModelSelection";
 import { resolveHandoffModeLabel, resolveHarnessDisplayMeta } from "../utils/harness";
 import { REASONING_LABELS, REASONING_OPTION_LABELS } from "../utils/reasoning";
@@ -170,6 +173,38 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
   const [narrowStep, setNarrowStep] = useState<"groups" | "models">("groups");
   const [kbIndex, setKbIndex] = useState(0);
   const [hoveredDetail, setHoveredDetail] = useState<string>("");
+  const [specsByKey, setSpecsByKey] = useState<Record<string, UnifiedModelSpecItem>>({});
+  // 弹层打开时非阻塞加载最新统一规格与价格，仅用于悬停详情，不占据主界面宽度。
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    void apiClient.listModelSpecs().then((res) => {
+      if (cancelled) return;
+      const next: Record<string, UnifiedModelSpecItem> = {};
+      for (const item of res.items) {
+        next[`${item.identity.providerId}::${item.identity.modelId}`] = item;
+      }
+      setSpecsByKey(next);
+    }).catch(() => {
+      // 规格读取失败静默回落，不阻塞选择弹层
+    });
+    return () => { cancelled = true; };
+  }, [open]);
+
+  const formatSpecTooltipLine = useCallback((providerId: string, modelId: string): string => {
+    const spec = specsByKey[`${providerId}::${modelId}`];
+    if (!spec) return "";
+    const caps: string[] = [];
+    if (spec.capabilities.reasoning.value?.supported) caps.push("推理");
+    if (spec.capabilities.vision.support === "supported") caps.push("视觉");
+    if (spec.capabilities.supportsTools.value === true) caps.push("工具");
+    if (spec.capabilities.supportsStructuredOutput.value === true) caps.push("结构化输出");
+    const priceTag = formatModelPriceTag(spec.pricing);
+    return [
+      caps.length ? `能力：${caps.join(" / ")}` : "",
+      `价格：${priceTag.label}`,
+    ].filter(Boolean).join(" · ");
+  }, [specsByKey]);
   const [isNarrow, setIsNarrow] = useState<boolean>(() =>
     typeof window !== "undefined" ? window.innerWidth < 580 : false
   );
@@ -266,6 +301,7 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
         const tooltip = [
           `${opt.providerName}${opt.isRoutingGroup ? " · Magpie 路由组" : ""}`,
           formatContextWindowTooltip(opt.contextResolution, { offlineEstimated: opt.offlineEstimated }),
+          formatSpecTooltipLine(opt.providerId, opt.modelId),
         ].filter(Boolean).join("\n");
         return {
           key: opt.key,
@@ -417,7 +453,17 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
             size={14}
           />
         ),
-        items: connectionModels.map((modelId): PopoverModelItem => {
+        items: connectionModels
+          .filter((modelId) => {
+            const hiddenSet = new Set(connection.hiddenModels ?? []);
+            const isSelected =
+              activeHarness === browsingHarnessId &&
+              selectedHarnessModelSource === "creaone" &&
+              selectedHarnessProviderId === connection.id &&
+              selectedHarnessModelId === modelId;
+            return isSelected || !hiddenSet.has(modelId);
+          })
+          .map((modelId): PopoverModelItem => {
           const active =
             activeHarness === browsingHarnessId &&
             selectedHarnessModelSource === "creaone" &&
@@ -432,7 +478,10 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
             label: modelId,
             modelId,
             brand: resolveModelBrand(modelId, provBrand),
-            tooltip: `CreaOne 共享连接：${connLabel}（${connection.providerName} · ${bridgeNote}）`,
+            tooltip: [
+              `CreaOne 共享连接：${connLabel}（${connection.providerName} · ${bridgeNote}）`,
+              formatSpecTooltipLine(connection.providerId, modelId),
+            ].filter(Boolean).join("\n"),
             selected: active,
             disabled:
               browsingOpenCodeSharedVersionBlocked ||

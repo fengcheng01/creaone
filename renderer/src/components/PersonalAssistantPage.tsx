@@ -4,6 +4,7 @@
  * 与工作台、设置中心共用轻量化视觉语言与统一厂商/引擎/模型图标体系。
  */
 
+import { formatMultiCurrencyCostSummary, hasCostSummaryData } from "../utils/costFormat";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Bot,
@@ -960,21 +961,28 @@ export function PersonalAssistantPage() {
           <span>今日 Token：<strong>{usage.totalTokens}</strong>{profile?.dailyTokenBudget ? ` / ${profile.dailyTokenBudget}` : ""}</span>
           <span>调用：<strong>{usage.calls}</strong>{profile?.dailyCallBudget ? ` / ${profile.dailyCallBudget}` : ""}</span>
           <span>主动任务：<strong>{usage.proactiveRuns}</strong>{profile ? ` / ${profile.proactiveDailyCap}` : ""}</span>
-          {usage.costIncomplete
+          {hasCostSummaryData(usage.costSummary)
             ? (
               <span>
-                {(usage.knownCostUsd ?? 0) > 0
-                  ? `已知成本：≥ $${(usage.knownCostUsd ?? 0).toFixed(2)}（部分未知）`
-                  : "成本不完整（部分调用未知）"}
+                估算费用：<strong>{formatMultiCurrencyCostSummary(usage.costSummary)}</strong>
                 {profile?.dailyCostBudgetUsd ? ` / $${profile.dailyCostBudgetUsd.toFixed(2)}` : ""}
               </span>
             )
-            : usage.costUsd !== null && (
-              <span>
-                估算费用：<strong>${usage.costUsd.toFixed(2)}</strong>
-                {profile?.dailyCostBudgetUsd ? ` / $${profile.dailyCostBudgetUsd.toFixed(2)}` : ""}
-              </span>
-            )}
+            : usage.costIncomplete
+              ? (
+                <span>
+                  {(usage.knownCostUsd ?? 0) > 0
+                    ? `已知成本：≥ $${(usage.knownCostUsd ?? 0).toFixed(2)}（部分未知）`
+                    : "成本不完整（部分调用未知）"}
+                  {profile?.dailyCostBudgetUsd ? ` / $${profile.dailyCostBudgetUsd.toFixed(2)}` : ""}
+                </span>
+              )
+              : usage.costUsd !== null && (
+                <span>
+                  估算费用：<strong>${usage.costUsd.toFixed(2)}</strong>
+                  {profile?.dailyCostBudgetUsd ? ` / $${profile.dailyCostBudgetUsd.toFixed(2)}` : ""}
+                </span>
+              )}
           {usage.exceeded && <span className="pa-usage-alert">已达预算上限</span>}
         </div>
       )}

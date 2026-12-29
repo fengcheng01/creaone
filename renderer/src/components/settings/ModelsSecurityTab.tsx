@@ -9,18 +9,27 @@ import { Select } from "../ui/Select";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type {
   ApiType,
+  BillingMode,
   DefaultPermissionMode,
   DesktopConfig,
   DiscoveredModelItem,
   ExplicitReasoningLevel,
   ModelCheckReport,
   ModelProvider,
+  ModelsDevCatalogStatus,
+  ModelSyncPreviewResult,
   ProcessMemoryDiagnostic,
+  UnifiedModelSpecItem,
   UtilityModelCandidate,
   UtilityModelState,
   VisionCheckReport
 } from "../../types/contract";
 import { apiClient } from "../../api/client";
+import {
+  formatBillingModeLabel,
+  formatModelPriceTag,
+  formatPricingSourceLabel,
+} from "../../utils/costFormat";
 import { DatabaseStorage } from "./DatabaseStorage";
 import { confirmAction } from "../../utils/appDialog";
 import { ModelCheckPanel } from "./ModelCheckPanel";
@@ -237,6 +246,7 @@ export const ModelsSecurityTab: React.FC = () => {
     deleteModel,
     testModel,
     discoverModels,
+    reloadModels,
     magpieStatus,
     refreshMagpieStatus,
     syncMagpieModels,
@@ -253,6 +263,27 @@ export const ModelsSecurityTab: React.FC = () => {
   const [ctxOverrideDrafts, setCtxOverrideDrafts] = useState<Record<string, string>>({});
   const [savingCtxKey, setSavingCtxKey] = useState<string | null>(null);
   const [editingCtxKey, setEditingCtxKey] = useState<string | null>(null);
+  // 统一模型规格 V2 状态（规格库、单模型完整能力与价格、同步差异弹窗）
+  const [specsByKey, setSpecsByKey] = useState<Record<string, UnifiedModelSpecItem>>({});
+  const [catalogStatus, setCatalogStatus] = useState<ModelsDevCatalogStatus | null>(null);
+  const [checkingSpecs, setCheckingSpecs] = useState(false);
+  const [syncPreview, setSyncPreview] = useState<ModelSyncPreviewResult | null>(null);
+  const [syncAddIds, setSyncAddIds] = useState<string[]>([]);
+  const [syncRestoreIds, setSyncRestoreIds] = useState<string[]>([]);
+  const [syncRemoveIds, setSyncRemoveIds] = useState<string[]>([]);
+  const [applyingSync, setApplyingSync] = useState(false);
+  const syncDialogRef = useRef<HTMLDialogElement>(null);
+  const [specDrafts, setSpecDrafts] = useState<Record<string, { maxInput: string; maxOutput: string; customName: string }>>({});
+  const [pricingDrafts, setPricingDrafts] = useState<Record<string, {
+    currency: string;
+    billingMode: BillingMode;
+    inputPerMillion: string;
+    outputPerMillion: string;
+    cacheReadPerMillion: string;
+    cacheWritePerMillion: string;
+    note: string;
+  }>>({});
+  const [savingSpecKey, setSavingSpecKey] = useState<string | null>(null);
   const [utilityExpanded, setUtilityExpanded] = useState(false);
   const [providerSearch, setProviderSearch] = useState("");
   const [selectedProviderId, setSelectedProviderId] = useState<string | null>(null);
@@ -975,25 +1006,238 @@ export const ModelsSecurityTab: React.FC = () => {
     }
   };
 
+  const loadUnifiedSpecs = async () => {
+    try {
+      const res = await apiClient.listModelSpecs();
+      setCatalogStatus(res.catalogStatus);
+      const next: Record<string, UnifiedModelSpecItem> = {};
+      for (const item of res.items) {
+        next[buildModelKey(item.identity.providerId, item.identity.modelId)] = item;
+      }
+      setSpecsByKey(next);
+    } catch {
+      // 规格库不可用时保持现有回落展示，不阻塞设置页
+    }
+  };
+
+  useEffect(() => {
+    void loadUnifiedSpecs();
+  }, [models.length]);
+
+  useEffect(() => {
+    if (syncPreview) syncDialogRef.current?.showModal();
+  }, [syncPreview]);
+
+  const handleCheckSpecs = async () => {
+    if (checkingSpecs) return;
+    setCheckingSpecs(true);
+    try {
+      const status = await apiClient.refreshModelsDevCatalog();
+      setCatalogStatus(status);
+      await loadUnifiedSpecs();
+      void refreshModelContextWindows();
+      pushToast(
+        status.lastError
+          ? `规格库刷新失败，已保留上次有效缓存：${status.lastError}`
+          : `规格库已更新（${status.providerCount} 厂商 / ${status.modelCount} 模型）`,
+        status.lastError ? "error" : undefined,
+      );
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : "检查规格失败", "error");
+    } finally {
+      setCheckingSpecs(false);
+    }
+  };
+
   const handleRefreshProviderModels = async (provider: ModelProvider) => {
     setRefreshingProviderId(provider.id);
     try {
-      const res = await discoverModels({
-        providerId: provider.id,
-        apiType: provider.apiType,
-        baseUrl: provider.baseUrl
-      });
-      if (res) {
-        setCardDiscoveredMap((prev) => ({
-          ...prev,
-          [provider.id]: {
-            items: res.models,
-            selected: [...provider.models]
-          }
-        }));
-      }
+      const preview = await apiClient.previewModelSync(provider.id);
+      setCatalogStatus(preview.catalogStatus);
+      setSyncPreview(preview);
+      setSyncAddIds(preview.added.map((item) => item.id));
+      setSyncRestoreIds([]);
+      setSyncRemoveIds([]);
+    } catch (error) {
+      // 只读发现失败绝不覆盖或删除任何有效配置，回落提示错误
+      pushToast(error instanceof Error ? error.message : "刷新模型失败，现有配置保持不变", "error");
     } finally {
       setRefreshingProviderId(null);
+    }
+  };
+
+  const handleApplySync = async () => {
+    if (!syncPreview || applyingSync) return;
+    setApplyingSync(true);
+    try {
+      const markUnavailableIds = syncPreview.unavailable
+        .map((u) => u.modelId)
+        .filter((id) => !syncRemoveIds.includes(id));
+      const res = await apiClient.applyModelSync(syncPreview.providerId, {
+        addModelIds: syncAddIds,
+        restoreHiddenIds: syncRestoreIds,
+        markUnavailableIds,
+        removeModelIds: syncRemoveIds,
+        applySpecUpdates: true,
+        expectedEpoch: syncPreview.epoch,
+        discoveredModels: syncPreview.discoveredModels.map((item) => ({
+          id: item.id,
+          displayName: item.displayName,
+          metadata: item.metadata as Record<string, unknown> | undefined,
+        })),
+      });
+      setSpecsByKey((prev) => {
+        const next = { ...prev };
+        for (const item of res.items) {
+          next[buildModelKey(item.identity.providerId, item.identity.modelId)] = item;
+        }
+        return next;
+      });
+      setSyncPreview(null);
+      await Promise.all([reloadModels?.(), loadUnifiedSpecs(), refreshModelContextWindows()]);
+      if (res.blockedRemovals.length > 0) {
+        const names = res.blockedRemovals.map((b) => b.modelId).join("、");
+        pushToast(`同步完成：${names} 仍被引用，已拒绝删除并保留为暂不可用`, "error");
+      } else {
+        pushToast("模型同步已事务应用");
+      }
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : "应用同步失败", "error");
+    } finally {
+      setApplyingSync(false);
+    }
+  };
+
+  const handleSaveExtendedSpec = async (providerId: string, modelId: string) => {
+    const key = buildModelKey(providerId, modelId);
+    const draft = specDrafts[key];
+    if (!draft) return;
+    const parseOpt = (raw: string): number | null | undefined => {
+      const trimmed = raw.trim();
+      if (!trimmed) return null;
+      const num = Number(trimmed);
+      if (!Number.isSafeInteger(num) || num <= 0) return undefined;
+      return num;
+    };
+    const maxInputTokens = parseOpt(draft.maxInput);
+    const maxOutputTokens = parseOpt(draft.maxOutput);
+    if (draft.maxInput.trim() && maxInputTokens === undefined) {
+      pushToast("最大输入必须是正整数", "error");
+      return;
+    }
+    if (draft.maxOutput.trim() && maxOutputTokens === undefined) {
+      pushToast("最大输出必须是正整数", "error");
+      return;
+    }
+    setSavingSpecKey(key);
+    try {
+      const updated = await apiClient.updateModelSpec(providerId, {
+        modelId,
+        maxInputTokens,
+        maxOutputTokens,
+        customName: draft.customName.trim() || null,
+      });
+      setSpecsByKey((prev) => ({ ...prev, [key]: updated }));
+      void refreshModelContextWindows();
+      pushToast("规格已保存并锁定");
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : "保存规格失败", "error");
+    } finally {
+      setSavingSpecKey(null);
+    }
+  };
+
+  const handleSetManualVision = async (providerId: string, modelId: string, value: boolean | null) => {
+    const key = buildModelKey(providerId, modelId);
+    setSavingSpecKey(key);
+    try {
+      const updated = await apiClient.updateModelSpec(providerId, { modelId, supportsVision: value });
+      setSpecsByKey((prev) => ({ ...prev, [key]: updated }));
+      void refreshModelContextWindows();
+      pushToast(value === null ? "已恢复自动识别视觉能力" : value ? "已手动声明支持图片输入（非实测）" : "已手动声明仅支持文本输入");
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : "更新视觉声明失败", "error");
+    } finally {
+      setSavingSpecKey(null);
+    }
+  };
+
+  const handleToggleModelHidden = async (providerId: string, modelId: string, hidden: boolean) => {
+    const key = buildModelKey(providerId, modelId);
+    setSavingSpecKey(key);
+    try {
+      const updated = await apiClient.updateModelSpec(providerId, { modelId, hidden });
+      setSpecsByKey((prev) => ({ ...prev, [key]: updated }));
+      pushToast(hidden ? "已隐藏该模型（刷新不自动恢复）" : "已恢复显示该模型");
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : "更新隐藏状态失败", "error");
+    } finally {
+      setSavingSpecKey(null);
+    }
+  };
+
+  const handleSaveModelPricing = async (providerId: string, modelId: string) => {
+    const key = buildModelKey(providerId, modelId);
+    const draft = pricingDrafts[key];
+    if (!draft) return;
+    const parseRate = (raw: string): number | null | undefined => {
+      const trimmed = raw.trim();
+      if (!trimmed) return null;
+      const num = Number(trimmed);
+      if (!Number.isFinite(num) || num < 0) return undefined;
+      return num;
+    };
+    const inputPerMillion = parseRate(draft.inputPerMillion);
+    const outputPerMillion = parseRate(draft.outputPerMillion);
+    const cacheReadPerMillion = parseRate(draft.cacheReadPerMillion);
+    const cacheWritePerMillion = parseRate(draft.cacheWritePerMillion);
+    if (
+      (draft.inputPerMillion.trim() && inputPerMillion === undefined) ||
+      (draft.outputPerMillion.trim() && outputPerMillion === undefined) ||
+      (draft.cacheReadPerMillion.trim() && cacheReadPerMillion === undefined) ||
+      (draft.cacheWritePerMillion.trim() && cacheWritePerMillion === undefined)
+    ) {
+      pushToast("单价必须是非负数字（每百万 Token）", "error");
+      return;
+    }
+    setSavingSpecKey(key);
+    try {
+      const updated = await apiClient.updateModelPricing(providerId, {
+        modelId,
+        currency: draft.currency.trim() || "USD",
+        billingMode: draft.billingMode,
+        inputPerMillion,
+        outputPerMillion,
+        cacheReadPerMillion,
+        cacheWritePerMillion,
+        locked: true,
+        note: draft.note.trim() || undefined,
+      });
+      setSpecsByKey((prev) => ({ ...prev, [key]: updated }));
+      pushToast("价格已保存并锁定");
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : "保存价格失败", "error");
+    } finally {
+      setSavingSpecKey(null);
+    }
+  };
+
+  const handleResetModelPricing = async (providerId: string, modelId: string) => {
+    const key = buildModelKey(providerId, modelId);
+    setSavingSpecKey(key);
+    try {
+      const updated = await apiClient.updateModelPricing(providerId, { modelId, reset: true });
+      setSpecsByKey((prev) => ({ ...prev, [key]: updated }));
+      setPricingDrafts((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      pushToast("已恢复自动识别价格");
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : "恢复价格失败", "error");
+    } finally {
+      setSavingSpecKey(null);
     }
   };
 
@@ -1906,6 +2150,16 @@ export const ModelsSecurityTab: React.FC = () => {
                     type="button"
                     className="btn btn-subtle"
                     style={{ padding: "4px 9px", fontSize: "var(--ui-font-xs)" }}
+                    disabled={checkingSpecs}
+                    onClick={() => void handleCheckSpecs()}
+                    title="检查并刷新 models.dev 动态规格库（不会发送任何 API Key）"
+                  >
+                    {checkingSpecs ? "检查中…" : "检查规格"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-subtle"
+                    style={{ padding: "4px 9px", fontSize: "var(--ui-font-xs)" }}
                     onClick={() => openEditModelForm(m)}
                   >
                     编辑
@@ -1956,6 +2210,13 @@ export const ModelsSecurityTab: React.FC = () => {
                 <span>
                   密钥：<code>{m.hasApiKey ? (m.maskedKey || "safeStorage 已加密") : isLoopbackBaseUrl(m.baseUrl) ? "本机免密网关" : "未设置 Key"}</code>
                 </span>
+                {catalogStatus && (
+                  <span title={`来源：${catalogStatus.source}${catalogStatus.lastError ? `\n最近错误：${catalogStatus.lastError}` : ""}`}>
+                    规格库：{catalogStatus.available
+                      ? `models.dev${catalogStatus.fetchedAt ? ` · 更新于 ${new Date(catalogStatus.fetchedAt).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false })}` : ""}（${catalogStatus.providerCount} 厂商/${catalogStatus.modelCount} 模型${catalogStatus.stale ? " · 待更新" : ""}）`
+                      : "未拉取（离线可用）"}
+                  </span>
+                )}
               </div>
 
               <div className="pd-test-bar">
@@ -2050,19 +2311,38 @@ export const ModelsSecurityTab: React.FC = () => {
 
               {m.models.map((modelId) => {
                 const key = buildModelKey(m.id, modelId);
+                const unifiedSpec = specsByKey[key];
                 const { resolution, offlineEstimated } = resolveProviderModelContext(m.id, modelId);
-                const visionBadge = formatVisionCapabilityBadge(modelContextWindows[key]?.vision);
+                const visionBadge = formatVisionCapabilityBadge(unifiedSpec?.capabilities.vision ?? modelContextWindows[key]?.vision);
+                const priceTag = formatModelPriceTag(unifiedSpec?.pricing);
+                const lifecycle = unifiedSpec?.lifecycle;
+                const displayName = lifecycle?.customName || modelId;
+                const caps = unifiedSpec?.capabilities;
                 const currentInputValue =
                   key in ctxOverrideDrafts
                     ? ctxOverrideDrafts[key]
                     : resolution.source === "user"
                       ? String(resolution.tokens)
                       : "";
+                const specDraft = specDrafts[key] ?? {
+                  maxInput: caps?.maxInputTokens.value !== undefined ? String(caps.maxInputTokens.value) : "",
+                  maxOutput: caps?.maxOutputTokens.value !== undefined ? String(caps.maxOutputTokens.value) : "",
+                  customName: lifecycle?.customName ?? "",
+                };
+                const pricingDraft = pricingDrafts[key] ?? {
+                  currency: unifiedSpec?.pricing.currency ?? "USD",
+                  billingMode: unifiedSpec?.pricing.billingMode ?? "payg",
+                  inputPerMillion: unifiedSpec?.pricing.inputPerMillion !== undefined ? String(unifiedSpec.pricing.inputPerMillion) : "",
+                  outputPerMillion: unifiedSpec?.pricing.outputPerMillion !== undefined ? String(unifiedSpec.pricing.outputPerMillion) : "",
+                  cacheReadPerMillion: unifiedSpec?.pricing.cacheReadPerMillion !== undefined ? String(unifiedSpec.pricing.cacheReadPerMillion) : "",
+                  cacheWritePerMillion: unifiedSpec?.pricing.cacheWritePerMillion !== undefined ? String(unifiedSpec.pricing.cacheWritePerMillion) : "",
+                  note: unifiedSpec?.pricing.note ?? "",
+                };
                 const isDirty =
                   key in ctxOverrideDrafts &&
                   ctxOverrideDrafts[key].trim() !==
                     (resolution.source === "user" ? String(resolution.tokens) : "");
-                const isSaving = savingCtxKey === key;
+                const isSaving = savingCtxKey === key || savingSpecKey === key;
                 const isEditing = editingCtxKey === key;
                 const provBrand = resolveProviderBrand({
                   id: m.id,
@@ -2073,35 +2353,56 @@ export const ModelsSecurityTab: React.FC = () => {
                 });
                 const modelBrand = resolveModelBrand(modelId, provBrand);
 
+                const unitSymbol = (() => {
+                  const c = (pricingDraft.currency || "USD").trim().toUpperCase();
+                  if (c === "CNY" || c === "RMB") return "¥";
+                  if (c === "USD") return "$";
+                  if (c === "EUR") return "€";
+                  if (c === "GBP") return "£";
+                  return c;
+                })();
+                const detailTooltipLines = [
+                  formatContextWindowTooltip(resolution, { offlineEstimated }),
+                  `上下文来源：${formatContextWindowSourceLabel(resolution.source)}`,
+                  caps?.reasoning.value?.supported ? `推理：支持${caps.reasoning.detail ? `（${caps.reasoning.detail}）` : ""}` : "",
+                  caps?.supportsTools.value === true ? `工具调用：支持` : "",
+                  visionBadge.tooltip,
+                  priceTag.tooltip,
+                  caps?.routingMemberCapabilities?.summary ? `路由成员差异：${caps.routingMemberCapabilities.summary}` : "",
+                ].filter(Boolean).join("\n");
+
                 return (
-                  <div key={modelId} className="pd-model-row">
+                  <div key={modelId} className="pd-model-row" style={lifecycle?.hidden ? { opacity: 0.65 } : undefined}>
                     <div className="pd-model-main">
-                      <div className="pd-model-left" title={formatContextWindowTooltip(resolution, { offlineEstimated })}>
+                      <div className="pd-model-left" title={detailTooltipLines}>
                         <ModelBrandIcon brand={modelBrand} size={15} />
-                        <span className="pd-model-id">{modelId}</span>
-                        {resolution.conflict && (
+                        <span className="pd-model-id">{displayName}</span>
+                        {lifecycle?.availability === "unavailable" && (
+                          <span className="vision-cap-tag is-unsupported" title="最近一次只读发现未返回该模型，已保留配置避免破坏引用">暂不可用</span>
+                        )}
+                        {lifecycle?.hidden && (
+                          <span className="source-tag" title="用户已隐藏，新选择入口已排除，刷新模型不会自动恢复">已隐藏</span>
+                        )}
+                        {(resolution.conflict || caps?.routingMemberCapabilities?.summary) && (
                           <span
                             className="model-ctx-conflict"
-                            title={`发现值 ${formatContextWindowTag(resolution.conflict.tokens)} 与当前规格 ${formatContextWindowTag(resolution.tokens)} 不一致`}
+                            title={caps?.routingMemberCapabilities?.summary
+                              ? `路由组成员差异：${caps.routingMemberCapabilities.summary}`
+                              : `发现值 ${formatContextWindowTag(resolution.conflict!.tokens)} 与当前规格 ${formatContextWindowTag(resolution.tokens)} 不一致`}
                           >
                             ⚠
                           </span>
                         )}
                       </div>
                       <div className="pd-model-right">
-                        <span className="model-ctx-tag">{formatContextWindowTag(resolution.tokens)}</span>
+                        <span className="model-ctx-tag" title={`来源：${formatContextWindowSourceLabel(resolution.source)}`}>
+                          {formatContextWindowTag(resolution.tokens)}
+                        </span>
                         <span
-                          className={`source-tag ${
-                            resolution.source === "user"
-                              ? "builtin"
-                              : resolution.source === "discovered"
-                                ? "local"
-                                : resolution.source === "official"
-                                  ? "team"
-                                  : ""
-                          }`}
+                          className={`source-tag ${priceTag.tone === "verified" ? "local" : priceTag.tone === "free" ? "builtin" : priceTag.tone === "reference" || priceTag.tone === "subscription" ? "team" : ""}`}
+                          title={priceTag.tooltip}
                         >
-                          {formatContextWindowSourceLabel(resolution.source)}
+                          {priceTag.label}
                         </span>
                         <span className={`vision-cap-tag is-${visionBadge.tone}`} title={visionBadge.tooltip}>
                           {visionBadge.label}
@@ -2110,7 +2411,7 @@ export const ModelsSecurityTab: React.FC = () => {
                           type="button"
                           className={`pd-model-edit-btn${isEditing ? " active" : ""}`}
                           aria-label={`配置 ${modelId} 上下文覆盖与推理能力`}
-                          title={isEditing ? "收起配置" : "手动覆盖上下文 / 配置推理档位"}
+                          title={isEditing ? "收起配置" : "编辑规格 / 价格 / 能力锁定"}
                           disabled={isSaving}
                           onClick={() => setEditingCtxKey(isEditing ? null : key)}
                         >
@@ -2121,104 +2422,278 @@ export const ModelsSecurityTab: React.FC = () => {
 
                     {isEditing && (
                       <div className="pd-model-editor">
-                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                          <span style={{ color: "var(--text-secondary)" }}>手动覆盖总上下文：</span>
-                          <input
-                            type="text"
-                            inputMode="numeric"
-                            className="form-input model-ctx-input"
-                            value={currentInputValue}
-                            disabled={isSaving}
-                            aria-label={`${modelId} 总上下文窗口覆盖 tokens`}
-                            placeholder="总窗口 tokens"
-                            onChange={(e) =>
-                              setCtxOverrideDrafts((prev) => ({
-                                ...prev,
-                                [key]: e.target.value
-                              }))
-                            }
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter") {
-                                e.preventDefault();
-                                void handleSaveContextOverride(m.id, modelId);
-                              }
-                            }}
-                          />
-                          <button
-                            type="button"
-                            className="btn btn-subtle"
-                            style={{ padding: "3px 8px", fontSize: "var(--ui-font-xs)" }}
-                            disabled={isSaving || !isDirty}
-                            onClick={() => void handleSaveContextOverride(m.id, modelId)}
-                          >
-                            {isSaving ? "保存中…" : "保存"}
-                          </button>
-                          {resolution.source === "user" && (
+                        <div className="ms-editor-section" style={{ borderTop: 0, paddingTop: 0 }}>
+                          <div className="ms-editor-section-head">
+                            <span>规格与来源（上下文来源：{formatContextWindowSourceLabel(resolution.source)}）</span>
+                            <div className="ms-editor-actions">
+                              {caps?.reasoning.value?.supported && (
+                                <span className="source-tag local">支持推理</span>
+                              )}
+                              {caps?.supportsTools.value === true && (
+                                <span className="source-tag">支持工具</span>
+                              )}
+                              {caps?.supportsStructuredOutput.value === true && (
+                                <span className="source-tag">结构化输出</span>
+                              )}
+                            </div>
+                          </div>
+                          <div className="ms-editor-grid">
+                            <div className="ms-field">
+                              <label htmlFor={`${key}-ctx`}>总上下文 (tok)</label>
+                              <input
+                                id={`${key}-ctx`}
+                                type="text"
+                                inputMode="numeric"
+                                className="form-input model-ctx-input"
+                                value={currentInputValue}
+                                disabled={isSaving}
+                                aria-label={`${modelId} 总上下文窗口覆盖 tokens`}
+                                placeholder="例如 128000"
+                                onChange={(e) =>
+                                  setCtxOverrideDrafts((prev) => ({
+                                    ...prev,
+                                    [key]: e.target.value
+                                  }))
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") {
+                                    e.preventDefault();
+                                    void handleSaveContextOverride(m.id, modelId);
+                                  }
+                                }}
+                              />
+                            </div>
+                            <div className="ms-field">
+                              <label htmlFor={`${key}-name`}>自定义显示名</label>
+                              <input
+                                id={`${key}-name`}
+                                type="text"
+                                className="form-input model-ctx-input"
+                                value={specDraft.customName}
+                                placeholder={modelId}
+                                onChange={(e) => setSpecDrafts((prev) => ({ ...prev, [key]: { ...specDraft, customName: e.target.value } }))}
+                              />
+                            </div>
+                            <div className="ms-field">
+                              <label htmlFor={`${key}-maxin`}>最大输入 (tok)</label>
+                              <input
+                                id={`${key}-maxin`}
+                                type="text"
+                                inputMode="numeric"
+                                className="form-input model-ctx-input"
+                                value={specDraft.maxInput}
+                                placeholder="例如 128000"
+                                onChange={(e) => setSpecDrafts((prev) => ({ ...prev, [key]: { ...specDraft, maxInput: e.target.value } }))}
+                              />
+                            </div>
+                            <div className="ms-field">
+                              <label htmlFor={`${key}-maxout`}>最大输出 (tok)</label>
+                              <input
+                                id={`${key}-maxout`}
+                                type="text"
+                                inputMode="numeric"
+                                className="form-input model-ctx-input"
+                                value={specDraft.maxOutput}
+                                placeholder="例如 32768"
+                                onChange={(e) => setSpecDrafts((prev) => ({ ...prev, [key]: { ...specDraft, maxOutput: e.target.value } }))}
+                              />
+                            </div>
+                          </div>
+                          <div className="ms-editor-actions">
                             <button
                               type="button"
                               className="btn btn-subtle"
                               style={{ padding: "3px 8px", fontSize: "var(--ui-font-xs)" }}
-                              disabled={isSaving}
-                              onClick={() => void handleResetContextOverride(m.id, modelId)}
+                              disabled={isSaving || !isDirty}
+                              onClick={() => void handleSaveContextOverride(m.id, modelId)}
                             >
-                              恢复自动
+                              {isSaving ? "保存中…" : "保存总上下文"}
                             </button>
-                          )}
-                        </div>
-
-                        {m.apiType === "openai-compatible" && (
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", color: "var(--text-muted)" }}>
-                            <span>推理能力（reasoning_effort）</span>
-                            {EXPLICIT_REASONING_LEVELS.map((level) => {
-                              const configured = normalizeExplicitReasoningLevels(
-                                m.reasoningModels?.[modelId]?.levels
-                              );
-                              const active = configured.includes(level);
-                              const saving = savingReasoningKeys.has(key);
-                              return (
-                                <button
-                                  key={level}
-                                  type="button"
-                                  className="btn btn-subtle"
-                                  aria-pressed={active}
-                                  disabled={saving}
-                                  style={{
-                                    padding: "2px 7px",
-                                    fontSize: "var(--ui-font-caption)",
-                                    ...(active
-                                      ? {
-                                          borderColor: "var(--accent)",
-                                          color: "var(--accent)",
-                                          background: "color-mix(in srgb, var(--accent) 12%, transparent)"
-                                        }
-                                      : {})
-                                  }}
-                                  onClick={() => void handleSetProviderReasoningLevels(
-                                    m.id,
-                                    modelId,
-                                    active ? configured.filter((item) => item !== level) : [...configured, level]
-                                  )}
-                                >
-                                  {REASONING_LABELS[level]}
-                                </button>
-                              );
-                            })}
-                            {normalizeExplicitReasoningLevels(m.reasoningModels?.[modelId]?.levels).length > 0 && (
+                            {resolution.source === "user" && (
                               <button
                                 type="button"
                                 className="btn btn-subtle"
-                                disabled={savingReasoningKeys.has(key)}
-                                style={{ padding: "2px 7px", fontSize: "var(--ui-font-caption)" }}
-                                onClick={() => void handleSetProviderReasoningLevels(m.id, modelId, [])}
+                                style={{ padding: "3px 8px", fontSize: "var(--ui-font-xs)" }}
+                                disabled={isSaving}
+                                onClick={() => void handleResetContextOverride(m.id, modelId)}
                               >
-                                清除
+                                恢复上下文自动
                               </button>
                             )}
-                            <span style={{ flexBasis: "100%", fontSize: "var(--ui-font-xxs)" }}>
+                            <button type="button" className="btn btn-subtle" style={{ padding: "3px 8px", fontSize: "var(--ui-font-xs)" }}
+                              disabled={isSaving} onClick={() => void handleSaveExtendedSpec(m.id, modelId)}>
+                              保存并锁定规格
+                            </button>
+                            <button type="button" className="btn btn-subtle" style={{ padding: "3px 8px", fontSize: "var(--ui-font-xs)" }}
+                              disabled={isSaving} onClick={() => void handleToggleModelHidden(m.id, modelId, !lifecycle?.hidden)}>
+                              {lifecycle?.hidden ? "取消隐藏" : "隐藏模型"}
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="ms-editor-section">
+                          <div className="ms-editor-section-head">
+                            <span>图片理解能力（手动声明 ≠ 实测已验证）</span>
+                            <span>当前：{visionBadge.label}</span>
+                          </div>
+                          <div className="ms-editor-actions">
+                            {([
+                              { key: "auto", label: "自动识别", value: null, active: caps?.vision.source !== "user" },
+                              { key: "yes", label: "手动支持", value: true, active: caps?.vision.source === "user" && caps.vision.support === "supported" },
+                              { key: "no", label: "手动不支持", value: false, active: caps?.vision.source === "user" && caps.vision.support === "unsupported" },
+                            ] as const).map((opt) => (
+                              <button
+                                key={opt.key}
+                                type="button"
+                                className="btn btn-subtle"
+                                aria-pressed={opt.active}
+                                disabled={isSaving}
+                                style={{
+                                  padding: "2px 8px",
+                                  fontSize: "var(--ui-font-caption)",
+                                  ...(opt.active ? {
+                                    borderColor: "var(--accent)",
+                                    color: "var(--accent)",
+                                    background: "color-mix(in srgb, var(--accent) 12%, transparent)",
+                                  } : {}),
+                                }}
+                                onClick={() => void handleSetManualVision(m.id, modelId, opt.value)}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        {m.apiType === "openai-compatible" && (
+                          <div className="ms-editor-section">
+                            <div className="ms-editor-section-head">
+                              <span>推理能力（reasoning_effort）</span>
+                            </div>
+                            <div className="ms-editor-actions">
+                              {EXPLICIT_REASONING_LEVELS.map((level) => {
+                                const configured = normalizeExplicitReasoningLevels(
+                                  m.reasoningModels?.[modelId]?.levels
+                                );
+                                const active = configured.includes(level);
+                                const saving = savingReasoningKeys.has(key);
+                                return (
+                                  <button
+                                    key={level}
+                                    type="button"
+                                    className="btn btn-subtle"
+                                    aria-pressed={active}
+                                    disabled={saving}
+                                    style={{
+                                      padding: "2px 7px",
+                                      fontSize: "var(--ui-font-caption)",
+                                      ...(active
+                                        ? {
+                                            borderColor: "var(--accent)",
+                                            color: "var(--accent)",
+                                            background: "color-mix(in srgb, var(--accent) 12%, transparent)"
+                                          }
+                                        : {})
+                                    }}
+                                    onClick={() => void handleSetProviderReasoningLevels(
+                                      m.id,
+                                      modelId,
+                                      active ? configured.filter((item) => item !== level) : [...configured, level]
+                                    )}
+                                  >
+                                    {REASONING_LABELS[level]}
+                                  </button>
+                                );
+                              })}
+                              {normalizeExplicitReasoningLevels(m.reasoningModels?.[modelId]?.levels).length > 0 && (
+                                <button
+                                  type="button"
+                                  className="btn btn-subtle"
+                                  disabled={savingReasoningKeys.has(key)}
+                                  style={{ padding: "2px 7px", fontSize: "var(--ui-font-caption)" }}
+                                  onClick={() => void handleSetProviderReasoningLevels(m.id, modelId, [])}
+                                >
+                                  清除
+                                </button>
+                              )}
+                            </div>
+                            <span style={{ fontSize: "var(--ui-font-xxs)", color: "var(--text-muted)" }}>
                               仅在确认上游支持后开启；未声明的档位保持“自动”，不发送推理参数。
                             </span>
                           </div>
                         )}
+
+                        <div className="ms-editor-section">
+                          <div className="ms-editor-section-head">
+                            <span>价格配置（每百万 Token）</span>
+                            <span>来源：{formatPricingSourceLabel(unifiedSpec?.pricing.source)} · {formatBillingModeLabel(unifiedSpec?.pricing.billingMode)}</span>
+                          </div>
+                          <div className="ms-editor-grid">
+                            <div className="ms-field">
+                              <label htmlFor={`${key}-cur`}>币种（ISO）</label>
+                              <input
+                                id={`${key}-cur`}
+                                type="text"
+                                className="form-input model-ctx-input"
+                                value={pricingDraft.currency}
+                                placeholder="USD / CNY"
+                                onChange={(e) => setPricingDrafts((prev) => ({ ...prev, [key]: { ...pricingDraft, currency: e.target.value } }))}
+                              />
+                            </div>
+                            <div className="ms-field">
+                              <label htmlFor={`${key}-mode`}>计费模式</label>
+                              <Select
+                                id={`${key}-mode`}
+                                className="model-test-select"
+                                aria-label={`${modelId} 计费模式`}
+                                value={pricingDraft.billingMode}
+                                onChange={(e) => setPricingDrafts((prev) => ({ ...prev, [key]: { ...pricingDraft, billingMode: e.target.value as BillingMode } }))}
+                              >
+                                <Select.Option value="payg">按量</Select.Option>
+                                <Select.Option value="free">免费</Select.Option>
+                                <Select.Option value="subscription">订阅/Token Plan</Select.Option>
+                                <Select.Option value="prepaid">预付额度</Select.Option>
+                                <Select.Option value="unknown">未知</Select.Option>
+                              </Select>
+                            </div>
+                            <div className="ms-field">
+                              <label htmlFor={`${key}-pin`}>输入单价 ({unitSymbol}/M)</label>
+                              <input id={`${key}-pin`} type="text" inputMode="decimal" className="form-input model-ctx-input" placeholder="如 2.0"
+                                value={pricingDraft.inputPerMillion}
+                                onChange={(e) => setPricingDrafts((prev) => ({ ...prev, [key]: { ...pricingDraft, inputPerMillion: e.target.value } }))} />
+                            </div>
+                            <div className="ms-field">
+                              <label htmlFor={`${key}-pout`}>输出单价 ({unitSymbol}/M)</label>
+                              <input id={`${key}-pout`} type="text" inputMode="decimal" className="form-input model-ctx-input" placeholder="如 8.0"
+                                value={pricingDraft.outputPerMillion}
+                                onChange={(e) => setPricingDrafts((prev) => ({ ...prev, [key]: { ...pricingDraft, outputPerMillion: e.target.value } }))} />
+                            </div>
+                            <div className="ms-field">
+                              <label htmlFor={`${key}-pread`}>缓存读 ({unitSymbol}/M)</label>
+                              <input id={`${key}-pread`} type="text" inputMode="decimal" className="form-input model-ctx-input" placeholder="如 0.2"
+                                value={pricingDraft.cacheReadPerMillion}
+                                onChange={(e) => setPricingDrafts((prev) => ({ ...prev, [key]: { ...pricingDraft, cacheReadPerMillion: e.target.value } }))} />
+                            </div>
+                            <div className="ms-field">
+                              <label htmlFor={`${key}-pwrite`}>缓存写 ({unitSymbol}/M)</label>
+                              <input id={`${key}-pwrite`} type="text" inputMode="decimal" className="form-input model-ctx-input" placeholder="如 3.0"
+                                value={pricingDraft.cacheWritePerMillion}
+                                onChange={(e) => setPricingDrafts((prev) => ({ ...prev, [key]: { ...pricingDraft, cacheWritePerMillion: e.target.value } }))} />
+                            </div>
+                          </div>
+                          <div className="ms-editor-actions">
+                            <button type="button" className="btn btn-subtle" style={{ padding: "3px 8px", fontSize: "var(--ui-font-xs)" }}
+                              disabled={isSaving} onClick={() => void handleSaveModelPricing(m.id, modelId)}>
+                              保存价格并锁定
+                            </button>
+                            {(unifiedSpec?.pricing.source === "user" || unifiedSpec?.pricing.source === "subscription") && (
+                              <button type="button" className="btn btn-subtle" style={{ padding: "3px 8px", fontSize: "var(--ui-font-xs)" }}
+                                disabled={isSaving} onClick={() => void handleResetModelPricing(m.id, modelId)}>
+                                恢复自动
+                              </button>
+                            )}
+                          </div>
+                        </div>
                       </div>
                     )}
                   </div>
@@ -2426,6 +2901,125 @@ export const ModelsSecurityTab: React.FC = () => {
             </div>
           </form>
         </div>
+      )}
+      {syncPreview && (
+        <dialog
+          ref={syncDialogRef}
+          className="usage-dialog"
+          aria-label="模型同步差异预览"
+          onClose={() => setSyncPreview(null)}
+          onClick={(e) => { if (e.target === syncDialogRef.current) setSyncPreview(null); }}
+        >
+          <div style={{ minWidth: 420, maxWidth: 640 }}>
+            <header>
+              <h2>模型同步差异 · {syncPreview.providerName}</h2>
+              <button className="icon-btn" type="button" aria-label="关闭同步预览" onClick={() => setSyncPreview(null)}>
+                <X size={16} />
+              </button>
+            </header>
+            <div className="usage-note" style={{ maxHeight: 380, overflowY: "auto", display: "grid", gap: 10 }}>
+              <div>
+                <strong>新增模型（{syncPreview.added.length}）</strong>
+                {syncPreview.added.length === 0 ? <div style={{ color: "var(--text-muted)" }}>无新增模型</div> : (
+                  <div style={{ display: "grid", gap: 4, marginTop: 4 }}>
+                    {syncPreview.added.map((item) => (
+                      <label key={item.id} style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                        <input
+                          type="checkbox"
+                          checked={syncAddIds.includes(item.id)}
+                          onChange={(e) => setSyncAddIds((prev) => e.target.checked ? [...new Set([...prev, item.id])] : prev.filter((x) => x !== item.id))}
+                        />
+                        <span>{item.displayName || item.id}</span>
+                        {typeof item.contextWindow === "number" && item.contextWindow > 0 && (
+                          <span className="model-ctx-tag">{formatContextWindowTag(item.contextWindow)}</span>
+                        )}
+                      </label>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {syncPreview.changed.length > 0 && (
+                <div>
+                  <strong>规格变化（{syncPreview.changed.length}）</strong>
+                  <div style={{ display: "grid", gap: 4, marginTop: 4 }}>
+                    {syncPreview.changed.map((diff) => (
+                      <div key={diff.modelId}>
+                        <code>{diff.modelId}</code>：
+                        {diff.fields.map((f) => `${f.label} ${f.before} → ${f.after}${f.locked ? "（已锁定不覆盖）" : ""}`).join("；")}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {syncPreview.unavailable.length > 0 && (
+                <div>
+                  <strong>暂不可用/下架（{syncPreview.unavailable.length}，默认仅标记不删除）</strong>
+                  <div style={{ display: "grid", gap: 6, marginTop: 4 }}>
+                    {syncPreview.unavailable.map((item) => {
+                      const hasDeps = item.dependencies.length > 0;
+                      return (
+                        <div key={item.modelId}>
+                          <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: hasDeps ? "not-allowed" : "pointer", opacity: hasDeps ? 0.78 : 1 }}>
+                            <input
+                              type="checkbox"
+                              disabled={hasDeps}
+                              checked={!hasDeps && syncRemoveIds.includes(item.modelId)}
+                              onChange={(e) => setSyncRemoveIds((prev) => e.target.checked ? [...new Set([...prev, item.modelId])] : prev.filter((x) => x !== item.modelId))}
+                            />
+                            <span>
+                              {item.customName || item.modelId}
+                              {hasDeps ? "（已被引用，仅保留为暂不可用）" : "（勾选则确认移除）"}
+                            </span>
+                          </label>
+                          {hasDeps && (
+                            <div style={{ marginLeft: 20, fontSize: "var(--ui-font-xxs)", color: "var(--warning, #d97706)" }}>
+                              受影响引用：{item.dependencies.map((d) => d.label).join("、")}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {syncPreview.hiddenModels.length > 0 && (
+                <div>
+                  <strong>已隐藏模型（{syncPreview.hiddenModels.length}，默认不自动恢复）</strong>
+                  <div style={{ display: "grid", gap: 4, marginTop: 4 }}>
+                    {syncPreview.hiddenModels.map((item) => (
+                      <label key={item.modelId} style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                        <input
+                          type="checkbox"
+                          checked={syncRestoreIds.includes(item.modelId)}
+                          onChange={(e) => setSyncRestoreIds((prev) => e.target.checked ? [...new Set([...prev, item.modelId])] : prev.filter((x) => x !== item.modelId))}
+                        />
+                        <span>{item.customName || item.modelId}{item.reappeared ? "（远端已重新出现）" : ""}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {syncPreview.lockedFields.length > 0 && (
+                <div>
+                  <strong>手动锁定保护（{syncPreview.lockedFields.length}）</strong>
+                  <div style={{ color: "var(--text-muted)", fontSize: "var(--ui-font-xs)" }}>
+                    {syncPreview.lockedFields.map((item) => `${item.modelId}: ${item.fields.join("/")}`).join("；")}
+                  </div>
+                </div>
+              )}
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 12 }}>
+              <button type="button" className="btn btn-subtle" onClick={() => setSyncPreview(null)}>取消</button>
+              <button type="button" className="btn btn-accent" disabled={applyingSync} onClick={() => void handleApplySync()}>
+                {applyingSync ? "写入中…" : "确认并事务应用"}
+              </button>
+            </div>
+          </div>
+        </dialog>
       )}
     </>
   );

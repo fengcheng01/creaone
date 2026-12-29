@@ -717,12 +717,22 @@ export class PersonalAssistantService {
     }
     if (!kind) return { recorded: false };
 
+    // 优先消费单一 TaskBudgetLedger 下发的多币种 costSummary 与 knownCostUsd，兼容旧版 payload.costUsd。
+    const costSummary = (payload.costSummary && typeof payload.costSummary === 'object')
+      ? payload.costSummary as import('../../common/model-pricing.ts').MultiCurrencyCostSummary
+      : undefined;
+    const rawCostUsd = typeof payload.costUsd === 'number' && Number.isFinite(payload.costUsd)
+      ? payload.costUsd
+      : (typeof payload.knownCostUsd === 'number' && Number.isFinite(payload.knownCostUsd)
+        ? payload.knownCostUsd
+        : undefined);
     const usage = {
       calls: typeof payload.calls === 'number' && Number.isFinite(payload.calls) ? payload.calls : 0,
       inputTokens: typeof payload.inputTokens === 'number' && Number.isFinite(payload.inputTokens) ? payload.inputTokens : 0,
       outputTokens: typeof payload.outputTokens === 'number' && Number.isFinite(payload.outputTokens) ? payload.outputTokens : 0,
       durationMs: typeof payload.elapsedMs === 'number' && Number.isFinite(payload.elapsedMs) ? payload.elapsedMs : 0,
-      ...(typeof payload.costUsd === 'number' && Number.isFinite(payload.costUsd) ? { costUsd: payload.costUsd } : {}),
+      ...(rawCostUsd !== undefined ? { costUsd: rawCostUsd } : {}),
+      ...(costSummary ? { costSummary } : {}),
     };
     const revision = typeof payload.revision === 'number' && Number.isFinite(payload.revision) ? payload.revision : 1;
     // P1-1/P1-2：同一事务内落盘真实用量并原子将关联守望槽位的 usage_state 置为 recorded。

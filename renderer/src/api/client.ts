@@ -1,5 +1,5 @@
 import { readArtifactStream } from "./artifact-stream.ts";
-import type { VersionStorage, VersionStorageReminder, VersionReminderHistoryEntry, MoveResult, FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StorageDeletion, StorageBatchDeletion, StorageOverview, StorageRetentionState, StorageRetentionRunResult, StreamEvents, TaskUsage, TaskBudgetDiagnosticsReport, TaskBudgetSnapshot, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, TurnActivityPage, WriteRecovery, TurnInputOperation, TurnInputReasonCode, TurnInputSnapshot, PromptPolishReasonCode, PromptPolishRequest, PromptPolishResult, UtilityUsageSummary, UtilityModelState, UtilityModelTarget, ComputerUseConfigPatchInput, ComputerUseDiagnostics, ComputerUseView, DesktopPermissionRefreshResult, DesktopPublicState } from "../types/contract";
+import type { VersionStorage, VersionStorageReminder, VersionReminderHistoryEntry, MoveResult, FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StorageDeletion, StorageBatchDeletion, StorageOverview, StorageRetentionState, StorageRetentionRunResult, StreamEvents, TaskUsage, TaskBudgetDiagnosticsReport, TaskBudgetSnapshot, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, TurnActivityPage, WriteRecovery, TurnInputOperation, TurnInputReasonCode, TurnInputSnapshot, PromptPolishReasonCode, PromptPolishRequest, PromptPolishResult, UtilityUsageSummary, UtilityModelState, UtilityModelTarget, ComputerUseConfigPatchInput, ComputerUseDiagnostics, ComputerUseView, DesktopPermissionRefreshResult, DesktopPublicState, ModelsDevCatalogStatus, ModelSyncApplyResult, ModelSyncPreviewResult, UnifiedModelSpecItem, ApplyModelSyncInput, UpdateModelPricingInput, UpdateModelSpecInput } from "../types/contract";
 import type {
   DagDecisionInput, DagModule, DagRolePreset, DagWorkflow, DagWorkflowReadinessBlocker, DagWorkflowReadinessWarning,
   DagWorkflowRecord, DagWorkflowRun, StartDagWorkflowInput,
@@ -1460,6 +1460,45 @@ class CreaOneApiClient {
   public setModelContextWindow(input: SetModelContextWindowInput): Promise<ModelContextWindowItem> {
     return this.request<ModelContextWindowItem>("/models/context-windows", {
       method: "PUT",
+      body: JSON.stringify(input)
+    });
+  }
+
+  public listModelSpecs(): Promise<{ catalogStatus: ModelsDevCatalogStatus; items: UnifiedModelSpecItem[] }> {
+    return this.request<{ catalogStatus: ModelsDevCatalogStatus; items: UnifiedModelSpecItem[] }>("/models/specs");
+  }
+
+  public modelsDevCatalogStatus(): Promise<ModelsDevCatalogStatus> {
+    return this.request<ModelsDevCatalogStatus>("/models/catalog/status");
+  }
+
+  public refreshModelsDevCatalog(): Promise<ModelsDevCatalogStatus> {
+    return this.request<ModelsDevCatalogStatus>("/models/catalog/refresh", { method: "POST" });
+  }
+
+  public updateModelSpec(providerId: string, input: UpdateModelSpecInput): Promise<UnifiedModelSpecItem> {
+    return this.request<UnifiedModelSpecItem>(`/models/${encodeURIComponent(providerId)}/spec`, {
+      method: "PUT",
+      body: JSON.stringify(input)
+    });
+  }
+
+  public updateModelPricing(providerId: string, input: UpdateModelPricingInput): Promise<UnifiedModelSpecItem> {
+    return this.request<UnifiedModelSpecItem>(`/models/${encodeURIComponent(providerId)}/pricing`, {
+      method: "PUT",
+      body: JSON.stringify(input)
+    });
+  }
+
+  public previewModelSync(providerId: string): Promise<ModelSyncPreviewResult> {
+    return this.request<ModelSyncPreviewResult>(`/models/${encodeURIComponent(providerId)}/sync-preview`, {
+      method: "POST"
+    });
+  }
+
+  public applyModelSync(providerId: string, input: ApplyModelSyncInput): Promise<ModelSyncApplyResult> {
+    return this.request<ModelSyncApplyResult>(`/models/${encodeURIComponent(providerId)}/sync-apply`, {
+      method: "POST",
       body: JSON.stringify(input)
     });
   }

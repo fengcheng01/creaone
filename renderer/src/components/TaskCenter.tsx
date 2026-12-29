@@ -1,4 +1,5 @@
 import { isolatedValue } from "../utils/chartDisplay";
+import { formatMultiCurrencyCostSummary, hasCostSummaryData } from "../utils/costFormat";
 import { Select } from "./ui/Select";
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { confirmAction } from "../utils/appDialog";
@@ -112,9 +113,13 @@ const tokenExplanation = "按任务累计模型上报的输入和输出，输入
 
 function UsageDetail({ usage }: { usage: NonNullable<SessionActivity["usage"]> }) {
   const { inputTokens, outputTokens, calls, elapsedMs, partialCalls } = usage;
+  const costText = hasCostSummaryData(usage.costSummary)
+    ? formatMultiCurrencyCostSummary(usage.costSummary)
+    : undefined;
   return <span title={tokenExplanation}>
     {formatStepTime(elapsedMs)} · {calls} 次调用 · {(inputTokens + outputTokens).toLocaleString()} Token
     （输入 {inputTokens.toLocaleString()} · 输出 {outputTokens.toLocaleString()}{partialCalls ? ` · ${partialCalls} 次上报不完整` : ""}）
+    {costText ? ` · 费用 ${costText}` : ""}
   </span>;
 }
 

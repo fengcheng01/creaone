@@ -197,7 +197,7 @@ test("ChatStage 不把瞬时指标写回全局会话 Map，窄窗口隐藏次要
   const startedHandler = workbench.slice(workbench.indexOf("onTurnStarted:"));
   assert.match(startedHandler.slice(0, 900), /markTurnStarted\(sid, p\.turnId\)\) return;[\s\S]*markSessionTurnWaiting\(p\.sessionId\)/u);
   assert.doesNotMatch(cards, /throughput=\{live\?\.throughput \?\? stats\.throughput\}/u);
-  assert.match(cards, /telemetry-rate-detail-panel/u);
-  assert.match(css, /@container composer \(max-width: 680px\)[\s\S]*telemetry-cache \{ display: none/u);
+  assert.match(cards, /telemetry-detail-popover/u);
+  assert.match(css, /@container composer \(max-width: 440px\)[\s\S]*telemetry-cache-part \{ display: none; \}/u);
   assert.match(css, /telemetry-rate-detail-panel/u);
 });

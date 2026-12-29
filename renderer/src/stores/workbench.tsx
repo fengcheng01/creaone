@@ -23,6 +23,7 @@ import {
   workspaceRollbackOrder
 } from "../utils/workspaceReorder";
 import { sanitizeOutgoingEngineFields } from "../utils/assistantRouting";
+import { clearTurnCostFromStats } from "../utils/costFormat";
 /**
  * CreaOne 工作台全局状态管理（React Context + Actions）
  * 负责协调本地 Runtime 连接、工作空间/会话切换、SSE 实时流归并、审批交互、快照回滚与设置同步
@@ -2261,6 +2262,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         // 终态优先：已结束轮次忽略迟到的 turn_started，不能清掉当前轮实时遥测。
         if (!sessionTurnRuntimeRef.current!.markTurnStarted(sid, p.turnId)) return;
         markSessionTurnWaiting(p.sessionId);
+        // 新轮次启动时清除上一轮残留的 turnCostSummary，避免尚无 usage 或提前报错时误显上轮金额。
+        setSessionStatsMap((prev) => {
+          const current = prev[p.sessionId];
+          if (!current || !current.turnCostSummary) return prev;
+          return { ...prev, [p.sessionId]: clearTurnCostFromStats(current) };
+        });
         streamFirstDeltaAtRef.current = null;
         // 新一轮开始后，上一轮的衔接结论不再代表当前上下文。
         setContextStatusMap((prev) => clearContextStatus(prev, p.sessionId));
@@ -2654,7 +2661,13 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           streamHasServerMetricsRef.current = true;
         }
         // 只通知遥测订阅者；会话列表与整页对话保持原引用，不随 300ms 指标刷新重渲染。
-        setSessionTelemetry(p.sessionId, p.stats.throughput, { stats: p.stats });
+        // 若本轮费用暂估发生存在性或金额变化，强制立即发布，避免快速请求被节流吞掉。
+        const prevTurnCost = getSessionTelemetry(p.sessionId)?.stats?.turnCostSummary;
+        const turnCostChanged = JSON.stringify(prevTurnCost) !== JSON.stringify(p.stats.turnCostSummary);
+        setSessionTelemetry(p.sessionId, p.stats.throughput, {
+          stats: p.stats,
+          ...(turnCostChanged ? { force: true } : {}),
+        });
         if (p.stats.contextWindowSource === "discovered" && p.stats.contextWindow > 0 && p.stats.windowModelId) {
           const session = sessionsRef.current.find(item => item.id === p.sessionId);
           const harnessId = session?.activeHarness;
@@ -2910,6 +2923,16 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           }));
         }
         clearLocalStreamRate(p.sessionId);
+        // 轮次异常结束后静默对齐后端会话统计投影，确保本轮与累计费用与权威 HTTP 状态一致。
+        const errorStatsRevision = ++sessionListRevision.current;
+        void apiClient
+          .listSessions()
+          .then((list) => {
+            if (errorStatsRevision !== sessionListRevision.current) return;
+            setSessions(list);
+            mergeSessionsStats(list);
+          })
+          .catch(() => {});
         // 主 Agent 异常退出而后台 Worker 仍在运行：服务端不会中止这些 Worker，其审批同样保留给用户确认。
         const workersActive = sessionTasksRef.current.some(
           (t) => t.parentTurnId === p.turnId && isAgentTaskActive(t.status)
@@ -7025,6 +7048,15 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [pushToast, refreshModelContextWindows]
   );
 
+  const reloadModels = useCallback(async () => {
+    try {
+      const modelList = await apiClient.listModels();
+      setModels(modelList);
+    } catch {
+      // 刷新失败保持既有列表
+    }
+  }, []);
+
   /** 实时拉取可用模型 ID 列表（写入 v2 带 TTL 发现缓存并同步服务端权威窗口清单） */
   const discoverModels = useCallback(
     async (input: DiscoverModelsInput): Promise<DiscoverModelsResult | null> => {
@@ -8399,6 +8431,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     deleteModel,
     testModel,
     discoverModels,
+    reloadModels,
     magpieStatus,
     refreshMagpieStatus,
     syncMagpieModels,

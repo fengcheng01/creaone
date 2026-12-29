@@ -5,7 +5,7 @@ import {
   draftSubmitSchema, emptyBodySchema, mergeTaskSchema, NATIVE_HARNESS, previewTicketsSchema,
   schemas, switchSessionHarnessSchema, workflowStartSchema,
 } from '../../shared/contract.ts';
-import type { ArtifactPreview, AttachmentInput, HistoryPage, PreviewResource, Publish } from '../../shared/contract.ts';
+import type { ArtifactPreview, AttachmentInput, HistoryPage, PreviewResource, Publish, Session, SessionStats } from '../../shared/contract.ts';
 import { ApiError, apiError } from '../../shared/errors.ts';
 import { startDagWorkflowSchema } from '../../shared/workflow-dag.ts';
 import { diffDetail, fileSummaries, tableDetail, toolDetail } from '../../storage/artifact-view.ts';
@@ -44,6 +44,9 @@ export interface SessionsRouteContext extends Omit<SessionFilesRouteContext, 're
   streams: EventStreams;
   gate: PermissionGate;
   taskUsage: TaskUsageTracker;
+  taskBudgetLedger?: import('../task-budget.ts').TaskBudgetLedger;
+  enrichSessionCost?: (session: Session) => Session;
+  attachSessionCostStats?: (sessionId: string, stats: SessionStats, explicitTurnId?: string) => SessionStats;
   externalSessions: ExternalSessions;
   turnInputOperations: TurnInputOperations;
   turnInput: TurnInputCoordinator;
@@ -67,7 +70,8 @@ export async function handleSessionsRoutes(ctx: SessionsRouteContext): Promise<b
   const {
     req, res, url, parts, method, resource, id, action, nested, operation, count,
     compact, streaming, attachmentPreview, deliverablePreview, maxAttachmentBodyBytes,
-    home, store, writer, jobs, snapshots, attachments, browser, streams, gate, taskUsage,
+    home, store, writer, jobs, snapshots, attachments, browser, streams, gate, taskUsage, taskBudgetLedger,
+    enrichSessionCost, attachSessionCostStats,
     externalSessions, queues, turnInputOperations, turnInput, orchestrator, pipeline, dag, agent,
     deletingWorkspaces, deletingSessions, updatingVersions, shutdownSignal,
     publishAll, isLargePreview, issuePreviewTicket, warmFileSources, forgetSession, enqueueDag,
@@ -80,7 +84,17 @@ export async function handleSessionsRoutes(ctx: SessionsRouteContext): Promise<b
     const query = url.searchParams.get('q') ?? '';
     if (query.length > 512) throw badRequest();
     const workspaceId = url.searchParams.get('workspaceId') || undefined;
-    send(res, query.trim() ? await queryDatabase(res, { type: 'search', workspaceId, query }) : store.sessions(workspaceId));
+    const rows = query.trim() ? await queryDatabase(res, { type: 'search', workspaceId, query }) : store.sessions(workspaceId);
+    const enriched = Array.isArray(rows)
+      ? rows.map(session => {
+        if (enrichSessionCost) return enrichSessionCost(session);
+        if (!taskBudgetLedger) return session;
+        const costs = taskBudgetLedger.sessionCostSummary(session.id);
+        const hasSession = Object.keys(costs.sessionCostSummary.byCurrency).length > 0 || costs.sessionCostSummary.unknownRequests > 0;
+        return hasSession ? { ...session, stats: { ...session.stats, sessionCostSummary: costs.sessionCostSummary } } : session;
+      })
+      : rows;
+    send(res, enriched);
     return true;
   }
   if (count === 1 && method === 'POST') {
@@ -90,7 +104,8 @@ export async function handleSessionsRoutes(ctx: SessionsRouteContext): Promise<b
     return true;
   }
   if (count === 2 && method === 'GET' && id) {
-    send(res, store.session(id));
+    const session = store.session(id);
+    send(res, enrichSessionCost ? enrichSessionCost(session) : session);
     return true;
   }
   if (count === 2 && method === 'PATCH' && id) {
@@ -107,7 +122,7 @@ export async function handleSessionsRoutes(ctx: SessionsRouteContext): Promise<b
       else store.append(id, 'system', 'session_title_updated', event);
       publishAll('session_title_updated', event);
     }
-    send(res, updated);
+    send(res, enrichSessionCost ? enrichSessionCost(updated) : updated);
     return true;
   }
   if (count === 2 && method === 'DELETE' && id) {
@@ -440,13 +455,15 @@ export async function handleSessionsRoutes(ctx: SessionsRouteContext): Promise<b
     if (method === 'POST' && action === 'harness') {
       const input = await readBody(req, switchSessionHarnessSchema);
       assertSessionAvailable(id);
-      send(res, agent.switchHarness(id, input));
+      const switched = agent.switchHarness(id, input);
+      send(res, enrichSessionCost ? { ...switched, session: enrichSessionCost(switched.session) } : switched);
       return true;
     }
     if (method === 'POST' && action === 'compact') {
       const input = await readBody(req, schemas.compact);
       assertSessionAvailable(id);
-      send(res, await agent.compactSession(id, input));
+      const compacted = await agent.compactSession(id, input);
+      send(res, attachSessionCostStats ? { ...compacted, stats: attachSessionCostStats(id, compacted.stats) } : compacted);
       return true;
     }
     if (method === 'POST' && action === 'abort') {

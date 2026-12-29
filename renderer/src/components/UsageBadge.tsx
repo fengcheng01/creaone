@@ -3,6 +3,7 @@ import { Download, Gauge, PlusCircle, X } from "lucide-react";
 import type { TaskBudgetBreakdownItem, TaskUsage, UsageSource } from "../types/contract";
 import { apiClient } from "../api/client";
 import { UsageContext } from "../stores/usage";
+import { formatMultiCurrencyCostSummary, hasCostSummaryData } from "../utils/costFormat";
 import "../styles/usage.css";
 
 const labels: Record<UsageSource, string> = {
@@ -161,7 +162,7 @@ export function UsageBadge({ turnId, stopping: stopRequested = false }: { turnId
             <div>已记录 Token<strong>{total.toLocaleString()}</strong></div>
             <div>未命中输入<strong>{(budget?.used.uncachedInputTokens ?? row.uncachedInputTokens ?? 0).toLocaleString()}</strong></div>
             <div>加权缓存命中率<strong>{formatCacheHitRate(row)}</strong></div>
-            <div>{formatCostLabel(row)}<strong>{formatKnownCost(row)}</strong></div>
+            <div>{formatCostLabel(row)}<strong>{hasCostSummaryData(budget?.used.costSummary ?? row.costSummary) ? formatMultiCurrencyCostSummary(budget?.used.costSummary ?? row.costSummary) : formatKnownCost(row)}</strong></div>
             <div>{stopping ? "已冻结执行耗时" : "执行耗时"}<strong>{duration(elapsed)}</strong></div>
           </div>
           {budget && (
@@ -202,7 +203,7 @@ export function UsageBadge({ turnId, stopping: stopRequested = false }: { turnId
             <>
               <h3>阶段与尝试明细</h3>
               <table>
-                <thead><tr><th>阶段</th><th>模型</th><th>Agent/API</th><th>输入</th><th>未命中</th><th>缓存率</th></tr></thead>
+                <thead><tr><th>阶段</th><th>模型</th><th>Agent/API</th><th>输入</th><th>未命中</th><th>缓存率</th><th>费用</th></tr></thead>
                 <tbody>{row.breakdowns.map(item => (
                   <tr key={item.key}>
                     <td>{phaseLabels[item.phase] ?? item.phase}{item.attempt && item.attempt > 1 ? ` #${item.attempt}` : ""}</td>
@@ -211,6 +212,9 @@ export function UsageBadge({ turnId, stopping: stopRequested = false }: { turnId
                     <td>{item.inputTokens.toLocaleString()}</td>
                     <td>{item.uncachedInputTokens.toLocaleString()}</td>
                     <td>{item.cacheHitRate === null ? "未上报" : `${item.cacheHitRate.toFixed(1)}%`}</td>
+                    <td>{hasCostSummaryData(item.costSummary)
+                      ? formatMultiCurrencyCostSummary(item.costSummary)
+                      : (item.knownCostUsd !== null ? `$${item.knownCostUsd.toFixed(item.knownCostUsd < 0.01 ? 4 : 3)}` : "未知")}</td>
                   </tr>
                 ))}</tbody>
               </table>

@@ -368,6 +368,8 @@ export interface AssistantUsageSummary {
   knownCostUsd?: number;
   /** 是否存在成本未知的轮次；为 true 时 costUsd 保持 null，但 knownCostUsd 仍参与预算超限阻断。 */
   costIncomplete?: boolean;
+  /** 来自统一 TaskBudgetLedger 的多币种费用汇总（严格分币种，绝不直接跨币种相加）。 */
+  costSummary?: import('../../common/model-pricing.ts').MultiCurrencyCostSummary;
   proactiveRuns: number;
   memoryUpkeepRuns: number;
   exceeded: boolean;

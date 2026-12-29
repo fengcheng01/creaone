@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
-  agentModelConnectionSchema, agentModelConnectionTestSchema, schemas, setModelContextWindowSchema,
-  utilityModelTargetSchema,
+  agentModelConnectionSchema, agentModelConnectionTestSchema, applyModelSyncSchema, schemas, setModelContextWindowSchema,
+  updateModelPricingSchema, updateModelSpecSchema, utilityModelTargetSchema,
 } from '../../shared/contract.ts';
 import type {
   HostBridge, ModelContextWindowItem, UtilityModelCandidate, UtilityModelState, UtilityModelTarget,
@@ -37,9 +37,13 @@ function utilityModelState(ctx: ModelsRouteContext): UtilityModelState {
   const { models, sharedModels } = ctx;
   const resolved = models.resolveUtility();
   const candidates: UtilityModelCandidate[] = models.listDirectUtilityCandidates();
+  const selectedUtility = resolved.target;
   for (const connection of sharedModels.publicConnections()) {
     if (connection.automatic) continue;
+    const hiddenSet = new Set(connection.hiddenModels ?? []);
     for (const modelId of connection.models) {
+      const isCurrent = Boolean(selectedUtility && selectedUtility.connectionId === connection.id && selectedUtility.modelId === modelId);
+      if (!isCurrent && hiddenSet.has(modelId)) continue;
       const direct = sharedModels.resolveDirectProvider(connection.id, modelId);
       if (!direct) continue;
       const selection = { id: direct.modelId, provider: direct.provider, transport: direct.transport };
@@ -77,12 +81,18 @@ function assertUtilityTarget(ctx: ModelsRouteContext, target: UtilityModelTarget
 export async function handleModelsRoutes(ctx: ModelsRouteContext): Promise<boolean> {
   const { req, res, url, method, resource, id, action, count, store, host, models, sharedModels, magpie, shutdownSignal } = ctx;
 
+  const withHidden = (provider: import('../../shared/contract.ts').ModelProvider) => {
+    const states = store.modelLifecycleStates?.(provider.id) ?? {};
+    const hidden = Object.entries(states).filter(([, st]) => st.hidden).map(([m]) => m);
+    return publicProvider(provider, hidden);
+  };
+
   if (resource === 'models') {
-    if (count === 1 && method === 'GET') { send(res, store.providers().map(publicProvider)); return true; }
+    if (count === 1 && method === 'GET') { send(res, store.providers().map(withHidden)); return true; }
     if (count === 1 && method === 'POST') {
       const saved = store.saveProvider(await readBody(req, schemas.provider), host);
       models.adoptPendingDiscovery(saved.id);
-      send(res, publicProvider(saved));
+      send(res, withHidden(saved));
       return true;
     }
     if (count === 2 && id === 'utility' && method === 'GET') {
@@ -119,6 +129,18 @@ export async function handleModelsRoutes(ctx: ModelsRouteContext): Promise<boole
       send(res, await models.discover(await readBody(req, schemas.modelDiscover), shutdownSignal));
       return true;
     }
+    if (count === 2 && id === 'specs' && method === 'GET') {
+      send(res, models.listUnifiedModelSpecs());
+      return true;
+    }
+    if (count === 3 && id === 'catalog' && action === 'status' && method === 'GET') {
+      send(res, models.catalogStatus());
+      return true;
+    }
+    if (count === 3 && id === 'catalog' && action === 'refresh' && method === 'POST') {
+      send(res, await models.refreshCatalog(true, shutdownSignal));
+      return true;
+    }
     if (count === 2 && id === 'context-windows' && method === 'GET') {
       send(res, models.listContextWindows());
       return true;
@@ -135,9 +157,35 @@ export async function handleModelsRoutes(ctx: ModelsRouteContext): Promise<boole
       send(res, { deleted: true });
       return true;
     }
+    if (count === 3 && id && action === 'spec' && method === 'PUT') {
+      const input = await readBody(req, updateModelSpecSchema);
+      const item = models.updateModelSpec(id, input);
+      ctx.syncContextWindowSessions({
+        providerId: id,
+        modelId: input.modelId,
+        ...item.capabilities.contextResolution,
+        vision: item.capabilities.vision,
+      });
+      send(res, item);
+      return true;
+    }
+    if (count === 3 && id && action === 'pricing' && method === 'PUT') {
+      const input = await readBody(req, updateModelPricingSchema);
+      send(res, models.updateModelPricing(id, input));
+      return true;
+    }
+    if (count === 3 && id && action === 'sync-preview' && method === 'POST') {
+      send(res, await models.previewProviderSync(id, shutdownSignal));
+      return true;
+    }
+    if (count === 3 && id && action === 'sync-apply' && method === 'POST') {
+      const input = await readBody(req, applyModelSyncSchema);
+      send(res, models.applyProviderSync(id, input));
+      return true;
+    }
     if (count === 3 && id && action === 'reasoning' && method === 'PUT') {
       const { modelId, levels } = await readBody(req, schemas.modelReasoning);
-      send(res, publicProvider(store.setProviderReasoning(id, modelId, levels)));
+      send(res, withHidden(store.setProviderReasoning(id, modelId, levels)));
       return true;
     }
     if (count === 3 && id && action === 'test' && method === 'POST') {

@@ -697,6 +697,8 @@ export class AgentLoop {
             phase: 'implementing',
             harnessId: 'creaone-native',
             modelSource: 'creaone',
+            providerId: selection.provider.id,
+            ...(selection.transport?.connectionId ? { connectionId: selection.transport.connectionId } : {}),
             providerName: selection.provider.name,
             modelId: selection.id,
             controlMode: 'enforced_pre_request',
@@ -1390,6 +1392,8 @@ export class AgentLoop {
                 attempt: streamRetries + 1,
                 harnessId: 'creaone-native',
                 modelSource: 'creaone',
+                providerId: selection.provider.id,
+                ...(selection.transport?.connectionId ? { connectionId: selection.transport.connectionId } : {}),
                 providerName: selection.provider.name,
                 modelId: selection.id,
                 controlMode: 'enforced_pre_request',
@@ -1403,12 +1407,17 @@ export class AgentLoop {
                 attempt: streamRetries + 1,
                 harnessId: 'creaone-native',
                 modelSource: 'creaone',
+                providerId: selection.provider.id,
+                ...(selection.transport?.connectionId ? { connectionId: selection.transport.connectionId } : {}),
                 providerName: selection.provider.name,
                 modelId: selection.id,
                 controlMode: 'enforced_pre_request',
               };
           let stepInputTokens: number | undefined;
           let stepOutputTokens: number | undefined;
+          let stepInputReported = false;
+          let stepOutputReported = false;
+          let stepUsageEstimated = false;
           let stepCacheReadTokens: number | undefined;
           let stepCacheCreationTokens: number | undefined;
           let stepUncachedTokens: number | undefined;
@@ -1620,6 +1629,9 @@ export class AgentLoop {
                 diagnostics.recordStepTokens(stepTokens);
                 stepInputTokens = stepTokens.inputTokens;
                 stepOutputTokens = stepTokens.outputTokens;
+                stepInputReported = Boolean(stepTokens.inputReported);
+                stepOutputReported = Boolean(stepTokens.outputReported);
+                stepUsageEstimated = Boolean(stepTokens.estimated);
                 stepCacheReadTokens = stepTokens.cachedInputTokens;
                 stepCacheCreationTokens = stepTokens.cacheCreationInputTokens;
                 stepUncachedTokens = stepTokens.uncachedInputTokens;
@@ -1689,14 +1701,18 @@ export class AgentLoop {
             }
             throw error;
           } finally {
+            const anyReportedUsage = stepInputReported || stepOutputReported;
+            const isEstimatedOnly = !anyReportedUsage && (stepOutputTokens ?? 0) > 0;
+            const usageEstimated = isEstimatedOnly || (anyReportedUsage && (!stepInputReported || !stepOutputReported || stepUsageEstimated));
             budgetReservation?.settle({
               requestId: modelRequestId,
-              source: 'provider',
-              inputTokens: stepInputTokens,
-              uncachedInputTokens: stepUncachedTokens,
+              source: isEstimatedOnly ? 'estimated' : 'provider',
+              ...(usageEstimated ? { usageEstimated: true } : {}),
+              inputTokens: stepInputReported ? stepInputTokens : undefined,
+              uncachedInputTokens: stepInputReported ? stepUncachedTokens : undefined,
               cacheReadInputTokens: stepCacheReadTokens,
               cacheCreationInputTokens: stepCacheCreationTokens,
-              outputTokens: stepOutputTokens,
+              outputTokens: (stepOutputReported || isEstimatedOnly) ? stepOutputTokens : undefined,
               cacheReported: stepCacheReported,
               cacheCreationReported: stepCacheCreationReported,
               outcome: signal.aborted ? 'cancelled' : streamSucceeded ? 'complete' : 'error',

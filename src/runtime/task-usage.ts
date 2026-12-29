@@ -82,6 +82,7 @@ export class TaskUsageTracker {
       usageCompleteness: budget.used.usageCompleteness,
       knownCostUsd: budget.used.knownCostUsd,
       costStatus: budget.used.costStatus,
+      ...(budget.used.costSummary ? { costSummary: budget.used.costSummary } : {}),
       budget,
       ...(breakdowns.length ? { breakdowns } : {}),
     };

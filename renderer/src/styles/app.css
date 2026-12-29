@@ -3720,25 +3720,36 @@ html[data-theme="dark"] .model-source-badge.builtin {
 /* 底部 DeepSeek Harness 风格遥测状态栏 */
 .telemetry-bar {
   max-width: var(--conversation-width);
-  margin: 8px auto 0;
+  margin: 6px auto 0;
   padding: 0 4px;
+  height: 30px;
+  min-height: 30px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 5px 10px;
-  flex-wrap: wrap;
+  gap: 10px;
+  flex-wrap: nowrap;
   font-family: var(--font-sans);
   font-size: var(--ui-font-sm);
   color: var(--text-muted);
+  white-space: nowrap;
 }
 
 .telemetry-group {
   display: flex;
   align-items: center;
   flex: 1 1 auto;
-  gap: 5px 10px;
-  flex-wrap: wrap;
+  gap: 8px;
+  flex-wrap: nowrap;
   min-width: 0;
+  position: relative;
+}
+
+.telemetry-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 0 0 auto;
 }
 
 .telemetry-item {
@@ -13375,7 +13386,17 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
 @container composer (max-width: 680px) {
   .composer-key-hint { display: none; }
   .task-starters button { padding: 12px 8px; }
-  .telemetry-group .telemetry-cache { display: none; }
+}
+@container composer (max-width: 560px) {
+  .telemetry-ctx-label { display: none; }
+  .telemetry-bar .telemetry-ctx-bar { width: 28px; }
+  .telemetry-right { gap: 6px; }
+}
+@container composer (max-width: 440px) {
+  .telemetry-cache-part { display: none; }
+  .telemetry-bar { gap: 6px; }
+  .telemetry-pop-grid { grid-template-columns: 1fr; }
+  .telemetry-pop-grid span, .telemetry-pop-grid b { white-space: nowrap; }
 }
 @container composer (max-width: 500px) {
   .composer-bar :is(.composer-scene-wrap, .composer-harness-wrap) { position: static; }

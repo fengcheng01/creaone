@@ -136,8 +136,11 @@ export function buildUnifiedModelOptionGroups(params: {
   harnesses: readonly HarnessInfo[];
   models: readonly ModelProvider[];
   connections: readonly PublicAgentModelConnection[];
+  /** 可选当前已绑定模型 ID（隐藏模型仍保留回显，不破坏已绑定任务）。 */
+  selectedModelId?: string;
+  selectedSharedConnectionId?: string;
 }): UnifiedModelOptionGroup[] {
-  const { harnessId, harnesses, models, connections } = params;
+  const { harnessId, harnesses, models, connections, selectedModelId, selectedSharedConnectionId } = params;
   const harnessInfo = harnesses.find((item) => item.id === harnessId);
 
   if (harnessId === NATIVE_HARNESS_ID) {
@@ -151,9 +154,11 @@ export function buildUnifiedModelOptionGroups(params: {
       },
     ];
     for (const provider of models) {
+      const hiddenSet = new Set(provider.hiddenModels ?? []);
       for (const rawModel of provider.models ?? []) {
         const modelId = rawModel.trim();
         if (!modelId) continue;
+        if (hiddenSet.has(modelId) && modelId !== selectedModelId) continue;
         nativeOptions.push({
           value: encodeUnifiedModelOptionValue({ source: "native", modelId }),
           label: `${modelId} · ${provider.name || provider.id}`,
@@ -203,9 +208,12 @@ export function buildUnifiedModelOptionGroups(params: {
     for (const conn of shared) {
       const connLabel = formatConnectionLabel(conn);
       const bridgeNote = conn.upstreamProtocol && conn.upstreamProtocol !== conn.protocol ? " · 协议转换" : "";
+      const hiddenSet = new Set(conn.hiddenModels ?? []);
       for (const rawModel of conn.models ?? []) {
         const modelId = rawModel.trim();
         if (!modelId) continue;
+        const isCurrent = conn.id === selectedSharedConnectionId && modelId === selectedModelId;
+        if (hiddenSet.has(modelId) && !isCurrent) continue;
         creaoneOptions.push({
           value: encodeUnifiedModelOptionValue({
             source: "creaone",

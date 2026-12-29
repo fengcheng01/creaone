@@ -1455,21 +1455,23 @@ export const ChatStage: React.FC = () => {
     );
     const items: ModelOptionMeta[] = [];
     for (const provider of models) {
+      const hiddenSet = new Set(provider.hiddenModels ?? []);
       for (const m of provider.models) {
-        items.push(
-          resolveModelOptionMeta(
-            provider,
-            m,
-            magpieMap,
-            discoveredContextWindows,
-            modelContextWindows,
-            !modelContextWindowsLoaded
-          )
+        const opt = resolveModelOptionMeta(
+          provider,
+          m,
+          magpieMap,
+          discoveredContextWindows,
+          modelContextWindows,
+          !modelContextWindowsLoaded
         );
+        // 隐藏模型从普通新选择入口排除，但已绑定当前会话的模型保留显示。
+        if (hiddenSet.has(m) && opt.key !== selectedModelKey) continue;
+        items.push(opt);
       }
     }
     return items;
-  }, [models, magpieStatus, discoveredContextWindows, modelContextWindows, modelContextWindowsLoaded]);
+  }, [models, magpieStatus, discoveredContextWindows, modelContextWindows, modelContextWindowsLoaded, selectedModelKey]);
 
   const selectedModelMeta = useMemo(
     () => modelOptions.find((m) => m.key === selectedModelKey) ?? modelOptions[0] ?? null,
@@ -4588,56 +4590,64 @@ export const ChatStage: React.FC = () => {
                 isStopping={isStopping}
                 fallbackStats={sessionStats}
                 harness={activeHarness}
+                contextSummaryText={contextTokens
+                  ? `${contextEstimated ? "≈" : ""}${formatCompactTokens(contextTokens)}${
+                    hasValidContextWindow
+                      ? ` / ${formatContextWindowTag(safeContextWindow)} · ${percentLabel}`
+                      : "（窗口未知）"
+                  }`
+                  : "—"}
               />
+            </div>
+
+            <div className="telemetry-right">
               {!sourceTask && <MessageFinder feed={chatFeed} key={activeSession?.id} entries={chatEntries}
                 shortcutLabel={shortcutDisplayText(appShortcuts.findMessages, osStyle)}
                 loading={history.loading} hasEarlier={history.before !== null} onEarlier={requestEarlier} onSelect={setJumpId} />}
-            </div>
 
-            <button
-              type="button"
-              className={`telemetry-context-btn ${
-                isContextCritical ? "danger" : isContextHigh ? "warn" : ""
-              }`}
-              disabled={compactingSession || contextOrganizing || runtimeStatus !== "online"}
-              aria-haspopup="dialog"
-              aria-busy={contextOrganizing}
-              data-testid="context-usage"
-              onClick={() => setCompactConfirmOpen(true)}
-              title={telemetryDetailTooltip + "\n点击确认后压缩历史（也可使用 /compact）"}
-            >
-              <span className="telemetry-ctx-bar" aria-hidden="true">
-                <i
-                  className={isContextCritical ? "danger" : isContextHigh ? "warn" : ""}
-                  style={{ width: `${Math.max(contextTokens ? 3 : 0, Math.min(100, hasValidContextWindow ? Math.round((contextTokens / safeContextWindow) * 100) : 0))}%` }}
-                />
-              </span>
-              <span>
-                {contextOrganizing
-                  ? contextStatusLabel(contextStatus)
-                  : compactingSession
-                  ? "压缩中…"
-                  : contextTokens ? <>
-                    上下文 <span className={hasValidContextWindow && !isContextHigh ? "context-amount" : undefined}>
-                      {contextEstimated ? "≈" : ""}{formatCompactTokens(contextTokens)}
-                      {hasValidContextWindow && ` / ${formatContextWindowTag(safeContextWindow)} · `}
-                    </span>{hasValidContextWindow && percentLabel}
-                  </>
-                    : "上下文 —"}
-              </span>
-              {!compactingSession && !contextOrganizing && isContextHigh && (
-                <span className="telemetry-compact-hint">压缩</span>
-              )}
-            </button>
-            {contextStatus && !contextOrganizing && (
-              <span
-                className={`telemetry-context-status tone-${contextStatusTone(contextStatus)}`}
-                title={contextStatusLines(contextStatus, activeHarness).join("\n")}
-                data-testid="context-status"
+              <button
+                type="button"
+                className={`telemetry-context-btn ${
+                  isContextCritical ? "danger" : isContextHigh ? "warn" : ""
+                }`}
+                disabled={compactingSession || contextOrganizing || runtimeStatus !== "online"}
+                aria-haspopup="dialog"
+                aria-busy={contextOrganizing}
+                data-testid="context-usage"
+                onClick={() => setCompactConfirmOpen(true)}
+                title={telemetryDetailTooltip + "\n点击确认后压缩历史（也可使用 /compact）"}
               >
-                {contextStatus.state === "completed" ? "✓" : "✕"} {contextStatusLabel(contextStatus)}
-              </span>
-            )}
+                <span className="telemetry-ctx-bar" aria-hidden="true">
+                  <i
+                    className={isContextCritical ? "danger" : isContextHigh ? "warn" : ""}
+                    style={{ width: `${Math.max(contextTokens ? 3 : 0, Math.min(100, hasValidContextWindow ? Math.round((contextTokens / safeContextWindow) * 100) : 0))}%` }}
+                  />
+                </span>
+                <span className="telemetry-ctx-text">
+                  {contextOrganizing
+                    ? contextStatusLabel(contextStatus)
+                    : compactingSession
+                    ? "压缩中…"
+                    : contextTokens ? <>
+                      <span className="telemetry-ctx-label">上下文 </span>
+                      {hasValidContextWindow ? percentLabel : `${contextEstimated ? "≈" : ""}${formatCompactTokens(contextTokens)}`}
+                    </>
+                      : <><span className="telemetry-ctx-label">上下文 </span>—</>}
+                </span>
+                {!compactingSession && !contextOrganizing && isContextHigh && (
+                  <span className="telemetry-compact-hint">压缩</span>
+                )}
+              </button>
+              {contextStatus && !contextOrganizing && (
+                <span
+                  className={`telemetry-context-status tone-${contextStatusTone(contextStatus)}`}
+                  title={contextStatusLines(contextStatus, activeHarness).join("\n")}
+                  data-testid="context-status"
+                >
+                  {contextStatus.state === "completed" ? "✓" : "✕"} {contextStatusLabel(contextStatus)}
+                </span>
+              )}
+            </div>
           </div>
         )}
       </div>

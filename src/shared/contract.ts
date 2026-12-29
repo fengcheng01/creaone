@@ -14,8 +14,16 @@ import {
   type ContextWindowSource,
   type ContextWindowResolution,
   type ModelConnectionMetadata,
+  type ModelSpecIdentity,
   type RoutingCapacityConfidence,
+  type RoutingMemberCapabilities,
+  type UnifiedModelCapabilities,
 } from '../../common/model-specs.ts';
+import type {
+  ModelPricingRecord,
+  MultiCurrencyCostSummary,
+  RawProviderPricingMetadata,
+} from '../../common/model-pricing.ts';
 
 export * from './shortcuts.ts';
 export {
@@ -23,9 +31,19 @@ export {
   MAX_CONTEXT_WINDOW_TOKENS, FALLBACK_CONTEXT_WINDOW,
 } from '../../common/model-specs.ts';
 export type {
-  ContextBudgetMode, ContextWindowResolution, ContextWindowSource, ModelConnectionMetadata,
-  OfficialModelSpec, ResolveContextWindowInput, RoutingCapacityConfidence,
+  ContextBudgetMode, ContextWindowResolution, ContextWindowSource, FieldResolution,
+  ModelConnectionMetadata, ModelSpecConfidence, ModelSpecFieldSource, ModelSpecIdentity,
+  ModelSpecOverrideRecord, OfficialModelSpec, ResolveContextWindowInput, RoutingCapacityConfidence,
+  RoutingMemberCapabilities, UnifiedModelCapabilities,
 } from '../../common/model-specs.ts';
+export type {
+  BillingMode, ConvertedCostEstimate, CurrencyCostTotals, ExchangeRateRef, ModelPricingRecord,
+  MultiCurrencyCostSummary, PricingSource, PricingTier, RawProviderPricingMetadata,
+  RequestCostBreakdown, RequestCostStatus,
+} from '../../common/model-pricing.ts';
+export type {
+  ModelsDevCatalogDocument, ModelsDevCatalogEntry, ModelsDevMatchConfidence, ModelsDevMatchResult,
+} from '../../common/models-dev-match.ts';
 
 export const VERSION = '2.0.10';
 export const DEFAULT_TITLE = '新会话';
@@ -1871,6 +1889,71 @@ export const setModelContextWindowSchema = z.strictObject({
   providerId: id, modelId: label, tokens: z.number().int().min(0).max(MAX_CONTEXT_WINDOW_TOKENS),
 });
 
+/** 更新单模型统一规格覆盖、锁定、自定义名称或隐藏状态 */
+export const updateModelSpecSchema = z.strictObject({
+  modelId: label,
+  connectionId: id.optional(),
+  reset: z.boolean().optional(),
+  totalContextWindow: z.number().int().min(0).max(MAX_CONTEXT_WINDOW_TOKENS).nullable().optional(),
+  maxInputTokens: z.number().int().min(0).max(MAX_CONTEXT_WINDOW_TOKENS).nullable().optional(),
+  maxOutputTokens: z.number().int().min(0).max(MAX_CONTEXT_WINDOW_TOKENS).nullable().optional(),
+  supportsVision: z.boolean().nullable().optional(),
+  supportsTools: z.boolean().nullable().optional(),
+  supportsStructuredOutput: z.boolean().nullable().optional(),
+  supportsReasoning: z.boolean().nullable().optional(),
+  reasoningLevels: z.array(z.enum(['low', 'medium', 'high'])).max(3).nullable().optional(),
+  lockedFields: z.array(z.string().min(1).max(64)).max(32).optional(),
+  hidden: z.boolean().optional(),
+  customName: z.string().trim().max(128).nullable().optional(),
+});
+
+const pricingTierSchema = z.strictObject({
+  minInputTokens: z.number().int().min(0).max(MAX_CONTEXT_WINDOW_TOKENS),
+  maxInputTokens: z.number().int().min(0).max(MAX_CONTEXT_WINDOW_TOKENS).nullable().optional(),
+  inputPerMillion: z.number().finite().min(0).max(1_000_000),
+  outputPerMillion: z.number().finite().min(0).max(1_000_000),
+  cacheReadPerMillion: z.number().finite().min(0).max(1_000_000).optional(),
+  cacheWritePerMillion: z.number().finite().min(0).max(1_000_000).optional(),
+  cacheWriteIncludedInInput: z.boolean().optional(),
+});
+
+/** 更新单模型价格配置（reset=true 恢复自动识别） */
+export const updateModelPricingSchema = z.strictObject({
+  modelId: label,
+  connectionId: id.optional(),
+  reset: z.boolean().optional(),
+  currency: z.string().trim().min(1).max(16).optional(),
+  billingMode: z.enum(['payg', 'free', 'subscription', 'prepaid', 'unknown']).optional(),
+  inputPerMillion: z.number().finite().min(0).max(1_000_000).nullable().optional(),
+  outputPerMillion: z.number().finite().min(0).max(1_000_000).nullable().optional(),
+  cacheReadPerMillion: z.number().finite().min(0).max(1_000_000).nullable().optional(),
+  cacheWritePerMillion: z.number().finite().min(0).max(1_000_000).nullable().optional(),
+  cacheWriteIncludedInInput: z.boolean().optional(),
+  tiers: z.array(pricingTierSchema).max(16).nullable().optional(),
+  effectiveFrom: z.string().trim().max(64).optional(),
+  locked: z.boolean().optional(),
+  note: z.string().trim().max(256).optional(),
+});
+
+/** 确认并事务应用模型同步差异 */
+export const applyModelSyncSchema = z.strictObject({
+  addModelIds: z.array(label).max(500).default([]),
+  restoreHiddenIds: z.array(label).max(500).default([]),
+  markUnavailableIds: z.array(label).max(500).default([]),
+  removeModelIds: z.array(label).max(500).default([]),
+  applySpecUpdates: z.boolean().default(true),
+  expectedEpoch: z.number().int().min(0).optional(),
+  discoveredModels: z.array(z.object({
+    id: label,
+    displayName: z.string().max(256).optional(),
+    metadata: z.record(z.string(), z.unknown()).optional(),
+  })).max(2000).optional(),
+});
+
+export type UpdateModelSpecInput = z.infer<typeof updateModelSpecSchema>;
+export type UpdateModelPricingInput = z.infer<typeof updateModelPricingSchema>;
+export type ApplyModelSyncInput = z.infer<typeof applyModelSyncSchema>;
+
 export const utilityModelTargetSchema = z.strictObject({
   providerId: id,
   modelId: label,
@@ -2437,6 +2520,10 @@ export interface SessionStats extends HarnessContextStats {
   cacheReported?: boolean;
   cacheCreationInputTokens?: number;
   cache?: CacheUsageBreakdown;
+  /** 本会话累计费用汇总（来自单一 TaskBudgetLedger，按币种分桶）。 */
+  sessionCostSummary?: MultiCurrencyCostSummary;
+  /** 最近/当前轮次费用汇总（流式暂估时 provisional=true）。 */
+  turnCostSummary?: MultiCurrencyCostSummary;
   rounds: number;
   steps: number;
   inputTokens: number;
@@ -2555,6 +2642,8 @@ export interface AgentModelConnection extends AgentModelConnectionInput {
 export interface PublicAgentModelConnection extends AgentModelConnection {
   providerName: string;
   models: string[];
+  /** 已隐藏的模型 ID（普通新选择入口排除，已绑定任务保留）。 */
+  hiddenModels?: string[];
   hasApiKey: boolean;
   supportedHarnesses: HarnessId[];
   /** 由「模型服务」中的供应商自动派生，不需要用户另外配置协议连接。 */
@@ -2563,7 +2652,12 @@ export interface PublicAgentModelConnection extends AgentModelConnection {
   upstreamProtocol?: AgentModelProtocol;
 }
 
-export type PublicModelProvider = Omit<ModelProvider, 'keyCipher'> & { hasApiKey: boolean; maskedKey: string };
+export type PublicModelProvider = Omit<ModelProvider, 'keyCipher'> & {
+  hasApiKey: boolean;
+  maskedKey: string;
+  /** 已隐藏的模型 ID（普通新选择入口排除，已绑定任务保留）。 */
+  hiddenModels?: string[];
+};
 
 // ---------------- 模型验真 ----------------
 /** 「测试连接」依次验证的三个阶段；前一阶段未通过时不再发送后续请求，记为 skipped。 */
@@ -2679,8 +2773,110 @@ export interface ModelDiscoverItem {
   maxOutputTokens?: number;
   theoreticalMaxContextWindow?: number;
   routingCapacityConfidence?: RoutingCapacityConfidence;
+  routingMemberCount?: number;
+  routingMemberCapabilities?: RoutingMemberCapabilities;
   supportsVision?: boolean;
+  inputModalities?: string[];
+  outputModalities?: string[];
+  supportsTools?: boolean;
+  supportsStructuredOutput?: boolean;
+  supportsReasoning?: boolean;
+  supportedReasoningLevels?: ExplicitReasoningLevel[];
+  providerPricing?: RawProviderPricingMetadata;
   metadata?: ModelConnectionMetadata;
+}
+
+/** 模型的引用依赖项（用于下架/删除前风险提示）。 */
+export interface ModelDependencyItem {
+  kind: 'session' | 'utility' | 'computer_use' | 'bot_profile' | 'bot_topic' | 'orchestration_profile' | 'workflow_template' | 'workflow_run' | 'dag_template' | 'dag_run' | 'harness_config';
+  id: string;
+  label: string;
+}
+
+/** 事务内拒绝删除被引用模型的明细。 */
+export interface ModelSyncBlockedRemoval {
+  modelId: string;
+  dependencies: ModelDependencyItem[];
+  reason: string;
+}
+
+/** 应用模型同步差异的事务结果。 */
+export interface ModelSyncApplyResult {
+  items: UnifiedModelSpecItem[];
+  blockedRemovals: ModelSyncBlockedRemoval[];
+}
+
+/** 模型生命周期状态。 */
+export interface ModelLifecycleState {
+  availability: 'available' | 'unavailable';
+  hidden: boolean;
+  customName?: string;
+  unavailableSince?: string;
+  lastSeenAt?: string;
+}
+
+/** models.dev 动态规格库状态。 */
+export interface ModelsDevCatalogStatus {
+  source: string;
+  available: boolean;
+  version: string | null;
+  fetchedAt: string | null;
+  providerCount: number;
+  modelCount: number;
+  stale: boolean;
+  refreshing: boolean;
+  lastError: string | null;
+  nextRetryAt: string | null;
+}
+
+/** 单个模型的统一规格 + 价格 + 生命周期 + 依赖数条目。 */
+export interface UnifiedModelSpecItem {
+  identity: ModelSpecIdentity;
+  providerName: string;
+  displayName: string;
+  capabilities: UnifiedModelCapabilities;
+  pricing: ModelPricingRecord;
+  lifecycle: ModelLifecycleState;
+  dependencies: ModelDependencyItem[];
+}
+
+/** 模型同步差异预览项：规格变化。 */
+export interface ModelSyncSpecDiff {
+  modelId: string;
+  fields: Array<{
+    field: string;
+    label: string;
+    before: string;
+    after: string;
+    locked: boolean;
+  }>;
+}
+
+/** 供应商模型刷新与差异同步预览结果。 */
+export interface ModelSyncPreviewResult {
+  providerId: string;
+  providerName: string;
+  checkedAt: string;
+  epoch: number;
+  catalogStatus: ModelsDevCatalogStatus;
+  added: ModelDiscoverItem[];
+  changed: ModelSyncSpecDiff[];
+  unavailable: Array<{
+    modelId: string;
+    customName?: string;
+    dependencies: ModelDependencyItem[];
+  }>;
+  lockedFields: Array<{
+    modelId: string;
+    fields: string[];
+  }>;
+  hiddenModels: Array<{
+    modelId: string;
+    customName?: string;
+    reappeared: boolean;
+  }>;
+  /** 本次只读发现的原始规整条目（供确认写入事务使用）。 */
+  discoveredModels: ModelDiscoverItem[];
 }
 
 /** 单个模型上下文窗口解析条目（GET / PUT /api/v1/models/context-windows） */
@@ -2889,6 +3085,8 @@ export interface TaskBudgetBreakdownItem {
   cacheHitRate: number | null;
   knownCostUsd: number | null;
   costStatus: TaskCostStatus;
+  /** 按币种分桶的费用汇总（不直接跨币种相加）。 */
+  costSummary?: MultiCurrencyCostSummary;
   usageCompleteness: UsageCompleteness;
   controlMode: TaskBudgetControlMode;
 }
@@ -2915,6 +3113,8 @@ export interface TaskBudgetSnapshot {
     outputTokens: number;
     knownCostUsd: number | null;
     costStatus: TaskCostStatus;
+    /** 按币种分桶的费用汇总（来自统一账本冻结快照，不直接跨币种相加）。 */
+    costSummary?: MultiCurrencyCostSummary;
     usageCompleteness: UsageCompleteness;
     /** 因上游缺失 usage 而按发送前预估保守计入预算守卫的输入 Token（非真实厂商上报）。 */
     estimatedTokensIncluded?: number;
@@ -2960,7 +3160,9 @@ export interface TaskBudgetDiagnosticsReport {
     harnessId?: string;
     modelSource?: 'native' | 'creaone';
     modelId?: string;
-    source: 'relay' | 'adapter' | 'provider' | 'cli';
+    source: 'relay' | 'adapter' | 'provider' | 'cli' | 'estimated';
+    /** 用量包含本地估算而非供应商实报。 */
+    usageEstimated?: boolean;
     inputTokens?: number;
     uncachedInputTokens?: number;
     cacheReadTokens?: number;
@@ -3030,6 +3232,8 @@ export interface TaskUsage extends Turn, UsageTotals {
   knownCostUsd?: number | null;
   /** 费用状态：exact（已确认费率）/ estimated（参考单价估算）/ partial（部分可估算）/ unknown（未知）。 */
   costStatus?: TaskCostStatus;
+  /** 按币种分桶的费用汇总（来自统一账本冻结快照）。 */
+  costSummary?: MultiCurrencyCostSummary;
   /** 预算状态快照（含上限、剩余、预警/暂停原因、控制模式）。 */
   budget?: TaskBudgetSnapshot;
   /** 按规划/实现/返工/审测/续发/失败尝试分组的明细。 */
@@ -3714,7 +3918,7 @@ export interface PendingApprovalTarget {
 }
 
 export interface SessionActivity {
-  usage?: Pick<TaskUsage, 'elapsedMs' | 'calls' | 'inputTokens' | 'outputTokens' | 'partialCalls' | 'timeLimitMs' | 'tokenLimit'>;
+  usage?: Pick<TaskUsage, 'elapsedMs' | 'calls' | 'inputTokens' | 'outputTokens' | 'partialCalls' | 'timeLimitMs' | 'tokenLimit' | 'costSummary' | 'knownCostUsd' | 'costStatus'>;
   workflowStatus?: WorkflowRunStatus;
   round?: number;
   issue?: 'interrupted' | 'writes' | 'steps' | 'access' | 'timeout' | 'network' | 'quota' | 'context' | 'workflow' | 'execution';

@@ -222,20 +222,21 @@ window.runAttentionUxScenarios = async () => {
     throughput: { phase: "complete", model: { tokensPerSec: 198, estimated: false, phase: "complete" } }
   };
   clearLocalStreamRate("probe");
-  telemetry.render(<SessionStatsReadout sessionId="probe" isStreaming fallbackStats={staleStats} harness="creaone-native" />);
-  await waitFor(() => probe.querySelector("summary")?.textContent.includes("等待首字"), "新一轮尚无实时数据时显示等待首字");
-  check(!probe.querySelector("summary")?.textContent.includes("198"), "新一轮空窗不显示上一轮速度");
-  check(probe.querySelector(".telemetry-usage").textContent.includes("12K tok"), "新一轮等待态保留累计用量");
+  telemetry.render(<SessionStatsReadout sessionId="probe" isStreaming fallbackStats={staleStats} harness="creaone-native" contextSummaryText="12K / 128K · 9%" />);
+  await waitFor(() => probe.querySelector("[data-testid='telemetry-speed']")?.textContent.includes("等待首字"), "新一轮尚无实时数据时显示等待首字");
+  check(!probe.querySelector("[data-testid='telemetry-speed']")?.textContent.includes("198"), "新一轮空窗不显示上一轮速度");
+  check(probe.querySelector("[data-testid='session-cost-pill']")?.textContent.includes("计费中"), "新一轮等待态显示短计费提示");
   for (const rate of [131, 158]) {
     setSessionTelemetry("probe", { phase: "decoding", model: { tokensPerSec: rate, estimated: true } }, { force: true });
-    await waitFor(() => probe.querySelector("summary")?.textContent.includes(`≈${rate} tok/s`), "实时速度更新");
-    check(probe.querySelector(".telemetry-usage").textContent.includes("12K tok"), "累计用量与速度同时可见");
+    await waitFor(() => probe.querySelector("[data-testid='telemetry-speed']")?.textContent.includes(`≈${rate} tok/s`), "实时速度更新");
   }
   setSessionTelemetry("probe", { phase: "tool" }, { force: true });
-  await waitFor(() => probe.querySelector("summary")?.textContent.includes("工具执行中"), "工具执行时不显示过期速度");
+  await waitFor(() => probe.querySelector("[data-testid='telemetry-speed']")?.textContent.includes("工具执行中"), "工具执行时不显示过期速度");
   telemetry.render(<SessionStatsReadout sessionId="probe" isStreaming={false}
-    fallbackStats={{ ...stats, throughput: { model: { tokensPerSec: 198 } } }} harness="creaone-native" />);
-  await waitFor(() => probe.querySelector("summary")?.textContent.includes("上轮 198 tok/s"), "结束后显示最终模型速度");
+    fallbackStats={{ ...stats, throughput: { model: { tokensPerSec: 198 } } }} harness="creaone-native" contextSummaryText="12K / 128K · 9%" />);
+  await waitFor(() => probe.querySelector("[data-testid='telemetry-speed']")?.textContent.includes("198 tok/s"), "结束后显示最终模型速度");
+  probe.querySelector("[data-testid='session-cost-pill']").click();
+  await waitFor(() => probe.querySelector("[data-testid='telemetry-detail-popover']")?.textContent.includes("12K"), "点击摘要向上展开明细可见累计 Token");
   telemetry.unmount();
   probe.remove();
   clearLocalStreamRate("probe");

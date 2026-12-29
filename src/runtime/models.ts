@@ -12,12 +12,29 @@ import type {
 import {
   DISCOVERED_CTX_TTL_MS, parseDiscoveredModelMetadata, resolveContextWindow as resolveContextWindowResolution,
 } from '../shared/context-window.ts';
-import { resolveModelVisionSupport, type VisionSupportResolution } from '../../common/model-specs.ts';
+import {
+  resolveModelVisionSupport,
+  resolveUnifiedModelSpec,
+  type ModelSpecOverrideRecord,
+  type UnifiedModelCapabilities,
+  type VisionSupportResolution,
+} from '../../common/model-specs.ts';
+import {
+  resolveModelPricing as resolveModelPricingRecord,
+  unknownModelPricing,
+  type ModelPricingRecord,
+} from '../../common/model-pricing.ts';
+import { inferModelsDevProviderKeys } from '../../common/models-dev-match.ts';
 import {
   normalizeExplicitReasoningLevels, supportedOpenAiReasoningLevels, supportsAnthropicThinkingModel,
 } from '../shared/reasoning-capabilities.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
+import type {
+  ApplyModelSyncInput, ModelSyncApplyResult, ModelSyncBlockedRemoval, ModelSyncPreviewResult, ModelSyncSpecDiff, UnifiedModelSpecItem,
+  UpdateModelPricingInput, UpdateModelSpecInput,
+} from '../shared/contract.ts';
+import { ModelsDevCatalog, type ModelsDevCatalogStatus } from './models-dev-catalog.ts';
 import {
   checkSdkModel, endpointLabel, maskModelCheckSecret, modelCheckClients, modelCheckReport, providerWireProtocol,
   sharedHarnessesForProvider,
@@ -25,8 +42,13 @@ import {
 import { buildVisionCheckReport, checkSdkVision, maskVisionCheckSecret } from './vision-check.ts';
 import { sanitizeRawUsageObject, type SanitizedRawUsageObject } from './usage-normalize.ts';
 
-export function publicProvider({ keyCipher, ...provider }: ModelProvider): PublicModelProvider {
-  return { ...provider, hasApiKey: Boolean(keyCipher), maskedKey: keyCipher ? '••••••••' : '' };
+export function publicProvider({ keyCipher, ...provider }: ModelProvider, hiddenModels?: readonly string[]): PublicModelProvider {
+  return {
+    ...provider,
+    hasApiKey: Boolean(keyCipher),
+    maskedKey: keyCipher ? '••••••••' : '',
+    ...(hiddenModels?.length ? { hiddenModels: [...hiddenModels] } : {}),
+  };
 }
 
 /** 共享模型连接的实际传输参数覆写（严格按用户确认的地址、协议与认证方式直连）。 */
@@ -487,6 +509,118 @@ const compatibleMetadata = {
   },
 };
 
+function isGeminiBaseUrl(baseUrl: string): boolean {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return host.includes('generativelanguage.googleapis.com') || host.includes('aiplatform.googleapis.com');
+  } catch {
+    return false;
+  }
+}
+
+function buildDiscoveredModelFromEntry(entry: Record<string, unknown>, isSecret: (text: string) => boolean): DiscoveredModel | undefined {
+  // 兼容 Gemini `name: "models/gemini-..."` 与标准 `id`
+  const rawId = nonEmptyString(entry.id) || nonEmptyString(entry.model) || (
+    typeof entry.name === 'string' && entry.name.startsWith('models/')
+      ? entry.name.slice('models/'.length).trim()
+      : ''
+  );
+  if (!rawId || isSecret(rawId)) return undefined;
+  const label = nonEmptyString(entry.magpie_label) || nonEmptyString(entry.label);
+  const displayName = nonEmptyString(entry.display_name) || nonEmptyString(entry.displayName)
+    || nonEmptyString(entry.name) || label;
+  const ownedBy = nonEmptyString(entry.owned_by) || nonEmptyString(entry.ownedBy);
+  const metadata = parseDiscoveredModelMetadata({ ...entry, id: rawId });
+  const routingKind = metadata.routingKind ?? (/^group\//u.test(rawId) ? 'group' : /^auto\//u.test(rawId) ? 'auto' : 'model');
+  const contextWindow = metadata.totalContextWindow ?? metadata.maxInputTokens;
+  const maxOutputTokens = metadata.maxOutputTokens;
+  return {
+    id: rawId,
+    label: isSecret(label) ? '' : label,
+    displayName: !displayName || isSecret(displayName) ? rawId : displayName,
+    ownedBy: isSecret(ownedBy) ? '' : ownedBy,
+    isRoutingGroup: /^(group|auto)\//u.test(rawId) || /routing group/iu.test(label),
+    routingKind,
+    contextWindow,
+    maxInputTokens: metadata.maxInputTokens,
+    maxOutputTokens,
+    theoreticalMaxContextWindow: metadata.theoreticalMaxContextWindow,
+    routingCapacityConfidence: metadata.routingCapacityConfidence,
+    ...(metadata.routingMemberCount !== undefined ? { routingMemberCount: metadata.routingMemberCount } : {}),
+    ...(metadata.routingMemberCapabilities ? { routingMemberCapabilities: metadata.routingMemberCapabilities } : {}),
+    ...(typeof metadata.supportsVision === 'boolean' ? { supportsVision: metadata.supportsVision } : {}),
+    ...(metadata.inputModalities ? { inputModalities: metadata.inputModalities } : {}),
+    ...(metadata.outputModalities ? { outputModalities: metadata.outputModalities } : {}),
+    ...(typeof metadata.supportsTools === 'boolean' ? { supportsTools: metadata.supportsTools } : {}),
+    ...(typeof metadata.supportsStructuredOutput === 'boolean' ? { supportsStructuredOutput: metadata.supportsStructuredOutput } : {}),
+    ...(typeof metadata.supportsReasoning === 'boolean' ? { supportsReasoning: metadata.supportsReasoning } : {}),
+    ...(metadata.supportedReasoningLevels ? { supportedReasoningLevels: metadata.supportedReasoningLevels } : {}),
+    ...(metadata.providerPricing ? { providerPricing: metadata.providerPricing } : {}),
+    metadata,
+  };
+}
+
+/** 探测本机 Ollama `/api/tags` + 只读 `/api/show` 补全上下文窗口与能力（仅限回环/Ollama 风格响应）。 */
+async function tryDiscoverOllamaModels(
+  baseUrl: string,
+  requestSignal: AbortSignal,
+  isSecret: (text: string) => boolean,
+): Promise<DiscoveredModel[] | undefined> {
+  const originRoot = baseUrl.replace(/\/+$/u, '').replace(/\/v1$/u, '');
+  const tagsUrl = new URL(originRoot + '/api/tags');
+  const tagsRes = await fetch(tagsUrl, { headers: { Accept: 'application/json' }, signal: requestSignal, redirect: 'error' }).catch(() => null);
+  if (!tagsRes || !tagsRes.ok) {
+    await tagsRes?.body?.cancel();
+    return undefined;
+  }
+  const tagsBody = await tagsRes.json().catch(() => null) as { models?: unknown } | null;
+  if (!Array.isArray(tagsBody?.models)) return undefined;
+  const models: DiscoveredModel[] = [];
+  for (const rawEntry of tagsBody.models) {
+    if (!rawEntry || typeof rawEntry !== 'object') continue;
+    const entry = rawEntry as Record<string, unknown>;
+    const name = nonEmptyString(entry.name) || nonEmptyString(entry.model);
+    if (!name || isSecret(name)) continue;
+    let enriched: Record<string, unknown> = { ...entry, id: name };
+    // 只读拉取 /api/show 获取模型真实 context_length 与 capabilities（失败不影响列表展示）
+    try {
+      const showRes = await fetch(new URL(originRoot + '/api/show'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ name }),
+        signal: requestSignal,
+        redirect: 'error',
+      });
+      if (showRes.ok) {
+        const showBody = await showRes.json() as Record<string, unknown>;
+        const modelInfo = (showBody?.model_info && typeof showBody.model_info === 'object' && !Array.isArray(showBody.model_info))
+          ? showBody.model_info as Record<string, unknown>
+          : undefined;
+        let ollamaContextLength: number | undefined;
+        if (modelInfo) {
+          for (const [k, v] of Object.entries(modelInfo)) {
+            if (k.endsWith('.context_length') && typeof v === 'number' && Number.isSafeInteger(v) && v > 0) {
+              ollamaContextLength = v;
+              break;
+            }
+          }
+        }
+        enriched = {
+          ...enriched,
+          ...(ollamaContextLength !== undefined ? { context_length: ollamaContextLength } : {}),
+          ...(Array.isArray(showBody?.capabilities) ? { capabilities: showBody.capabilities } : {}),
+          ...(showBody?.details && typeof showBody.details === 'object' ? { details: showBody.details } : {}),
+        };
+      } else {
+        await showRes.body?.cancel();
+      }
+    } catch { /* 单个模型 /api/show 失败不影响其他模型发现 */ }
+    const item = buildDiscoveredModelFromEntry(enriched, isSecret);
+    if (item && !models.some(m => m.id === item.id)) models.push(item);
+  }
+  return models;
+}
+
 export async function discoverModelList(
   baseUrl: string,
   apiType: ApiType,
@@ -495,6 +629,7 @@ export async function discoverModelList(
   usePlaceholder = false,
   authMode?: AgentModelAuthMode,
 ) {
+  const isGemini = isGeminiBaseUrl(baseUrl);
   const url = new URL(baseUrl.replace(/\/+$/u, '') + '/models');
   const headers = new Headers({ Accept: 'application/json' });
   if (apiType === 'anthropic') {
@@ -504,7 +639,11 @@ export async function discoverModelList(
     } else if (key) {
       headers.set('x-api-key', key);
     }
-  } else if (key || usePlaceholder) headers.set('Authorization', 'Bearer ' + (key || 'magpie'));
+  } else if (isGemini) {
+    if (key) headers.set('x-goog-api-key', key);
+  } else if (key || usePlaceholder) {
+    headers.set('Authorization', 'Bearer ' + (key || 'magpie'));
+  }
   const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
   const models = new Map<string, DiscoveredModel>();
   const cursors = new Set<string>();
@@ -514,31 +653,38 @@ export async function discoverModelList(
       const response = await fetch(url, { headers, signal: requestSignal, redirect: 'error' });
       if (!response.ok) {
         await response.body?.cancel();
+        // 对本机回环地址，若 /v1/models 不存在则尝试只读探测 Ollama /api/tags + /api/show
+        if ((response.status === 404 || response.status === 405) && isLoopbackUrl(baseUrl) && apiType === 'openai-compatible') {
+          const ollamaModels = await tryDiscoverOllamaModels(baseUrl, requestSignal, isSecret);
+          if (ollamaModels?.length) return ollamaModels;
+        }
         if (response.status === 404 || response.status === 405) throw new ApiError(40001, '该供应商不支持自动列举模型，请手动填写模型 ID');
         if (response.status === 401 || response.status === 403) throw new ApiError(40001, '模型列表鉴权失败，请检查密钥');
         throw new ApiError(40001, `模型列表请求失败（HTTP ${response.status}）`);
       }
-      const body = await response.json() as { data?: unknown; has_more?: unknown; last_id?: unknown } | null;
-      if (!Array.isArray(body?.data)) throw new ApiError(40001, '供应商返回的模型列表格式无效');
-      for (const entry of body.data) {
+      const body = await response.json() as {
+        data?: unknown;
+        models?: unknown;
+        has_more?: unknown;
+        last_id?: unknown;
+        nextPageToken?: unknown;
+      } | null;
+      const list = Array.isArray(body?.data) ? body.data : (Array.isArray(body?.models) ? body.models : undefined);
+      if (!list) throw new ApiError(40001, '供应商返回的模型列表格式无效');
+      for (const entry of list) {
         if (!entry || typeof entry !== 'object') continue;
-        const id = nonEmptyString(entry.id);
-        if (!id || isSecret(id) || models.has(id)) continue;
-        const label = nonEmptyString(entry.magpie_label) || nonEmptyString(entry.label);
-        const displayName = nonEmptyString(entry.display_name) || nonEmptyString(entry.displayName) || nonEmptyString(entry.name) || label;
-        const ownedBy = nonEmptyString(entry.owned_by) || nonEmptyString(entry.ownedBy);
-        const metadata = parseDiscoveredModelMetadata(entry);
-        const routingKind = metadata.routingKind ?? (/^group\//u.test(id) ? 'group' : /^auto\//u.test(id) ? 'auto' : 'model');
-        const contextWindow = metadata.totalContextWindow ?? metadata.maxInputTokens;
-        const maxOutputTokens = metadata.maxOutputTokens;
-        models.set(id, { id, label: isSecret(label) ? '' : label, displayName: !displayName || isSecret(displayName) ? id : displayName,
-          ownedBy: isSecret(ownedBy) ? '' : ownedBy,
-          isRoutingGroup: /^(group|auto)\//u.test(id) || /routing group/iu.test(label),
-          routingKind, contextWindow, maxInputTokens: metadata.maxInputTokens, maxOutputTokens,
-          theoreticalMaxContextWindow: metadata.theoreticalMaxContextWindow,
-          routingCapacityConfidence: metadata.routingCapacityConfidence, metadata });
+        const item = buildDiscoveredModelFromEntry(entry as Record<string, unknown>, isSecret);
+        if (!item || models.has(item.id)) continue;
+        models.set(item.id, item);
       }
-      if (apiType !== 'anthropic' || body.has_more !== true) break;
+      if (isGemini && typeof body?.nextPageToken === 'string' && body.nextPageToken.trim()) {
+        const cursor = body.nextPageToken.trim();
+        if (cursors.has(cursor)) throw new ApiError(40001, '供应商返回的模型列表分页无效');
+        cursors.add(cursor);
+        url.searchParams.set('pageToken', cursor);
+        continue;
+      }
+      if (apiType !== 'anthropic' || body?.has_more !== true) break;
       const cursor = nonEmptyString(body.last_id);
       if (!cursor || cursors.has(cursor)) throw new ApiError(40001, '供应商返回的模型列表分页无效');
       cursors.add(cursor);
@@ -554,6 +700,7 @@ export async function discoverModelList(
 export class Models {
   private readonly store: Store;
   private readonly host: HostBridge;
+  private catalog?: ModelsDevCatalog;
   private readonly pendingDiscovery = new Map<string, {
     at: number;
     baseUrl: string;
@@ -565,10 +712,46 @@ export class Models {
     modelId: string,
   ) => { selection?: ModelSelection; availability?: UtilityModelAvailability; detail?: string };
 
-  constructor(store: Store, host: HostBridge, requestConcurrency: Partial<ModelRequestConcurrency> = {}) {
+  constructor(
+    store: Store,
+    host: HostBridge,
+    requestConcurrency: Partial<ModelRequestConcurrency> = {},
+    options?: { catalog?: ModelsDevCatalog },
+  ) {
     this.store = store;
     this.host = host;
     this.requestLimiter = new ProviderRequestLimiter(requestConcurrency);
+    this.catalog = options?.catalog;
+  }
+
+  /** 绑定或替换 models.dev 动态规格库实例。 */
+  setCatalog(catalog: ModelsDevCatalog) {
+    this.catalog = catalog;
+  }
+
+  /** 查询 models.dev 动态规格库状态。 */
+  catalogStatus(): ModelsDevCatalogStatus {
+    if (!this.catalog) {
+      return {
+        source: 'https://models.dev/api.json',
+        available: false,
+        version: null,
+        fetchedAt: null,
+        providerCount: 0,
+        modelCount: 0,
+        stale: true,
+        refreshing: false,
+        lastError: null,
+        nextRetryAt: null,
+      };
+    }
+    return this.catalog.status();
+  }
+
+  /** 手动或按需刷新 models.dev 动态规格库。 */
+  async refreshCatalog(force = true, signal?: AbortSignal): Promise<ModelsDevCatalogStatus> {
+    if (!this.catalog) return this.catalogStatus();
+    return this.catalog.refresh({ force, signal });
   }
 
   acquireRequestSlot(providerId: string, kind: ModelRequestSlotKind, signal: AbortSignal) {
@@ -728,19 +911,526 @@ export class Models {
     return this.store.modelConnectionSpecs()[key]?.models[selection.id];
   }
 
-  /** 统一解析单模型规格（手动覆盖 > 当前连接元数据 > 供应商默认 > 官方规格 > 保守兜底）。 */
+  private discoveredTimestamp(selection: ModelSelection): string | undefined {
+    const key = this.connectionCacheKeyForSelection(selection);
+    const at = this.store.modelConnectionSpecs()[key]?.at;
+    return typeof at === 'number' && Number.isFinite(at) && at > 0 ? new Date(at).toISOString() : undefined;
+  }
+
+  /** 统一解析单模型规格（用户锁定 > 实测/运行时反馈 > 当前连接元数据 > 官方规格 > models.dev > 供应商默认 > 保守兜底）。 */
   resolveContextWindow(selection: ModelSelection): ContextWindowResolution {
     const { id, provider } = selection;
     const overrides = this.store.modelContextOverrides()[provider.id] ?? {};
+    const connectionId = selection.transport?.connectionId ?? 'provider';
+    const specOverride = this.store.modelSpecOverride?.(provider.id, id, connectionId);
+    const effectiveBaseUrl = selection.transport?.baseUrl ?? provider.baseUrl;
+    const match = this.catalog?.matchModel({
+      modelId: id,
+      provider: { id: provider.id, name: provider.name, baseUrl: effectiveBaseUrl, apiType: provider.apiType },
+    });
     return resolveContextWindowResolution({
-      modelId: id, userOverride: overrides[id], providerDefault: overrides['*'],
+      modelId: id,
+      userOverride: specOverride?.totalContextWindow ?? overrides[id],
+      providerDefault: overrides['*'],
       discovered: this.discoveredMetadata(selection),
-      provider: { name: provider.name, baseUrl: selection.transport?.baseUrl ?? provider.baseUrl },
+      provider: { name: provider.name, baseUrl: effectiveBaseUrl },
+      defaultMaxOutputTokens: specOverride?.maxOutputTokens ?? resolveDefaultMaxOutputTokens({
+        ...selection,
+        protocol: selection.transport?.protocol,
+      }),
+      modelsDevEntry: match?.entry,
+      modelsDevUpdatedAt: this.catalog?.getCatalog()?.fetchedAt,
+    });
+  }
+
+  /** 统一解析单模型的完整规格与能力（含字段级来源、置信度、锁定与冲突）。 */
+  resolveUnifiedSpec(selection: ModelSelection): UnifiedModelCapabilities {
+    const { id, provider } = selection;
+    const connectionId = selection.transport?.connectionId ?? 'provider';
+    const effectiveBaseUrl = selection.transport?.baseUrl ?? provider.baseUrl;
+    const overrides = this.store.modelContextOverrides()[provider.id] ?? {};
+    const specOverride = this.store.modelSpecOverride?.(provider.id, id, connectionId);
+    const cacheKey = this.visionCacheKeyForSelection(selection);
+    const storedVision = this.store.modelVisionCapabilities()[cacheKey]?.models[id];
+    const match = this.catalog?.matchModel({
+      modelId: id,
+      provider: { id: provider.id, name: provider.name, baseUrl: effectiveBaseUrl, apiType: provider.apiType },
+    });
+    return resolveUnifiedModelSpec({
+      identity: {
+        providerId: provider.id,
+        ...(selection.transport?.connectionId ? { connectionId: selection.transport.connectionId } : {}),
+        modelId: id,
+      },
+      provider: { name: provider.name, baseUrl: effectiveBaseUrl, apiType: provider.apiType },
+      override: specOverride,
+      legacyContextOverride: overrides[id],
+      providerDefaultContext: overrides['*'],
       defaultMaxOutputTokens: resolveDefaultMaxOutputTokens({
         ...selection,
         protocol: selection.transport?.protocol,
       }),
+      discovered: this.discoveredMetadata(selection),
+      discoveredAt: this.discoveredTimestamp(selection),
+      ...(storedVision ? {
+        verifiedVision: {
+          support: storedVision.support,
+          source: storedVision.source,
+          verifiedAt: storedVision.verifiedAt,
+          detail: storedVision.detail,
+        },
+      } : {}),
+      modelsDevMatch: match,
+      modelsDevUpdatedAt: this.catalog?.getCatalog()?.fetchedAt,
+      legacyReasoningLevels: provider.reasoningModels?.[id]?.levels,
     });
+  }
+
+  /** 统一解析单模型的价格配置（用户设置/锁定 > 渠道明确报价 > 官方参考价 > models.dev 参考价 > 未知）。 */
+  resolveModelPricing(selection: ModelSelection): ModelPricingRecord {
+    const { id, provider } = selection;
+    const connectionId = selection.transport?.connectionId ?? 'provider';
+    const effectiveBaseUrl = selection.transport?.baseUrl ?? provider.baseUrl;
+    const discovered = this.discoveredMetadata(selection);
+    const userPricing = this.store.modelPricingConfig?.(provider.id, id, connectionId);
+    const match = this.catalog?.matchModel({
+      modelId: id,
+      provider: { id: provider.id, name: provider.name, baseUrl: effectiveBaseUrl, apiType: provider.apiType },
+    });
+    const { isKnownOfficialHost } = inferModelsDevProviderKeys({
+      id: provider.id,
+      name: provider.name,
+      baseUrl: effectiveBaseUrl,
+      apiType: provider.apiType,
+    });
+    return resolveModelPricingRecord({
+      modelId: id,
+      routingKind: discovered?.routingKind,
+      userPricing,
+      providerQuote: discovered?.providerPricing,
+      modelsDevPricing: match?.entry.pricing,
+      isOfficialProvider: isKnownOfficialHost,
+    });
+  }
+
+  /** 供 TaskBudgetLedger 单账本直接调用的统一价格查询函数。 */
+  resolvePricingForLedger(ctx: {
+    providerId?: string;
+    connectionId?: string;
+    providerName?: string;
+    modelId?: string;
+    modelSource?: 'native' | 'creaone';
+  }): ModelPricingRecord | undefined {
+    const modelId = ctx.modelId?.trim();
+    if (!modelId) return undefined;
+    if (ctx.providerId) {
+      try {
+        const provider = this.store.provider(ctx.providerId);
+        const selection: ModelSelection = {
+          id: modelId,
+          provider,
+          ...(ctx.connectionId ? {
+            transport: {
+              baseUrl: provider.baseUrl,
+              protocol: providerWireProtocol(provider.apiType),
+              authMode: this.defaultAuthMode(provider.apiType),
+              connectionId: ctx.connectionId,
+            },
+          } : {}),
+        };
+        const resolved = this.resolveModelPricing(selection);
+        return resolved.source === 'unknown' ? undefined : resolved;
+      } catch {
+        // 供应商已被删除时回落按模型参考价解析
+      }
+    }
+    const match = this.catalog?.matchModel({
+      modelId,
+      provider: ctx.providerName ? { name: ctx.providerName } : undefined,
+    });
+    const fallback = resolveModelPricingRecord({
+      modelId,
+      modelsDevPricing: match?.entry.pricing,
+      isOfficialProvider: false,
+    });
+    return fallback.source === 'unknown' ? unknownModelPricing() : fallback;
+  }
+
+  /** 列出全部供应商与模型的统一规格、价格、生命周期与引用依赖。 */
+  listUnifiedModelSpecs(): { catalogStatus: ModelsDevCatalogStatus; items: UnifiedModelSpecItem[] } {
+    const items: UnifiedModelSpecItem[] = [];
+    for (const provider of this.store.providers()) {
+      const lifecycles = this.store.modelLifecycleStates?.(provider.id) ?? {};
+      const depsMap = this.store.findModelDependencies?.(provider.id, provider.models) ?? {};
+      for (const modelId of provider.models) {
+        const selection = { id: modelId, provider };
+        const lifecycle = lifecycles[modelId] ?? { availability: 'available' as const, hidden: false };
+        items.push({
+          identity: { providerId: provider.id, modelId },
+          providerName: provider.name,
+          displayName: lifecycle.customName || modelId,
+          capabilities: this.resolveUnifiedSpec(selection),
+          pricing: this.resolveModelPricing(selection),
+          lifecycle,
+          dependencies: depsMap[modelId] ?? [],
+        });
+      }
+    }
+    return { catalogStatus: this.catalogStatus(), items };
+  }
+
+  /** 更新单模型统一规格覆盖/锁定/自定义名称/隐藏状态（或 reset 恢复自动）。 */
+  updateModelSpec(providerId: string, input: UpdateModelSpecInput): UnifiedModelSpecItem {
+    this.store.provider(providerId);
+    const connectionId = input.connectionId ?? 'provider';
+    const modelId = input.modelId;
+    if (input.reset) {
+      this.store.deleteModelSpecOverride(providerId, modelId, connectionId);
+    } else if (
+      input.totalContextWindow !== undefined ||
+      input.maxInputTokens !== undefined ||
+      input.maxOutputTokens !== undefined ||
+      input.supportsVision !== undefined ||
+      input.supportsTools !== undefined ||
+      input.supportsStructuredOutput !== undefined ||
+      input.supportsReasoning !== undefined ||
+      input.reasoningLevels !== undefined ||
+      input.lockedFields !== undefined
+    ) {
+      const current = this.store.modelSpecOverride(providerId, modelId, connectionId) ?? {};
+      const locked = new Set(input.lockedFields ?? current.lockedFields ?? []);
+      const applyNum = (
+        field: 'totalContextWindow' | 'maxInputTokens' | 'maxOutputTokens',
+        val: number | null | undefined,
+      ) => {
+        if (val === undefined) return current[field];
+        if (val === null || val === 0) {
+          locked.delete(field);
+          return undefined;
+        }
+        locked.add(field);
+        return val;
+      };
+      const applyBool = (
+        field: 'supportsVision' | 'supportsTools' | 'supportsStructuredOutput' | 'supportsReasoning',
+        val: boolean | null | undefined,
+      ) => {
+        if (val === undefined) return current[field];
+        if (val === null) {
+          locked.delete(field);
+          return undefined;
+        }
+        locked.add(field);
+        return val;
+      };
+      const nextOverride: ModelSpecOverrideRecord = {
+        totalContextWindow: applyNum('totalContextWindow', input.totalContextWindow),
+        maxInputTokens: applyNum('maxInputTokens', input.maxInputTokens),
+        maxOutputTokens: applyNum('maxOutputTokens', input.maxOutputTokens),
+        supportsVision: applyBool('supportsVision', input.supportsVision),
+        supportsTools: applyBool('supportsTools', input.supportsTools),
+        supportsStructuredOutput: applyBool('supportsStructuredOutput', input.supportsStructuredOutput),
+        supportsReasoning: applyBool('supportsReasoning', input.supportsReasoning),
+        reasoningLevels: input.reasoningLevels === undefined
+          ? current.reasoningLevels
+          : input.reasoningLevels === null
+            ? (locked.delete('reasoningLevels'), undefined)
+            : (locked.add('reasoningLevels'), normalizeExplicitReasoningLevels(input.reasoningLevels)),
+        lockedFields: [...locked],
+      };
+      this.store.saveModelSpecOverride(providerId, modelId, nextOverride, connectionId);
+    }
+    if (input.hidden !== undefined || input.customName !== undefined) {
+      this.store.saveModelLifecycleState(providerId, modelId, {
+        ...(input.hidden !== undefined ? { hidden: input.hidden } : {}),
+        ...(input.customName !== undefined ? { customName: input.customName || undefined } : {}),
+      });
+    }
+    const latestProvider = this.store.provider(providerId);
+    const lifecycle = this.store.modelLifecycleStates(providerId)[modelId] ?? { availability: 'available' as const, hidden: false };
+    const selection: ModelSelection = { id: modelId, provider: latestProvider };
+    return {
+      identity: { providerId, ...(input.connectionId ? { connectionId: input.connectionId } : {}), modelId },
+      providerName: latestProvider.name,
+      displayName: lifecycle.customName || modelId,
+      capabilities: this.resolveUnifiedSpec(selection),
+      pricing: this.resolveModelPricing(selection),
+      lifecycle,
+      dependencies: this.store.findModelDependencies(providerId, [modelId])[modelId] ?? [],
+    };
+  }
+
+  /** 更新单模型价格配置（或 reset 恢复自动识别）。 */
+  updateModelPricing(providerId: string, input: UpdateModelPricingInput): UnifiedModelSpecItem {
+    const provider = this.store.provider(providerId);
+    const connectionId = input.connectionId ?? 'provider';
+    const modelId = input.modelId;
+    if (input.reset) {
+      this.store.deleteModelPricingConfig(providerId, modelId, connectionId);
+    } else {
+      const current = this.store.modelPricingConfig(providerId, modelId, connectionId);
+      const billingMode = input.billingMode ?? current?.billingMode ?? 'payg';
+      const next: ModelPricingRecord = {
+        currency: (input.currency ?? current?.currency ?? 'USD').trim().toUpperCase(),
+        billingMode,
+        ...(input.inputPerMillion === null ? {} : input.inputPerMillion !== undefined ? { inputPerMillion: input.inputPerMillion } : current?.inputPerMillion !== undefined ? { inputPerMillion: current.inputPerMillion } : {}),
+        ...(input.outputPerMillion === null ? {} : input.outputPerMillion !== undefined ? { outputPerMillion: input.outputPerMillion } : current?.outputPerMillion !== undefined ? { outputPerMillion: current.outputPerMillion } : {}),
+        ...(input.cacheReadPerMillion === null ? {} : input.cacheReadPerMillion !== undefined ? { cacheReadPerMillion: input.cacheReadPerMillion } : current?.cacheReadPerMillion !== undefined ? { cacheReadPerMillion: current.cacheReadPerMillion } : {}),
+        ...(input.cacheWritePerMillion === null ? {} : input.cacheWritePerMillion !== undefined ? { cacheWritePerMillion: input.cacheWritePerMillion } : current?.cacheWritePerMillion !== undefined ? { cacheWritePerMillion: current.cacheWritePerMillion } : {}),
+        ...(input.cacheWriteIncludedInInput !== undefined ? { cacheWriteIncludedInInput: input.cacheWriteIncludedInInput } : current?.cacheWriteIncludedInInput !== undefined ? { cacheWriteIncludedInInput: current.cacheWriteIncludedInInput } : {}),
+        ...(input.tiers === null ? {} : input.tiers !== undefined ? { tiers: input.tiers } : current?.tiers ? { tiers: current.tiers } : {}),
+        source: billingMode === 'subscription' ? 'subscription' : 'user',
+        verified: billingMode !== 'subscription',
+        locked: input.locked ?? true,
+        effectiveFrom: input.effectiveFrom ?? new Date().toISOString(),
+        ...(input.note !== undefined ? { note: input.note } : current?.note ? { note: current.note } : {}),
+      };
+      this.store.saveModelPricingConfig(providerId, modelId, next, connectionId);
+    }
+    const lifecycle = this.store.modelLifecycleStates(providerId)[modelId] ?? { availability: 'available' as const, hidden: false };
+    const selection: ModelSelection = { id: modelId, provider };
+    return {
+      identity: { providerId, ...(input.connectionId ? { connectionId: input.connectionId } : {}), modelId },
+      providerName: provider.name,
+      displayName: lifecycle.customName || modelId,
+      capabilities: this.resolveUnifiedSpec(selection),
+      pricing: this.resolveModelPricing(selection),
+      lifecycle,
+      dependencies: this.store.findModelDependencies(providerId, [modelId])[modelId] ?? [],
+    };
+  }
+
+  /**
+   * 只读拉取供应商目录并生成差异同步预览（失败时不覆盖或删除任何有效配置）。
+   * 校验配置世代号，若拉取期间地址/协议/Key 已变更则丢弃迟到结果。
+   */
+  async previewProviderSync(providerId: string, signal: AbortSignal): Promise<ModelSyncPreviewResult> {
+    const provider = this.store.provider(providerId);
+    const initialEpoch = this.store.providerSpecGeneration(providerId);
+    const initialKeyCipher = provider.keyCipher;
+    const initialBaseUrl = provider.baseUrl;
+    const initialApiType = provider.apiType;
+    let key: string | undefined;
+    if (provider.keyCipher) {
+      try { key = this.host.decrypt(provider.keyCipher); } catch {
+        throw new ApiError(40001, '无法读取已保存的密钥，请重新填写');
+      }
+    }
+    const usePlaceholder = provider.id === 'magpie-router' || (new URL(provider.baseUrl).port === '3425' && isLoopbackUrl(provider.baseUrl));
+    const discovered = await discoverModelList(provider.baseUrl, provider.apiType, key, signal, usePlaceholder);
+
+    // 迟到结果保护：拉取期间供应商地址、协议、Key 或世代号变化则立即丢弃。
+    const latest = this.store.provider(providerId);
+    if (
+      this.store.providerSpecGeneration(providerId) !== initialEpoch ||
+      latest.baseUrl !== initialBaseUrl ||
+      latest.apiType !== initialApiType ||
+      latest.keyCipher !== initialKeyCipher
+    ) {
+      throw new ApiError(40901, '拉取期间供应商配置已变更，旧发现结果已丢弃，请重新刷新');
+    }
+
+    const lifecycles = this.store.modelLifecycleStates(providerId);
+    const configuredSet = new Set(latest.models);
+    const discoveredMap = new Map(discovered.map(item => [item.id, item]));
+    const added: ModelDiscoverItem[] = [];
+    const hiddenModels: ModelSyncPreviewResult['hiddenModels'] = [];
+    const changed: ModelSyncSpecDiff[] = [];
+    const lockedFields: ModelSyncPreviewResult['lockedFields'] = [];
+
+    for (const item of discovered) {
+      const lc = lifecycles[item.id];
+      if (lc?.hidden) {
+        hiddenModels.push({ modelId: item.id, ...(lc.customName ? { customName: lc.customName } : {}), reappeared: true });
+        continue;
+      }
+      if (!configuredSet.has(item.id)) {
+        added.push(item);
+      }
+    }
+
+    const unavailableIds: string[] = [];
+    for (const modelId of latest.models) {
+      const lc = lifecycles[modelId];
+      if (lc?.hidden) {
+        if (!hiddenModels.some(h => h.modelId === modelId)) {
+          hiddenModels.push({ modelId, ...(lc.customName ? { customName: lc.customName } : {}), reappeared: false });
+        }
+      }
+      const override = this.store.modelSpecOverride(providerId, modelId);
+      if (override?.lockedFields?.length) {
+        lockedFields.push({ modelId, fields: [...override.lockedFields] });
+      }
+      const remote = discoveredMap.get(modelId);
+      if (!remote) {
+        unavailableIds.push(modelId);
+        continue;
+      }
+      const prevMeta = this.discoveredMetadata({ id: modelId, provider: latest });
+      const fields: ModelSyncSpecDiff['fields'] = [];
+      const locked = new Set(override?.lockedFields ?? []);
+      const compare = (field: string, label: string, before: unknown, after: unknown) => {
+        if (after === undefined || before === after) return;
+        fields.push({
+          field,
+          label,
+          before: before === undefined ? '未知' : String(before),
+          after: String(after),
+          locked: locked.has(field),
+        });
+      };
+      compare('totalContextWindow', '总上下文', prevMeta?.totalContextWindow, remote.metadata.totalContextWindow);
+      compare('maxInputTokens', '最大输入', prevMeta?.maxInputTokens, remote.metadata.maxInputTokens);
+      compare('maxOutputTokens', '最大输出', prevMeta?.maxOutputTokens, remote.metadata.maxOutputTokens);
+      compare('supportsVision', '图片输入', prevMeta?.supportsVision, remote.metadata.supportsVision);
+      compare('supportsTools', '工具调用', prevMeta?.supportsTools, remote.metadata.supportsTools);
+      compare('supportsReasoning', '推理能力', prevMeta?.supportsReasoning, remote.metadata.supportsReasoning);
+      if (fields.length) changed.push({ modelId, fields });
+    }
+
+    const depsMap = this.store.findModelDependencies(providerId, unavailableIds);
+    const unavailable = unavailableIds.map(modelId => ({
+      modelId,
+      ...(lifecycles[modelId]?.customName ? { customName: lifecycles[modelId].customName } : {}),
+      dependencies: depsMap[modelId] ?? [],
+    }));
+
+    return {
+      providerId,
+      providerName: latest.name,
+      checkedAt: new Date().toISOString(),
+      epoch: initialEpoch,
+      catalogStatus: this.catalogStatus(),
+      added,
+      changed,
+      unavailable,
+      lockedFields,
+      hiddenModels,
+      discoveredModels: discovered.map(({
+        id, displayName, ownedBy, isRoutingGroup, routingKind, contextWindow, maxInputTokens, maxOutputTokens,
+        theoreticalMaxContextWindow, routingCapacityConfidence, routingMemberCount, routingMemberCapabilities,
+        supportsVision, inputModalities, outputModalities, supportsTools, supportsStructuredOutput,
+        supportsReasoning, supportedReasoningLevels, providerPricing, metadata,
+      }) => ({
+        id, displayName, ...(ownedBy && { ownedBy }), ...(isRoutingGroup && { isRoutingGroup }),
+        ...(routingKind ? { routingKind } : {}), contextWindow,
+        ...(maxInputTokens !== undefined ? { maxInputTokens } : {}),
+        ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+        ...(theoreticalMaxContextWindow !== undefined ? { theoreticalMaxContextWindow } : {}),
+        ...(routingCapacityConfidence ? { routingCapacityConfidence } : {}),
+        ...(routingMemberCount !== undefined ? { routingMemberCount } : {}),
+        ...(routingMemberCapabilities ? { routingMemberCapabilities } : {}),
+        ...(typeof supportsVision === 'boolean' ? { supportsVision } : {}),
+        ...(inputModalities ? { inputModalities } : {}),
+        ...(outputModalities ? { outputModalities } : {}),
+        ...(typeof supportsTools === 'boolean' ? { supportsTools } : {}),
+        ...(typeof supportsStructuredOutput === 'boolean' ? { supportsStructuredOutput } : {}),
+        ...(typeof supportsReasoning === 'boolean' ? { supportsReasoning } : {}),
+        ...(supportedReasoningLevels ? { supportedReasoningLevels } : {}),
+        ...(providerPricing ? { providerPricing } : {}),
+        metadata,
+      })),
+    };
+  }
+
+  /**
+   * 事务应用用户确认的同步差异（P1-2 后端强校验）：
+   * - 在单个数据库事务内重新核对最新配置与世代号，并实时查询当前引用依赖；
+   * - 对任何仍被会话、辅助模型、视觉模型、Bot、编排或运行中任务引用的模型一律拒绝删除，强制保留并标记为 unavailable；
+   * - 保留手动设置、凭据、连接 ID、默认模型、自定义名称与锁定字段；
+   * - 用户隐藏模型除非显式在 restoreHiddenIds 中勾选，否则不自动恢复。
+   */
+  applyProviderSync(providerId: string, input: ApplyModelSyncInput): ModelSyncApplyResult {
+    const blockedRemovals: ModelSyncBlockedRemoval[] = [];
+
+    this.store.transaction(() => {
+      const provider = this.store.provider(providerId);
+      if (input.expectedEpoch !== undefined && this.store.providerSpecGeneration(providerId) !== input.expectedEpoch) {
+        throw new ApiError(40901, '同步确认期间供应商配置已变更，请重新刷新预览后再应用');
+      }
+      const lifecycles = this.store.modelLifecycleStates(providerId);
+      const restoreHidden = new Set(input.restoreHiddenIds);
+      const removeSet = new Set(input.removeModelIds);
+      const unavailableSet = new Set(input.markUnavailableIds);
+      const now = new Date().toISOString();
+
+      // 事务内实时重查待删除模型的全部引用依赖，严禁仅依赖预览/UI！
+      const actualRemovals = new Set<string>();
+      if (removeSet.size > 0) {
+        const depsMap = this.store.findModelDependencies(providerId, [...removeSet]);
+        for (const modelId of removeSet) {
+          const deps = depsMap[modelId] ?? [];
+          if (deps.length > 0) {
+            blockedRemovals.push({
+              modelId,
+              dependencies: deps,
+              reason: `模型 ${modelId} 仍被引用（${deps.map(d => d.label).join('、')}），已拒绝删除并保留为暂不可用`,
+            });
+            unavailableSet.add(modelId);
+          } else {
+            actualRemovals.add(modelId);
+          }
+        }
+      }
+
+      const nextModels = new Set(provider.models);
+      for (const modelId of input.addModelIds) {
+        if (lifecycles[modelId]?.hidden && !restoreHidden.has(modelId)) continue;
+        nextModels.add(modelId);
+      }
+      for (const modelId of restoreHidden) {
+        nextModels.add(modelId);
+      }
+      for (const modelId of actualRemovals) {
+        nextModels.delete(modelId);
+      }
+
+      // 只更新 models 列表，严格保留 name/apiType/baseUrl/keyCipher/isDefault/isUtility/reasoningModels。
+      if (nextModels.size !== provider.models.length || [...nextModels].some((id, idx) => provider.models[idx] !== id)) {
+        this.store.saveProvider({
+          id: provider.id,
+          name: provider.name,
+          apiType: provider.apiType,
+          baseUrl: provider.baseUrl,
+          models: [...nextModels],
+          isDefault: provider.isDefault,
+          isUtility: provider.isUtility,
+          reasoningModels: provider.reasoningModels,
+        }, this.host, provider.id);
+      }
+
+      for (const modelId of restoreHidden) {
+        this.store.saveModelLifecycleState(providerId, modelId, { hidden: false, availability: 'available', lastSeenAt: now, unavailableSince: undefined });
+      }
+      for (const modelId of unavailableSet) {
+        if (!actualRemovals.has(modelId) && nextModels.has(modelId)) {
+          this.store.saveModelLifecycleState(providerId, modelId, {
+            availability: 'unavailable',
+            unavailableSince: lifecycles[modelId]?.unavailableSince ?? now,
+          });
+        }
+      }
+      if (input.applySpecUpdates && input.discoveredModels?.length) {
+        const discoveredItems = input.discoveredModels.map(m => ({
+          id: m.id,
+          displayName: m.displayName ?? m.id,
+          metadata: (m.metadata ?? {}) as ModelConnectionMetadata,
+        }));
+        for (const m of discoveredItems) {
+          if (nextModels.has(m.id)) {
+            this.store.saveModelLifecycleState(providerId, m.id, { availability: 'available', lastSeenAt: now, unavailableSince: undefined });
+          }
+        }
+        let key: string | undefined;
+        if (provider.keyCipher) {
+          try { key = this.host.decrypt(provider.keyCipher); } catch { key = undefined; }
+        }
+        this.rememberContextWindows(provider.baseUrl, provider.apiType, discoveredItems, { providerId, key });
+      }
+    });
+
+    const items = this.listUnifiedModelSpecs().items.filter(item => item.identity.providerId === providerId);
+    return { items, blockedRemovals };
   }
 
   contextWindow(selection: ModelSelection) {
@@ -801,14 +1491,20 @@ export class Models {
     });
   }
 
-  /** 统一解析单个模型是否支持图片输入：有效真实验证结果 > /models 声明 > 官方规格 > 保守型号推断 > unknown。 */
+  /** 统一解析单个模型是否支持图片输入：有效真实验证结果 > /models 声明 > 官方规格 > models.dev > 保守型号推断 > unknown。 */
   resolveVisionSupport(selection: ModelSelection): VisionSupportResolution {
     const cacheKey = this.visionCacheKeyForSelection(selection);
     const stored = this.store.modelVisionCapabilities()[cacheKey]?.models[selection.id];
+    const effectiveBaseUrl = selection.transport?.baseUrl ?? selection.provider.baseUrl;
+    const match = this.catalog?.matchModel({
+      modelId: selection.id,
+      provider: { id: selection.provider.id, name: selection.provider.name, baseUrl: effectiveBaseUrl, apiType: selection.provider.apiType },
+    });
     return resolveModelVisionSupport({
       modelId: selection.id,
       discovered: this.discoveredMetadata(selection),
-      provider: { name: selection.provider.name, baseUrl: selection.transport?.baseUrl ?? selection.provider.baseUrl },
+      provider: { name: selection.provider.name, baseUrl: effectiveBaseUrl },
+      modelsDevEntry: match?.entry,
       ...(stored ? {
         verified: {
           support: stored.support,
@@ -915,18 +1611,25 @@ export class Models {
   }
 
   listDirectUtilityCandidates(): UtilityModelCandidate[] {
+    const selected = this.store.utilityModelSelection();
     return this.store.providers().flatMap(provider => {
       if (!provider.keyCipher && !isLoopbackUrl(provider.baseUrl) && provider.id !== 'magpie-router') return [];
-      return provider.models.map(modelId => {
-        const selection = { id: modelId, provider };
-        return {
-          target: { providerId: provider.id, modelId },
-          providerName: provider.name,
-          kind: 'provider' as const,
-          context: this.resolveContextWindow(selection),
-          vision: this.resolveVisionSupport(selection),
-        };
-      });
+      const lifecycles = this.store.modelLifecycleStates?.(provider.id) ?? {};
+      return provider.models
+        .filter(modelId => {
+          const isCurrent = Boolean(selected && !selected.connectionId && selected.providerId === provider.id && selected.modelId === modelId);
+          return isCurrent || !lifecycles[modelId]?.hidden;
+        })
+        .map(modelId => {
+          const selection = { id: modelId, provider };
+          return {
+            target: { providerId: provider.id, modelId },
+            providerName: provider.name,
+            kind: 'provider' as const,
+            context: this.resolveContextWindow(selection),
+            vision: this.resolveVisionSupport(selection),
+          };
+        });
     });
   }
 
@@ -1019,6 +1722,10 @@ export class Models {
 
   async discover(input: Input<'modelDiscover'>, signal: AbortSignal) {
     const saved = input.providerId ? this.store.provider(input.providerId) : undefined;
+    const initialEpoch = saved ? this.store.providerSpecGeneration(saved.id) : 0;
+    const initialBaseUrl = saved?.baseUrl;
+    const initialApiType = saved?.apiType;
+    const initialKeyCipher = saved?.keyCipher;
     const baseUrl = input.baseUrl ?? saved?.baseUrl;
     const apiType = input.apiType ?? saved?.apiType;
     if (!baseUrl || !apiType) throw new ApiError(40001, '请填写供应商地址和接口类型');
@@ -1034,10 +1741,26 @@ export class Models {
     // 免密本机地址可以接收空认证头，Magpie 路由使用占位密钥。
     const usePlaceholder = saved?.id === 'magpie-router' || (new URL(baseUrl).port === '3425' && isLoopbackUrl(baseUrl));
     const models = await discoverModelList(baseUrl, apiType, key, signal, usePlaceholder);
+    // 迟到结果保护：拉取期间供应商配置若已变更，丢弃旧结果，不覆盖新连接缓存。
+    if (saved) {
+      let latest: ModelProvider | undefined;
+      try { latest = this.store.provider(saved.id); } catch { latest = undefined; }
+      if (
+        !latest ||
+        this.store.providerSpecGeneration(saved.id) !== initialEpoch ||
+        latest.baseUrl !== initialBaseUrl ||
+        latest.apiType !== initialApiType ||
+        latest.keyCipher !== initialKeyCipher
+      ) {
+        throw new ApiError(40901, '拉取期间供应商配置已变更，旧发现结果已丢弃，请重新获取');
+      }
+    }
     this.rememberContextWindows(baseUrl, apiType, models, { providerId: saved?.id, key });
     return { models: models.map(({
       id, displayName, ownedBy, isRoutingGroup, routingKind, contextWindow, maxInputTokens, maxOutputTokens,
-      theoreticalMaxContextWindow, routingCapacityConfidence, metadata,
+      theoreticalMaxContextWindow, routingCapacityConfidence, routingMemberCount, routingMemberCapabilities,
+      inputModalities, outputModalities, supportsTools, supportsStructuredOutput, supportsReasoning,
+      supportedReasoningLevels, providerPricing, metadata,
     }) => ({
       id, displayName, ...(ownedBy && { ownedBy }), ...(isRoutingGroup && { isRoutingGroup }),
       ...(routingKind ? { routingKind } : {}), contextWindow,
@@ -1045,7 +1768,17 @@ export class Models {
       ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
       ...(theoreticalMaxContextWindow !== undefined ? { theoreticalMaxContextWindow } : {}),
       ...(routingCapacityConfidence ? { routingCapacityConfidence } : {}),
+      ...(routingMemberCount !== undefined ? { routingMemberCount } : {}),
+      ...(routingMemberCapabilities ? { routingMemberCapabilities } : {}),
       ...(typeof metadata?.supportsVision === 'boolean' ? { supportsVision: metadata.supportsVision } : {}),
+      ...(inputModalities ? { inputModalities } : {}),
+      ...(outputModalities ? { outputModalities } : {}),
+      ...(typeof supportsTools === 'boolean' ? { supportsTools } : {}),
+      ...(typeof supportsStructuredOutput === 'boolean' ? { supportsStructuredOutput } : {}),
+      ...(typeof supportsReasoning === 'boolean' ? { supportsReasoning } : {}),
+      ...(supportedReasoningLevels ? { supportedReasoningLevels } : {}),
+      ...(providerPricing ? { providerPricing } : {}),
+      metadata,
     })) };
   }
 
@@ -1059,6 +1792,8 @@ export class Models {
     baseUrl: string;
   }, signal: AbortSignal) {
     const provider = this.store.provider(input.providerId);
+    const initialEpoch = this.store.providerSpecGeneration(input.providerId);
+    const initialKeyCipher = provider.keyCipher;
     const key = provider.keyCipher ? this.host.decrypt(provider.keyCipher) : undefined;
     if (!key && !isLoopbackUrl(input.baseUrl)) {
       throw new ApiError(40001, '该连接缺少 API Key，无法读取模型规格');
@@ -1067,6 +1802,16 @@ export class Models {
     const models = await discoverModelList(
       input.baseUrl, apiType, key, signal, isLoopbackUrl(input.baseUrl), input.authMode,
     );
+    // 迟到结果失效：若拉取期间供应商凭据或世代号已变，则不写入缓存。
+    let latest: ModelProvider | undefined;
+    try { latest = this.store.provider(input.providerId); } catch { latest = undefined; }
+    if (
+      !latest ||
+      this.store.providerSpecGeneration(input.providerId) !== initialEpoch ||
+      latest.keyCipher !== initialKeyCipher
+    ) {
+      throw new ApiError(40901, '发现期间连接或凭据已变更，旧结果已丢弃');
+    }
     this.rememberContextWindows(input.baseUrl, apiType, models, {
       providerId: provider.id,
       key,

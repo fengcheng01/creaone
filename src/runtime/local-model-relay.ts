@@ -358,6 +358,9 @@ async function forwardAnthropicToChat(
   recordPrefix(chatBody, activeRequestId, initialMode === 'merge_leading_system' ? 'merge_leading_system' : undefined);
   const watchdog = attachUpstreamIdleWatchdog(controller);
   let lastUsage: import('./usage-normalize.ts').NormalizedUsageSnapshot | undefined;
+  let bridgeActualModelId: string | undefined;
+  const bridgeModelPattern = /"model"\s*:\s*"([^"]{1,160})"/u;
+  const bridgeTextDecoder = new TextDecoder();
   const makeTelemetry = (reqId?: string) => ((reqId && grant.onMetric) || activeReservation
     ? new ModelStreamTelemetry(
         reqId ?? `${grant.lease.id}:bridge`,
@@ -492,6 +495,10 @@ async function forwardAnthropicToChat(
       try {
         text = await boundedText(upstream, maxResponseBytes);
         telemetry?.feed(text);
+        const matchedModel = bridgeModelPattern.exec(text)?.[1]?.trim();
+        if (matchedModel && matchedModel !== grant.modelId && !matchedModel.startsWith('auto/') && !matchedModel.startsWith('group/')) {
+          bridgeActualModelId = matchedModel;
+        }
       } catch {
         outcome = 'error';
         sendAnthropicError(response, 502, '模型响应超过协议转换大小上限', 'api_error', 'response_too_large');
@@ -526,7 +533,18 @@ async function forwardAnthropicToChat(
     try {
       await writeResponseBody(response, anthropicSseFromChatResponse(
         upstream, grant.modelId, controller.signal, maxResponseBytes, grant.reasoningCache,
-        chunk => telemetry?.feed(chunk),
+        chunk => {
+          telemetry?.feed(chunk);
+          if (!bridgeActualModelId) {
+            const snippet = typeof chunk === 'string'
+              ? chunk
+              : bridgeTextDecoder.decode(chunk, { stream: false });
+            const matchedModel = bridgeModelPattern.exec(snippet)?.[1]?.trim();
+            if (matchedModel && matchedModel !== grant.modelId && !matchedModel.startsWith('auto/') && !matchedModel.startsWith('group/')) {
+              bridgeActualModelId = matchedModel;
+            }
+          }
+        },
       ), controller.signal);
       if (controller.signal.aborted || response.destroyed) outcome = 'cancelled';
       response.end();
@@ -559,6 +577,7 @@ async function forwardAnthropicToChat(
       activeReservation.settle({
         requestId: activeRequestId,
         source: 'relay',
+        ...(bridgeActualModelId ? { actualModelId: bridgeActualModelId } : {}),
         ...(lastUsage ? {
           inputTokens: lastUsage.inputTokens,
           uncachedInputTokens: lastUsage.uncachedInputTokens,
@@ -728,6 +747,9 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
   const directRequestId = !isCountRequest && request.method === 'POST' && (grant.onMetric || reservation)
     ? (requestId ?? `${grant.lease.id}:${++grant.requestSequence}`) : undefined;
   let lastUsage: import('./usage-normalize.ts').NormalizedUsageSnapshot | undefined;
+  let actualModelId: string | undefined;
+  const modelFieldPattern = /"model"\s*:\s*"([^"]{1,160})"/u;
+  const textDecoder = new TextDecoder();
   const telemetry = directRequestId
     ? new ModelStreamTelemetry(
         directRequestId,
@@ -782,6 +804,13 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
       for await (const chunk of upstream.body) {
         watchdog.reset();
         telemetry?.feed(chunk);
+        if (!actualModelId && bytes < 64 * 1024) {
+          const snippet = textDecoder.decode(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk), { stream: false });
+          const matchedModel = modelFieldPattern.exec(snippet)?.[1]?.trim();
+          if (matchedModel && matchedModel !== grant.modelId && !matchedModel.startsWith('auto/') && !matchedModel.startsWith('group/')) {
+            actualModelId = matchedModel;
+          }
+        }
         bytes += chunk.byteLength;
         if (bytes > maxResponseBytes) {
           outcome = 'error';
@@ -809,6 +838,7 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
       reservation.settle({
         requestId: directRequestId,
         source: 'relay',
+        ...(actualModelId ? { actualModelId } : {}),
         ...(lastUsage ? {
           inputTokens: lastUsage.inputTokens,
           uncachedInputTokens: lastUsage.uncachedInputTokens,

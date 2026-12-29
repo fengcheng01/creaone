@@ -50,7 +50,7 @@ export interface ComputerUseVisionStatus {
   requiresDestinationConfirm: boolean;
   summary: string;
   /** 视觉能力判断依据来源。 */
-  capabilitySource?: 'verified' | 'discovered' | 'official' | 'heuristic' | 'unknown';
+  capabilitySource?: 'user' | 'verified' | 'discovered' | 'official' | 'models_dev' | 'heuristic' | 'unknown';
   /** 最近一次真实验证时间（ISO 字符串）。 */
   verifiedAt?: string;
   /** 当能力未知时，可直接触发合成图测试的目标模型。 */

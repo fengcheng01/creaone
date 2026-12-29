@@ -268,9 +268,11 @@ export function formatVisionCapabilityBadge(vision?: VisionSupportResolution): {
     return { label: "图片未知", tone: "unknown", tooltip: "暂无法确认该模型是否支持图片输入" };
   }
   const sourceLabels: Record<VisionSupportResolution["source"], string> = {
+    user: "手动声明（非实测）",
     verified: "实测已验证",
     discovered: "接口声明",
     official: "官方规格",
+    models_dev: "models.dev 参考",
     heuristic: "型号推断",
     unknown: "未知",
   };
@@ -280,14 +282,18 @@ export function formatVisionCapabilityBadge(vision?: VisionSupportResolution): {
   const tooltip = `${vision.detail}（来源：${sourceLabels[vision.source]}${verifiedSuffix}）`;
   if (vision.support === "supported") {
     return {
-      label: vision.source === "verified" ? "图片已验证" : "支持图片",
+      label: vision.source === "verified"
+        ? "图片已验证"
+        : vision.source === "user"
+          ? "手动支持图片"
+          : "支持图片",
       tone: "ok",
       tooltip,
     };
   }
   if (vision.support === "unsupported") {
     return {
-      label: "不支持图片",
+      label: vision.source === "user" ? "手动不支持图片" : "不支持图片",
       tone: "unsupported",
       tooltip,
     };
