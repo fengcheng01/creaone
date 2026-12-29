@@ -9761,3 +9761,686 @@ test('N05：形似自动键的显式自定义幂等键（短后缀及 24 位十�
     assert.equal(d2.taskId, d1.taskId);
   }
 });
+
+test('O01：两次确认之间删除原项目 A，等价旧卡复用唯一任务；反例（首确前删 A/未指定/不同项目/不同正文）仍严格区分', async t => {
+  const { computeProjectTaskAutoDigest } = await import('../src/storage/personal-assistant-repository.ts');
+
+  const home = makeTempDir();
+  let store = new Store(home);
+  let svc = new PersonalAssistantService({ store });
+  const topic = svc.ensureHomeTopic();
+  const wsB = store.createWorkspace({ name: 'O01RepoB', kind: 'coding', rootPath: makeTempDir() });
+  const wsC = store.createWorkspace({ name: 'O01RepoC', kind: 'coding', rootPath: makeTempDir() });
+
+  const reopen = async () => {
+    await svc.close();
+    store.close();
+    store = new Store(home);
+    svc = new PersonalAssistantService({ store });
+  };
+  t.after(async () => {
+    await svc?.close();
+    try { store.close(); } catch { /* 已关闭 */ }
+    removeTempDir(home);
+    removeTempDir(wsB.rootPath);
+    removeTempDir(wsC.rootPath);
+  });
+
+  // 1) 正反序：第一张在 A 存在时确认并改选 B -> 删除 A 并重启 -> 第二张缺少 _originWorkspaceId 改选 B 仍必须复用第一张任务。
+  for (const order of ['omit_first', 'empty_first']) {
+    const wsA = store.createWorkspace({ name: `O01RepoA-${order}`, kind: 'coding', rootPath: makeTempDir() });
+    const turnId = `o01-between-${order}`;
+    const title = `O01 两次确认间删A-${order}`;
+    const digestOmit = computeProjectTaskAutoDigest({
+      topicId: topic.sessionId, workspaceId: wsA.id, title, description: title,
+      harnessId: null, providerId: null, modelId: null, modelSource: null, reasoning: null,
+    });
+    const digestEmpty = computeProjectTaskAutoDigest({
+      topicId: topic.sessionId, workspaceId: wsA.id, title, description: title,
+      harnessId: null, providerId: null, modelId: '', modelSource: null, reasoning: null,
+    });
+    svc.updateProfile({ authorizedWorkspaceIds: [wsB.id], permissionCap: 'standard' });
+    const cardOmit = svc.createDraft({
+      topicId: topic.sessionId, workspaceId: null, draftKind: 'project_task',
+      title, summary: '目标项目未获授权，请先核对授权范围',
+      payload: { description: title }, idempotencyKey: `proj:${turnId}:confirm:${digestOmit}`,
+    }).draft;
+    const cardEmpty = svc.createDraft({
+      topicId: topic.sessionId, workspaceId: null, draftKind: 'project_task',
+      title, summary: '目标项目未获授权，请先核对授权范围',
+      payload: { description: title, modelId: '' }, idempotencyKey: `proj:${turnId}:confirm:${digestEmpty}`,
+    }).draft;
+    const [first, second] = order === 'omit_first' ? [cardOmit, cardEmpty] : [cardEmpty, cardOmit];
+
+    const r1 = svc.confirmDraft(first.id, { expectedRevision: first.revision, workspaceId: wsB.id });
+    assert.ok(r1.taskId);
+    // 删除原项目 A 并重启。
+    store.run('DELETE FROM workspaces WHERE id=?', wsA.id);
+    removeTempDir(wsA.rootPath);
+    await reopen();
+
+    const r2 = svc.confirmDraft(second.id, { expectedRevision: second.revision, workspaceId: wsB.id });
+    assert.equal(r2.duplicate, true, `${order}：第二张旧卡必须密码学反证并复用第一张任务`);
+    assert.equal(r2.taskId, r1.taskId);
+    assert.equal(
+      store.get('SELECT count(*) AS cnt FROM project_tasks WHERE title=?', title).cnt,
+      1,
+    );
+  }
+
+  // 2) 反例：第一张确认前 A 已被删除 -> 双方均 unknown，第二张必须报 40901 阻断重复启动。
+  {
+    const turnId = 'o01-before-delete';
+    const title = 'O01 首确前删A';
+    const goneId = 'ws-o01-gone-before';
+    const d1 = computeProjectTaskAutoDigest({
+      topicId: topic.sessionId, workspaceId: goneId, title, description: title,
+      harnessId: null, providerId: null, modelId: null, modelSource: null, reasoning: null,
+    });
+    const d2 = computeProjectTaskAutoDigest({
+      topicId: topic.sessionId, workspaceId: goneId, title, description: title,
+      harnessId: null, providerId: null, modelId: '', modelSource: null, reasoning: null,
+    });
+    svc.updateProfile({ authorizedWorkspaceIds: [wsB.id], permissionCap: 'standard' });
+    const c1 = svc.createDraft({
+      topicId: topic.sessionId, workspaceId: null, draftKind: 'project_task',
+      title, summary: '目标项目未获授权，请先核对授权范围',
+      payload: { description: title }, idempotencyKey: `proj:${turnId}:confirm:${d1}`,
+    }).draft;
+    const c2 = svc.createDraft({
+      topicId: topic.sessionId, workspaceId: null, draftKind: 'project_task',
+      title, summary: '目标项目未获授权，请先核对授权范围',
+      payload: { description: title, modelId: '' }, idempotencyKey: `proj:${turnId}:confirm:${d2}`,
+    }).draft;
+    svc.confirmDraft(c1.id, { expectedRevision: c1.revision, workspaceId: wsB.id });
+    assert.throws(
+      () => svc.confirmDraft(c2.id, { expectedRevision: c2.revision, workspaceId: wsB.id }),
+      err => err?.code === 40901,
+      '双方均 unknown 时必须继续阻断自动重复执行',
+    );
+  }
+
+  // 3) 反例：指定不同原项目（A vs C）、或未指定项目（null）、或不同正文 -> 各自独立创建任务不误合并。
+  {
+    const wsA2 = store.createWorkspace({ name: 'O01RepoA2', kind: 'coding', rootPath: makeTempDir() });
+    t.after(() => removeTempDir(wsA2.rootPath));
+    const turnId = 'o01-distinct';
+    const title = 'O01 不同目标独立';
+    svc.updateProfile({ authorizedWorkspaceIds: [wsB.id], permissionCap: 'standard' });
+    const dA = computeProjectTaskAutoDigest({
+      topicId: topic.sessionId, workspaceId: wsA2.id, title, description: title,
+      harnessId: null, providerId: null, modelId: null, modelSource: null, reasoning: null,
+    });
+    const dC = computeProjectTaskAutoDigest({
+      topicId: topic.sessionId, workspaceId: wsC.id, title, description: title,
+      harnessId: null, providerId: null, modelId: null, modelSource: null, reasoning: null,
+    });
+    const dNull = computeProjectTaskAutoDigest({
+      topicId: topic.sessionId, workspaceId: null, title, description: title,
+      harnessId: null, providerId: null, modelId: null, modelSource: null, reasoning: null,
+    });
+    const cA = svc.createDraft({
+      topicId: topic.sessionId, workspaceId: null, draftKind: 'project_task',
+      title, summary: '目标项目未获授权，请先核对授权范围',
+      payload: { description: title }, idempotencyKey: `proj:${turnId}:confirm:${dA}`,
+    }).draft;
+    const cC = svc.createDraft({
+      topicId: topic.sessionId, workspaceId: null, draftKind: 'project_task',
+      title, summary: '目标项目未获授权，请先核对授权范围',
+      payload: { description: title }, idempotencyKey: `proj:${turnId}:confirm:${dC}`,
+    }).draft;
+    const cNull = svc.createDraft({
+      topicId: topic.sessionId, workspaceId: null, draftKind: 'project_task',
+      title, summary: '请明确目标项目',
+      payload: { description: title }, idempotencyKey: `proj:${turnId}:confirm:${dNull}`,
+    }).draft;
+    const rA = svc.confirmDraft(cA.id, { expectedRevision: cA.revision, workspaceId: wsB.id });
+    store.run('DELETE FROM workspaces WHERE id=?', wsA2.id);
+    const rC = svc.confirmDraft(cC.id, { expectedRevision: cC.revision, workspaceId: wsB.id });
+    const rNull = svc.confirmDraft(cNull.id, { expectedRevision: cNull.revision, workspaceId: wsB.id });
+    assert.equal(new Set([rA.taskId, rC.taskId, rNull.taskId]).size, 3, '不同原项目或未指定项目绝不可误合并');
+  }
+});
+
+test('O02 & O07 & O08：克隆复用同路径保目录保文件、无标记旧记录改指克隆保路径、分支引用锁冲突保留 baseRef 可重试', async t => {
+  const { execFileSync } = await import('node:child_process');
+  const { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { ProjectControlService } = await import('../src/runtime/project-control.ts');
+  const { MessageQueues } = await import('../src/runtime/message-queue.ts');
+  const { SessionRouter } = await import('../src/runtime/harnesses/session-router.ts');
+  const { HarnessRegistry } = await import('../src/runtime/harnesses/registry.ts');
+  const { NativeAdapter } = await import('../src/runtime/harnesses/native-adapter.ts');
+  const { GitCheckpoints, detectGitRepo } = await import('../src/storage/git-checkpoints.ts');
+  const { canonicalDirectory } = await import('../src/platform/paths.ts');
+  const { Snapshots } = await import('../src/storage/snapshots.ts');
+  const { PermissionGate } = await import('../src/runtime/permission-gate.ts');
+  const { DatabaseWriter } = await import('../src/storage/database-writer.ts');
+  const { ensureRepoIdentity, GitWorktrees } = await import('../src/storage/git-worktrees.ts');
+
+  const home = canonicalDirectory(makeTempDir());
+  const parent = canonicalDirectory(makeTempDir());
+  const repoDir = join(parent, 'repo-a');
+  const cloneMarkedDir = join(parent, 'clone-marked');
+  const cloneUnmarkedDir = join(parent, 'clone-unmarked');
+  mkdirSync(repoDir, { recursive: true });
+  execFileSync('git', ['init', '-b', 'main', repoDir]);
+  execFileSync('git', ['-C', repoDir, 'config', 'user.email', 'test@example.com']);
+  execFileSync('git', ['-C', repoDir, 'config', 'user.name', 'Test']);
+  writeFileSync(join(repoDir, 'a.txt'), 'v1\n', 'utf8');
+  execFileSync('git', ['-C', repoDir, 'add', '.']);
+  execFileSync('git', ['-C', repoDir, 'commit', '-m', 'init']);
+  const commit1 = execFileSync('git', ['-C', repoDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  execFileSync('git', ['clone', repoDir, cloneMarkedDir]);
+  execFileSync('git', ['clone', repoDir, cloneUnmarkedDir]);
+  ensureRepoIdentity(join(cloneMarkedDir, '.git'));
+
+  let store = new Store(home);
+  let writer = new DatabaseWriter(home);
+  const ws = store.createWorkspace({ name: 'O02RepoA', kind: 'coding', rootPath: repoDir });
+  let ac = new AbortController();
+  let pc; let router; let queues; let assistant;
+  let forceBusy = false; let busySessionId = '';
+  const buildStack = () => {
+    const fakeNativeLoop = { isActive: () => false, run: () => {}, close: async () => {} };
+    const nativeAdapter = new NativeAdapter(fakeNativeLoop, store, {
+      select: () => ({ id: 'm1', provider: { id: 'p1', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1:1', models: ['m1'] } }),
+    });
+    const registry = new HarnessRegistry([nativeAdapter], () => ({}));
+    const publishStack = (type, data) => { if (pc) pc.observeEvent(type, data, { authoritative: true }); };
+    router = new SessionRouter({
+      store, writer, native: nativeAdapter, registry,
+      checkpoints: new GitCheckpoints(store, home),
+      snapshots: new Snapshots(store, home),
+      gate: new PermissionGate(store, () => {}),
+      publish: publishStack,
+    });
+    queues = new MessageQueues({
+      store, agent: router, publish: publishStack, hasPending: () => false, acceptsInstruction: () => false,
+      isBusy: id => (forceBusy && id === busySessionId) || router.isActive(id),
+      checkAvailable: () => {}, startWorkflow: async () => {}, startDag: async () => {},
+      editDagPrompt: () => {}, cancelQueuedDag: () => {},
+      cancelQueuedExecutionRun: (runId, reason) => pc?.cancelQueuedExecutionRun(runId, reason),
+    });
+    assistant = new PersonalAssistantService({ store, signal: ac.signal });
+    pc = new ProjectControlService({
+      home, store, writer, agent: router, queues, registry, assistant, publish: publishStack,
+      isBusy: id => (forceBusy && id === busySessionId) || router.isActive(id),
+      signal: ac.signal,
+    });
+  };
+  const restartStack = async () => {
+    pc.dispose();
+    await assistant.close();
+    await router.close();
+    await writer.close();
+    store.close();
+    ac = new AbortController();
+    store = new Store(home);
+    writer = new DatabaseWriter(home);
+    buildStack();
+  };
+  t.after(async () => {
+    pc?.dispose();
+    await assistant?.close();
+    await router?.close();
+    await writer?.close();
+    try { store.close(); } catch { /* 已关闭 */ }
+    removeTempDir(home);
+    removeTempDir(parent);
+  });
+  buildStack();
+
+  // O02：创建复验任务并模拟中断 -> 原路径分别被「有不同身份克隆 B」「无身份克隆 C」「普通目录」复用。
+  const sess = store.createSession({ workspaceId: ws.id, title: 'O02-s', harnessId: 'creaone-native', permissionMode: 'standard' });
+  const task = await pc.createTask({ workspaceId: ws.id, title: 'O02 原路径保护', description: 'verify' });
+  store.run("UPDATE project_tasks SET status='failed' WHERE id=?", task.id);
+  busySessionId = sess.id;
+  forceBusy = true;
+  await pc.verifyTask(task.id, {
+    requestId: 'o02-r1', expectedRevision: pc.repository.task(task.id).revision,
+    targetSha: commit1, assigneeKind: 'agent', assigneeId: 'creaone-native', linkedSessionId: sess.id, harnessId: 'creaone-native',
+  });
+  forceBusy = false;
+  const runO02 = pc.repository.taskDetail(task.id).runs[0];
+  const wtPathO02 = runO02.worktreePath;
+  assert.ok(runO02.worktreeRepoId);
+  store.run("UPDATE execution_runs SET status='running', turn_id='o02-t1', worktree_ephemeral=1 WHERE id=?", runO02.id);
+  store.run("UPDATE session_queues SET items_json='[]', item_count=0, paused=NULL WHERE session_id=?", sess.id);
+
+  // 移除 A 的工作树目录但保留 A 的 Git 登记。
+  rmSync(wtPathO02, { recursive: true, force: true });
+
+  // O02a：有不同身份标记的克隆 B 复用原路径 + 写入未提交 local-note.txt。
+  execFileSync('git', ['-C', cloneMarkedDir, 'worktree', 'add', '--detach', wtPathO02, commit1]);
+  writeFileSync(join(wtPathO02, 'local-note.txt'), 'keep-clone-marked\n', 'utf8');
+  await restartStack();
+  await pc.start();
+  assert.equal(existsSync(join(wtPathO02, 'local-note.txt')), true, '有不同身份的克隆 B 目录与文件严禁被删除');
+  assert.equal(readFileSync(join(wtPathO02, 'local-note.txt'), 'utf8'), 'keep-clone-marked\n');
+  assert.equal(execFileSync('git', ['-C', cloneMarkedDir, 'worktree', 'list'], { encoding: 'utf8' }).includes(wtPathO02), true);
+  assert.equal(pc.repository.run(runO02.id).worktreePath, wtPathO02, '数据库必须保留恢复路径');
+
+  // 清理克隆 B 后测 O02b：无身份标记的克隆 C 复用原路径。
+  execFileSync('git', ['-C', cloneMarkedDir, 'worktree', 'remove', '--force', wtPathO02]);
+  execFileSync('git', ['-C', cloneUnmarkedDir, 'worktree', 'add', '--detach', wtPathO02, commit1]);
+  writeFileSync(join(wtPathO02, 'local-note.txt'), 'keep-clone-unmarked\n', 'utf8');
+  await restartStack();
+  await pc.start();
+  assert.equal(existsSync(join(wtPathO02, 'local-note.txt')), true, '无身份标记的克隆 C 目录与文件严禁被删除');
+  assert.equal(pc.repository.run(runO02.id).worktreePath, wtPathO02);
+
+  // 清理克隆 C 后测 O02c：普通目录复用原路径。
+  execFileSync('git', ['-C', cloneUnmarkedDir, 'worktree', 'remove', '--force', wtPathO02]);
+  mkdirSync(wtPathO02, { recursive: true });
+  writeFileSync(join(wtPathO02, 'local-note.txt'), 'keep-plain-dir\n', 'utf8');
+  await restartStack();
+  await pc.start();
+  assert.equal(existsSync(join(wtPathO02, 'local-note.txt')), true, '普通目录与文件严禁被删除');
+  assert.equal(pc.repository.run(runO02.id).worktreePath, wtPathO02);
+
+  // O07：旧版无 worktreeRepoId 复验记录 -> 目录消失 + 改指含相同提交的克隆 -> 保留路径；切回原仓 -> 成功清理。
+  rmSync(wtPathO02, { recursive: true, force: true });
+  store.run('UPDATE execution_runs SET worktree_repo_id=NULL WHERE id=?', runO02.id);
+  store.run('UPDATE workspaces SET root_path=? WHERE id=?', cloneMarkedDir, ws.id);
+  await restartStack();
+  await pc.start();
+  assert.equal(pc.repository.run(runO02.id).worktreePath, wtPathO02, '无标记旧记录改指同历史克隆必须保留恢复路径');
+  assert.equal(execFileSync('git', ['-C', repoDir, 'worktree', 'list'], { encoding: 'utf8' }).includes(wtPathO02), true);
+
+  store.run('UPDATE workspaces SET root_path=? WHERE id=?', repoDir, ws.id);
+  await restartStack();
+  await pc.start();
+  assert.equal(pc.repository.run(runO02.id).worktreePath, null, '切回原仓后应定向清除登记并清空路径');
+  assert.equal(execFileSync('git', ['-C', repoDir, 'worktree', 'list'], { encoding: 'utf8' }).includes(wtPathO02), false);
+
+  // O08：分支引用锁冲突 -> 第一次清理保留 baseRef 且抛错；解锁后第二次清理成功删除未改指分支与 baseRef。
+  const wt = new GitWorktrees(home);
+  const created = await wt.createWorktree(detectGitRepo(repoDir), 'sess-o08', 'tasko081-branch', home);
+  const branchSha = execFileSync('git', ['-C', repoDir, 'rev-parse', '--verify', `refs/heads/${created.worktreeBranch}`], { encoding: 'utf8' }).trim();
+  const lockFile = join(repoDir, '.git', 'refs', 'heads', `${created.worktreeBranch}.lock`);
+  writeFileSync(lockFile, 'locked\n', 'utf8');
+  await assert.rejects(
+    () => wt.removeWorktree(repoDir, created.worktreePath, created.worktreeBranch, { expectedRepoId: created.worktreeRepoId }),
+    err => err?.code === 40901,
+    '引用锁冲突必须显式报错保留重试机会',
+  );
+  const baseRef = 'refs/creaone/worktree-bases/sess-o08/tasko081-branch';
+  const baseAfterLock = execFileSync('git', ['-C', repoDir, 'rev-parse', '--verify', baseRef], { encoding: 'utf8' }).trim();
+  assert.equal(baseAfterLock, branchSha, '引用锁冲突时严禁删除 baseRef');
+  assert.equal(
+    execFileSync('git', ['-C', repoDir, 'rev-parse', '--verify', `refs/heads/${created.worktreeBranch}`], { encoding: 'utf8' }).trim(),
+    branchSha,
+  );
+  // 解锁后重试：分支与 baseRef 一并清理干净。
+  rmSync(lockFile, { force: true });
+  await wt.removeWorktree(repoDir, created.worktreePath, created.worktreeBranch, { expectedRepoId: created.worktreeRepoId });
+  assert.throws(() => execFileSync('git', ['-C', repoDir, 'rev-parse', '--verify', `refs/heads/${created.worktreeBranch}`], { stdio: 'ignore' }));
+  assert.throws(() => execFileSync('git', ['-C', repoDir, 'rev-parse', '--verify', baseRef], { stdio: 'ignore' }));
+
+  // O08 反例：分支引用锁冲突期间若分支被用户改指到其他提交，解锁后重试仍必须保留该分支。
+  const createdMoved = await wt.createWorktree(detectGitRepo(repoDir), 'sess-o08', 'tasko082-moved', home);
+  const movedLockFile = join(repoDir, '.git', 'refs', 'heads', `${createdMoved.worktreeBranch}.lock`);
+  writeFileSync(movedLockFile, 'locked\n', 'utf8');
+  await assert.rejects(
+    () => wt.removeWorktree(repoDir, createdMoved.worktreePath, createdMoved.worktreeBranch, { expectedRepoId: createdMoved.worktreeRepoId }),
+    err => err?.code === 40901,
+  );
+  rmSync(movedLockFile, { force: true });
+  execFileSync('git', ['-C', repoDir, 'update-ref', `refs/heads/${createdMoved.worktreeBranch}`, commit1]);
+  await wt.removeWorktree(repoDir, createdMoved.worktreePath, createdMoved.worktreeBranch, { expectedRepoId: createdMoved.worktreeRepoId });
+  assert.equal(
+    execFileSync('git', ['-C', repoDir, 'rev-parse', '--verify', `refs/heads/${createdMoved.worktreeBranch}`], { encoding: 'utf8' }).trim(),
+    commit1,
+    '已改指的分支解锁重试后仍必须保留',
+  );
+});
+
+test('O03：预检失败后豁免写故障期间改名/暂停/删除 A，保留证据且保护 once B，恢复后收口并执行 B；真实已启动轮次迟到反例', async t => {
+  for (const action of ['rename', 'pause', 'delete']) {
+    const home = makeTempDir();
+    let store = new Store(home);
+    const nowMs = Date.parse('2026-12-29T10:00:00.000Z');
+    let svc;
+    let onceStarts = 0;
+    let failWaive = true;
+    t.after(async () => {
+      await svc?.close();
+      try { store.close(); } catch { /* 已关闭 */ }
+      removeTempDir(home);
+    });
+    const buildSvc = () => {
+      const s = new PersonalAssistantService({
+        store,
+        now: () => new Date(nowMs),
+        fullTurnRunner: async (watch, ctx) => {
+          if (watch.title.startsWith('O03-A')) {
+            // 模拟启动前预绑定轮次 ID 后找不到可执行程序。
+            ctx.onRuntimeTurnStarted?.({ sessionId: watch.originTopicId, turnId: `o03-pre-${action}` });
+            return {
+              status: 'failed', matched: false, anomaly: false,
+              error: '未找到可执行程序', summary: '启动前失败',
+              evidence: { sessionId: watch.originTopicId, turnId: `o03-pre-${action}` },
+              usageTrackedByRuntime: true, noModelExecution: true, prestartFailed: true,
+            };
+          }
+          onceStarts += 1;
+          return {
+            status: 'normal', matched: false, anomaly: false, summary: 'o03-once-ok',
+            evidence: { sessionId: watch.originTopicId, turnId: `o03-b-${action}` },
+            usageTrackedByRuntime: true,
+          };
+        },
+      });
+      return s;
+    };
+    svc = buildSvc();
+    const topic = svc.ensureHomeTopic();
+    svc.updateProfile({ proactiveEnabled: true, proactiveDailyCap: 1 });
+    const wA = svc.createWatch({
+      kind: 'periodic', title: `O03-A-${action}`, prompt: 'p', originTopicId: topic.sessionId,
+      rule: { scheduleType: 'interval', everyMinutes: 10 }, checkMode: 'full_turn', notifyPolicy: 'on_anomaly', idempotencyKey: `o03-a-${action}`,
+    }).watch;
+    const onceDue = new Date(nowMs).toISOString();
+    const wB = svc.createWatch({
+      kind: 'periodic', title: `O03-B-${action}`, prompt: 'p', originTopicId: topic.sessionId,
+      rule: { scheduleType: 'once', runAt: onceDue }, checkMode: 'full_turn', notifyPolicy: 'on_anomaly', enabled: false, idempotencyKey: `o03-b-${action}`,
+    }).watch;
+    store.run('UPDATE assistant_watches SET next_due_at=? WHERE id=?', new Date(nowMs - 1000).toISOString(), wA.id);
+    store.run('UPDATE assistant_watches SET enabled=1, next_due_at=? WHERE id=?', onceDue, wB.id);
+
+    // 真实 SQLite 触发器拦截 usage_state='waived' 写入。
+    store.run(`
+      CREATE TRIGGER fail_o03_waive BEFORE UPDATE OF usage_state ON assistant_watch_occurrences
+      WHEN NEW.usage_state = 'waived'
+      BEGIN
+        SELECT RAISE(ABORT, 'o03_waive_write_failed');
+      END;
+    `);
+    await assert.rejects(() => svc.tickWatches(), /o03_waive_write_failed/);
+    assert.equal(svc.repository.getWatch(wB.id).enabled, true, `${action}：首次故障期间 B 必须保持启用`);
+    assert.equal(onceStarts, 0);
+
+    // 故障期间分别执行改名、暂停或删除 A。
+    if (action === 'rename') {
+      svc.updateWatch(wA.id, { title: 'O03-A-renamed', expectedRevision: svc.repository.getWatch(wA.id).revision });
+    } else if (action === 'pause') {
+      svc.updateWatch(wA.id, { enabled: false, expectedRevision: svc.repository.getWatch(wA.id).revision });
+    } else {
+      svc.deleteWatch(wA.id);
+    }
+    const occAfterOp = store.get('SELECT phase, usage_state, outcome_json FROM assistant_watch_occurrences WHERE watch_id=?', wA.id);
+    assert.equal(occAfterOp.phase, 'evaluated', `${action}：豁免写入失败时严禁丢失 evaluated 阶段`);
+    assert.equal(occAfterOp.usage_state, 'pending');
+    assert.ok(occAfterOp.outcome_json?.includes('prestartFailed'), `${action}：必须保留 prestartFailed 证据`);
+
+    // 解除故障并重启：A 自动收口为 abandoned/waived 且清除轮次绑定，B 自动执行恰好一次。
+    store.run('DROP TRIGGER fail_o03_waive');
+    failWaive = false;
+    assert.equal(failWaive, false);
+    await svc.close();
+    store.close();
+    store = new Store(home);
+    svc = buildSvc();
+    await svc.tickWatches();
+    const occAfterRecover = store.get('SELECT phase, usage_state, runtime_turn_id FROM assistant_watch_occurrences WHERE watch_id=?', wA.id);
+    assert.equal(occAfterRecover.phase, 'abandoned');
+    assert.equal(occAfterRecover.usage_state, 'waived');
+    assert.equal(occAfterRecover.runtime_turn_id, null);
+    assert.equal(onceStarts, 1, `${action}：解除故障重启后 B 必须自动执行恰好一次`);
+  }
+
+  // 反例：已真实启动但用量迟到的守望删除后绝不可豁免或删行，迟到用量必须准确入账。
+  {
+    const home = makeTempDir();
+    const store = new Store(home);
+    const nowMs = Date.parse('2026-12-29T10:00:00.000Z');
+    const svc = new PersonalAssistantService({ store, now: () => new Date(nowMs) });
+    t.after(async () => {
+      await svc.close();
+      try { store.close(); } catch { /* 已关闭 */ }
+      removeTempDir(home);
+    });
+    const topic = svc.ensureHomeTopic();
+    const wReal = svc.createWatch({
+      kind: 'periodic', title: 'O03-real-started', prompt: 'p', originTopicId: topic.sessionId,
+      rule: { scheduleType: 'interval', everyMinutes: 10 }, checkMode: 'full_turn', notifyPolicy: 'on_anomaly', idempotencyKey: 'o03-real',
+    }).watch;
+    const due = new Date(nowMs).toISOString();
+    const occKey = `watch:${wReal.id}:${due}:gen0`;
+    svc.repository.claimWatchOccurrence({ occurrenceKey: occKey, watchId: wReal.id, watchRevision: wReal.revision, scheduledFor: due }, new Date(nowMs));
+    svc.repository.saveWatchOccurrenceEvaluated(occKey, {
+      observedAt: due,
+      outcome: { status: 'failed', matched: false, anomaly: false, usageTrackedByRuntime: true, noModelExecution: true },
+      runtimeSessionId: topic.sessionId,
+      runtimeTurnId: 'o03-real-turn',
+    }, new Date(nowMs));
+    svc.deleteWatch(wReal.id);
+    const kept = store.get('SELECT phase, usage_state, runtime_turn_id FROM assistant_watch_occurrences WHERE occurrence_key=?', occKey);
+    assert.ok(kept, '无 prestartFailed 标记的已启动轮次绝不可在删除时丢弃');
+    assert.equal(kept.usage_state, 'pending');
+    assert.equal(kept.runtime_turn_id, 'o03-real-turn');
+    const obs = svc.observeTaskUsage({
+      sessionId: topic.sessionId, turnId: 'o03-real-turn',
+      usage: { calls: 1, inputTokens: 10, outputTokens: 5, durationMs: 20 },
+    }, new Date(nowMs + 5000));
+    assert.equal(obs.recorded, true);
+    assert.equal(store.get('SELECT usage_state FROM assistant_watch_occurrences WHERE occurrence_key=?', occKey).usage_state, 'recorded');
+  }
+});
+
+test('O04：保存 evaluated 写入失败时暂缓同批次 once B，解除故障后不重启自动恢复并执行 B', async t => {
+  const home = makeTempDir();
+  const store = new Store(home);
+  const nowMs = Date.parse('2026-12-29T10:00:00.000Z');
+  let onceStarts = 0;
+  let failSaveOnce = true;
+  const svc = new PersonalAssistantService({
+    store,
+    now: () => new Date(nowMs),
+    fullTurnRunner: async (watch, ctx) => {
+      if (watch.title === 'O04-A-prestart') {
+        ctx.onRuntimeTurnStarted?.({ sessionId: watch.originTopicId, turnId: 'o04-a-turn' });
+        return {
+          status: 'failed', matched: false, anomaly: false,
+          error: '未找到可执行程序', summary: '启动前失败',
+          evidence: { sessionId: watch.originTopicId, turnId: 'o04-a-turn' },
+          usageTrackedByRuntime: true, noModelExecution: true, prestartFailed: true,
+        };
+      }
+      onceStarts += 1;
+      return {
+        status: 'normal', matched: false, anomaly: false, summary: 'o04-once-ok',
+        evidence: { sessionId: watch.originTopicId, turnId: 'o04-b-turn' },
+        usageTrackedByRuntime: true,
+      };
+    },
+  });
+  const origSave = svc.repository.saveWatchOccurrenceEvaluated.bind(svc.repository);
+  svc.repository.saveWatchOccurrenceEvaluated = (key, input, d) => {
+    if (failSaveOnce && key.includes(wAId)) {
+      failSaveOnce = false;
+      throw new Error('模拟 evaluated 保存故障');
+    }
+    return origSave(key, input, d);
+  };
+  t.after(async () => {
+    await svc.close();
+    try { store.close(); } catch { /* 已关闭 */ }
+    removeTempDir(home);
+  });
+
+  const topic = svc.ensureHomeTopic();
+  svc.updateProfile({ proactiveEnabled: true, proactiveDailyCap: 1 });
+  const wA = svc.createWatch({
+    kind: 'periodic', title: 'O04-A-prestart', prompt: 'p', originTopicId: topic.sessionId,
+    rule: { scheduleType: 'interval', everyMinutes: 10 }, checkMode: 'full_turn', notifyPolicy: 'on_anomaly', idempotencyKey: 'o04-a',
+  }).watch;
+  const wAId = wA.id;
+  const onceDue = new Date(nowMs).toISOString();
+  const wB = svc.createWatch({
+    kind: 'periodic', title: 'O04-B-once', prompt: 'p', originTopicId: topic.sessionId,
+    rule: { scheduleType: 'once', runAt: onceDue }, checkMode: 'full_turn', notifyPolicy: 'on_anomaly', enabled: false, idempotencyKey: 'o04-b',
+  }).watch;
+  store.run('UPDATE assistant_watches SET next_due_at=? WHERE id=?', new Date(nowMs - 1000).toISOString(), wA.id);
+  store.run('UPDATE assistant_watches SET enabled=1, next_due_at=? WHERE id=?', onceDue, wB.id);
+
+  await assert.rejects(() => svc.tickWatches(), /模拟 evaluated 保存故障/);
+  const bMid = svc.repository.getWatch(wB.id);
+  assert.equal(bMid.enabled, true, '保存 evaluated 失败时同批次 B 必须保持启用');
+  assert.equal(bMid.nextDueAt, onceDue);
+  assert.equal(onceStarts, 0);
+
+  // 不重启、不手改 B 的到期时间：再次 tickWatches 应从内存恢复 A 并豁免，同时执行 B 恰好一次。
+  await svc.tickWatches();
+  const occA = store.get('SELECT phase, usage_state FROM assistant_watch_occurrences WHERE watch_id=?', wA.id);
+  assert.equal(occA.phase, 'settled');
+  assert.equal(occA.usage_state, 'waived');
+  assert.equal(onceStarts, 1);
+  assert.equal(svc.repository.getWatch(wB.id).enabled, false);
+});
+
+test('O05：首次轮次绑定写失败后，跨午夜早到快照由 saveWatchOccurrenceEvaluated 同事务校正回领取日，不污染次日额度', async t => {
+  const home = makeTempDir();
+  let store = new Store(home);
+  let nowMs = Date.parse('2026-12-28T23:59:59.000Z');
+  let svc = new PersonalAssistantService({ store, now: () => new Date(nowMs) });
+  t.after(async () => {
+    await svc?.close();
+    try { store.close(); } catch { /* 已关闭 */ }
+    removeTempDir(home);
+  });
+
+  const topic = svc.ensureHomeTopic();
+  svc.updateProfile({ timezone: 'UTC', proactiveEnabled: true, proactiveDailyCap: 1 });
+  const wA = svc.createWatch({
+    kind: 'periodic', title: 'O05-midnight-A', prompt: 'p', originTopicId: topic.sessionId,
+    rule: { scheduleType: 'interval', everyMinutes: 10 }, checkMode: 'full_turn', notifyPolicy: 'on_anomaly', idempotencyKey: 'o05-a',
+  }).watch;
+  const due = new Date(nowMs).toISOString();
+  const occKey = `watch:${wA.id}:${due}:gen0`;
+  svc.repository.claimWatchOccurrence({ occurrenceKey: occKey, watchId: wA.id, watchRevision: wA.revision, scheduledFor: due }, new Date(nowMs));
+
+  // 模拟首次 bindWatchOccurrenceRuntimeTurn 写入失败，且跨午夜后（29 日 00:00:01）用量快照先到并记入 29 日。
+  nowMs = Date.parse('2026-12-29T00:00:01.000Z');
+  svc.repository.recordUsageTurn({
+    sessionId: topic.sessionId,
+    turnId: 'o05-turn-a',
+    kind: 'watch',
+    revision: 4,
+    usage: { calls: 1, inputTokens: 123, outputTokens: 45, durationMs: 200 },
+  }, new Date(nowMs));
+  assert.equal(
+    store.get('SELECT usage_day FROM assistant_usage_turns WHERE session_id=? AND turn_id=?', topic.sessionId, 'o05-turn-a').usage_day,
+    '2026-12-29',
+  );
+
+  // 保存结果时补写 runtime_session_id / runtime_turn_id -> 同事务内自动校正至领取日 2026-12-28 并保留修订 4。
+  svc.repository.saveWatchOccurrenceEvaluated(occKey, {
+    observedAt: new Date(nowMs).toISOString(),
+    outcome: { status: 'normal', matched: false, anomaly: false, summary: 'ok', usageTrackedByRuntime: true },
+    runtimeSessionId: topic.sessionId,
+    runtimeTurnId: 'o05-turn-a',
+  }, new Date(nowMs));
+
+  const usageRow = store.get(
+    'SELECT usage_day, usage_timezone, revision, usage_json FROM assistant_usage_turns WHERE session_id=? AND turn_id=?',
+    topic.sessionId, 'o05-turn-a',
+  );
+  assert.equal(usageRow.usage_day, '2026-12-28', '必须校正回领取日 2026-12-28');
+  assert.equal(usageRow.usage_timezone, 'UTC');
+  assert.equal(usageRow.revision, 4, '校正统计日必须保留最新修订');
+  assert.equal(JSON.parse(usageRow.usage_json).inputTokens, 123);
+  assert.equal(
+    store.get('SELECT usage_state FROM assistant_watch_occurrences WHERE occurrence_key=?', occKey).usage_state,
+    'recorded',
+  );
+
+  // 重启并改时区后核验：28 日占用 1 次，29 日仍可正常执行 B。
+  await svc.close();
+  store.close();
+  store = new Store(home);
+  svc = new PersonalAssistantService({ store, now: () => new Date(nowMs) });
+  svc.updateProfile({ timezone: 'Asia/Shanghai' });
+  assert.equal(svc.repository.getDailyUsageSummary(new Date('2026-12-28T12:00:00.000Z')).proactiveRuns, 1);
+  assert.equal(svc.canRunProactive('watch', new Date('2026-12-29T00:00:02.000Z')).allowed, true);
+});
+
+test('O06：旧版 9b87fe2 缺少键来源标记的 24 位显式键直接确认与先重放再确认均成功，M01 缺快照矛盾卡仍阻断', async t => {
+  const { AssistantToolController } = await import('../src/runtime/assistant-tools.ts');
+
+  const home = makeTempDir();
+  let store = new Store(home);
+  const wsA = store.createWorkspace({ name: 'O06RepoA', kind: 'coding', rootPath: makeTempDir() });
+  let svc = new PersonalAssistantService({ store });
+  let tools = new AssistantToolController(() => svc);
+  const topic = svc.ensureHomeTopic();
+
+  const reopen = async () => {
+    await svc.close();
+    store.close();
+    store = new Store(home);
+    svc = new PersonalAssistantService({ store });
+    tools = new AssistantToolController(() => svc);
+  };
+  t.after(async () => {
+    await svc?.close();
+    try { store.close(); } catch { /* 已关闭 */ }
+    removeTempDir(home);
+    removeTempDir(wsA.rootPath);
+  });
+
+  const stripKeySource = (draftId) => {
+    const row = store.get('SELECT payload_json FROM assistant_action_drafts WHERE id=?', draftId);
+    const parsed = JSON.parse(row.payload_json);
+    delete parsed._idempotencyKeySource;
+    store.run('UPDATE assistant_action_drafts SET payload_json=? WHERE id=?', JSON.stringify(parsed), draftId);
+  };
+
+  for (const mode of ['direct_confirm', 'replay_then_confirm']) {
+    const key = mode === 'direct_confirm'
+      ? 'proj:build:req:0123456789abcdef01234567'
+      : 'proj:build:req:abcdef0123456789abcdef01';
+    const title = `O06 旧版显式键-${mode}`;
+    svc.updateProfile({ authorizedWorkspaceIds: [], permissionCap: 'standard' });
+    const created = tools.requestProjectTask(
+      { sessionId: topic.sessionId, turnId: `o06-${mode}` },
+      { workspaceId: wsA.id, title, idempotencyKey: key },
+    );
+    assert.equal(created.status, 'awaiting_confirmation');
+    // 模拟 9b87fe2：保留完整 _origin* 与 v2 指纹，仅移除 _idempotencyKeySource。
+    stripKeySource(created.draft.id);
+
+    svc.updateProfile({ authorizedWorkspaceIds: [wsA.id], permissionCap: 'standard' });
+    await reopen();
+
+    if (mode === 'replay_then_confirm') {
+      const replayed = tools.requestProjectTask(
+        { sessionId: topic.sessionId, turnId: `o06-${mode}` },
+        { workspaceId: wsA.id, title, idempotencyKey: key },
+      );
+      assert.equal(replayed.duplicate, true);
+      assert.equal(replayed.status, 'awaiting_confirmation');
+      await reopen();
+    }
+    const confirmed = svc.confirmDraft(created.draft.id, { expectedRevision: created.draft.revision, workspaceId: wsA.id });
+    assert.ok(confirmed.taskId, `${mode}：旧版显式键应正常确认创建任务`);
+  }
+
+  // 反例：缺少 _originDescription/_originRawDescription 的伪造矛盾旧卡仍必须报 40901。
+  const badCard = svc.createDraft({
+    topicId: topic.sessionId, workspaceId: null, draftKind: 'project_task',
+    title: 'O06 缺快照矛盾卡', summary: '目标项目未获授权，请先核对授权范围',
+    payload: { description: 'O06 缺快照矛盾卡' }, idempotencyKey: 'proj:bad:req:11223344556677889900aabb',
+  }).draft;
+  store.run(
+    'UPDATE assistant_action_drafts SET payload_json=? WHERE id=?',
+    JSON.stringify({ description: 'O06 缺快照矛盾卡', _originWorkspaceId: wsA.id }),
+    badCard.id,
+  );
+  assert.throws(
+    () => svc.confirmDraft(badCard.id, { expectedRevision: badCard.revision, workspaceId: wsA.id }),
+    err => err?.code === 40901,
+    '缺少完整快照字段的矛盾旧卡必须继续阻断',
+  );
+});

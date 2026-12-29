@@ -27,7 +27,7 @@ import { nextScheduleDue } from '../shared/project-control.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 import { detectGitRepo, git } from '../storage/git-checkpoints.ts';
-import { PersonalAssistantRepository } from '../storage/personal-assistant-repository.ts';
+import { isProvenPrestartNoModelOutcome, PersonalAssistantRepository } from '../storage/personal-assistant-repository.ts';
 
 /** 后台文件探针最大有界读取字节数（256KB）。 */
 const MAX_FILE_PROBE_BYTES = 256 * 1024;
@@ -1266,7 +1266,23 @@ export class PersonalAssistantService {
           turnId: persistedRec?.runtimeTurnId ?? cachedRec?.runtimeTurnId ?? evidenceTurnId,
         };
       };
-      /** K05/K08/P1-2：收口所有已删除、已改版、已暂停或已跨槽位的待恢复守望记录（按独立 usage_state 收口，兼容旧 usage_recorded）。 */
+      let budgetStateUncertain = false;
+      let deferredDueToUncertainBudget = false;
+      let waivedInBatch = false;
+      const hasInMemoryPendingWaivable = (day: string, fallbackTz: string): boolean => {
+        for (const entry of this.inMemoryEvaluatedOccurrences.values()) {
+          const out = entry.outcome as unknown as Record<string, unknown>;
+          const rtTurnId = entry.runtimeTurnId
+            ?? (typeof entry.outcome.evidence?.turnId === 'string' && entry.outcome.evidence.turnId
+              ? entry.outcome.evidence.turnId : null);
+          if (!isProvenPrestartNoModelOutcome(out, rtTurnId)) continue;
+          const tz = entry.usage._usageTimezone || fallbackTz;
+          const entryDay = entry.usage._usageDay || localDay(new Date(entry.observedAt), tz);
+          if (entryDay === day) return true;
+        }
+        return false;
+      };
+      /** K05/K08/P1-2/O03：收口所有已删除、已改版、已暂停或已跨槽位的待恢复守望记录（按独立 usage_state 收口，兼容旧 usage_recorded）。 */
       const reconcileStaleWatchOccurrences = () => {
         const pendingList = this.repository.listPendingWatchOccurrences();
         for (const occ of pendingList) {
@@ -1306,6 +1322,33 @@ export class PersonalAssistantService {
             }
             continue;
           }
+          // O03：先核实是否正面确证启动前未执行模型，再回退到保留未知轮次预占；豁免写失败时保留证据等待恢复。
+          if (
+            occ.phase === 'evaluated'
+            && isProvenPrestartNoModelOutcome(occ.outcome as unknown as Record<string, unknown>, occ.runtimeTurnId)
+          ) {
+            try {
+              this.repository.abandonWatchOccurrence(
+                occ.occurrenceKey,
+                staleReason,
+                this.now(),
+                'waived',
+                Boolean(occ.runtimeTurnId),
+              );
+              waivedInBatch = true;
+            } catch (error) {
+              budgetStateUncertain = true;
+              firstStorageError ??= error;
+              try {
+                this.repository.recordWatchOccurrenceError(
+                  occ.occurrenceKey,
+                  error instanceof Error ? error.message : String(error),
+                  this.now(),
+                );
+              } catch { /* 忽略次生错误 */ }
+            }
+            continue;
+          }
           if (occ.runtimeTurnId) {
             try {
               this.repository.abandonWatchOccurrence(occ.occurrenceKey, staleReason, this.now());
@@ -1315,15 +1358,6 @@ export class PersonalAssistantService {
             continue;
           }
           const extracted = this.repository.extractOccurrenceUsage(occ, this.getProfile().timezone);
-          // 仅正面确证启动前未执行模型才允许豁免预占。
-          if (occ.phase === 'evaluated' && occ.outcome?.noModelExecution === true) {
-            try {
-              this.repository.abandonWatchOccurrence(occ.occurrenceKey, staleReason, this.now(), 'waived');
-            } catch (error) {
-              firstStorageError ??= error;
-            }
-            continue;
-          }
           try {
             const sessionId = this.repository.resolveValidUsageSessionId(occ.originTopicId);
             this.repository.recordUsageTurn({
@@ -1402,9 +1436,6 @@ export class PersonalAssistantService {
         });
         return true;
       };
-      let budgetStateUncertain = false;
-      let deferredDueToUncertainBudget = false;
-      let waivedInBatch = false;
       const settleEvaluatedOutcome = (
         watch: AssistantWatch,
         occurrenceKey: string,
@@ -1534,7 +1565,7 @@ export class PersonalAssistantService {
             try {
               this.repository.markWatchOccurrenceUsageRecorded(occurrenceKey, this.now());
             } catch { /* 已有真实 assistant_usage_turns，容忍次生状态写错 */ }
-          } else if (outcome.noModelExecution === true && (!effectiveTurnId || outcome.prestartFailed === true)) {
+          } else if (isProvenPrestartNoModelOutcome(outcome as unknown as Record<string, unknown>, effectiveTurnId)) {
             // M05/N02：仅正面确证启动前未执行模型且无真实用量记录时豁免；豁免写入失败严禁吞错清空 outcome_json。
             waiveOnSettle = true;
             clearRuntimeTurnOnSettle = Boolean(outcome.prestartFailed);
@@ -1680,6 +1711,7 @@ export class PersonalAssistantService {
                       runtimeTurnId: rt.turnId,
                     }, this.now());
                   } catch (error) {
+                    budgetStateUncertain = true;
                     firstStorageError ??= error;
                     skipped += 1;
                     continue;
@@ -1750,6 +1782,7 @@ export class PersonalAssistantService {
                   runtimeTurnId: rt.turnId,
                 }, this.now());
               } catch (error) {
+                budgetStateUncertain = true;
                 firstStorageError ??= error;
                 skipped += 1;
                 continue;
@@ -1839,10 +1872,14 @@ export class PersonalAssistantService {
             // 4. 预算与频率门禁检查。
             const gate = this.canRunProactive('watch', now);
             if (!gate.allowed) {
-              // N04：当日存在豁免写失败或待恢复豁免记录时，预算暂不可核实；暂缓执行而不写入终态 budget_blocked（保护 once 计划）。
+              // N04/O04：当日存在豁免或评估落盘失败、内存待恢复豁免记录或落库待豁免记录时，预算暂不可核实；暂缓而不写入终态 budget_blocked（保护 once 计划）。
               const todayTz = this.getProfile().timezone;
               const todayDay = localDay(now, todayTz);
-              if (budgetStateUncertain || this.repository.hasPendingWaivableWatchOccurrence(todayDay, todayTz)) {
+              if (
+                budgetStateUncertain
+                || hasInMemoryPendingWaivable(todayDay, todayTz)
+                || this.repository.hasPendingWaivableWatchOccurrence(todayDay, todayTz)
+              ) {
                 deferredDueToUncertainBudget = true;
                 skipped += 1;
                 continue;
@@ -1952,6 +1989,7 @@ export class PersonalAssistantService {
                 runtimeTurnId,
               }, this.now());
             } catch (error) {
+              budgetStateUncertain = true;
               firstStorageError ??= error;
               skipped += 1;
               continue;

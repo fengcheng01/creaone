@@ -834,8 +834,9 @@ export class ProjectControlService {
   ): Promise<{ ok: boolean; error?: string }> {
     if (!worktreePath) return { ok: true };
     try {
-      // 在删除目录前先通过双向指针读取真实所属原仓库的 common dir。
-      const preCommon = resolveWorktreeCommonDir(worktreePath);
+      // O02：区分「目录仍在」与「目录已消失」，任何删除动作前先严格核实目录真实所属仓库与原仓库登记。
+      const pathExists = existsSync(worktreePath);
+      const preCommon = pathExists ? resolveWorktreeCommonDir(worktreePath) : null;
       let workspaceExists = false;
       let rootPath: string | null = null;
       try {
@@ -847,53 +848,48 @@ export class ProjectControlService {
         rootPath = null;
       }
       const repo = rootPath ? detectGitRepo(rootPath) : null;
+      const repoCommon = repo ? await resolveGitCommonDir(repo) : null;
       const expectedRepoId = expectedMeta?.worktreeRepoId ?? null;
 
-      // N06：目录已消失时必须先核验当前仓库身份与建树时记录的原仓库完全一致（克隆/原路径替换绝不携带原标记）。
-      if (!preCommon && repo && expectedRepoId) {
-        const repoCommon = await resolveGitCommonDir(repo);
-        if (!repoCommon || readRepoIdentity(repoCommon) !== expectedRepoId) {
-          const error = '当前仓库与建树时的原仓库身份不一致，保留路径待原仓库恢复';
-          console.error('[ProjectControl] 清理临时工作树失败', { workspaceId, worktreePath, expectedRepoId, error });
-          return { ok: false, error };
-        }
-      }
-
-      // M07：空分支名显式传 null，严禁再填 'creaone/wt/0' 占位符。
-      const safeBranch = worktreeBranch && worktreeBranch.trim() ? worktreeBranch.trim() : null;
-      await this.worktrees.removeWorktree(repo, worktreePath, safeBranch, { expectedRepoId });
-      if (existsSync(worktreePath)) {
-        const error = '临时工作树目录仍然存在';
-        console.error('[ProjectControl] 清理临时工作树失败', { workspaceId, worktreePath, error });
-        return { ok: false, error };
-      }
-
-      // M06/N06：确认可核验的原仓库目标。
       let verifyCwd: string | null = null;
       let gitDirArgs: string[] = [];
       let isGitDir = false;
-      if (preCommon && existsSync(preCommon)) {
+      if (pathExists) {
+        if (!preCommon || !existsSync(preCommon)) {
+          const error = '临时工作树目录指针失效或已被普通目录替换，已保留目录与恢复记录';
+          console.error('[ProjectControl] 清理临时工作树失败', { workspaceId, worktreePath, expectedRepoId, error });
+          return { ok: false, error };
+        }
+        if (expectedRepoId) {
+          if (readRepoIdentity(preCommon) !== expectedRepoId) {
+            const error = '临时工作树目录所属仓库与建树时的原仓库身份不一致，已保留目录与恢复记录';
+            console.error('[ProjectControl] 清理临时工作树失败', { workspaceId, worktreePath, expectedRepoId, error });
+            return { ok: false, error };
+          }
+        } else if (!repoCommon || normalizeComparableWorktreePath(preCommon) !== normalizeComparableWorktreePath(repoCommon)) {
+          const error = '临时工作树目录所属仓库与当前仓库不一致，已保留目录与恢复记录';
+          console.error('[ProjectControl] 清理临时工作树失败', { workspaceId, worktreePath, error });
+          return { ok: false, error };
+        }
         verifyCwd = preCommon;
         gitDirArgs = ['--git-dir', preCommon];
         isGitDir = true;
       } else if (repo) {
         if (expectedRepoId) {
-          const repoCommon = await resolveGitCommonDir(repo);
           if (!repoCommon || readRepoIdentity(repoCommon) !== expectedRepoId) {
             const error = '当前仓库与建树时的原仓库身份不一致，保留路径待原仓库恢复';
             console.error('[ProjectControl] 清理临时工作树失败', { workspaceId, worktreePath, expectedRepoId, error });
             return { ok: false, error };
           }
         } else {
-          const expectedCommit = expectedMeta?.targetSha || expectedMeta?.baseSha || null;
-          if (expectedCommit) {
-            try {
-              await git(repo, ['cat-file', '-e', `${expectedCommit}^{commit}`]);
-            } catch {
-              const error = '工作区已指向其他仓库，无法核验原仓库工作树登记';
-              console.error('[ProjectControl] 清理临时工作树失败', { workspaceId, worktreePath, error });
-              return { ok: false, error };
-            }
+          // O07：无 worktreeRepoId 的旧记录，禁止凭 commit 存在误信克隆；仅当前仓库正面命中该路径精确登记时才允许继续。
+          const probeReg = await this.inspectWorktreeRegistration(repo, [], worktreePath);
+          if (probeReg !== 'still_registered') {
+            const error = probeReg === 'unverifiable'
+              ? '读取 Git 工作树列表失败且缺少原仓库身份标记，保留路径待核验'
+              : '旧版运行缺少原仓库身份标记且当前仓库未登记该工作树，保留路径待原仓库恢复';
+            console.error('[ProjectControl] 清理临时工作树失败', { workspaceId, worktreePath, error });
+            return { ok: false, error };
           }
         }
         verifyCwd = repo;
@@ -904,6 +900,18 @@ export class ProjectControlService {
       } else {
         // 工作区记录已彻底删除且目录已不存在。
         return { ok: true };
+      }
+
+      // M07/O02：空分支名显式传 null，并启用 strictDirectoryOwnership 双重保护目录归属。
+      const safeBranch = worktreeBranch && worktreeBranch.trim() ? worktreeBranch.trim() : null;
+      await this.worktrees.removeWorktree(repo, worktreePath, safeBranch, {
+        expectedRepoId,
+        strictDirectoryOwnership: true,
+      });
+      if (existsSync(worktreePath)) {
+        const error = '临时工作树目录仍然存在';
+        console.error('[ProjectControl] 清理临时工作树失败', { workspaceId, worktreePath, error });
+        return { ok: false, error };
       }
 
       let regState = await this.inspectWorktreeRegistration(verifyCwd, gitDirArgs, worktreePath);

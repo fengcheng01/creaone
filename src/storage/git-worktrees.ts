@@ -483,7 +483,7 @@ export class GitWorktrees {
     repoRoot: string | null,
     worktreePath: string,
     branch?: string | null,
-    options?: { expectedRepoId?: string | null },
+    options?: { expectedRepoId?: string | null; strictDirectoryOwnership?: boolean },
   ) {
     const path = this.pathInPool(worktreePath);
     const expectedBranch = 'creaone/wt/' + basename(path).slice(0, 8);
@@ -493,9 +493,19 @@ export class GitWorktrees {
     const pathExists = existsSync(path);
     // 已登记的工作树可能还在，但工作区路径已指向另一个仓库。
     const common = pathExists ? worktreeCommonDir(path) : null;
-    let commonDir: string | null = common;
-    if (!commonDir && repo) {
-      commonDir = await resolveGitCommonDir(repo);
+    const repoCommon = repo ? await resolveGitCommonDir(repo) : null;
+    let commonDir: string | null = common ?? repoCommon;
+    // O02：目录存在时必须在任何删除动作前严格核实目录真实所属仓库，严禁误删克隆/普通目录。
+    if (pathExists) {
+      if (options?.expectedRepoId) {
+        if (!common || readRepoIdentity(common) !== options.expectedRepoId) {
+          throw new ApiError(40901, '临时工作树目录所属仓库与建树时的原仓库身份不一致，已保留目录');
+        }
+      } else if (options?.strictDirectoryOwnership) {
+        if (!common || !repoCommon || normalizeComparableWorktreePath(common) !== normalizeComparableWorktreePath(repoCommon)) {
+          throw new ApiError(40901, '临时工作树目录所属仓库与当前仓库不一致，已保留目录');
+        }
+      }
     }
     // N03/N06：目录已消失且提供了 expectedRepoId 时，必须先确认当前仓库就是建树时的原仓库；
     // 身份不匹配（如相同提交历史的克隆或被替换仓库）绝不触碰该仓库的任何分支、ref 或登记。
@@ -550,8 +560,11 @@ export class GitWorktrees {
       if (commonDir && existsSync(commonDir)) {
         await pruneSingleWorktreeAdminEntry(commonDir, path);
       }
+      let branchDeleteBlocked = false;
+      let branchDeleteError: string | null = null;
       if (expectedBranchOldOid && normalizedBranch) {
-        // M07/N03：确认没有其他工作树仍检出该分支后，使用 update-ref -d <ref> <oldOid> 原子 CAS 删除。
+        // M07/N03/O08：确认没有其他工作树仍检出该分支后，使用 update-ref -d <ref> <oldOid> 原子 CAS 删除；
+        // 若发生引用锁冲突导致删除失败且分支仍指向原提交，保留 baseRef 供解锁后重试。
         let branchCheckedOutElsewhere = false;
         try {
           const wtList = (await git(cwd, [...gitDir, 'worktree', 'list', '--porcelain'])).toString('utf8');
@@ -566,12 +579,30 @@ export class GitWorktrees {
           branchCheckedOutElsewhere = true;
         }
         if (!branchCheckedOutElsewhere) {
-          await git(cwd, [...gitDir, 'update-ref', '-d', `refs/heads/${normalizedBranch}`, expectedBranchOldOid], { allowFailure: true });
+          try {
+            await git(cwd, [...gitDir, 'update-ref', '-d', `refs/heads/${normalizedBranch}`, expectedBranchOldOid]);
+          } catch (err) {
+            const afterOid = text(await git(cwd, [...gitDir, 'rev-parse', '--verify', `refs/heads/${normalizedBranch}`], { allowFailure: true }));
+            if (afterOid && afterOid === expectedBranchOldOid) {
+              branchDeleteBlocked = true;
+              branchDeleteError = err instanceof Error ? err.message : String(err);
+            }
+          }
+        } else {
+          // 分支仍被其他工作树检出：保持原有非抛错语义，同时保留 baseRef 避免丢失归属锚点。
+          branchDeleteBlocked = true;
         }
       }
       await git(cwd, [...gitDir, 'update-ref', '-d', this.readyRef(path)], { allowFailure: true });
       await git(cwd, [...gitDir, 'update-ref', '-d', this.candidateRef(path)], { allowFailure: true });
-      await git(cwd, [...gitDir, 'update-ref', '-d', this.baseRef(path)], { allowFailure: true });
+      if (!branchDeleteBlocked) {
+        await git(cwd, [...gitDir, 'update-ref', '-d', this.baseRef(path)], { allowFailure: true });
+      }
+      try { rmdirSync(dirname(path)); } catch { /* 同会话可能还有其他工作树。 */ }
+      if (branchDeleteBlocked && branchDeleteError) {
+        throw new ApiError(40901, `任务分支 ${normalizedBranch} 因引用锁冲突暂无法删除，已保留基线锚点待重试：${branchDeleteError}`);
+      }
+      return;
     }
     try { rmdirSync(dirname(path)); } catch { /* 同会话可能还有其他工作树。 */ }
   }
