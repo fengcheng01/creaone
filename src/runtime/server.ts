@@ -1028,6 +1028,7 @@ export async function startRuntime({
           error: '守望关联项目授权已被撤销，拒绝执行完整轮次检查',
           summary: '项目授权已撤销',
           usageTrackedByRuntime: true,
+          noModelExecution: true,
         };
       }
       const workspaceId = watch.workspaceId ?? PERSONAL_WORKSPACE_ID;
@@ -1040,6 +1041,7 @@ export async function startRuntime({
           error: `所选检查引擎不存在：${harnessId}`,
           summary: '检查引擎不可用',
           usageTrackedByRuntime: true,
+          noModelExecution: true,
         };
       }
       const checkSession = await writer.run<{ id: string }>({

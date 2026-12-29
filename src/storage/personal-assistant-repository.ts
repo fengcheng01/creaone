@@ -1637,11 +1637,10 @@ export class PersonalAssistantRepository {
         ...(usageDayOverride ? { usageDayOverride } : {}),
       }, nowDate);
       if (occ) {
+        // P1-2：用量事件只更新 usage_state，严禁推进业务 phase（避免结果未落盘重启后卡死在旧时点）。
         this.store.run(
           `UPDATE assistant_watch_occurrences
-           SET usage_state='recorded',
-               phase=CASE WHEN phase IN ('settled','abandoned') THEN phase ELSE 'usage_recorded' END,
-               updated_at=?
+           SET usage_state='recorded', updated_at=?
            WHERE occurrence_key=?`,
           nowDate.toISOString(), occ.occurrenceKey,
         );
@@ -1908,7 +1907,7 @@ export class PersonalAssistantRepository {
       ? input.usage._usageDay : null;
     this.store.run(
       `UPDATE assistant_watch_occurrences
-       SET phase=CASE WHEN phase IN ('usage_recorded','settled','abandoned') THEN phase ELSE 'evaluated' END,
+       SET phase=CASE WHEN phase IN ('settled','abandoned') THEN phase ELSE 'evaluated' END,
            observed_at=?, outcome_json=?, usage_json=?,
            usage_day=coalesce(?, usage_day),
            usage_timezone=coalesce(?, usage_timezone),
@@ -1928,13 +1927,11 @@ export class PersonalAssistantRepository {
     );
   }
 
-  /** 标记该计划时点的用量已持久化落库（usage_state='recorded'，保留已终结的 settled/abandoned 业务态）。 */
+  /** 标记该计划时点的用量已持久化落库（仅更新 usage_state='recorded'，不改变业务 phase）。 */
   markWatchOccurrenceUsageRecorded(occurrenceKey: string, nowDate = new Date()): void {
     this.store.run(
       `UPDATE assistant_watch_occurrences
-       SET usage_state='recorded',
-           phase=CASE WHEN phase IN ('settled','abandoned') THEN phase ELSE 'usage_recorded' END,
-           last_error=NULL, updated_at=?
+       SET usage_state='recorded', last_error=NULL, updated_at=?
        WHERE occurrence_key=?`,
       nowDate.toISOString(),
       occurrenceKey,
@@ -2217,16 +2214,10 @@ export class PersonalAssistantRepository {
         nextDueAt,
         now, id, existing.revision,
       );
-      // K08/P1-1/P1-2：守望配置已更新，旧版本已记账记录立即放弃并清空载荷；
-      // 已评估但未记账的记录区分运行时延迟轮次（保留 pending 等真实 task_usage）与普通探针（补账后放弃）。
-      this.store.run(
-        `UPDATE assistant_watch_occurrences
-         SET phase='abandoned', outcome_json=NULL, usage_json=NULL, last_error='watch_updated', updated_at=?
-         WHERE watch_id=? AND watch_revision < ? AND phase='usage_recorded'`,
-        now, id, nextRevision,
-      );
+      // K08/P1-1/P1-2：守望配置已更新，按独立 usage_state 与真实轮次绑定分类收口旧版本记录（兼容历史 usage_recorded）。
       const staleEvaluated = this.store.all<{
         occurrenceKey: string;
+        usageState: 'pending' | 'recorded' | 'waived';
         observedAt: string | null;
         createdAt: string;
         outcomeJson: string | null;
@@ -2234,23 +2225,29 @@ export class PersonalAssistantRepository {
         runtimeSessionId: string | null;
         runtimeTurnId: string | null;
       }>(
-        `SELECT occurrence_key AS occurrenceKey, observed_at AS observedAt, created_at AS createdAt,
+        `SELECT occurrence_key AS occurrenceKey, usage_state AS usageState,
+                observed_at AS observedAt, created_at AS createdAt,
                 outcome_json AS outcomeJson, usage_json AS usageJson,
                 runtime_session_id AS runtimeSessionId, runtime_turn_id AS runtimeTurnId
          FROM assistant_watch_occurrences
-         WHERE watch_id=? AND watch_revision < ? AND phase='evaluated'`,
+         WHERE watch_id=? AND watch_revision < ? AND phase IN ('evaluated','usage_recorded')`,
         id, nextRevision,
       );
       const profileTz = this.getProfile().timezone;
       const usageSessionId = this.resolveValidUsageSessionId(existing.originTopicId);
       for (const row of staleEvaluated) {
-        const parsedOutcome = row.outcomeJson ? safeJson<Record<string, unknown> | null>(row.outcomeJson, null) : null;
-        const parsedUsage = row.usageJson ? safeJson<Record<string, unknown> | null>(row.usageJson, null) : null;
-        const alreadyRecorded = this.hasRecordedWatchUsage(row.occurrenceKey, row.runtimeSessionId, row.runtimeTurnId);
+        if (row.usageState === 'waived') {
+          this.abandonWatchOccurrence(row.occurrenceKey, 'watch_updated', nowDate, 'waived');
+          continue;
+        }
+        const alreadyRecorded = row.usageState === 'recorded'
+          || this.hasRecordedWatchUsage(row.occurrenceKey, row.runtimeSessionId, row.runtimeTurnId);
         if (alreadyRecorded) {
           this.abandonWatchOccurrence(row.occurrenceKey, 'watch_updated', nowDate, 'recorded');
           continue;
         }
+        const parsedOutcome = row.outcomeJson ? safeJson<Record<string, unknown> | null>(row.outcomeJson, null) : null;
+        const parsedUsage = row.usageJson ? safeJson<Record<string, unknown> | null>(row.usageJson, null) : null;
         const extracted = this.extractOccurrenceUsage(
           { observedAt: row.observedAt, createdAt: row.createdAt, usage: parsedUsage, outcome: parsedOutcome },
           profileTz,
@@ -2260,7 +2257,8 @@ export class PersonalAssistantRepository {
           this.abandonWatchOccurrence(row.occurrenceKey, 'watch_updated', nowDate);
           continue;
         }
-        if (extracted.usageTrackedByRuntime && extracted.usage.calls === 0) {
+        // 仅正面确证启动前未执行模型才允许豁免预占。
+        if (parsedOutcome?.noModelExecution === true) {
           this.abandonWatchOccurrence(row.occurrenceKey, 'watch_updated', nowDate, 'waived');
           continue;
         }
@@ -2329,7 +2327,8 @@ export class PersonalAssistantRepository {
           }
           continue;
         }
-        if (extracted.usageTrackedByRuntime && row.phase === 'evaluated' && extracted.usage.calls === 0) {
+        // 仅正面确证启动前未执行模型才允许豁免并直接删除。
+        if (row.phase === 'evaluated' && parsedOutcome?.noModelExecution === true) {
           this.store.run('DELETE FROM assistant_watch_occurrences WHERE occurrence_key=?', row.occurrenceKey);
           continue;
         }
@@ -3812,6 +3811,8 @@ export class PersonalAssistantRepository {
         else costKnown = false;
       } else {
         calls += 1;
+        // 待到账预占尚无真实成本明细，标记成本统计未完成（不得误显 $0）。
+        costKnown = false;
       }
     }
 

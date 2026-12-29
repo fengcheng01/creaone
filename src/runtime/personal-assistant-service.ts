@@ -60,6 +60,8 @@ export interface WatchProbeOutcome {
   newCondition?: Record<string, unknown>;
   /** 若该轮次用量已由运行时 TaskUsageTracker 真实上报，避免调度器重复记账。 */
   usageTrackedByRuntime?: boolean;
+  /** 仅在启动真实模型/轮次之前即被拦截失败时为 true，允许安全豁免 pending 预占。 */
+  noModelExecution?: boolean;
   usage?: {
     inputTokens?: number;
     outputTokens?: number;
@@ -307,6 +309,8 @@ type CachedWatchEvaluation = {
   scheduledFor: string;
   observedAt: string;
   outcome: WatchProbeOutcome;
+  runtimeSessionId?: string | null;
+  runtimeTurnId?: string | null;
   usage: {
     calls: number;
     inputTokens: number;
@@ -1246,7 +1250,21 @@ export class PersonalAssistantService {
         const oldest = this.inMemoryEvaluatedOccurrences.keys().next().value;
         if (oldest !== undefined) this.inMemoryEvaluatedOccurrences.delete(oldest);
       };
-      /** K05/K08：收口所有已删除、已改版、已暂停或已跨槽位的待恢复守望记录（补账后标记 abandoned 并清空载荷，绝不发过时通知）。 */
+      const extractRuntimeTurn = (
+        outcome: WatchProbeOutcome,
+        persistedRec?: { runtimeSessionId: string | null; runtimeTurnId: string | null } | null,
+        cachedRec?: CachedWatchEvaluation | null,
+      ): { sessionId: string | null; turnId: string | null } => {
+        const evidenceSessionId = typeof outcome.evidence?.sessionId === 'string' && outcome.evidence.sessionId
+          ? outcome.evidence.sessionId : null;
+        const evidenceTurnId = typeof outcome.evidence?.turnId === 'string' && outcome.evidence.turnId
+          ? outcome.evidence.turnId : null;
+        return {
+          sessionId: persistedRec?.runtimeSessionId ?? cachedRec?.runtimeSessionId ?? evidenceSessionId,
+          turnId: persistedRec?.runtimeTurnId ?? cachedRec?.runtimeTurnId ?? evidenceTurnId,
+        };
+      };
+      /** K05/K08/P1-2：收口所有已删除、已改版、已暂停或已跨槽位的待恢复守望记录（按独立 usage_state 收口，兼容旧 usage_recorded）。 */
       const reconcileStaleWatchOccurrences = () => {
         const pendingList = this.repository.listPendingWatchOccurrences();
         for (const occ of pendingList) {
@@ -1268,26 +1286,16 @@ export class PersonalAssistantService {
               : !occ.currentEnabled
                 ? 'watch_paused'
                 : 'watch_slot_superseded';
-          if (occ.phase === 'usage_recorded') {
+          if (occ.usageState === 'waived') {
             try {
-              const recorded = this.repository.hasRecordedWatchUsage(
-                occ.occurrenceKey, occ.runtimeSessionId, occ.runtimeTurnId,
-              );
-              this.repository.abandonWatchOccurrence(
-                occ.occurrenceKey,
-                staleReason,
-                this.now(),
-                recorded ? 'recorded' : undefined,
-              );
+              this.repository.abandonWatchOccurrence(occ.occurrenceKey, staleReason, this.now(), 'waived');
             } catch (error) {
               firstStorageError ??= error;
             }
             continue;
           }
-          // claimed / evaluated：先核对或补齐已发生的消耗；若绑定了真实运行时轮次且尚未到账，仅清业务载荷并保留 pending 等待原子抵扣。
-          const alreadyRecorded = this.repository.hasRecordedWatchUsage(
-            occ.occurrenceKey, occ.runtimeSessionId, occ.runtimeTurnId,
-          );
+          const alreadyRecorded = occ.usageState === 'recorded'
+            || this.repository.hasRecordedWatchUsage(occ.occurrenceKey, occ.runtimeSessionId, occ.runtimeTurnId);
           if (alreadyRecorded) {
             try {
               this.repository.abandonWatchOccurrence(occ.occurrenceKey, staleReason, this.now(), 'recorded');
@@ -1305,7 +1313,8 @@ export class PersonalAssistantService {
             continue;
           }
           const extracted = this.repository.extractOccurrenceUsage(occ, this.getProfile().timezone);
-          if (extracted.usageTrackedByRuntime && occ.phase === 'evaluated' && extracted.usage.calls === 0) {
+          // 仅正面确证启动前未执行模型才允许豁免预占。
+          if (occ.phase === 'evaluated' && occ.outcome?.noModelExecution === true) {
             try {
               this.repository.abandonWatchOccurrence(occ.occurrenceKey, staleReason, this.now(), 'waived');
             } catch (error) {
@@ -1497,14 +1506,23 @@ export class PersonalAssistantService {
         runtimeTurnId?: string | null,
       ) => {
         if (outcome.usageTrackedByRuntime && !usageAlreadyRecorded) {
+          let effectiveSessionId = runtimeSessionId ?? (typeof outcome.evidence?.sessionId === 'string' && outcome.evidence.sessionId ? outcome.evidence.sessionId : null);
+          let effectiveTurnId = runtimeTurnId ?? (typeof outcome.evidence?.turnId === 'string' && outcome.evidence.turnId ? outcome.evidence.turnId : null);
+          if (!effectiveTurnId) {
+            try {
+              const latest = this.repository.getWatchOccurrence(occurrenceKey);
+              effectiveSessionId ??= latest?.runtimeSessionId ?? null;
+              effectiveTurnId ??= latest?.runtimeTurnId ?? null;
+            } catch { /* 读取失败时保守保留 pending */ }
+          }
           try {
-            if (this.repository.hasRecordedWatchUsage(occurrenceKey, runtimeSessionId, runtimeTurnId)) {
+            if (this.repository.hasRecordedWatchUsage(occurrenceKey, effectiveSessionId, effectiveTurnId)) {
               this.repository.markWatchOccurrenceUsageRecorded(occurrenceKey, this.now());
-            } else if (!runtimeTurnId && (outcome.usage?.calls ?? 0) === 0) {
-              // 启动前校验失败（未真正启动运行时轮次、零消耗），豁免预占避免无端占额度。
+            } else if (!effectiveTurnId && outcome.noModelExecution === true) {
+              // 仅正面确证启动前未执行模型且无绑定轮次时，才允许豁免 pending 预占。
               this.repository.markWatchOccurrenceUsageWaived(occurrenceKey, this.now());
             }
-            // 已启动 runtimeTurnId 但真实 task_usage 尚未到达时，严格保持 usage_state='pending'，等待原子抵扣。
+            // 其余情况一律严格保持 usage_state='pending'，等待原子抵扣。
           } catch { /* 状态推进失败不影响已存在的真实用量抵扣 */ }
         } else if (!usageAlreadyRecorded && !outcome.usageTrackedByRuntime) {
           try {
@@ -1570,6 +1588,7 @@ export class PersonalAssistantService {
             const persisted = this.repository.getWatchOccurrence(occurrenceKey);
             const cachedEval = this.inMemoryEvaluatedOccurrences.get(occurrenceKey);
             if (persisted && persisted.watchRevision === watch.revision) {
+              const usageAlreadyRecorded = persisted.usageState === 'recorded' || persisted.usageState === 'waived';
               if (persisted.phase === 'evaluated' || persisted.phase === 'usage_recorded') {
                 const recoveredOutcome = persisted.outcome as unknown as WatchProbeOutcome | null;
                 if (recoveredOutcome && typeof recoveredOutcome.status === 'string') {
@@ -1595,6 +1614,7 @@ export class PersonalAssistantService {
                         _usageDay: localDay(new Date(obsAt), tzNow),
                         _usageTimezone: tzNow,
                       };
+                  const rt = extractRuntimeTurn(recoveredOutcome, persisted, cachedEval);
                   recordUsageThenSettle(
                     watch,
                     occurrenceKey,
@@ -1602,20 +1622,23 @@ export class PersonalAssistantService {
                     obsAt,
                     recoveredOutcome,
                     recoveredUsage,
-                    persisted.phase === 'usage_recorded',
-                    persisted.runtimeSessionId,
-                    persisted.runtimeTurnId,
+                    usageAlreadyRecorded,
+                    rt.sessionId,
+                    rt.turnId,
                   );
                   continue;
                 }
               }
-              if (persisted.phase === 'claimed') {
+              if (persisted.phase === 'claimed' || (persisted.phase === 'usage_recorded' && !persisted.outcome)) {
                 if (cachedEval && cachedEval.expectedRevision === watch.revision) {
+                  const rt = extractRuntimeTurn(cachedEval.outcome, persisted, cachedEval);
                   try {
                     this.repository.saveWatchOccurrenceEvaluated(occurrenceKey, {
                       observedAt: cachedEval.observedAt,
                       outcome: cachedEval.outcome as unknown as Record<string, unknown>,
                       usage: cachedEval.usage as unknown as Record<string, unknown>,
+                      runtimeSessionId: rt.sessionId,
+                      runtimeTurnId: rt.turnId,
                     }, this.now());
                   } catch (error) {
                     firstStorageError ??= error;
@@ -1629,11 +1652,13 @@ export class PersonalAssistantService {
                     cachedEval.observedAt,
                     cachedEval.outcome,
                     cachedEval.usage,
-                    false,
+                    usageAlreadyRecorded,
+                    rt.sessionId,
+                    rt.turnId,
                   );
                   continue;
                 }
-                // 重启后仅剩 claimed、无持久评估结果：无法确认上次检查是否已产生副作用，记录异常并推进游标跳过重复探测。
+                // P1-2：重启后仅剩 claimed（或历史旧库无 outcome 的 usage_recorded）：无法确认检查结果，记录失败并推进游标，不再卡在旧时点。
                 const unknownMsg = '上次守望检查结果未能落盘，重启后无法确认执行结果，已跳过重复探测';
                 runAtomicOp(occurrenceKey, () => {
                   const failRes = this.repository.recordFailedWatchRunAtomic(watch.id, {
@@ -1670,6 +1695,7 @@ export class PersonalAssistantService {
                 continue;
               }
             } else if (cachedEval && cachedEval.expectedRevision === watch.revision) {
+              const rt = extractRuntimeTurn(cachedEval.outcome, undefined, cachedEval);
               try {
                 this.repository.claimWatchOccurrence({
                   occurrenceKey,
@@ -1681,6 +1707,8 @@ export class PersonalAssistantService {
                   observedAt: cachedEval.observedAt,
                   outcome: cachedEval.outcome as unknown as Record<string, unknown>,
                   usage: cachedEval.usage as unknown as Record<string, unknown>,
+                  runtimeSessionId: rt.sessionId,
+                  runtimeTurnId: rt.turnId,
                 }, this.now());
               } catch (error) {
                 firstStorageError ??= error;
@@ -1695,6 +1723,8 @@ export class PersonalAssistantService {
                 cachedEval.outcome,
                 cachedEval.usage,
                 false,
+                rt.sessionId,
+                rt.turnId,
               );
               continue;
             }
@@ -1849,13 +1879,15 @@ export class PersonalAssistantService {
               _usageDay: localDay(observedDate, usageTz),
               _usageTimezone: usageTz,
             };
-            // 先缓存到进程内存兜底，再立即落盘 evaluated 状态。
+            // 先缓存到进程内存兜底（一并记录运行时轮次 ID），再立即落盘 evaluated 状态。
             rememberEvaluation(occurrenceKey, {
               watchId: watch.id,
               expectedRevision: watch.revision,
               scheduledFor,
               observedAt,
               outcome,
+              runtimeSessionId,
+              runtimeTurnId,
               usage: usageEntry,
             });
             try {
