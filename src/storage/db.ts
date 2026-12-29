@@ -304,7 +304,11 @@ const checkpointColumns = 'id, session_id AS sessionId, turn_id AS turnId, harne
   'before_ref AS beforeRef, before_tree AS beforeTree, after_ref AS afterRef, after_tree AS afterTree, ' +
   'files_json AS filesJson, reverted, created_at AS createdAt';
 
-export type StoredAgentTask = AgentTaskRecord & { baseTree: string | null };
+export type StoredAgentTask = AgentTaskRecord & {
+  baseTree: string | null;
+  worktreeRepoId?: string | null;
+  worktreeInstanceId?: string | null;
+};
 type AgentTaskRow = Omit<StoredAgentTask, 'files' | 'draft' | 'usage' | 'fileScope' | 'outOfScopeFiles'> & {
   filesJson: string; draftJson: string | null;
   usageJson: string | null; fileScopeJson: string | null; outOfScopeFilesJson: string | null; approvalCount: number;
@@ -313,12 +317,14 @@ type CreateAgentTask = Pick<StoredAgentTask, 'id' | 'sessionId' | 'parentTurnId'
   'role' | 'taskPrompt' | 'mode' | 'modelId'> & Pick<StoredAgentTask, 'fileScope'>;
 const taskColumns = 'id, session_id AS sessionId, parent_turn_id AS parentTurnId, master_harness AS masterHarness, ' +
   'worker_harness AS workerHarness, role, task_prompt AS taskPrompt, mode, model_id AS modelId, status, ' +
-  'worktree_path AS worktreePath, worktree_branch AS worktreeBranch, base_tree AS baseTree, summary, ' +
+  'worktree_path AS worktreePath, worktree_branch AS worktreeBranch, base_tree AS baseTree, ' +
+  'worktree_repo_id AS worktreeRepoId, worktree_instance_id AS worktreeInstanceId, summary, ' +
   'error_message AS errorMessage, files_json AS filesJson, created_at AS createdAt, started_at AS startedAt, ' +
   'finished_at AS finishedAt, merged_at AS mergedAt, draft_json AS draftJson, usage_json AS usageJson, ' +
   'file_scope_json AS fileScopeJson, out_of_scope_files_json AS outOfScopeFilesJson, approval_count AS approvalCount, denial_reason AS denialReason';
 const mutableTaskColumns = {
   status: 'status', worktreePath: 'worktree_path', worktreeBranch: 'worktree_branch', baseTree: 'base_tree',
+  worktreeRepoId: 'worktree_repo_id', worktreeInstanceId: 'worktree_instance_id',
   summary: 'summary', errorMessage: 'error_message', files: 'files_json', startedAt: 'started_at',
   finishedAt: 'finished_at', mergedAt: 'merged_at', draft: 'draft_json',
   usage: 'usage_json', fileScope: 'file_scope_json', outOfScopeFiles: 'out_of_scope_files_json',
@@ -392,7 +398,12 @@ function taskValue({ filesJson, draftJson, usageJson, fileScopeJson, outOfScopeF
   };
 }
 
-export function publicAgentTask({ baseTree: _baseTree, ...task }: StoredAgentTask): AgentTaskRecord {
+export function publicAgentTask({
+  baseTree: _baseTree,
+  worktreeRepoId: _worktreeRepoId,
+  worktreeInstanceId: _worktreeInstanceId,
+  ...task
+}: StoredAgentTask): AgentTaskRecord {
   return task;
 }
 

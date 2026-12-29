@@ -205,6 +205,8 @@ const schema = /* sql */ `
     worktree_path TEXT,
     worktree_branch TEXT,
     base_tree TEXT,
+    worktree_repo_id TEXT,
+    worktree_instance_id TEXT,
     summary TEXT,
     error_message TEXT,
     files_json TEXT NOT NULL DEFAULT '[]',
@@ -798,6 +800,7 @@ const schema = /* sql */ `
     worktree_branch TEXT,
     worktree_base_tree TEXT,
     worktree_repo_id TEXT,
+    worktree_instance_id TEXT,
     worktree_ephemeral INTEGER NOT NULL DEFAULT 0,
     base_sha TEXT,
     target_sha TEXT,
@@ -1323,8 +1326,9 @@ export function migrate(db: DatabaseSync): void {
       pause_kind: 'TEXT',
       pause_item_id: 'TEXT',
     });
-    // N06：记录建树时的原仓库唯一身份标记，清理前严格核验归属（克隆绝不携带）。
-    addMissingColumns(db, 'execution_runs', { worktree_repo_id: 'TEXT' });
+    // N06/P01/P02：记录建树时的原仓库与单棵工作树实例唯一身份标记，清理前严格核验归属。
+    addMissingColumns(db, 'execution_runs', { worktree_repo_id: 'TEXT', worktree_instance_id: 'TEXT' });
+    addMissingColumns(db, 'agent_tasks', { worktree_repo_id: 'TEXT', worktree_instance_id: 'TEXT' });
     // M03：无损迁移存量 assistant_usage_turns，移除对 sessions 的 ON DELETE CASCADE，确保删会话/删工作区不退回当日额度。
     const usageTableMeta = db.prepare(
       "SELECT sql FROM sqlite_master WHERE type='table' AND name='assistant_usage_turns'",

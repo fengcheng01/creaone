@@ -95,6 +95,7 @@ export type ProjectControlWriteOp =
         worktreeBranch: string;
         worktreeBaseTree: string;
         worktreeRepoId?: string | null;
+        worktreeInstanceId?: string | null;
         baseSha: string | null;
       };
     }
@@ -132,7 +133,7 @@ const RUN_SELECT = `SELECT
   workflow_run_id AS workflowRunId, dag_run_id AS dagRunId,
   worktree_id AS worktreeId, worktree_path AS worktreePath,
   worktree_branch AS worktreeBranch, worktree_base_tree AS worktreeBaseTree,
-  worktree_repo_id AS worktreeRepoId,
+  worktree_repo_id AS worktreeRepoId, worktree_instance_id AS worktreeInstanceId,
   worktree_ephemeral AS worktreeEphemeral,
   base_sha AS baseSha, target_sha AS targetSha,
   updates_schedule_cursor AS updatesScheduleCursor,
@@ -504,6 +505,7 @@ export class ProjectControlRepository {
       worktreeBranch: string;
       worktreeBaseTree: string;
       worktreeRepoId?: string | null;
+      worktreeInstanceId?: string | null;
       baseSha: string | null;
     },
   ): ExecutionRun {
@@ -530,6 +532,7 @@ export class ProjectControlRepository {
             worktree_branch=coalesce(worktree_branch, ?),
             worktree_base_tree=coalesce(worktree_base_tree, ?),
             worktree_repo_id=coalesce(worktree_repo_id, ?),
+            worktree_instance_id=coalesce(worktree_instance_id, ?),
             base_sha=coalesce(base_sha, ?),
             updated_at=?
            WHERE id=? AND status NOT IN ('succeeded','failed','cancelled','skipped','interrupted','needs_review','stopping_for_reassign')`,
@@ -539,6 +542,7 @@ export class ProjectControlRepository {
           worktree.worktreeBranch,
           worktree.worktreeBaseTree,
           worktree.worktreeRepoId ?? null,
+          worktree.worktreeInstanceId ?? null,
           worktree.baseSha,
           timestamp,
           runId,
@@ -598,14 +602,14 @@ export class ProjectControlRepository {
           id, task_id, watch_id, scheduled_for, trigger, job_kind, idempotency_key,
           assignment_revision, config_snapshot_json, workspace_id, session_id, turn_id,
           queue_item_id, workflow_run_id, dag_run_id, worktree_id, worktree_path,
-          worktree_branch, worktree_base_tree, worktree_repo_id, worktree_ephemeral,
+          worktree_branch, worktree_base_tree, worktree_repo_id, worktree_instance_id, worktree_ephemeral,
           base_sha, target_sha, updates_schedule_cursor, schedule_target_ref, schedule_cursor_generation,
           status, reason, evidence_refs_json, notify_state, started_at, ended_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         r.id, r.taskId, r.watchId, r.scheduledFor, r.trigger, r.jobKind, r.idempotencyKey,
         r.assignmentRevision, JSON.stringify(r.configSnapshot), r.workspaceId, r.sessionId, r.turnId,
         r.queueItemId ?? null, r.workflowRunId, r.dagRunId, r.worktreeId, r.worktreePath,
-        r.worktreeBranch ?? null, r.worktreeBaseTree ?? null, r.worktreeRepoId ?? null, r.worktreeEphemeral ? 1 : 0,
+        r.worktreeBranch ?? null, r.worktreeBaseTree ?? null, r.worktreeRepoId ?? null, r.worktreeInstanceId ?? null, r.worktreeEphemeral ? 1 : 0,
         r.baseSha, r.targetSha, r.updatesScheduleCursor ? 1 : 0, r.scheduleTargetRef ?? null, r.scheduleCursorGeneration ?? 0,
         r.status, r.reason, JSON.stringify(r.evidenceRefs), r.notifyState, r.startedAt, r.endedAt, timestamp, timestamp,
       );
@@ -1206,6 +1210,7 @@ export class ProjectControlRepository {
       worktreePath: string;
       worktreeBranch?: string | null;
       worktreeRepoId?: string | null;
+      worktreeInstanceId?: string | null;
       baseSha?: string | null;
       targetSha?: string | null;
     }>;
@@ -1217,6 +1222,7 @@ export class ProjectControlRepository {
       worktreePath: string;
       worktreeBranch?: string | null;
       worktreeRepoId?: string | null;
+      worktreeInstanceId?: string | null;
       baseSha?: string | null;
       targetSha?: string | null;
     }> = [];
@@ -1232,6 +1238,7 @@ export class ProjectControlRepository {
           worktreePath: run.worktreePath,
           ...(run.worktreeBranch ? { worktreeBranch: run.worktreeBranch } : {}),
           worktreeRepoId: run.worktreeRepoId ?? null,
+          worktreeInstanceId: run.worktreeInstanceId ?? null,
           baseSha: run.baseSha ?? null,
           targetSha: run.targetSha ?? null,
         });
@@ -1518,7 +1525,7 @@ export class ProjectControlRepository {
 
   clearWorktree(runId: string): ExecutionRun {
     this.store.run(
-      'UPDATE execution_runs SET worktree_id=NULL, worktree_path=NULL, worktree_repo_id=NULL, updated_at=? WHERE id=?',
+      'UPDATE execution_runs SET worktree_id=NULL, worktree_path=NULL, worktree_repo_id=NULL, worktree_instance_id=NULL, updated_at=? WHERE id=?',
       now(), runId,
     );
     return this.run(runId);

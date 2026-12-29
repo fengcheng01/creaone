@@ -900,17 +900,64 @@ export class PersonalAssistantService {
     return result;
   }
 
+  /**
+   * P04/P05：修改或删除守望前，先尽力把内存中未落盘的检查结果/轮次绑定刷入持久化存储；
+   * 若落盘失败则绝不丢弃缓存条目，返回受保护的 occurrenceKey 集合供仓储跳过提前 abandon/删除。
+   */
+  private flushCachedWatchOccurrencesForWatch(watchId: string): Set<string> {
+    const deferred = new Set<string>();
+    for (const [occurrenceKey, entry] of this.inMemoryEvaluatedOccurrences) {
+      if (entry.watchId !== watchId) continue;
+      let persisted: ReturnType<PersonalAssistantRepository['getWatchOccurrence']>;
+      try {
+        persisted = this.repository.getWatchOccurrence(occurrenceKey);
+      } catch {
+        deferred.add(occurrenceKey);
+        continue;
+      }
+      if (!persisted || persisted.usageState === 'recorded' || persisted.usageState === 'waived') {
+        this.inMemoryEvaluatedOccurrences.delete(occurrenceKey);
+        continue;
+      }
+      const evidenceSessionId = typeof entry.outcome.evidence?.sessionId === 'string' && entry.outcome.evidence.sessionId
+        ? entry.outcome.evidence.sessionId : null;
+      const evidenceTurnId = typeof entry.outcome.evidence?.turnId === 'string' && entry.outcome.evidence.turnId
+        ? entry.outcome.evidence.turnId : null;
+      const rtSessionId = persisted.runtimeSessionId ?? entry.runtimeSessionId ?? evidenceSessionId;
+      const rtTurnId = persisted.runtimeTurnId ?? entry.runtimeTurnId ?? evidenceTurnId;
+      try {
+        this.repository.saveWatchOccurrenceEvaluated(occurrenceKey, {
+          observedAt: entry.observedAt,
+          outcome: entry.outcome as unknown as Record<string, unknown>,
+          usage: entry.usage as unknown as Record<string, unknown>,
+          runtimeSessionId: rtSessionId,
+          runtimeTurnId: rtTurnId,
+        }, this.now());
+      } catch {
+        deferred.add(occurrenceKey);
+      }
+    }
+    return deferred;
+  }
+
   updateWatch(id: string, patch: AssistantWatchPatch): AssistantWatch {
-    const watch = this.repository.updateWatch(id, patch, this.now());
+    const deferAbandonOccurrenceKeys = this.flushCachedWatchOccurrencesForWatch(id);
+    const watch = this.repository.updateWatch(id, patch, this.now(), { deferAbandonOccurrenceKeys });
     this.emit({ entity: 'watch', action: 'updated', id: watch.id, revision: watch.revision });
     this.reschedule();
     return watch;
   }
 
   deleteWatch(id: string): { id: string } {
-    const result = this.repository.deleteWatch(id, this.now());
+    const deferAbandonOccurrenceKeys = this.flushCachedWatchOccurrencesForWatch(id);
+    const result = this.repository.deleteWatch(id, this.now(), { deferAbandonOccurrenceKeys });
+    // P04/P05：仅清理已不在保护集且已彻底删除/完成记账的缓存条目，严禁按 watchId 盲删未落盘证据。
     for (const [key, entry] of this.inMemoryEvaluatedOccurrences) {
-      if (entry.watchId === id) this.inMemoryEvaluatedOccurrences.delete(key);
+      if (entry.watchId !== id || deferAbandonOccurrenceKeys.has(key)) continue;
+      const latest = this.repository.getWatchOccurrence(key);
+      if (!latest || latest.usageState === 'recorded' || latest.usageState === 'waived') {
+        this.inMemoryEvaluatedOccurrences.delete(key);
+      }
     }
     this.emit({ entity: 'watch', action: 'deleted', id: result.id });
     this.reschedule();
@@ -1269,20 +1316,30 @@ export class PersonalAssistantService {
       let budgetStateUncertain = false;
       let deferredDueToUncertainBudget = false;
       let waivedInBatch = false;
-      const hasInMemoryPendingWaivable = (day: string, fallbackTz: string): boolean => {
+      const hasInMemoryPendingReconcilableUsage = (day: string, fallbackTz: string): boolean => {
         for (const entry of this.inMemoryEvaluatedOccurrences.values()) {
           const out = entry.outcome as unknown as Record<string, unknown>;
+          const rtSessionId = entry.runtimeSessionId
+            ?? (typeof entry.outcome.evidence?.sessionId === 'string' && entry.outcome.evidence.sessionId
+              ? entry.outcome.evidence.sessionId : null);
           const rtTurnId = entry.runtimeTurnId
             ?? (typeof entry.outcome.evidence?.turnId === 'string' && entry.outcome.evidence.turnId
               ? entry.outcome.evidence.turnId : null);
-          if (!isProvenPrestartNoModelOutcome(out, rtTurnId)) continue;
           const tz = entry.usage._usageTimezone || fallbackTz;
           const entryDay = entry.usage._usageDay || localDay(new Date(entry.observedAt), tz);
-          if (entryDay === day) return true;
+          // P04：未落盘的预检失败结果待豁免释放额度。
+          if (isProvenPrestartNoModelOutcome(out, rtTurnId) && entryDay === day) return true;
+          // P05：跨午夜早到快照正暂占次日（day）额度，待补绑校正回领取日（entryDay）。
+          if (entry.outcome.usageTrackedByRuntime && rtTurnId && entryDay !== day) {
+            try {
+              const recordedDay = this.repository.getRecordedWatchUsageDay(rtSessionId, rtTurnId);
+              if (recordedDay === day) return true;
+            } catch { /* 查询失败时保守继续 */ }
+          }
         }
         return false;
       };
-      /** K05/K08/P1-2/O03：收口所有已删除、已改版、已暂停或已跨槽位的待恢复守望记录（按独立 usage_state 收口，兼容旧 usage_recorded）。 */
+      /** K05/K08/P1-2/O03/P04/P05：收口所有已删除、已改版、已暂停或已跨槽位的待恢复守望记录（按独立 usage_state 收口，优先保护未落盘缓存真相）。 */
       const reconcileStaleWatchOccurrences = () => {
         const pendingList = this.repository.listPendingWatchOccurrences();
         for (const occ of pendingList) {
@@ -1296,7 +1353,6 @@ export class PersonalAssistantService {
             || !occ.currentEnabled
             || (currentSlotKey !== null && occ.occurrenceKey !== currentSlotKey);
           if (!isStale) continue;
-          this.inMemoryEvaluatedOccurrences.delete(occ.occurrenceKey);
           const staleReason = !occ.watchExists
             ? 'watch_deleted'
             : occ.watchRevision !== occ.currentRevision
@@ -1304,28 +1360,102 @@ export class PersonalAssistantService {
               : !occ.currentEnabled
                 ? 'watch_paused'
                 : 'watch_slot_superseded';
-          if (occ.usageState === 'waived') {
+          const cached = this.inMemoryEvaluatedOccurrences.get(occ.occurrenceKey);
+          let effectivePhase = occ.phase;
+          let effectiveUsageState = occ.usageState;
+          let effectiveOutcome = (occ.outcome as WatchProbeOutcome | null) ?? cached?.outcome ?? null;
+          let effectiveRt = effectiveOutcome
+            ? extractRuntimeTurn(effectiveOutcome, occ, cached)
+            : { sessionId: occ.runtimeSessionId ?? cached?.runtimeSessionId ?? null, turnId: occ.runtimeTurnId ?? cached?.runtimeTurnId ?? null };
+          const tzProfile = this.getProfile().timezone;
+          const slotDay = occ.usageDay ?? cached?.usage._usageDay ?? localDay(new Date(occ.observedAt ?? cached?.observedAt ?? occ.createdAt), occ.usageTimezone ?? cached?.usage._usageTimezone ?? tzProfile);
+
+          // P04/P05：先用内存真相补写未落盘的 evaluated 结果或缺失的 runtime_turn_id（同事务校正跨午夜早到快照）。
+          if (cached && (effectivePhase === 'claimed' || !occ.outcome || (effectiveRt.turnId && !occ.runtimeTurnId))) {
+            const beforeRecordedDay = effectiveRt.turnId
+              ? this.repository.getRecordedWatchUsageDay(effectiveRt.sessionId, effectiveRt.turnId)
+              : null;
+            try {
+              this.repository.saveWatchOccurrenceEvaluated(occ.occurrenceKey, {
+                observedAt: cached.observedAt,
+                outcome: cached.outcome as unknown as Record<string, unknown>,
+                usage: cached.usage as unknown as Record<string, unknown>,
+                runtimeSessionId: effectiveRt.sessionId,
+                runtimeTurnId: effectiveRt.turnId,
+              }, this.now());
+              const refreshed = this.repository.getWatchOccurrence(occ.occurrenceKey);
+              if (refreshed) {
+                effectivePhase = refreshed.phase === 'settled' || refreshed.phase === 'abandoned' ? effectivePhase : refreshed.phase;
+                effectiveUsageState = refreshed.usageState;
+                effectiveOutcome = (refreshed.outcome as WatchProbeOutcome | null) ?? effectiveOutcome;
+                effectiveRt = {
+                  sessionId: refreshed.runtimeSessionId ?? effectiveRt.sessionId,
+                  turnId: refreshed.runtimeTurnId ?? effectiveRt.turnId,
+                };
+              }
+              if (beforeRecordedDay && beforeRecordedDay !== slotDay && effectiveUsageState === 'recorded') {
+                // 早到快照已成功从次日校正回领取日，触发本轮补扫以放行受阻的次日一次性计划。
+                waivedInBatch = true;
+              }
+            } catch (error) {
+              budgetStateUncertain = true;
+              firstStorageError ??= error;
+              try {
+                this.repository.recordWatchOccurrenceError(
+                  occ.occurrenceKey,
+                  error instanceof Error ? error.message : String(error),
+                  this.now(),
+                );
+              } catch { /* 忽略次生错误 */ }
+              // 严禁丢失缓存或拿 occurrenceKey 记 0-token 替代假账！
+              continue;
+            }
+          } else if (effectiveOutcome?.usageTrackedByRuntime && effectiveRt.turnId && !occ.runtimeTurnId) {
+            const beforeRecordedDay = this.repository.getRecordedWatchUsageDay(effectiveRt.sessionId, effectiveRt.turnId);
+            try {
+              this.repository.bindWatchOccurrenceRuntimeTurn(occ.occurrenceKey, effectiveRt.sessionId, effectiveRt.turnId, this.now());
+              const refreshed = this.repository.getWatchOccurrence(occ.occurrenceKey);
+              if (refreshed) {
+                effectiveUsageState = refreshed.usageState;
+                effectiveRt = {
+                  sessionId: refreshed.runtimeSessionId ?? effectiveRt.sessionId,
+                  turnId: refreshed.runtimeTurnId ?? effectiveRt.turnId,
+                };
+              }
+              if (beforeRecordedDay && beforeRecordedDay !== slotDay && effectiveUsageState === 'recorded') {
+                waivedInBatch = true;
+              }
+            } catch (error) {
+              budgetStateUncertain = true;
+              firstStorageError ??= error;
+              continue;
+            }
+          }
+
+          if (effectiveUsageState === 'waived') {
             try {
               this.repository.abandonWatchOccurrence(occ.occurrenceKey, staleReason, this.now(), 'waived');
+              this.inMemoryEvaluatedOccurrences.delete(occ.occurrenceKey);
             } catch (error) {
               firstStorageError ??= error;
             }
             continue;
           }
-          const alreadyRecorded = occ.usageState === 'recorded'
-            || this.repository.hasRecordedWatchUsage(occ.occurrenceKey, occ.runtimeSessionId, occ.runtimeTurnId);
+          const alreadyRecorded = effectiveUsageState === 'recorded'
+            || this.repository.hasRecordedWatchUsage(occ.occurrenceKey, effectiveRt.sessionId, effectiveRt.turnId);
           if (alreadyRecorded) {
             try {
               this.repository.abandonWatchOccurrence(occ.occurrenceKey, staleReason, this.now(), 'recorded');
+              this.inMemoryEvaluatedOccurrences.delete(occ.occurrenceKey);
             } catch (error) {
               firstStorageError ??= error;
             }
             continue;
           }
-          // O03：先核实是否正面确证启动前未执行模型，再回退到保留未知轮次预占；豁免写失败时保留证据等待恢复。
+          // O03/P04：先核实是否正面确证启动前未执行模型，再回退到保留未知轮次预占；豁免写失败时保留证据与缓存等待恢复。
           if (
-            occ.phase === 'evaluated'
-            && isProvenPrestartNoModelOutcome(occ.outcome as unknown as Record<string, unknown>, occ.runtimeTurnId)
+            (effectivePhase === 'evaluated' || Boolean(cached))
+            && isProvenPrestartNoModelOutcome(effectiveOutcome as unknown as Record<string, unknown>, effectiveRt.turnId)
           ) {
             try {
               this.repository.abandonWatchOccurrence(
@@ -1333,8 +1463,9 @@ export class PersonalAssistantService {
                 staleReason,
                 this.now(),
                 'waived',
-                Boolean(occ.runtimeTurnId),
+                Boolean(effectiveRt.turnId),
               );
+              this.inMemoryEvaluatedOccurrences.delete(occ.occurrenceKey);
               waivedInBatch = true;
             } catch (error) {
               budgetStateUncertain = true;
@@ -1349,15 +1480,24 @@ export class PersonalAssistantService {
             }
             continue;
           }
-          if (occ.runtimeTurnId) {
+          if (effectiveRt.turnId) {
             try {
               this.repository.abandonWatchOccurrence(occ.occurrenceKey, staleReason, this.now());
+              this.inMemoryEvaluatedOccurrences.delete(occ.occurrenceKey);
             } catch (error) {
               firstStorageError ??= error;
             }
             continue;
           }
-          const extracted = this.repository.extractOccurrenceUsage(occ, this.getProfile().timezone);
+          // P05：已知由真实运行时记账但尚未确定轮次 ID，绝不生成 0-token 的 occurrenceKey 替代假账！
+          if (effectiveOutcome?.usageTrackedByRuntime) {
+            budgetStateUncertain = true;
+            continue;
+          }
+          const extracted = this.repository.extractOccurrenceUsage(
+            { observedAt: occ.observedAt ?? cached?.observedAt ?? null, createdAt: occ.createdAt, usage: occ.usage ?? (cached?.usage as Record<string, unknown> | null) ?? null, outcome: (effectiveOutcome as Record<string, unknown> | null) ?? null },
+            tzProfile,
+          );
           try {
             const sessionId = this.repository.resolveValidUsageSessionId(occ.originTopicId);
             this.repository.recordUsageTurn({
@@ -1368,6 +1508,7 @@ export class PersonalAssistantService {
               usageDayOverride: { day: extracted.usageDay, timezone: extracted.usageTimezone },
             }, extracted.observedDate);
             this.repository.abandonWatchOccurrence(occ.occurrenceKey, staleReason, this.now(), 'recorded');
+            this.inMemoryEvaluatedOccurrences.delete(occ.occurrenceKey);
           } catch (error) {
             firstStorageError ??= error;
             try {
@@ -1877,7 +2018,7 @@ export class PersonalAssistantService {
               const todayDay = localDay(now, todayTz);
               if (
                 budgetStateUncertain
-                || hasInMemoryPendingWaivable(todayDay, todayTz)
+                || hasInMemoryPendingReconcilableUsage(todayDay, todayTz)
                 || this.repository.hasPendingWaivableWatchOccurrence(todayDay, todayTz)
               ) {
                 deferredDueToUncertainBudget = true;

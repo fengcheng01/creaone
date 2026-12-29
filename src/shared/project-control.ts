@@ -317,6 +317,7 @@ export interface ExecutionRun {
   worktreeBranch?: string | null;
   worktreeBaseTree?: string | null;
   worktreeRepoId?: string | null;
+  worktreeInstanceId?: string | null;
   worktreeEphemeral: boolean;
   baseSha: string | null;
   targetSha: string | null;

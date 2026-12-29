@@ -104,7 +104,13 @@ const now = () => new Date().toISOString();
 const notFound = () => new ApiError(40401, '派单任务不存在');
 const unavailable = () => new ApiError(40301, '仅当前活跃的 Master 轮次可调用编排工具');
 const singleModeDenied = () => new ApiError(40301, '当前轮次为单 Agent 模式，禁止自动派单');
-const clearedWorktree = { worktreePath: null, worktreeBranch: null, baseTree: null };
+const clearedWorktree = {
+  worktreePath: null,
+  worktreeBranch: null,
+  baseTree: null,
+  worktreeRepoId: null,
+  worktreeInstanceId: null,
+};
 type Work = {
   task: StoredAgentTask;
   adapter: HarnessAdapter;
@@ -1433,7 +1439,11 @@ export class OrchestratorEngine {
 
   private async remove(task: StoredAgentTask, repo: string | null) {
     if (task.worktreePath && task.worktreeBranch) {
-      await this.worktrees.removeWorktree(repo, task.worktreePath, task.worktreeBranch);
+      await this.worktrees.removeWorktree(repo, task.worktreePath, task.worktreeBranch, {
+        expectedRepoId: task.worktreeRepoId ?? null,
+        expectedWorktreeId: task.worktreeInstanceId ?? null,
+        expectedDetached: false,
+      });
     }
   }
 
@@ -1749,9 +1759,56 @@ export class OrchestratorEngine {
     const tasks = this.store.agentTasks(sessionId);
     const repo = detectGitRepo(this.scope(sessionId));
     await Promise.allSettled(tasks.map(task => this.discarding.get(task.id)));
-    const trees = tasks.flatMap(({ worktreePath, worktreeBranch }) => worktreePath && worktreeBranch
-      ? [{ repoRoot: repo, worktreePath, worktreeBranch }] : []);
+    const trees = tasks.flatMap(({ worktreePath, worktreeBranch, worktreeRepoId, worktreeInstanceId }) =>
+      worktreePath && worktreeBranch
+        ? [{
+            repoRoot: repo,
+            worktreePath,
+            worktreeBranch,
+            expectedRepoId: worktreeRepoId ?? null,
+            expectedWorktreeId: worktreeInstanceId ?? null,
+            expectedDetached: false,
+          }]
+        : []);
     await this.worktrees.cleanupSession(sessionId, trees, repo);
+
+    // P02：会话删除同样必须严格核查挂在该会话上的复验/项目任务隔离工作树，严禁绕过归属保护误删或吞掉恢复路径。
+    const runRows = this.store.all<{
+      id: string;
+      status: string;
+      worktreePath: string;
+      worktreeBranch: string | null;
+      worktreeRepoId: string | null;
+      worktreeInstanceId: string | null;
+    }>(
+      `SELECT id, status, worktree_path AS worktreePath, worktree_branch AS worktreeBranch,
+              worktree_repo_id AS worktreeRepoId, worktree_instance_id AS worktreeInstanceId
+       FROM execution_runs
+       WHERE session_id=? AND worktree_path IS NOT NULL`,
+      sessionId,
+    );
+    const terminalRunStatuses = new Set(['succeeded', 'failed', 'cancelled', 'skipped', 'interrupted', 'needs_review']);
+    for (const runRow of runRows) {
+      if (!terminalRunStatuses.has(runRow.status)) {
+        throw new ApiError(40901, '会话仍有未结束的隔离复验工作树，请等待完成后再删除');
+      }
+      const safeBranch = runRow.worktreeBranch && runRow.worktreeBranch.trim() ? runRow.worktreeBranch.trim() : null;
+      try {
+        await this.worktrees.removeWorktree(repo, runRow.worktreePath, safeBranch, {
+          expectedRepoId: runRow.worktreeRepoId ?? null,
+          expectedWorktreeId: runRow.worktreeInstanceId ?? null,
+          strictDirectoryOwnership: true,
+          expectedDetached: !safeBranch,
+        });
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        throw new ApiError(40901, `会话存在归属异常或受保护的复验工作树，已保留目录与恢复记录，请人工核对后再删除：${reason}`);
+      }
+      this.store.run(
+        'UPDATE execution_runs SET worktree_id=NULL, worktree_path=NULL, worktree_repo_id=NULL, worktree_instance_id=NULL, updated_at=? WHERE id=?',
+        now(), runRow.id,
+      );
+    }
     this.forgetDenials(sessionId);
   }
 

@@ -555,24 +555,54 @@ export function isProvenPrestartNoModelOutcome(
 }
 
 /**
- * O06：严格核验缺少 _idempotencyKeySource 的旧版（如 9b87fe2）24 位形似自动键的待确认卡是否为已核实的显式键。
- * 必须同时满足：无键来源标记、自动键与 _originWorkspaceId 无法匹配、具备完整原始快照字段、v2 指纹严格一致、且无同轮次已确认自动键兄弟卡。
+ * P03/P06/O06：统一判定项目任务草案幂等键来源（单一权威规则）。
+ * - 'auto'：已显式标记为 auto，或无标记但按原始快照可匹配任一历史自动键摘要；
+ * - 'explicit'：已显式标记为 explicit，或格式不是自动键，或无标记且严格排除全部自动键摘要后具有完整原始快照与匹配 v2 指纹；
+ * - 'ambiguous'：其余无法证明来源的情况，必须阻止自动放行或降级。
  */
-function isVerifiedLegacyExplicitProjectTaskDraft(
+function classifyLegacyProjectTaskKeySource(
   draft: AssistantActionDraft,
-  draftRow: DraftRow,
-  draftOrigin: OriginWorkspaceState,
-  sameTurnConfirmedAutoSiblingExists: boolean,
-): boolean {
-  if (draft.payload._idempotencyKeySource !== undefined) return false;
-  if (draftOrigin.kind !== 'unknown') return false;
-  if (sameTurnConfirmedAutoSiblingExists) return false;
+  draftRow: DraftRow | null | undefined,
+  options: {
+    extraCandidateWsIds?: Array<string | null | undefined>;
+    getAllWsIds?: () => string[];
+  } = {},
+): 'explicit' | 'auto' | 'ambiguous' {
+  if (draft.payload._idempotencyKeySource === 'explicit') return 'explicit';
+  if (draft.payload._idempotencyKeySource === 'auto') return 'auto';
+  const parsed = parseProjectTaskAutoKey(draft.idempotencyKey);
+  if (!parsed) return 'explicit';
+
+  const core = extractProjectTaskOriginCore(draft);
+  const candidateWsSet = new Set<string | null>([null]);
+  if (Object.prototype.hasOwnProperty.call(draft.payload, '_originWorkspaceId')) {
+    candidateWsSet.add(normalizeOptionalText(draft.payload._originWorkspaceId));
+  }
+  candidateWsSet.add(normalizeOptionalText(draft.workspaceId));
+  for (const ws of options.extraCandidateWsIds ?? []) {
+    candidateWsSet.add(normalizeOptionalText(ws));
+  }
+  if (options.getAllWsIds) {
+    for (const ws of options.getAllWsIds()) {
+      candidateWsSet.add(normalizeOptionalText(ws));
+    }
+  }
+  for (const wsCandidate of candidateWsSet) {
+    const equivalents = enumerateProjectTaskEquivalentDigests(core, wsCandidate, {
+      allowEmptyLegacyDescription: true,
+      allowLegacyEmptyProviderModel: true,
+    });
+    if (equivalents.some(entry => entry.digest === parsed.digest)) {
+      return 'auto';
+    }
+  }
+
   const hasOriginWs = Object.prototype.hasOwnProperty.call(draft.payload, '_originWorkspaceId');
   const hasOriginDesc = Object.prototype.hasOwnProperty.call(draft.payload, '_originDescription');
   const hasOriginRawDesc = Object.prototype.hasOwnProperty.call(draft.payload, '_originRawDescription');
-  if (!hasOriginWs || !hasOriginDesc || !hasOriginRawDesc) return false;
-  const storedFp = draftRow.requestFingerprint ?? '';
-  if (!storedFp.startsWith('v2:')) return false;
+  if (!hasOriginWs || !hasOriginDesc || !hasOriginRawDesc) return 'ambiguous';
+  const storedFp = draftRow?.requestFingerprint ?? '';
+  if (!storedFp.startsWith('v2:')) return 'ambiguous';
   const originWs = normalizeOptionalText(draft.payload._originWorkspaceId);
   const effectiveDesc = String(draft.payload._originDescription ?? '').trim();
   const pickOriginStr = (originKey: string, fallbackKey: string) => (
@@ -602,7 +632,7 @@ function isVerifiedLegacyExplicitProjectTaskDraft(
     payload: enginePayload,
     directExecute: draft.payload.directExecute === true,
   });
-  return storedFp === rebuiltFp;
+  return storedFp === rebuiltFp ? 'explicit' : 'ambiguous';
 }
 
 /** 将自由文本检索词安全转换为 SQLite FTS5 查询表达式。 */
@@ -1902,6 +1932,23 @@ export class PersonalAssistantRepository {
     return Boolean(row);
   }
 
+  /** P05：读取指定运行时轮次当前已入账的用量统计日（未入账返回 null）。 */
+  getRecordedWatchUsageDay(sessionId: string | null | undefined, turnId: string | null | undefined): string | null {
+    if (!turnId) return null;
+    if (sessionId) {
+      const row = this.store.get<{ usageDay: string }>(
+        'SELECT usage_day AS usageDay FROM assistant_usage_turns WHERE session_id=? AND turn_id=? LIMIT 1',
+        sessionId, turnId,
+      );
+      if (row) return row.usageDay;
+    }
+    const row = this.store.get<{ usageDay: string }>(
+      'SELECT usage_day AS usageDay FROM assistant_usage_turns WHERE turn_id=? LIMIT 1',
+      turnId,
+    );
+    return row?.usageDay ?? null;
+  }
+
   /** K04：判断指定守望槽位（及其关联运行时轮次）是否已有持久化用量记录。 */
   hasRecordedWatchUsage(
     occurrenceKey: string,
@@ -2424,7 +2471,12 @@ export class PersonalAssistantRepository {
     });
   }
 
-  updateWatch(id: string, raw: AssistantWatchPatch, nowDate = new Date()): AssistantWatch {
+  updateWatch(
+    id: string,
+    raw: AssistantWatchPatch,
+    nowDate = new Date(),
+    options?: { deferAbandonOccurrenceKeys?: ReadonlySet<string> },
+  ): AssistantWatch {
     const input = assistantWatchPatchSchema.parse(raw);
     return this.store.transaction(() => {
       const existing = this.getWatch(id);
@@ -2487,6 +2539,8 @@ export class PersonalAssistantRepository {
       const profileTz = this.getProfile().timezone;
       const usageSessionId = this.resolveValidUsageSessionId(existing.originTopicId);
       for (const row of staleEvaluated) {
+        // P04/P05：内存持有未落盘记账证据的槽位严禁在此处提前置 abandoned，交由服务层后台统一恢复。
+        if (options?.deferAbandonOccurrenceKeys?.has(row.occurrenceKey)) continue;
         if (row.usageState === 'waived') {
           this.abandonWatchOccurrence(row.occurrenceKey, 'watch_updated', nowDate, 'waived');
           continue;
@@ -2542,7 +2596,11 @@ export class PersonalAssistantRepository {
     });
   }
 
-  deleteWatch(id: string, nowDate = new Date()): { id: string } {
+  deleteWatch(
+    id: string,
+    nowDate = new Date(),
+    options?: { deferAbandonOccurrenceKeys?: ReadonlySet<string> },
+  ): { id: string } {
     return this.store.transaction(() => {
       const existing = this.getWatch(id);
       if (!existing) throw new ApiError(40401, '守望或计划不存在');
@@ -2568,6 +2626,8 @@ export class PersonalAssistantRepository {
       const profileTz = this.getProfile().timezone;
       const usageSessionId = this.resolveValidUsageSessionId(existing.originTopicId);
       for (const row of pendingRows) {
+        // P04/P05：内存持有未落盘记账证据的槽位严禁删除或置 abandoned，保留记录供后续统一恢复。
+        if (options?.deferAbandonOccurrenceKeys?.has(row.occurrenceKey)) continue;
         const alreadyRecorded = this.hasRecordedWatchUsage(row.occurrenceKey, row.runtimeSessionId, row.runtimeTurnId);
         if (alreadyRecorded) {
           this.store.run('DELETE FROM assistant_watch_occurrences WHERE occurrence_key=?', row.occurrenceKey);
@@ -3145,28 +3205,52 @@ export class PersonalAssistantRepository {
         const parsedKey = draftCore.parsedKey;
         if (parsedKey) {
           let treatAsLegacyExplicit = false;
-          // M01/O06：历史草案的 _originWorkspaceId 与自动键矛盾时，先核验是否为带完整原始快照与匹配指纹的旧版显式键。
+          // M01/O06/P06：历史草案的 _originWorkspaceId 与自动键矛盾时，先用单一权威分类核验是否为证据充分的旧版显式键。
           if (
             Object.prototype.hasOwnProperty.call(draft.payload, '_originWorkspaceId')
             && draftOrigin.kind === 'unknown'
           ) {
-            const escapeLike = (val: string) => val.replaceAll(/[\\%_]/g, '\\$&');
-            const sameTurnConfirmedRows = this.store.all<DraftRow>(
-              `${DRAFT_SELECT}
-               WHERE draft_kind='project_task'
-                 AND status='confirmed'
-                 AND topic_id IS ?
-                 AND id <> ?
-                 AND idempotency_key LIKE ? ESCAPE '\\'`,
-              draft.topicId ?? null,
-              draft.id,
-              `proj:${escapeLike(parsedKey.turnId)}:%`,
-            );
-            const hasConfirmedAutoSibling = sameTurnConfirmedRows.some(r => parseProjectTaskAutoKeyForRecord(mapDraft(r)) !== null);
             const draftRow = this.store.get<DraftRow>(`${DRAFT_SELECT} WHERE id=? LIMIT 1`, draft.id);
-            if (draftRow && isVerifiedLegacyExplicitProjectTaskDraft(draft, draftRow, draftOrigin, hasConfirmedAutoSibling)) {
-              treatAsLegacyExplicit = true;
-              mergedPayload._idempotencyKeySource = 'explicit';
+            const classified = classifyLegacyProjectTaskKeySource(draft, draftRow, {
+              extraCandidateWsIds: [draft.workspaceId ?? null, targetWorkspaceId ?? null],
+              getAllWsIds,
+            });
+            if (classified === 'explicit') {
+              const escapeLike = (val: string) => val.replaceAll(/[\\%_]/g, '\\$&');
+              const sameTurnConfirmedRows = this.store.all<DraftRow>(
+                `${DRAFT_SELECT}
+                 WHERE draft_kind='project_task'
+                   AND status='confirmed'
+                   AND topic_id IS ?
+                   AND id <> ?
+                   AND idempotency_key LIKE ? ESCAPE '\\'`,
+                draft.topicId ?? null,
+                draft.id,
+                `proj:${escapeLike(parsedKey.turnId)}:%`,
+              );
+              // P06：仅拦截同话题同轮次同核心语义字段的非显式键已确认兄弟卡；无关不同标题/正文的显式键任务绝不互相阻断。
+              const hasConflictingSameCoreSibling = sameTurnConfirmedRows.some(r => {
+                const other = mapDraft(r);
+                if (other.title !== draft.title) return false;
+                const coreB = extractProjectTaskOriginCore(other);
+                const sameCore = draftCore.harnessId === coreB.harnessId
+                  && draftCore.providerId === coreB.providerId
+                  && draftCore.modelId === coreB.modelId
+                  && draftCore.modelSource === coreB.modelSource
+                  && draftCore.reasoning === coreB.reasoning
+                  && draftCore.effectiveDescription === coreB.effectiveDescription;
+                if (!sameCore) return false;
+                return classifyLegacyProjectTaskKeySource(other, r, {
+                  extraCandidateWsIds: [other.workspaceId ?? null, draft.workspaceId ?? null, targetWorkspaceId ?? null],
+                  getAllWsIds,
+                }) !== 'explicit';
+              });
+              if (!hasConflictingSameCoreSibling) {
+                treatAsLegacyExplicit = true;
+                mergedPayload._idempotencyKeySource = 'explicit';
+              } else {
+                throw new ApiError(40901, '历史任务草案的原始目标项目与请求键矛盾且存在同语义已确认记录，请人工核对后再操作');
+              }
             } else {
               throw new ApiError(40901, '历史任务草案的原始目标项目与请求键矛盾且无法唯一核实，请人工核对后再操作');
             }
@@ -3822,9 +3906,14 @@ export class PersonalAssistantRepository {
         }
         return cachedAllWsIds;
       };
-      const originWorkspaceMatches = (rec: AssistantActionDraft) => {
-        // N05：显式自定义键与非自动键记录直接按 _originWorkspaceId 比较，绝不要求反推摘要。
-        if (input.explicitIdempotencyKey || !parseProjectTaskAutoKeyForRecord(rec)) {
+      const originWorkspaceMatches = (rec: AssistantActionDraft, recRow?: DraftRow | null) => {
+        // P03/N05：只有真正属于显式键（或非自动键格式）的记录才直接按 _originWorkspaceId 比对；
+        // 已知或可证为 auto 的自动键记录绝不能绕过自动键摘要核验。
+        const classified = classifyLegacyProjectTaskKeySource(rec, recRow, {
+          extraCandidateWsIds: [originWsId, rec.workspaceId ?? null],
+          getAllWsIds,
+        });
+        if (classified === 'explicit') {
           if (Object.prototype.hasOwnProperty.call(rec.payload, '_originWorkspaceId')) {
             return normalizeOptionalText(rec.payload._originWorkspaceId) === originWsId;
           }
@@ -3848,8 +3937,8 @@ export class PersonalAssistantRepository {
         return storedEffective === input.effectiveDescription;
       };
 
-      const assertMatchOrThrow = (rec: AssistantActionDraft, allowEmptyLegacy: boolean) => {
-        if (!matchesCoreFields(rec) || !originWorkspaceMatches(rec) || !effectiveDescMatches(rec, allowEmptyLegacy)) {
+      const assertMatchOrThrow = (rec: AssistantActionDraft, allowEmptyLegacy: boolean, recRow?: DraftRow | null) => {
+        if (!matchesCoreFields(rec) || !originWorkspaceMatches(rec, recRow) || !effectiveDescMatches(rec, allowEmptyLegacy)) {
           throw new ApiError(40901, '相同请求键已被不同内容的任务请求占用，请使用新的请求键');
         }
       };
@@ -3861,12 +3950,17 @@ export class PersonalAssistantRepository {
         if (existingRow) {
           const mapped = mapDraft(existingRow);
           if (mapped.status === 'confirmed' || mapped.status === 'cancelled' || mapped.status === 'expired') {
-            assertMatchOrThrow(mapped, input.rawDescription.trim() === '');
+            assertMatchOrThrow(mapped, input.rawDescription.trim() === '', existingRow);
             return toResultByStatus(mapped);
           }
           // pending：核验原始语义与指纹，避免显式键被不同正文/不同项目覆盖复用。
-          assertMatchOrThrow(mapped, input.rawDescription.trim() === '');
+          assertMatchOrThrow(mapped, input.rawDescription.trim() === '', existingRow);
           const hasOriginWs = Object.prototype.hasOwnProperty.call(mapped.payload, '_originWorkspaceId');
+          const keyClassified = classifyLegacyProjectTaskKeySource(mapped, existingRow, {
+            extraCandidateWsIds: [originWsId, mapped.workspaceId ?? null],
+            getAllWsIds,
+          });
+          // P03：旧版自动键重放时仍按记录真实所属 workspaceId（如过滤后的 null）校验指纹，避免因传入原未授权 wsA 而误报 40901。
           const fpWorkspaceId = hasOriginWs ? originWsId : (mapped.workspaceId ?? null);
           const normalizedSummary = truncateSummary(mapped.summary);
           const reqFp = computeAssistantDraftFingerprint({
@@ -3875,9 +3969,37 @@ export class PersonalAssistantRepository {
             workspaceId: fpWorkspaceId,
             title: input.title,
             summary: normalizedSummary,
-            payload: enginePayload,
+            payload: keyClassified === 'auto' ? mapped.payload : enginePayload,
             directExecute: false,
           });
+          if (keyClassified === 'auto') {
+            // 自动键重放保持原语义与原指纹校验，严禁降级为 explicit 或因模型字段 ''/null 写法差异报错。
+            if (existingRow.requestFingerprint && existingRow.requestFingerprint.startsWith('v2:')) {
+              const expectedFp = hasOriginWs
+                ? computeAssistantDraftFingerprint({
+                    topicId: input.topicId,
+                    draftKind: 'project_task',
+                    workspaceId: originWsId,
+                    title: input.title,
+                    summary: normalizedSummary,
+                    payload: enginePayload,
+                    directExecute: mapped.payload.directExecute === true,
+                  })
+                : computeAssistantDraftFingerprint({
+                    topicId: mapped.topicId,
+                    draftKind: mapped.draftKind,
+                    workspaceId: mapped.workspaceId,
+                    title: mapped.title,
+                    summary: normalizedSummary,
+                    payload: mapped.payload,
+                    directExecute: mapped.payload.directExecute === true,
+                  });
+              if (existingRow.requestFingerprint !== expectedFp) {
+                throw new ApiError(40901, '相同请求键已被不同内容的请求占用，请使用新的请求键');
+              }
+            }
+            return toResultByStatus(mapped);
+          }
           if (!hasOriginWs) {
             this.verifyAndUpgradeDraftFingerprint(
               existingRow,
@@ -3897,8 +4019,9 @@ export class PersonalAssistantRepository {
           } else if (existingRow.requestFingerprint && existingRow.requestFingerprint.startsWith('v2:') && existingRow.requestFingerprint !== reqFp) {
             throw new ApiError(40901, '相同请求键已被不同内容的请求占用，请使用新的请求键');
           }
-          // O06：旧版显式键重放通过全部语义与指纹核验后，补齐 _idempotencyKeySource='explicit'（不递增 revision 避免破坏并发确认锁）。
-          if (mapped.payload._idempotencyKeySource !== 'explicit') {
+          // P03/O06：严禁把已知 auto 或可证为历史自动键的记录降级改写为 explicit；
+          // 仅对无标记且通过全部自动键排除与指纹校验的旧版显式键补齐 _idempotencyKeySource='explicit'。
+          if (mapped.payload._idempotencyKeySource === undefined && keyClassified === 'explicit') {
             const patchedPayload = { ...mapped.payload, _idempotencyKeySource: 'explicit' };
             this.store.run(
               'UPDATE assistant_action_drafts SET payload_json=? WHERE id=?',
