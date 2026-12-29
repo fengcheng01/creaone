@@ -76,7 +76,7 @@ export type ProjectControlWriteOp =
       assigneeKind?: 'agent'; assigneeId?: string | null; linkedSessionId?: string | null;
       outboxRequestId: string; payload: Record<string, unknown> }
   | { type: 'claimOutbox'; id: string }
-  | { type: 'requeueDispatchingOutbox'; id: string; reason: string }
+  | { type: 'requeueDispatchingOutbox'; id: string; reason: string; nextAttemptAt?: string }
   | { type: 'finishOutbox'; id: string; state: 'dispatched' | 'failed' | 'ambiguous'; receipt?: Record<string, unknown>;
       error?: string; run?: Partial<ExecutionRun>; eventMessage?: string; keepActive?: boolean }
   | { type: 'claimNotification'; id: string }
@@ -164,7 +164,7 @@ export class ProjectControlRepository {
       case 'abortReassign': return this.abortReassign(op.taskId, op.revision, op.previousStatus, op.reason, op.previousRunId);
       case 'finishReassign': return this.finishReassign(op);
       case 'claimOutbox': return this.claimOutbox(op.id);
-      case 'requeueDispatchingOutbox': return this.requeueDispatchingOutbox(op.id, op.reason);
+      case 'requeueDispatchingOutbox': return this.requeueDispatchingOutbox(op.id, op.reason, op.nextAttemptAt);
       case 'finishOutbox': return this.finishOutbox(op);
       case 'claimNotification': return this.claimNotification(op.id);
       case 'deliverNotificationAtomic': return this.deliverNotificationAtomic(op.id, op.eventId, op.createdAt);
@@ -682,9 +682,10 @@ export class ProjectControlRepository {
   finishReassign(op: Extract<ProjectControlWriteOp, { type: 'finishReassign' }>): ProjectTask {
     return this.store.transaction(() => {
       const timestamp = now();
+      // H01：转派同步关闭旧运行的 pending 与在途 dispatching 投递，避免重启误处置旧投递。
       this.store.run(
         `UPDATE execution_outbox SET state='cancelled', last_error='任务已转派', updated_at=?
-         WHERE run_id=? AND delivery_kind='execution' AND state='pending'`,
+         WHERE run_id=? AND delivery_kind='execution' AND state IN ('pending','dispatching')`,
         timestamp, op.previousRunId,
       );
       this.store.run(
@@ -767,8 +768,8 @@ export class ProjectControlRepository {
     });
   }
 
-  /** G05：仅在正面证明运行尚未启动且未入队时，将因读取失败滞留的 dispatching 投递安全退回 pending。 */
-  requeueDispatchingOutbox(id: string, reason: string): boolean {
+  /** G05/H05：仅在正面证明运行尚未启动且未入队时，将因读取失败滞留的 dispatching 投递带退避安全退回 pending。 */
+  requeueDispatchingOutbox(id: string, reason: string, nextAttemptAt?: string): boolean {
     return this.store.transaction(() => {
       const timestamp = now();
       const row = this.store.get<{ runId: string; state: string }>(
@@ -781,7 +782,7 @@ export class ProjectControlRepository {
       const info = this.store.run(
         `UPDATE execution_outbox SET state='pending', last_error=?, next_attempt_at=?, updated_at=?
          WHERE id=? AND state='dispatching'`,
-        reason, timestamp, timestamp, id,
+        reason, nextAttemptAt ?? timestamp, timestamp, id,
       );
       return Number(info.changes) === 1;
     });
@@ -1301,6 +1302,14 @@ export class ProjectControlRepository {
         columns.push('ended_at=?'); values.push(timestamp);
       }
       this.store.run(`UPDATE execution_runs SET ${columns.join(', ')} WHERE id=?`, ...values, op.runId);
+      if (op.status === 'cancelled') {
+        // H01：取消运行同步关闭遗留的 pending/dispatching 执行投递，避免重启后再处理旧投递。
+        this.store.run(
+          `UPDATE execution_outbox SET state='cancelled', last_error=coalesce(?, last_error), updated_at=?
+           WHERE run_id=? AND delivery_kind='execution' AND state IN ('pending','dispatching')`,
+          op.reason ?? '执行已取消', timestamp, op.runId,
+        );
+      }
       if (op.notification) {
         this.store.run(
           `INSERT OR IGNORE INTO execution_outbox(

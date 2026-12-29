@@ -20,7 +20,6 @@ import {
   assistantWatchKindSchema,
 } from '../shared/personal-assistant.ts';
 import { scheduleRuleSchema } from '../shared/project-control.ts';
-import { isLegacyTitleCompatibleSummary } from '../storage/personal-assistant-repository.ts';
 import type { PersonalAssistantService } from './personal-assistant-service.ts';
 
 export interface AssistantToolContext {
@@ -309,115 +308,59 @@ export class AssistantToolController {
     );
     // T03：分离面向用户的界面提示与任务执行正文；未填描述或纯空格时使用任务标题。
     const effectiveTaskPrompt = input.description.trim() ? input.description.trim() : input.title.trim();
-    const buildDefaultKey = (descValue: string) => `proj:${context.turnId}:${isDirect ? 'direct' : 'confirm'}:${stableDigest({
+    const requestBaseFields = {
       topicId: context.sessionId,
       workspaceId: explicitWorkspaceId,
       title: input.title,
-      description: descValue,
       harnessId: input.harnessId ?? null,
       providerId: input.providerId ?? null,
       modelId: input.modelId ?? null,
       modelSource: input.modelSource ?? null,
       reasoning: input.reasoning ?? null,
-    })}`;
-    // P0-03/F03/G03：默认请求键同时核对新版键与仅标题旧键；命中已选项目确认的旧卡时直接返回原结果，严禁再次建待确认卡。
-    const expectedDraftWsId = explicitWorkspaceId && svc.repository.isWorkspaceAuthorized(explicitWorkspaceId, profile)
-      ? explicitWorkspaceId
-      : null;
-    const newKey = buildDefaultKey(effectiveTaskPrompt);
-    let idempotencyKey = input.idempotencyKey ?? newKey;
-    if (!input.idempotencyKey) {
-      const legacyKey = input.description.trim() === '' ? buildDefaultKey(input.description) : newKey;
-      const newKeyRecord = svc.repository.getDraftByIdempotencyKey(newKey);
-      const legacyRecord = !newKeyRecord && legacyKey !== newKey
-        ? svc.repository.getDraftByIdempotencyKey(legacyKey)
-        : null;
-      const matchedRecord = newKeyRecord ?? legacyRecord;
-      const matchesCoreFields = (rec: NonNullable<typeof matchedRecord>) => (
-        rec.draftKind === 'project_task'
-        && (rec.topicId ?? null) === context.sessionId
-        && (rec.payload.directExecute === true) === isDirect
-        && rec.title === input.title
-        && (typeof rec.payload.description !== 'string' || rec.payload.description.trim() === '' || rec.payload.description === effectiveTaskPrompt)
-        && (rec.payload.harnessId ?? undefined) === (input.harnessId ?? undefined)
-        && (rec.payload.providerId ?? undefined) === (input.providerId ?? undefined)
-        && (rec.payload.modelId ?? undefined) === (input.modelId ?? undefined)
-        && (rec.payload.modelSource ?? undefined) === (input.modelSource ?? undefined)
-        && (rec.payload.reasoning ?? undefined) === (input.reasoning ?? undefined)
-      );
-      if (
-        !isDirect
-        && matchedRecord
-        && matchedRecord.status === 'confirmed'
-        && matchesCoreFields(matchedRecord)
-        && (legacyRecord !== matchedRecord || isLegacyTitleCompatibleSummary(matchedRecord.summary, matchedRecord.title))
-      ) {
-        const hasOriginWs = Object.prototype.hasOwnProperty.call(matchedRecord.payload, '_originWorkspaceId');
-        const originMatches = hasOriginWs
-          ? ((matchedRecord.payload._originWorkspaceId ?? null) === expectedDraftWsId)
-          : (expectedDraftWsId === null || (matchedRecord.workspaceId ?? null) === expectedDraftWsId);
-        if (originMatches) {
-          return {
-            status: 'started',
-            duplicate: true,
-            draft: matchedRecord,
-            taskId: matchedRecord.resultEntityKind === 'project_task' ? (matchedRecord.resultEntityId ?? undefined) : undefined,
-            runId: matchedRecord.executionRunId ?? undefined,
-            outboxId: matchedRecord.outboxId ?? undefined,
-          };
-        }
-      }
-      if (
-        legacyRecord
-        && matchesCoreFields(legacyRecord)
-        && (legacyRecord.workspaceId ?? null) === expectedDraftWsId
-        && isLegacyTitleCompatibleSummary(legacyRecord.summary, legacyRecord.title)
-      ) {
-        idempotencyKey = legacyKey;
-      }
-    }
-
-    // 多授权项目且未明确指定目标时：生成持久化待确认草案供用户在卡片内显式选定，严禁盲猜第一个项目。
-    if (!isDirect || !explicitWorkspaceId) {
-      const { draft, duplicate } = svc.createDraft({
-        topicId: context.sessionId,
-        workspaceId: explicitWorkspaceId && svc.repository.isWorkspaceAuthorized(explicitWorkspaceId, profile)
-          ? explicitWorkspaceId : null,
-        draftKind: 'project_task',
-        title: input.title,
-        summary: !explicitWorkspaceId
-          ? '请选择要执行的目标已授权项目（系统不会默认选第一个项目）'
-          : profile.permissionCap === 'read_only'
-            ? '当前权限上限为只读保护，请调整权限后再确认执行'
-            : '目标项目未获授权，请先核对授权范围',
-        payload: {
-          description: effectiveTaskPrompt,
-          ...(input.harnessId ? { harnessId: input.harnessId } : {}),
-          ...(input.providerId ? { providerId: input.providerId } : {}),
-          ...(input.modelId ? { modelId: input.modelId } : {}),
-          ...(input.modelSource ? { modelSource: input.modelSource } : {}),
-          ...(input.reasoning ? { reasoning: input.reasoning } : {}),
-        },
-        idempotencyKey,
-      });
-      return { status: 'awaiting_confirmation', duplicate, draft };
-    }
-
-    // 目标明确、已授权且为 standard 权限：直接幂等创建并启动（附撤销/停止出口，避免双重弹窗）。
-    const result = svc.createProjectTaskDirect({
-      workspaceId: explicitWorkspaceId,
-      topicId: context.sessionId,
-      title: input.title,
+    };
+    // H02：稳定新默认主键不含 direct/confirm 动态权限段，防止权限变更并确认后重放双建任务。
+    const primaryKey = `proj:${context.turnId}:req:${stableDigest({
+      ...requestBaseFields,
       description: effectiveTaskPrompt,
-      idempotencyKey,
-      autoStart: true,
+    })}`;
+    const legacyKeys: Array<{ key: string; descriptionValue: string; directFlag: boolean }> = [];
+    for (const mode of ['confirm', 'direct'] as const) {
+      const directFlag = mode === 'direct';
+      legacyKeys.push({
+        key: `proj:${context.turnId}:${mode}:${stableDigest({ ...requestBaseFields, description: effectiveTaskPrompt })}`,
+        descriptionValue: effectiveTaskPrompt,
+        directFlag,
+      });
+      if (input.description.trim() === '') {
+        legacyKeys.push({
+          key: `proj:${context.turnId}:${mode}:${stableDigest({ ...requestBaseFields, description: input.description })}`,
+          descriptionValue: input.description,
+          directFlag,
+        });
+      }
+    }
+    const summaryForDraft = !explicitWorkspaceId
+      ? '请选择要执行的目标已授权项目（系统不会默认选第一个项目）'
+      : profile.permissionCap === 'read_only'
+        ? '当前权限上限为只读保护，请调整权限后再确认执行'
+        : '目标项目未获授权，请先核对授权范围';
+    return svc.resolveOrCreateProjectTaskFromTool({
+      topicId: context.sessionId,
+      explicitWorkspaceId,
+      title: input.title,
+      effectiveDescription: effectiveTaskPrompt,
+      rawDescription: input.description,
+      isDirect,
+      ...(input.idempotencyKey ? { explicitIdempotencyKey: input.idempotencyKey } : {}),
+      primaryKey,
+      legacyKeys,
+      summaryForDraft,
       ...(input.harnessId ? { harnessId: input.harnessId } : {}),
       ...(input.providerId ? { providerId: input.providerId } : {}),
       ...(input.modelId ? { modelId: input.modelId } : {}),
       ...(input.modelSource ? { modelSource: input.modelSource } : {}),
       ...(input.reasoning ? { reasoning: input.reasoning } : {}),
     });
-    return { status: 'started', ...result };
   }
 }
 

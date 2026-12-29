@@ -2235,6 +2235,296 @@ export class PersonalAssistantRepository {
     );
   }
 
+  /**
+   * H02/H07：工具入口单事务查重、等价核验与创建，严格按持久状态构造返回结果。
+   * - 新默认键不含 direct/confirm 动态权限段，防止“只读创建待确认 -> 切标准并确认 -> 重放”双建任务；
+   * - 同时兼容既有 confirm/direct 旧键（含空描述过渡），跨项目或跨正文一律抛 40901。
+   */
+  resolveOrCreateProjectTaskFromToolAtomic(
+    input: {
+      topicId: string;
+      explicitWorkspaceId: string | null;
+      title: string;
+      effectiveDescription: string;
+      rawDescription: string;
+      isDirect: boolean;
+      explicitIdempotencyKey?: string;
+      primaryKey: string;
+      legacyKeys: Array<{ key: string; descriptionValue: string; directFlag: boolean }>;
+      summaryForDraft: string;
+      harnessId?: string;
+      providerId?: string;
+      modelId?: string;
+      modelSource?: 'default' | 'native' | 'creaone';
+      reasoning?: 'auto' | 'low' | 'medium' | 'high';
+    },
+    nowDate = new Date(),
+  ): {
+    status: 'started' | 'awaiting_confirmation' | 'cancelled' | 'expired';
+    duplicate: boolean;
+    draft: AssistantActionDraft;
+    taskId?: string;
+    runId?: string;
+    outboxId?: string;
+  } {
+    const enginePayload: Record<string, unknown> = {
+      description: input.effectiveDescription,
+      ...(input.harnessId ? { harnessId: input.harnessId } : {}),
+      ...(input.providerId ? { providerId: input.providerId } : {}),
+      ...(input.modelId ? { modelId: input.modelId } : {}),
+      ...(input.modelSource ? { modelSource: input.modelSource } : {}),
+      ...(input.reasoning ? { reasoning: input.reasoning } : {}),
+    };
+    const toResultByStatus = (mapped: AssistantActionDraft): {
+      status: 'started' | 'awaiting_confirmation' | 'cancelled' | 'expired';
+      duplicate: true;
+      draft: AssistantActionDraft;
+      taskId?: string;
+      runId?: string;
+      outboxId?: string;
+    } => {
+      if (mapped.status === 'confirmed') {
+        return {
+          status: 'started',
+          duplicate: true,
+          draft: mapped,
+          taskId: mapped.resultEntityKind === 'project_task' ? (mapped.resultEntityId ?? undefined) : undefined,
+          runId: mapped.executionRunId ?? undefined,
+          outboxId: mapped.outboxId ?? undefined,
+        };
+      }
+      if (mapped.status === 'cancelled') return { status: 'cancelled', duplicate: true, draft: mapped };
+      if (mapped.status === 'expired') return { status: 'expired', duplicate: true, draft: mapped };
+      return { status: 'awaiting_confirmation', duplicate: true, draft: mapped };
+    };
+
+    // 先独立检查候选键是否已存在 pending 但过期，确保持久置为 expired 不被后续事务回滚。
+    const keysToCheck = input.explicitIdempotencyKey
+      ? [input.explicitIdempotencyKey]
+      : [input.primaryKey, ...input.legacyKeys.map(k => k.key)];
+    for (const candidateKey of keysToCheck) {
+      const pre = this.getDraftByIdempotencyKey(candidateKey);
+      if (pre && pre.status === 'pending' && Date.parse(pre.expiresAt) <= nowDate.getTime()) {
+        this.store.run(
+          `UPDATE assistant_action_drafts SET status='expired', revision=revision+1, resolved_at=?
+           WHERE id=? AND status='pending'`,
+          nowDate.toISOString(), pre.id,
+        );
+      }
+    }
+
+    return this.store.transaction(() => {
+      const profile = this.getProfile();
+      const expectedDraftWsId = input.explicitWorkspaceId && this.isWorkspaceAuthorized(input.explicitWorkspaceId, profile)
+        ? input.explicitWorkspaceId
+        : null;
+      const matchesCoreFields = (rec: AssistantActionDraft) => (
+        rec.draftKind === 'project_task'
+        && (rec.topicId ?? null) === input.topicId
+        && rec.title === input.title
+        && (rec.payload.harnessId ?? undefined) === (input.harnessId ?? undefined)
+        && (rec.payload.providerId ?? undefined) === (input.providerId ?? undefined)
+        && (rec.payload.modelId ?? undefined) === (input.modelId ?? undefined)
+        && (rec.payload.modelSource ?? undefined) === (input.modelSource ?? undefined)
+        && (rec.payload.reasoning ?? undefined) === (input.reasoning ?? undefined)
+      );
+      const originWorkspaceMatches = (rec: AssistantActionDraft) => {
+        if (Object.prototype.hasOwnProperty.call(rec.payload, '_originWorkspaceId')) {
+          return (rec.payload._originWorkspaceId ?? null) === expectedDraftWsId;
+        }
+        // 历史未记录 _originWorkspaceId 的已确认待确认卡：仅当原请求未指定项目时视作由用户选定项目确认。
+        if (rec.status === 'confirmed' && rec.payload.directExecute !== true && expectedDraftWsId === null) {
+          return true;
+        }
+        return (rec.workspaceId ?? null) === expectedDraftWsId;
+      };
+      const effectiveDescMatches = (rec: AssistantActionDraft, allowEmptyLegacy: boolean) => {
+        const storedDesc = typeof rec.payload.description === 'string' ? rec.payload.description.trim() : '';
+        if (storedDesc === input.effectiveDescription) return true;
+        if (allowEmptyLegacy && storedDesc === '' && isLegacyTitleCompatibleSummary(rec.summary, rec.title)) {
+          return true;
+        }
+        const storedEffective = resolveEffectiveProjectTaskDescription(rec.payload, rec.summary, rec.title);
+        return storedEffective === input.effectiveDescription;
+      };
+
+      const assertMatchOrThrow = (rec: AssistantActionDraft, allowEmptyLegacy: boolean) => {
+        if (!matchesCoreFields(rec) || !originWorkspaceMatches(rec) || !effectiveDescMatches(rec, allowEmptyLegacy)) {
+          throw new ApiError(40901, '相同请求键已被不同内容的任务请求占用，请使用新的请求键');
+        }
+      };
+
+      if (input.explicitIdempotencyKey) {
+        const existingRow = this.store.get<DraftRow>(
+          `${DRAFT_SELECT} WHERE idempotency_key=? LIMIT 1`, input.explicitIdempotencyKey,
+        );
+        if (existingRow) {
+          const mapped = mapDraft(existingRow);
+          if (mapped.status === 'confirmed' || mapped.status === 'cancelled' || mapped.status === 'expired') {
+            assertMatchOrThrow(mapped, input.rawDescription.trim() === '');
+            return toResultByStatus(mapped);
+          }
+          // pending：核验核心语义与指纹，避免显式键被不同正文/不同项目覆盖复用。
+          assertMatchOrThrow(mapped, input.rawDescription.trim() === '');
+          const normalizedSummary = truncateSummary(mapped.summary);
+          const reqFp = computeAssistantDraftFingerprint({
+            topicId: input.topicId,
+            draftKind: 'project_task',
+            workspaceId: expectedDraftWsId,
+            title: input.title,
+            summary: normalizedSummary,
+            payload: enginePayload,
+            directExecute: false,
+          });
+          this.verifyAndUpgradeDraftFingerprint(
+            existingRow,
+            mapped,
+            reqFp,
+            false,
+            '相同请求键已被不同内容的请求占用，请使用新的请求键',
+            {
+              topicId: input.topicId,
+              draftKind: 'project_task',
+              workspaceId: expectedDraftWsId,
+              title: input.title,
+              summary: normalizedSummary,
+              payload: enginePayload,
+            },
+          );
+          return toResultByStatus(mapped);
+        }
+      } else {
+        // 默认键查找：先查稳定新主键，再查历史兼容旧键（跨 direct/confirm 模式）。
+        const primaryRow = this.store.get<DraftRow>(
+          `${DRAFT_SELECT} WHERE idempotency_key=? LIMIT 1`, input.primaryKey,
+        );
+        if (primaryRow) {
+          const mapped = mapDraft(primaryRow);
+          assertMatchOrThrow(mapped, input.rawDescription.trim() === '');
+          return toResultByStatus(mapped);
+        }
+        for (const legacy of input.legacyKeys) {
+          const legacyRow = this.store.get<DraftRow>(
+            `${DRAFT_SELECT} WHERE idempotency_key=? LIMIT 1`, legacy.key,
+          );
+          if (!legacyRow) continue;
+          const mapped = mapDraft(legacyRow);
+          const allowEmpty = legacy.descriptionValue.trim() === '' && input.rawDescription.trim() === '';
+          if (
+            !matchesCoreFields(mapped)
+            || !originWorkspaceMatches(mapped)
+            || !effectiveDescMatches(mapped, allowEmpty)
+          ) {
+            throw new ApiError(40901, '相同请求键已被不同内容的任务请求占用，请使用新的请求键');
+          }
+          if (mapped.status === 'pending' && legacyRow.requestFingerprint && !legacyRow.requestFingerprint.startsWith('v2:')) {
+            const reqFp = computeAssistantDraftFingerprint({
+              topicId: input.topicId,
+              draftKind: 'project_task',
+              workspaceId: mapped.workspaceId,
+              title: input.title,
+              summary: truncateSummary(mapped.summary),
+              payload: enginePayload,
+              directExecute: legacy.directFlag,
+            });
+            try {
+              this.verifyAndUpgradeDraftFingerprint(
+                legacyRow,
+                mapped,
+                reqFp,
+                legacy.directFlag,
+                '相同请求键已被不同内容的任务请求占用，请使用新的请求键',
+                {
+                  topicId: input.topicId,
+                  draftKind: 'project_task',
+                  workspaceId: mapped.workspaceId,
+                  title: input.title,
+                  summary: truncateSummary(mapped.summary),
+                  payload: enginePayload,
+                },
+              );
+            } catch {
+              // 已被人工改写且无法还原旧指纹的记录直接按冲突拦截。
+              throw new ApiError(40901, '相同请求键已被不同内容的任务请求占用，请使用新的请求键');
+            }
+          }
+          return toResultByStatus(mapped);
+        }
+      }
+
+      const idempotencyKey = input.explicitIdempotencyKey ?? input.primaryKey;
+      const now = nowDate.toISOString();
+      const expiresAt = new Date(nowDate.getTime() + 24 * 60 * 60_000).toISOString();
+      if (!input.isDirect || !input.explicitWorkspaceId) {
+        const normalizedSummary = truncateSummary(input.summaryForDraft);
+        const fingerprint = computeAssistantDraftFingerprint({
+          topicId: input.topicId,
+          draftKind: 'project_task',
+          workspaceId: expectedDraftWsId,
+          title: input.title,
+          summary: normalizedSummary,
+          payload: enginePayload,
+          directExecute: false,
+        });
+        const id = `draft-${randomUUID()}`;
+        this.store.run(
+          `INSERT INTO assistant_action_drafts(
+            id, topic_id, origin_message_id, workspace_id, draft_kind, title, summary,
+            payload_json, request_fingerprint, status, revision, idempotency_key, expires_at, created_at
+          ) VALUES (?, ?, NULL, ?, 'project_task', ?, ?, ?, ?, 'pending', 1, ?, ?, ?)`,
+          id, input.topicId, expectedDraftWsId, input.title, normalizedSummary,
+          JSON.stringify(enginePayload), fingerprint, idempotencyKey, expiresAt, now,
+        );
+        return { status: 'awaiting_confirmation', duplicate: false, draft: this.getDraft(id)! };
+      }
+
+      // 直接执行路径：同事务复核预算、授权与权限上限并写入唯一任务实体（保存 _originWorkspaceId）。
+      const usage = this.getDailyUsageSummary(nowDate);
+      if (usage.exceeded && profile.budgetExceededAction === 'block_new') {
+        throw new ApiError(42901, `已达今日预算上限：${usage.reasons.join('；')}`);
+      }
+      if (!this.isWorkspaceAuthorized(input.explicitWorkspaceId, profile)) {
+        throw new ApiError(40301, '目标项目未获授权，请先在授权范围中启用');
+      }
+      if (profile.permissionCap === 'read_only') {
+        throw new ApiError(40301, '当前权限上限为只读保护，无法启动项目写入任务');
+      }
+      const directPayload: Record<string, unknown> = {
+        ...enginePayload,
+        autoStart: true,
+        directExecute: true,
+      };
+      const normalizedSummary = truncateSummary(input.effectiveDescription || input.title);
+      const fingerprint = computeAssistantDraftFingerprint({
+        topicId: input.topicId,
+        draftKind: 'project_task',
+        workspaceId: input.explicitWorkspaceId,
+        title: input.title,
+        summary: normalizedSummary,
+        payload: directPayload,
+        directExecute: true,
+      });
+      const id = `draft-${randomUUID()}`;
+      this.store.run(
+        `INSERT INTO assistant_action_drafts(
+          id, topic_id, origin_message_id, workspace_id, draft_kind, title, summary,
+          payload_json, request_fingerprint, status, revision, idempotency_key, expires_at, created_at
+        ) VALUES (?, ?, NULL, ?, 'project_task', ?, ?, ?, ?, 'pending', 1, ?, ?, ?)`,
+        id, input.topicId, input.explicitWorkspaceId, input.title, normalizedSummary,
+        JSON.stringify(directPayload), fingerprint, idempotencyKey, expiresAt, now,
+      );
+      const created = this.getDraft(id)!;
+      const inserted = this.insertProjectTaskEntities(
+        created,
+        input.explicitWorkspaceId,
+        { ...directPayload, _originWorkspaceId: input.explicitWorkspaceId },
+        profile,
+        now,
+      );
+      return { status: 'started', ...inserted };
+    });
+  }
+
   /** 计算指定日期的个人助手预算与主动频率汇总。 */
   getDailyUsageSummary(date = new Date()): AssistantUsageSummary {
     const profile = this.getProfile();

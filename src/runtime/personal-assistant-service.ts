@@ -24,6 +24,7 @@ import {
   type AssistantWatchTriggerResult,
 } from '../shared/personal-assistant.ts';
 import { nextScheduleDue } from '../shared/project-control.ts';
+import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 import { detectGitRepo, git } from '../storage/git-checkpoints.ts';
 import { PersonalAssistantRepository } from '../storage/personal-assistant-repository.ts';
@@ -293,6 +294,17 @@ function localDay(date: Date, timeZone: string): string {
   }
 }
 
+/** H06：守望已完成判定但游标写入遇存储异常时的待结算记录，避免下次调度重复调用探针。 */
+type PendingWatchSettlement = {
+  occurrenceKey: string;
+  expectedRevision: number;
+  apply: () => { triggered?: boolean; failed?: boolean; skipped?: boolean };
+};
+
+function isWatchConcurrencyError(error: unknown): boolean {
+  return error instanceof ApiError && (error.code === 40401 || error.code === 40901);
+}
+
 /**
  * V2.1 全局唯一长期个人助手领域服务。
  * 统一负责免打扰分级执行、单事务幂等确认、预算/频率门禁、
@@ -315,6 +327,8 @@ export class PersonalAssistantService {
   private readonly schedulerRetryBaseMs: number;
   private readonly schedulerRetryMaxMs: number;
   /** 记录当前活跃的完整轮次守望检查会话，以便 task_usage 准确计为 kind='watch'。 */
+  /** H06：暂存已完成检查但游标推进因存储异常失败的守望结算（上限 256 FIFO），恢复后只重试结算不重跑探针。 */
+  private readonly pendingWatchSettlements = new Map<string, PendingWatchSettlement>();
   private readonly watchCheckSessions = new Set<string>();
   private timer?: ReturnType<typeof setTimeout>;
   private readonly activeTasks = new Set<Promise<void>>();
@@ -469,10 +483,13 @@ export class PersonalAssistantService {
       );
     }
     if (this.disposed || this.signal?.aborted) return;
-    if (!cycleHadError) {
+    // H08：必须先执行重排并确认无异常后才归零连续失败计数，确保 reschedule 自身持续失败也能指数退避。
+    const rescheduledOk = this.reschedule(
+      cycleHadError ? this.computeRetryBackoffMs(this.consecutiveSchedulerFailures) : undefined,
+    );
+    if (!cycleHadError && rescheduledOk && !this.disposed && !this.signal?.aborted) {
       this.consecutiveSchedulerFailures = 0;
     }
-    this.reschedule(cycleHadError ? this.computeRetryBackoffMs(this.consecutiveSchedulerFailures) : undefined);
   }
 
   private armTimer(waitMs: number): void {
@@ -508,12 +525,13 @@ export class PersonalAssistantService {
     }
   }
 
-  /** 根据库内最早到期守望与自动记忆整理槽位重排定时器（R06：全局关闭主动提醒时排除守望，避免空转）。 */
-  reschedule(minDelayMs?: number): void {
+  /** 根据库内最早到期守望与自动记忆整理槽位重排定时器（R06：全局关闭主动提醒时排除守望，避免空转）。返回是否正常完成排期。 */
+  reschedule(minDelayMs?: number): boolean {
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
-    if (this.disposed || this.signal?.aborted) return;
+    if (this.disposed || this.signal?.aborted) return true;
     let waitMs: number | null = null;
+    let succeeded = true;
     try {
       const candidates: number[] = [];
       const profile = this.getProfile();
@@ -532,7 +550,7 @@ export class PersonalAssistantService {
         if (minDelayMs !== undefined && (profile.proactiveEnabled || profile.memoryUpkeepEnabled)) {
           waitMs = minDelayMs;
         } else {
-          return;
+          return true;
         }
       } else {
         const earliestMs = Math.min(...candidates);
@@ -540,13 +558,15 @@ export class PersonalAssistantService {
         waitMs = minDelayMs !== undefined ? Math.max(normalWaitMs, minDelayMs) : normalWaitMs;
       }
     } catch (error) {
-      if (this.disposed || this.signal?.aborted) return;
+      if (this.disposed || this.signal?.aborted) return false;
+      succeeded = false;
       this.consecutiveSchedulerFailures += 1;
       const backoffMs = this.computeRetryBackoffMs(this.consecutiveSchedulerFailures);
       this.reportSchedulerError('reschedule', error, backoffMs);
       waitMs = backoffMs;
     }
     this.armTimer(waitMs);
+    return succeeded;
   }
 
   getProfile(): AssistantProfile {
@@ -1176,6 +1196,34 @@ export class PersonalAssistantService {
       let triggered = 0;
       let skipped = 0;
       let failed = 0;
+      let firstStorageError: unknown;
+      const rememberSettlement = (watchId: string, settlement: PendingWatchSettlement) => {
+        this.pendingWatchSettlements.set(watchId, settlement);
+        if (this.pendingWatchSettlements.size <= 256) return;
+        const oldest = this.pendingWatchSettlements.keys().next().value;
+        if (oldest !== undefined) this.pendingWatchSettlements.delete(oldest);
+      };
+      const applySettlement = (watchId: string, settlement: PendingWatchSettlement): boolean => {
+        try {
+          const res = settlement.apply();
+          this.pendingWatchSettlements.delete(watchId);
+          if (res.triggered) triggered += 1;
+          else if (res.failed) failed += 1;
+          else skipped += 1;
+          return true;
+        } catch (error) {
+          if (isWatchConcurrencyError(error)) {
+            this.pendingWatchSettlements.delete(watchId);
+            skipped += 1;
+            return true;
+          }
+          // H06：存储异常绝不能误当成并发编辑静默吞掉；暂存待结算项并记入错误待退避重试。
+          rememberSettlement(watchId, settlement);
+          firstStorageError ??= error;
+          skipped += 1;
+          return false;
+        }
+      };
       try {
         do {
           this.tickAgain = false;
@@ -1192,9 +1240,21 @@ export class PersonalAssistantService {
             skipped += 1;
             continue;
           }
-          checked += 1;
           const scheduledFor = watch.nextDueAt ?? now.toISOString();
           const occurrenceKey = `watch:${watch.id}:${scheduledFor}:gen${watch.cursorGeneration}`;
+          // H06：若同计划时点与版本存在待重试的游标结算，优先重试结算，严禁重复调用探针或重复记账。
+          const pendingSettlement = this.pendingWatchSettlements.get(watch.id);
+          if (pendingSettlement) {
+            if (
+              pendingSettlement.occurrenceKey === occurrenceKey
+              && pendingSettlement.expectedRevision === watch.revision
+            ) {
+              applySettlement(watch.id, pendingSettlement);
+              continue;
+            }
+            this.pendingWatchSettlements.delete(watch.id);
+          }
+          checked += 1;
           const nextFutureDue = nextScheduleDue(watch.rule, watch.timezone, now);
 
           // 1. until_at 到期自动停用。
@@ -1202,35 +1262,43 @@ export class PersonalAssistantService {
             const untilRaw = typeof watch.watchCondition.untilAt === 'string' ? watch.watchCondition.untilAt : '';
             const untilMs = untilRaw ? Date.parse(untilRaw) : NaN;
             if (Number.isFinite(untilMs) && now.getTime() >= untilMs) {
-              try {
-                const updated = this.repository.advanceWatchAfterCheck(watch.id, {
-                  expectedRevision: watch.revision,
-                  enabled: false,
-                  nextDueAt: null,
-                  lastResult: { at: now.toISOString(), status: 'expired', summary: '已达截止时间，守望已自动停用' },
-                  nowDate: now,
-                });
-                this.emit({ entity: 'watch', action: 'updated', id: updated.id, revision: updated.revision });
-              } catch { /* 并发已变更则放弃 */ }
-              skipped += 1;
+              applySettlement(watch.id, {
+                occurrenceKey,
+                expectedRevision: watch.revision,
+                apply: () => {
+                  const updated = this.repository.advanceWatchAfterCheck(watch.id, {
+                    expectedRevision: watch.revision,
+                    enabled: false,
+                    nextDueAt: null,
+                    lastResult: { at: now.toISOString(), status: 'expired', summary: '已达截止时间，守望已自动停用' },
+                    nowDate: now,
+                  });
+                  this.emit({ entity: 'watch', action: 'updated', id: updated.id, revision: updated.revision });
+                  return { skipped: true };
+                },
+              });
               continue;
             }
           }
 
           // 2. 实时复核授权：撤销后立即停用并记录 skipped。
           if (watch.workspaceId && !this.repository.isWorkspaceAuthorized(watch.workspaceId)) {
-            try {
-              const updated = this.repository.advanceWatchAfterCheck(watch.id, {
-                expectedRevision: watch.revision,
-                enabled: false,
-                nextDueAt: null,
-                lastResult: { at: now.toISOString(), status: 'revoked', summary: '项目授权已撤销，已自动暂停' },
-                nowDate: now,
-                skipRun: { occurrenceKey, scheduledFor, reason: 'workspace_authorization_revoked' },
-              });
-              this.emit({ entity: 'watch', action: 'updated', id: updated.id, revision: updated.revision });
-            } catch { /* 并发已变更则放弃 */ }
-            skipped += 1;
+            applySettlement(watch.id, {
+              occurrenceKey,
+              expectedRevision: watch.revision,
+              apply: () => {
+                const updated = this.repository.advanceWatchAfterCheck(watch.id, {
+                  expectedRevision: watch.revision,
+                  enabled: false,
+                  nextDueAt: null,
+                  lastResult: { at: now.toISOString(), status: 'revoked', summary: '项目授权已撤销，已自动暂停' },
+                  nowDate: now,
+                  skipRun: { occurrenceKey, scheduledFor, reason: 'workspace_authorization_revoked' },
+                });
+                this.emit({ entity: 'watch', action: 'updated', id: updated.id, revision: updated.revision });
+                return { skipped: true };
+              },
+            });
             continue;
           }
 
@@ -1238,17 +1306,21 @@ export class PersonalAssistantService {
           const nextAfterScheduled = nextScheduleDue(watch.rule, watch.timezone, new Date(scheduledFor));
           const missedMultiple = Boolean(nextAfterScheduled && Date.parse(nextAfterScheduled) <= now.getTime());
           if (watch.catchUpPolicy === 'skip' && missedMultiple) {
-            try {
-              this.repository.advanceWatchAfterCheck(watch.id, {
-                expectedRevision: watch.revision,
-                requireEnabled: true,
-                nextDueAt: nextFutureDue,
-                lastResult: { at: now.toISOString(), status: 'skipped_catchup', summary: '错过多个周期，按策略跳过补跑' },
-                nowDate: now,
-                skipRun: { occurrenceKey, scheduledFor, reason: 'catch_up_skip' },
-              });
-            } catch { /* 并发已变更则放弃 */ }
-            skipped += 1;
+            applySettlement(watch.id, {
+              occurrenceKey,
+              expectedRevision: watch.revision,
+              apply: () => {
+                this.repository.advanceWatchAfterCheck(watch.id, {
+                  expectedRevision: watch.revision,
+                  requireEnabled: true,
+                  nextDueAt: nextFutureDue,
+                  lastResult: { at: now.toISOString(), status: 'skipped_catchup', summary: '错过多个周期，按策略跳过补跑' },
+                  nowDate: now,
+                  skipRun: { occurrenceKey, scheduledFor, reason: 'catch_up_skip' },
+                });
+                return { skipped: true };
+              },
+            });
             continue;
           }
 
@@ -1259,34 +1331,42 @@ export class PersonalAssistantService {
           );
           if (existingRun) {
             const shouldStop = watch.stopPolicy === 'once_on_trigger';
-            try {
-              this.repository.advanceWatchAfterCheck(watch.id, {
-                expectedRevision: watch.revision,
-                requireEnabled: true,
-                enabled: shouldStop ? false : watch.enabled,
-                nextDueAt: shouldStop ? null : nextFutureDue,
-                lastResult: { at: now.toISOString(), status: 'deduplicated', runId: existingRun.id },
-                nowDate: now,
-              });
-            } catch { /* 并发已变更则放弃 */ }
-            skipped += 1;
+            applySettlement(watch.id, {
+              occurrenceKey,
+              expectedRevision: watch.revision,
+              apply: () => {
+                this.repository.advanceWatchAfterCheck(watch.id, {
+                  expectedRevision: watch.revision,
+                  requireEnabled: true,
+                  enabled: shouldStop ? false : watch.enabled,
+                  nextDueAt: shouldStop ? null : nextFutureDue,
+                  lastResult: { at: now.toISOString(), status: 'deduplicated', runId: existingRun.id },
+                  nowDate: now,
+                });
+                return { skipped: true };
+              },
+            });
             continue;
           }
 
           // 6. 预算与频率门禁检查。
           const gate = this.canRunProactive('watch', now);
           if (!gate.allowed) {
-            try {
-              this.repository.advanceWatchAfterCheck(watch.id, {
-                expectedRevision: watch.revision,
-                requireEnabled: true,
-                nextDueAt: nextFutureDue,
-                lastResult: { at: now.toISOString(), status: 'budget_blocked', summary: gate.reason ?? '预算或频率受限' },
-                nowDate: now,
-                skipRun: { occurrenceKey, scheduledFor, reason: gate.reason ?? 'budget_blocked' },
-              });
-            } catch { /* 并发已变更则放弃 */ }
-            skipped += 1;
+            applySettlement(watch.id, {
+              occurrenceKey,
+              expectedRevision: watch.revision,
+              apply: () => {
+                this.repository.advanceWatchAfterCheck(watch.id, {
+                  expectedRevision: watch.revision,
+                  requireEnabled: true,
+                  nextDueAt: nextFutureDue,
+                  lastResult: { at: now.toISOString(), status: 'budget_blocked', summary: gate.reason ?? '预算或频率受限' },
+                  nowDate: now,
+                  skipRun: { occurrenceKey, scheduledFor, reason: gate.reason ?? 'budget_blocked' },
+                });
+                return { skipped: true };
+              },
+            });
             continue;
           }
 
@@ -1342,22 +1422,27 @@ export class PersonalAssistantService {
           const settleNow = this.now();
           const settleNextDue = nextScheduleDue(watch.rule, watch.timezone, settleNow);
           if (outcome.status === 'failed') {
-            const failRes = this.repository.recordFailedWatchRunAtomic(watch.id, {
-              expectedRevision: watch.revision,
+            applySettlement(watch.id, {
               occurrenceKey,
-              scheduledFor,
-              error: outcome.error || outcome.summary,
-              summary: outcome.summary,
-              evidence: outcome.evidence,
-              nextDueAt: settleNextDue,
-              nowDate: settleNow,
+              expectedRevision: watch.revision,
+              apply: () => {
+                const failRes = this.repository.recordFailedWatchRunAtomic(watch.id, {
+                  expectedRevision: watch.revision,
+                  occurrenceKey,
+                  scheduledFor,
+                  error: outcome.error || outcome.summary,
+                  summary: outcome.summary,
+                  evidence: outcome.evidence,
+                  nextDueAt: settleNextDue,
+                  nowDate: settleNow,
+                });
+                if (failRes.recorded && failRes.watch) {
+                  this.emit({ entity: 'watch', action: 'updated', id: failRes.watch.id, revision: failRes.watch.revision });
+                  return { failed: true };
+                }
+                return { skipped: true };
+              },
             });
-            if (failRes.recorded && failRes.watch) {
-              failed += 1;
-              this.emit({ entity: 'watch', action: 'updated', id: failRes.watch.id, revision: failRes.watch.revision });
-            } else {
-              skipped += 1;
-            }
             continue;
           }
 
@@ -1366,52 +1451,62 @@ export class PersonalAssistantService {
             || (watch.notifyPolicy === 'always' && outcome.status === 'normal')
             || (outcome.matched && (watch.notifyPolicy === 'always' || outcome.anomaly === true || watch.kind === 'watch'));
           if (shouldNotify) {
-            const res = this.repository.triggerWatchAtomic(watch.id, {
-              expectedRevision: watch.revision,
+            applySettlement(watch.id, {
               occurrenceKey,
-              scheduledFor,
-              summary: outcome.summary,
-              evidence: outcome.evidence,
-              newCondition: outcome.newCondition,
-            }, settleNow);
-            if (res.triggered && res.watch) {
-              triggered += 1;
-              this.emit({ entity: 'watch', action: 'triggered', id: res.watch.id, revision: res.watch.revision });
-              this.onOutboxCreated?.();
-            } else {
-              skipped += 1;
-            }
+              expectedRevision: watch.revision,
+              apply: () => {
+                const res = this.repository.triggerWatchAtomic(watch.id, {
+                  expectedRevision: watch.revision,
+                  occurrenceKey,
+                  scheduledFor,
+                  summary: outcome.summary,
+                  evidence: outcome.evidence,
+                  newCondition: outcome.newCondition,
+                }, settleNow);
+                if (res.triggered && res.watch) {
+                  this.emit({ entity: 'watch', action: 'triggered', id: res.watch.id, revision: res.watch.revision });
+                  this.onOutboxCreated?.();
+                  return { triggered: true };
+                }
+                return { skipped: true };
+              },
+            });
           } else {
             const untilRaw = typeof watch.watchCondition.untilAt === 'string' ? watch.watchCondition.untilAt : '';
             const untilMs = untilRaw ? Date.parse(untilRaw) : NaN;
             const pastUntil = watch.stopPolicy === 'until_at' && Number.isFinite(untilMs)
               && (settleNow.getTime() >= untilMs || (settleNextDue ? Date.parse(settleNextDue) > untilMs : true));
-            try {
-              const updated = this.repository.advanceWatchAfterCheck(watch.id, {
-                expectedRevision: watch.revision,
-                requireEnabled: true,
-                enabled: pastUntil ? false : watch.enabled,
-                nextDueAt: pastUntil ? null : settleNextDue,
-                newCondition: outcome.newCondition,
-                lastResult: {
-                  at: settleNow.toISOString(),
-                  status: 'checked',
-                  matched: outcome.matched,
-                  summary: outcome.summary,
-                  evidence: outcome.evidence ?? null,
-                },
-                nowDate: settleNow,
-              });
-              this.emit({ entity: 'watch', action: 'updated', id: updated.id, revision: updated.revision });
-            } catch {
-              // 检查期间用户编辑、暂停或删除了守望，安全放弃旧结果。
-              skipped += 1;
-            }
+            applySettlement(watch.id, {
+              occurrenceKey,
+              expectedRevision: watch.revision,
+              apply: () => {
+                const updated = this.repository.advanceWatchAfterCheck(watch.id, {
+                  expectedRevision: watch.revision,
+                  requireEnabled: true,
+                  enabled: pastUntil ? false : watch.enabled,
+                  nextDueAt: pastUntil ? null : settleNextDue,
+                  newCondition: outcome.newCondition,
+                  lastResult: {
+                    at: settleNow.toISOString(),
+                    status: 'checked',
+                    matched: outcome.matched,
+                    summary: outcome.summary,
+                    evidence: outcome.evidence ?? null,
+                  },
+                  nowDate: settleNow,
+                });
+                this.emit({ entity: 'watch', action: 'updated', id: updated.id, revision: updated.revision });
+                return { skipped: true };
+              },
+            });
           }
         }
       } while (this.tickAgain && !this.disposed && !this.signal?.aborted);
       } finally {
         this.ticking = false;
+      }
+      if (firstStorageError !== undefined && !this.disposed && !this.signal?.aborted) {
+        throw firstStorageError;
       }
       return { checked, triggered, skipped, failed };
     })());
@@ -1476,6 +1571,25 @@ export class PersonalAssistantService {
         id: result.draft.id,
         topicId: result.draft.topicId ?? undefined,
         workspaceId: input.workspaceId,
+        revision: result.draft.revision,
+      });
+      if (result.outboxId) this.onOutboxCreated?.();
+    }
+    return result;
+  }
+
+  /** H02/H07：工具入口单事务解析或创建项目任务/草案，按持久状态返回并广播事件。 */
+  resolveOrCreateProjectTaskFromTool(
+    input: Parameters<PersonalAssistantRepository['resolveOrCreateProjectTaskFromToolAtomic']>[0],
+  ) {
+    const result = this.repository.resolveOrCreateProjectTaskFromToolAtomic(input, this.now());
+    if (!result.duplicate) {
+      this.emit({
+        entity: 'draft',
+        action: result.status === 'started' ? 'confirmed' : 'created',
+        id: result.draft.id,
+        topicId: result.draft.topicId ?? undefined,
+        ...(result.draft.workspaceId ? { workspaceId: result.draft.workspaceId } : {}),
         revision: result.draft.revision,
       });
       if (result.outboxId) this.onOutboxCreated?.();

@@ -1722,3 +1722,111 @@ test("G02：AssistantChatOverlay 优先打开活跃运行的新会话而非旧 l
   openBtn.props.onClick();
   assert.deepEqual(openedSessions, ["new-session-2"], "必须优先打开当前活跃运行的新会话");
 });
+
+test("H09：PersonalAssistantPage 记忆搜索结果不被挂起的旧全页刷新覆盖，其他面板仍正常更新", async t => {
+  const runtime = createHookRuntime();
+  globalThis.__projectControlHooks = runtime;
+  globalThis.__projectControlWorkbench = {
+    workspaces: [{ id: "ws-a", name: "Alpha", kind: "coding" }],
+    harnesses: [{ id: "creaone-native", name: "CreaOne 内置", models: [] }],
+    models: [],
+    agentModelConnections: [],
+    assistantActiveTab: "memory",
+    setAssistantActiveTab(next) { globalThis.__projectControlWorkbench.assistantActiveTab = next; },
+    selectSession: async () => {},
+    setMainView() {},
+    pushToast() {},
+  };
+
+  let sseHandlers = null;
+  let releaseStaleMemories = null;
+  let releaseStaleDrafts = null;
+  let memCallCount = 0;
+
+  globalThis.__projectControlApi = {
+    async assistantProfile() {
+      return {
+        id: "default", name: "小一", avatar: "", stylePrompt: "",
+        defaultHarnessId: "creaone-native", defaultProviderId: "", defaultModelId: "", defaultModelSource: "default",
+        defaultReasoning: "auto", permissionCap: "standard", authorizedWorkspaceIds: ["ws-a"], timezone: "Asia/Shanghai",
+        dailyTokenBudget: null, dailyCallBudget: null, dailyDurationMsBudget: null, dailyCostBudgetUsd: null,
+        budgetExceededAction: "pause_proactive", proactiveDailyCap: 24, memoryUpkeepDailyCap: 2,
+        ambientMemoryEnabled: true, proactiveEnabled: true, memoryUpkeepEnabled: false,
+        lastMemoryUpkeepAt: null, nextMemoryUpkeepAt: null, revision: 1,
+        createdAt: "2026-12-28T00:00:00.000Z", updatedAt: "2026-12-28T00:00:00.000Z",
+      };
+    },
+    async assistantUsage() {
+      return {
+        day: "2026-12-28", timezone: "Asia/Shanghai", inputTokens: 0, outputTokens: 0, totalTokens: 0,
+        calls: 0, durationMs: 0, costUsd: 0, knownCostUsd: 0, costIncomplete: false,
+        proactiveRuns: 0, memoryUpkeepRuns: 0, exceeded: false, proactiveCapExceeded: false, memoryUpkeepCapExceeded: false, reasons: [],
+      };
+    },
+    async assistantTopics() { return []; },
+    async assistantWatches() { return []; },
+    async assistantDrafts() {
+      if (releaseStaleDrafts === "arm") {
+        return await new Promise((resolve) => { releaseStaleDrafts = resolve; });
+      }
+      return [];
+    },
+    async assistantMemories(params) {
+      memCallCount += 1;
+      if (params?.q === "ABC") {
+        return [{
+          id: "m-abc", kind: "rule", scope: "personal", title: "筛选命中ABC", content: "ABC content",
+          pinned: false, confidence: 1, revision: 1, createdAt: "2026-12-28T00:00:00.000Z", updatedAt: "2026-12-28T00:00:00.000Z",
+        }];
+      }
+      if (memCallCount === 2) {
+        return await new Promise((resolve) => { releaseStaleMemories = resolve; });
+      }
+      return [{
+        id: "m-all", kind: "rule", scope: "personal", title: "未筛选全部记忆", content: "all content",
+        pinned: false, confidence: 1, revision: 1, createdAt: "2026-12-28T00:00:00.000Z", updatedAt: "2026-12-28T00:00:00.000Z",
+      }];
+    },
+    subscribeSessionStream(_sid, handlers) {
+      sseHandlers = handlers;
+      return () => {};
+    },
+  };
+  t.after(() => {
+    runtime.unmount();
+    delete globalThis.__projectControlHooks;
+    delete globalThis.__projectControlApi;
+    delete globalThis.__projectControlWorkbench;
+  });
+  installWindow(t);
+
+  const mod = await bundleComponent(t, "PersonalAssistantPage");
+  runtime.mount(mod.PersonalAssistantPage, {});
+  await waitFor(() => textContent(runtime.tree).includes("未筛选全部记忆"), "首屏渲染全部记忆");
+
+  // 触发一次全页刷新并挂起其空查询记忆结果和草案列表。
+  releaseStaleDrafts = "arm";
+  sseHandlers.onAssistantUpdated({});
+  await waitFor(() => typeof releaseStaleMemories === "function" && typeof releaseStaleDrafts === "function", "挂起旧全页刷新");
+
+  // 期间用户输入 ABC 搜索并先返回筛选结果。
+  const input = findElement(runtime.tree, node => node.type === "input" && node.props?.placeholder?.includes("搜索"));
+  assert.ok(input, "应渲染记忆搜索输入框");
+  input.props.onChange({ target: { value: "ABC" } });
+  await waitFor(() => textContent(runtime.tree).includes("筛选命中ABC"), "ABC 搜索结果先渲染");
+
+  // 放行旧的空查询全页刷新：记忆列表必须保持 ABC 结果，同时其他面板（草案角标）正常更新。
+  releaseStaleMemories([{
+    id: "m-stale", kind: "rule", scope: "personal", title: "旧全页未筛选结果", content: "stale",
+    pinned: false, confidence: 1, revision: 1, createdAt: "2026-12-28T00:00:00.000Z", updatedAt: "2026-12-28T00:00:00.000Z",
+  }]);
+  releaseStaleDrafts([{
+    id: "d-fresh", topicId: "h", originMessageId: null, workspaceId: "ws-a", draftKind: "project_task",
+    title: "新到达草案", summary: "s", payload: {}, status: "pending", revision: 1, idempotencyKey: "k-h09",
+    resultEntityKind: null, resultEntityId: null, executionRunId: null, outboxId: null,
+    expiresAt: "2026-12-29T00:00:00.000Z", createdAt: "2026-12-28T00:00:00.000Z", resolvedAt: null,
+  }]);
+  await waitFor(() => textContent(runtime.tree).includes("活动与待确认 (1)"), "其他面板正常更新");
+  assert.ok(textContent(runtime.tree).includes("筛选命中ABC"), "记忆列表不得被旧空查询覆盖");
+  assert.ok(!textContent(runtime.tree).includes("旧全页未筛选结果"), "旧全页未筛选记忆不得回写覆盖");
+});

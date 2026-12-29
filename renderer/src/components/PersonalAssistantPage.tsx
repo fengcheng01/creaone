@@ -446,13 +446,15 @@ export function PersonalAssistantPage() {
   const workspaceMap = useMemo(() => new Map(workspaces.map((w) => [w.id, w.name])), [workspaces]);
 
   const loadMemoriesOnly = useCallback(async (query: string) => {
+    const requestedQuery = query;
     const seq = ++memorySearchSeqRef.current;
     try {
-      const ms = await apiClient.assistantMemories(query ? { q: query } : {});
-      if (!mountedRef.current || seq !== memorySearchSeqRef.current) return;
+      const ms = await apiClient.assistantMemories(requestedQuery ? { q: requestedQuery } : {});
+      // H09：仅在序号最新且查询词仍一致时回写，防止旧搜索或旧全页刷新覆盖当前筛选结果。
+      if (!mountedRef.current || seq !== memorySearchSeqRef.current || memoryQueryRef.current !== requestedQuery) return;
       setMemories(ms);
     } catch (error) {
-      if (!mountedRef.current || seq !== memorySearchSeqRef.current) return;
+      if (!mountedRef.current || seq !== memorySearchSeqRef.current || memoryQueryRef.current !== requestedQuery) return;
       pushToast(error instanceof Error ? error.message : "检索记忆失败", "error");
     }
   }, [pushToast]);
@@ -522,12 +524,14 @@ export function PersonalAssistantPage() {
 
   const loadAll = useCallback(async () => {
     const seq = ++loadAllSeqRef.current;
+    const requestedQuery = memoryQueryRef.current;
+    const memSeq = ++memorySearchSeqRef.current;
     try {
       const [p, u, ts, ms, ws, ds] = await Promise.all([
         apiClient.assistantProfile(),
         apiClient.assistantUsage(),
         apiClient.assistantTopics(),
-        apiClient.assistantMemories(memoryQueryRef.current ? { q: memoryQueryRef.current } : {}),
+        apiClient.assistantMemories(requestedQuery ? { q: requestedQuery } : {}),
         apiClient.assistantWatches(),
         apiClient.assistantDrafts(),
       ]);
@@ -535,7 +539,10 @@ export function PersonalAssistantPage() {
       setProfile(p);
       setUsage(u);
       setTopics(ts);
-      setMemories(ms);
+      // H09：仅对记忆列表独立核对共用版本与当前查询词，避免旧全页刷新覆盖新搜索结果，同时正常更新其他面板。
+      if (memSeq === memorySearchSeqRef.current && memoryQueryRef.current === requestedQuery) {
+        setMemories(ms);
+      }
       setWatches(ws);
       setDrafts(ds);
       // G07：trackedTaskIdsRef 保留全部关联任务 ID，首次仅按当前可见页（默认 24）入队拉取，支持“加载更多”。

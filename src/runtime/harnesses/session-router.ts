@@ -73,6 +73,34 @@ import {
 } from './turn-outcome.ts';
 
 const busy = () => new ApiError(40301, '请等待当前会话的轮次或压缩任务完成');
+
+/**
+ * 将异步预检 Promise 与取消信号竞争，确保即使底层解析器忽略 signal 也能在中止后立刻退出。
+ */
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(signal.reason ?? new Error('已取消'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      signal.removeEventListener('abort', onAbort);
+      promise.catch(() => {});
+      reject(signal.reason ?? new Error('已取消'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      value => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      error => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
 const orchestrationInstructions = '可通过 creaone-orchestrator 查询可用引擎、并发派单、等待、读取或中止任务，并调用 read_session_history 回查当前会话。' +
   '当前连通的 CreaOne 工具还会按当前启用状态直接提供 office_read_*、office_export_*、emit_table_preview、browser_* 及已授权时的本机桌面窗口工具；' +
   '它们由当前会话执行并遵守当前审批权限，工具可用性以本次实际提供的列表为准。' +
@@ -1092,13 +1120,16 @@ export class SessionRouter {
     let promotedAssistantEngine = false;
     const onAccept = (message: Omit<StreamEvents['user_message'], 'sessionId'>) => {
       if (exactRun) {
-        // 在写入 user_message 的同一事务内绑定 turnId/queueItemId（覆盖内置与外部引擎），保证 turn_started 前归属已落库。
+        // H01：在写入 user_message 的同一事务内条件绑定 turnId，禁止已取消或正在转派的运行落库消息或启动旧轮次。
         const timestamp = new Date().toISOString();
-        this.store.run(`UPDATE execution_runs SET turn_id=?, queue_item_id=coalesce(?, queue_item_id),
+        const bound = this.store.run(`UPDATE execution_runs SET turn_id=?, queue_item_id=coalesce(?, queue_item_id),
           status=CASE WHEN status IN ('pending','queued') THEN 'running' ELSE status END,
           started_at=coalesce(started_at, ?), updated_at=?
-          WHERE id=? AND session_id=? AND status IN ('pending','queued','running','waiting_approval','stopping_for_reassign')`,
+          WHERE id=? AND session_id=? AND status IN ('pending','queued','running','waiting_approval')`,
         turnId, execution?.queueItemId ?? null, timestamp, timestamp, exactRun.id, id);
+        if (Number(bound.changes) !== 1) {
+          throw new ApiError(40901, '执行任务已取消或正在转派，已阻止启动旧轮次');
+        }
       }
       if (acceptQueued) {
         // 在写入用户消息的同一事务内回调：调用方借此把操作标记为已提交，失败时整笔回滚。
@@ -1328,11 +1359,12 @@ export class SessionRouter {
           task = Promise.resolve().then(async () => {
             try {
               if (needsAsyncExecutable) {
-                const resolved = typeof this.registry.resolveExecutableAsync === 'function'
-                  ? await this.registry.resolveExecutableAsync(target, config, execOptions, controller.signal)
+                const resolvePromise = typeof this.registry.resolveExecutableAsync === 'function'
+                  ? this.registry.resolveExecutableAsync(target, config, execOptions, controller.signal)
                   : target === 'pi'
-                    ? await resolveVerifiedPiExecutable(config, execOptions, controller.signal)
-                    : await resolveHarnessExecutableAsync(target, config, execOptions);
+                    ? resolveVerifiedPiExecutable(config, execOptions, controller.signal)
+                    : resolveHarnessExecutableAsync(target, config, execOptions);
+                const resolved = await raceWithAbort(resolvePromise, controller.signal);
                 controller.signal.throwIfAborted();
                 if (!resolved) throw new ApiError(40001, '未找到可用的引擎程序，请检查引擎设置');
                 executablePath = resolved;
@@ -1340,9 +1372,16 @@ export class SessionRouter {
               }
               if (importedSessionId && importedHarness) {
                 // 导入来源的续接必须在落用户消息和启动模型前再次核对源时间线、cwd 与运行状态。
-                await this.externalSessionContinuity?.verifyResume(
-                  id, importedHarness, importedSessionId, cwd, controller.signal);
+                if (this.externalSessionContinuity) {
+                  await raceWithAbort(
+                    Promise.resolve(this.externalSessionContinuity.verifyResume(
+                      id, importedHarness, importedSessionId, cwd, controller.signal,
+                    )),
+                    controller.signal,
+                  );
+                }
               }
+              controller.signal.throwIfAborted();
               const next = useAsyncUserCommit ? await commitUserMessageAsync() : commitUserMessage();
               if (promotedAssistantEngine) this.onAssistantTopicEnginePromoted?.(id);
               readiness.resolve();
