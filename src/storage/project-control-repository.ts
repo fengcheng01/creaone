@@ -71,7 +71,7 @@ export type ProjectControlWriteOp =
       eventMessage?: string }
   | { type: 'beginReassign'; taskId: string; expectedRevision: number; expectedRunId: string }
   | { type: 'abortReassign'; taskId: string; revision: number; previousStatus: ProjectTaskStatus; reason: string;
-      previousRunId?: string }
+      previousRunId?: string; previousRunStopped?: boolean }
   | { type: 'finishReassign'; taskId: string; revision: number; previousRunId: string; run: ExecutionRun;
       assigneeKind?: 'agent'; assigneeId?: string | null; linkedSessionId?: string | null;
       outboxRequestId: string; payload: Record<string, unknown> }
@@ -161,7 +161,7 @@ export class ProjectControlRepository {
       case 'archiveProjectTask': return this.archiveProjectTask(op.id, op.expectedRevision);
       case 'createExecution': return this.createExecution(op);
       case 'beginReassign': return this.beginReassign(op.taskId, op.expectedRevision, op.expectedRunId);
-      case 'abortReassign': return this.abortReassign(op.taskId, op.revision, op.previousStatus, op.reason, op.previousRunId);
+      case 'abortReassign': return this.abortReassign(op.taskId, op.revision, op.previousStatus, op.reason, op.previousRunId, op.previousRunStopped);
       case 'finishReassign': return this.finishReassign(op);
       case 'claimOutbox': return this.claimOutbox(op.id);
       case 'requeueDispatchingOutbox': return this.requeueDispatchingOutbox(op.id, op.reason, op.nextAttemptAt);
@@ -657,15 +657,61 @@ export class ProjectControlRepository {
   }
 
   abortReassign(taskId: string, revision: number, previousStatus: ProjectTaskStatus, reason: string,
-    previousRunId?: string): ProjectTask {
+    previousRunId?: string, previousRunStopped?: boolean): ProjectTask {
     return this.store.transaction(() => {
       const timestamp = now();
-      this.store.run(
-        `UPDATE project_tasks SET status=?, revision=revision+1, updated_at=?
-         WHERE id=? AND revision=? AND status='stopping_for_reassign'`,
-        previousStatus, timestamp, taskId, revision,
-      );
+      // I05：回滚转派前必须重检旧运行是否仍存活；若已停止、终态或无有效执行载体，严禁恢复为虚假排队/运行占用。
       if (previousRunId) {
+        let prevRun: ExecutionRun | undefined;
+        try { prevRun = this.run(previousRunId); } catch { prevRun = undefined; }
+        let hasLiveCarrier = false;
+        if (prevRun && !previousRunStopped && !TERMINAL_RUN_STATUSES.has(prevRun.status)) {
+          if (prevRun.turnId) {
+            hasLiveCarrier = true;
+          } else {
+            if (prevRun.sessionId) {
+              const queueRow = this.store.get<{ itemsJson: string }>(
+                'SELECT items_json AS itemsJson FROM session_queues WHERE session_id=?',
+                prevRun.sessionId,
+              );
+              const items = json<Array<{ id?: string; executionRunId?: string }>>(queueRow?.itemsJson, []);
+              if (items.some(item => item.executionRunId === prevRun!.id || (Boolean(prevRun!.queueItemId) && item.id === prevRun!.queueItemId))) {
+                hasLiveCarrier = true;
+              }
+            }
+            if (!hasLiveCarrier) {
+              const liveOutbox = this.store.get<{ present: number }>(
+                `SELECT 1 AS present FROM execution_outbox
+                 WHERE run_id=? AND delivery_kind='execution' AND state IN ('pending','dispatching') LIMIT 1`,
+                prevRun.id,
+              );
+              hasLiveCarrier = Boolean(liveOutbox);
+            }
+          }
+        }
+        if (!hasLiveCarrier) {
+          if (prevRun && !TERMINAL_RUN_STATUSES.has(prevRun.status)) {
+            this.store.run(
+              `UPDATE execution_outbox SET state='cancelled', last_error=?, updated_at=?
+               WHERE run_id=? AND delivery_kind='execution' AND state IN ('pending','dispatching')`,
+              reason, timestamp, prevRun.id,
+            );
+            this.store.run(
+              `UPDATE execution_runs SET status='cancelled', reason=?, ended_at=coalesce(ended_at, ?), updated_at=?
+               WHERE id=? AND status NOT IN ('succeeded','failed','cancelled','skipped','interrupted','needs_review')`,
+              reason, timestamp, timestamp, prevRun.id,
+            );
+          }
+          const nextTaskStatus: ProjectTaskStatus = prevRun?.status === 'succeeded' ? 'pending_acceptance' : 'failed';
+          this.store.run(
+            `UPDATE project_tasks SET status=?, active_run_id=NULL, revision=revision+1, updated_at=?
+             WHERE id=? AND revision=? AND status='stopping_for_reassign'`,
+            nextTaskStatus, timestamp, taskId, revision,
+          );
+          this.event(taskId, nextTaskStatus === 'pending_acceptance' ? 'verification' : 'failed',
+            `转派未完成且原执行已终止：${reason}`);
+          return this.task(taskId);
+        }
         const restoredStatus: ExecutionRunStatus = previousStatus === 'queued' ? 'queued'
           : previousStatus === 'waiting_approval' ? 'waiting_approval' : 'running';
         this.store.run(
@@ -674,6 +720,11 @@ export class ProjectControlRepository {
           restoredStatus, reason, timestamp, previousRunId,
         );
       }
+      this.store.run(
+        `UPDATE project_tasks SET status=?, revision=revision+1, updated_at=?
+         WHERE id=? AND revision=? AND status='stopping_for_reassign'`,
+        previousStatus, timestamp, taskId, revision,
+      );
       this.event(taskId, 'reassigned', `转派已中止：${reason}`);
       return this.task(taskId);
     });
@@ -1088,6 +1139,40 @@ export class ProjectControlRepository {
       );
       const timestamp = now();
       for (const row of rows) {
+        // I04：重启前若运行已成功写入会话队列，直接补齐 dispatched 回执而非误标为 ambiguous。
+        let reconciledQueued = false;
+        try {
+          const run = this.run(row.runId);
+          if (run.sessionId) {
+            const queueRow = this.store.get<{ revision: number; itemsJson: string }>(
+              'SELECT revision, items_json AS itemsJson FROM session_queues WHERE session_id=?',
+              run.sessionId,
+            );
+            const items = json<Array<{ id?: string; executionRunId?: string }>>(queueRow?.itemsJson, []);
+            const queuedItem = items.find(item => item.executionRunId === run.id);
+            if (queuedItem?.id) {
+              this.store.run(
+                `UPDATE execution_outbox SET state='dispatched', last_error=NULL, receipt_json=?, updated_at=? WHERE id=?`,
+                JSON.stringify({
+                  mode: 'queued',
+                  sessionId: run.sessionId,
+                  queueItemId: queuedItem.id,
+                  queueRevision: queueRow?.revision ?? 0,
+                }),
+                timestamp, row.id,
+              );
+              this.store.run(
+                `UPDATE execution_runs SET status='queued', queue_item_id=?, updated_at=?
+                 WHERE id=? AND status IN ('pending','queued')`,
+                queuedItem.id, timestamp, run.id,
+              );
+              reconciledQueued = true;
+            }
+          }
+        } catch {
+          // 无法读取关联运行或队列时保持保守 ambiguous 逻辑。
+        }
+        if (reconciledQueued) continue;
         this.store.run(
           `UPDATE execution_outbox SET state='ambiguous', last_error='进程在派发中退出，状态无法确认，已停止自动重试', updated_at=?
            WHERE id=?`,
@@ -1273,6 +1358,28 @@ export class ProjectControlRepository {
         }
         collectWorktree(run);
         reconciledRuns += 1;
+      }
+      // I05：重启兜底清理所有仍指向已终态或缺失运行的悬挂 active_run_id，确保状态机强不变量成立。
+      const danglingTasks = this.store.all<{ id: string; activeRunId: string; runStatus: string | null }>(
+        `SELECT t.id, t.active_run_id AS activeRunId, r.status AS runStatus
+         FROM project_tasks t
+         LEFT JOIN execution_runs r ON r.id = t.active_run_id
+         WHERE t.active_run_id IS NOT NULL`,
+      );
+      for (const dt of danglingTasks) {
+        if (dt.runStatus && !TERMINAL_RUN_STATUSES.has(dt.runStatus as ExecutionRunStatus)) continue;
+        const nextStatus: ProjectTaskStatus = dt.runStatus === 'succeeded'
+          ? 'pending_acceptance'
+          : dt.runStatus === 'cancelled'
+            ? 'cancelled'
+            : 'failed';
+        this.store.run(
+          `UPDATE project_tasks SET status=?, active_run_id=NULL, revision=revision+1, updated_at=?
+           WHERE id=? AND active_run_id=?`,
+          nextStatus, timestamp, dt.id, dt.activeRunId,
+        );
+        this.event(dt.id, nextStatus === 'pending_acceptance' ? 'verification' : nextStatus === 'cancelled' ? 'cancelled' : 'failed',
+          '重启恢复清理已终止的旧运行占用', { runId: dt.activeRunId });
       }
       return { ambiguousOutbox, reconciledRuns, cleanupWorktrees };
     });

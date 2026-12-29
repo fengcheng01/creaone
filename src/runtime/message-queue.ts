@@ -50,13 +50,27 @@ const settledUnknown: TurnInputOperationPatch = {
   message: '本轮结束前引擎没有报告送达结果，无法确认这条引导是否已送达。请查看本轮回复，需要时取回原文',
 };
 
+export interface ExecutionQueueLifecycleHook {
+  onExecutionRunStarting?: (info: {
+    runId: string;
+    sessionId: string;
+    turnId: string;
+    queueItemId: string;
+    ready: Promise<void>;
+  }) => void;
+  isExecutionRunCancelled?: (runId: string) => boolean;
+}
+
 export class MessageQueues {
   private readonly options: Options;
   private readonly starting = new Set<string>();
+  /** 精确记录每个会话正在异步启动预检的轮次 ID，避免取消后立即推进的下一条消息干扰旧轮次停机判断。 */
+  private readonly startingTurnId = new Map<string, string>();
   // 只有本进程正在等待的那条回执能自动解除暂停，重启后必须由用户确认。
   private readonly waitingGuidance = new Map<string, string>();
   /** 用户已明确选择继续队列时放行的未确认引导；之后的自动推进不再被同一条历史结果反复拦下。 */
   private readonly allowedGuidance = new Set<string>();
+  private executionLifecycle?: ExecutionQueueLifecycleHook;
 
   constructor(options: Options) {
     this.options = options;
@@ -111,6 +125,28 @@ export class MessageQueues {
     this.options.publish('queue_changed', { sessionId, revision });
   }
 
+  /** I03：注册项目控制服务的出队启动生命周期钩子，确保出队预检与取消精确联动。 */
+  registerExecutionLifecycle(hook: ExecutionQueueLifecycleHook) {
+    this.executionLifecycle = hook;
+  }
+
+  unregisterExecutionLifecycle(hook: ExecutionQueueLifecycleHook) {
+    if (this.executionLifecycle === hook) this.executionLifecycle = undefined;
+  }
+
+  isStarting(sessionId: string, turnId?: string): boolean {
+    if (turnId !== undefined) return this.startingTurnId.get(sessionId) === turnId;
+    return this.starting.has(sessionId);
+  }
+
+  /** I04：按会话与 executionRunId 查找已入队消息，供回执写入失败恢复与去重使用。 */
+  findExecutionRun(sessionId: string, runId: string): { item: MessageQueueMessageItem; queueRevision: number } | null {
+    const q = this.get(sessionId);
+    const found = q.items.find(item => item.kind === 'message' && item.executionRunId === runId);
+    if (!found || found.kind !== 'message') return null;
+    return { item: found, queueRevision: q.revision };
+  }
+
   private isBusy(id: string) {
     return this.starting.has(id) || this.options.isBusy(id);
   }
@@ -120,6 +156,11 @@ export class MessageQueues {
     executionSource?: MessageQueueMessageItem['executionSource'];
   }) {
     const q = this.get(id);
+    // I04：同一 executionRunId 严禁重复入队，防止回执失败恢复产生两条消息阻塞后续队列。
+    if (options?.executionRunId) {
+      const existing = q.items.find(item => item.kind === 'message' && item.executionRunId === options.executionRunId);
+      if (existing) return q;
+    }
     const { store, hasPending } = this.options;
     if (hasPending(id)) q.paused = approval;
     else if (!this.isBusy(id)) q.paused ??= '当前轮已结束，请确认后继续';
@@ -487,6 +528,7 @@ export class MessageQueues {
         throw new ApiError(40301, '会话权限已变更，请确认后按当前权限继续');
       }
       this.starting.add(id);
+      let rejectedByCancel = false;
       const started = agent.start(id, { ...input, permissionMode: undefined }, () => {
         const current = this.get(id);
         if (current.paused || current.revision !== q.revision || current.items[0]?.id !== head.id) {
@@ -497,17 +539,47 @@ export class MessageQueues {
         this.save(current, false);
         queueMicrotask(() => this.notify(this.get(id)));
       }, error => {
+        // I03：若出队预检因用户取消该执行运行而中止，静默移除该队首且不暂停后续普通消息。
+        const current = this.get(id);
+        const cancelled = Boolean(head.executionRunId && this.executionLifecycle?.isExecutionRunCancelled?.(head.executionRunId));
+        if (cancelled) {
+          rejectedByCancel = true;
+          if (current.items[0]?.id === head.id) {
+            current.items.shift();
+            this.save(current);
+          }
+          return;
+        }
         // 外部会话续接的最终核对在启动微任务内完成；未落用户消息时暂停同一队首，
         // 避免本轮结束后自动推进又把必然失败的请求连续重试。
-        const current = this.get(id);
         if (current.items[0]?.id === head.id) this.pause(id, apiError(error).message);
       }, undefined, {
         ...(head.executionRunId ? { executionRunId: head.executionRunId, queueItemId: head.id } : {}),
         ...(head.queuedAt ? { queuedAt: head.queuedAt } : {}),
       });
+      if (started.turnId) this.startingTurnId.set(id, started.turnId);
+      if (head.executionRunId) {
+        this.executionLifecycle?.onExecutionRunStarting?.({
+          runId: head.executionRunId,
+          sessionId: id,
+          turnId: started.turnId,
+          queueItemId: head.id,
+          ready: started.ready,
+        });
+      }
       // 续接最终核对失败时由 reject 回调暂停队首；这里消费同一 Promise，并保持 starting 保护至落定。
       void started.ready.catch(() => {}).finally(() => {
+        if (this.startingTurnId.get(id) === started.turnId) this.startingTurnId.delete(id);
         this.starting.delete(id);
+        const wasCancelled = rejectedByCancel || Boolean(
+          head.executionRunId && this.executionLifecycle?.isExecutionRunCancelled?.(head.executionRunId),
+        );
+        if (wasCancelled) {
+          const latest = this.get(id);
+          if (!latest.paused && latest.items.length > 0 && !this.isBusy(id)) {
+            queueMicrotask(() => this.advance(id));
+          }
+        }
       });
       this.notify(this.get(id));
     } catch (error) {

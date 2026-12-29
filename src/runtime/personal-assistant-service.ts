@@ -294,11 +294,20 @@ function localDay(date: Date, timeZone: string): string {
   }
 }
 
-/** H06：守望已完成判定但游标写入遇存储异常时的待结算记录，避免下次调度重复调用探针。 */
-type PendingWatchSettlement = {
-  occurrenceKey: string;
+/** I07：进程内兜底缓存（当 saveWatchOccurrenceEvaluated 本身写入失败时防止同进程重复调用探针）。 */
+type CachedWatchEvaluation = {
+  watchId: string;
   expectedRevision: number;
-  apply: () => { triggered?: boolean; failed?: boolean; skipped?: boolean };
+  scheduledFor: string;
+  observedAt: string;
+  outcome: WatchProbeOutcome;
+  usage: {
+    calls: number;
+    inputTokens: number;
+    outputTokens: number;
+    durationMs: number;
+    costUsd?: number | null;
+  };
 };
 
 function isWatchConcurrencyError(error: unknown): boolean {
@@ -327,8 +336,8 @@ export class PersonalAssistantService {
   private readonly schedulerRetryBaseMs: number;
   private readonly schedulerRetryMaxMs: number;
   /** 记录当前活跃的完整轮次守望检查会话，以便 task_usage 准确计为 kind='watch'。 */
-  /** H06：暂存已完成检查但游标推进因存储异常失败的守望结算（上限 256 FIFO），恢复后只重试结算不重跑探针。 */
-  private readonly pendingWatchSettlements = new Map<string, PendingWatchSettlement>();
+  /** I07：当 saveWatchOccurrenceEvaluated 写盘失败时暂存的同进程兜底评估结果（上限 256 FIFO）。 */
+  private readonly inMemoryEvaluatedOccurrences = new Map<string, CachedWatchEvaluation>();
   private readonly watchCheckSessions = new Set<string>();
   private timer?: ReturnType<typeof setTimeout>;
   private readonly activeTasks = new Set<Promise<void>>();
@@ -1178,9 +1187,10 @@ export class PersonalAssistantService {
   }
 
   /**
-   * 到期守望/周期计划调度主循环：
-   * 处理截止停用、授权撤销、主动开关、补偿策略（skip/latest 最多 1 次）、
-   * 预算与频率门禁、重启幂等防重、并发安全重检（版本/启用态/截止/授权）与显式失败落库。
+   * I06/I07：到期守望/周期计划调度主循环：
+   * - 按计划时点通过 assistant_watch_occurrences 持久化推进 claimed -> evaluated -> usage_recorded -> settled；
+   * - 故障恢复或服务重启后优先续跑记账与结算，不重跑探针、不丢短暂命中；
+   * - 每次结算一律使用当前实时时钟重检 until_at 截止线、开关、授权与版本，过期只停用不发通知。
    */
   async tickWatches(): Promise<{ checked: number; triggered: number; skipped: number; failed: number }> {
     if (this.disposed || this.signal?.aborted) {
@@ -1197,32 +1207,179 @@ export class PersonalAssistantService {
       let skipped = 0;
       let failed = 0;
       let firstStorageError: unknown;
-      const rememberSettlement = (watchId: string, settlement: PendingWatchSettlement) => {
-        this.pendingWatchSettlements.set(watchId, settlement);
-        if (this.pendingWatchSettlements.size <= 256) return;
-        const oldest = this.pendingWatchSettlements.keys().next().value;
-        if (oldest !== undefined) this.pendingWatchSettlements.delete(oldest);
+      const rememberEvaluation = (occurrenceKey: string, entry: CachedWatchEvaluation) => {
+        this.inMemoryEvaluatedOccurrences.set(occurrenceKey, entry);
+        if (this.inMemoryEvaluatedOccurrences.size <= 256) return;
+        const oldest = this.inMemoryEvaluatedOccurrences.keys().next().value;
+        if (oldest !== undefined) this.inMemoryEvaluatedOccurrences.delete(oldest);
       };
-      const applySettlement = (watchId: string, settlement: PendingWatchSettlement): boolean => {
+      const runAtomicOp = (occurrenceKey: string, apply: () => { triggered?: boolean; failed?: boolean; skipped?: boolean }): boolean => {
         try {
-          const res = settlement.apply();
-          this.pendingWatchSettlements.delete(watchId);
+          const res = apply();
+          this.inMemoryEvaluatedOccurrences.delete(occurrenceKey);
           if (res.triggered) triggered += 1;
           else if (res.failed) failed += 1;
           else skipped += 1;
           return true;
         } catch (error) {
           if (isWatchConcurrencyError(error)) {
-            this.pendingWatchSettlements.delete(watchId);
+            this.inMemoryEvaluatedOccurrences.delete(occurrenceKey);
             skipped += 1;
             return true;
           }
-          // H06：存储异常绝不能误当成并发编辑静默吞掉；暂存待结算项并记入错误待退避重试。
-          rememberSettlement(watchId, settlement);
           firstStorageError ??= error;
+          try {
+            this.repository.recordWatchOccurrenceError(
+              occurrenceKey,
+              error instanceof Error ? error.message : String(error),
+              this.now(),
+            );
+          } catch { /* 存储异常期间忽略次生错误 */ }
           skipped += 1;
           return false;
         }
+      };
+      const settleExpiredIfNeeded = (watch: AssistantWatch, occurrenceKey: string, nowDate: Date): boolean => {
+        if (watch.stopPolicy !== 'until_at') return false;
+        const untilRaw = typeof watch.watchCondition.untilAt === 'string' ? watch.watchCondition.untilAt : '';
+        const untilMs = untilRaw ? Date.parse(untilRaw) : NaN;
+        if (!Number.isFinite(untilMs) || nowDate.getTime() < untilMs) return false;
+        runAtomicOp(occurrenceKey, () => {
+          const updated = this.repository.advanceWatchAfterCheck(watch.id, {
+            expectedRevision: watch.revision,
+            enabled: false,
+            nextDueAt: null,
+            occurrenceKey,
+            lastResult: { at: nowDate.toISOString(), status: 'expired', summary: '已达截止时间，守望已自动停用' },
+            nowDate,
+          });
+          this.emit({ entity: 'watch', action: 'updated', id: updated.id, revision: updated.revision });
+          return { skipped: true };
+        });
+        return true;
+      };
+      const settleEvaluatedOutcome = (
+        watch: AssistantWatch,
+        occurrenceKey: string,
+        scheduledFor: string,
+        observedAt: string,
+        outcome: WatchProbeOutcome,
+      ) => {
+        if (this.disposed || this.signal?.aborted || !this.getProfile().proactiveEnabled) {
+          skipped += 1;
+          return;
+        }
+        const settleNow = this.now();
+        // I06：无论首次结算还是重启/退避恢复，均以当前时钟重检截止线，过期只停用不发通知。
+        if (settleExpiredIfNeeded(watch, occurrenceKey, settleNow)) return;
+        const settleNextDue = nextScheduleDue(watch.rule, watch.timezone, settleNow);
+        const enrichedEvidence: Record<string, unknown> = {
+          ...(outcome.evidence ?? {}),
+          observedAt,
+          scheduledFor,
+        };
+        if (outcome.status === 'failed') {
+          runAtomicOp(occurrenceKey, () => {
+            const failRes = this.repository.recordFailedWatchRunAtomic(watch.id, {
+              expectedRevision: watch.revision,
+              occurrenceKey,
+              scheduledFor,
+              error: outcome.error || outcome.summary,
+              summary: outcome.summary,
+              evidence: enrichedEvidence,
+              nextDueAt: settleNextDue,
+              nowDate: settleNow,
+            });
+            if (failRes.recorded && failRes.watch) {
+              this.emit({ entity: 'watch', action: 'updated', id: failRes.watch.id, revision: failRes.watch.revision });
+              return { failed: true };
+            }
+            return { skipped: true };
+          });
+          return;
+        }
+        const shouldNotify = outcome.status === 'reminder'
+          || outcome.status === 'anomaly'
+          || (watch.notifyPolicy === 'always' && outcome.status === 'normal')
+          || (outcome.matched && (watch.notifyPolicy === 'always' || outcome.anomaly === true || watch.kind === 'watch'));
+        if (shouldNotify) {
+          runAtomicOp(occurrenceKey, () => {
+            const res = this.repository.triggerWatchAtomic(watch.id, {
+              expectedRevision: watch.revision,
+              occurrenceKey,
+              scheduledFor,
+              summary: outcome.summary,
+              evidence: enrichedEvidence,
+              newCondition: outcome.newCondition,
+            }, settleNow);
+            if (res.triggered && res.watch) {
+              this.emit({ entity: 'watch', action: 'triggered', id: res.watch.id, revision: res.watch.revision });
+              this.onOutboxCreated?.();
+              return { triggered: true };
+            }
+            return { skipped: true };
+          });
+        } else {
+          const untilRaw = typeof watch.watchCondition.untilAt === 'string' ? watch.watchCondition.untilAt : '';
+          const untilMs = untilRaw ? Date.parse(untilRaw) : NaN;
+          const pastUntil = watch.stopPolicy === 'until_at' && Number.isFinite(untilMs)
+            && (settleNow.getTime() >= untilMs || (settleNextDue ? Date.parse(settleNextDue) > untilMs : true));
+          runAtomicOp(occurrenceKey, () => {
+            const updated = this.repository.advanceWatchAfterCheck(watch.id, {
+              expectedRevision: watch.revision,
+              requireEnabled: true,
+              enabled: pastUntil ? false : watch.enabled,
+              nextDueAt: pastUntil ? null : settleNextDue,
+              newCondition: outcome.newCondition,
+              occurrenceKey,
+              lastResult: {
+                at: settleNow.toISOString(),
+                observedAt,
+                status: 'checked',
+                matched: outcome.matched,
+                summary: outcome.summary,
+                evidence: enrichedEvidence,
+              },
+              nowDate: settleNow,
+            });
+            this.emit({ entity: 'watch', action: 'updated', id: updated.id, revision: updated.revision });
+            return { skipped: true };
+          });
+        }
+      };
+      const recordUsageThenSettle = (
+        watch: AssistantWatch,
+        occurrenceKey: string,
+        scheduledFor: string,
+        observedAt: string,
+        outcome: WatchProbeOutcome,
+        usage: CachedWatchEvaluation['usage'],
+        usageAlreadyRecorded: boolean,
+      ) => {
+        if (!usageAlreadyRecorded && !outcome.usageTrackedByRuntime) {
+          try {
+            const usageTopicId = watch.originTopicId ?? this.ensureHomeTopic().sessionId;
+            this.repository.recordUsageTurn({
+              sessionId: usageTopicId,
+              turnId: occurrenceKey,
+              kind: 'watch',
+              usage,
+            }, this.now());
+            this.repository.markWatchOccurrenceUsageRecorded(occurrenceKey, this.now());
+          } catch (error) {
+            firstStorageError ??= error;
+            try {
+              this.repository.recordWatchOccurrenceError(
+                occurrenceKey,
+                error instanceof Error ? error.message : String(error),
+                this.now(),
+              );
+            } catch { /* 忽略次生错误 */ }
+            skipped += 1;
+            return;
+          }
+        }
+        settleEvaluatedOutcome(watch, occurrenceKey, scheduledFor, observedAt, outcome);
       };
       try {
         do {
@@ -1232,276 +1389,299 @@ export class PersonalAssistantService {
           const snapshotDue = this.repository.dueWatches(this.now().toISOString());
           for (const candidate of snapshotDue) {
             if (this.disposed || this.signal?.aborted) break;
-          // P1-06：每条执行前重新读取最新全局开关、时钟与该守望记录，防止批次内旧快照误执行。
-          if (!this.getProfile().proactiveEnabled) break;
-          const now = this.now();
-          const watch = this.repository.getWatch(candidate.id);
-          if (!watch || !watch.enabled || !watch.nextDueAt || Date.parse(watch.nextDueAt) > now.getTime()) {
-            skipped += 1;
-            continue;
-          }
-          const scheduledFor = watch.nextDueAt ?? now.toISOString();
-          const occurrenceKey = `watch:${watch.id}:${scheduledFor}:gen${watch.cursorGeneration}`;
-          // H06：若同计划时点与版本存在待重试的游标结算，优先重试结算，严禁重复调用探针或重复记账。
-          const pendingSettlement = this.pendingWatchSettlements.get(watch.id);
-          if (pendingSettlement) {
-            if (
-              pendingSettlement.occurrenceKey === occurrenceKey
-              && pendingSettlement.expectedRevision === watch.revision
-            ) {
-              applySettlement(watch.id, pendingSettlement);
+            // P1-06：每条执行前重新读取最新全局开关、时钟与该守望记录，防止批次内旧快照误执行。
+            if (!this.getProfile().proactiveEnabled) break;
+            const now = this.now();
+            const watch = this.repository.getWatch(candidate.id);
+            if (!watch || !watch.enabled || !watch.nextDueAt || Date.parse(watch.nextDueAt) > now.getTime()) {
+              skipped += 1;
               continue;
             }
-            this.pendingWatchSettlements.delete(watch.id);
-          }
-          checked += 1;
-          const nextFutureDue = nextScheduleDue(watch.rule, watch.timezone, now);
+            const scheduledFor = watch.nextDueAt ?? now.toISOString();
+            const occurrenceKey = `watch:${watch.id}:${scheduledFor}:gen${watch.cursorGeneration}`;
 
-          // 1. until_at 到期自动停用。
-          if (watch.stopPolicy === 'until_at') {
-            const untilRaw = typeof watch.watchCondition.untilAt === 'string' ? watch.watchCondition.untilAt : '';
-            const untilMs = untilRaw ? Date.parse(untilRaw) : NaN;
-            if (Number.isFinite(untilMs) && now.getTime() >= untilMs) {
-              applySettlement(watch.id, {
-                occurrenceKey,
-                expectedRevision: watch.revision,
-                apply: () => {
-                  const updated = this.repository.advanceWatchAfterCheck(watch.id, {
-                    expectedRevision: watch.revision,
-                    enabled: false,
-                    nextDueAt: null,
-                    lastResult: { at: now.toISOString(), status: 'expired', summary: '已达截止时间，守望已自动停用' },
-                    nowDate: now,
-                  });
-                  this.emit({ entity: 'watch', action: 'updated', id: updated.id, revision: updated.revision });
-                  return { skipped: true };
-                },
-              });
+            // I06：最优先实时重检截止时间，过期直接停用，绝不续发任何过期通知或重跑探针。
+            if (settleExpiredIfNeeded(watch, occurrenceKey, now)) {
+              this.inMemoryEvaluatedOccurrences.delete(occurrenceKey);
               continue;
             }
-          }
 
-          // 2. 实时复核授权：撤销后立即停用并记录 skipped。
-          if (watch.workspaceId && !this.repository.isWorkspaceAuthorized(watch.workspaceId)) {
-            applySettlement(watch.id, {
-              occurrenceKey,
-              expectedRevision: watch.revision,
-              apply: () => {
+            // 1. 实时复核授权：撤销后立即停用并记录 skipped。
+            if (watch.workspaceId && !this.repository.isWorkspaceAuthorized(watch.workspaceId)) {
+              this.inMemoryEvaluatedOccurrences.delete(occurrenceKey);
+              runAtomicOp(occurrenceKey, () => {
                 const updated = this.repository.advanceWatchAfterCheck(watch.id, {
                   expectedRevision: watch.revision,
                   enabled: false,
                   nextDueAt: null,
+                  occurrenceKey,
                   lastResult: { at: now.toISOString(), status: 'revoked', summary: '项目授权已撤销，已自动暂停' },
                   nowDate: now,
                   skipRun: { occurrenceKey, scheduledFor, reason: 'workspace_authorization_revoked' },
                 });
                 this.emit({ entity: 'watch', action: 'updated', id: updated.id, revision: updated.revision });
                 return { skipped: true };
-              },
-            });
-            continue;
-          }
+              });
+              continue;
+            }
 
-          // 3. 补偿策略：skip 跨周期直接跳过；latest 最多补跑 1 次并推进到未来。
-          const nextAfterScheduled = nextScheduleDue(watch.rule, watch.timezone, new Date(scheduledFor));
-          const missedMultiple = Boolean(nextAfterScheduled && Date.parse(nextAfterScheduled) <= now.getTime());
-          if (watch.catchUpPolicy === 'skip' && missedMultiple) {
-            applySettlement(watch.id, {
-              occurrenceKey,
-              expectedRevision: watch.revision,
-              apply: () => {
+            const nextFutureDue = nextScheduleDue(watch.rule, watch.timezone, now);
+
+            // I07：优先检查持久化状态机与同进程兜底缓存，严格避免重复探测与丢失短暂命中。
+            const persisted = this.repository.getWatchOccurrence(occurrenceKey);
+            const cachedEval = this.inMemoryEvaluatedOccurrences.get(occurrenceKey);
+            if (persisted && persisted.watchRevision === watch.revision) {
+              if (persisted.phase === 'evaluated' || persisted.phase === 'usage_recorded') {
+                const recoveredOutcome = persisted.outcome as unknown as WatchProbeOutcome | null;
+                if (recoveredOutcome && typeof recoveredOutcome.status === 'string') {
+                  const recoveredUsage = (persisted.usage as CachedWatchEvaluation['usage'] | null) ?? {
+                    calls: recoveredOutcome.usage?.calls ?? 1,
+                    inputTokens: recoveredOutcome.usage?.inputTokens ?? 0,
+                    outputTokens: recoveredOutcome.usage?.outputTokens ?? 0,
+                    durationMs: recoveredOutcome.usage?.durationMs ?? 0,
+                    ...(recoveredOutcome.usage?.costUsd !== undefined ? { costUsd: recoveredOutcome.usage.costUsd } : {}),
+                  };
+                  recordUsageThenSettle(
+                    watch,
+                    occurrenceKey,
+                    persisted.scheduledFor,
+                    persisted.observedAt ?? now.toISOString(),
+                    recoveredOutcome,
+                    recoveredUsage,
+                    persisted.phase === 'usage_recorded',
+                  );
+                  continue;
+                }
+              }
+              if (persisted.phase === 'claimed') {
+                if (cachedEval && cachedEval.expectedRevision === watch.revision) {
+                  try {
+                    this.repository.saveWatchOccurrenceEvaluated(occurrenceKey, {
+                      observedAt: cachedEval.observedAt,
+                      outcome: cachedEval.outcome as unknown as Record<string, unknown>,
+                      usage: cachedEval.usage as unknown as Record<string, unknown>,
+                    }, this.now());
+                  } catch (error) {
+                    firstStorageError ??= error;
+                    skipped += 1;
+                    continue;
+                  }
+                  recordUsageThenSettle(
+                    watch,
+                    occurrenceKey,
+                    cachedEval.scheduledFor,
+                    cachedEval.observedAt,
+                    cachedEval.outcome,
+                    cachedEval.usage,
+                    false,
+                  );
+                  continue;
+                }
+                // 重启后仅剩 claimed、无持久评估结果：无法确认上次检查是否已产生副作用，记录异常并推进游标跳过重复探测。
+                const unknownMsg = '上次守望检查结果未能落盘，重启后无法确认执行结果，已跳过重复探测';
+                runAtomicOp(occurrenceKey, () => {
+                  const failRes = this.repository.recordFailedWatchRunAtomic(watch.id, {
+                    expectedRevision: watch.revision,
+                    occurrenceKey,
+                    scheduledFor,
+                    error: unknownMsg,
+                    summary: unknownMsg,
+                    nextDueAt: nextFutureDue,
+                    nowDate: now,
+                  });
+                  if (failRes.recorded && failRes.watch) {
+                    this.emit({ entity: 'watch', action: 'updated', id: failRes.watch.id, revision: failRes.watch.revision });
+                    return { failed: true };
+                  }
+                  return { skipped: true };
+                });
+                continue;
+              }
+              if (persisted.phase === 'settled') {
+                const shouldStop = watch.stopPolicy === 'once_on_trigger';
+                runAtomicOp(occurrenceKey, () => {
+                  this.repository.advanceWatchAfterCheck(watch.id, {
+                    expectedRevision: watch.revision,
+                    requireEnabled: true,
+                    enabled: shouldStop ? false : watch.enabled,
+                    nextDueAt: shouldStop ? null : nextFutureDue,
+                    occurrenceKey,
+                    lastResult: { at: now.toISOString(), status: 'deduplicated' },
+                    nowDate: now,
+                  });
+                  return { skipped: true };
+                });
+                continue;
+              }
+            } else if (cachedEval && cachedEval.expectedRevision === watch.revision) {
+              try {
+                this.repository.claimWatchOccurrence({
+                  occurrenceKey,
+                  watchId: watch.id,
+                  watchRevision: watch.revision,
+                  scheduledFor: cachedEval.scheduledFor,
+                }, now);
+                this.repository.saveWatchOccurrenceEvaluated(occurrenceKey, {
+                  observedAt: cachedEval.observedAt,
+                  outcome: cachedEval.outcome as unknown as Record<string, unknown>,
+                  usage: cachedEval.usage as unknown as Record<string, unknown>,
+                }, this.now());
+              } catch (error) {
+                firstStorageError ??= error;
+                skipped += 1;
+                continue;
+              }
+              recordUsageThenSettle(
+                watch,
+                occurrenceKey,
+                cachedEval.scheduledFor,
+                cachedEval.observedAt,
+                cachedEval.outcome,
+                cachedEval.usage,
+                false,
+              );
+              continue;
+            }
+
+            checked += 1;
+
+            // 2. 补偿策略：skip 跨周期直接跳过；latest 最多补跑 1 次并推进到未来。
+            const nextAfterScheduled = nextScheduleDue(watch.rule, watch.timezone, new Date(scheduledFor));
+            const missedMultiple = Boolean(nextAfterScheduled && Date.parse(nextAfterScheduled) <= now.getTime());
+            if (watch.catchUpPolicy === 'skip' && missedMultiple) {
+              runAtomicOp(occurrenceKey, () => {
                 this.repository.advanceWatchAfterCheck(watch.id, {
                   expectedRevision: watch.revision,
                   requireEnabled: true,
                   nextDueAt: nextFutureDue,
+                  occurrenceKey,
                   lastResult: { at: now.toISOString(), status: 'skipped_catchup', summary: '错过多个周期，按策略跳过补跑' },
                   nowDate: now,
                   skipRun: { occurrenceKey, scheduledFor, reason: 'catch_up_skip' },
                 });
                 return { skipped: true };
-              },
-            });
-            continue;
-          }
+              });
+              continue;
+            }
 
-          // 5. 重启幂等检查：相同 occurrenceKey 若已执行过则仅推进 next_due_at，绝不重复触发或重复通知。
-          const existingRun = this.store.get<{ id: string }>(
-            'SELECT id FROM execution_runs WHERE idempotency_key=? LIMIT 1',
-            occurrenceKey,
-          );
-          if (existingRun) {
-            const shouldStop = watch.stopPolicy === 'once_on_trigger';
-            applySettlement(watch.id, {
+            // 3. 重启幂等检查：相同 occurrenceKey 若已执行过则仅推进 next_due_at，绝不重复触发或重复通知。
+            const existingRun = this.store.get<{ id: string }>(
+              'SELECT id FROM execution_runs WHERE idempotency_key=? LIMIT 1',
               occurrenceKey,
-              expectedRevision: watch.revision,
-              apply: () => {
+            );
+            if (existingRun) {
+              const shouldStop = watch.stopPolicy === 'once_on_trigger';
+              runAtomicOp(occurrenceKey, () => {
                 this.repository.advanceWatchAfterCheck(watch.id, {
                   expectedRevision: watch.revision,
                   requireEnabled: true,
                   enabled: shouldStop ? false : watch.enabled,
                   nextDueAt: shouldStop ? null : nextFutureDue,
+                  occurrenceKey,
                   lastResult: { at: now.toISOString(), status: 'deduplicated', runId: existingRun.id },
                   nowDate: now,
                 });
                 return { skipped: true };
-              },
-            });
-            continue;
-          }
+              });
+              continue;
+            }
 
-          // 6. 预算与频率门禁检查。
-          const gate = this.canRunProactive('watch', now);
-          if (!gate.allowed) {
-            applySettlement(watch.id, {
-              occurrenceKey,
-              expectedRevision: watch.revision,
-              apply: () => {
+            // 4. 预算与频率门禁检查。
+            const gate = this.canRunProactive('watch', now);
+            if (!gate.allowed) {
+              runAtomicOp(occurrenceKey, () => {
                 this.repository.advanceWatchAfterCheck(watch.id, {
                   expectedRevision: watch.revision,
                   requireEnabled: true,
                   nextDueAt: nextFutureDue,
+                  occurrenceKey,
                   lastResult: { at: now.toISOString(), status: 'budget_blocked', summary: gate.reason ?? '预算或频率受限' },
                   nowDate: now,
                   skipRun: { occurrenceKey, scheduledFor, reason: gate.reason ?? 'budget_blocked' },
                 });
                 return { skipped: true };
-              },
-            });
-            continue;
-          }
+              });
+              continue;
+            }
 
-          // 7. 执行真实探针或受限完整轮次检查，并按真实耗时与调用次数记账。
-          const wsRow = watch.workspaceId
-            ? this.store.get<{ rootPath: string | null }>('SELECT root_path AS rootPath FROM workspaces WHERE id=? LIMIT 1', watch.workspaceId)
-            : undefined;
-          const startedAt = Date.now();
-          let outcome: WatchProbeOutcome;
-          try {
-            outcome = await this.evaluateWatch(watch, {
-              now,
-              scheduledFor,
-              workspaceRootPath: wsRow?.rootPath ?? null,
-            });
-          } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            outcome = {
-              status: 'failed',
-              matched: false,
-              anomaly: false,
-              error: message,
-              summary: `检查执行异常：${message}`,
+            // 5. 先持久化领取（claimed），再执行真实探针或受限完整轮次检查。
+            try {
+              const claimed = this.repository.claimWatchOccurrence({
+                occurrenceKey,
+                watchId: watch.id,
+                watchRevision: watch.revision,
+                scheduledFor,
+              }, now);
+              if (!claimed.claimed) {
+                skipped += 1;
+                continue;
+              }
+            } catch (error) {
+              firstStorageError ??= error;
+              skipped += 1;
+              continue;
+            }
+
+            const wsRow = watch.workspaceId
+              ? this.store.get<{ rootPath: string | null }>('SELECT root_path AS rootPath FROM workspaces WHERE id=? LIMIT 1', watch.workspaceId)
+              : undefined;
+            const startedAt = Date.now();
+            let outcome: WatchProbeOutcome;
+            try {
+              outcome = await this.evaluateWatch(watch, {
+                now,
+                scheduledFor,
+                workspaceRootPath: wsRow?.rootPath ?? null,
+              });
+            } catch (error) {
+              const message = error instanceof Error ? error.message : String(error);
+              outcome = {
+                status: 'failed',
+                matched: false,
+                anomaly: false,
+                error: message,
+                summary: `检查执行异常：${message}`,
+              };
+            }
+            // 异步检查挂起期间若服务已关停/中止，立即退出，严禁继续访问已关闭的数据库或记账。
+            if (this.disposed || this.signal?.aborted) {
+              skipped += 1;
+              break;
+            }
+            const durationMs = Math.max(0, Date.now() - startedAt);
+            const observedAt = this.now().toISOString();
+            const usageEntry: CachedWatchEvaluation['usage'] = {
+              calls: outcome.usage?.calls ?? 1,
+              inputTokens: outcome.usage?.inputTokens ?? 0,
+              outputTokens: outcome.usage?.outputTokens ?? 0,
+              durationMs: outcome.usage?.durationMs ?? durationMs,
+              ...(outcome.usage?.costUsd !== undefined ? { costUsd: outcome.usage.costUsd } : {}),
             };
-          }
-          // 异步检查挂起期间若服务已关停/中止，立即退出，严禁继续访问已关闭的数据库或记账。
-          if (this.disposed || this.signal?.aborted) {
-            skipped += 1;
-            break;
-          }
-          const durationMs = Math.max(0, Date.now() - startedAt);
-          if (!outcome.usageTrackedByRuntime) {
-            const usageTopicId = watch.originTopicId ?? this.ensureHomeTopic().sessionId;
-            this.repository.recordUsageTurn({
-              sessionId: usageTopicId,
-              turnId: occurrenceKey,
-              kind: 'watch',
-              usage: {
-                calls: outcome.usage?.calls ?? 1,
-                inputTokens: outcome.usage?.inputTokens ?? 0,
-                outputTokens: outcome.usage?.outputTokens ?? 0,
-                durationMs: outcome.usage?.durationMs ?? durationMs,
-                ...(outcome.usage?.costUsd !== undefined ? { costUsd: outcome.usage.costUsd } : {}),
-              },
-            }, this.now());
-          }
+            // 先缓存到进程内存兜底，再立即落盘 evaluated 状态。
+            rememberEvaluation(occurrenceKey, {
+              watchId: watch.id,
+              expectedRevision: watch.revision,
+              scheduledFor,
+              observedAt,
+              outcome,
+              usage: usageEntry,
+            });
+            try {
+              this.repository.saveWatchOccurrenceEvaluated(occurrenceKey, {
+                observedAt,
+                outcome: outcome as unknown as Record<string, unknown>,
+                usage: usageEntry as unknown as Record<string, unknown>,
+              }, this.now());
+            } catch (error) {
+              firstStorageError ??= error;
+              skipped += 1;
+              continue;
+            }
 
-          // 8. 以检查结束时刻为准并发重检（全局开关/停止信号/版本/启用态/截止/授权），绝不发送过期通知或覆盖用户新配置。
-          if (this.disposed || this.signal?.aborted || !this.getProfile().proactiveEnabled) {
-            skipped += 1;
-            continue;
+            // 6. 记账（usage_recorded）→ 以当前时钟重检截止线/版本/开关/授权并原子结算（settled）。
+            recordUsageThenSettle(watch, occurrenceKey, scheduledFor, observedAt, outcome, usageEntry, false);
           }
-          const settleNow = this.now();
-          const settleNextDue = nextScheduleDue(watch.rule, watch.timezone, settleNow);
-          if (outcome.status === 'failed') {
-            applySettlement(watch.id, {
-              occurrenceKey,
-              expectedRevision: watch.revision,
-              apply: () => {
-                const failRes = this.repository.recordFailedWatchRunAtomic(watch.id, {
-                  expectedRevision: watch.revision,
-                  occurrenceKey,
-                  scheduledFor,
-                  error: outcome.error || outcome.summary,
-                  summary: outcome.summary,
-                  evidence: outcome.evidence,
-                  nextDueAt: settleNextDue,
-                  nowDate: settleNow,
-                });
-                if (failRes.recorded && failRes.watch) {
-                  this.emit({ entity: 'watch', action: 'updated', id: failRes.watch.id, revision: failRes.watch.revision });
-                  return { failed: true };
-                }
-                return { skipped: true };
-              },
-            });
-            continue;
-          }
-
-          const shouldNotify = outcome.status === 'reminder'
-            || outcome.status === 'anomaly'
-            || (watch.notifyPolicy === 'always' && outcome.status === 'normal')
-            || (outcome.matched && (watch.notifyPolicy === 'always' || outcome.anomaly === true || watch.kind === 'watch'));
-          if (shouldNotify) {
-            applySettlement(watch.id, {
-              occurrenceKey,
-              expectedRevision: watch.revision,
-              apply: () => {
-                const res = this.repository.triggerWatchAtomic(watch.id, {
-                  expectedRevision: watch.revision,
-                  occurrenceKey,
-                  scheduledFor,
-                  summary: outcome.summary,
-                  evidence: outcome.evidence,
-                  newCondition: outcome.newCondition,
-                }, settleNow);
-                if (res.triggered && res.watch) {
-                  this.emit({ entity: 'watch', action: 'triggered', id: res.watch.id, revision: res.watch.revision });
-                  this.onOutboxCreated?.();
-                  return { triggered: true };
-                }
-                return { skipped: true };
-              },
-            });
-          } else {
-            const untilRaw = typeof watch.watchCondition.untilAt === 'string' ? watch.watchCondition.untilAt : '';
-            const untilMs = untilRaw ? Date.parse(untilRaw) : NaN;
-            const pastUntil = watch.stopPolicy === 'until_at' && Number.isFinite(untilMs)
-              && (settleNow.getTime() >= untilMs || (settleNextDue ? Date.parse(settleNextDue) > untilMs : true));
-            applySettlement(watch.id, {
-              occurrenceKey,
-              expectedRevision: watch.revision,
-              apply: () => {
-                const updated = this.repository.advanceWatchAfterCheck(watch.id, {
-                  expectedRevision: watch.revision,
-                  requireEnabled: true,
-                  enabled: pastUntil ? false : watch.enabled,
-                  nextDueAt: pastUntil ? null : settleNextDue,
-                  newCondition: outcome.newCondition,
-                  lastResult: {
-                    at: settleNow.toISOString(),
-                    status: 'checked',
-                    matched: outcome.matched,
-                    summary: outcome.summary,
-                    evidence: outcome.evidence ?? null,
-                  },
-                  nowDate: settleNow,
-                });
-                this.emit({ entity: 'watch', action: 'updated', id: updated.id, revision: updated.revision });
-                return { skipped: true };
-              },
-            });
-          }
-        }
-      } while (this.tickAgain && !this.disposed && !this.signal?.aborted);
+        } while (this.tickAgain && !this.disposed && !this.signal?.aborted);
       } finally {
         this.ticking = false;
       }
@@ -1586,7 +1766,7 @@ export class PersonalAssistantService {
     if (!result.duplicate) {
       this.emit({
         entity: 'draft',
-        action: result.status === 'started' ? 'confirmed' : 'created',
+        action: (result.status === 'started' || result.status === 'created') ? 'confirmed' : 'created',
         id: result.draft.id,
         topicId: result.draft.topicId ?? undefined,
         ...(result.draft.workspaceId ? { workspaceId: result.draft.workspaceId } : {}),

@@ -524,14 +524,13 @@ export function PersonalAssistantPage() {
 
   const loadAll = useCallback(async () => {
     const seq = ++loadAllSeqRef.current;
-    const requestedQuery = memoryQueryRef.current;
-    const memSeq = ++memorySearchSeqRef.current;
+    // I09：记忆列表独立并发请求并结算，绝不因用量等其他面板接口失败而丢弃成功的记忆搜索结果。
+    void loadMemoriesOnly(memoryQueryRef.current);
     try {
-      const [p, u, ts, ms, ws, ds] = await Promise.all([
+      const [p, u, ts, ws, ds] = await Promise.all([
         apiClient.assistantProfile(),
         apiClient.assistantUsage(),
         apiClient.assistantTopics(),
-        apiClient.assistantMemories(requestedQuery ? { q: requestedQuery } : {}),
         apiClient.assistantWatches(),
         apiClient.assistantDrafts(),
       ]);
@@ -539,10 +538,6 @@ export function PersonalAssistantPage() {
       setProfile(p);
       setUsage(u);
       setTopics(ts);
-      // H09：仅对记忆列表独立核对共用版本与当前查询词，避免旧全页刷新覆盖新搜索结果，同时正常更新其他面板。
-      if (memSeq === memorySearchSeqRef.current && memoryQueryRef.current === requestedQuery) {
-        setMemories(ms);
-      }
       setWatches(ws);
       setDrafts(ds);
       // G07：trackedTaskIdsRef 保留全部关联任务 ID，首次仅按当前可见页（默认 24）入队拉取，支持“加载更多”。
@@ -562,7 +557,7 @@ export function PersonalAssistantPage() {
       if (!mountedRef.current || seq !== loadAllSeqRef.current) return;
       pushToast(error instanceof Error ? error.message : "读取个人助手数据失败", "error");
     }
-  }, [pushToast, enqueueTaskFetch]);
+  }, [pushToast, enqueueTaskFetch, loadMemoriesOnly]);
 
   useEffect(() => {
     void loadAll();

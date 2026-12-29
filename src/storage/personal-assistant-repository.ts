@@ -1129,7 +1129,7 @@ export class PersonalAssistantRepository {
     return row?.nextDueAt ?? null;
   }
 
-  /** 检查未命中、跳过或停用后推进守望状态，必要时幂等记录 skipped 运行。 */
+  /** 检查未命中、跳过或停用后推进守望状态，必要时幂等记录 skipped 运行，并同事务标记 occurrence 已结算。 */
   advanceWatchAfterCheck(watchId: string, input: {
     expectedRevision: number;
     requireEnabled?: boolean;
@@ -1138,6 +1138,7 @@ export class PersonalAssistantRepository {
     lastResult: Record<string, unknown>;
     newCondition?: Record<string, unknown>;
     nowDate?: Date;
+    occurrenceKey?: string;
     skipRun?: { occurrenceKey: string; scheduledFor: string; reason: string };
   }): AssistantWatch {
     return this.store.transaction(() => {
@@ -1186,6 +1187,13 @@ export class PersonalAssistantRepository {
       );
       if (Number(info.changes) !== 1) {
         throw new ApiError(40901, '该守望或计划已变更，放弃写回旧检查结果');
+      }
+      const occKey = input.occurrenceKey ?? input.skipRun?.occurrenceKey;
+      if (occKey) {
+        this.store.run(
+          `UPDATE assistant_watch_occurrences SET phase='settled', last_error=NULL, updated_at=? WHERE occurrence_key=?`,
+          now, occKey,
+        );
       }
       return this.getWatch(existing.id)!;
     });
@@ -1247,8 +1255,144 @@ export class PersonalAssistantRepository {
         now, existing.id, existing.revision,
       );
       if (Number(info.changes) !== 1) return { recorded: false, stale: true, watch: this.getWatch(watchId) };
+      this.store.run(
+        `UPDATE assistant_watch_occurrences SET phase='settled', last_error=NULL, updated_at=? WHERE occurrence_key=?`,
+        now, input.occurrenceKey,
+      );
       return { recorded: true, stale: false, watch: this.getWatch(watchId), runId };
     });
+  }
+
+  /** 读取指定计划时点的持久化执行状态记录。 */
+  getWatchOccurrence(occurrenceKey: string): {
+    occurrenceKey: string;
+    watchId: string;
+    watchRevision: number;
+    scheduledFor: string;
+    phase: 'claimed' | 'evaluated' | 'usage_recorded' | 'settled' | 'abandoned';
+    probeAttempts: number;
+    observedAt: string | null;
+    outcome: Record<string, unknown> | null;
+    usage: Record<string, unknown> | null;
+    lastError: string | null;
+    createdAt: string;
+    updatedAt: string;
+  } | null {
+    const row = this.store.get<{
+      occurrenceKey: string;
+      watchId: string;
+      watchRevision: number;
+      scheduledFor: string;
+      phase: 'claimed' | 'evaluated' | 'usage_recorded' | 'settled' | 'abandoned';
+      probeAttempts: number;
+      observedAt: string | null;
+      outcomeJson: string | null;
+      usageJson: string | null;
+      lastError: string | null;
+      createdAt: string;
+      updatedAt: string;
+    }>(
+      `SELECT occurrence_key AS occurrenceKey, watch_id AS watchId, watch_revision AS watchRevision,
+              scheduled_for AS scheduledFor, phase, probe_attempts AS probeAttempts,
+              observed_at AS observedAt, outcome_json AS outcomeJson, usage_json AS usageJson,
+              last_error AS lastError, created_at AS createdAt, updated_at AS updatedAt
+       FROM assistant_watch_occurrences WHERE occurrence_key=? LIMIT 1`,
+      occurrenceKey,
+    );
+    if (!row) return null;
+    return {
+      occurrenceKey: row.occurrenceKey,
+      watchId: row.watchId,
+      watchRevision: row.watchRevision,
+      scheduledFor: row.scheduledFor,
+      phase: row.phase,
+      probeAttempts: row.probeAttempts,
+      observedAt: row.observedAt,
+      outcome: row.outcomeJson ? safeJson<Record<string, unknown> | null>(row.outcomeJson, null) : null,
+      usage: row.usageJson ? safeJson<Record<string, unknown> | null>(row.usageJson, null) : null,
+      lastError: row.lastError,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    };
+  }
+
+  /** 原子领取守望计划时点（phase='claimed'）；若已领取则绝不重复覆盖。 */
+  claimWatchOccurrence(input: {
+    occurrenceKey: string;
+    watchId: string;
+    watchRevision: number;
+    scheduledFor: string;
+  }, nowDate = new Date()): { record: NonNullable<ReturnType<PersonalAssistantRepository['getWatchOccurrence']>>; claimed: boolean } {
+    return this.store.transaction(() => {
+      const now = nowDate.toISOString();
+      const inserted = this.store.run(
+        `INSERT OR IGNORE INTO assistant_watch_occurrences(
+          occurrence_key, watch_id, watch_revision, scheduled_for, phase, probe_attempts,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 'claimed', 1, ?, ?)`,
+        input.occurrenceKey, input.watchId, input.watchRevision, input.scheduledFor, now, now,
+      );
+      return {
+        record: this.getWatchOccurrence(input.occurrenceKey)!,
+        claimed: Number(inserted.changes) === 1,
+      };
+    });
+  }
+
+  /** 持久化守望探针或完整检查的观察结果（phase='evaluated'），供故障恢复与重启续结算复用。 */
+  saveWatchOccurrenceEvaluated(
+    occurrenceKey: string,
+    input: {
+      observedAt: string;
+      outcome: Record<string, unknown>;
+      usage?: Record<string, unknown> | null;
+    },
+    nowDate = new Date(),
+  ): void {
+    this.store.run(
+      `UPDATE assistant_watch_occurrences
+       SET phase=CASE WHEN phase IN ('usage_recorded','settled') THEN phase ELSE 'evaluated' END,
+           observed_at=?, outcome_json=?, usage_json=?, last_error=NULL, updated_at=?
+       WHERE occurrence_key=?`,
+      input.observedAt,
+      JSON.stringify(input.outcome),
+      input.usage ? JSON.stringify(input.usage) : null,
+      nowDate.toISOString(),
+      occurrenceKey,
+    );
+  }
+
+  /** 标记该计划时点的用量已持久化落库（phase='usage_recorded'）。 */
+  markWatchOccurrenceUsageRecorded(occurrenceKey: string, nowDate = new Date()): void {
+    this.store.run(
+      `UPDATE assistant_watch_occurrences
+       SET phase=CASE WHEN phase='settled' THEN phase ELSE 'usage_recorded' END,
+           last_error=NULL, updated_at=?
+       WHERE occurrence_key=? AND phase IN ('claimed','evaluated','usage_recorded','settled')`,
+      nowDate.toISOString(),
+      occurrenceKey,
+    );
+  }
+
+  /** 标记该计划时点已最终结算完毕（phase='settled'）。 */
+  markWatchOccurrenceSettled(occurrenceKey: string, nowDate = new Date()): void {
+    this.store.run(
+      `UPDATE assistant_watch_occurrences
+       SET phase='settled', last_error=NULL, updated_at=?
+       WHERE occurrence_key=?`,
+      nowDate.toISOString(),
+      occurrenceKey,
+    );
+  }
+
+  /** 记录守望状态机持久化或恢复期间的可诊断错误。 */
+  recordWatchOccurrenceError(occurrenceKey: string, errorMessage: string, nowDate = new Date()): void {
+    this.store.run(
+      `UPDATE assistant_watch_occurrences SET last_error=?, updated_at=? WHERE occurrence_key=?`,
+      errorMessage.slice(0, 500),
+      nowDate.toISOString(),
+      occurrenceKey,
+    );
   }
 
   /**
@@ -1646,6 +1790,10 @@ export class PersonalAssistantRepository {
       if (Number(info.changes) !== 1) {
         throw new ApiError(40901, '守望状态在提交期间发生并发变更');
       }
+      this.store.run(
+        `UPDATE assistant_watch_occurrences SET phase='settled', last_error=NULL, updated_at=? WHERE occurrence_key=?`,
+        now, input.occurrenceKey,
+      );
       return {
         watch: this.getWatch(watch.id)!,
         triggered: true,
@@ -1886,6 +2034,21 @@ export class PersonalAssistantRepository {
         };
       }
       if (draft.status === 'cancelled') {
+        // I01：等价旧待确认卡被并发/重放收敛后，再次双击确认直接幂等返回既有唯一结果。
+        const supersededById = typeof draft.payload._supersededByDraftId === 'string'
+          ? draft.payload._supersededByDraftId : null;
+        if (supersededById) {
+          const winner = this.getDraft(supersededById);
+          if (winner && winner.status === 'confirmed') {
+            return {
+              draft: winner,
+              duplicate: true,
+              taskId: winner.resultEntityKind === 'project_task' ? (winner.resultEntityId ?? undefined) : undefined,
+              runId: winner.executionRunId ?? undefined,
+              outboxId: winner.outboxId ?? undefined,
+            };
+          }
+        }
         throw new ApiError(40901, '该草案已被取消，无法确认');
       }
       if (draft.status === 'expired') {
@@ -1897,17 +2060,128 @@ export class PersonalAssistantRepository {
 
       const profile = this.getProfile();
       const targetWorkspaceId = input.workspaceId !== undefined ? input.workspaceId : draft.workspaceId;
-      // G03：保存确认前的不可变初始项目归属，供升级重放核验（不修改创建时的 request_fingerprint）。
+      // I02：不可变原始请求元数据优先保留确认前快照，严禁 payloadOverride 覆盖幂等判等字段。
+      const originMeta: Record<string, unknown> = {
+        _originWorkspaceId: Object.prototype.hasOwnProperty.call(draft.payload, '_originWorkspaceId')
+          ? (draft.payload._originWorkspaceId ?? null)
+          : (draft.workspaceId ?? null),
+        _originDescription: Object.prototype.hasOwnProperty.call(draft.payload, '_originDescription')
+          ? (typeof draft.payload._originDescription === 'string' ? draft.payload._originDescription : '')
+          : resolveEffectiveProjectTaskDescription(draft.payload, draft.summary, draft.title),
+        _originRawDescription: Object.prototype.hasOwnProperty.call(draft.payload, '_originRawDescription')
+          ? (typeof draft.payload._originRawDescription === 'string' ? draft.payload._originRawDescription : '')
+          : (typeof draft.payload.description === 'string' ? draft.payload.description : ''),
+        _originHarnessId: Object.prototype.hasOwnProperty.call(draft.payload, '_originHarnessId')
+          ? (draft.payload._originHarnessId ?? null)
+          : (draft.payload.harnessId ?? null),
+        _originProviderId: Object.prototype.hasOwnProperty.call(draft.payload, '_originProviderId')
+          ? (draft.payload._originProviderId ?? null)
+          : (draft.payload.providerId ?? null),
+        _originModelId: Object.prototype.hasOwnProperty.call(draft.payload, '_originModelId')
+          ? (draft.payload._originModelId ?? null)
+          : (draft.payload.modelId ?? null),
+        _originModelSource: Object.prototype.hasOwnProperty.call(draft.payload, '_originModelSource')
+          ? (draft.payload._originModelSource ?? null)
+          : (draft.payload.modelSource ?? null),
+        _originReasoning: Object.prototype.hasOwnProperty.call(draft.payload, '_originReasoning')
+          ? (draft.payload._originReasoning ?? null)
+          : (draft.payload.reasoning ?? null),
+      };
       const mergedPayload: Record<string, unknown> = {
         ...draft.payload,
         ...(input.payloadOverride ?? {}),
-        ...(Object.prototype.hasOwnProperty.call(draft.payload, '_originWorkspaceId')
-          ? {}
-          : { _originWorkspaceId: draft.workspaceId ?? null }),
+        ...originMeta,
       };
       const now = nowDate.toISOString();
 
       if (draft.draftKind === 'project_task') {
+        // I01：确认入口同事务检查全部等价旧库兄弟记录（req/confirm/direct），防止用户直接点击旧待确认卡造成双执行。
+        const siblingMatch = /^proj:([^:]+):(req|confirm|direct):([a-f0-9]+)$/u.exec(draft.idempotencyKey);
+        if (siblingMatch) {
+          const turnPrefix = `proj:${siblingMatch[1]}:`;
+          const siblingRows = this.store.all<DraftRow>(
+            `${DRAFT_SELECT} WHERE draft_kind='project_task' AND idempotency_key LIKE ?`,
+            `${turnPrefix}%`,
+          );
+          const originWs = originMeta._originWorkspaceId ?? null;
+          const originDesc = String(originMeta._originDescription ?? '').trim();
+          const originRawDesc = String(originMeta._originRawDescription ?? '').trim();
+          const isEquivalentSibling = (other: AssistantActionDraft): boolean => {
+            if ((other.topicId ?? null) !== (draft.topicId ?? null)) return false;
+            if (other.title !== draft.title) return false;
+            const otherOriginWs = Object.prototype.hasOwnProperty.call(other.payload, '_originWorkspaceId')
+              ? (other.payload._originWorkspaceId ?? null)
+              : (other.workspaceId ?? null);
+            if (originWs !== null && otherOriginWs !== null && otherOriginWs !== originWs) return false;
+            if (originWs === null && otherOriginWs !== null) {
+              // 历史未记录原始项目但已确认的非 direct 草案允许匹配
+              if (!(other.status === 'confirmed' && other.payload.directExecute !== true)) return false;
+            }
+            if (originWs !== null && otherOriginWs === null) return false;
+            const otherHarness = Object.prototype.hasOwnProperty.call(other.payload, '_originHarnessId')
+              ? (other.payload._originHarnessId ?? null) : (other.payload.harnessId ?? null);
+            const otherProvider = Object.prototype.hasOwnProperty.call(other.payload, '_originProviderId')
+              ? (other.payload._originProviderId ?? null) : (other.payload.providerId ?? null);
+            const otherModel = Object.prototype.hasOwnProperty.call(other.payload, '_originModelId')
+              ? (other.payload._originModelId ?? null) : (other.payload.modelId ?? null);
+            const otherSource = Object.prototype.hasOwnProperty.call(other.payload, '_originModelSource')
+              ? (other.payload._originModelSource ?? null) : (other.payload.modelSource ?? null);
+            const otherReasoning = Object.prototype.hasOwnProperty.call(other.payload, '_originReasoning')
+              ? (other.payload._originReasoning ?? null) : (other.payload.reasoning ?? null);
+            if (
+              otherHarness !== originMeta._originHarnessId
+              || otherProvider !== originMeta._originProviderId
+              || otherModel !== originMeta._originModelId
+              || otherSource !== originMeta._originModelSource
+              || otherReasoning !== originMeta._originReasoning
+            ) {
+              return false;
+            }
+            const otherDesc = Object.prototype.hasOwnProperty.call(other.payload, '_originDescription')
+              ? String(other.payload._originDescription ?? '').trim()
+              : resolveEffectiveProjectTaskDescription(other.payload, other.summary, other.title);
+            if (otherDesc === originDesc) return true;
+            const otherStoredDesc = typeof other.payload.description === 'string' ? other.payload.description.trim() : '';
+            if (
+              (originRawDesc === '' || otherStoredDesc === '')
+              && (otherDesc === '' || isLegacyTitleCompatibleSummary(other.summary, other.title))
+              && originDesc === draft.title.trim()
+            ) {
+              return true;
+            }
+            return false;
+          };
+          const equivalents = siblingRows.map(mapDraft).filter(isEquivalentSibling);
+          const confirmedEquivalents = equivalents.filter(s => s.status === 'confirmed' && s.resultEntityKind === 'project_task' && s.resultEntityId);
+          const distinctTaskIds = [...new Set(confirmedEquivalents.map(s => s.resultEntityId!))];
+          if (distinctTaskIds.length > 1) {
+            throw new ApiError(40901, '检测到多份重复历史任务记录，请转人工核对后再操作');
+          }
+          if (distinctTaskIds.length === 1) {
+            const winner = confirmedEquivalents.find(s => s.resultEntityId === distinctTaskIds[0])!;
+            for (const sib of equivalents) {
+              if (sib.status === 'pending') {
+                const supersededPayload = {
+                  ...sib.payload,
+                  _supersededByDraftId: winner.id,
+                  _supersededTaskId: winner.resultEntityId,
+                };
+                this.store.run(
+                  `UPDATE assistant_action_drafts SET status='cancelled', payload_json=?, revision=revision+1, resolved_at=?
+                   WHERE id=? AND status='pending'`,
+                  JSON.stringify(supersededPayload), now, sib.id,
+                );
+              }
+            }
+            return {
+              draft: winner,
+              duplicate: true,
+              taskId: winner.resultEntityId ?? undefined,
+              runId: winner.executionRunId ?? undefined,
+              outboxId: winner.outboxId ?? undefined,
+            };
+          }
+        }
         // 多授权项目严禁默认盲猜首个项目。
         if (!targetWorkspaceId) {
           throw new ApiError(40001, '请先显式选定目标项目工作空间');
@@ -2236,9 +2510,10 @@ export class PersonalAssistantRepository {
   }
 
   /**
-   * H02/H07：工具入口单事务查重、等价核验与创建，严格按持久状态构造返回结果。
-   * - 新默认键不含 direct/confirm 动态权限段，防止“只读创建待确认 -> 切标准并确认 -> 重放”双建任务；
-   * - 同时兼容既有 confirm/direct 旧键（含空描述过渡），跨项目或跨正文一律抛 40901。
+   * I01/I02/I08/H02/H07：工具入口单事务查重、等价核验、旧库多候选收敛与创建。
+   * - 幂等判等严格基于不可变的原始请求（_originWorkspaceId / _originDescription / _origin*），与当前授权态和确认覆写彻底解耦；
+   * - 默认键收集 primaryKey + 全部 legacyKeys 候选并统一核验，唯一已确认结果时收敛等价旧待确认卡并复用，多份冲突直接报 40901；
+   * - 准确区分 autoStart=false 仅建待办（status='created'，无 runId）与已启动执行（status='started'，含 runId）。
    */
   resolveOrCreateProjectTaskFromToolAtomic(
     input: {
@@ -2260,7 +2535,7 @@ export class PersonalAssistantRepository {
     },
     nowDate = new Date(),
   ): {
-    status: 'started' | 'awaiting_confirmation' | 'cancelled' | 'expired';
+    status: 'started' | 'created' | 'awaiting_confirmation' | 'cancelled' | 'expired';
     duplicate: boolean;
     draft: AssistantActionDraft;
     taskId?: string;
@@ -2275,8 +2550,19 @@ export class PersonalAssistantRepository {
       ...(input.modelSource ? { modelSource: input.modelSource } : {}),
       ...(input.reasoning ? { reasoning: input.reasoning } : {}),
     };
+    const originWsId = input.explicitWorkspaceId ?? null;
+    const originMeta: Record<string, unknown> = {
+      _originWorkspaceId: originWsId,
+      _originDescription: input.effectiveDescription,
+      _originRawDescription: input.rawDescription,
+      _originHarnessId: input.harnessId ?? null,
+      _originProviderId: input.providerId ?? null,
+      _originModelId: input.modelId ?? null,
+      _originModelSource: input.modelSource ?? null,
+      _originReasoning: input.reasoning ?? null,
+    };
     const toResultByStatus = (mapped: AssistantActionDraft): {
-      status: 'started' | 'awaiting_confirmation' | 'cancelled' | 'expired';
+      status: 'started' | 'created' | 'awaiting_confirmation' | 'cancelled' | 'expired';
       duplicate: true;
       draft: AssistantActionDraft;
       taskId?: string;
@@ -2284,6 +2570,43 @@ export class PersonalAssistantRepository {
       outboxId?: string;
     } => {
       if (mapped.status === 'confirmed') {
+        if (mapped.resultEntityKind === 'project_task' && mapped.resultEntityId) {
+          if (mapped.executionRunId) {
+            return {
+              status: 'started',
+              duplicate: true,
+              draft: mapped,
+              taskId: mapped.resultEntityId,
+              runId: mapped.executionRunId,
+              outboxId: mapped.outboxId ?? undefined,
+            };
+          }
+          // I08：仅建待办（autoStart=false）时检查任务是否后来已被手动启动；未启动返回 'created' 且不伪造 runId。
+          const latestRun = this.store.get<{ id: string }>(
+            'SELECT id FROM execution_runs WHERE task_id=? ORDER BY created_at DESC LIMIT 1',
+            mapped.resultEntityId,
+          );
+          if (latestRun) {
+            const latestOutbox = this.store.get<{ id: string }>(
+              `SELECT id FROM execution_outbox WHERE run_id=? AND delivery_kind='execution' ORDER BY created_at DESC LIMIT 1`,
+              latestRun.id,
+            );
+            return {
+              status: 'started',
+              duplicate: true,
+              draft: mapped,
+              taskId: mapped.resultEntityId,
+              runId: latestRun.id,
+              outboxId: latestOutbox?.id,
+            };
+          }
+          return {
+            status: 'created',
+            duplicate: true,
+            draft: mapped,
+            taskId: mapped.resultEntityId,
+          };
+        }
         return {
           status: 'started',
           duplicate: true,
@@ -2315,30 +2638,43 @@ export class PersonalAssistantRepository {
 
     return this.store.transaction(() => {
       const profile = this.getProfile();
-      const expectedDraftWsId = input.explicitWorkspaceId && this.isWorkspaceAuthorized(input.explicitWorkspaceId, profile)
-        ? input.explicitWorkspaceId
+      // 仅用于数据库外键/显示列；幂等判等与指纹一律使用不可变的 originWsId，绝不随当前授权态漂移。
+      const visibleDraftWsId = originWsId && this.isWorkspaceAuthorized(originWsId, profile)
+        ? originWsId
         : null;
+      const getOriginField = (rec: AssistantActionDraft, originKey: string, fallbackKey: string): string | undefined => {
+        if (Object.prototype.hasOwnProperty.call(rec.payload, originKey)) {
+          const v = rec.payload[originKey];
+          return typeof v === 'string' && v ? v : undefined;
+        }
+        const f = rec.payload[fallbackKey];
+        return typeof f === 'string' && f ? f : undefined;
+      };
       const matchesCoreFields = (rec: AssistantActionDraft) => (
         rec.draftKind === 'project_task'
         && (rec.topicId ?? null) === input.topicId
         && rec.title === input.title
-        && (rec.payload.harnessId ?? undefined) === (input.harnessId ?? undefined)
-        && (rec.payload.providerId ?? undefined) === (input.providerId ?? undefined)
-        && (rec.payload.modelId ?? undefined) === (input.modelId ?? undefined)
-        && (rec.payload.modelSource ?? undefined) === (input.modelSource ?? undefined)
-        && (rec.payload.reasoning ?? undefined) === (input.reasoning ?? undefined)
+        && getOriginField(rec, '_originHarnessId', 'harnessId') === (input.harnessId ?? undefined)
+        && getOriginField(rec, '_originProviderId', 'providerId') === (input.providerId ?? undefined)
+        && getOriginField(rec, '_originModelId', 'modelId') === (input.modelId ?? undefined)
+        && getOriginField(rec, '_originModelSource', 'modelSource') === (input.modelSource ?? undefined)
+        && getOriginField(rec, '_originReasoning', 'reasoning') === (input.reasoning ?? undefined)
       );
       const originWorkspaceMatches = (rec: AssistantActionDraft) => {
         if (Object.prototype.hasOwnProperty.call(rec.payload, '_originWorkspaceId')) {
-          return (rec.payload._originWorkspaceId ?? null) === expectedDraftWsId;
+          return (rec.payload._originWorkspaceId ?? null) === originWsId;
         }
         // 历史未记录 _originWorkspaceId 的已确认待确认卡：仅当原请求未指定项目时视作由用户选定项目确认。
-        if (rec.status === 'confirmed' && rec.payload.directExecute !== true && expectedDraftWsId === null) {
+        if (rec.status === 'confirmed' && rec.payload.directExecute !== true && originWsId === null) {
           return true;
         }
-        return (rec.workspaceId ?? null) === expectedDraftWsId;
+        // 历史未授权 pending 草案落库时曾将 workspace_id 置 null：仅在原库无 _originWorkspaceId 时兼容比较。
+        return (rec.workspaceId ?? null) === originWsId;
       };
       const effectiveDescMatches = (rec: AssistantActionDraft, allowEmptyLegacy: boolean) => {
+        if (Object.prototype.hasOwnProperty.call(rec.payload, '_originDescription')) {
+          return String(rec.payload._originDescription ?? '').trim() === input.effectiveDescription;
+        }
         const storedDesc = typeof rec.payload.description === 'string' ? rec.payload.description.trim() : '';
         if (storedDesc === input.effectiveDescription) return true;
         if (allowEmptyLegacy && storedDesc === '' && isLegacyTitleCompatibleSummary(rec.summary, rec.title)) {
@@ -2364,126 +2700,193 @@ export class PersonalAssistantRepository {
             assertMatchOrThrow(mapped, input.rawDescription.trim() === '');
             return toResultByStatus(mapped);
           }
-          // pending：核验核心语义与指纹，避免显式键被不同正文/不同项目覆盖复用。
+          // pending：核验原始语义与指纹，避免显式键被不同正文/不同项目覆盖复用。
           assertMatchOrThrow(mapped, input.rawDescription.trim() === '');
+          const hasOriginWs = Object.prototype.hasOwnProperty.call(mapped.payload, '_originWorkspaceId');
+          const fpWorkspaceId = hasOriginWs ? originWsId : (mapped.workspaceId ?? null);
           const normalizedSummary = truncateSummary(mapped.summary);
           const reqFp = computeAssistantDraftFingerprint({
             topicId: input.topicId,
             draftKind: 'project_task',
-            workspaceId: expectedDraftWsId,
+            workspaceId: fpWorkspaceId,
             title: input.title,
             summary: normalizedSummary,
             payload: enginePayload,
             directExecute: false,
           });
-          this.verifyAndUpgradeDraftFingerprint(
-            existingRow,
-            mapped,
-            reqFp,
-            false,
-            '相同请求键已被不同内容的请求占用，请使用新的请求键',
-            {
-              topicId: input.topicId,
-              draftKind: 'project_task',
-              workspaceId: expectedDraftWsId,
-              title: input.title,
-              summary: normalizedSummary,
-              payload: enginePayload,
-            },
-          );
+          if (!hasOriginWs) {
+            this.verifyAndUpgradeDraftFingerprint(
+              existingRow,
+              mapped,
+              reqFp,
+              false,
+              '相同请求键已被不同内容的请求占用，请使用新的请求键',
+              {
+                topicId: input.topicId,
+                draftKind: 'project_task',
+                workspaceId: fpWorkspaceId,
+                title: input.title,
+                summary: normalizedSummary,
+                payload: enginePayload,
+              },
+            );
+          } else if (existingRow.requestFingerprint && existingRow.requestFingerprint.startsWith('v2:') && existingRow.requestFingerprint !== reqFp) {
+            throw new ApiError(40901, '相同请求键已被不同内容的请求占用，请使用新的请求键');
+          }
           return toResultByStatus(mapped);
         }
       } else {
-        // 默认键查找：先查稳定新主键，再查历史兼容旧键（跨 direct/confirm 模式）。
+        // I01：默认键模式收集 primaryKey + 全部 legacyKeys 候选并全量核验，绝不首条命中就提前返回！
+        const candidates: Array<{ row: DraftRow; mapped: AssistantActionDraft; allowEmpty: boolean; isLegacy: boolean; directFlag: boolean }> = [];
+        const seenIds = new Set<string>();
         const primaryRow = this.store.get<DraftRow>(
           `${DRAFT_SELECT} WHERE idempotency_key=? LIMIT 1`, input.primaryKey,
         );
-        if (primaryRow) {
-          const mapped = mapDraft(primaryRow);
-          assertMatchOrThrow(mapped, input.rawDescription.trim() === '');
-          return toResultByStatus(mapped);
+        if (primaryRow && !seenIds.has(primaryRow.id)) {
+          seenIds.add(primaryRow.id);
+          candidates.push({
+            row: primaryRow,
+            mapped: mapDraft(primaryRow),
+            allowEmpty: input.rawDescription.trim() === '',
+            isLegacy: false,
+            directFlag: false,
+          });
         }
         for (const legacy of input.legacyKeys) {
           const legacyRow = this.store.get<DraftRow>(
             `${DRAFT_SELECT} WHERE idempotency_key=? LIMIT 1`, legacy.key,
           );
-          if (!legacyRow) continue;
-          const mapped = mapDraft(legacyRow);
-          const allowEmpty = legacy.descriptionValue.trim() === '' && input.rawDescription.trim() === '';
-          if (
-            !matchesCoreFields(mapped)
-            || !originWorkspaceMatches(mapped)
-            || !effectiveDescMatches(mapped, allowEmpty)
-          ) {
-            throw new ApiError(40901, '相同请求键已被不同内容的任务请求占用，请使用新的请求键');
-          }
-          if (mapped.status === 'pending' && legacyRow.requestFingerprint && !legacyRow.requestFingerprint.startsWith('v2:')) {
-            const reqFp = computeAssistantDraftFingerprint({
-              topicId: input.topicId,
-              draftKind: 'project_task',
-              workspaceId: mapped.workspaceId,
-              title: input.title,
-              summary: truncateSummary(mapped.summary),
-              payload: enginePayload,
-              directExecute: legacy.directFlag,
-            });
-            try {
-              this.verifyAndUpgradeDraftFingerprint(
-                legacyRow,
-                mapped,
-                reqFp,
-                legacy.directFlag,
-                '相同请求键已被不同内容的任务请求占用，请使用新的请求键',
-                {
-                  topicId: input.topicId,
-                  draftKind: 'project_task',
-                  workspaceId: mapped.workspaceId,
-                  title: input.title,
-                  summary: truncateSummary(mapped.summary),
-                  payload: enginePayload,
-                },
-              );
-            } catch {
-              // 已被人工改写且无法还原旧指纹的记录直接按冲突拦截。
-              throw new ApiError(40901, '相同请求键已被不同内容的任务请求占用，请使用新的请求键');
+          if (!legacyRow || seenIds.has(legacyRow.id)) continue;
+          seenIds.add(legacyRow.id);
+          candidates.push({
+            row: legacyRow,
+            mapped: mapDraft(legacyRow),
+            allowEmpty: legacy.descriptionValue.trim() === '' && input.rawDescription.trim() === '',
+            isLegacy: true,
+            directFlag: legacy.directFlag,
+          });
+        }
+        if (candidates.length > 0) {
+          // 1. 全量核验所有候选语义等价，任一冲突立即抛 40901。
+          for (const c of candidates) {
+            assertMatchOrThrow(c.mapped, c.allowEmpty);
+            if (c.isLegacy && c.mapped.status === 'pending' && c.row.requestFingerprint && !c.row.requestFingerprint.startsWith('v2:')) {
+              const reqFp = computeAssistantDraftFingerprint({
+                topicId: input.topicId,
+                draftKind: 'project_task',
+                workspaceId: c.mapped.workspaceId,
+                title: input.title,
+                summary: truncateSummary(c.mapped.summary),
+                payload: enginePayload,
+                directExecute: c.directFlag,
+              });
+              try {
+                this.verifyAndUpgradeDraftFingerprint(
+                  c.row,
+                  c.mapped,
+                  reqFp,
+                  c.directFlag,
+                  '相同请求键已被不同内容的任务请求占用，请使用新的请求键',
+                  {
+                    topicId: input.topicId,
+                    draftKind: 'project_task',
+                    workspaceId: c.mapped.workspaceId,
+                    title: input.title,
+                    summary: truncateSummary(c.mapped.summary),
+                    payload: enginePayload,
+                  },
+                );
+              } catch {
+                throw new ApiError(40901, '相同请求键已被不同内容的任务请求占用，请使用新的请求键');
+              }
             }
           }
-          return toResultByStatus(mapped);
+          // 2. 收集全部已确认结果并按 resultEntityId 去重。
+          const confirmed = candidates
+            .map(c => c.mapped)
+            .filter(m => m.status === 'confirmed');
+          const taskIds = [...new Set(
+            confirmed
+              .filter(m => m.resultEntityKind === 'project_task' && m.resultEntityId)
+              .map(m => m.resultEntityId!),
+          )];
+          if (taskIds.length > 1) {
+            throw new ApiError(40901, '检测到多份重复历史任务记录，请转人工核对后再操作');
+          }
+          const now = nowDate.toISOString();
+          if (confirmed.length > 0) {
+            const winner = taskIds.length === 1
+              ? confirmed.find(m => m.resultEntityId === taskIds[0])!
+              : confirmed[0];
+            // 将等价旧待确认卡在同一事务内收敛为 cancelled，彻底阻止二次点击触发重复执行。
+            for (const c of candidates) {
+              if (c.mapped.id !== winner.id && c.mapped.status === 'pending') {
+                const supersededPayload = {
+                  ...c.mapped.payload,
+                  _supersededByDraftId: winner.id,
+                  ...(winner.resultEntityId ? { _supersededTaskId: winner.resultEntityId } : {}),
+                };
+                this.store.run(
+                  `UPDATE assistant_action_drafts SET status='cancelled', payload_json=?, revision=revision+1, resolved_at=?
+                   WHERE id=? AND status='pending'`,
+                  JSON.stringify(supersededPayload), now, c.mapped.id,
+                );
+              }
+            }
+            return toResultByStatus(winner);
+          }
+          const pendings = candidates.map(c => c.mapped).filter(m => m.status === 'pending');
+          if (pendings.length > 0) {
+            const chosen = pendings[0];
+            for (const extra of pendings.slice(1)) {
+              const supersededPayload = { ...extra.payload, _supersededByDraftId: chosen.id };
+              this.store.run(
+                `UPDATE assistant_action_drafts SET status='cancelled', payload_json=?, revision=revision+1, resolved_at=?
+                 WHERE id=? AND status='pending'`,
+                JSON.stringify(supersededPayload), now, extra.id,
+              );
+            }
+            return toResultByStatus(chosen);
+          }
+          const cancelled = candidates.map(c => c.mapped).find(m => m.status === 'cancelled');
+          if (cancelled) return toResultByStatus(cancelled);
+          return toResultByStatus(candidates[0].mapped);
         }
       }
 
       const idempotencyKey = input.explicitIdempotencyKey ?? input.primaryKey;
       const now = nowDate.toISOString();
       const expiresAt = new Date(nowDate.getTime() + 24 * 60 * 60_000).toISOString();
-      if (!input.isDirect || !input.explicitWorkspaceId) {
+      if (!input.isDirect || !originWsId) {
         const normalizedSummary = truncateSummary(input.summaryForDraft);
         const fingerprint = computeAssistantDraftFingerprint({
           topicId: input.topicId,
           draftKind: 'project_task',
-          workspaceId: expectedDraftWsId,
+          workspaceId: originWsId,
           title: input.title,
           summary: normalizedSummary,
           payload: enginePayload,
           directExecute: false,
         });
+        const draftPayload: Record<string, unknown> = { ...enginePayload, ...originMeta };
         const id = `draft-${randomUUID()}`;
         this.store.run(
           `INSERT INTO assistant_action_drafts(
             id, topic_id, origin_message_id, workspace_id, draft_kind, title, summary,
             payload_json, request_fingerprint, status, revision, idempotency_key, expires_at, created_at
           ) VALUES (?, ?, NULL, ?, 'project_task', ?, ?, ?, ?, 'pending', 1, ?, ?, ?)`,
-          id, input.topicId, expectedDraftWsId, input.title, normalizedSummary,
-          JSON.stringify(enginePayload), fingerprint, idempotencyKey, expiresAt, now,
+          id, input.topicId, visibleDraftWsId, input.title, normalizedSummary,
+          JSON.stringify(draftPayload), fingerprint, idempotencyKey, expiresAt, now,
         );
         return { status: 'awaiting_confirmation', duplicate: false, draft: this.getDraft(id)! };
       }
 
-      // 直接执行路径：同事务复核预算、授权与权限上限并写入唯一任务实体（保存 _originWorkspaceId）。
+      // 直接执行路径：同事务复核预算、授权与权限上限并写入唯一任务实体（保存不可变 _origin*）。
       const usage = this.getDailyUsageSummary(nowDate);
       if (usage.exceeded && profile.budgetExceededAction === 'block_new') {
         throw new ApiError(42901, `已达今日预算上限：${usage.reasons.join('；')}`);
       }
-      if (!this.isWorkspaceAuthorized(input.explicitWorkspaceId, profile)) {
+      if (!this.isWorkspaceAuthorized(originWsId, profile)) {
         throw new ApiError(40301, '目标项目未获授权，请先在授权范围中启用');
       }
       if (profile.permissionCap === 'read_only') {
@@ -2493,15 +2896,16 @@ export class PersonalAssistantRepository {
         ...enginePayload,
         autoStart: true,
         directExecute: true,
+        ...originMeta,
       };
       const normalizedSummary = truncateSummary(input.effectiveDescription || input.title);
       const fingerprint = computeAssistantDraftFingerprint({
         topicId: input.topicId,
         draftKind: 'project_task',
-        workspaceId: input.explicitWorkspaceId,
+        workspaceId: originWsId,
         title: input.title,
         summary: normalizedSummary,
-        payload: directPayload,
+        payload: { ...enginePayload, autoStart: true, directExecute: true },
         directExecute: true,
       });
       const id = `draft-${randomUUID()}`;
@@ -2510,14 +2914,14 @@ export class PersonalAssistantRepository {
           id, topic_id, origin_message_id, workspace_id, draft_kind, title, summary,
           payload_json, request_fingerprint, status, revision, idempotency_key, expires_at, created_at
         ) VALUES (?, ?, NULL, ?, 'project_task', ?, ?, ?, ?, 'pending', 1, ?, ?, ?)`,
-        id, input.topicId, input.explicitWorkspaceId, input.title, normalizedSummary,
+        id, input.topicId, originWsId, input.title, normalizedSummary,
         JSON.stringify(directPayload), fingerprint, idempotencyKey, expiresAt, now,
       );
       const created = this.getDraft(id)!;
       const inserted = this.insertProjectTaskEntities(
         created,
-        input.explicitWorkspaceId,
-        { ...directPayload, _originWorkspaceId: input.explicitWorkspaceId },
+        originWsId,
+        directPayload,
         profile,
         now,
       );

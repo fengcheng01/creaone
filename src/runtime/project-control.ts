@@ -115,6 +115,14 @@ export class ProjectControlService {
   }>();
   /** H01：标记正在执行取消/转派停机的 runId，避免预检中止触发的 ready reject 抢先将运行误写为 failed。 */
   private readonly cancellingRunIds = new Set<string>();
+  /** I03：记录已开始启动（含出队预检中）的 ready Promise，确保取消/转派返回时队列启动锁已释放。 */
+  private readonly inFlightReadyByRunId = new Map<string, Promise<void>>();
+  private readonly queueLifecycleHook: {
+    onExecutionRunStarting: (info: {
+      runId: string; sessionId: string; turnId: string; queueItemId: string; ready: Promise<void>;
+    }) => void;
+    isExecutionRunCancelled: (runId: string) => boolean;
+  };
   /** G05/H04/H05：记录派发前读取状态/配置失败（unknown）而暂时滞留 dispatching 的投递，带退避自动恢复。 */
   private readonly stuckDispatchingOutboxIds = new Map<string, {
     runId: string;
@@ -151,6 +159,33 @@ export class ProjectControlService {
     this.recoveryBackoffBaseMs = Math.max(10, options.recoveryBackoffBaseMs ?? 120);
     this.repository = new ProjectControlRepository(options.store);
     this.worktrees = new GitWorktrees(canonicalDirectory(options.home));
+    // I03：挂接队列出队生命周期，覆盖出队异步预检期的精确中止与取消不暂停队列。
+    this.queueLifecycleHook = {
+      onExecutionRunStarting: ({ runId, sessionId, turnId, ready }) => {
+        try {
+          const run = this.repository.run(runId);
+          this.registerStartedRun(run, sessionId, turnId);
+        } catch {
+          this.activeStartedRunByRunId.set(runId, { taskId: null, sessionId, turnId });
+          this.activeStartedRunByTurnId.set(turnId, { runId, taskId: null, sessionId });
+        }
+        this.inFlightReadyByRunId.set(runId, ready);
+        void ready.catch(() => {}).finally(() => {
+          if (this.inFlightReadyByRunId.get(runId) === ready) {
+            this.inFlightReadyByRunId.delete(runId);
+          }
+        });
+      },
+      isExecutionRunCancelled: (runId) => {
+        if (this.cancellingRunIds.has(runId)) return true;
+        try {
+          return this.repository.run(runId).status === 'cancelled';
+        } catch {
+          return false;
+        }
+      },
+    };
+    this.queues.registerExecutionLifecycle?.(this.queueLifecycleHook);
   }
 
   private notify(
@@ -204,10 +239,12 @@ export class ProjectControlService {
   }
 
   dispose() {
+    this.queues.unregisterExecutionLifecycle?.(this.queueLifecycleHook);
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
     for (const t of this.recoveryTimers) clearTimeout(t);
     this.recoveryTimers.clear();
+    this.inFlightReadyByRunId.clear();
   }
 
   runForTurn(turnId: string): ExecutionRun | undefined {
@@ -602,19 +639,34 @@ export class ProjectControlService {
     const isTurnActive = () => (typeof this.agent.activeTurnId === 'function'
       ? this.agent.activeTurnId(sessionId) === turnId
       : this.agent.isActive(sessionId));
-    const running = () => isTurnActive() || this.agent.hasBackgroundTasks(sessionId, turnId);
+    const inFlightReady = this.inFlightReadyByRunId.get(run.id);
+    const running = () => isTurnActive()
+      || this.agent.hasBackgroundTasks(sessionId, turnId)
+      || Boolean(inFlightReady && this.inFlightReadyByRunId.get(run.id) === inFlightReady);
     if (!running()) return true;
     try {
       await this.agent.abort(sessionId, turnId);
     } catch {
       return false;
     }
+    if (inFlightReady) {
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        inFlightReady.catch(() => {}),
+        new Promise<void>(resolve => {
+          timeoutHandle = setTimeout(resolve, Math.max(50, timeoutMs));
+          timeoutHandle.unref?.();
+        }),
+      ]).finally(() => {
+        if (timeoutHandle) clearTimeout(timeoutHandle);
+      });
+    }
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      if (!running()) return true;
-      await delay(50);
+      if (!running() && !this.queues.isStarting?.(sessionId, turnId)) return true;
+      await delay(25);
     }
-    return !running();
+    return !running() && !this.queues.isStarting?.(sessionId, turnId);
   }
 
   async reassignTask(taskId: string, input: AssignProjectTaskInput & { stopTimeoutMs?: number }): Promise<ProjectTask> {
@@ -650,6 +702,7 @@ export class ProjectControlService {
         if (!stopped) {
           await this.write({
             type: 'abortReassign', taskId, revision: stopping.revision, previousStatus, previousRunId: freshOldRun.id,
+            previousRunStopped: false,
             reason: '原执行或协作者在超时前未确认退出，未启动新执行',
           });
           throw new ApiError(40901, '原执行尚未确认退出，转派已中止；未启动新执行');
@@ -668,10 +721,17 @@ export class ProjectControlService {
         });
       } catch (error) {
         const failure = apiError(error);
+        // I05：旧轮次已确认退出后若新执行创建/提交失败，显式传 previousRunStopped=true 防止恢复为虚假排队态。
         await this.write({
           type: 'abortReassign', taskId, revision: stopping.revision, previousStatus, previousRunId: freshOldRun.id,
+          previousRunStopped: true,
           reason: `转派启动新执行前失败：${failure.message}`,
         }).catch(() => {});
+        this.runBaselineSeqs.delete(freshOldRun.id);
+        this.clearActiveStartedRunForTask(taskId, freshOldRun.id);
+        if (freshOldRun.sessionId) {
+          this.queues.removeExecutionRun?.(freshOldRun.sessionId, freshOldRun.id, freshOldRun.queueItemId);
+        }
         throw error;
       }
     } finally {
@@ -883,6 +943,14 @@ export class ProjectControlService {
     this.clearActiveStartedRunForTask(taskId, run.id, trackedInFlight?.turnId);
     if (run.sessionId) {
       this.queues.removeExecutionRun?.(run.sessionId, run.id, run.queueItemId);
+      // I03：取消完成释放会话后立即尝试推进未暂停的后续排队消息（避免微任务窗口漏推进）。
+      if (!this.agent.isActive(run.sessionId) && !this.queues.isStarting?.(run.sessionId)) {
+        queueMicrotask(() => {
+          if (!this.signal.aborted && !this.agent.isActive(run.sessionId!) && !this.queues.isStarting?.(run.sessionId!)) {
+            this.queues.advance(run.sessionId!);
+          }
+        });
+      }
     }
     await this.releaseEphemeralWorktree(run);
     this.notify('task', 'updated', taskId, { workspaceId: task.workspaceId, taskId });
@@ -1167,6 +1235,44 @@ export class ProjectControlService {
     this.recoveryTimers.add(timer);
   }
 
+  /** I04：反查会话队列中是否已存在该 runId 的排队项，存在则直接补齐 dispatched 回执绝不重复入队。 */
+  private async reconcileAlreadyQueuedOutbox(
+    outboxId: string,
+    run: ExecutionRun,
+    sessionId: string | null | undefined,
+  ): Promise<boolean> {
+    if (!sessionId) return false;
+    let found: ReturnType<MessageQueues['findExecutionRun']>;
+    try {
+      found = this.queues.findExecutionRun?.(sessionId, run.id) ?? null;
+    } catch {
+      return false;
+    }
+    if (!found) return false;
+    try {
+      await this.write({
+        type: 'finishOutbox',
+        id: outboxId,
+        state: 'dispatched',
+        receipt: {
+          mode: 'queued',
+          sessionId,
+          queueRevision: found.queueRevision,
+          queueItemId: found.item.id,
+        },
+        run: {
+          sessionId,
+          status: 'queued',
+          queueItemId: found.item.id,
+        },
+      });
+      this.notifyRun(run);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private async attemptRecoverStuckOutbox(outboxId: string, insideDeliverPending: boolean): Promise<void> {
     const entry = this.stuckDispatchingOutboxIds.get(outboxId);
     if (!entry) return;
@@ -1182,6 +1288,9 @@ export class ProjectControlService {
     }
     if (state.kind === 'cancelled') {
       this.stuckDispatchingOutboxIds.delete(outboxId);
+      if (state.run.sessionId) {
+        this.queues.removeExecutionRun?.(state.run.sessionId, entry.runId, state.run.queueItemId);
+      }
       if (entry.pendingWorktree) {
         await this.safeCleanupUnusedWorktree(entry.runId, state.run.workspaceId, entry.pendingWorktree);
       }
@@ -1198,6 +1307,11 @@ export class ProjectControlService {
       return;
     }
     // state.kind === 'active'
+    // I04：退回 pending 之前先反查会话队列；若已经成功入队，直接补齐回执，严禁重复入队阻塞后续消息。
+    if (await this.reconcileAlreadyQueuedOutbox(outboxId, state.run, state.run.sessionId ?? entry.pendingSessionId)) {
+      this.stuckDispatchingOutboxIds.delete(outboxId);
+      return;
+    }
     if (state.run.turnId || state.run.queueItemId || state.run.status !== 'pending') {
       this.stuckDispatchingOutboxIds.delete(outboxId);
       return;
@@ -1627,6 +1741,10 @@ export class ProjectControlService {
     let startedTurnId: string | null = null;
     let readySettled = false;
     try {
+      // I04：入队或启动前再反查一次会话队列，若已入队直接补齐回执。
+      if (await this.reconcileAlreadyQueuedOutbox(claimed.id, run, sessionId)) {
+        return;
+      }
       if (this.isBusy(sessionId) || this.queues.get(sessionId).items.length > 0 || this.agent.isActive(sessionId)) {
         const queue = this.queues.add(sessionId, message, { executionRunId: run.id });
         const queueItem = queue.items?.find(item => item.kind === 'message' && item.executionRunId === run.id);
@@ -1704,6 +1822,13 @@ export class ProjectControlService {
         return;
       }
       if (latest.kind === 'unknown') {
+        if (insertedQueueItemId) {
+          // I04：已入队但回执失败且状态暂不可读，绝不当成未启动删除或重放；尝试补回执失败则登记待恢复。
+          if (!await this.reconcileAlreadyQueuedOutbox(claimed.id, run, sessionId)) {
+            await this.recoverPreDispatchUnknown(claimed.id, runId, latest.reason, createdWorktreeMeta, sessionId);
+          }
+          return;
+        }
         if (!startedTurnId) {
           await this.recoverPreDispatchUnknown(claimed.id, runId, latest.reason, createdWorktreeMeta);
           return;
@@ -1768,6 +1893,20 @@ export class ProjectControlService {
         return;
       }
       if (insertedQueueItemId) {
+        // I04：队列项已成功落盘且运行仍 active/revoked 时，优先补齐回执，严禁删除已入队项或退回重入队。
+        if (latest.kind === 'active' && await this.reconcileAlreadyQueuedOutbox(claimed.id, run, sessionId)) {
+          return;
+        }
+        if (latest.kind === 'active') {
+          await this.recoverPreDispatchUnknown(
+            claimed.id,
+            runId,
+            `入队后回执写入失败：${apiError(error).message}`,
+            createdWorktreeMeta,
+            sessionId,
+          );
+          return;
+        }
         this.queues.removeExecutionRun(sessionId, run.id, insertedQueueItemId);
       }
       if (startedTurnId && !readySettled) {

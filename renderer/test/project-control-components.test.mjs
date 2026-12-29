@@ -1830,3 +1830,102 @@ test("H09：PersonalAssistantPage 记忆搜索结果不被挂起的旧全页刷�
   assert.ok(textContent(runtime.tree).includes("筛选命中ABC"), "记忆列表不得被旧空查询覆盖");
   assert.ok(!textContent(runtime.tree).includes("旧全页未筛选结果"), "旧全页未筛选记忆不得回写覆盖");
 });
+
+test("I09：全页刷新中其他接口失败不丢弃成功的记忆搜索结果，清空搜索与重连保持一致", async (t) => {
+  const runtime = createHookRuntime();
+  let sseHandlers;
+  let releaseAbcSearch;
+  let failUsage = false;
+  let memCalls = 0;
+
+  globalThis.__projectControlHooks = runtime;
+  globalThis.__projectControlWorkbench = {
+    workspaces: [{ id: "ws-a", name: "Alpha", kind: "coding" }],
+    harnesses: [{ id: "creaone-native", name: "CreaOne 内置", models: [] }],
+    models: [],
+    agentModelConnections: [],
+    assistantActiveTab: "memory",
+    setAssistantActiveTab(next) { globalThis.__projectControlWorkbench.assistantActiveTab = next; },
+    selectSession: async () => {},
+    setMainView() {},
+    pushToast() {},
+  };
+  globalThis.__projectControlApi = {
+    assistantProfile: async () => ({
+      id: "default", name: "小一", avatar: "", stylePrompt: "",
+      defaultHarnessId: "creaone-native", defaultProviderId: "", defaultModelId: "", defaultModelSource: "default",
+      defaultReasoning: "auto", permissionCap: "standard", authorizedWorkspaceIds: ["ws-a"], timezone: "Asia/Shanghai",
+      dailyTokenBudget: null, dailyCallBudget: null, dailyDurationMsBudget: null, dailyCostBudgetUsd: null,
+      budgetExceededAction: "pause_proactive", proactiveDailyCap: 24, memoryUpkeepDailyCap: 2,
+      ambientMemoryEnabled: true, proactiveEnabled: true, memoryUpkeepEnabled: false,
+      lastMemoryUpkeepAt: null, nextMemoryUpkeepAt: null, revision: 1,
+      createdAt: "2026-12-28T00:00:00.000Z", updatedAt: "2026-12-28T00:00:00.000Z",
+    }),
+    assistantUsage: async () => {
+      if (failUsage) throw new Error("模拟用量接口临时失败");
+      return {
+        day: "2026-12-28", timezone: "Asia/Shanghai", inputTokens: 0, outputTokens: 0, totalTokens: 0,
+        calls: 0, durationMs: 0, costUsd: 0, knownCostUsd: 0, costIncomplete: false,
+        proactiveRuns: 0, memoryUpkeepRuns: 0, exceeded: false, proactiveCapExceeded: false, memoryUpkeepCapExceeded: false, reasons: [],
+      };
+    },
+    assistantTopics: async () => [],
+    assistantWatches: async () => [],
+    assistantDrafts: async () => [],
+    assistantMemories: async (params) => {
+      memCalls += 1;
+      if (params?.q === "ABC" && memCalls === 2) {
+        return await new Promise((resolve) => {
+          releaseAbcSearch = () => resolve([{
+            id: "m-abc-1", kind: "rule", scope: "personal", title: "筛选命中ABC", content: "abc content",
+            pinned: false, confidence: 1, revision: 1, createdAt: "2026-12-28T00:00:00.000Z", updatedAt: "2026-12-28T00:00:00.000Z",
+          }]);
+        });
+      }
+      if (params?.q === "ABC") {
+        return [{
+          id: "m-abc-2", kind: "rule", scope: "personal", title: "筛选命中ABC", content: "abc content",
+          pinned: false, confidence: 1, revision: 1, createdAt: "2026-12-28T00:00:00.000Z", updatedAt: "2026-12-28T00:00:00.000Z",
+        }];
+      }
+      return [{
+        id: "m-all", kind: "rule", scope: "personal", title: "未筛选全部记忆", content: "all content",
+        pinned: false, confidence: 1, revision: 1, createdAt: "2026-12-28T00:00:00.000Z", updatedAt: "2026-12-28T00:00:00.000Z",
+      }];
+    },
+    subscribeSessionStream(_sid, handlers) {
+      sseHandlers = handlers;
+      return () => {};
+    },
+  };
+  t.after(() => {
+    runtime.unmount();
+    delete globalThis.__projectControlHooks;
+    delete globalThis.__projectControlApi;
+    delete globalThis.__projectControlWorkbench;
+  });
+  installWindow(t);
+
+  const mod = await bundleComponent(t, "PersonalAssistantPage");
+  runtime.mount(mod.PersonalAssistantPage, {});
+  await waitFor(() => textContent(runtime.tree).includes("未筛选全部记忆"), "首屏渲染全部记忆");
+
+  // 挂起 ABC 搜索，期间触发同词全页刷新且仅让 assistantUsage 失败。
+  const input = findElement(runtime.tree, node => node.type === "input" && node.props?.placeholder?.includes("搜索"));
+  assert.ok(input);
+  input.props.onChange({ target: { value: "ABC" } });
+  await waitFor(() => typeof releaseAbcSearch === "function", "ABC 独立搜索已发出并挂起");
+  failUsage = true;
+  sseHandlers.onAssistantUpdated({});
+  await waitFor(() => textContent(runtime.tree).includes("筛选命中ABC"), "用量失败不得丢弃成功的 ABC 记忆结果");
+  releaseAbcSearch();
+  await waitFor(() => textContent(runtime.tree).includes("筛选命中ABC"), "记忆列表保持筛选命中ABC");
+
+  // 清空搜索并重连后恢复全部记忆。
+  const latestInput = findElement(runtime.tree, node => node.type === "input" && node.props?.placeholder?.includes("搜索"));
+  latestInput.props.onChange({ target: { value: "" } });
+  await waitFor(() => textContent(runtime.tree).includes("未筛选全部记忆"), "清空搜索后恢复全部记忆");
+  failUsage = false;
+  sseHandlers.onAssistantUpdated({});
+  await waitFor(() => textContent(runtime.tree).includes("未筛选全部记忆"), "重连后列表仍匹配当前空查询");
+});

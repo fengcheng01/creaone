@@ -725,6 +725,23 @@ const schema = /* sql */ `
   );
   CREATE INDEX IF NOT EXISTS assistant_usage_turns_daily ON assistant_usage_turns(usage_day, kind);
 
+  CREATE TABLE IF NOT EXISTS assistant_watch_occurrences (
+    occurrence_key TEXT PRIMARY KEY,
+    watch_id TEXT NOT NULL REFERENCES assistant_watches(id) ON DELETE CASCADE,
+    watch_revision INTEGER NOT NULL,
+    scheduled_for TEXT NOT NULL,
+    phase TEXT NOT NULL CHECK(phase IN ('claimed','evaluated','usage_recorded','settled','abandoned')),
+    probe_attempts INTEGER NOT NULL DEFAULT 0,
+    observed_at TEXT,
+    outcome_json TEXT,
+    usage_json TEXT,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS assistant_watch_occurrences_watch
+    ON assistant_watch_occurrences(watch_id, watch_revision, phase);
+
   CREATE TABLE IF NOT EXISTS project_tasks (
     id TEXT PRIMARY KEY,
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
