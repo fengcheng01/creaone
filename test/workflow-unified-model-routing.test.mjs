@@ -273,13 +273,20 @@ test('普通对话 + 固定编排三阶段 + 重跑跨来源切换 + 脱敏 + �
     home,
     externalHarnesses: [claudeAdapter],
   });
+  let runtimeClosed = false;
+  let runtime2;
+  let relay2;
+  let repoDir;
   t.after(async () => {
-    await runtime.close();
-    await deepseek.close();
-    await mimo.close();
-    await vendorB.close();
-    await authFail.close();
-    rmSync(home, { recursive: true, force: true });
+    await runtime2?.close();
+    await relay2?.close();
+    if (!runtimeClosed) {
+      runtimeClosed = true;
+      await runtime.close();
+    }
+    await Promise.allSettled([deepseek.close(), mimo.close(), vendorB.close(), authFail.close()]);
+    if (repoDir) rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   const api = async (path, method = 'GET', body) => {
@@ -380,8 +387,7 @@ test('普通对话 + 固定编排三阶段 + 重跑跨来源切换 + 脱敏 + �
   assert.equal(reloadedProfile.roles.frontend.modelId, 'mimo-v2.6-flash');
 
   // 4. 三阶段编排：原生 DeepSeek -> 共享 MiMo -> 原生 DeepSeek（使用独立临时代码工作区以便审测稳定性核验通过）
-  const repoDir = mkdtempSync(join(tmpdir(), 'creaone-wf-repo-'));
-  t.after(() => rmSync(repoDir, { recursive: true, force: true }));
+  repoDir = mkdtempSync(join(tmpdir(), 'creaone-wf-repo-'));
   writeFileSync(join(repoDir, 'README.md'), '# test repo\n');
   const codingWs = await ok('/workspaces', 'POST', { name: '路由验收工作区', rootPath: repoDir, kind: 'coding' });
   deepseek.requests.length = 0;
@@ -635,13 +641,13 @@ test('普通对话 + 固定编排三阶段 + 重跑跨来源切换 + 脱敏 + �
   });
 
   // 9. 应用重启恢复：关闭旧运行时并用同一数据目录重启，配置/模板/运行记录完整保留
+  runtimeClosed = true;
   await runtime.close();
-  const runtime2 = await startRuntime({
+  runtime2 = await startRuntime({
     host: createKeychain(),
     home,
     externalHarnesses: [claudeAdapter],
   });
-  t.after(() => runtime2.close());
   const ok2 = async (path, method = 'GET', body) => {
     const res = await fetch(runtime2.config.baseUrl + path, {
       method,
@@ -656,8 +662,7 @@ test('普通对话 + 固定编排三阶段 + 重跑跨来源切换 + 脱敏 + �
   assert.equal(persistedProfile.data.roles.frontend.sharedConnectionId, mimoConn.id);
 
   // 10. relay lease 撤销后不可继续请求上游；401 鉴权失败精准分类
-  const relay2 = await startLocalModelRelay();
-  t.after(() => relay2.close());
+  relay2 = await startLocalModelRelay();
   const badAuthLease = relay2.issue({
     connectionId: mimoConn.id,
     revision: 'r-auth',
@@ -746,11 +751,12 @@ test('P1-2：自由 DAG 与固定编排仅改 reasoning 或原样回传原连接
     },
   };
   const runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [adapter] });
+  let repoDir;
   t.after(async () => {
     await runtime.close();
-    await r1.close();
-    await r2.close();
-    rmSync(home, { recursive: true, force: true });
+    await Promise.allSettled([r1.close(), r2.close()]);
+    if (repoDir) rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   const api = async (path, method = 'GET', body) => {
     const res = await fetch(runtime.config.baseUrl + path, {
@@ -827,8 +833,7 @@ test('P1-2：自由 DAG 与固定编排仅改 reasoning 或原样回传原连接
   assert.equal(r2.requests.length, 1);
 
   // 4) 固定编排同样防绕过：冻结 r2，再改回 r1，只传 reasoning=high 必须暂停在 model_route_changed
-  const repoDir = mkdtempSync(join(tmpdir(), 'creaone-p1-2-repo-'));
-  t.after(() => rmSync(repoDir, { recursive: true, force: true }));
+  repoDir = mkdtempSync(join(tmpdir(), 'creaone-p1-2-repo-'));
   writeFileSync(join(repoDir, 'README.md'), '# test\n');
   const codingWs = await ok('/workspaces', 'POST', { name: 'P1-2工作区', rootPath: repoDir, kind: 'coding' });
   const wfSess = await ok('/sessions', 'POST', { workspaceId: codingWs.id });
@@ -869,11 +874,16 @@ test('P1-2：自由 DAG 与固定编排仅改 reasoning 或原样回传原连接
 test('P1-2：自由 DAG 探测期间取消运行后异步返回不得复活', async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-dag-cancel-'));
   const store = new Store(join(home, 'test.db'));
-  t.after(() => { store.close(); rmSync(home, { recursive: true, force: true }); });
+  let engine;
+  t.after(() => {
+    engine?.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
   const { DagWorkflowEngine } = await import('../src/runtime/workflow-dag-engine.ts');
   const probeGate = Promise.withResolvers();
   let probeCalls = 0;
-  const engine = new DagWorkflowEngine({
+  engine = new DagWorkflowEngine({
     store,
     orchestrator: {
       dispatchTask: () => { throw new Error('should not dispatch'); },
@@ -935,7 +945,7 @@ test('SharedModelRouter 多 Agent 路由契约校验与未支持引擎拦截', a
   t.after(async () => {
     await relay.close();
     store.close();
-    rmSync(home, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   const openaiProvider = store.saveProvider({
