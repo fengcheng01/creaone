@@ -813,6 +813,28 @@ const schema = /* sql */ `
   CREATE INDEX IF NOT EXISTS assistant_watch_recovery_evidence_watch
     ON assistant_watch_recovery_evidence(watch_id);
 
+  -- R01：持久化会话/工作区删除清理队列（不设级联外键），确保 DB 提交前绝不删文件，提交后锁冲突或崩溃重启可续做。
+  CREATE TABLE IF NOT EXISTS pending_worktree_cleanups (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('worker_worktree','run_worktree','checkpoints','session_dir')),
+    repo_root TEXT,
+    worktree_path TEXT,
+    worktree_branch TEXT,
+    expected_repo_id TEXT,
+    expected_worktree_id TEXT,
+    expected_detached INTEGER NOT NULL DEFAULT 0,
+    strict_directory_ownership INTEGER NOT NULL DEFAULT 0,
+    require_repo_when_absent INTEGER NOT NULL DEFAULT 0,
+    run_id TEXT,
+    last_error TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS pending_worktree_cleanups_session
+    ON pending_worktree_cleanups(session_id, created_at);
+
   CREATE TABLE IF NOT EXISTS project_tasks (
     id TEXT PRIMARY KEY,
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,

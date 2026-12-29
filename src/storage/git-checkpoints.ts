@@ -858,10 +858,15 @@ export class GitCheckpoints {
     const workspaceRepo = workspaceRoot && detectGitRepo(workspaceRoot);
     if (workspaceRepo) roots.add(workspaceRepo);
     for (const repo of roots) {
-      if (detectGitRepo(repo) !== repo) continue;
-      const refs = await gitText(repo, ['for-each-ref', '--format=%(refname)', refPrefix(sessionId)]);
-      if (!refs) continue;
-      await git(repo, ['update-ref', '--stdin'], { input: Buffer.from(refs.split('\n').map(ref => 'delete ' + ref + '\n').join('')) });
+      await this.cleanupSessionRepo(sessionId, repo);
     }
+  }
+
+  /** R01：按单仓库定向清理指定会话的检查点引用，供持久化清理队列与重启续做复用。 */
+  async cleanupSessionRepo(sessionId: string, repoRoot: string): Promise<void> {
+    if (detectGitRepo(repoRoot) !== repoRoot) return;
+    const refs = await gitText(repoRoot, ['for-each-ref', '--format=%(refname)', refPrefix(sessionId)]);
+    if (!refs) return;
+    await git(repoRoot, ['update-ref', '--stdin'], { input: Buffer.from(refs.split('\n').map(ref => 'delete ' + ref + '\n').join('')) });
   }
 }

@@ -660,7 +660,25 @@ function classifyLegacyProjectTaskKeySource(
     payload: enginePayload,
     directExecute: draft.payload.directExecute === true,
   });
-  return storedFp === rebuiltFp ? 'explicit' : 'ambiguous';
+  if (storedFp === rebuiltFp) return 'explicit';
+  // R02：directExecute 旧记录写入指纹时保留 autoStart/directExecute 标记，与创建逻辑保持严格一致。
+  if (draft.payload.directExecute === true) {
+    const directPayloadFp = computeAssistantDraftFingerprint({
+      topicId: draft.topicId ?? null,
+      draftKind: 'project_task',
+      workspaceId: originWs,
+      title: draft.title,
+      summary: truncateSummary(draft.summary),
+      payload: {
+        ...enginePayload,
+        ...(draft.payload.autoStart === true ? { autoStart: true } : {}),
+        directExecute: true,
+      },
+      directExecute: true,
+    });
+    if (storedFp === directPayloadFp) return 'explicit';
+  }
+  return 'ambiguous';
 }
 
 /** 将自由文本检索词安全转换为 SQLite FTS5 查询表达式。 */
@@ -3433,6 +3451,13 @@ export class PersonalAssistantRepository {
                   && draftCore.reasoning === coreB.reasoning
                   && draftCore.effectiveDescription === coreB.effectiveDescription;
                 if (!sameCore) return false;
+                const otherSource = classifyLegacyProjectTaskKeySource(other, r, {
+                  extraCandidateWsIds: [other.workspaceId ?? null, draft.workspaceId ?? null, targetWorkspaceId ?? null],
+                  getAllWsIds,
+                });
+                // R02：已能证明是独立显式键的兄弟记录不误判冲突；模糊记录仍拦截防重复执行。
+                if (otherSource === 'explicit') return false;
+                if (otherSource === 'ambiguous') return true;
                 const otherOrigin = resolveDraftOriginWorkspace(
                   other,
                   [other.workspaceId ?? null, draftOriginWs, effectiveTargetWs],
@@ -3447,10 +3472,7 @@ export class PersonalAssistantRepository {
                 ) {
                   return false;
                 }
-                return classifyLegacyProjectTaskKeySource(other, r, {
-                  extraCandidateWsIds: [other.workspaceId ?? null, draft.workspaceId ?? null, targetWorkspaceId ?? null],
-                  getAllWsIds,
-                }) !== 'explicit';
+                return true;
               });
               if (!hasConflictingSameCoreSibling) {
                 treatAsLegacyExplicit = true;

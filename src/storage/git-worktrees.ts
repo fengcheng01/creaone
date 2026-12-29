@@ -869,10 +869,17 @@ export class GitWorktrees {
           }
         }
       };
-      await deleteRefAndVerify(this.readyRef(path));
-      await deleteRefAndVerify(this.candidateRef(path));
+      let baseDeleteFailed = false;
       if (!branchDeleteBlocked) {
+        const beforeBaseErrCount = refErrors.length;
         await deleteRefAndVerify(this.baseRef(path));
+        baseDeleteFailed = refErrors.length > beforeBaseErrCount;
+      }
+      // R01：仅当任务分支与基线锚点均已无锁冲突删除后，才移除 readyRef/candidateRef，
+      // 确保任一引用锁冲突期间仍保留未采纳成果快照供重试或恢复核对。
+      if (!branchDeleteBlocked && !baseDeleteFailed) {
+        await deleteRefAndVerify(this.readyRef(path));
+        await deleteRefAndVerify(this.candidateRef(path));
       }
       try { rmdirSync(dirname(path)); } catch { /* 同会话可能还有其他工作树。 */ }
       if (branchDeleteBlocked && branchDeleteError) {
@@ -927,6 +934,22 @@ export class GitWorktrees {
             worktreePath: entryPath,
           });
         }
+      }
+    }
+    try { rmdirSync(sessionPath); } catch { /* 目录不存在或仍有受保护目录/登记项。 */ }
+  }
+
+  /** R01：仅当会话工作树目录为空时移除空目录；发现未知子目录仅告警保留现场。 */
+  cleanupEmptySessionDir(sessionId: string): void {
+    const sessionPath = join(this.pool, segment(sessionId));
+    workspacePath(this.home, relative(this.home, sessionPath), true);
+    if (fileInfo(sessionPath)?.isDirectory()) {
+      for (const entry of readdirSync(sessionPath, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        console.warn('[GitWorktrees] 保留未登记的会话工作树目录，请人工核对后再清理', {
+          sessionId,
+          worktreePath: join(sessionPath, entry.name),
+        });
       }
     }
     try { rmdirSync(sessionPath); } catch { /* 目录不存在或仍有受保护目录/登记项。 */ }

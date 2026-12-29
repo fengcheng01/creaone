@@ -73,7 +73,10 @@ export async function startFakeModel({ summarize = () => fakeSummary, respond } 
     }) + '\n\n');
     write({ role: 'assistant' });
     const task = body.messages.filter(message => message.role === 'user' &&
-      !(typeof message.content === 'string' && message.content.startsWith('上一轮模型未返回可见内容'))).at(-1)?.content;
+      !(typeof message.content === 'string' && (
+        message.content.startsWith('上一轮模型未返回可见内容') ||
+        message.content.startsWith('[执行效率提示]')
+      ))).at(-1)?.content;
     const toolCount = body.messages.filter(message => message.role === 'tool').length;
     const handled = await respond?.({ body, task, toolCount, write, res });
     if (handled === 'hold' || res.destroyed) return;

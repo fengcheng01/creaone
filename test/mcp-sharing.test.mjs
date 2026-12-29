@@ -126,7 +126,9 @@ test('同一会话切换 Master，工具名稳定且同名隔离，拒绝、撤�
   const list = async () => (await rpc()).tools.filter(item => item.name.startsWith('mcp__'));
   const items = await list();
   assert.equal(new Set(items.map(item => item.name)).size, 2);
-  const { name, description, inputSchema } = items[0];
+  const target = items.find(item => /模拟 IDEA.*echo.*回显输入/u.test(item.description));
+  assert.ok(target, '应返回模拟 IDEA 的 echo 工具');
+  const { name, description, inputSchema } = target;
   assert.match(description, /模拟 IDEA.*echo.*回显输入/u);
   assert.deepEqual(inputSchema.required, ['text']);
   assert.equal(inputSchema.properties.text.type, 'string');

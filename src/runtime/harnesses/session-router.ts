@@ -245,6 +245,7 @@ export class SessionRouter {
     this.publish = options.publish;
     this.gate = options.gate;
     this.orchestrator = options.orchestrator;
+    this.orchestrator?.setCheckpointCleaner((sessionId, repoRoot) => this.checkpoints.cleanupSessionRepo(sessionId, repoRoot));
     this.orchestratorMcp = options.orchestratorMcp;
     this.fastshGuidance = options.fastshGuidance;
     this.desktopGuidance = options.desktopGuidance;
@@ -3066,18 +3067,68 @@ export class SessionRouter {
         // Q01：先对整批全部会话做只读预检，杜绝任一会话被拒时其他会话已被部分删除。
         await orchestrator.assertSessionsCleanupAllowed(sessions.map(session => session.id));
         await Promise.all(sessions.map(session => orchestrator.abortSessionTasks(session.id)));
+        await Promise.all(sessions.map(session => orchestrator.waitForSessionDiscards(session.id)));
         await orchestrator.assertSessionsCleanupAllowed(sessions.map(session => session.id));
       }
+      // R01：Commit-First 原子删除——在单一数据库事务内登记工作树与检查点清理队列并执行 remove()；
+      // 事务提交前绝不删除任何磁盘文件或引用，若 remove() 抛错则整事务回滚，所有成果 100% 保留。
+      const enqueuedIds: string[] = [];
+      const fallbackCheckpoints: Array<{ id: string; sessionId: string; repoRoot: string }> = [];
+      this.store.transaction(() => {
+        for (const session of sessions) {
+          if (orchestrator) {
+            enqueuedIds.push(...orchestrator.enqueueSessionCleanupRecords(session.id));
+          }
+          const records = this.store.checkpointRecords(session.id);
+          const roots = new Set(records.map(record => record.repoRoot));
+          const workspaceRoot = session.workspaceKind === 'coding' ? this.store.workspace(session.workspaceId).rootPath : null;
+          const workspaceRepo = workspaceRoot && detectGitRepo(workspaceRoot);
+          if (workspaceRepo) roots.add(workspaceRepo);
+          for (const repoRoot of roots) {
+            const cid = this.store.enqueuePendingWorktreeCleanup({
+              sessionId: session.id,
+              kind: 'checkpoints',
+              repoRoot,
+            });
+            enqueuedIds.push(cid);
+            if (!orchestrator) {
+              fallbackCheckpoints.push({ id: cid, sessionId: session.id, repoRoot });
+            }
+          }
+        }
+        remove();
+      });
+
+      // 数据库提交已成功：清理会话级内存状态并释放外部句柄，再异步排空持久化清理队列。
       for (const session of sessions) {
-        await this.orchestrator?.cleanupSession(session.id);
+        orchestrator?.forgetSessionState(session.id);
         await this.releaseFastshSession?.(session.id);
-        const root = session.workspaceKind === 'coding' ? this.store.workspace(session.workspaceId).rootPath : null;
-        await this.checkpoints.cleanupSession(session.id, root);
       }
-      remove();
       for (const id of ids) {
         this.setAgentKeepAlive(id, false);
         this.native.loop.forget(id);
+      }
+      if (orchestrator) {
+        await orchestrator.drainPendingWorktreeCleanups({
+          ids: enqueuedIds,
+          cleanupCheckpointRepo: (sessionId, repoRoot) => this.checkpoints.cleanupSessionRepo(sessionId, repoRoot),
+        });
+      } else {
+        for (const item of fallbackCheckpoints) {
+          try {
+            await this.checkpoints.cleanupSessionRepo(item.sessionId, item.repoRoot);
+            this.store.deletePendingWorktreeCleanup(item.id);
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            this.store.recordPendingWorktreeCleanupError(item.id, message);
+            console.warn('[SessionRouter] 检查点引用清理暂未完成，已保留记录待重启续做', {
+              cleanupId: item.id,
+              sessionId: item.sessionId,
+              repoRoot: item.repoRoot,
+              error: message,
+            });
+          }
+        }
       }
     } finally {
       for (const id of ids) this.exclusive.delete(id);

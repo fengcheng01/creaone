@@ -332,11 +332,17 @@ export class OrchestratorEngine {
     sessionId => this.schedule(sessionId));
   /** 同一轮次内用户明确拒绝过的操作指纹；等价的重试不再弹审批，直接拒绝。 */
   private readonly deniedOperations = new Map<string, Set<string>>();
+  private checkpointCleaner?: (sessionId: string, repoRoot: string) => Promise<void>;
   private closed = false;
 
   constructor(options: Options) {
     this.options = options;
     this.worktrees = new GitWorktrees(options.home);
+  }
+
+  /** R01：注入单仓库检查点引用清理器，供持久化清理队列与重启续做调用。 */
+  setCheckpointCleaner(cleaner: (sessionId: string, repoRoot: string) => Promise<void>): void {
+    this.checkpointCleaner = cleaner;
   }
 
   private get store() { return this.options.store; }
@@ -388,6 +394,11 @@ export class OrchestratorEngine {
   private forgetDenials(sessionId: string) {
     this.deniedOperations.delete(sessionId);
     this.autonomousSlots.forget(sessionId);
+  }
+
+  /** R01：删除事务提交后清理会话级内存否定/名额记录。 */
+  forgetSessionState(sessionId: string): void {
+    this.forgetDenials(sessionId);
   }
 
   /** 本轮是否仍有排队或运行的 Worker；供主 Agent 终态收口与轮次终态载荷使用。 */
@@ -2130,6 +2141,181 @@ export class OrchestratorEngine {
     this.forgetDenials(sessionId);
   }
 
+  /** R01：等待指定会话所有在途 discardTask 完成。 */
+  async waitForSessionDiscards(sessionId: string): Promise<void> {
+    const tasks = this.store.agentTasks(sessionId);
+    await Promise.allSettled(tasks.map(task => this.discarding.get(task.id)));
+  }
+
+  /**
+   * R01：必须在 DB 删除事务内调用——只读扫描并向 pending_worktree_cleanups 写入待清理记录，
+   * 严禁触碰磁盘、引用或提前清空 execution_runs.worktree_path；事务回滚时本登记一并回滚。
+   */
+  enqueueSessionCleanupRecords(sessionId: string): string[] {
+    const ids: string[] = [];
+    const rootPath = this.scope(sessionId);
+    const repo = detectGitRepo(rootPath);
+    const tasks = this.store.agentTasks(sessionId);
+    for (const task of tasks) {
+      if (!task.worktreePath || !task.worktreeBranch) continue;
+      ids.push(this.store.enqueuePendingWorktreeCleanup({
+        sessionId,
+        kind: 'worker_worktree',
+        repoRoot: repo,
+        worktreePath: task.worktreePath,
+        worktreeBranch: task.worktreeBranch,
+        expectedRepoId: task.worktreeRepoId ?? null,
+        expectedWorktreeId: task.worktreeInstanceId ?? null,
+        expectedDetached: false,
+        strictDirectoryOwnership: false,
+        requireRepoWhenAbsent: false,
+      }));
+    }
+    const runRows = this.store.all<{
+      id: string;
+      worktreePath: string;
+      worktreeBranch: string | null;
+      worktreeRepoId: string | null;
+      worktreeInstanceId: string | null;
+    }>(
+      `SELECT id, worktree_path AS worktreePath, worktree_branch AS worktreeBranch,
+              worktree_repo_id AS worktreeRepoId, worktree_instance_id AS worktreeInstanceId
+       FROM execution_runs
+       WHERE session_id=? AND worktree_path IS NOT NULL`,
+      sessionId,
+    );
+    for (const runRow of runRows) {
+      const safeBranch = runRow.worktreeBranch && runRow.worktreeBranch.trim() ? runRow.worktreeBranch.trim() : null;
+      ids.push(this.store.enqueuePendingWorktreeCleanup({
+        sessionId,
+        kind: 'run_worktree',
+        repoRoot: repo,
+        worktreePath: runRow.worktreePath,
+        worktreeBranch: safeBranch,
+        expectedRepoId: runRow.worktreeRepoId ?? null,
+        expectedWorktreeId: runRow.worktreeInstanceId ?? null,
+        expectedDetached: !safeBranch,
+        strictDirectoryOwnership: true,
+        requireRepoWhenAbsent: Boolean(rootPath),
+        runId: runRow.id,
+      }));
+    }
+    ids.push(this.store.enqueuePendingWorktreeCleanup({
+      sessionId,
+      kind: 'session_dir',
+    }));
+    return ids;
+  }
+
+  /**
+   * R01：消费持久化清理队列；工作树项须通过完整归属核验且仅在 'cleaned' / 'already_absent' 时
+   * 清空对应 execution_runs 路径并删除队列项；任何失败记录原因并保留，供解锁或重启后自动续做。
+   */
+  async drainPendingWorktreeCleanups(options?: {
+    ids?: string[];
+    cleanupCheckpointRepo?: (sessionId: string, repoRoot: string) => Promise<void>;
+  }): Promise<{ completed: number; failed: number }> {
+    const items = this.store.listPendingWorktreeCleanups(options?.ids);
+    const kindOrder: Record<string, number> = {
+      worker_worktree: 0,
+      run_worktree: 1,
+      checkpoints: 2,
+      session_dir: 3,
+    };
+    items.sort((a, b) => (kindOrder[a.kind] ?? 9) - (kindOrder[b.kind] ?? 9));
+
+    const checkpointCleaner = options?.cleanupCheckpointRepo ?? this.checkpointCleaner;
+    let completed = 0;
+    let failed = 0;
+    for (const item of items) {
+      try {
+        if (item.kind === 'worker_worktree') {
+          if (!item.worktreePath) {
+            this.store.deletePendingWorktreeCleanup(item.id);
+            completed += 1;
+            continue;
+          }
+          const status = await this.worktrees.removeWorktree(item.repoRoot, item.worktreePath, item.worktreeBranch, {
+            expectedRepoId: item.expectedRepoId,
+            expectedWorktreeId: item.expectedWorktreeId,
+            expectedDetached: item.expectedDetached,
+            strictDirectoryOwnership: item.strictDirectoryOwnership,
+            requireRepoWhenAbsent: item.requireRepoWhenAbsent,
+            throwOnUnverifiable: true,
+          });
+          if (status !== 'cleaned' && status !== 'already_absent') {
+            throw new ApiError(40901, `无法确认 Worker 工作树归属已清理（${status}），保留记录待续做`);
+          }
+          this.store.deletePendingWorktreeCleanup(item.id);
+          completed += 1;
+          continue;
+        }
+        if (item.kind === 'run_worktree') {
+          if (!item.worktreePath) {
+            this.store.deletePendingWorktreeCleanup(item.id);
+            completed += 1;
+            continue;
+          }
+          const status = await this.worktrees.removeWorktree(item.repoRoot, item.worktreePath, item.worktreeBranch, {
+            expectedRepoId: item.expectedRepoId,
+            expectedWorktreeId: item.expectedWorktreeId,
+            expectedDetached: item.expectedDetached,
+            strictDirectoryOwnership: item.strictDirectoryOwnership,
+            requireRepoWhenAbsent: item.requireRepoWhenAbsent,
+            throwOnUnverifiable: true,
+          });
+          if (status !== 'cleaned' && status !== 'already_absent') {
+            throw new ApiError(40901, `无法确认复验工作树归属已清理（${status}），保留记录待续做`);
+          }
+          if (item.runId) {
+            this.store.run(
+              'UPDATE execution_runs SET worktree_id=NULL, worktree_path=NULL, worktree_repo_id=NULL, worktree_instance_id=NULL, updated_at=? WHERE id=?',
+              now(), item.runId,
+            );
+          }
+          this.store.deletePendingWorktreeCleanup(item.id);
+          completed += 1;
+          continue;
+        }
+        if (item.kind === 'checkpoints') {
+          if (!item.repoRoot) {
+            this.store.deletePendingWorktreeCleanup(item.id);
+            completed += 1;
+            continue;
+          }
+          if (!checkpointCleaner) {
+            // 未装配检查点清理器时保留记录，待完整运行时启动后续做。
+            continue;
+          }
+          await checkpointCleaner(item.sessionId, item.repoRoot);
+          this.store.deletePendingWorktreeCleanup(item.id);
+          completed += 1;
+          continue;
+        }
+        if (item.kind === 'session_dir') {
+          if (this.store.hasPendingWorktreeCleanupItems(item.sessionId, ['worker_worktree', 'run_worktree'])) {
+            continue;
+          }
+          this.worktrees.cleanupEmptySessionDir(item.sessionId);
+          this.store.deletePendingWorktreeCleanup(item.id);
+          completed += 1;
+        }
+      } catch (error) {
+        const message = apiError(error).message;
+        this.store.recordPendingWorktreeCleanupError(item.id, message);
+        console.warn('[Orchestrator] 持久化工作树清理暂未完成，已保留记录待重试或重启续做', {
+          cleanupId: item.id,
+          sessionId: item.sessionId,
+          kind: item.kind,
+          worktreePath: item.worktreePath,
+          error: message,
+        });
+        failed += 1;
+      }
+    }
+    return { completed, failed };
+  }
+
   async recoverInterruptedTasks() {
     for (const task of this.store.interruptedAgentTasks()) {
       const repo = detectGitRepo(this.scope(task.sessionId));
@@ -2145,6 +2331,8 @@ export class OrchestratorEngine {
         this.store.append(task.sessionId, 'tool', 'task_completed', this.turnEvent(record));
       });
     }
+    // R01：启动恢复时自动续做已提交删除事务但因锁冲突或崩溃遗留的工作树/检查点清理记录。
+    await this.drainPendingWorktreeCleanups();
   }
 
   async close() {

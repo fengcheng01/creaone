@@ -68,6 +68,25 @@ export interface TaskHistoryCsvResult {
   generatedAt: string;
 }
 
+export interface PendingWorktreeCleanupRecord {
+  id: string;
+  sessionId: string;
+  kind: 'worker_worktree' | 'run_worktree' | 'checkpoints' | 'session_dir';
+  repoRoot: string | null;
+  worktreePath: string | null;
+  worktreeBranch: string | null;
+  expectedRepoId: string | null;
+  expectedWorktreeId: string | null;
+  expectedDetached: boolean;
+  strictDirectoryOwnership: boolean;
+  requireRepoWhenAbsent: boolean;
+  runId: string | null;
+  lastError: string | null;
+  attempts: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 type TaskHistoryRow = {
   id: string;
   sessionId: string;
@@ -5319,5 +5338,119 @@ export class Store extends DatabaseConnection {
       lastLatencyMs: recent.length > 0 ? recent[0].latencyMs : null,
       recent,
     };
+  }
+
+  /** R01：在删除事务内登记待清理工作树/检查点/空会话目录记录。 */
+  enqueuePendingWorktreeCleanup(input: {
+    sessionId: string;
+    kind: PendingWorktreeCleanupRecord['kind'];
+    repoRoot?: string | null;
+    worktreePath?: string | null;
+    worktreeBranch?: string | null;
+    expectedRepoId?: string | null;
+    expectedWorktreeId?: string | null;
+    expectedDetached?: boolean;
+    strictDirectoryOwnership?: boolean;
+    requireRepoWhenAbsent?: boolean;
+    runId?: string | null;
+  }): string {
+    const id = `pwc-${randomUUID()}`;
+    const ts = now();
+    this.run(
+      `INSERT INTO pending_worktree_cleanups(
+        id, session_id, kind, repo_root, worktree_path, worktree_branch,
+        expected_repo_id, expected_worktree_id, expected_detached,
+        strict_directory_ownership, require_repo_when_absent, run_id,
+        last_error, attempts, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?)`,
+      id,
+      input.sessionId,
+      input.kind,
+      input.repoRoot ?? null,
+      input.worktreePath ?? null,
+      input.worktreeBranch ?? null,
+      input.expectedRepoId ?? null,
+      input.expectedWorktreeId ?? null,
+      input.expectedDetached ? 1 : 0,
+      input.strictDirectoryOwnership ? 1 : 0,
+      input.requireRepoWhenAbsent ? 1 : 0,
+      input.runId ?? null,
+      ts,
+      ts,
+    );
+    return id;
+  }
+
+  /** R01：列出待处理（或指定 ID 集合）的持久化清理记录。 */
+  listPendingWorktreeCleanups(ids?: string[]): PendingWorktreeCleanupRecord[] {
+    type Row = {
+      id: string;
+      sessionId: string;
+      kind: PendingWorktreeCleanupRecord['kind'];
+      repoRoot: string | null;
+      worktreePath: string | null;
+      worktreeBranch: string | null;
+      expectedRepoId: string | null;
+      expectedWorktreeId: string | null;
+      expectedDetached: number;
+      strictDirectoryOwnership: number;
+      requireRepoWhenAbsent: number;
+      runId: string | null;
+      lastError: string | null;
+      attempts: number;
+      createdAt: string;
+      updatedAt: string;
+    };
+    const cols = `id, session_id AS sessionId, kind, repo_root AS repoRoot,
+      worktree_path AS worktreePath, worktree_branch AS worktreeBranch,
+      expected_repo_id AS expectedRepoId, expected_worktree_id AS expectedWorktreeId,
+      expected_detached AS expectedDetached, strict_directory_ownership AS strictDirectoryOwnership,
+      require_repo_when_absent AS requireRepoWhenAbsent, run_id AS runId,
+      last_error AS lastError, attempts, created_at AS createdAt, updated_at AS updatedAt`;
+    if (ids && ids.length === 0) return [];
+    const rows = ids
+      ? this.all<Row>(
+          `SELECT ${cols} FROM pending_worktree_cleanups
+           WHERE id IN (${ids.map(() => '?').join(',')})
+           ORDER BY created_at ASC, rowid ASC`,
+          ...ids,
+        )
+      : this.all<Row>(
+          `SELECT ${cols} FROM pending_worktree_cleanups ORDER BY created_at ASC, rowid ASC`,
+        );
+    return rows.map(row => ({
+      ...row,
+      expectedDetached: row.expectedDetached === 1,
+      strictDirectoryOwnership: row.strictDirectoryOwnership === 1,
+      requireRepoWhenAbsent: row.requireRepoWhenAbsent === 1,
+    }));
+  }
+
+  /** R01：删除已彻底清理完成的持久化清理记录。 */
+  deletePendingWorktreeCleanup(id: string): void {
+    this.run('DELETE FROM pending_worktree_cleanups WHERE id=?', id);
+  }
+
+  /** R01：记录清理失败原因并累加尝试次数，保留记录供解锁或重启后续做。 */
+  recordPendingWorktreeCleanupError(id: string, message: string): void {
+    this.run(
+      'UPDATE pending_worktree_cleanups SET last_error=?, attempts=attempts+1, updated_at=? WHERE id=?',
+      message,
+      now(),
+      id,
+    );
+  }
+
+  /** R01：判断指定会话是否仍有指定类型的未完成清理记录。 */
+  hasPendingWorktreeCleanupItems(sessionId: string, kinds: PendingWorktreeCleanupRecord['kind'][]): boolean {
+    if (kinds.length === 0) return false;
+    const row = this.get<{ found: number }>(
+      `SELECT 1 AS found FROM pending_worktree_cleanups
+       WHERE session_id=? AND kind IN (${kinds.map(() => '?').join(',')})
+       LIMIT 1`,
+      sessionId,
+      ...kinds,
+    );
+    return Boolean(row);
   }
 }

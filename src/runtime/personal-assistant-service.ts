@@ -1067,7 +1067,7 @@ export class PersonalAssistantService {
   /**
    * P04/P05/Q03：修改或删除守望前，先尽力把内存及独立证据表中的结果刷入槽位表；
    * 若落盘失败但独立证据表持久化成功，则返回受保护集合供仓储跳过提前 abandon/删除；
-   * 若连独立证据表也无法可靠保存，明确抛 50301 阻止丢失记账依据。
+   * 若连独立证据表也无法可靠保存，明确抛 40901 阻止丢失记账依据。
    */
   private flushCachedWatchOccurrencesForWatch(watchId: string): Set<string> {
     const deferred = new Set<string>();
