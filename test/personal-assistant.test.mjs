@@ -102,7 +102,7 @@ test('老库 V2.1 切库：生成完整私有备份、解除旧外键、保留�
     try {
       const profile = svc.getProfile();
       assert.equal(profile.id, 'default');
-      assert.equal(profile.name, '小一');
+      assert.equal(profile.name, '我的 Bot');
     } finally {
       svc.dispose();
     }
@@ -302,7 +302,7 @@ test('P1-2 多授权项目严格隔离、撤销全链路重检、预算门禁、
 
     // 身份提示包含已授权项目。
     const idCtx = buildAssistantIdentityContext(store, 'ws-a');
-    assert.ok(idCtx.includes('小一'));
+    assert.ok(idCtx.includes('我的 Bot'));
     assert.ok(idCtx.includes('CreaOne'));
 
     // 助手工具：多授权项目未指定 workspaceId 时返回待确认草案，绝不盲猜首个项目。
@@ -4395,5 +4395,100 @@ test('PersonalAssistantService 调度容错：瞬时异常后自动恢复、分�
     store.close();
     await new Promise(resolve => setTimeout(resolve, 180));
     assert.equal(attempts, attemptsAfterClose, '关停后不得再触发任何调度重试');
+  }
+});
+
+test('默认名称统一与旧库安全迁移：全新默认「我的 Bot」、旧默认安全迁移不丢数据、绝不覆盖用户改名', () => {
+  // 场景 1：全新隔离库首次启动默认名称为「我的 Bot」。
+  {
+    const home = makeTempDir();
+    try {
+      const store = new Store(home);
+      const svc = new PersonalAssistantService({ store });
+      try {
+        assert.equal(svc.getProfile().name, '我的 Bot');
+        assert.equal(svc.getProfile().revision, 1);
+      } finally {
+        svc.dispose();
+        store.close();
+      }
+    } finally {
+      removeTempDir(home);
+    }
+  }
+
+  // 场景 2：旧系统默认记录（name='小一', revision=1, avatar='', 默认 style_prompt）升级后迁移为「我的 Bot」，数据零丢失。
+  {
+    const home = makeTempDir();
+    try {
+      const firstStore = new Store(home);
+      const firstSvc = new PersonalAssistantService({ store: firstStore });
+      const homeTopic = firstSvc.ensureHomeTopic();
+      const mem = firstSvc.createMemory({ kind: 'rule', scope: 'personal', title: '保留规则', content: '升级不丢失' });
+      const watch = firstSvc.createWatch({
+        kind: 'periodic', title: '保留提醒', prompt: 'check',
+        originTopicId: homeTopic.sessionId, rule: { scheduleType: 'daily', time: '09:00' },
+        idempotencyKey: 'keep-watch-1',
+      }).watch;
+      const draft = firstSvc.createDraft({
+        topicId: homeTopic.sessionId, draftKind: 'project_task', title: '保留草案', summary: 's',
+        idempotencyKey: 'keep-draft-1',
+      }).draft;
+      // 模拟旧版数据库初始化状态与未执行迁移标记。
+      firstStore.run(
+        `UPDATE assistant_profile
+         SET name='小一', revision=1, avatar='', style_prompt='自然、简洁、主动跟进重要事项'
+         WHERE id='default'`,
+      );
+      firstStore.run("DELETE FROM app_settings WHERE key='assistant-default-name-v1'");
+      firstSvc.dispose();
+      firstStore.close();
+
+      const upgraded = new Store(home);
+      const upgradedSvc = new PersonalAssistantService({ store: upgraded });
+      try {
+        assert.equal(upgradedSvc.getProfile().name, '我的 Bot');
+        assert.equal(upgradedSvc.getProfile().revision, 1);
+        assert.ok(upgradedSvc.listMemories().some(item => item.id === mem.id));
+        assert.ok(upgradedSvc.listTopics().some(item => item.sessionId === homeTopic.sessionId));
+        assert.ok(upgradedSvc.listWatches().some(item => item.id === watch.id));
+        assert.ok(upgradedSvc.listDrafts().some(item => item.id === draft.id));
+      } finally {
+        upgradedSvc.dispose();
+        upgraded.close();
+      }
+    } finally {
+      removeTempDir(home);
+    }
+  }
+
+  // 场景 3：用户自定义名称，或用户显式修改过记录（revision > 1），升级后一律保留不被覆盖。
+  for (const caseItem of [
+    { name: '研发助手', revision: 2 },
+    { name: '小一', revision: 2 },
+  ]) {
+    const home = makeTempDir();
+    try {
+      const store = new Store(home);
+      store.run(
+        `UPDATE assistant_profile SET name=?, revision=? WHERE id='default'`,
+        caseItem.name,
+        caseItem.revision,
+      );
+      store.run("DELETE FROM app_settings WHERE key='assistant-default-name-v1'");
+      store.close();
+
+      const reopened = new Store(home);
+      const svc = new PersonalAssistantService({ store: reopened });
+      try {
+        assert.equal(svc.getProfile().name, caseItem.name);
+        assert.equal(svc.getProfile().revision, caseItem.revision);
+      } finally {
+        svc.dispose();
+        reopened.close();
+      }
+    } finally {
+      removeTempDir(home);
+    }
   }
 });

@@ -251,17 +251,27 @@ export const TitleBar: React.FC<{
               role="tab"
               data-view="chat"
               aria-selected={mainView === "chat"}
+              aria-label="对话"
+              title="对话"
               className={`titlebar-view-tab ${mainView === "chat" ? "active" : ""}`}
               onClick={() => selectMainView("chat")}
               onKeyDown={handleViewTabKeyDown}
             >
-              <MessageSquare size={14} /> 对话
+              <MessageSquare size={16} />
             </button>
             <button
               type="button"
               role="tab"
               data-view="orchestrator"
               aria-selected={mainView === "studio" && !dagStudioOpen}
+              aria-label="编排"
+              title={
+                hasActiveWorkflow
+                  ? latestWorkflow?.status === "awaiting_approval"
+                    ? "编排 · 待审批"
+                    : "编排 · 运行中"
+                  : "编排"
+              }
               className={`titlebar-view-tab ${mainView === "studio" && !dagStudioOpen ? "active" : ""}`}
               onClick={() => selectMainView("orchestrator")}
               onKeyDown={handleViewTabKeyDown}
@@ -273,28 +283,41 @@ export const TitleBar: React.FC<{
                   }`}
                 />
               )}
-              <Workflow size={15} /> 编排
+              <Workflow size={16} />
             </button>
             <button
               type="button"
               role="tab"
               data-view="dag"
               aria-selected={mainView === "studio" && dagStudioOpen}
+              aria-label="自由流程"
+              title="自由流程：配置角色、连线、触发方式并查看运行"
               className={`titlebar-view-tab ${mainView === "studio" && dagStudioOpen ? "active" : ""}`}
               onClick={() => selectMainView("dag")}
               onKeyDown={handleViewTabKeyDown}
-              title="打开自由流程图：配置角色、连线、触发方式并查看运行"
             >
-              <GitBranch size={14} /> 自由流程
+              <GitBranch size={16} />
             </button>
           </nav>
           {mainView === "chat" && (
-            <button className="icon-btn panel-switch" onClick={handlePanelClick}
-              title="变更、表格、评审、浏览器与编排" aria-label="切换工作面板" aria-expanded={!rightCollapsed}>
-              <PanelRight size={16} />
-              {rightCollapsed ? panelLabel : "收起面板"}
+            <button
+              type="button"
+              className="icon-btn panel-switch"
+              onClick={handlePanelClick}
+              title={
+                rightCollapsed
+                  ? `${panelLabel}${!attention && diffTimeline.totalFiles > 0 ? ` · ${diffTimeline.totalFiles} 处变更` : ""}`
+                  : "收起工作面板"
+              }
+              aria-label="切换工作面板"
+              aria-expanded={!rightCollapsed}
+            >
+              <PanelRight size={17} />
+              {rightCollapsed && attention && (
+                <span className="panel-switch-dot" aria-hidden="true" />
+              )}
               {rightCollapsed && !attention && diffTimeline.totalFiles > 0 && (
-                <span className="panel-switch-badge" title="会话变更记录">{diffTimeline.totalFiles} 条</span>
+                <span className="panel-switch-badge" title="会话变更记录">{diffTimeline.totalFiles}</span>
               )}
             </button>
           )}

@@ -70,12 +70,14 @@ test("workspace-layout 窄屏最小轨道适配 840px 最小窗口，中栏不�
   assert.ok(840 - width >= 480, "最窄窗口打开面板仍须保留至少 480px 对话区");
 });
 
-test("ChatStage 渲染的 composer 类名与样式表保持一致", () => {
+test("ChatStage 与 ComposerModelPopover 渲染的 composer 类名与样式表保持一致", () => {
+  const modelPopover = readFileSync(join(root, "src/components/ComposerModelPopover.tsx"), "utf8");
+  const combined = chatStage + "\n" + modelPopover;
   for (const className of [
     "composer-bar", "composer-tools", "composer-actions", "composer-model-trigger",
     "model-popover-reasoning"
   ]) {
-    assert.ok(chatStage.includes(className), "ChatStage 缺少类名：" + className);
+    assert.ok(combined.includes(className), "composer 组件缺少类名：" + className);
   }
 });
 

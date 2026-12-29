@@ -626,7 +626,7 @@ const schema = /* sql */ `
   -- 全局唯一长期个人助手（V2.1 单助手重构：彻底替代旧多 Bot 与圆桌体系）。
   CREATE TABLE IF NOT EXISTS assistant_profile (
     id TEXT PRIMARY KEY CHECK(id='default'),
-    name TEXT NOT NULL DEFAULT '小一',
+    name TEXT NOT NULL DEFAULT '我的 Bot',
     avatar TEXT NOT NULL DEFAULT '',
     style_prompt TEXT NOT NULL DEFAULT '自然、简洁、主动跟进重要事项',
     default_harness_id TEXT NOT NULL DEFAULT 'creaone-native',
@@ -1210,11 +1210,25 @@ export function migrate(db: DatabaseSync): void {
       daily_token_budget,daily_call_budget,daily_duration_ms_budget,daily_cost_budget_usd,
       budget_exceeded_action,proactive_daily_cap,memory_upkeep_daily_cap,
       ambient_memory_enabled,proactive_enabled,memory_upkeep_enabled,revision,created_at,updated_at
-    ) VALUES ('default','小一','','自然、简洁、主动跟进重要事项','creaone-native','','','default',
+    ) VALUES ('default','我的 Bot','','自然、简洁、主动跟进重要事项','creaone-native','','','default',
       'auto','standard','[]','Asia/Shanghai',
       200000,120,3600000,2.0,
       'pause_proactive',24,2,
       1,0,0,1,?,?)`).run(cutoverNow, cutoverNow);
+    const assistantDefaultNameMigration = db.prepare(
+      "SELECT 1 AS migrated FROM app_settings WHERE key='assistant-default-name-v1'",
+    ).get();
+    if (!assistantDefaultNameMigration) {
+      // 仅迁移明确由系统初始化生成且从未被用户修改过的旧默认名称记录，绝不覆盖用户改过名的记录。
+      db.exec(`UPDATE assistant_profile
+        SET name='我的 Bot'
+        WHERE id='default'
+          AND name='小一'
+          AND revision=1
+          AND avatar=''
+          AND style_prompt='自然、简洁、主动跟进重要事项';
+        INSERT OR REPLACE INTO app_settings(key,value_json) VALUES ('assistant-default-name-v1','1')`);
+    }
     db.prepare(
       "INSERT OR REPLACE INTO app_settings(key,value_json) VALUES ('personal-assistant-v2-cutover','1')",
     ).run();

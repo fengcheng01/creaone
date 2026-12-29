@@ -5,6 +5,8 @@
  * - 不支持共享模型的 Agent 仅显示原生配置分组。
  */
 
+import { EngineBrandIcon, ModelBrandIcon } from "./icons/ModelBrandIcon";
+import { resolveModelBrand, resolveProviderBrand } from "./icons/brandResolve";
 import React, { useMemo, useState } from "react";
 import { Select } from "./ui/Select";
 import type {
@@ -173,8 +175,9 @@ export const UnifiedModelPicker: React.FC<UnifiedModelPickerProps> = ({
     >
       {!hideEngineSelect && (
         <div className={compact ? "" : "form-field"}>
-          <label className={labelClass} htmlFor={`${idPrefix}-engine`}>
-            {engineLabel}
+          <label className={labelClass} htmlFor={`${idPrefix}-engine`} style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <EngineBrandIcon harnessId={value.harnessId} size={14} />
+            <span>{engineLabel}</span>
           </label>
           <Select
             id={`${idPrefix}-engine`}
@@ -205,8 +208,17 @@ export const UnifiedModelPicker: React.FC<UnifiedModelPickerProps> = ({
       )}
 
       <div className={compact ? "" : "form-field"}>
-        <label className={labelClass} htmlFor={`${idPrefix}-model`}>
-          {modelLabel}
+        <label className={labelClass} htmlFor={`${idPrefix}-model`} style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          <ModelBrandIcon
+            brand={resolveModelBrand(
+              value.modelId,
+              value.modelSource === "creaone" && value.sharedConnectionId
+                ? resolveProviderBrand({ id: value.sharedConnectionId })
+                : undefined
+            )}
+            size={14}
+          />
+          <span>{modelLabel}</span>
         </label>
         <Select
           id={`${idPrefix}-model`}

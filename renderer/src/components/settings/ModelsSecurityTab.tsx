@@ -2,7 +2,9 @@
  * 设置中心 Tab 2：模型供应商配置、拉取最新模型列表、Magpie 本地路由管理与钥匙串安全
  */
 
-import { Circle, CircleAlert, CircleCheck, Folder, ShieldCheck, ShieldX } from "lucide-react";
+import { Circle, CircleAlert, CircleCheck, Folder, MoreHorizontal, Pencil, Search, ShieldCheck, ShieldX, X } from "lucide-react";
+import { ModelBrandIcon, ProviderBrandIcon } from "../icons/ModelBrandIcon";
+import { resolveModelBrand, resolveProviderBrand } from "../icons/brandResolve";
 import { Select } from "../ui/Select";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type {
@@ -34,7 +36,7 @@ import {
   utilityTargetCheckKey,
   visionCheckStatusView
 } from "../../utils/modelCheck";
-import { MODEL_PROVIDER_PRESETS, type ModelProviderPreset } from "../../data/modelPresets";
+import { MODEL_PROVIDER_PRESETS, type ModelProviderPreset, type ProviderPresetCategory } from "../../data/modelPresets";
 import {
   DEFAULT_PERMISSION_MODE_OPTIONS,
   FORCE_CONFIRM_GUARDRAILS,
@@ -251,6 +253,12 @@ export const ModelsSecurityTab: React.FC = () => {
   const [ctxOverrideDrafts, setCtxOverrideDrafts] = useState<Record<string, string>>({});
   const [savingCtxKey, setSavingCtxKey] = useState<string | null>(null);
   const [editingCtxKey, setEditingCtxKey] = useState<string | null>(null);
+  const [utilityExpanded, setUtilityExpanded] = useState(false);
+  const [providerSearch, setProviderSearch] = useState("");
+  const [selectedProviderId, setSelectedProviderId] = useState<string | null>(null);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [presetCategory, setPresetCategory] = useState<ProviderPresetCategory | "all">("all");
+  const [presetSearch, setPresetSearch] = useState("");
   const [utilityModelState, setUtilityModelState] = useState<UtilityModelState | null>(null);
   const [utilitySupplierKey, setUtilitySupplierKey] = useState("");
   const [utilityModelId, setUtilityModelId] = useState("");
@@ -647,6 +655,80 @@ export const ModelsSecurityTab: React.FC = () => {
     [showMagpie]
   );
 
+  const filteredProviderPresets = useMemo(() => {
+    const q = presetSearch.trim().toLowerCase();
+    return visibleProviderPresets.filter((preset) => {
+      const catOk = presetCategory === "all" || preset.category === presetCategory;
+      const qOk =
+        !q ||
+        preset.label.toLowerCase().includes(q) ||
+        preset.name.toLowerCase().includes(q) ||
+        preset.baseUrl.toLowerCase().includes(q) ||
+        preset.models.some((id) => id.toLowerCase().includes(q));
+      return catOk && qOk;
+    });
+  }, [visibleProviderPresets, presetCategory, presetSearch]);
+
+  const filteredProviders = useMemo(() => {
+    const q = providerSearch.trim().toLowerCase();
+    if (!q) return models;
+    return models.filter(
+      (item) =>
+        item.name.toLowerCase().includes(q) ||
+        item.baseUrl.toLowerCase().includes(q) ||
+        item.models.some((mid) => mid.toLowerCase().includes(q))
+    );
+  }, [models, providerSearch]);
+
+  const activeProvider = useMemo(
+    () => filteredProviders.find((item) => item.id === selectedProviderId) ?? filteredProviders[0] ?? null,
+    [filteredProviders, selectedProviderId]
+  );
+
+  useEffect(() => {
+    setMoreMenuOpen(false);
+  }, [activeProvider?.id]);
+
+  const handleSetDefaultProvider = async (provider: ModelProvider) => {
+    if (provider.isDefault) return;
+    const ok = await upsertModel({
+      id: provider.id,
+      name: provider.name,
+      apiType: provider.apiType,
+      baseUrl: provider.baseUrl,
+      models: provider.models,
+      isDefault: true
+    });
+    if (ok) {
+      pushToast(`已将「${provider.name}」设为默认主模型连接`);
+    }
+  };
+
+  const handleDeleteProviderWithConfirm = async (provider: ModelProvider) => {
+    const isUtilityRef = utilityModelState?.selection?.providerId === provider.id;
+    const confirmed = await confirmAction({
+      title: `删除供应商「${provider.name}」？`,
+      description: isUtilityRef
+        ? "删除后无法恢复，且全局辅助模型当前正引用此供应商，删除后需重新选择全局辅助模型。"
+        : provider.isDefault
+          ? "删除后无法恢复，且当前默认主模型连接将失效。"
+          : "删除后将移除该供应商连接与已保存的加密密钥，且无法恢复。",
+      detail: `接口地址：${provider.baseUrl}`,
+      confirmLabel: "确认删除",
+      tone: "danger"
+    });
+    if (!confirmed) return;
+    providerConfigEpochRef.current += 1;
+    setTestResults({});
+    setVisionTestResults({});
+    setUtilityTestResults({});
+    setUtilityVisionResults({});
+    await deleteModel(provider.id);
+    if (selectedProviderId === provider.id) {
+      setSelectedProviderId(null);
+    }
+  };
+
   const magpieRoutingGroupsCount = useMemo(
     () => (magpieStatus?.models ?? []).filter((m) => m.isRoutingGroup).length,
     [magpieStatus]
@@ -1005,151 +1087,160 @@ export const ModelsSecurityTab: React.FC = () => {
 
   if (settingsTab === "preferences") return (
     <>
-      <div className="ext-card">
-        <div className="ext-top">
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <strong>默认引擎</strong>
-            <span className="source-tag builtin">
-              当前使用 {resolvedDefaultHarnessLabel}
-            </span>
+      <section className="sg-section">
+        <div className="sg-title">引擎与会话</div>
+        <div className="sg-row">
+          <div className="sg-info">
+            <div className="sg-label">
+              <span>默认引擎</span>
+              <span className="source-tag builtin">当前使用 {resolvedDefaultHarnessLabel}</span>
+            </div>
+            <div className="sg-desc">
+              新对话和空白空间发起的任务使用此引擎。自动选择或指定引擎不可用时，优先使用已就绪的外部 Agent，否则使用内置引擎。
+            </div>
           </div>
-          <span className="source-tag">{savingDefaultHarness ? "保存中…" : "新对话生效"}</span>
+          <div className="sg-ctrl" style={{ minWidth: 220 }}>
+            <Select
+              className="form-input"
+              aria-label="新会话默认引擎"
+              value={currentDefaultHarness}
+              disabled={savingDefaultHarness}
+              onChange={(event) => void handleSelectDefaultHarness(event.target.value)}
+            >
+              <Select.Option value="">自动选择（优先外部 Agent）</Select.Option>
+              {harnesses.map(item => {
+                const ready = item.available && item.authenticated;
+                return (
+                  <Select.Option key={item.id} value={item.id} disabled={!ready}>
+                    {item.name}{ready ? "" : "（当前不可用）"}
+                  </Select.Option>
+                );
+              })}
+            </Select>
+          </div>
         </div>
-        <p className="preference-help">
-          新对话和空白空间发起的任务使用此引擎。自动选择或指定引擎不可用时，优先使用已就绪的外部 Agent，否则使用内置引擎。
-        </p>
-        <label className="form-field" style={{ maxWidth: 420 }}>
-          <span className="form-label">新会话使用</span>
-          <Select
-            className="form-input"
-            value={currentDefaultHarness}
-            disabled={savingDefaultHarness}
-            onChange={(event) => void handleSelectDefaultHarness(event.target.value)}
-          >
-            <Select.Option value="">自动选择（优先外部 Agent）</Select.Option>
-            {harnesses.map(item => {
-              const ready = item.available && item.authenticated;
+      </section>
+
+      <section className="sg-section">
+        <div className="sg-title">安全与权限</div>
+        <div className="sg-row is-column">
+          <div className="sg-row-top">
+            <div className="sg-info">
+              <div className="sg-label">
+                <span>新会话权限</span>
+                <span className="risk-pill ok" role="status">
+                  {savingDefaultPerm ? "正在保存权限…" : "命令与路径安全护栏已启用"}
+                </span>
+              </div>
+              <div className="sg-desc">
+                出厂默认「标准审批」。仅显式选择才会启用「完整访问」。已存在会话保持各自当前授权，所有模式均拒绝绝对红线操作。
+              </div>
+            </div>
+          </div>
+          <div className="default-perm-options" role="group" aria-label="新会话默认权限">
+            {DEFAULT_PERMISSION_MODE_OPTIONS.map((opt) => {
+              const active = currentDefaultPermission === opt.id;
+              const Icon = opt.id === "full" ? CircleAlert : opt.id === "workspace" ? Folder : ShieldCheck;
               return (
-                <Select.Option key={item.id} value={item.id} disabled={!ready}>
-                  {item.name}{ready ? "" : "（当前不可用）"}
-                </Select.Option>
+                <button
+                  key={opt.id}
+                  type="button"
+                  disabled={savingDefaultPerm}
+                  aria-pressed={active}
+                  className={`default-perm-card ${active ? "active" : ""}`}
+                  onClick={() => void handleSelectDefaultPermission(opt.id)}
+                >
+                  <div className="default-perm-head">
+                    <span><Icon size={16} />{opt.label}</span>
+                    {opt.id === "full" && <small>{opt.badge}</small>}
+                    {active ? <CircleCheck size={16} /> : <Circle size={16} />}
+                  </div>
+                  <div className="default-perm-desc">{opt.description}</div>
+                </button>
               );
             })}
-          </Select>
-        </label>
-      </div>
-
-      {/* 顶部：默认会话权限模式与分级安全护栏 */}
-      <div className="ext-card security-guardrail-card">
-        <div className="ext-top">
-          <strong>新会话权限</strong>
-          <span className="risk-pill ok" role="status">{savingDefaultPerm ? "正在保存权限…" : "命令与路径安全护栏已启用"}</span>
-        </div>
-
-        <p className="preference-help">
-          出厂默认是「标准审批」。仅显式选择才会启用「完整访问」。已存在的会话保持各自当前权限，升级后原授权继续生效。所有模式均拒绝触及绝对红线的操作。
-        </p>
-
-        <div className="default-perm-options" role="group" aria-label="新会话默认权限">
-          {DEFAULT_PERMISSION_MODE_OPTIONS.map((opt) => {
-            const active = currentDefaultPermission === opt.id;
-            const Icon = opt.id === "full" ? CircleAlert : opt.id === "workspace" ? Folder : ShieldCheck;
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                disabled={savingDefaultPerm}
-                aria-pressed={active}
-                className={`default-perm-card ${active ? "active" : ""}`}
-                onClick={() => void handleSelectDefaultPermission(opt.id)}
-              >
-                <div className="default-perm-head">
-                  <span><Icon size={16} />{opt.label}</span>
-                  {opt.id === "full" && <small>{opt.badge}</small>}
-                  {active ? <CircleCheck size={16} /> : <Circle size={16} />}
-                </div>
-                <div className="default-perm-desc">{opt.description}</div>
-              </button>
-            );
-          })}
-        </div>
-
-        <details className="security-guardrail-details">
-          <summary>
-            <span>
-              <strong>查看全部安全护栏</strong>
-              <small>
-                强制拒绝 {HARD_DENY_GUARDRAILS.length} 条 · 标准/工作区二次确认 {FORCE_CONFIRM_GUARDRAILS.length} 条
-              </small>
-            </span>
-          </summary>
-          <div className="security-guardrail-grid">
-            <div className="guardrail-box deny">
-              <div className="guardrail-box-title"><ShieldX size={16} /> 绝对红线（全模式硬拒绝 40301）</div>
-              <ul>
-                {HARD_DENY_GUARDRAILS.map((item) => (
-                  <li key={item}>{item}</li>
-                ))}
-              </ul>
+          </div>
+          <details className="security-guardrail-details">
+            <summary>
+              <span>
+                <strong>查看全部安全护栏</strong>
+                <small>
+                  强制拒绝 {HARD_DENY_GUARDRAILS.length} 条 · 标准/工作区二次确认 {FORCE_CONFIRM_GUARDRAILS.length} 条
+                </small>
+              </span>
+            </summary>
+            <div className="security-guardrail-grid">
+              <div className="guardrail-box deny">
+                <div className="guardrail-box-title"><ShieldX size={16} /> 绝对红线（全模式硬拒绝 40301）</div>
+                <ul>
+                  {HARD_DENY_GUARDRAILS.map((item) => (
+                    <li key={item}>{item}</li>
+                  ))}
+                </ul>
+              </div>
+              <div className="guardrail-box confirm">
+                <div className="guardrail-box-title"><CircleAlert size={16} /> 次高危操作（标准/工作区强制二次确认，禁止本会话放行）</div>
+                <ul>
+                  {FORCE_CONFIRM_GUARDRAILS.map((item) => (
+                    <li key={item}>{item}</li>
+                  ))}
+                </ul>
+              </div>
             </div>
-            <div className="guardrail-box confirm">
-              <div className="guardrail-box-title"><CircleAlert size={16} /> 次高危操作（标准/工作区强制二次确认，禁止本会话放行）</div>
-              <ul>
-                {FORCE_CONFIRM_GUARDRAILS.map((item) => (
-                  <li key={item}>{item}</li>
-                ))}
-              </ul>
+          </details>
+        </div>
+
+        <div style={{ paddingTop: 12 }}>
+          <ComputerUseCard />
+        </div>
+      </section>
+
+      <section className="sg-section">
+        <div className="sg-title">桌面与效率</div>
+        <div className="sg-row">
+          <div className="sg-info">
+            <div className="sg-label">
+              <span>后台生成摘要（实验）</span>
+              <span className="source-tag builtin">{backgroundSummaryEnabled ? "已开启" : "默认关闭"}</span>
+              <span className="source-tag">仅内置引擎</span>
+            </div>
+            <div className="sg-desc">
+              每轮结束后在后台整理旧对话以复用压缩摘要；会话或模型变化时自动失效，外部 Agent 不受影响。
             </div>
           </div>
-        </details>
-      </div>
-
-      {/* 电脑操作：默认关闭的桌面能力，授权在对话中逐项确认；这里只做配置与管理 */}
-      <ComputerUseCard />
-
-      {/* 后台摘要预生成（实验，默认关闭） */}
-      <div className="ext-card">
-        <div className="ext-top">
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <strong>后台生成摘要（实验）</strong>
-            <span className="source-tag builtin">
-              {backgroundSummaryEnabled ? "已开启" : "默认关闭"}
-            </span>
-          </div>
-          <span className="source-tag">{savingBackgroundSummary ? "保存中…" : "仅内置引擎"}</span>
-        </div>
-        <p className="preference-help">
-          每轮结束后，内置引擎会在后台调用模型整理旧对话，供压缩上下文时复用。会话、历史游标或模型连接变化时摘要失效。生成失败或取消时仍按原方式压缩。外部 Agent 不受影响。
-        </p>
-        <label className="about-checkbox-row" style={{ marginTop: 10 }}>
-          <input
-            type="checkbox"
-            checked={backgroundSummaryEnabled}
-            disabled={savingBackgroundSummary}
-            onChange={(event) => void handleToggleBackgroundSummary(event.target.checked)}
-            style={{ accentColor: "var(--accent)" }}
-          />
-          <span>开启后台摘要预生成</span>
-        </label>
-      </div>
-
-      <form className="ext-card" onSubmit={(event) => void handleSaveTrayLowMemory(event)}>
-        <div className="ext-top">
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <strong>托盘低内存模式</strong>
-            <span className="source-tag builtin">
-              {savedTray.enabled ? `隐藏 ${Math.round(savedTray.delaySeconds / 60)} 分钟后释放` : "当前关闭"}
-            </span>
+          <div className="sg-ctrl">
+            <label className="about-checkbox-row" style={{ margin: 0 }}>
+              <input
+                type="checkbox"
+                checked={backgroundSummaryEnabled}
+                disabled={savingBackgroundSummary}
+                onChange={(event) => void handleToggleBackgroundSummary(event.target.checked)}
+                style={{ accentColor: "var(--accent)" }}
+              />
+              <span>开启后台摘要预生成</span>
+            </label>
           </div>
         </div>
-        <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-secondary)", lineHeight: 1.55 }}>
-          关闭窗口并隐藏到托盘一段时间后，先保存输入草稿、当前会话和聊天位置，再释放工作台界面。
-          本地 Runtime、后台 Agent、消息队列和待审批任务继续运行，不会因为释放界面而停止。
-        </div>
-        {window.creaoneHost ? (
-          <>
-            <div className="form-grid">
-              <label className="about-checkbox-row">
+        <form className="sg-row is-column" onSubmit={(event) => void handleSaveTrayLowMemory(event)}>
+          <div className="sg-row-top">
+            <div className="sg-info">
+              <div className="sg-label">
+                <span>托盘低内存模式</span>
+                <span className="source-tag builtin">
+                  {savedTray.enabled ? `隐藏 ${Math.round(savedTray.delaySeconds / 60)} 分钟后释放` : "当前关闭"}
+                </span>
+              </div>
+              <div className="sg-desc">
+                关闭窗口并隐藏到托盘一段时间后释放工作台界面；本地 Runtime、后台 Agent 与待审批任务继续运行。
+              </div>
+            </div>
+            {!window.creaoneHost && (
+              <span style={{ fontSize: "var(--ui-font-xs)", color: "var(--text-muted)" }}>仅桌面端可用</span>
+            )}
+          </div>
+          {window.creaoneHost && (
+            <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+              <label className="about-checkbox-row" style={{ margin: 0 }}>
                 <input
                   type="checkbox"
                   checked={trayDraft.enabled}
@@ -1158,751 +1249,216 @@ export const ModelsSecurityTab: React.FC = () => {
                 />
                 <span>启用托盘低内存模式</span>
               </label>
-              <label className="form-field">
-                <span className="form-label">隐藏后等待时间</span>
-                <Select
-                  className="form-input"
-                  value={trayDraft.delaySeconds}
-                  disabled={!trayDraft.enabled}
-                  onChange={(event) => setTrayDraft((prev) => ({ ...prev, delaySeconds: Number(event.target.value) }))}
-                >
-                  <Select.Option value={60}>1 分钟</Select.Option>
-                  <Select.Option value={300}>5 分钟</Select.Option>
-                  <Select.Option value={900}>15 分钟</Select.Option>
-                  <Select.Option value={1800}>30 分钟</Select.Option>
-                </Select>
-              </label>
-            </div>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-              <span style={{ fontSize: "var(--ui-font-detail)", color: "var(--text-muted)" }}>
-                从托盘重新打开时会恢复界面；后台运行和审批提醒不受影响。
-              </span>
+              <Select
+                className="form-input"
+                aria-label="隐藏后等待时间"
+                value={trayDraft.delaySeconds}
+                disabled={!trayDraft.enabled}
+                onChange={(event) => setTrayDraft((prev) => ({ ...prev, delaySeconds: Number(event.target.value) }))}
+              >
+                <Select.Option value={60}>1 分钟</Select.Option>
+                <Select.Option value={300}>5 分钟</Select.Option>
+                <Select.Option value={900}>15 分钟</Select.Option>
+                <Select.Option value={1800}>30 分钟</Select.Option>
+              </Select>
               <button type="submit" className="btn btn-accent" disabled={!trayDirty || savingTrayLowMemory}>
                 {savingTrayLowMemory ? "保存中…" : "保存托盘设置"}
               </button>
             </div>
-          </>
-        ) : (
-          <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-muted)" }}>托盘低内存模式仅在桌面端可用。</div>
-        )}
-      </form>
+          )}
+        </form>
+      </section>
 
-      <div className="ext-card process-diagnostic-card">
-        <div className="ext-top">
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <strong>进程内存诊断</strong>
-            <span className="source-tag">按需采样</span>
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            <button
-              type="button"
-              className="btn btn-subtle"
-              disabled={samplingProcesses || !window.creaoneHost?.diagnoseProcesses}
-              onClick={() => void sampleProcessMemory()}
-            >
-              {samplingProcesses ? "采样中…" : "查看当前占用"}
-            </button>
-            <button
-              type="button"
-              className="btn btn-subtle"
-              disabled={samplingProcesses || !window.creaoneHost?.diagnoseProcesses}
-              onClick={() => void handleCopyProcessDiagnostic()}
-            >
-              复制诊断
-            </button>
-          </div>
-        </div>
-        <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-secondary)", lineHeight: 1.55 }}>
-          查看主进程、界面、GPU、Utility 与 Codex、Qoder、Java 等外部子进程的当前占用。
-          只在点击时读取一次，不会定时轮询，也不会自动结束 Agent 进程。
-          全部合计是各进程工作集直接相加，未扣除共享内存。
-        </div>
-        {processDiagnostic && (
-          <>
-            <div className="process-diagnostic-grid">
-              {[
-                ["主进程", processDiagnostic.groups.main.workingSetBytes],
-                ["界面", processDiagnostic.groups.renderer.workingSetBytes],
-                ["GPU", processDiagnostic.groups.gpu.workingSetBytes],
-                ["Utility", processDiagnostic.groups.utility.workingSetBytes],
-                ["Electron 合计", processDiagnostic.electron.workingSetBytes],
-                ["外部子进程", processDiagnostic.groups.external.workingSetBytes],
-                ["全部合计", processDiagnostic.total.workingSetBytes]
-              ].map(([label, bytes]) => (
-                <div className="process-diagnostic-metric" key={String(label)}>
-                  <span>{label}</span>
-                  <strong>{formatProcessMemory(Number(bytes))}</strong>
-                </div>
-              ))}
+      <section className="sg-section">
+        <div className="sg-title">存储与诊断</div>
+        <div className="sg-row is-column">
+          <div className="sg-row-top">
+            <div className="sg-info">
+              <div className="sg-label">
+                <span>进程内存诊断</span>
+                <span className="source-tag">按需采样</span>
+              </div>
+              <div className="sg-desc">
+                只在点击时读取主进程、界面、GPU、Utility 与外部子进程占用一次，不定时轮询，也不会自动结束进程。
+              </div>
             </div>
-            {processDiagnostic.externalByName.length > 0 && (
-              <div className="process-diagnostic-external">
-                {processDiagnostic.externalByName.map((item) => (
-                  <span key={item.name}>
-                    <code>{item.name}</code> {formatProcessMemory(item.workingSetBytes)} · {item.count} 个
-                  </span>
+            <div className="sg-ctrl">
+              <button
+                type="button"
+                className="btn btn-subtle"
+                disabled={samplingProcesses || !window.creaoneHost?.diagnoseProcesses}
+                onClick={() => void sampleProcessMemory()}
+              >
+                {samplingProcesses ? "采样中…" : "查看当前占用"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-subtle"
+                disabled={samplingProcesses || !window.creaoneHost?.diagnoseProcesses}
+                onClick={() => void handleCopyProcessDiagnostic()}
+              >
+                复制诊断
+              </button>
+            </div>
+          </div>
+          {processDiagnostic && (
+            <>
+              <div className="process-diagnostic-grid">
+                {[
+                  ["主进程", processDiagnostic.groups.main.workingSetBytes],
+                  ["界面", processDiagnostic.groups.renderer.workingSetBytes],
+                  ["GPU", processDiagnostic.groups.gpu.workingSetBytes],
+                  ["Utility", processDiagnostic.groups.utility.workingSetBytes],
+                  ["Electron 合计", processDiagnostic.electron.workingSetBytes],
+                  ["外部子进程", processDiagnostic.groups.external.workingSetBytes],
+                  ["全部合计", processDiagnostic.total.workingSetBytes]
+                ].map(([label, bytes]) => (
+                  <div className="process-diagnostic-metric" key={String(label)}>
+                    <span>{label}</span>
+                    <strong>{formatProcessMemory(Number(bytes))}</strong>
+                  </div>
                 ))}
               </div>
-            )}
-            {processDiagnostic.warning && (
-              <div className="magpie-offline-note">{processDiagnostic.warning}</div>
-            )}
-            <div className="process-diagnostic-time">
-              采样时间：{new Date(processDiagnostic.sampledAt).toLocaleString("zh-CN", { hour12: false })}
+              {processDiagnostic.externalByName.length > 0 && (
+                <div className="process-diagnostic-external">
+                  {processDiagnostic.externalByName.map((item) => (
+                    <span key={item.name}>
+                      <code>{item.name}</code> {formatProcessMemory(item.workingSetBytes)} · {item.count} 个
+                    </span>
+                  ))}
+                </div>
+              )}
+              {processDiagnostic.warning && (
+                <div className="magpie-offline-note">{processDiagnostic.warning}</div>
+              )}
+              <div className="process-diagnostic-time">
+                采样时间：{new Date(processDiagnostic.sampledAt).toLocaleString("zh-CN", { hour12: false })}
+              </div>
+            </>
+          )}
+        </div>
+
+        <div style={{ paddingTop: 12 }}>
+          <DatabaseStorage />
+        </div>
+
+        <div className="sg-row">
+          <div className="sg-info">
+            <div className="sg-label">
+              <span>输入框草稿</span>
+              <span className="source-tag">仅本机存储</span>
             </div>
-          </>
-        )}
-      </div>
-
-      <DatabaseStorage />
-
-      {/* 本机输入框草稿隐私与一键清理 */}
-      <div className="ext-card">
-        <div className="ext-top">
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <strong>输入框草稿</strong>
-            <span className="source-tag">仅本机存储</span>
+            <div className="sg-desc">
+              本机最多保存 30 个会话的草稿文本和已就绪附件信息；清空草稿不会删除已上传文件。
+            </div>
           </div>
-          <button
-            type="button"
-            className="btn btn-danger"
-            style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)" }}
-            onClick={clearAllDrafts}
-          >
-            清空全部草稿
-          </button>
+          <div className="sg-ctrl">
+            <button
+              type="button"
+              className="btn btn-danger"
+              style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)" }}
+              onClick={clearAllDrafts}
+            >
+              清空全部草稿
+            </button>
+          </div>
         </div>
-        <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-secondary)", lineHeight: 1.5 }}>
-          本机最多保存 30 个会话的草稿文本和已就绪的附件信息。添加的文件会先交给本机运行时保存，清空草稿不会删除已上传的文件。
-        </div>
-      </div>
+      </section>
     </>
   );
 
-  return (
-    <>
-      {/* 普通供应商标题与添加按钮 */}
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-        <span style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-muted)" }}>
-          API Key 在本机加密保存。本地网关可留空。
-        </span>
-        <button type="button" className="btn btn-accent" onClick={openNewModelForm}>
-          + 添加模型供应商
-        </button>
-      </div>
+  // ---------------- 模型服务页：顶部单行辅助模型 + 主从供应商管理 ----------------
+  const m = activeProvider;
+  const testModelId = m ? (testModels[m.id] ?? m.models[0] ?? "") : "";
+  const testCheckKey = m && testModelId ? modelCheckKey(providerCheckTarget(m, testModelId)) : "";
+  const testRes = testCheckKey ? testResults[testCheckKey] : undefined;
+  const visionRes = testCheckKey ? visionTestResults[testCheckKey] : undefined;
+  const discoveredEntry = m ? cardDiscoveredMap[m.id] : undefined;
+  const utilitySelection = utilityModelState?.selection ?? null;
+  const utilityFallbackBrand = utilitySelection
+    ? resolveProviderBrand({
+        id: utilitySelection.providerId,
+        name: models.find((item) => item.id === utilitySelection.providerId)?.name,
+      })
+    : "generic";
+  const utilityIconBrand = utilitySelection
+    ? resolveModelBrand(utilitySelection.modelId, utilityFallbackBrand)
+    : "generic";
+  const utilityProviderLabel = utilitySelection
+    ? (models.find((item) => item.id === utilitySelection.providerId)?.name ?? utilitySelection.providerId)
+    : "";
 
-      <div className="ext-card">
-        <div className="ext-top">
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <strong>全局辅助模型</strong>
-            <span className={`source-tag ${utilityModelState?.availability === "ready" ? "builtin" : ""}`}>
-              {utilityModelState?.availability === "ready"
-                ? "已就绪"
-                : utilityModelState?.availability === "unconfigured"
-                  ? "未配置"
-                  : utilityModelState
-                    ? "不可用 · 需重新选择"
-                    : "读取中"}
+  const presetCategories: Array<{ id: ProviderPresetCategory | "all"; label: string }> = [
+    { id: "all", label: "全部" },
+    { id: "local", label: "本地与路由" },
+    { id: "cn", label: "国内主流" },
+    { id: "global", label: "国际与聚合" },
+    { id: "custom", label: "自定义" }
+  ];
+
+  const renderMagpieQuickStrip = () => (
+    showMagpie && !currentMagpieProvider && (
+      <section className="utility-strip magpie-quick-strip" aria-label="Magpie 本地路由快速接入">
+        <div className="utility-summary">
+          <div className="utility-summary-left">
+            <ModelBrandIcon brand="magpie" size={15} />
+            <span className="utility-summary-title">Magpie 本地路由</span>
+            <span className={`risk-pill ${magpieRefreshing ? "" : magpieStatus?.online ? "ok" : "no"}`}>
+              {probingMagpie
+                ? "探测中…"
+                : magpieStatus?.refreshing
+                  ? magpieStatus.online
+                    ? "◐ 上次在线 · 正在复检"
+                    : magpieStatus.installed
+                      ? "◐ 已安装 · 正在复检"
+                      : "◐ 正在复检"
+                  : magpieStatus?.online
+                    ? `● 在线 · ${magpieRoutingGroupsCount} 路由组 / ${magpieStatus.models.length} 模型`
+                    : magpieStatus?.installed
+                      ? "● 已安装 · 未在线"
+                      : magpieStatus?.configured
+                        ? "○ 已配置 · 未在线"
+                        : "○ 未在线"}
             </span>
           </div>
-          <span style={{ fontSize: "var(--ui-font-detail)", color: "var(--text-muted)" }}>
-            提示词润色 · 会话标题 · 上下文摘要
-          </span>
-        </div>
-
-        {utilityModelState && utilityModelState.availability !== "ready" &&
-          utilityModelState.availability !== "unconfigured" && (
-          <div className="magpie-offline-note">{utilityModelState.detail}</div>
-        )}
-
-        <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: 8 }}>
-          <label className="form-field">
-            <span className="form-label">供应商 / 连接</span>
-            <Select
-              className="form-select"
-              value={utilitySupplierKey}
-              onChange={(event) => {
-                setUtilitySupplierKey(event.target.value);
-                setUtilityModelId("");
-              }}
-              aria-label="全局辅助模型供应商"
-            >
-              <Select.Option value="">请选择</Select.Option>
-              {utilitySupplierOptions.map((item) => (
-                <Select.Option key={item.key} value={item.key}>
-                  {item.label}{item.kind === "shared" ? "（共享连接）" : ""}
-                </Select.Option>
-              ))}
-            </Select>
-          </label>
-          <label className="form-field">
-            <span className="form-label">具体模型</span>
-            <Select
-              className="form-select"
-              value={utilityModelId}
-              onChange={(event) => {
-                setUtilityModelId(event.target.value);
-              }}
-              disabled={!utilitySupplierKey}
-              aria-label="全局辅助模型"
-            >
-              <Select.Option value="">请选择</Select.Option>
-              {utilityModelOptions.map((candidate) => (
-                <Select.Option key={candidate.target.modelId} value={candidate.target.modelId}>
-                  {candidate.target.modelId}
-                </Select.Option>
-              ))}
-            </Select>
-          </label>
-        </div>
-
-        {selectedUtilityCandidate && (
-          <div style={{ fontSize: "var(--ui-font-detail)", color: "var(--text-secondary)" }}>
-            当前规格：{formatContextWindowTag(selectedUtilityCandidate.context.tokens)}
-            {" · "}{formatContextWindowSourceLabel(selectedUtilityCandidate.context.source)}
-          </div>
-        )}
-
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-          <button
-            type="button"
-            className="btn btn-subtle"
-            disabled={!selectedUtilityCandidate || testingUtility}
-            onClick={() => void handleTestUtilityModel()}
-          >
-            {testingUtility ? "测试中…" : "测试连接"}
-          </button>
-          <button
-            type="button"
-            className="btn btn-subtle"
-            disabled={!selectedUtilityCandidate || testingUtilityVision}
-            onClick={() => void handleTestUtilityModelVision()}
-            title="使用程序合成小图检测图片理解能力（不读取屏幕或本地文件），可能消耗少量 Token"
-          >
-            {testingUtilityVision ? "检测图片中…" : "测试图片能力"}
-          </button>
-          <button
-            type="button"
-            className="btn btn-accent"
-            disabled={!selectedUtilityCandidate || savingUtility}
-            onClick={() => void handleSaveUtilityModel()}
-          >
-            {savingUtility ? "保存中…" : "保存"}
-          </button>
-          {utilityModelState?.selection && (
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
             <button
               type="button"
               className="btn btn-subtle"
-              disabled={savingUtility}
-              onClick={() => void handleClearUtilityModel()}
+              style={{ padding: "3px 9px", fontSize: "var(--ui-font-xs)" }}
+              disabled={magpieRefreshing}
+              onClick={() => void handleProbeMagpie()}
             >
-              取消配置
+              {magpieRefreshing ? "复检中…" : "↻ 探测"}
             </button>
-          )}
-          <span style={{ marginLeft: "auto", fontSize: "var(--ui-font-xs)", color: "var(--text-muted)" }}>
-            只使用这里选中的具体连接和模型，不跟随模型列表顺序或主模型切换。
-          </span>
+            <button
+              type="button"
+              className="btn btn-accent"
+              style={{ padding: "3px 10px", fontSize: "var(--ui-font-xs)" }}
+              onClick={() => void handleToggleMagpieManager()}
+            >
+              {magpieManageOpen ? "收起同步" : "管理 / 同步 Magpie 模型"}
+            </button>
+          </div>
         </div>
-        {utilityTestReport && <ModelCheckPanel report={utilityTestReport} />}
-        {utilityVisionReport && <VisionCheckPanel report={utilityVisionReport} />}
-      </div>
-
-      {/* 上下文窗口解析优先级说明 */}
-      <details className="ctx-priority-banner">
-        <summary>如何确定上下文窗口大小？</summary>
-        手动覆盖（总上下文窗口，覆盖接口输入限制） &gt; 当前连接接口上报（<code>/models</code>，含 Magpie 路由） &gt; 供应商默认
-        &gt; 已核实的精确官方型号规格 &gt; 未知型号临时预算（128K）。理论最大窗口不会覆盖当前有效限制。
-      </details>
-
-      {modelFormOpen && (
-        <form className="ext-card" onSubmit={handleSaveModel} style={{ borderColor: "var(--accent)" }}>
-          <div className="ext-top">
-            <strong>{editingModelId ? "编辑模型供应商" : "新增模型供应商"}</strong>
-            <button type="button" className="icon-btn" onClick={() => setModelFormOpen(false)}>
-              取消
-            </button>
+        {magpieManageOpen && (
+          <div className="utility-panel magpie-quick-panel">
+            {renderMagpiePanel(true)}
           </div>
+        )}
+      </section>
+    )
+  );
 
-          <div className="form-grid">
-            {!editingModelId && (
-              <div className="form-field">
-                <span className="form-label">选择厂商预设（自动填充默认 API 地址与常用模型）</span>
-                <div className="preset-grid">
-                  {visibleProviderPresets.map((preset) => (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      className={`preset-chip ${selectedPresetId === preset.id ? "active" : ""}`}
-                      onClick={() => applyModelPreset(preset)}
-                    >
-                      <span>{preset.label}</span>
-                      <span className="preset-tag">{preset.tag}</span>
-                    </button>
-                  ))}
-                </div>
-                {presetHint && <div className="preset-hint">{presetHint}</div>}
-              </div>
-            )}
-
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 180px", gap: 8 }}>
-              <label className="form-field">
-                <span className="form-label">供应商显示名称</span>
-                <input
-                  className="form-input"
-                  value={providerName}
-                  onChange={(e) => setProviderName(e.target.value)}
-                  placeholder={showMagpie
-                    ? "例如：Magpie 本地路由 / 小米 MiMo / 智谱 AI"
-                    : "例如：小米 MiMo / 智谱 AI"}
-                  required
-                />
-              </label>
-              <label className="form-field">
-                <span className="form-label">协议类型</span>
-                <Select
-                  className="form-select"
-                  value={apiType}
-                  onChange={(e) => setApiType(e.target.value as ApiType)}
-                >
-                  <Select.Option value="openai-compatible">OpenAI Compatible</Select.Option>
-                  <Select.Option value="openai">OpenAI 官方</Select.Option>
-                  <Select.Option value="anthropic">Anthropic Claude</Select.Option>
-                </Select>
-              </label>
-            </div>
-
-            <label className="form-field">
-              <span className="form-label">API Base URL</span>
-              <input
-                className="form-input"
-                value={baseUrl}
-                onChange={(e) => setBaseUrl(e.target.value)}
-                placeholder="https://api.openai.com/v1"
-                required
-              />
-            </label>
-
-            <label className="form-field">
-              <span className="form-label">
-                API Key{" "}
-                {editingModelId
-                  ? "（留空则保留原加密密钥）"
-                  : loopback
-                    ? "（本机回环网关可留空，自动使用占位密钥）"
-                    : "（必填，将加密存储）"}
-              </span>
-              <input
-                type="password"
-                className="form-input"
-                value={apiKey}
-                onChange={(e) => setApiKey(e.target.value)}
-                placeholder={loopback ? "可留空（本机网关无需真实 Key）" : "sk-..."}
-              />
-            </label>
-
-            <div className="form-field">
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                <span className="form-label">可用模型 ID 列表（英文逗号分隔，或点击右侧实时拉取）</span>
-                <button
-                  type="button"
-                  className="btn btn-subtle"
-                  style={{ padding: "3px 9px", fontSize: "var(--ui-font-detail)" }}
-                  disabled={discoveringForm}
-                  onClick={() => void handleDiscoverInForm()}
-                >
-                  {discoveringForm ? "拉取中…" : "↻ 拉取最新模型列表"}
-                </button>
-              </div>
-              <input
-                className="form-input"
-                value={modelsText}
-                onChange={(e) => setModelsText(e.target.value)}
-                placeholder="gpt-4o, claude-sonnet-4-5, deepseek-chat"
-                required
-              />
-
-              {formDiscoveredModels && (
-                <DiscoveredModelPicker
-                  items={formDiscoveredModels}
-                  selectedIds={currentFormModelIds}
-                  onToggleId={toggleFormModelId}
-                  onSelectAll={mergeFormModelIds}
-                  onClearAll={() => setModelsText("")}
-                  onClose={() => setFormDiscoveredModels(null)}
-                />
-              )}
-            </div>
-
-            <div style={{ display: "flex", gap: 16, flexWrap: "wrap", fontSize: "var(--ui-font-sm)" }}>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-                <input
-                  type="checkbox"
-                  checked={isDefaultModel}
-                  onChange={(e) => setIsDefaultModel(e.target.checked)}
-                />
-                <span>设为默认主模型</span>
-              </label>
-            </div>
-          </div>
-
-          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-            <button type="submit" className="btn btn-accent" disabled={savingModel}>
-              {savingModel ? "加密保存中…" : "保存配置"}
-            </button>
-          </div>
-        </form>
-      )}
-
-      {models.length === 0 ? (
-        <div className="phase-placeholder">
-          {showMagpie
-            ? "添加模型供应商，或从下方的 Magpie 本地路由同步模型。"
-            : "添加模型供应商后即可开始对话。"}
-        </div>
-      ) : (
-        models.map((m) => {
-          const testModelId = testModels[m.id] ?? m.models[0] ?? "";
-          const testCheckKey = testModelId ? modelCheckKey(providerCheckTarget(m, testModelId)) : "";
-          const testRes = testCheckKey ? testResults[testCheckKey] : undefined;
-          const visionRes = testCheckKey ? visionTestResults[testCheckKey] : undefined;
-          const discoveredEntry = cardDiscoveredMap[m.id];
-          return (
-            <div key={m.id} className="ext-card">
-              <div className="ext-top">
-                <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
-                  <strong>{m.name}</strong>
-                  <span className="source-tag">{m.apiType}</span>
-                  {m.isDefault && <span className="source-tag builtin">默认主模型</span>}
-                  {utilityModelState?.selection?.providerId === m.id && (
-                    <span className="source-tag team">
-                      辅助模型：{utilityModelState.selection.modelId}
-                    </span>
-                  )}
-                </div>
-                <span className={`risk-pill ${m.hasApiKey ? "ok" : ""}`}>
-                  {m.hasApiKey
-                    ? `🔒 ${m.maskedKey || "safeStorage 已加密"}`
-                    : isLoopbackBaseUrl(m.baseUrl)
-                      ? "本机免密网关"
-                      : "未设置 Key"}
-                </span>
-              </div>
-
-              <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-secondary)" }}>
-                接口地址：<code>{m.baseUrl}</code>
-              </div>
-              <div className="model-ctx-list">
-                {m.models.map((modelId) => {
-                  const key = buildModelKey(m.id, modelId);
-                  const { resolution, offlineEstimated } = resolveProviderModelContext(m.id, modelId);
-                  const visionBadge = formatVisionCapabilityBadge(modelContextWindows[key]?.vision);
-                  const currentInputValue =
-                    key in ctxOverrideDrafts
-                      ? ctxOverrideDrafts[key]
-                      : resolution.source === "user"
-                        ? String(resolution.tokens)
-                        : "";
-                  const isDirty =
-                    key in ctxOverrideDrafts &&
-                    ctxOverrideDrafts[key].trim() !==
-                      (resolution.source === "user" ? String(resolution.tokens) : "");
-                  const isSaving = savingCtxKey === key;
-                  const isEditing = editingCtxKey === key;
-                  return (
-                    <div key={modelId} className="model-ctx-row">
-                      <div
-                        className="model-ctx-info"
-                        title={formatContextWindowTooltip(resolution, { offlineEstimated })}
-                      >
-                        <code style={{ fontSize: "var(--ui-font-sm)" }}>{modelId}</code>
-                        <span className="model-ctx-tag">
-                          {formatContextWindowTag(resolution.tokens)}
-                        </span>
-                        <span
-                          className={`source-tag ${
-                            resolution.source === "user"
-                              ? "builtin"
-                              : resolution.source === "discovered"
-                                ? "local"
-                                : resolution.source === "official"
-                                  ? "team"
-                                  : ""
-                          }`}
-                        >
-                          {formatContextWindowSourceLabel(resolution.source)}
-                          {offlineEstimated ? " · 离线估算" : ""}
-                        </span>
-                        <span
-                          className={`vision-cap-tag is-${visionBadge.tone}`}
-                          title={visionBadge.tooltip}
-                        >
-                          {visionBadge.label}
-                        </span>
-                        {resolution.conflict && (
-                          <span className="model-ctx-conflict">
-                            ⚠ 发现值 {formatContextWindowTag(resolution.conflict.tokens)} 与当前规格{" "}
-                            {formatContextWindowTag(resolution.tokens)} 不一致
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="model-ctx-editor">
-                        {isEditing && (
-                          <>
-                            <input
-                              type="text"
-                              inputMode="numeric"
-                              className="form-input model-ctx-input"
-                              value={currentInputValue}
-                              disabled={isSaving}
-                              aria-label={`${modelId} 总上下文窗口覆盖 tokens`}
-                              placeholder="总窗口 tokens"
-                              onChange={(e) =>
-                                setCtxOverrideDrafts((prev) => ({
-                                  ...prev,
-                                  [key]: e.target.value
-                                }))
-                              }
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter") {
-                                  e.preventDefault();
-                                  void handleSaveContextOverride(m.id, modelId);
-                                }
-                              }}
-                            />
-                            <button
-                              type="button"
-                              className="btn btn-subtle"
-                              style={{ padding: "3px 8px", fontSize: "var(--ui-font-xs)" }}
-                              disabled={isSaving || !isDirty}
-                              onClick={() => void handleSaveContextOverride(m.id, modelId)}
-                            >
-                              {isSaving ? "保存中…" : "保存"}
-                            </button>
-                          </>
-                        )}
-                        <button
-                          type="button"
-                          className="btn btn-subtle"
-                          style={{ padding: "3px 8px", fontSize: "var(--ui-font-xs)" }}
-                          disabled={isSaving}
-                          onClick={() => setEditingCtxKey(isEditing ? null : key)}
-                        >
-                          {isEditing ? "收起" : "手动覆盖"}
-                        </button>
-                        {resolution.source === "user" && (
-                          <button
-                            type="button"
-                            className="btn btn-subtle"
-                            style={{ padding: "3px 8px", fontSize: "var(--ui-font-xs)" }}
-                            disabled={isSaving}
-                            onClick={() => void handleResetContextOverride(m.id, modelId)}
-                          >
-                            恢复自动
-                          </button>
-                        )}
-                      </div>
-
-                      {m.apiType === "openai-compatible" && (
-                        <div
-                          style={{
-                            flexBasis: "100%",
-                            display: "flex",
-                            alignItems: "center",
-                            gap: 6,
-                            flexWrap: "wrap",
-                            paddingTop: 2,
-                            fontSize: "var(--ui-font-xs)",
-                            color: "var(--text-muted)"
-                          }}
-                        >
-                          <span>推理能力（reasoning_effort）</span>
-                          {EXPLICIT_REASONING_LEVELS.map((level) => {
-                            const configured = normalizeExplicitReasoningLevels(
-                              m.reasoningModels?.[modelId]?.levels
-                            );
-                            const active = configured.includes(level);
-                            const saving = savingReasoningKeys.has(key);
-                            return (
-                              <button
-                                key={level}
-                                type="button"
-                                className="btn btn-subtle"
-                                aria-pressed={active}
-                                disabled={saving}
-                                style={{
-                                  padding: "2px 7px",
-                                  fontSize: "var(--ui-font-caption)",
-                                  ...(active
-                                    ? {
-                                        borderColor: "var(--accent)",
-                                        color: "var(--accent)",
-                                        background: "color-mix(in srgb, var(--accent) 12%, transparent)"
-                                      }
-                                    : {})
-                                }}
-                                onClick={() => void handleSetProviderReasoningLevels(
-                                  m.id,
-                                  modelId,
-                                  active ? configured.filter((item) => item !== level) : [...configured, level]
-                                )}
-                              >
-                                {REASONING_LABELS[level]}
-                              </button>
-                            );
-                          })}
-                          {normalizeExplicitReasoningLevels(m.reasoningModels?.[modelId]?.levels).length === 0 && (
-                            <span>未启用（不发送参数）</span>
-                          )}
-                          {normalizeExplicitReasoningLevels(m.reasoningModels?.[modelId]?.levels).length > 0 && (
-                            <button
-                              type="button"
-                              className="btn btn-subtle"
-                              disabled={savingReasoningKeys.has(key)}
-                              style={{ padding: "2px 7px", fontSize: "var(--ui-font-caption)" }}
-                              onClick={() => void handleSetProviderReasoningLevels(m.id, modelId, [])}
-                            >
-                              清除
-                            </button>
-                          )}
-                          <span style={{ flexBasis: "100%" }}>
-                            仅在确认上游支持后开启；未声明的档位仍会保持“自动”，不会发送推理参数。
-                          </span>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-
-              {testRes && <ModelCheckPanel report={testRes} />}
-              {visionRes && <VisionCheckPanel report={visionRes} />}
-
-              {discoveredEntry && (
-                <DiscoveredModelPicker
-                  items={discoveredEntry.items}
-                  selectedIds={discoveredEntry.selected}
-                  onToggleId={(id) => handleToggleCardModel(m.id, id)}
-                  onSelectAll={(ids) =>
-                    setCardDiscoveredMap((prev) => ({
-                      ...prev,
-                      [m.id]: {
-                        ...prev[m.id],
-                        selected: Array.from(new Set([...prev[m.id].selected, ...ids]))
-                      }
-                    }))
-                  }
-                  onClearAll={() =>
-                    setCardDiscoveredMap((prev) => ({
-                      ...prev,
-                      [m.id]: { ...prev[m.id], selected: [] }
-                    }))
-                  }
-                  onClose={() =>
-                    setCardDiscoveredMap((prev) => {
-                      const next = { ...prev };
-                      delete next[m.id];
-                      return next;
-                    })
-                  }
-                  footerActions={
-                    <button
-                      type="button"
-                      className="btn btn-accent"
-                      style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)" }}
-                      disabled={savingCardId === m.id || discoveredEntry.selected.length === 0}
-                      onClick={() => void handleApplyCardModels(m)}
-                    >
-                      {savingCardId === m.id ? "保存中…" : "应用模型更改"}
-                    </button>
-                  }
-                />
-              )}
-
-              <div style={{ display: "flex", gap: 8, marginTop: 2, flexWrap: "wrap", alignItems: "center" }}>
-                {m.models.length > 0 && (
-                  <Select
-                    className="model-test-select"
-                    aria-label={`${m.name} 待测试模型`}
-                    value={testModelId}
-                    onChange={(event) => setTestModels((prev) => ({ ...prev, [m.id]: event.target.value }))}
-                  >
-                    {m.models.map((modelId) => (
-                      <Select.Option key={modelId} value={modelId}>{modelId}</Select.Option>
-                    ))}
-                  </Select>
-                )}
-                <button
-                  type="button"
-                  className="btn btn-subtle"
-                  style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)" }}
-                  disabled={testingKey !== null || !testModelId}
-                  onClick={() => void handleTestProvider(m, testModelId)}
-                  title="点击后才会向该模型发送最多三次极短的真实请求（可能产生少量 API 费用）；工具只验证名称与参数，不执行任何动作"
-                >
-                  {testingKey !== null ? "测试中…" : "测试模型"}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-subtle"
-                  style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)" }}
-                  disabled={testingVisionKey !== null || !testModelId}
-                  onClick={() => void handleTestProviderVision(m, testModelId)}
-                  title="使用程序合成小图检测图片理解能力（不读取屏幕、本地文件或会话内容）；可能消耗少量 Token"
-                >
-                  {testingVisionKey === testCheckKey ? "检测图片中…" : "测试图片能力"}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-subtle"
-                  style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)" }}
-                  disabled={refreshingProviderId === m.id}
-                  onClick={() => void handleRefreshProviderModels(m)}
-                >
-                  {refreshingProviderId === m.id ? "拉取中…" : "↻ 刷新模型"}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-subtle"
-                  style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)" }}
-                  onClick={() => openEditModelForm(m)}
-                >
-                  编辑
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-danger"
-                  style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)", marginLeft: "auto" }}
-                  onClick={() => {
-                    providerConfigEpochRef.current += 1;
-                    setTestResults({});
-                    setVisionTestResults({});
-                    setUtilityTestResults({});
-                    setUtilityVisionResults({});
-                    void deleteModel(m.id);
-                  }}
-                >
-                  删除
-                </button>
-              </div>
-              <div className="model-check-hint">
-                「测试模型」和「测试图片能力」仅在点击后发送极短真实请求，可能产生少量 API 费用（Token）；不会自动运行。图片能力检测使用程序合成小图，不读取屏幕、本地文件或会话内容。
-              </div>
-            </div>
-          );
-        })
-      )}
-
-      {/* 未安装、未显式配置且没有已保存供应商时，不展示任何 Magpie 入口。 */}
-      {showMagpie && <div className="ext-card magpie-card">
+  const renderMagpiePanel = (embedded = false) => (
+    showMagpie && (
+      <div className={embedded ? "magpie-embedded" : "ext-card magpie-card"} style={embedded ? undefined : { margin: "10px 16px" }}>
+        {!embedded && (
         <div className="ext-top">
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <ModelBrandIcon brand="magpie" size={16} />
             <strong>Magpie 本地路由</strong>
-            <span
-              className={`risk-pill ${
-                magpieRefreshing ? "" : magpieStatus?.online ? "ok" : "no"
-              }`}
-            >
+            <span className={`risk-pill ${magpieRefreshing ? "" : magpieStatus?.online ? "ok" : "no"}`}>
               {probingMagpie
                 ? "探测中…"
                 : magpieStatus?.refreshing
@@ -1919,11 +1475,6 @@ export const ModelsSecurityTab: React.FC = () => {
                         ? "○ 已配置 · 网关未在线"
                         : "○ 未在线"}
             </span>
-            {currentMagpieProvider && (
-              <span className="source-tag builtin">
-                已同步 {currentMagpieProvider.models.length} 个模型
-              </span>
-            )}
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
             <button
@@ -1945,19 +1496,11 @@ export const ModelsSecurityTab: React.FC = () => {
             </button>
           </div>
         </div>
-
+        )}
         <div className="magpie-meta-row">
-          <span>
-            路由地址：<code>{magpieStatus?.baseUrl || "http://127.0.0.1:3425/v1"}</code>
-          </span>
-          <span>
-            本地控制台：<code>{magpieStatus?.dashboardUrl || "http://127.0.0.1:3425"}</code>
-          </span>
-          {magpieCheckedAtLabel && (
-            <span>
-              上次探测：<code>{magpieCheckedAtLabel}</code>
-            </span>
-          )}
+          <span>路由地址：<code>{magpieStatus?.baseUrl || "http://127.0.0.1:3425/v1"}</code></span>
+          <span>本地控制台：<code>{magpieStatus?.dashboardUrl || "http://127.0.0.1:3425"}</code></span>
+          {magpieCheckedAtLabel && <span>上次探测：<code>{magpieCheckedAtLabel}</code></span>}
           <button
             type="button"
             className="btn btn-subtle"
@@ -1967,13 +1510,11 @@ export const ModelsSecurityTab: React.FC = () => {
             复制控制台地址
           </button>
         </div>
-
         {magpieStatus?.stale && magpieStatus.refreshing && (
           <div className="magpie-offline-note">
             当前显示上次探测{magpieCheckedAtLabel ? `（${magpieCheckedAtLabel}）` : ""}的结果，正在后台复检，完成后会自动更新。
           </div>
         )}
-
         {!magpieRefreshing && magpieStatus && !magpieStatus.online && (
           <div className="magpie-offline-note">
             {magpieStatus.installed
@@ -1983,7 +1524,6 @@ export const ModelsSecurityTab: React.FC = () => {
                 : `未检测到 Magpie 网关运行：${magpieStatus.error || "连接被拒绝"}。请启动 Magpie 后点击「↻ 探测」。`}
           </div>
         )}
-
         {magpieManageOpen && (
           <div className="discover-panel" style={{ marginTop: 4 }}>
             <div className="discover-head">
@@ -2001,8 +1541,8 @@ export const ModelsSecurityTab: React.FC = () => {
                   style={{ padding: "3px 8px", fontSize: "var(--ui-font-xs)" }}
                   onClick={() => {
                     const groups = (magpieStatus?.models ?? [])
-                      .filter((m) => m.isRoutingGroup)
-                      .map((m) => m.id);
+                      .filter((item) => item.isRoutingGroup)
+                      .map((item) => item.id);
                     setSelectedMagpieIds(groups);
                   }}
                 >
@@ -2012,9 +1552,7 @@ export const ModelsSecurityTab: React.FC = () => {
                   type="button"
                   className="btn btn-subtle"
                   style={{ padding: "3px 8px", fontSize: "var(--ui-font-xs)" }}
-                  onClick={() =>
-                    setSelectedMagpieIds(filteredMagpieModels.map((m) => m.id))
-                  }
+                  onClick={() => setSelectedMagpieIds(filteredMagpieModels.map((item) => item.id))}
                 >
                   全选当前
                 </button>
@@ -2028,7 +1566,6 @@ export const ModelsSecurityTab: React.FC = () => {
                 </button>
               </div>
             </div>
-
             {(magpieStatus?.models ?? []).length === 0 ? (
               <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-muted)", padding: "6px 2px" }}>
                 当前未从 Magpie 获取到可用模型，请确认 Magpie 网关已在线并至少启用了 1 个模型或路由组。
@@ -2038,15 +1575,8 @@ export const ModelsSecurityTab: React.FC = () => {
                 {filteredMagpieModels.map((item) => {
                   const checked = selectedMagpieIds.includes(item.id);
                   return (
-                    <label
-                      key={item.id}
-                      className={`magpie-model-row ${checked ? "selected" : ""}`}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => handleToggleMagpieModel(item.id)}
-                      />
+                    <label key={item.id} className={`magpie-model-row ${checked ? "selected" : ""}`}>
+                      <input type="checkbox" checked={checked} onChange={() => handleToggleMagpieModel(item.id)} />
                       <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
                         {(item.isRoutingGroup || item.routingKind === "group" || item.routingKind === "auto") && (
                           <span className="routing-badge">
@@ -2069,33 +1599,834 @@ export const ModelsSecurityTab: React.FC = () => {
                 })}
               </div>
             )}
-
             <div className="magpie-sync-footer">
-              <div style={{ display: "flex", gap: 14, flexWrap: "wrap", fontSize: "var(--ui-font-sm)" }}>
-                <label style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
-                  <input
-                    type="checkbox"
-                    checked={magpieIsDefault}
-                    onChange={(e) => setMagpieIsDefault(e.target.checked)}
-                  />
-                  <span>设为默认主模型</span>
-                </label>
-              </div>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer", fontSize: "var(--ui-font-sm)" }}>
+                <input type="checkbox" checked={magpieIsDefault} onChange={(e) => setMagpieIsDefault(e.target.checked)} />
+                <span>设为默认主模型</span>
+              </label>
               <button
                 type="button"
                 className="btn btn-accent"
                 disabled={syncingMagpie || selectedMagpieIds.length === 0}
                 onClick={() => void handleSyncMagpie()}
               >
-                {syncingMagpie
-                  ? "同步中…"
-                  : `一键同步到 CreaOne (${selectedMagpieIds.length})`}
+                {syncingMagpie ? "同步中…" : `一键同步到 CreaOne (${selectedMagpieIds.length})`}
               </button>
             </div>
           </div>
         )}
-      </div>}
+      </div>
+    )
+  );
 
+  return (
+    <>
+      {/* 顶部工具条 */}
+      <div className="models-toolbar-row">
+        <span className="models-toolbar-note">
+          API Key 在本机加密保存；本地网关可留空。
+        </span>
+        <div className="models-toolbar-actions">
+          <button
+            type="button"
+            className="btn btn-accent"
+            onClick={() => {
+              setPresetCategory("all");
+              setPresetSearch("");
+              openNewModelForm();
+            }}
+          >
+            + 添加供应商
+          </button>
+        </div>
+      </div>
+
+      {/* 顶部单行全局辅助模型总览（点击「配置」展开详情表单，严格独立于主模型） */}
+      <section className="utility-strip" aria-label="全局辅助模型">
+        <div className="utility-summary">
+          <div className="utility-summary-left">
+            <span className="utility-summary-title">全局辅助模型</span>
+            {utilitySelection ? (
+              <>
+                <span className="utility-summary-model">
+                  <ModelBrandIcon brand={utilityIconBrand} size={14} />
+                  <span>{utilitySelection.modelId}</span>
+                </span>
+                <span className="utility-summary-src">· {utilityProviderLabel}</span>
+              </>
+            ) : (
+              <span className="utility-summary-src">未指定（提示词润色 · 会话标题 · 上下文摘要）</span>
+            )}
+            <span className={`source-tag ${utilityModelState?.availability === "ready" ? "builtin" : ""}`}>
+              {utilityModelState?.availability === "ready"
+                ? "已就绪"
+                : utilityModelState?.availability === "unconfigured"
+                  ? "未配置"
+                  : utilityModelState
+                    ? "不可用"
+                    : "读取中"}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-subtle"
+            style={{ padding: "3px 10px", fontSize: "var(--ui-font-xs)" }}
+            onClick={() => setUtilityExpanded((prev) => !prev)}
+          >
+            {utilityExpanded ? "收起" : "配置"}
+          </button>
+        </div>
+
+        {utilityExpanded && (
+          <div className="utility-panel">
+            {utilityModelState && utilityModelState.availability !== "ready" &&
+              utilityModelState.availability !== "unconfigured" && (
+              <div className="magpie-offline-note">{utilityModelState.detail}</div>
+            )}
+            <div className="utility-grid">
+              <label className="form-field">
+                <span className="form-label">供应商 / 连接</span>
+                <Select
+                  className="form-select"
+                  value={utilitySupplierKey}
+                  onChange={(event) => {
+                    setUtilitySupplierKey(event.target.value);
+                    setUtilityModelId("");
+                  }}
+                  aria-label="全局辅助模型供应商"
+                >
+                  <Select.Option value="">请选择</Select.Option>
+                  {utilitySupplierOptions.map((item) => (
+                    <Select.Option key={item.key} value={item.key}>
+                      {item.label}{item.kind === "shared" ? "（共享连接）" : ""}
+                    </Select.Option>
+                  ))}
+                </Select>
+              </label>
+              <label className="form-field">
+                <span className="form-label">具体模型</span>
+                <Select
+                  className="form-select"
+                  value={utilityModelId}
+                  onChange={(event) => setUtilityModelId(event.target.value)}
+                  disabled={!utilitySupplierKey}
+                  aria-label="全局辅助模型"
+                >
+                  <Select.Option value="">请选择</Select.Option>
+                  {utilityModelOptions.map((candidate) => (
+                    <Select.Option key={candidate.target.modelId} value={candidate.target.modelId}>
+                      {candidate.target.modelId}
+                    </Select.Option>
+                  ))}
+                </Select>
+              </label>
+            </div>
+
+            {selectedUtilityCandidate && (
+              <div style={{ fontSize: "var(--ui-font-detail)", color: "var(--text-secondary)" }}>
+                当前规格：{formatContextWindowTag(selectedUtilityCandidate.context.tokens)}
+                {" · "}{formatContextWindowSourceLabel(selectedUtilityCandidate.context.source)}
+              </div>
+            )}
+
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+              <button
+                type="button"
+                className="btn btn-subtle"
+                disabled={!selectedUtilityCandidate || testingUtility}
+                onClick={() => void handleTestUtilityModel()}
+              >
+                {testingUtility ? "测试中…" : "测试连接"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-subtle"
+                disabled={!selectedUtilityCandidate || testingUtilityVision}
+                onClick={() => void handleTestUtilityModelVision()}
+                title="使用程序合成小图检测图片理解能力（不读取屏幕或本地文件），可能消耗少量 Token"
+              >
+                {testingUtilityVision ? "检测图片中…" : "测试图片能力"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-accent"
+                disabled={!selectedUtilityCandidate || savingUtility}
+                onClick={() => void handleSaveUtilityModel()}
+              >
+                {savingUtility ? "保存中…" : "保存"}
+              </button>
+              {utilityModelState?.selection && (
+                <button
+                  type="button"
+                  className="btn btn-subtle"
+                  disabled={savingUtility}
+                  onClick={() => void handleClearUtilityModel()}
+                >
+                  取消配置
+                </button>
+              )}
+              <span style={{ marginLeft: "auto", fontSize: "var(--ui-font-xs)", color: "var(--text-muted)" }}>
+                只使用这里选中的具体连接和模型，不跟随模型列表顺序或主模型切换。
+              </span>
+            </div>
+            {utilityTestReport && <ModelCheckPanel report={utilityTestReport} />}
+            {utilityVisionReport && <VisionCheckPanel report={utilityVisionReport} />}
+          </div>
+        )}
+      </section>
+
+      {/* 已有普通供应商但尚未建立 Magpie 供应商时，保留独立的精简探测/同步入口 */}
+      {models.length > 0 && renderMagpieQuickStrip()}
+
+      {/* 主从式供应商管理与模型表格 */}
+      {models.length === 0 ? (
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div className="phase-placeholder">
+            {showMagpie
+              ? "添加模型供应商，或从下方的 Magpie 本地路由同步模型。"
+              : "添加模型供应商后即可开始对话。"}
+          </div>
+          {renderMagpiePanel()}
+        </div>
+      ) : (
+        <div className="prov-layout">
+          {/* 左栏：紧凑供应商列表 */}
+          <div className="prov-list-pane">
+            <div className="prov-search-box">
+              <input
+                type="text"
+                value={providerSearch}
+                onChange={(e) => setProviderSearch(e.target.value)}
+                placeholder="搜索供应商或模型…"
+                aria-label="搜索供应商或模型"
+              />
+            </div>
+            <div className="prov-list" role="listbox" aria-label="已配置供应商">
+              {filteredProviders.map((prov) => {
+                const isSelected = m?.id === prov.id;
+                const isUtility = utilityModelState?.selection?.providerId === prov.id;
+                const isMagpieProv = isMagpieModelProvider(prov);
+                const readyDot = prov.hasApiKey || isLoopbackBaseUrl(prov.baseUrl) ? "ok" : "warn";
+                return (
+                  <button
+                    key={prov.id}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    className={`prov-row${isSelected ? " active" : ""}`}
+                    onClick={() => setSelectedProviderId(prov.id)}
+                  >
+                    <ProviderBrandIcon
+                      provider={{
+                        id: prov.id,
+                        name: prov.name,
+                        baseUrl: prov.baseUrl,
+                        apiType: prov.apiType,
+                        isMagpie: isMagpieProv
+                      }}
+                      size={17}
+                    />
+                    <div className="prov-row-info">
+                      <div className="prov-row-name">
+                        <span>{prov.name}</span>
+                        {prov.isDefault && <span className="source-tag builtin" style={{ padding: "0 5px", fontSize: "var(--ui-font-xxs)" }}>默认</span>}
+                        {isUtility && <span className="source-tag team" style={{ padding: "0 5px", fontSize: "var(--ui-font-xxs)" }}>辅助</span>}
+                      </div>
+                      <div className="prov-row-sub">
+                        <span className={`prov-dot ${readyDot}`} />
+                        <span>{prov.hasApiKey ? "已加密" : isLoopbackBaseUrl(prov.baseUrl) ? "免密网关" : "未设 Key"}</span>
+                        <span>·</span>
+                        <span>{prov.models.length} 模型</span>
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+              {filteredProviders.length === 0 && (
+                <div style={{ padding: "18px 8px", textAlign: "center", fontSize: "var(--ui-font-xs)", color: "var(--text-muted)" }}>
+                  没有匹配的供应商
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* 右栏：选中供应商详情与紧凑模型表 */}
+          {!m ? (
+            <div className="prov-detail-pane prov-detail-empty">
+              <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-secondary)" }}>
+                {providerSearch.trim()
+                  ? `未找到匹配「${providerSearch.trim()}」的供应商或模型`
+                  : "请选择左侧供应商查看详情"}
+              </div>
+              {providerSearch.trim() && (
+                <button
+                  type="button"
+                  className="btn btn-subtle"
+                  style={{ padding: "4px 12px", fontSize: "var(--ui-font-xs)" }}
+                  onClick={() => setProviderSearch("")}
+                >
+                  清空搜索
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="prov-detail-pane">
+              <div className="pd-head">
+                <div className="pd-title-wrap">
+                  <ProviderBrandIcon
+                    provider={{
+                      id: m.id,
+                      name: m.name,
+                      baseUrl: m.baseUrl,
+                      apiType: m.apiType,
+                      isMagpie: isMagpieModelProvider(m)
+                    }}
+                    size={20}
+                  />
+                  <div>
+                    <div className="pd-title">{m.name}</div>
+                    <div className="pd-subtitle">
+                      {m.apiType}
+                      {m.isDefault ? " · 默认主模型" : ""}
+                      {utilityModelState?.selection?.providerId === m.id ? ` · 辅助模型：${utilityModelState.selection.modelId}` : ""}
+                    </div>
+                  </div>
+                </div>
+                <div className="pd-actions">
+                  <button
+                    type="button"
+                    className="btn btn-subtle"
+                    style={{ padding: "4px 9px", fontSize: "var(--ui-font-xs)" }}
+                    disabled={refreshingProviderId === m.id}
+                    onClick={() => void handleRefreshProviderModels(m)}
+                  >
+                    {refreshingProviderId === m.id ? "拉取中…" : "↻ 刷新模型"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-subtle"
+                    style={{ padding: "4px 9px", fontSize: "var(--ui-font-xs)" }}
+                    onClick={() => openEditModelForm(m)}
+                  >
+                    编辑
+                  </button>
+                  <div className="pd-more-wrap">
+                    <button
+                      type="button"
+                      className="btn btn-subtle"
+                      aria-label="更多供应商操作"
+                      aria-expanded={moreMenuOpen}
+                      style={{ padding: "4px 7px" }}
+                      onClick={() => setMoreMenuOpen((prev) => !prev)}
+                    >
+                      <MoreHorizontal size={15} />
+                    </button>
+                    {moreMenuOpen && (
+                      <div className="pd-more-menu" role="menu">
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={m.isDefault}
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            void handleSetDefaultProvider(m);
+                          }}
+                        >
+                          {m.isDefault ? "已是默认主模型" : "设为默认主模型"}
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="danger"
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            void handleDeleteProviderWithConfirm(m);
+                          }}
+                        >
+                          删除供应商…
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="pd-meta-strip">
+                <span>接口地址：<code>{m.baseUrl}</code></span>
+                <span>
+                  密钥：<code>{m.hasApiKey ? (m.maskedKey || "safeStorage 已加密") : isLoopbackBaseUrl(m.baseUrl) ? "本机免密网关" : "未设置 Key"}</code>
+                </span>
+              </div>
+
+              <div className="pd-test-bar">
+                {m.models.length > 0 && (
+                  <Select
+                    className="model-test-select"
+                    aria-label={`${m.name} 待测试模型`}
+                    value={testModelId}
+                    onChange={(event) => setTestModels((prev) => ({ ...prev, [m.id]: event.target.value }))}
+                  >
+                    {m.models.map((modelId) => (
+                      <Select.Option key={modelId} value={modelId}>{modelId}</Select.Option>
+                    ))}
+                  </Select>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-subtle"
+                  style={{ padding: "4px 10px", fontSize: "var(--ui-font-xs)" }}
+                  disabled={testingKey !== null || !testModelId}
+                  onClick={() => void handleTestProvider(m, testModelId)}
+                  title="点击后才会向该模型发送最多三次极短的真实请求（可能产生少量 API 费用）；工具只验证名称与参数，不执行任何动作"
+                >
+                  {testingKey !== null ? "测试中…" : "测试模型"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-subtle"
+                  style={{ padding: "4px 10px", fontSize: "var(--ui-font-xs)" }}
+                  disabled={testingVisionKey !== null || !testModelId}
+                  onClick={() => void handleTestProviderVision(m, testModelId)}
+                  title="使用程序合成小图检测图片理解能力（不读取屏幕、本地文件或会话内容）；可能消耗少量 Token"
+                >
+                  {testingVisionKey === testCheckKey ? "检测图片中…" : "测试图片能力"}
+                </button>
+              </div>
+
+              {(testRes || visionRes) && (
+                <div className="pd-checks-wrap">
+                  {testRes && <ModelCheckPanel report={testRes} />}
+                  {visionRes && <VisionCheckPanel report={visionRes} />}
+                </div>
+              )}
+
+              {discoveredEntry && (
+                <div style={{ padding: "8px 16px" }}>
+                  <DiscoveredModelPicker
+                    items={discoveredEntry.items}
+                    selectedIds={discoveredEntry.selected}
+                    onToggleId={(id) => handleToggleCardModel(m.id, id)}
+                    onSelectAll={(ids) =>
+                      setCardDiscoveredMap((prev) => ({
+                        ...prev,
+                        [m.id]: {
+                          ...prev[m.id],
+                          selected: Array.from(new Set([...prev[m.id].selected, ...ids]))
+                        }
+                      }))
+                    }
+                    onClearAll={() =>
+                      setCardDiscoveredMap((prev) => ({
+                        ...prev,
+                        [m.id]: { ...prev[m.id], selected: [] }
+                      }))
+                    }
+                    onClose={() =>
+                      setCardDiscoveredMap((prev) => {
+                        const next = { ...prev };
+                        delete next[m.id];
+                        return next;
+                      })
+                    }
+                    footerActions={
+                      <button
+                        type="button"
+                        className="btn btn-accent"
+                        style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)" }}
+                        disabled={savingCardId === m.id || discoveredEntry.selected.length === 0}
+                        onClick={() => void handleApplyCardModels(m)}
+                      >
+                        {savingCardId === m.id ? "保存中…" : "应用模型更改"}
+                      </button>
+                    }
+                  />
+                </div>
+              )}
+
+              <div className="pd-models-head">
+                <span>模型清单（{m.models.length}）</span>
+                <span>上下文 / 来源 / 视觉</span>
+              </div>
+
+              {m.models.map((modelId) => {
+                const key = buildModelKey(m.id, modelId);
+                const { resolution, offlineEstimated } = resolveProviderModelContext(m.id, modelId);
+                const visionBadge = formatVisionCapabilityBadge(modelContextWindows[key]?.vision);
+                const currentInputValue =
+                  key in ctxOverrideDrafts
+                    ? ctxOverrideDrafts[key]
+                    : resolution.source === "user"
+                      ? String(resolution.tokens)
+                      : "";
+                const isDirty =
+                  key in ctxOverrideDrafts &&
+                  ctxOverrideDrafts[key].trim() !==
+                    (resolution.source === "user" ? String(resolution.tokens) : "");
+                const isSaving = savingCtxKey === key;
+                const isEditing = editingCtxKey === key;
+                const provBrand = resolveProviderBrand({
+                  id: m.id,
+                  name: m.name,
+                  baseUrl: m.baseUrl,
+                  apiType: m.apiType,
+                  isMagpie: isMagpieModelProvider(m)
+                });
+                const modelBrand = resolveModelBrand(modelId, provBrand);
+
+                return (
+                  <div key={modelId} className="pd-model-row">
+                    <div className="pd-model-main">
+                      <div className="pd-model-left" title={formatContextWindowTooltip(resolution, { offlineEstimated })}>
+                        <ModelBrandIcon brand={modelBrand} size={15} />
+                        <span className="pd-model-id">{modelId}</span>
+                        {resolution.conflict && (
+                          <span
+                            className="model-ctx-conflict"
+                            title={`发现值 ${formatContextWindowTag(resolution.conflict.tokens)} 与当前规格 ${formatContextWindowTag(resolution.tokens)} 不一致`}
+                          >
+                            ⚠
+                          </span>
+                        )}
+                      </div>
+                      <div className="pd-model-right">
+                        <span className="model-ctx-tag">{formatContextWindowTag(resolution.tokens)}</span>
+                        <span
+                          className={`source-tag ${
+                            resolution.source === "user"
+                              ? "builtin"
+                              : resolution.source === "discovered"
+                                ? "local"
+                                : resolution.source === "official"
+                                  ? "team"
+                                  : ""
+                          }`}
+                        >
+                          {formatContextWindowSourceLabel(resolution.source)}
+                        </span>
+                        <span className={`vision-cap-tag is-${visionBadge.tone}`} title={visionBadge.tooltip}>
+                          {visionBadge.label}
+                        </span>
+                        <button
+                          type="button"
+                          className={`pd-model-edit-btn${isEditing ? " active" : ""}`}
+                          aria-label={`配置 ${modelId} 上下文覆盖与推理能力`}
+                          title={isEditing ? "收起配置" : "手动覆盖上下文 / 配置推理档位"}
+                          disabled={isSaving}
+                          onClick={() => setEditingCtxKey(isEditing ? null : key)}
+                        >
+                          <Pencil size={13} />
+                        </button>
+                      </div>
+                    </div>
+
+                    {isEditing && (
+                      <div className="pd-model-editor">
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <span style={{ color: "var(--text-secondary)" }}>手动覆盖总上下文：</span>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            className="form-input model-ctx-input"
+                            value={currentInputValue}
+                            disabled={isSaving}
+                            aria-label={`${modelId} 总上下文窗口覆盖 tokens`}
+                            placeholder="总窗口 tokens"
+                            onChange={(e) =>
+                              setCtxOverrideDrafts((prev) => ({
+                                ...prev,
+                                [key]: e.target.value
+                              }))
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                void handleSaveContextOverride(m.id, modelId);
+                              }
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-subtle"
+                            style={{ padding: "3px 8px", fontSize: "var(--ui-font-xs)" }}
+                            disabled={isSaving || !isDirty}
+                            onClick={() => void handleSaveContextOverride(m.id, modelId)}
+                          >
+                            {isSaving ? "保存中…" : "保存"}
+                          </button>
+                          {resolution.source === "user" && (
+                            <button
+                              type="button"
+                              className="btn btn-subtle"
+                              style={{ padding: "3px 8px", fontSize: "var(--ui-font-xs)" }}
+                              disabled={isSaving}
+                              onClick={() => void handleResetContextOverride(m.id, modelId)}
+                            >
+                              恢复自动
+                            </button>
+                          )}
+                        </div>
+
+                        {m.apiType === "openai-compatible" && (
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", color: "var(--text-muted)" }}>
+                            <span>推理能力（reasoning_effort）</span>
+                            {EXPLICIT_REASONING_LEVELS.map((level) => {
+                              const configured = normalizeExplicitReasoningLevels(
+                                m.reasoningModels?.[modelId]?.levels
+                              );
+                              const active = configured.includes(level);
+                              const saving = savingReasoningKeys.has(key);
+                              return (
+                                <button
+                                  key={level}
+                                  type="button"
+                                  className="btn btn-subtle"
+                                  aria-pressed={active}
+                                  disabled={saving}
+                                  style={{
+                                    padding: "2px 7px",
+                                    fontSize: "var(--ui-font-caption)",
+                                    ...(active
+                                      ? {
+                                          borderColor: "var(--accent)",
+                                          color: "var(--accent)",
+                                          background: "color-mix(in srgb, var(--accent) 12%, transparent)"
+                                        }
+                                      : {})
+                                  }}
+                                  onClick={() => void handleSetProviderReasoningLevels(
+                                    m.id,
+                                    modelId,
+                                    active ? configured.filter((item) => item !== level) : [...configured, level]
+                                  )}
+                                >
+                                  {REASONING_LABELS[level]}
+                                </button>
+                              );
+                            })}
+                            {normalizeExplicitReasoningLevels(m.reasoningModels?.[modelId]?.levels).length > 0 && (
+                              <button
+                                type="button"
+                                className="btn btn-subtle"
+                                disabled={savingReasoningKeys.has(key)}
+                                style={{ padding: "2px 7px", fontSize: "var(--ui-font-caption)" }}
+                                onClick={() => void handleSetProviderReasoningLevels(m.id, modelId, [])}
+                              >
+                                清除
+                              </button>
+                            )}
+                            <span style={{ flexBasis: "100%", fontSize: "var(--ui-font-xxs)" }}>
+                              仅在确认上游支持后开启；未声明的档位保持“自动”，不发送推理参数。
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              {isMagpieModelProvider(m) && renderMagpiePanel()}
+
+              <div className="pd-hint">
+                「测试模型」和「测试图片能力」仅在点击后发送极短真实请求，可能产生少量 API 费用（Token）；不会自动运行。图片能力检测使用程序合成小图，不读取屏幕、本地文件或会话内容。
+                <details className="ctx-priority-banner" style={{ marginTop: 8 }}>
+                  <summary>如何确定上下文窗口大小？</summary>
+                  手动覆盖（总上下文窗口） &gt; 当前连接接口上报（<code>/models</code>，含 Magpie 路由） &gt; 供应商默认 &gt; 已核实的精确官方型号规格 &gt; 未知型号临时预算（128K）。
+                </details>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 新增 / 编辑模型供应商弹窗（30 个官方厂商预设 + 分类筛选 + 搜索） */}
+      {modelFormOpen && (
+        <div
+          className="model-form-inline-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label={editingModelId ? "编辑模型供应商" : "新增模型供应商"}
+          onClick={() => setModelFormOpen(false)}
+        >
+          <form
+            className="model-form-modal-card"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handleSaveModel}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <strong>{editingModelId ? "编辑模型供应商" : `添加模型供应商（${visibleProviderPresets.length} 个预设）`}</strong>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="关闭"
+                onClick={() => setModelFormOpen(false)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="model-form-modal-scroll">
+              <div className="form-grid">
+                {!editingModelId && (
+                  <div className="form-field">
+                    <div className="preset-filter-bar">
+                      <div className="slim-mp-search-wrap" style={{ flex: "1 1 180px", height: 28 }}>
+                        <Search size={13} aria-hidden="true" />
+                        <input
+                          type="text"
+                          className="slim-mp-search"
+                          value={presetSearch}
+                          onChange={(e) => setPresetSearch(e.target.value)}
+                          placeholder="搜索厂商、域名或常用模型…"
+                        />
+                      </div>
+                      <div className="preset-cat-pills" role="group" aria-label="预设分类">
+                        {presetCategories.map((cat) => (
+                          <button
+                            key={cat.id}
+                            type="button"
+                            className={`preset-cat-btn${presetCategory === cat.id ? " active" : ""}`}
+                            onClick={() => setPresetCategory(cat.id)}
+                          >
+                            {cat.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="preset-grid-slim">
+                      {filteredProviderPresets.map((preset) => (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          className={`preset-tile${selectedPresetId === preset.id ? " active" : ""}`}
+                          title={`${preset.label} · ${preset.baseUrl}`}
+                          onClick={() => applyModelPreset(preset)}
+                        >
+                          <ModelBrandIcon brand={preset.brand} size={15} />
+                          <span className="preset-tile-name">{preset.label}</span>
+                          <span className="preset-tile-tag">{preset.tag}</span>
+                        </button>
+                      ))}
+                      {filteredProviderPresets.length === 0 && (
+                        <div style={{ gridColumn: "1 / -1", padding: "14px", textAlign: "center", fontSize: "var(--ui-font-xs)", color: "var(--text-muted)" }}>
+                          未匹配到预设，可切换至「自定义」手动填写
+                        </div>
+                      )}
+                    </div>
+                    {presetHint && <div className="preset-hint">{presetHint}</div>}
+                  </div>
+                )}
+
+                <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) 172px", gap: 8 }}>
+                  <label className="form-field">
+                    <span className="form-label">供应商显示名称</span>
+                    <input
+                      className="form-input"
+                      value={providerName}
+                      onChange={(e) => setProviderName(e.target.value)}
+                      placeholder={showMagpie
+                        ? "例如：Magpie 本地路由 / 小米 MiMo / 智谱 AI"
+                        : "例如：小米 MiMo / 智谱 AI"}
+                      required
+                    />
+                  </label>
+                  <label className="form-field">
+                    <span className="form-label">协议类型</span>
+                    <Select
+                      className="form-select"
+                      value={apiType}
+                      onChange={(e) => setApiType(e.target.value as ApiType)}
+                    >
+                      <Select.Option value="openai-compatible">OpenAI Compatible</Select.Option>
+                      <Select.Option value="openai">OpenAI 官方</Select.Option>
+                      <Select.Option value="anthropic">Anthropic Claude</Select.Option>
+                    </Select>
+                  </label>
+                </div>
+
+                <label className="form-field">
+                  <span className="form-label">API Base URL</span>
+                  <input
+                    className="form-input"
+                    value={baseUrl}
+                    onChange={(e) => setBaseUrl(e.target.value)}
+                    placeholder="https://api.openai.com/v1"
+                    required
+                  />
+                </label>
+
+                <label className="form-field">
+                  <span className="form-label">
+                    API Key{" "}
+                    {editingModelId
+                      ? "（留空则保留原加密密钥）"
+                      : loopback
+                        ? "（本机回环网关可留空，自动使用占位密钥）"
+                        : "（必填，将加密存储）"}
+                  </span>
+                  <input
+                    type="password"
+                    className="form-input"
+                    value={apiKey}
+                    onChange={(e) => setApiKey(e.target.value)}
+                    placeholder={loopback ? "可留空（本机网关无需真实 Key）" : "sk-..."}
+                  />
+                </label>
+
+                <div className="form-field">
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                    <span className="form-label">可用模型 ID 列表（英文逗号分隔，或点击右侧实时拉取）</span>
+                    <button
+                      type="button"
+                      className="btn btn-subtle"
+                      style={{ padding: "3px 9px", fontSize: "var(--ui-font-detail)" }}
+                      disabled={discoveringForm}
+                      onClick={() => void handleDiscoverInForm()}
+                    >
+                      {discoveringForm ? "拉取中…" : "↻ 拉取最新模型列表"}
+                    </button>
+                  </div>
+                  <input
+                    className="form-input"
+                    value={modelsText}
+                    onChange={(e) => setModelsText(e.target.value)}
+                    placeholder="gpt-4o, claude-sonnet-4-5, deepseek-chat"
+                    required
+                  />
+                  {formDiscoveredModels && (
+                    <DiscoveredModelPicker
+                      items={formDiscoveredModels}
+                      selectedIds={currentFormModelIds}
+                      onToggleId={toggleFormModelId}
+                      onSelectAll={mergeFormModelIds}
+                      onClearAll={() => setModelsText("")}
+                      onClose={() => setFormDiscoveredModels(null)}
+                    />
+                  )}
+                </div>
+
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer", fontSize: "var(--ui-font-sm)" }}>
+                  <input
+                    type="checkbox"
+                    checked={isDefaultModel}
+                    onChange={(e) => setIsDefaultModel(e.target.checked)}
+                  />
+                  <span>设为默认主模型</span>
+                </label>
+              </div>
+            </div>
+
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, borderTop: "1px solid var(--border-hairline)", paddingTop: 10 }}>
+              <button type="button" className="btn btn-subtle" onClick={() => setModelFormOpen(false)}>
+                取消
+              </button>
+              <button type="submit" className="btn btn-accent" disabled={savingModel}>
+                {savingModel ? "加密保存中…" : "保存配置"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </>
   );
 };

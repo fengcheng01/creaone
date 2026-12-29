@@ -8,6 +8,9 @@
 import { TaskReturn, TaskSourceReturn } from "./TaskCenter";
 import { AssistantChatHeader, AssistantTopicInlineCards } from "./AssistantChatOverlay";
 import { WorkflowIcon } from "./ui/WorkflowIcon";
+import { ComposerModelPopover } from "./ComposerModelPopover";
+import { EngineBrandIcon, ModelBrandIcon } from "./icons/ModelBrandIcon";
+import { resolveEngineBrand, resolveModelBrand, resolveProviderBrand } from "./icons/brandResolve";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -30,8 +33,7 @@ import {
   type SessionHandoffOption,
   type StartWorkflowInput,
   type WorkflowRun,
-  type WorkflowRunMode,
-  type ReasoningLevel
+  type WorkflowRunMode
 } from "../types/contract";
 import {
   AttachmentLightbox,
@@ -97,7 +99,6 @@ import {
 import {
   groupHarnessChoices,
   mergeHarnessHandoffEntries,
-  resolveHandoffModeLabel,
   resolveHarnessDisplayMeta,
   shouldShowPersonalHarnessHint
 } from "../utils/harness";
@@ -106,7 +107,7 @@ import {
   PERMISSION_MODE_OPTIONS,
   resolvePermissionModeMeta
 } from "../utils/permissions";
-import { REASONING_LABELS, REASONING_OPTION_LABELS } from "../utils/reasoning";
+import { REASONING_LABELS } from "../utils/reasoning";
 import {
   isSupportedOpenCodeSharedModelVersion,
   openCodeSharedModelVersionError
@@ -127,7 +128,6 @@ import {
   type ModelOptionMeta
 } from "../utils/telemetry";
 import {
-  formatContextWindowBadge,
   formatContextWindowTooltip
 } from "../utils/modelContext";
 import {
@@ -1031,7 +1031,6 @@ export const ChatStage: React.FC = () => {
   const permPopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const modelPopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const moreMenuWrapRef = useRef<HTMLDivElement | null>(null);
-  const modelSearchInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   /** 把 Agent 回复选区加入当前视图（独立编辑副本或普通草稿）的引用卡片，并聚焦输入框继续写追问。 */
@@ -1312,7 +1311,11 @@ export const ChatStage: React.FC = () => {
         setPermPopoverOpen(false);
         setPendingFullConfirm(false);
       }
-      if (modelPopoverWrapRef.current && !modelPopoverWrapRef.current.contains(target)) {
+      if (
+        modelPopoverWrapRef.current &&
+        !modelPopoverWrapRef.current.contains(target) &&
+        !(target instanceof Element && target.closest(".slim-mp-popover"))
+      ) {
         setModelPopoverOpen(false);
       }
       if (moreMenuWrapRef.current && !moreMenuWrapRef.current.contains(target)) {
@@ -1341,13 +1344,9 @@ export const ChatStage: React.FC = () => {
     setSessionHandoffOptions(null);
   }, [activeSession?.id]);
 
-  /** 打开模型选择器时自动聚焦搜索框 */
+  /** 关闭模型选择器时清空搜索词 */
   useEffect(() => {
-    if (modelPopoverOpen) {
-      window.setTimeout(() => {
-        modelSearchInputRef.current?.focus();
-      }, 20);
-    } else {
+    if (!modelPopoverOpen) {
       setModelSearchQuery("");
     }
   }, [modelPopoverOpen]);
@@ -1509,37 +1508,6 @@ export const ChatStage: React.FC = () => {
     [models]
   );
   const showMagpie = shouldShowMagpie(magpieStatus, hasSavedMagpieProvider);
-
-  /** 按搜索词过滤并按供应商分组的模型列表 */
-  const groupedModelOptions = useMemo(() => {
-    const q = modelSearchQuery.trim().toLowerCase();
-    const filtered = q
-      ? modelOptions.filter(
-          (item) =>
-            item.modelId.toLowerCase().includes(q) ||
-            item.displayName.toLowerCase().includes(q) ||
-            item.providerName.toLowerCase().includes(q) ||
-            item.triggerLabel.toLowerCase().includes(q)
-        )
-      : modelOptions;
-
-    const groups: Array<{ providerId: string; providerName: string; items: ModelOptionMeta[] }> = [];
-    const groupMap = new Map<string, { providerId: string; providerName: string; items: ModelOptionMeta[] }>();
-    for (const item of filtered) {
-      let grp = groupMap.get(item.providerId);
-      if (!grp) {
-        grp = {
-          providerId: item.providerId,
-          providerName: item.providerName,
-          items: []
-        };
-        groupMap.set(item.providerId, grp);
-        groups.push(grp);
-      }
-      grp.items.push(item);
-    }
-    return groups;
-  }, [modelOptions, modelSearchQuery]);
 
   /** 解析斜杠命令触发状态与过滤结果（支持 + 菜单手动打开并保留已有草稿） */
   const slashMenuState = useMemo(
@@ -4003,11 +3971,41 @@ export const ChatStage: React.FC = () => {
 
               {/* 触点 2：「引擎 · 模型」合一触发器（个人助手话题由顶栏单一权威入口控制，普通会话保持原选择器） */}
               {!activeSession?.assistantTopicKind && (
-              <div className="composer-model-wrap" ref={modelPopoverWrapRef}>
+              <div className="composer-model-wrap" ref={modelPopoverWrapRef} style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>
                 <button
                   type="button"
-                  className={`composer-model-trigger composer-engine-model-trigger tone-${activeHarnessMeta.badgeTone} ${modelPopoverOpen ? "open" : ""}`}
+                  className="composer-engine-chip"
                   disabled={switchingHarness}
+                  title={`当前执行引擎：${activeHarnessMeta.name}${activeHarnessInfo.version ? ` (${activeHarnessInfo.version})` : ""}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setPlusPopoverOpen(false);
+                    setPermPopoverOpen(false);
+                    setPendingFullConfirm(false);
+                    setModelPopoverOpen((v) => !v);
+                  }}
+                >
+                  <span
+                    className={`harness-dot ${
+                      activeHarnessInfo.available
+                        ? activeHarnessInfo.authenticated
+                          ? "ready"
+                          : "unauth"
+                        : "offline"
+                    }`}
+                  />
+                  <EngineBrandIcon harnessId={activeHarness} size={13} />
+                  <span className="composer-engine-chip-text">
+                    {activeHarness === "creaone-native" ? "内置" : activeHarnessMeta.shortLabel}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  className={`composer-model-trigger composer-engine-model-trigger slim-model-trigger tone-${activeHarnessMeta.badgeTone} ${modelPopoverOpen ? "open" : ""}`}
+                  disabled={switchingHarness}
+                  aria-haspopup="dialog"
+                  aria-expanded={modelPopoverOpen}
                   onClick={(e) => {
                     e.stopPropagation();
                     setPlusPopoverOpen(false);
@@ -4031,7 +4029,7 @@ export const ChatStage: React.FC = () => {
                             provider: selectedSharedConnection?.providerName,
                             connection: selectedSharedConnection?.name,
                           }).tooltipLines,
-                          supportedReasoningLevels.length > 0 ? `思考等级：${REASONING_LABELS[reasoningLevel]}` : "",
+                          supportedReasoningLevels.length > 0 ? `推理强度：${REASONING_LABELS[reasoningLevel]}` : "",
                           currentModelContextResolution
                             ? formatContextWindowTooltip(currentModelContextResolution)
                             : ""
@@ -4048,7 +4046,7 @@ export const ChatStage: React.FC = () => {
                               isRoutingGroup: selectedModelMeta.isRoutingGroup,
                               isMagpie: selectedModelMeta.isMagpieProvider,
                             }).tooltipLines,
-                            supportedReasoningLevels.length > 0 ? `思考等级：${REASONING_LABELS[reasoningLevel]}` : "",
+                            supportedReasoningLevels.length > 0 ? `推理强度：${REASONING_LABELS[reasoningLevel]}` : "",
                             formatContextWindowTooltip(selectedModelMeta.contextResolution, {
                               offlineEstimated: selectedModelMeta.offlineEstimated
                             })
@@ -4058,500 +4056,88 @@ export const ChatStage: React.FC = () => {
                         : "点击切换 Agent 引擎或配置模型"
                   }
                 >
-                  <span
-                    className={`harness-dot ${
-                      activeHarnessInfo.available
-                        ? activeHarnessInfo.authenticated
-                          ? "ready"
-                          : "unauth"
-                        : "offline"
-                    }`}
-                  />
-                  <span className="engine-model-engine">
-                    {activeHarness === "creaone-native" ? "内置" : activeHarnessMeta.shortLabel}
-                  </span>
-                  <span className="engine-model-sep" aria-hidden="true">·</span>
-                  {activeHarness !== "creaone-native" ? (
-                    <>
-                      <span className="model-trigger-name">
-                        {selectedNativeModelMissing
-                          ? "模型不可用"
-                          : selectedSharedModelMissing
-                            ? "共享模型不可用"
-                            : selectedSharedConnection
-                              ? (() => {
-                                const parts = formatComposerModelParts({
-                                  model: selectedHarnessModelId || "默认模型",
-                                  provider: selectedSharedConnection.providerName,
-                                  connection: selectedSharedConnection.name,
-                                });
-                                return (
-                                  <>
-                                    <span className="model-trigger-model">{parts.modelText}</span>
-                                    {parts.providerText && (
-                                      <span className="model-trigger-provider">
-                                        <span className="model-trigger-provider-sep" aria-hidden="true"> · </span>
-                                        {parts.providerText}
-                                      </span>
-                                    )}
-                                  </>
-                                );
-                              })()
-                              : <span className="model-trigger-model">{selectedExternalModelOption?.label || selectedHarnessModelId || "默认模型"}</span>}
-                      </span>
-                      <span className="model-trigger-ctx">
-                        {formatContextWindowTag(
-                          selectedExternalModelOption?.contextWindow ?? safeContextWindow
-                        )}
-                      </span>
-                    </>
-                  ) : selectedModelMeta ? (
-                    <>
-                      {(() => {
-                        const parts = formatComposerModelParts({
-                          model: selectedModelMeta.triggerLabel,
-                          provider: selectedModelMeta.providerName,
-                          isRoutingGroup: selectedModelMeta.isRoutingGroup,
-                          isMagpie: selectedModelMeta.isMagpieProvider,
-                        });
-                        return (
-                          <span className="model-trigger-name">
-                            <span className="model-trigger-model">{parts.modelText}</span>
-                            {parts.providerText && (
-                              <span className="model-trigger-provider">
-                                <span className="model-trigger-provider-sep" aria-hidden="true"> · </span>
-                                {parts.providerText}
-                              </span>
-                            )}
-                          </span>
-                        );
-                      })()}
-                      <span className="model-trigger-ctx">
-                        {selectedModelMeta.contextWindowTag}
-                        {selectedModelMeta.contextResolution.conflict ? " ⚠" : ""}
-                      </span>
-                    </>
-                  ) : (
+                  {activeHarness !== "creaone-native" ? (() => {
+                    const fallbackBrand = selectedSharedConnection
+                      ? resolveProviderBrand({
+                          id: selectedSharedConnection.id,
+                          name: `${selectedSharedConnection.name} ${selectedSharedConnection.providerName}`,
+                        })
+                      : resolveEngineBrand(activeHarness);
+                    const iconBrand = resolveModelBrand(selectedHarnessModelId, fallbackBrand);
+                    const displayModel = selectedNativeModelMissing
+                      ? "模型不可用"
+                      : selectedSharedModelMissing
+                        ? "共享模型不可用"
+                        : selectedSharedConnection
+                          ? (selectedHarnessModelId || "默认模型")
+                          : (selectedExternalModelOption?.label || selectedHarnessModelId || "默认模型");
+                    return (
+                      <>
+                        <ModelBrandIcon brand={iconBrand} size={15} />
+                        <span className="model-trigger-name">
+                          <span className="model-trigger-model">{displayModel}</span>
+                        </span>
+                      </>
+                    );
+                  })() : selectedModelMeta ? (() => {
+                    const fallbackBrand = resolveProviderBrand({
+                      id: selectedModelMeta.providerId,
+                      name: selectedModelMeta.providerName,
+                      isMagpie: selectedModelMeta.isMagpieProvider,
+                    });
+                    const iconBrand = resolveModelBrand(selectedModelMeta.modelId, fallbackBrand);
+                    return (
+                      <>
+                        <ModelBrandIcon brand={iconBrand} size={15} />
+                        <span className="model-trigger-name">
+                          <span className="model-trigger-model">{selectedModelMeta.triggerLabel}</span>
+                        </span>
+                      </>
+                    );
+                  })() : (
                     <span className="model-trigger-name">配置模型</span>
+                  )}
+                  {reasoningLevel !== "auto" && supportedReasoningLevels.includes(reasoningLevel) && (
+                    <span className="slim-model-effort">{REASONING_LABELS[reasoningLevel]}</span>
                   )}
                   <ChevronDown className="model-trigger-caret" size={12} />
                 </button>
 
-                {modelPopoverOpen && (
-                  <div
-                    className="composer-model-popover dual-pane"
-                    role="dialog"
-                    aria-label="选择 Agent 引擎与模型"
-                    onClick={(e) => e.stopPropagation()}
-                    onKeyDown={(e) => {
-                      if (e.key === "Escape") {
-                        e.stopPropagation();
-                        setModelPopoverOpen(false);
-                        textareaRef.current?.focus();
-                      }
-                    }}
-                  >
-                    <div className="dual-em-body">
-                      {/* 左栏：Agent 引擎列表 */}
-                      <div className="dual-em-left" data-testid="dual-em-left">
-                        <div className="dual-em-caption">选择 Agent</div>
-                        {harnessChoiceGroups.map((group) => (
-                          <React.Fragment key={group.key}>
-                            <div className="harness-choice-group-label">{group.label}</div>
-                            {group.items.map((h) => {
-                              const isCur = h.id === activeHarness;
-                              const isBrowsing = h.id === browsingHarnessId;
-                              const dotCls = h.available ? (h.authenticated ? "ready" : "unauth") : "offline";
-                              const statusText = !h.available
-                                ? "不可用"
-                                : !h.authenticated
-                                  ? "未登录"
-                                  : h.version && h.version !== "builtin"
-                                    ? `v${h.version}`
-                                    : "就绪";
-                              return (
-                                <button
-                                  key={h.id}
-                                  type="button"
-                                  className={`dual-em-engine-item ${isBrowsing ? "browsing" : ""} ${!h.available ? "disabled" : ""}`}
-                                  onClick={() => setBrowsingHarnessId(h.id)}
-                                >
-                                  <span className="dual-em-engine-row">
-                                    <span className="dual-em-engine-name">
-                                      <span className={`harness-dot ${dotCls}`} />
-                                      <span>{h.id === "creaone-native" ? "CreaOne 内置" : h.name}</span>
-                                    </span>
-                                    {isCur && <span className="dual-em-cur-badge">当前</span>}
-                                  </span>
-                                  <span className="dual-em-engine-sub">{statusText}</span>
-                                </button>
-                              );
-                            })}
-                          </React.Fragment>
-                        ))}
-                      </div>
-
-                      {/* 右栏：联动模型列表 */}
-                      <div className="dual-em-right">
-                        <div className="model-popover-head">
-                          <input
-                            ref={modelSearchInputRef}
-                            type="text"
-                            className="form-input model-popover-search"
-                            value={modelSearchQuery}
-                            onChange={(e) => setModelSearchQuery(e.target.value)}
-                            placeholder={
-                              browsingHarnessId !== "creaone-native"
-                                ? `搜索 CreaOne 或 ${browsingHarnessMeta.shortLabel} 模型…`
-                                : "搜索模型名称、路由组或供应商…"
-                            }
-                          />
-                        </div>
-
-                        {browsingHarnessId === activeHarness && supportedReasoningLevels.length > 0 && (
-                          <div className="model-popover-reasoning" role="group" aria-label="思考等级">
-                            <span className="model-popover-reasoning-label">思考等级</span>
-                            <div className="model-popover-reasoning-pills">
-                              {(["auto", ...supportedReasoningLevels] as ReasoningLevel[]).map((level) => {
-                                const active = reasoningLevel === level;
-                                return (
-                                  <button
-                                    key={level}
-                                    type="button"
-                                    aria-pressed={active}
-                                    className={`model-popover-reasoning-pill ${active ? "active" : ""}`}
-                                    title={REASONING_OPTION_LABELS[level]}
-                                    onClick={() => setReasoningLevel(level)}
-                                  >
-                                    {REASONING_LABELS[level]}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        )}
-
-                        {!browsingHarnessInfo.available || !browsingHarnessInfo.authenticated ? (
-                          <div className="model-popover-empty">
-                            <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-secondary)", lineHeight: 1.6 }}>
-                              {browsingHarnessInfo.reason || `尚未检测到可用的 ${browsingHarnessMeta.shortLabel}，请前往设置安装并完成认证。`}
-                            </div>
-                            <button
-                              type="button"
-                              className="btn btn-accent"
-                              style={{ padding: "5px 10px", fontSize: "var(--ui-font-sm)" }}
-                              onClick={() => {
-                                setModelPopoverOpen(false);
-                                openSettings("harnesses");
-                              }}
-                            >
-                              前往设置 → Agent 引擎
-                            </button>
-                          </div>
-                        ) : browsingHarnessId !== "creaone-native" ? (
-                          <>
-                            <button
-                              type="button"
-                              className={`composer-model-opt composer-model-follow-default ${
-                                activeHarness === browsingHarnessId && selectedHarnessModelSource === "default" ? "active" : ""
-                              }`}
-                              disabled={isStreaming || switchingHarness}
-                              onClick={() => {
-                                const targetId = browsingHarnessId;
-                                selectEngineAndModel({
-                                  targetHarnessId: targetId,
-                                  options: { modelSource: "default" },
-                                  applyLocalModel: () => setSelectedHarnessModelId(targetId, "", "", "default")
-                                });
-                              }}
-                            >
-                              <div className="model-opt-left">
-                                <div className="model-opt-title">
-                                  <span className="model-opt-name">跟随 Agent 默认</span>
-                                </div>
-                                <div className="model-opt-sub">
-                                  由 {browsingHarnessMeta.shortLabel} 原生配置决定，下一轮自动使用最新模型
-                                </div>
-                              </div>
-                              <div className="model-opt-right">
-                                {activeHarness === browsingHarnessId && selectedHarnessModelSource === "default" && (
-                                  <span className="model-check">✓</span>
-                                )}
-                              </div>
-                            </button>
-
-                            {activeHarness === browsingHarnessId && selectedNativeModelMissing && (
-                              <div className="model-popover-empty">
-                                <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--amber)" }}>
-                                  固定模型「{selectedHarnessModelId}」已不在当前清单中。请重选模型，或改为跟随 Agent 默认。
-                                </div>
-                              </div>
-                            )}
-                            {activeHarness === browsingHarnessId && selectedSharedModelMissing && (
-                              <div className="model-popover-empty">
-                                <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--amber)" }}>
-                                  共享模型「{selectedHarnessModelId}」已不在所选连接的清单中。请重选模型或连接。
-                                </div>
-                              </div>
-                            )}
-
-                            {(browsingHarnessInfo.models ?? []).length === 0 && browsingSharedConnections.length === 0 ? (
-                              <div className="model-popover-empty">
-                                <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-secondary)" }}>
-                                  未检测到 {browsingHarnessMeta.shortLabel} 预置模型清单，可直接使用默认配置。
-                                </div>
-                                <button
-                                  type="button"
-                                  className="btn btn-accent"
-                                  style={{ padding: "5px 10px", fontSize: "var(--ui-font-sm)" }}
-                                  onClick={() => {
-                                    setModelPopoverOpen(false);
-                                    openSettings("harnesses");
-                                  }}
-                                >
-                                  配置 {browsingHarnessMeta.shortLabel}
-                                </button>
-                              </div>
-                            ) : browsingExternalModels.length === 0 && browsingSharedConnections.length === 0 ? (
-                              <div className="model-popover-empty">
-                                <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-muted)" }}>
-                                  未匹配到相关模型，请尝试其他关键词。
-                                </div>
-                              </div>
-                            ) : (
-                              <div className="model-popover-list">
-                                {browsingSharedConnections.length > 0 && (
-                                  <section
-                                    className="model-source-section"
-                                    data-model-source="creaone"
-                                    aria-label="CreaOne 模型"
-                                  >
-                                    <div className="model-source-head">
-                                      <span className="model-source-title">CreaOne 模型</span>
-                                      <span className="model-source-hint">密钥留在本机</span>
-                                    </div>
-                                    {browsingOpenCodeSharedVersionBlocked && (
-                                      <div className="model-popover-empty" style={{ padding: "4px 8px" }}>
-                                        <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--amber)" }}>
-                                          {browsingOpenCodeSharedVersionError}
-                                        </div>
-                                      </div>
-                                    )}
-                                    {browsingSharedConnections.map(({ connection, models: connectionModels }) => (
-                                      <div className="model-group" key={connection.id}>
-                                        <div className="model-group-label">
-                                          {connection.automatic
-                                            ? `${connection.providerName} · ${connection.upstreamProtocol && connection.upstreamProtocol !== connection.protocol ? "自动转换" : "直连"}`
-                                            : `${connection.name} · ${connection.providerName}`}
-                                        </div>
-                                        {connectionModels.map(modelId => {
-                                          const active = activeHarness === browsingHarnessId &&
-                                            selectedHarnessModelSource === "creaone" &&
-                                            selectedHarnessProviderId === connection.id &&
-                                            selectedHarnessModelId === modelId;
-                                          return (
-                                            <button
-                                              key={connection.id + ":" + modelId}
-                                              type="button"
-                                              disabled={browsingOpenCodeSharedVersionBlocked || (browsingHarnessId !== activeHarness && (isStreaming || switchingHarness))}
-                                              className={`composer-model-opt ${active ? "active" : ""}`}
-                                              onClick={() => {
-                                                if (browsingOpenCodeSharedVersionBlocked) return;
-                                                const targetId = browsingHarnessId;
-                                                selectEngineAndModel({
-                                                  targetHarnessId: targetId,
-                                                  modelId,
-                                                  options: { providerId: connection.id, modelSource: "creaone" },
-                                                  applyLocalModel: () => setSelectedHarnessModelId(targetId, modelId, connection.id, "creaone")
-                                                });
-                                              }}
-                                            >
-                                              <div className="model-opt-left">
-                                                <div className="model-opt-title">
-                                                  <span className="routing-badge">CreaOne</span>
-                                                  <span className="model-opt-name">{modelId}</span>
-                                                </div>
-                                                <div className="model-opt-sub">
-                                                  {connection.automatic ? "由模型服务提供" : connection.name}
-                                                </div>
-                                              </div>
-                                              <div className="model-opt-right">{active && <span className="model-check">✓</span>}</div>
-                                            </button>
-                                          );
-                                        })}
-                                      </div>
-                                    ))}
-                                  </section>
-                                )}
-                                {browsingExternalModels.length > 0 && (
-                                  <section
-                                    className="model-source-section"
-                                    data-model-source="native"
-                                    aria-label={`${browsingHarnessMeta.name} 原生模型`}
-                                  >
-                                    <div className="model-source-head">
-                                      <span className="model-source-title">{browsingHarnessMeta.name} 原生模型</span>
-                                      <span className="model-source-hint">由 Agent 配置提供</span>
-                                    </div>
-                                    <div className="model-group">
-                                      {browsingExternalModels.map((opt) => {
-                                        const active = activeHarness === browsingHarnessId &&
-                                          selectedHarnessModelSource === "native" &&
-                                          selectedHarnessModelId === opt.id;
-                                        return (
-                                          <button
-                                            key={opt.id}
-                                            type="button"
-                                            disabled={browsingHarnessId !== activeHarness && (isStreaming || switchingHarness)}
-                                            className={`composer-model-opt ${active ? "active" : ""}`}
-                                            onClick={() => {
-                                              const targetId = browsingHarnessId;
-                                              selectEngineAndModel({
-                                                targetHarnessId: targetId,
-                                                modelId: opt.id,
-                                                options: { modelSource: "native" },
-                                                applyLocalModel: () => setSelectedHarnessModelId(targetId, opt.id, "", "native")
-                                              });
-                                            }}
-                                          >
-                                            <div className="model-opt-left">
-                                              <div className="model-opt-title">
-                                                {opt.isDefault && <span className="routing-badge">默认</span>}
-                                                <span className="model-opt-name">{opt.label || opt.id}</span>
-                                              </div>
-                                              {opt.label && opt.label !== opt.id && (
-                                                <div className="model-opt-sub">{opt.id}</div>
-                                              )}
-                                            </div>
-                                            <div className="model-opt-right">
-                                              {typeof opt.contextWindow === "number" && opt.contextWindow > 0 && (
-                                                <span className="model-ctx-tag">
-                                                  {formatContextWindowTag(opt.contextWindow)}
-                                                </span>
-                                              )}
-                                              {active && <span className="model-check">✓</span>}
-                                            </div>
-                                          </button>
-                                        );
-                                      })}
-                                    </div>
-                                  </section>
-                                )}
-                              </div>
-                            )}
-                          </>
-                        ) : modelOptions.length === 0 ? (
-                          <div className="model-popover-empty">
-                            <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-secondary)" }}>
-                              {showMagpie ? "尚未配置可用模型或 Magpie 本地路由。" : "尚未配置可用模型。"}
-                            </div>
-                            <button
-                              type="button"
-                              className="btn btn-accent"
-                              style={{ padding: "5px 10px", fontSize: "var(--ui-font-sm)" }}
-                              onClick={() => {
-                                setModelPopoverOpen(false);
-                                openSettings("models");
-                              }}
-                            >
-                              前往设置 → 模型服务
-                            </button>
-                          </div>
-                        ) : groupedModelOptions.length === 0 ? (
-                          <div className="model-popover-empty">
-                            <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-muted)" }}>
-                              未匹配到相关模型，请尝试其他关键词。
-                            </div>
-                          </div>
-                        ) : (
-                          <div className="model-popover-list">
-                            {groupedModelOptions.map((grp) => (
-                              <div key={grp.providerId} className="model-group">
-                                <div className="model-group-label">{grp.providerName}</div>
-                                {grp.items.map((opt) => {
-                                  const active = activeHarness === "creaone-native" && selectedModelMeta?.key === opt.key;
-                                  const sourceBadge = formatContextWindowBadge(
-                                    opt.contextResolution.source
-                                  );
-                                  return (
-                                    <button
-                                      key={opt.key}
-                                      type="button"
-                                      disabled={activeHarness !== "creaone-native" && (isStreaming || switchingHarness)}
-                                      className={`composer-model-opt ${active ? "active" : ""}`}
-                                      title={formatContextWindowTooltip(opt.contextResolution, {
-                                        offlineEstimated: opt.offlineEstimated
-                                      })}
-                                      onClick={() => {
-                                        selectEngineAndModel({
-                                          targetHarnessId: "creaone-native",
-                                          modelId: opt.modelId,
-                                          options: { providerId: opt.providerId, nativeModelKey: opt.key },
-                                          applyLocalModel: () => setSelectedModelKey(opt.key)
-                                        });
-                                      }}
-                                    >
-                                      <div className="model-opt-left">
-                                        <div className="model-opt-title">
-                                          {opt.isRoutingGroup && (
-                                            <span className="routing-badge">路由组</span>
-                                          )}
-                                          <span className="model-opt-name">{opt.displayName}</span>
-                                        </div>
-                                        {opt.displayName !== opt.modelId && (
-                                          <div className="model-opt-sub">{opt.modelId}</div>
-                                        )}
-                                      </div>
-                                      <div className="model-opt-right">
-                                        {opt.contextResolution.conflict && (
-                                          <span
-                                            className="model-conflict-badge"
-                                            title={`发现值 ${formatContextWindowTag(opt.contextResolution.conflict.tokens)} 与规格不一致`}
-                                          >
-                                            ⚠
-                                          </span>
-                                        )}
-                                        {sourceBadge && (
-                                          <span className={`model-source-badge ${sourceBadge.tone}`}>
-                                            {sourceBadge.text}
-                                          </span>
-                                        )}
-                                        <span className="model-ctx-tag">{opt.contextWindowTag}</span>
-                                        {active && <span className="model-check">✓</span>}
-                                      </div>
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="model-popover-foot dual-em-foot">
-                      <span className={`dual-em-foot-note ${browsingHarnessId !== activeHarness ? "handoff" : ""}`}>
-                        {browsingHarnessId !== activeHarness
-                          ? (() => {
-                              const mode = sessionHandoffMap.get(browsingHarnessId) ?? "none";
-                              const h = resolveHandoffModeLabel(mode);
-                              return `⇄ 切换将${h.label}`;
-                            })()
-                          : "仅对当前会话生效"}
-                      </span>
-                      <button
-                        type="button"
-                        className="model-manage-link"
-                        onClick={() => {
-                          setModelPopoverOpen(false);
-                          openSettings(browsingHarnessId === "creaone-native" ? "models" : "harnesses");
-                        }}
-                      >
-                        ⚙ 管理引擎与模型 ›
-                      </button>
-                    </div>
-                  </div>
-                )}
+                <ComposerModelPopover
+                  open={modelPopoverOpen}
+                  anchorRef={modelPopoverWrapRef}
+                  activeHarness={activeHarness}
+                  browsingHarnessId={browsingHarnessId}
+                  setBrowsingHarnessId={setBrowsingHarnessId}
+                  harnessChoiceGroups={harnessChoiceGroups}
+                  harnesses={harnesses}
+                  browsingHarnessInfo={browsingHarnessInfo}
+                  browsingHarnessMeta={browsingHarnessMeta}
+                  modelSearchQuery={modelSearchQuery}
+                  setModelSearchQuery={setModelSearchQuery}
+                  modelOptions={modelOptions}
+                  selectedModelMeta={selectedModelMeta}
+                  selectedHarnessModelSource={selectedHarnessModelSource}
+                  selectedHarnessProviderId={selectedHarnessProviderId ?? undefined}
+                  selectedHarnessModelId={selectedHarnessModelId}
+                  browsingExternalModels={browsingExternalModels}
+                  browsingSharedConnections={browsingSharedConnections}
+                  browsingOpenCodeSharedVersionBlocked={browsingOpenCodeSharedVersionBlocked}
+                  browsingOpenCodeSharedVersionError={browsingOpenCodeSharedVersionError}
+                  supportedReasoningLevels={supportedReasoningLevels}
+                  reasoningLevel={reasoningLevel}
+                  setReasoningLevel={setReasoningLevel}
+                  isStreaming={isStreaming}
+                  switchingHarness={switchingHarness}
+                  showMagpie={showMagpie}
+                  sessionHandoffMap={sessionHandoffMap}
+                  selectEngineAndModel={selectEngineAndModel}
+                  setSelectedModelKey={setSelectedModelKey}
+                  setSelectedHarnessModelId={setSelectedHarnessModelId}
+                  openSettings={openSettings}
+                  onClose={() => setModelPopoverOpen(false)}
+                  onReturnFocus={() => textareaRef.current?.focus()}
+                />
               </div>
               )}
 

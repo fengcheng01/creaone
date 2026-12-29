@@ -4,7 +4,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -117,6 +117,9 @@ export const useCallback = (...args) => runtime().useCallback(...args);
 export const useMemo = (...args) => runtime().useMemo(...args);
 export const useEffect = (...args) => runtime().useEffect(...args);
 export const useLayoutEffect = useEffect;
+export const useId = () => "test-uid";
+export const memo = (fn) => fn;
+export default { useState, useRef, useCallback, useMemo, useEffect, useLayoutEffect, useId, memo };
 `;
 
 const JSX_MODULE = `
@@ -941,10 +944,10 @@ test("P1-03 竞态与导航：AssistantTopicInlineCards A 慢 B 快丢弃迟到�
   const sideRuntime = createHookRuntime();
   globalThis.__projectControlHooks = sideRuntime;
   sideRuntime.mount(sideMod.AssistantSidebarSection, {});
-  const memBtn = findElement(sideRuntime.tree, node => node.type === "button" && textContent(node).includes("记忆"));
-  memBtn.props.onClick();
+  const botBtn = findElement(sideRuntime.tree, node => node.type === "button" && node.props?.className === "pa-sidebar-identity");
+  botBtn.props.onClick();
   sideRuntime.unmount();
-  assert.deepEqual(openedSpaces, ["memory"], "侧栏应通过工作台导航状态直接打开目标标签");
+  assert.deepEqual(openedSpaces, ["topics"], "侧栏唯一入口应通过工作台导航状态打开助手主页");
 });
 
 test("P1-08 & P1-09 PersonalAssistantPage：清空项目禁用确认禁回退、成本 step=0.01 与记忆搜索不重建 SSE", async t => {
@@ -1145,13 +1148,13 @@ test("真实 AssistantTopicInlineCards（A08）：对话内未选项目拦确认
   await waitFor(() => watchPatches.length === 1 && watchPatches[0].patch.enabled === false, "暂停提醒/守望");
 });
 
-test("真实 AssistantSidebarSection（A10）：唯一助手身份卡、新建话题、助手空间 tab 跳转且无多 Bot/圆桌", async t => {
+test("真实 AssistantSidebarSection（A10）：单行 Bot 入口，话题及四个功能 tab 保留在主页", async t => {
   const runtime = createHookRuntime();
   globalThis.__projectControlHooks = runtime;
   const views = [];
-  const selectedSessions = [];
-  const createdTopics = [];
   const switchedTabs = [];
+  let profileCalls = 0;
+  let hiddenDataCalls = 0;
   const onTabEvent = (e) => switchedTabs.push(e.detail?.tab);
   installWindow(t);
   window.addEventListener("creaone:assistant-tab", onTabEvent);
@@ -1162,46 +1165,30 @@ test("真实 AssistantSidebarSection（A10）：唯一助手身份卡、新建�
     delete globalThis.__projectControlApi;
     delete globalThis.__projectControlWorkbench;
   });
-
-  let topics = [
-    { sessionId: "home-1", topicKind: "home", title: "主对话", workspaceId: null, overrideEngine: null, queuedEngine: null },
-    { sessionId: "extra-1", topicKind: "extra", title: "发布跟进", workspaceId: null, overrideEngine: null, queuedEngine: { harnessId: "claude-code" } },
-  ];
   globalThis.__projectControlWorkbench = {
-    activeSession: { id: "home-1" },
-    runtimeStatus: "online",
-    selectSession: async (id) => { selectedSessions.push(id); },
+    mainView: "chat",
     setMainView: (view) => { views.push(view); },
-    pushToast() {},
   };
   globalThis.__projectControlApi = {
-    async assistantProfile() { return { id: "default", name: "小一" }; },
-    async assistantTopics() { return topics; },
-    async assistantDrafts() { return [{ id: "d1", status: "pending" }]; },
-    async createAssistantTopic(input) {
-      createdTopics.push(input);
-      const next = { sessionId: "extra-2", topicKind: "extra", title: input.title, workspaceId: null, overrideEngine: null, queuedEngine: null };
-      topics = [...topics, next];
-      return next;
-    },
+    async assistantProfile() { profileCalls++; return { id: "default", name: "研发助手" }; },
+    async assistantTopics() { hiddenDataCalls++; return []; },
+    async assistantDrafts() { hiddenDataCalls++; return []; },
     subscribeSessionStream() { return () => {}; },
   };
-
   const mod = await bundleComponent(t, "AssistantSidebarSection");
   runtime.mount(mod.AssistantSidebarSection, {});
-  await waitFor(() => textContent(runtime.tree).includes("小一") && textContent(runtime.tree).includes("发布跟进"), "渲染助手身份与话题");
-  assert.ok(!textContent(runtime.tree).includes("圆桌"), "不得恢复圆桌入口");
-  assert.ok(!textContent(runtime.tree).includes("新建 Bot"), "不得恢复多 Bot 入口");
-  assert.ok(textContent(runtime.tree).includes("活动 (1)"), "应显示待确认角标");
-
-  const newTopicBtn = findElement(runtime.tree, node => node.type === "button" && node.props?.["aria-label"] === "新建助手话题");
-  newTopicBtn.props.onClick();
-  await waitFor(() => createdTopics.length === 1 && selectedSessions.includes("extra-2"), "新建并打开话题");
-
-  const memBtn = findElement(runtime.tree, node => node.type === "button" && textContent(node).includes("记忆"));
-  memBtn.props.onClick();
+  await waitFor(() => textContent(runtime.tree).includes("研发助手"), "渲染用户自定义助手名称");
+  assert.equal(textContent(runtime.tree), "研发助手", "左侧仅显示名称，不重复显示功能入口、话题与副标题");
+  assert.ok(profileCalls > 0);
+  assert.equal(hiddenDataCalls, 0, "侧栏不再额外读取话题和待确认草案");
+  const botBtn = findElement(runtime.tree, node => node.type === "button" && node.props?.className === "pa-sidebar-identity");
+  assert.equal(botBtn.props["aria-current"], undefined);
+  botBtn.props.onClick();
   assert.equal(views.at(-1), "assistant");
-  assert.equal(switchedTabs.at(-1), "memory");
+  assert.equal(switchedTabs.at(-1), "topics");
+  globalThis.__projectControlWorkbench.mainView = "assistant";
+  runtime.mount(mod.AssistantSidebarSection, {});
+  assert.equal(findElement(runtime.tree, node => node.type === "button" && node.props?.className === "pa-sidebar-identity").props["aria-current"], "page");
 });
 
 test("R09：守望时区格式化（上海/夏令时切换）与四态徽标（运行中/全局已暂停/已暂停/已结束）", async t => {
@@ -1721,4 +1708,100 @@ test("G02：AssistantChatOverlay 优先打开活跃运行的新会话而非旧 l
   const openBtn = findElement(runtime.tree, node => node.type === "button" && textContent(node).includes("打开执行会话"));
   openBtn.props.onClick();
   assert.deepEqual(openedSessions, ["new-session-2"], "必须优先打开当前活跃运行的新会话");
+});
+
+test("个人 Bot 轻量化回归：默认回退名统一为「我的 Bot」、加载失败可重试、无缺失样式类与未定义令牌", async t => {
+  const runtime = createHookRuntime();
+  globalThis.__projectControlHooks = runtime;
+  let shouldFail = true;
+  let attempts = 0;
+  globalThis.__projectControlWorkbench = {
+    workspaces: [{ id: "ws-a", name: "Alpha", kind: "coding" }],
+    harnesses: [{ id: "creaone-native", name: "CreaOne 内置", models: [] }],
+    models: [],
+    agentModelConnections: [],
+    activeSession: null,
+    runtimeStatus: "online",
+    selectSession: async () => {},
+    setMainView() {},
+    toggleRightPanel() {},
+    rightCollapsed: false,
+    pushToast() {},
+  };
+  globalThis.__projectControlApi = {
+    async assistantProfile() {
+      attempts += 1;
+      if (shouldFail) throw new Error("网络断开");
+      return {
+        id: "default", name: "我的 Bot", avatar: "", stylePrompt: "简洁协作",
+        defaultHarnessId: "creaone-native", defaultProviderId: "", defaultModelId: "", defaultModelSource: "default",
+        defaultReasoning: "auto", permissionCap: "standard", authorizedWorkspaceIds: [], timezone: "Asia/Shanghai",
+        dailyTokenBudget: null, dailyCallBudget: null, dailyDurationMsBudget: null, dailyCostBudgetUsd: null,
+        budgetExceededAction: "pause_proactive", proactiveDailyCap: 24, memoryUpkeepDailyCap: 2,
+        ambientMemoryEnabled: true, proactiveEnabled: false, memoryUpkeepEnabled: false,
+        lastMemoryUpkeepAt: null, nextMemoryUpkeepAt: null, revision: 1,
+        createdAt: "2026-12-28T00:00:00.000Z", updatedAt: "2026-12-28T00:00:00.000Z",
+      };
+    },
+    async assistantUsage() {
+      if (shouldFail) throw new Error("网络断开");
+      return {
+        day: "2026-12-28", timezone: "Asia/Shanghai", inputTokens: 0, outputTokens: 0, totalTokens: 0,
+        calls: 0, durationMs: 0, costUsd: 0, knownCostUsd: 0, costIncomplete: false,
+        proactiveRuns: 0, memoryUpkeepRuns: 0, exceeded: false, proactiveCapExceeded: false, memoryUpkeepCapExceeded: false, reasons: [],
+      };
+    },
+    async assistantTopics() { return []; },
+    async assistantMemories() { return []; },
+    async assistantWatches() { return []; },
+    async assistantDrafts() { return []; },
+    subscribeSessionStream() { return () => {}; },
+  };
+  t.after(() => {
+    runtime.unmount();
+    delete globalThis.__projectControlHooks;
+    delete globalThis.__projectControlApi;
+    delete globalThis.__projectControlWorkbench;
+  });
+  installWindow(t);
+
+  // 1. 首屏加载失败展示错误与重试按钮，点击重试后恢复。
+  const pageMod = await bundleComponent(t, "PersonalAssistantPage");
+  runtime.mount(pageMod.PersonalAssistantPage, {});
+  await waitFor(() => textContent(runtime.tree).includes("读取个人助手失败"), "展示加载失败提示");
+  assert.ok(textContent(runtime.tree).includes("我的 Bot"), "加载失败态回退名仍应为我的 Bot");
+  const retryBtn = findElement(runtime.tree, node => node.type === "button" && textContent(node).includes("重试"));
+  assert.ok(retryBtn, "加载失败必须提供重试按钮");
+  shouldFail = false;
+  retryBtn.props.onClick();
+  await waitFor(() => attempts >= 2 && textContent(runtime.tree).includes("简洁协作"), "点击重试后恢复正常加载");
+
+  // 2. 侧栏与对话顶栏未就绪时统一回退为「我的 Bot」。
+  shouldFail = true;
+  const sideMod = await bundleComponent(t, "AssistantSidebarSection");
+  const sideRt = createHookRuntime();
+  globalThis.__projectControlHooks = sideRt;
+  sideRt.mount(sideMod.AssistantSidebarSection, {});
+  assert.ok(textContent(sideRt.tree).includes("我的 Bot"));
+  assert.ok(!textContent(sideRt.tree).includes("小一"));
+  sideRt.unmount();
+
+  const chatMod = await bundleComponent(t, "AssistantChatOverlay");
+  const chatRt = createHookRuntime();
+  globalThis.__projectControlHooks = chatRt;
+  chatRt.mount(chatMod.AssistantChatHeader, { sessionId: "topic-home", topicKind: "home", sessionTitle: "日常" });
+  assert.ok(textContent(chatRt.tree).includes("我的 Bot"));
+  assert.ok(!textContent(chatRt.tree).includes("小一"));
+  chatRt.unmount();
+
+  // 3. 源码红线检查：main.tsx 全局导入 project-control.css，PersonalAssistantPage 无缺失类/未定义变量/硬编码数字字号。
+  const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
+  const mainSrc = read("../src/main.tsx");
+  assert.match(mainSrc, /import\s+"\.\/*styles\/project-control\.css"/u, "main.tsx 必须全局加载 project-control.css");
+  const pageSrc = read("../src/components/PersonalAssistantPage.tsx");
+  for (const banned of ["bots-mode-switch", "pc-dialog", "pc-form-grid", "btn-primary", "btn-secondary", "var(--danger", "var(--border,"]) {
+    assert.ok(!pageSrc.includes(banned), `PersonalAssistantPage 不得再使用缺失类或未定义变量：${banned}`);
+  }
+  assert.doesNotMatch(pageSrc, /\bfontSize\s*:\s*["']?\d/u, "PersonalAssistantPage 不得硬编码数字 fontSize");
+  assert.ok(!pageSrc.includes("小一"), "PersonalAssistantPage 不得再硬编码旧默认名小一");
 });
