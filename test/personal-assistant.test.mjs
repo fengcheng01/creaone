@@ -5390,22 +5390,25 @@ test('I03 & I04 & I05：出队预检停止释放会话且不阻塞普通消息�
   const tI04 = await pc.createTask({ workspaceId: ws.id, title: 'I04 回执与读取双故障', description: 'queue-dedupe' });
   const origWriterRun = writer.run.bind(writer);
   const origOutbox = pc.repository.outbox.bind(pc.repository);
-  let failFinishOnce = true;
-  let failReadOnce = true;
+  let failFinishRemaining = 3;
+  let failReadAfterFinish = false;
+  let failReadTriggered = false;
   let i04RunId = '';
   let i04OutboxId = '';
   forceBusy = true;
   router.isActive = id => (id === sharedI04.id && forceBusy ? true : origIsActive(id));
   writer.run = async (op) => {
-    if (failFinishOnce && op?.type === 'finishOutbox' && op?.receipt?.mode === 'queued' && op?.run?.sessionId === sharedI04.id) {
-      failFinishOnce = false;
+    if (failFinishRemaining > 0 && op?.type === 'finishOutbox' && op?.receipt?.mode === 'queued' && op?.run?.sessionId === sharedI04.id) {
+      if (failFinishRemaining === 3) failReadAfterFinish = true;
+      failFinishRemaining -= 1;
       throw new Error('模拟入队后回执提交前失败');
     }
     return origWriterRun(op);
   };
   pc.repository.outbox = (id) => {
-    if (failReadOnce && id === i04OutboxId) {
-      failReadOnce = false;
+    if (failReadAfterFinish && id === i04OutboxId) {
+      failReadAfterFinish = false;
+      failReadTriggered = true;
       throw new Error('模拟紧接着读取 outbox 失败');
     }
     return origOutbox(id);
@@ -5430,10 +5433,15 @@ test('I03 & I04 & I05：出队预检停止释放会话且不阻塞普通消息�
   i04RunId = pc.repository.taskDetail(tI04Rec.id).runs[0].id;
   i04OutboxId = pc.repository.pendingOutboxByRun(i04RunId).id;
   await pc.deliverPending();
-  await new Promise(resolve => setTimeout(resolve, 60));
-  await pc.deliverPending();
+  const i04Deadline = Date.now() + 3000;
+  while (Date.now() < i04Deadline && store.get('SELECT state FROM execution_outbox WHERE id=?', i04OutboxId).state !== 'dispatched') {
+    await new Promise(resolve => setTimeout(resolve, 25));
+    await pc.deliverPending();
+  }
   writer.run = origWriterRun;
   pc.repository.outbox = origOutbox;
+  assert.equal(failFinishRemaining, 0, '必须真实命中入队回执失败并进入退避恢复');
+  assert.equal(failReadTriggered, true, '必须真实命中入队回执失败后紧接着读取 outbox 失败');
   const qItems = queues.get(sharedI04.id).items.filter(it => it.kind === 'message' && it.executionRunId === i04RunId);
   assert.equal(qItems.length, 1, '退避恢复后同一运行在队列中只能有一条消息');
   assert.equal(store.get('SELECT state FROM execution_outbox WHERE id=?', i04OutboxId).state, 'dispatched');
