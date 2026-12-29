@@ -69,6 +69,7 @@ export type QueuePauseKind =
   | 'missed'
   | 'restart'
   | 'head_failure'
+  | 'config_changed'
   | 'wait_confirm'
   | 'external';
 

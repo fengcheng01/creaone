@@ -368,10 +368,11 @@ export class GitWorktrees {
     if (cwd) {
       await git(cwd, [...gitDir, 'worktree', 'remove', '--force', '--force', '--', path], { allowFailure: true });
     }
-    const prune = common && existsSync(path);
+    const shouldPrune = Boolean(common && existsSync(path));
     await rm(this.pathInPool(path), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    void shouldPrune;
     if (cwd) {
-      if (prune) await git(cwd, [...gitDir, 'worktree', 'prune', '--expire', 'now'], { allowFailure: true });
+      await git(cwd, [...gitDir, 'worktree', 'prune', '--expire', 'now'], { allowFailure: true });
       await git(cwd, [...gitDir, 'update-ref', '-d', this.readyRef(path)], { allowFailure: true });
       await git(cwd, [...gitDir, 'update-ref', '-d', this.candidateRef(path)], { allowFailure: true });
       await git(cwd, [...gitDir, 'branch', '-D', '--', branch], { allowFailure: true });

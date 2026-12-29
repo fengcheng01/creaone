@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
 import { canonicalDirectory } from '../platform/paths.ts';
 import type { Input, Publish, Session, StreamEvents } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
@@ -238,8 +239,11 @@ export class ProjectControlService {
       cleanupWorktrees: Array<{ runId: string; workspaceId: string; worktreePath: string; worktreeBranch?: string | null }>;
     }>({ type: 'reconcileAfterRestart' });
     for (const item of recovered?.cleanupWorktrees ?? []) {
-      await this.cleanupWorktree(item.workspaceId, item.worktreePath, item.worktreeBranch);
-      await this.write({ type: 'clearWorktree', runId: item.runId }).catch(() => {});
+      const cleaned = await this.cleanupWorktree(item.workspaceId, item.worktreePath, item.worktreeBranch);
+      // L08：仅在目录与 Git worktree 登记均正面核验清理成功后才清空数据库路径。
+      if (cleaned.ok) {
+        await this.write({ type: 'clearWorktree', runId: item.runId }).catch(() => {});
+      }
     }
     await this.deliverPending();
     this.timer = setInterval(() => {
@@ -774,21 +778,85 @@ export class ProjectControlService {
     }
   }
 
-  private async cleanupWorktree(workspaceId: string, worktreePath: string | null | undefined, worktreeBranch?: string | null) {
-    if (!worktreePath) return;
+  /** 将路径归一化以便跨软链接（如 macOS /var ↔ /private/var）及 Windows 大小写准确比对。 */
+  private normalizeComparablePath(targetPath: string): string {
+    const abs = resolve(targetPath);
+    let normalized = abs;
     try {
-      const rootPath = this.store.workspace(workspaceId).rootPath;
-      const repo = rootPath ? detectGitRepo(rootPath) : null;
-      await this.worktrees.removeWorktree(repo, worktreePath, worktreeBranch || 'creaone/wt/0').catch(() => {});
+      normalized = realpathSync(abs);
     } catch {
-      // 工作树已删除或仓库不可用时忽略清理异常。
+      let current = dirname(abs);
+      let suffix = relative(current, abs);
+      while (current && current !== dirname(current)) {
+        try {
+          normalized = join(realpathSync(current), suffix);
+          break;
+        } catch {
+          current = dirname(current);
+          suffix = relative(current, abs);
+        }
+      }
+    }
+    return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+  }
+
+  /** 正面核验指定路径是否仍登记在 Git worktree 列表中。 */
+  private async isWorktreeRegistered(repo: string, worktreePath: string): Promise<boolean> {
+    const target = this.normalizeComparablePath(worktreePath);
+    const out = (await git(repo, ['worktree', 'list', '--porcelain'], { allowFailure: true })).toString('utf8');
+    for (const line of out.split(/\r?\n/u)) {
+      if (!line.startsWith('worktree ')) continue;
+      const entryPath = line.slice('worktree '.length).trim();
+      if (entryPath && this.normalizeComparablePath(entryPath) === target) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** L08：确认目录与 Git 登记均已清除才返回 ok=true；失败时记录原因并返回 ok=false，禁止吞错后清空路径。 */
+  private async cleanupWorktree(
+    workspaceId: string,
+    worktreePath: string | null | undefined,
+    worktreeBranch?: string | null,
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (!worktreePath) return { ok: true };
+    try {
+      let rootPath: string | null = null;
+      try {
+        rootPath = this.store.workspace(workspaceId).rootPath ?? null;
+      } catch {
+        rootPath = null;
+      }
+      const repo = rootPath ? detectGitRepo(rootPath) : null;
+      await this.worktrees.removeWorktree(repo, worktreePath, worktreeBranch || 'creaone/wt/0');
+      if (existsSync(worktreePath)) {
+        const error = '临时工作树目录仍然存在';
+        console.error('[ProjectControl] 清理临时工作树失败', { workspaceId, worktreePath, error });
+        return { ok: false, error };
+      }
+      if (repo && await this.isWorktreeRegistered(repo, worktreePath)) {
+        await git(repo, ['worktree', 'prune', '--expire', 'now'], { allowFailure: true });
+        if (await this.isWorktreeRegistered(repo, worktreePath)) {
+          const error = 'Git 工作树登记仍未清理';
+          console.error('[ProjectControl] 清理临时工作树失败', { workspaceId, worktreePath, error });
+          return { ok: false, error };
+        }
+      }
+      return { ok: true };
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      console.error('[ProjectControl] 清理临时工作树失败', { workspaceId, worktreePath, error });
+      return { ok: false, error };
     }
   }
 
   private async releaseEphemeralWorktree(run: ExecutionRun) {
     if (!run.worktreeEphemeral || !run.worktreePath) return;
-    await this.cleanupWorktree(run.workspaceId, run.worktreePath, run.worktreeBranch);
-    await this.write({ type: 'clearWorktree', runId: run.id }).catch(() => {});
+    const cleaned = await this.cleanupWorktree(run.workspaceId, run.worktreePath, run.worktreeBranch);
+    if (cleaned.ok) {
+      await this.write({ type: 'clearWorktree', runId: run.id }).catch(() => {});
+    }
   }
 
   async verifyTask(taskId: string, input: {
@@ -1187,7 +1255,8 @@ export class ProjectControlService {
     } catch {
       return false;
     }
-    await this.cleanupWorktree(workspaceId, meta.worktreePath, meta.worktreeBranch);
+    const cleaned = await this.cleanupWorktree(workspaceId, meta.worktreePath, meta.worktreeBranch);
+    if (!cleaned.ok) return false;
     await this.write({ type: 'clearWorktree', runId }).catch(() => {});
     return true;
   }

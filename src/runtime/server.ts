@@ -1178,6 +1178,8 @@ export async function startRuntime({
           error: msg, summary: `检查启动失败：${msg}`,
           evidence: { sessionId: checkSession.id, ...(turnId ? { turnId } : {}), harnessId },
           usageTrackedByRuntime: true,
+          // L05：仅在未取得 turnId（agent.start 同步阶段失败、尚未发起任何模型请求）时明确标记未执行。
+          ...(!turnId ? { noModelExecution: true } : {}),
         };
       } finally {
         if (turnId) {

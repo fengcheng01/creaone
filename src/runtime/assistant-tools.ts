@@ -1,7 +1,11 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { ApiError } from '../shared/errors.ts';
-import { computeProjectTaskAutoDigest } from '../storage/personal-assistant-repository.ts';
+import {
+  computeProjectTaskAutoDigest,
+  enumerateProjectTaskEquivalentDigests,
+  normalizeOptionalText,
+} from '../storage/personal-assistant-repository.ts';
 
 function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
@@ -301,7 +305,14 @@ export class AssistantToolController {
     const input = projectTaskToolSchema.parse(raw);
     const { svc, topic } = this.assertAssistantTopic(context);
     const profile = svc.getProfile();
-    const explicitWorkspaceId = input.workspaceId ?? topic.workspaceId ?? null;
+    const normalizedWorkspaceId = normalizeOptionalText(input.workspaceId);
+    const explicitWorkspaceId = normalizedWorkspaceId ?? topic.workspaceId ?? null;
+    const normalizedHarnessId = normalizeOptionalText(input.harnessId);
+    const normalizedProviderId = normalizeOptionalText(input.providerId);
+    const normalizedModelId = normalizeOptionalText(input.modelId);
+    const normalizedModelSource = normalizeOptionalText(input.modelSource) as 'default' | 'native' | 'creaone' | null;
+    const normalizedReasoning = normalizeOptionalText(input.reasoning) as 'auto' | 'low' | 'medium' | 'high' | null;
+    const normalizedIdempotencyKey = normalizeOptionalText(input.idempotencyKey);
     const isDirect = Boolean(
       explicitWorkspaceId
       && svc.repository.isWorkspaceAuthorized(explicitWorkspaceId, profile)
@@ -309,34 +320,43 @@ export class AssistantToolController {
     );
     // T03：分离面向用户的界面提示与任务执行正文；未填描述或纯空格时使用任务标题。
     const effectiveTaskPrompt = input.description.trim() ? input.description.trim() : input.title.trim();
-    const requestBaseFields = {
+    const requestCore = {
+      topicId: context.sessionId,
+      title: input.title,
+      effectiveDescription: effectiveTaskPrompt,
+      harnessId: normalizedHarnessId,
+      providerId: normalizedProviderId,
+      modelId: normalizedModelId,
+      modelSource: normalizedModelSource,
+      reasoning: normalizedReasoning,
+    };
+    // H02/J01/L01/L02：统一规范空值后再计算主摘要，并通过共享枚举补齐旧空串模型/供应商与旧空正文等价键。
+    const primaryKey = `proj:${context.turnId}:req:${computeProjectTaskAutoDigest({
       topicId: context.sessionId,
       workspaceId: explicitWorkspaceId,
       title: input.title,
-      harnessId: input.harnessId ?? null,
-      providerId: input.providerId ?? null,
-      modelId: input.modelId ?? null,
-      modelSource: input.modelSource ?? null,
-      reasoning: input.reasoning ?? null,
-    };
-    // H02/J01：稳定新默认主键不含 direct/confirm 动态权限段，统一复用仓储摘要函数。
-    const primaryKey = `proj:${context.turnId}:req:${computeProjectTaskAutoDigest({
-      ...requestBaseFields,
+      harnessId: normalizedHarnessId,
+      providerId: normalizedProviderId,
+      modelId: normalizedModelId,
+      modelSource: normalizedModelSource,
+      reasoning: normalizedReasoning,
       description: effectiveTaskPrompt,
     })}`;
     const legacyKeys: Array<{ key: string; descriptionValue: string; directFlag: boolean }> = [];
-    for (const mode of ['confirm', 'direct'] as const) {
-      const directFlag = mode === 'direct';
-      legacyKeys.push({
-        key: `proj:${context.turnId}:${mode}:${computeProjectTaskAutoDigest({ ...requestBaseFields, description: effectiveTaskPrompt })}`,
-        descriptionValue: effectiveTaskPrompt,
-        directFlag,
-      });
-      if (input.description.trim() === '') {
+    const seenLegacyKeys = new Set<string>([primaryKey]);
+    const equivalentDigests = enumerateProjectTaskEquivalentDigests(requestCore, explicitWorkspaceId, {
+      allowEmptyLegacyDescription: effectiveTaskPrompt === input.title.trim(),
+      allowLegacyEmptyProviderModel: true,
+    });
+    for (const entry of equivalentDigests) {
+      for (const mode of ['req', 'confirm', 'direct'] as const) {
+        const key = `proj:${context.turnId}:${mode}:${entry.digest}`;
+        if (seenLegacyKeys.has(key)) continue;
+        seenLegacyKeys.add(key);
         legacyKeys.push({
-          key: `proj:${context.turnId}:${mode}:${computeProjectTaskAutoDigest({ ...requestBaseFields, description: input.description })}`,
-          descriptionValue: input.description,
-          directFlag,
+          key,
+          descriptionValue: entry.descriptionValue,
+          directFlag: mode === 'direct',
         });
       }
     }
@@ -352,15 +372,15 @@ export class AssistantToolController {
       effectiveDescription: effectiveTaskPrompt,
       rawDescription: input.description,
       isDirect,
-      ...(input.idempotencyKey ? { explicitIdempotencyKey: input.idempotencyKey } : {}),
+      ...(normalizedIdempotencyKey ? { explicitIdempotencyKey: normalizedIdempotencyKey } : {}),
       primaryKey,
       legacyKeys,
       summaryForDraft,
-      ...(input.harnessId ? { harnessId: input.harnessId } : {}),
-      ...(input.providerId ? { providerId: input.providerId } : {}),
-      ...(input.modelId ? { modelId: input.modelId } : {}),
-      ...(input.modelSource ? { modelSource: input.modelSource } : {}),
-      ...(input.reasoning ? { reasoning: input.reasoning } : {}),
+      ...(normalizedHarnessId ? { harnessId: normalizedHarnessId } : {}),
+      ...(normalizedProviderId ? { providerId: normalizedProviderId } : {}),
+      ...(normalizedModelId ? { modelId: normalizedModelId } : {}),
+      ...(normalizedModelSource ? { modelSource: normalizedModelSource } : {}),
+      ...(normalizedReasoning ? { reasoning: normalizedReasoning } : {}),
     });
   }
 }

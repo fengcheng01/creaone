@@ -1900,7 +1900,7 @@ export class Store extends DatabaseConnection {
       now(), id);
     this.clearHarnessContextStats(id);
     this.run("UPDATE session_handoff_selections SET status='cancelled' WHERE harness_id=? AND status='pending'", id);
-    this.run(`UPDATE session_queues SET paused=?,revision=revision+1
+    this.run(`UPDATE session_queues SET paused=?,pause_kind='config_changed',pause_item_id=NULL,revision=revision+1
       WHERE item_count>0 AND EXISTS (
         SELECT 1 FROM json_each(items_json) item WHERE
           (json_extract(item.value,'$.kind')='message' AND json_extract(item.value,'$.input.harnessId')=?)

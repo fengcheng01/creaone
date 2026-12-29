@@ -1391,13 +1391,45 @@ export function migrate(db: DatabaseSync): void {
         usage_timezone: 'TEXT',
       });
     }
-    if (occTableMeta && needBackfillUsageState) {
-      // 存量回填：仅对已确认入账或无未入账运行时轮次的历史终态行标为 recorded，其余保守保留 pending 防提前释放预占。
+    if (occTableMeta) {
+      // L04：无条件幂等从 outcome_json.evidence / usage_json 回填缺失的轮次绑定与统计日，兼容 5b93460 旧库及中间已迁移库。
+      db.exec(`
+        UPDATE assistant_watch_occurrences
+        SET runtime_session_id = COALESCE(
+              runtime_session_id,
+              NULLIF(TRIM(CAST(json_extract(outcome_json, '$.evidence.sessionId') AS TEXT)), '')
+            ),
+            runtime_turn_id = COALESCE(
+              runtime_turn_id,
+              NULLIF(TRIM(CAST(json_extract(outcome_json, '$.evidence.turnId') AS TEXT)), '')
+            )
+        WHERE outcome_json IS NOT NULL
+          AND json_valid(outcome_json)
+          AND (runtime_session_id IS NULL OR runtime_turn_id IS NULL)
+          AND (
+            NULLIF(TRIM(CAST(json_extract(outcome_json, '$.evidence.sessionId') AS TEXT)), '') IS NOT NULL
+            OR NULLIF(TRIM(CAST(json_extract(outcome_json, '$.evidence.turnId') AS TEXT)), '') IS NOT NULL
+          )
+      `);
+      db.exec(`
+        UPDATE assistant_watch_occurrences
+        SET usage_day = COALESCE(
+              usage_day,
+              NULLIF(TRIM(CAST(json_extract(usage_json, '$._usageDay') AS TEXT)), '')
+            ),
+            usage_timezone = COALESCE(
+              usage_timezone,
+              NULLIF(TRIM(CAST(json_extract(usage_json, '$._usageTimezone') AS TEXT)), '')
+            )
+        WHERE usage_json IS NOT NULL
+          AND json_valid(usage_json)
+          AND (usage_day IS NULL OR usage_timezone IS NULL)
+      `);
       db.exec(`
         UPDATE assistant_watch_occurrences
         SET usage_state = 'recorded'
-        WHERE (
-          EXISTS (
+        WHERE usage_state = 'pending'
+          AND EXISTS (
             SELECT 1 FROM assistant_usage_turns u
             WHERE u.turn_id = assistant_watch_occurrences.occurrence_key
                OR (
@@ -1409,10 +1441,16 @@ export function migrate(db: DatabaseSync): void {
                  )
                )
           )
-        ) OR (
-          phase IN ('usage_recorded', 'settled', 'abandoned')
+      `);
+    }
+    if (occTableMeta && needBackfillUsageState) {
+      // 存量回填：此时含 evidence.turnId 的行已回填 runtime_turn_id，仅对无运行时轮次的历史终态行标为 recorded，未到账轮次保守保留 pending。
+      db.exec(`
+        UPDATE assistant_watch_occurrences
+        SET usage_state = 'recorded'
+        WHERE usage_state = 'pending'
+          AND phase IN ('usage_recorded', 'settled', 'abandoned')
           AND runtime_turn_id IS NULL
-        )
       `);
     }
     if (occTableMeta) {

@@ -7506,3 +7506,1166 @@ test('aaafa29 P1-2：用量先到但检查结果未落盘即重启，守望不�
     assert.ok(afterWatch.nextDueAt && Date.parse(afterWatch.nextDueAt) > nowMs);
   }
 });
+
+test('L01：默认模型与供应商留空、空白、省略任意顺序及旧库双格式均只创建一个任务，不同非空模型仍独立', async t => {
+  const { AssistantToolController } = await import('../src/runtime/assistant-tools.ts');
+  const { computeProjectTaskAutoDigest } = await import('../src/storage/personal-assistant-repository.ts');
+
+  const home = makeTempDir();
+  let store = new Store(home);
+  const wsA = store.createWorkspace({ name: 'L01RepoA', kind: 'coding', rootPath: makeTempDir() });
+  const wsB = store.createWorkspace({ name: 'L01RepoB', kind: 'coding', rootPath: makeTempDir() });
+  let svc = new PersonalAssistantService({ store });
+  let tools = new AssistantToolController(() => svc);
+  const topic = svc.ensureHomeTopic();
+  svc.updateProfile({ authorizedWorkspaceIds: [wsA.id, wsB.id], permissionCap: 'standard' });
+
+  const reopen = async () => {
+    await svc.close();
+    store.close();
+    store = new Store(home);
+    svc = new PersonalAssistantService({ store });
+    tools = new AssistantToolController(() => svc);
+  };
+  t.after(async () => {
+    await svc?.close();
+    try { store.close(); } catch { /* 已关闭 */ }
+    removeTempDir(home);
+    removeTempDir(wsA.rootPath);
+    removeTempDir(wsB.rootPath);
+  });
+
+  // 新库组合：省略 ↔ 空串 ↔ 空白 及相反顺序（先空串后省略），均严格复用同一任务。
+  const combos = [
+    { turnId: 'l01-model-omit-first', first: {}, second: { modelId: '' }, third: { modelId: '   ' } },
+    { turnId: 'l01-model-empty-first', first: { modelId: '' }, second: {}, third: { modelId: '  ' } },
+    { turnId: 'l01-provider-omit-first', first: {}, second: { providerId: '' }, third: { providerId: '   ' } },
+    { turnId: 'l01-provider-empty-first', first: { providerId: '' }, second: {}, third: { providerId: '  ' } },
+    { turnId: 'l01-both-mixed', first: { providerId: '', modelId: '  ' }, second: {}, third: { providerId: ' ', modelId: '' } },
+  ];
+  for (const c of combos) {
+    const title = `L01 任务-${c.turnId}`;
+    const r1 = tools.requestProjectTask({ sessionId: topic.sessionId, turnId: c.turnId }, { workspaceId: wsA.id, title, ...c.first });
+    assert.equal(r1.status, 'started');
+    assert.equal(r1.duplicate, false);
+
+    const r2 = tools.requestProjectTask({ sessionId: topic.sessionId, turnId: c.turnId }, { workspaceId: wsA.id, title, ...c.second });
+    assert.equal(r2.status, 'started');
+    assert.equal(r2.duplicate, true, `${c.turnId} 第二次调用必须判定重复`);
+    assert.equal(r2.taskId, r1.taskId);
+    assert.equal(r2.runId, r1.runId);
+
+    const r3 = tools.requestProjectTask({ sessionId: topic.sessionId, turnId: c.turnId }, { workspaceId: wsA.id, title, ...c.third });
+    assert.equal(r3.duplicate, true);
+    assert.equal(r3.taskId, r1.taskId);
+
+    await reopen();
+    const r4 = tools.requestProjectTask({ sessionId: topic.sessionId, turnId: c.turnId }, { workspaceId: wsA.id, title });
+    assert.equal(r4.duplicate, true, `${c.turnId} 重启后重放仍必须复用同一任务`);
+    assert.equal(r4.taskId, r1.taskId);
+
+    assert.equal(store.get('SELECT COUNT(*) AS n FROM project_tasks WHERE title=?', title).n, 1);
+    assert.equal(store.get('SELECT COUNT(*) AS n FROM execution_runs WHERE task_id=?', r1.taskId).n, 1);
+    assert.equal(store.get("SELECT COUNT(*) AS n FROM execution_outbox WHERE run_id=? AND delivery_kind='execution'", r1.runId).n, 1);
+  }
+
+  // 反例：不同的非空 modelId 或 providerId 必须独立创建任务。
+  {
+    const turnId = 'l01-distinct-non-empty';
+    const title = 'L01 不同非空模型独立';
+    const a = tools.requestProjectTask({ sessionId: topic.sessionId, turnId }, { workspaceId: wsA.id, title, modelId: 'model-a', providerId: 'prov-a' });
+    const b = tools.requestProjectTask({ sessionId: topic.sessionId, turnId }, { workspaceId: wsA.id, title, modelId: 'model-b', providerId: 'prov-a' });
+    const c = tools.requestProjectTask({ sessionId: topic.sessionId, turnId }, { workspaceId: wsA.id, title, modelId: 'model-a', providerId: 'prov-b' });
+    assert.notEqual(a.taskId, b.taskId);
+    assert.notEqual(a.taskId, c.taskId);
+    assert.notEqual(b.taskId, c.taskId);
+  }
+
+  // 旧库双格式：两版旧请求均传入 modelId: '' / providerId: ''，载荷未保存空串 -> 升级后直接确认旧卡只复用原任务。
+  {
+    const turnId = 'l01-legacy-double-empty';
+    const title = 'L01 旧库双格式空模型';
+    const legacyEmptyDigest = computeProjectTaskAutoDigest({
+      topicId: topic.sessionId, workspaceId: wsA.id, title, description: '',
+      harnessId: null, providerId: '', modelId: '', modelSource: null, reasoning: null,
+    });
+    const newerTitleDigest = computeProjectTaskAutoDigest({
+      topicId: topic.sessionId, workspaceId: wsA.id, title, description: title,
+      harnessId: null, providerId: '', modelId: '', modelSource: null, reasoning: null,
+    });
+    const confirmedDraft = svc.createDraft({
+      topicId: topic.sessionId, workspaceId: wsA.id, draftKind: 'project_task',
+      title, summary: title, payload: { description: title },
+      idempotencyKey: `proj:${turnId}:direct:${newerTitleDigest}`,
+    }).draft;
+    const confirmed = svc.confirmDraft(confirmedDraft.id, { expectedRevision: confirmedDraft.revision, workspaceId: wsA.id });
+    store.run('UPDATE assistant_action_drafts SET payload_json=? WHERE id=?', JSON.stringify({ description: title }), confirmedDraft.id);
+
+    const oldPending = svc.createDraft({
+      topicId: topic.sessionId, workspaceId: wsA.id, draftKind: 'project_task',
+      title, summary: '请选择要执行的目标已授权项目（系统不会默认选第一个项目）',
+      payload: { description: '' },
+      idempotencyKey: `proj:${turnId}:confirm:${legacyEmptyDigest}`,
+    }).draft;
+    store.run('UPDATE assistant_action_drafts SET payload_json=? WHERE id=?', JSON.stringify({ description: '' }), oldPending.id);
+
+    const confirmRes = svc.confirmDraft(oldPending.id, { expectedRevision: oldPending.revision, workspaceId: wsA.id });
+    assert.equal(confirmRes.duplicate, true, '确认含旧空串模型的等价旧卡必须复用已启动任务');
+    assert.equal(confirmRes.taskId, confirmed.taskId);
+    assert.equal(store.get('SELECT COUNT(*) AS n FROM project_tasks WHERE title=?', title).n, 1);
+  }
+});
+
+test('L02：旧版 e6deadd 仅标题记录升级后以 description=title 重放直接复用，不同正文与不同项目仍独立', async t => {
+  const { AssistantToolController } = await import('../src/runtime/assistant-tools.ts');
+  const { computeProjectTaskAutoDigest } = await import('../src/storage/personal-assistant-repository.ts');
+
+  const home = makeTempDir();
+  let store = new Store(home);
+  const wsA = store.createWorkspace({ name: 'L02RepoA', kind: 'coding', rootPath: makeTempDir() });
+  const wsB = store.createWorkspace({ name: 'L02RepoB', kind: 'coding', rootPath: makeTempDir() });
+  let svc = new PersonalAssistantService({ store });
+  let tools = new AssistantToolController(() => svc);
+  const topic = svc.ensureHomeTopic();
+  svc.updateProfile({ authorizedWorkspaceIds: [wsA.id, wsB.id], permissionCap: 'standard' });
+  t.after(async () => {
+    await svc?.close();
+    try { store.close(); } catch { /* 已关闭 */ }
+    removeTempDir(home);
+    removeTempDir(wsA.rootPath);
+    removeTempDir(wsB.rootPath);
+  });
+
+  // 子场景 A：仅有 e6deadd 空正文直接执行已启动记录 -> 重放显式填 description=title 必须直接复用。
+  {
+    const turnId = 'l02-direct-only';
+    const title = 'L02 旧直接执行仅标题';
+    const emptyDigest = computeProjectTaskAutoDigest({
+      topicId: topic.sessionId, workspaceId: wsA.id, title, description: '',
+      harnessId: null, providerId: null, modelId: null, modelSource: null, reasoning: null,
+    });
+    const oldDraft = svc.createDraft({
+      topicId: topic.sessionId, workspaceId: wsA.id, draftKind: 'project_task',
+      title, summary: title, payload: { description: '', directExecute: true },
+      idempotencyKey: `proj:${turnId}:direct:${emptyDigest}`,
+    }).draft;
+    const started = svc.confirmDraft(oldDraft.id, { expectedRevision: oldDraft.revision, workspaceId: wsA.id });
+    store.run('UPDATE assistant_action_drafts SET payload_json=? WHERE id=?', JSON.stringify({ description: '', directExecute: true }), oldDraft.id);
+
+    const replay = tools.requestProjectTask(
+      { sessionId: topic.sessionId, turnId },
+      { workspaceId: wsA.id, title, description: title },
+    );
+    assert.equal(replay.status, 'started');
+    assert.equal(replay.duplicate, true, '重放时显式传入 description=title 必须命中 e6deadd 旧直接执行记录');
+    assert.equal(replay.taskId, started.taskId);
+    assert.equal(store.get('SELECT COUNT(*) AS n FROM project_tasks WHERE title=?', title).n, 1);
+
+    // 反例：不同独立正文必须新建独立任务。
+    const distinctDesc = tools.requestProjectTask(
+      { sessionId: topic.sessionId, turnId },
+      { workspaceId: wsA.id, title, description: '完全不同的正文要求' },
+    );
+    assert.equal(distinctDesc.duplicate, false);
+    assert.notEqual(distinctDesc.taskId, started.taskId);
+
+    // 反例：不同项目绝不合并（保留 K03 约束）。
+    const distinctWs = tools.requestProjectTask(
+      { sessionId: topic.sessionId, turnId },
+      { workspaceId: wsB.id, title, description: title },
+    );
+    assert.equal(distinctWs.duplicate, false);
+    assert.notEqual(distinctWs.taskId, started.taskId);
+  }
+
+  // 子场景 B：仅有 e6deadd 待确认记录 -> 重放显式填 description=title 复用该草案而不另起任务。
+  {
+    const turnId = 'l02-pending-only';
+    const title = 'L02 旧待确认仅标题';
+    const emptyDigest = computeProjectTaskAutoDigest({
+      topicId: topic.sessionId, workspaceId: wsA.id, title, description: '',
+      harnessId: null, providerId: null, modelId: null, modelSource: null, reasoning: null,
+    });
+    const oldPending = svc.createDraft({
+      topicId: topic.sessionId, workspaceId: wsA.id, draftKind: 'project_task',
+      title, summary: title, payload: { description: '' },
+      idempotencyKey: `proj:${turnId}:confirm:${emptyDigest}`,
+    }).draft;
+    store.run('UPDATE assistant_action_drafts SET payload_json=? WHERE id=?', JSON.stringify({ description: '' }), oldPending.id);
+
+    const replay = tools.requestProjectTask(
+      { sessionId: topic.sessionId, turnId },
+      { workspaceId: wsA.id, title, description: title },
+    );
+    assert.equal(replay.status, 'awaiting_confirmation');
+    assert.equal(replay.duplicate, true);
+    assert.equal(replay.draft.id, oldPending.id);
+    assert.equal(store.get('SELECT COUNT(*) AS n FROM project_tasks WHERE title=?', title).n, 0);
+  }
+
+  // 子场景 C：旧直接执行与旧待确认并存 -> 重放显式填 description=title 返回已启动任务并收敛旧待确认卡。
+  {
+    const turnId = 'l02-both-coexist';
+    const title = 'L02 双记录并存';
+    const emptyDigest = computeProjectTaskAutoDigest({
+      topicId: topic.sessionId, workspaceId: wsA.id, title, description: '',
+      harnessId: null, providerId: null, modelId: null, modelSource: null, reasoning: null,
+    });
+    const directDraft = svc.createDraft({
+      topicId: topic.sessionId, workspaceId: wsA.id, draftKind: 'project_task',
+      title, summary: title, payload: { description: '', directExecute: true },
+      idempotencyKey: `proj:${turnId}:direct:${emptyDigest}`,
+    }).draft;
+    const started = svc.confirmDraft(directDraft.id, { expectedRevision: directDraft.revision, workspaceId: wsA.id });
+    store.run('UPDATE assistant_action_drafts SET payload_json=? WHERE id=?', JSON.stringify({ description: '', directExecute: true }), directDraft.id);
+
+    const pendingDraft = svc.createDraft({
+      topicId: topic.sessionId, workspaceId: wsA.id, draftKind: 'project_task',
+      title, summary: title, payload: { description: '' },
+      idempotencyKey: `proj:${turnId}:confirm:${emptyDigest}`,
+    }).draft;
+    store.run('UPDATE assistant_action_drafts SET payload_json=? WHERE id=?', JSON.stringify({ description: '' }), pendingDraft.id);
+
+    const replay = tools.requestProjectTask(
+      { sessionId: topic.sessionId, turnId },
+      { workspaceId: wsA.id, title, description: title },
+    );
+    assert.equal(replay.status, 'started');
+    assert.equal(replay.duplicate, true);
+    assert.equal(replay.taskId, started.taskId);
+    assert.equal(svc.repository.getDraft(pendingDraft.id)?.status, 'cancelled');
+    assert.equal(store.get('SELECT COUNT(*) AS n FROM project_tasks WHERE title=?', title).n, 1);
+  }
+});
+
+test('L03：更新或删除自定义 ACP 引擎后 pause_kind 转为 config_changed，取消或删除队首绝不自动发送后续消息', async t => {
+  const { MessageQueues } = await import('../src/runtime/message-queue.ts');
+  const { SessionRouter } = await import('../src/runtime/harnesses/session-router.ts');
+  const { HarnessRegistry } = await import('../src/runtime/harnesses/registry.ts');
+  const { NativeAdapter } = await import('../src/runtime/harnesses/native-adapter.ts');
+  const { GitCheckpoints } = await import('../src/storage/git-checkpoints.ts');
+  const { Snapshots } = await import('../src/storage/snapshots.ts');
+  const { PermissionGate } = await import('../src/runtime/permission-gate.ts');
+  const { DatabaseWriter } = await import('../src/storage/database-writer.ts');
+  const { ProjectControlService } = await import('../src/runtime/project-control.ts');
+
+  const home = makeTempDir();
+  const repoDir = makeTempDir();
+  let ac = new AbortController();
+  let store = new Store(home);
+  let writer = new DatabaseWriter(home);
+  const ws = store.createWorkspace({ name: 'L03Repo', kind: 'coding', rootPath: repoDir });
+  const adapterRuns = [];
+  let resolveMissing = true;
+  let forceBusy = false;
+  let busySessionId = '';
+  let router;
+  let queues;
+  let pc;
+  let assistant;
+
+  const customAcpId = 'acp-custom-l03';
+  const buildStack = () => {
+    const fakeNativeLoop = { isActive: () => false, run: () => {}, close: async () => {} };
+    const nativeAdapter = new NativeAdapter(fakeNativeLoop, store, {
+      select: () => ({ id: 'm1', provider: { id: 'p1', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1:1', models: ['m1'] } }),
+    });
+    const fakeCodex = {
+      id: 'codex', kind: 'cli', label: 'Mock Codex L03',
+      capabilities: { canBeMaster: true, supportsSteering: false },
+      probe: async () => ({ available: true, version: '1.0.0' }),
+      run: async (req, callbacks) => {
+        adapterRuns.push({ sessionId: req.sessionId, harnessId: 'codex', content: req.input.content });
+        callbacks?.delivered?.();
+      },
+    };
+    const fakeAcp = {
+      id: customAcpId, kind: 'acp', label: 'Mock ACP L03',
+      capabilities: { canBeMaster: true, supportsSteering: false },
+      probe: async () => ({ available: true, version: '1.0.0' }),
+      run: async (req, callbacks) => {
+        adapterRuns.push({ sessionId: req.sessionId, harnessId: customAcpId, content: req.input.content });
+        callbacks?.delivered?.();
+      },
+    };
+    const registry = new HarnessRegistry([nativeAdapter, fakeCodex, fakeAcp], () => ({}));
+    registry.resolveExecutableAsync = async () => (resolveMissing ? null : process.execPath);
+    const publish = (type, data) => {
+      if (pc) pc.observeEvent(type, data, { authoritative: true });
+    };
+    router = new SessionRouter({
+      store, writer, native: nativeAdapter, registry,
+      checkpoints: new GitCheckpoints(store, home),
+      snapshots: new Snapshots(store, home),
+      gate: new PermissionGate(store, () => {}),
+      publish,
+    });
+    queues = new MessageQueues({
+      store, agent: router, publish, hasPending: () => false, acceptsInstruction: () => false,
+      isBusy: id => (forceBusy && id === busySessionId) || router.isActive(id),
+      checkAvailable: () => {}, startWorkflow: async () => {}, startDag: async () => {},
+      editDagPrompt: () => {}, cancelQueuedDag: () => {},
+      cancelQueuedExecutionRun: (runId, reason) => pc?.cancelQueuedExecutionRun(runId, reason),
+    });
+    assistant = new PersonalAssistantService({ store, signal: ac.signal });
+    pc = new ProjectControlService({
+      home, store, writer, agent: router, queues, registry, assistant, publish,
+      isBusy: id => (forceBusy && id === busySessionId) || router.isActive(id),
+      signal: ac.signal,
+    });
+  };
+  t.after(async () => {
+    ac.abort();
+    pc?.dispose();
+    await assistant?.close();
+    try { await router?.close(); } finally { await writer.close(); }
+    try { store.close(); } catch { /* 已关闭 */ }
+    removeTempDir(home);
+    removeTempDir(repoDir);
+  });
+
+  const fakeHost = {
+    encrypt: value => `enc:${value}`,
+    decrypt: value => (value.startsWith('enc:') ? value.slice(4) : value),
+  };
+  store.saveCustomAcpHarness(customAcpId, {
+    name: 'L03 自定义 ACP',
+    command: 'mock-acp-bin',
+    args: ['--mode=a'],
+    executablePath: process.execPath,
+    defaultModel: 'm1',
+  }, fakeHost);
+  buildStack();
+
+  // 场景 A：修改自定义 ACP 参数 -> pause_kind='config_changed', pause_item_id=NULL -> 取消/删除队首（含重启）零发送。
+  for (const mode of ['cancel', 'remove']) {
+    const sess = store.createSession({ workspaceId: ws.id, title: `L03-cfg-${mode}`, harnessId: 'codex', permissionMode: 'standard' });
+    const task = await pc.createTask({ workspaceId: ws.id, title: `L03-${mode}`, description: 'd' });
+    busySessionId = sess.id;
+    forceBusy = true;
+    resolveMissing = true;
+    await pc.assignTask(task.id, { requestId: `l03-cfg-${mode}`, expectedRevision: task.revision, assigneeKind: 'agent', assigneeId: 'codex', linkedSessionId: sess.id });
+    queues.add(sess.id, { content: `L03配置变更后续-${mode}`, harnessId: customAcpId });
+    forceBusy = false;
+
+    queues.advance(sess.id, true);
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline && !queues.get(sess.id).paused) await new Promise(r => setTimeout(r, 15));
+    const metaBefore = store.get('SELECT pause_kind, pause_item_id FROM session_queues WHERE session_id=?', sess.id);
+    assert.equal(metaBefore.pause_kind, 'head_failure');
+    assert.ok(metaBefore.pause_item_id);
+
+    // 更新 ACP 启动参数。
+    store.saveCustomAcpHarness(customAcpId, {
+      name: 'L03 自定义 ACP',
+      command: 'mock-acp-bin',
+      args: ['--mode=b', `--v=${mode}`],
+      executablePath: process.execPath,
+      defaultModel: 'm1',
+    }, fakeHost);
+    const metaAfter = store.get('SELECT paused, pause_kind, pause_item_id FROM session_queues WHERE session_id=?', sess.id);
+    assert.match(metaAfter.paused, /重新确认交接与队列/u);
+    assert.equal(metaAfter.pause_kind, 'config_changed');
+    assert.equal(metaAfter.pause_item_id, null);
+
+    // 取消或删除队首任务，未确认前后续消息绝不得自动发送。
+    const qCur = queues.get(sess.id);
+    if (mode === 'cancel') {
+      queues.removeExecutionRun(sess.id, pc.repository.taskDetail(task.id).runs[0].id);
+    } else {
+      queues.edit(sess.id, { op: 'remove', revision: qCur.revision, id: qCur.items[0].id });
+    }
+    await new Promise(r => setTimeout(r, 50));
+    assert.equal(queues.get(sess.id).paused, metaAfter.paused);
+    assert.equal(adapterRuns.filter(r => r.sessionId === sess.id).length, 0);
+  }
+
+  // 场景 B：删除自定义 ACP 引擎 -> 同样转为 config_changed 并清空 pause_item_id，取消队首与重启均不自动发送。
+  {
+    const sess = store.createSession({ workspaceId: ws.id, title: 'L03-delete-acp', harnessId: 'codex', permissionMode: 'standard' });
+    const task = await pc.createTask({ workspaceId: ws.id, title: 'L03-delete-acp', description: 'd' });
+    busySessionId = sess.id;
+    forceBusy = true;
+    resolveMissing = true;
+    await pc.assignTask(task.id, { requestId: 'l03-delete-acp', expectedRevision: task.revision, assigneeKind: 'agent', assigneeId: 'codex', linkedSessionId: sess.id });
+    queues.add(sess.id, { content: 'L03删引擎后续', harnessId: customAcpId });
+    forceBusy = false;
+
+    queues.advance(sess.id, true);
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline && !queues.get(sess.id).paused) await new Promise(r => setTimeout(r, 15));
+
+    store.deleteCustomAcpHarness(customAcpId);
+    const metaAfter = store.get('SELECT paused, pause_kind, pause_item_id FROM session_queues WHERE session_id=?', sess.id);
+    assert.equal(metaAfter.pause_kind, 'config_changed');
+    assert.equal(metaAfter.pause_item_id, null);
+    queues.removeExecutionRun(sess.id, pc.repository.taskDetail(task.id).runs[0].id);
+    await new Promise(r => setTimeout(r, 50));
+    assert.equal(queues.get(sess.id).items.length, 1);
+    assert.equal(adapterRuns.filter(r => r.sessionId === sess.id).length, 0);
+  }
+
+  // 对照：未变更 ACP 配置时，仅由队首失败暂停且移除队首仍能自动恢复普通消息。
+  {
+    const sess = store.createSession({ workspaceId: ws.id, title: 'L03-control', harnessId: 'codex', permissionMode: 'standard' });
+    const task = await pc.createTask({ workspaceId: ws.id, title: 'L03-control', description: 'd' });
+    busySessionId = sess.id;
+    forceBusy = true;
+    resolveMissing = true;
+    await pc.assignTask(task.id, { requestId: 'l03-control', expectedRevision: task.revision, assigneeKind: 'agent', assigneeId: 'codex', linkedSessionId: sess.id });
+    queues.add(sess.id, { content: 'L03对照普通消息', harnessId: 'codex' });
+    forceBusy = false;
+
+    queues.advance(sess.id, true);
+    const deadline1 = Date.now() + 2000;
+    while (Date.now() < deadline1 && !queues.get(sess.id).paused) await new Promise(r => setTimeout(r, 15));
+    resolveMissing = false;
+    queues.removeExecutionRun(sess.id, pc.repository.taskDetail(task.id).runs[0].id);
+    const deadline2 = Date.now() + 2000;
+    while (Date.now() < deadline2 && adapterRuns.filter(r => r.sessionId === sess.id).length === 0) {
+      await new Promise(r => setTimeout(r, 15));
+    }
+    assert.equal(adapterRuns.filter(r => r.sessionId === sess.id).length, 1, '仅由队首失败暂停时移除队首应恢复普通消息');
+  }
+});
+
+test('L04：从 5b93460 旧表及中间迁移库升级均能回填 evidence 轮次关联，已到账不双计、未到账不丢迟到事件', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { join } = await import('node:path');
+
+  const buildLegacy5b93460Db = async (scenario) => {
+    const home = makeTempDir();
+    const nowMs = Date.parse('2026-12-29T10:00:00.000Z');
+    const due = new Date(nowMs).toISOString();
+    const store0 = new Store(home);
+    const svc0 = new PersonalAssistantService({ store: store0, now: () => new Date(nowMs) });
+    const topic = svc0.ensureHomeTopic();
+    svc0.updateProfile({ proactiveEnabled: true, proactiveDailyCap: 1 });
+    const w = svc0.createWatch({
+      kind: 'periodic', title: `L04-${scenario}`, prompt: 'check', originTopicId: topic.sessionId,
+      rule: { scheduleType: 'interval', everyMinutes: 10 }, checkMode: 'full_turn',
+      notifyPolicy: 'on_anomaly', idempotencyKey: `l04-${scenario}`,
+    }).watch;
+    store0.run('UPDATE assistant_watches SET next_due_at=? WHERE id=?', due, w.id);
+    const occKey = `watch:${w.id}:${due}:gen0`;
+    const turnId = `l04-turn-${scenario}`;
+    if (scenario === 'already_recorded') {
+      svc0.repository.recordUsageTurn({
+        sessionId: topic.sessionId,
+        turnId,
+        kind: 'watch',
+        usage: { calls: 1, inputTokens: 100, outputTokens: 20, durationMs: 50, costUsd: 0.01 },
+        usageDayOverride: { day: '2026-12-29', timezone: 'UTC' },
+      }, new Date(nowMs));
+    }
+    await svc0.close();
+    store0.close();
+
+    // 使用原生 DatabaseSync 将 assistant_watch_occurrences 还原为 5b93460 旧表结构（带 ON DELETE CASCADE、无专用轮次/用量状态列）。
+    const dbFile = join(home, 'creaone.sqlite');
+    const raw = new DatabaseSync(dbFile);
+    raw.exec('DROP TABLE assistant_watch_occurrences;');
+    raw.exec(`
+      CREATE TABLE assistant_watch_occurrences (
+        occurrence_key TEXT PRIMARY KEY,
+        watch_id TEXT NOT NULL REFERENCES assistant_watches(id) ON DELETE CASCADE,
+        watch_revision INTEGER NOT NULL,
+        scheduled_for TEXT NOT NULL,
+        phase TEXT NOT NULL CHECK(phase IN ('claimed','evaluated','usage_recorded','settled','abandoned')),
+        probe_attempts INTEGER NOT NULL DEFAULT 0,
+        observed_at TEXT,
+        outcome_json TEXT,
+        usage_json TEXT,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `);
+    raw.prepare(`
+      INSERT INTO assistant_watch_occurrences(
+        occurrence_key, watch_id, watch_revision, scheduled_for, phase,
+        probe_attempts, observed_at, outcome_json, usage_json, last_error, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 'evaluated', 1, ?, ?, ?, NULL, ?, ?)
+    `).run(
+      occKey, w.id, w.revision, due, due,
+      JSON.stringify({
+        status: 'normal', matched: false, anomaly: false, summary: 'legacy-ok',
+        evidence: { sessionId: topic.sessionId, turnId },
+        usageTrackedByRuntime: true,
+      }),
+      JSON.stringify({ calls: 1, inputTokens: 100, outputTokens: 20, durationMs: 50, costUsd: 0.01, _usageDay: '2026-12-29', _usageTimezone: 'UTC' }),
+      due, due,
+    );
+    raw.close();
+    return { home, nowMs, topicId: topic.sessionId, watchId: w.id, occKey, turnId };
+  };
+
+  // 样本 A：升级前真实轮次用量已入账 -> 重开即汇总 1 次、恢复前删除不补写第二笔、二次重启仍为 1 次。
+  {
+    const fx = await buildLegacy5b93460Db('already_recorded');
+    let store = new Store(fx.home);
+    let svc = new PersonalAssistantService({ store, now: () => new Date(fx.nowMs) });
+    t.after(async () => {
+      await svc?.close();
+      try { store.close(); } catch { /* 已关闭 */ }
+      removeTempDir(fx.home);
+    });
+    const occAfterMig = store.get(
+      'SELECT runtime_session_id, runtime_turn_id, usage_state, usage_day FROM assistant_watch_occurrences WHERE occurrence_key=?',
+      fx.occKey,
+    );
+    assert.equal(occAfterMig.runtime_session_id, fx.topicId);
+    assert.equal(occAfterMig.runtime_turn_id, fx.turnId);
+    assert.equal(occAfterMig.usage_state, 'recorded');
+    assert.equal(occAfterMig.usage_day, '2026-12-29');
+    assert.equal(svc.repository.getDailyUsageSummary(new Date(fx.nowMs)).proactiveRuns, 1, '已到账旧库升级后首次汇总不得为 2');
+
+    // 首次恢复前删除守望 -> 不得补写第二笔。
+    svc.deleteWatch(fx.watchId);
+    await svc.tickWatches();
+    assert.equal(store.get('SELECT COUNT(*) AS n FROM assistant_usage_turns WHERE turn_id IN (?, ?)', fx.occKey, fx.turnId).n, 1);
+    assert.equal(svc.repository.getDailyUsageSummary(new Date(fx.nowMs)).proactiveRuns, 1);
+
+    await svc.close();
+    store.close();
+    store = new Store(fx.home);
+    svc = new PersonalAssistantService({ store, now: () => new Date(fx.nowMs) });
+    assert.equal(svc.repository.getDailyUsageSummary(new Date(fx.nowMs)).proactiveRuns, 1);
+  }
+
+  // 样本 B：升级前用量尚未到达 -> 重开后保留 pending 与轮次绑定，结算清空 outcome 后迟到事件仍精准入账。
+  {
+    const fx = await buildLegacy5b93460Db('late_usage');
+    let store = new Store(fx.home);
+    let svc = new PersonalAssistantService({ store, now: () => new Date(fx.nowMs) });
+    t.after(async () => {
+      await svc?.close();
+      try { store.close(); } catch { /* 已关闭 */ }
+      removeTempDir(fx.home);
+    });
+    const occAfterMig = store.get(
+      'SELECT runtime_session_id, runtime_turn_id, usage_state FROM assistant_watch_occurrences WHERE occurrence_key=?',
+      fx.occKey,
+    );
+    assert.equal(occAfterMig.runtime_session_id, fx.topicId);
+    assert.equal(occAfterMig.runtime_turn_id, fx.turnId);
+    assert.equal(occAfterMig.usage_state, 'pending');
+
+    await svc.tickWatches();
+    const occSettled = store.get(
+      'SELECT phase, usage_state, runtime_session_id, runtime_turn_id FROM assistant_watch_occurrences WHERE occurrence_key=?',
+      fx.occKey,
+    );
+    assert.equal(occSettled.phase, 'settled');
+    assert.equal(occSettled.usage_state, 'pending');
+    assert.equal(occSettled.runtime_session_id, fx.topicId);
+    assert.equal(occSettled.runtime_turn_id, fx.turnId);
+
+    const obs = svc.observeTaskUsage({
+      sessionId: fx.topicId, turnId: fx.turnId,
+      calls: 1, inputTokens: 77, outputTokens: 11, elapsedMs: 40, costUsd: 0.02, revision: 1,
+    });
+    assert.equal(obs.recorded, true, '升级后迟到用量事件必须准确入账');
+    assert.equal(obs.kind, 'watch');
+    assert.equal(store.get('SELECT COUNT(*) AS n FROM assistant_usage_turns WHERE turn_id=?', fx.turnId).n, 1);
+    assert.equal(svc.repository.getDailyUsageSummary(new Date(fx.nowMs)).proactiveRuns, 1);
+
+    await svc.close();
+    store.close();
+    store = new Store(fx.home);
+    svc = new PersonalAssistantService({ store, now: () => new Date(fx.nowMs) });
+    assert.equal(svc.repository.getDailyUsageSummary(new Date(fx.nowMs)).proactiveRuns, 1);
+  }
+
+  // 样本 C：已执行过旧版迁移但 runtime_turn_id 为 NULL、outcome_json 保留 evidence 的中间库 -> 重开幂等回填。
+  {
+    const fx = await buildLegacy5b93460Db('mid_migrated');
+    let store = new Store(fx.home);
+    store.run(
+      `UPDATE assistant_watch_occurrences SET runtime_session_id=NULL, runtime_turn_id=NULL, usage_state='pending' WHERE occurrence_key=?`,
+      fx.occKey,
+    );
+    store.close();
+    store = new Store(fx.home);
+    const svc = new PersonalAssistantService({ store, now: () => new Date(fx.nowMs) });
+    t.after(async () => {
+      await svc.close();
+      try { store.close(); } catch { /* 已关闭 */ }
+      removeTempDir(fx.home);
+    });
+    const occBackfilled = store.get(
+      'SELECT runtime_session_id, runtime_turn_id, usage_state FROM assistant_watch_occurrences WHERE occurrence_key=?',
+      fx.occKey,
+    );
+    assert.equal(occBackfilled.runtime_session_id, fx.topicId);
+    assert.equal(occBackfilled.runtime_turn_id, fx.turnId);
+    assert.equal(occBackfilled.usage_state, 'pending');
+  }
+});
+
+test('L05：真实本地运行时未配置模型启动失败不占额度，配置后可正常检查', { timeout: 60_000 }, async t => {
+  const { createKeychain } = await import('../electron/keychain.ts');
+  const { DatabaseSync } = await import('node:sqlite');
+  const { join } = await import('node:path');
+  const { startRuntime } = await import('../src/runtime/server.ts');
+  const { startFakeModel } = await import('./fixtures/fake-model.mjs');
+
+  const home = makeTempDir();
+  let modelHits = 0;
+  const fake = await startFakeModel({
+    respond: async ({ write }) => {
+      modelHits += 1;
+      write({ content: '```json\n{"status":"normal","summary":"模型已就绪"}\n```' }, 'stop');
+      return true;
+    },
+  });
+
+  let rt;
+  let db;
+  t.after(async () => {
+    try { db?.close(); } catch { /* 已关闭 */ }
+    await rt?.close();
+    await fake.close();
+    removeTempDir(home);
+  });
+
+  const apiCall = async (method, path, body) => {
+    const resp = await fetch(`${rt.config.baseUrl}${path}`, {
+      method,
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${rt.config.token}`,
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const text = await resp.text();
+    const json = text ? JSON.parse(text) : null;
+    assert.ok(resp.ok, `API ${method} ${path} 失败: ${resp.status} ${text}`);
+    assert.equal(json.code, 0, `API ${method} ${path} 业务错误: ${JSON.stringify(json)}`);
+    return json.data;
+  };
+  const waitFor = async (predicate, label, timeoutMs = 15_000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (predicate()) return;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.fail(`等待超时：${label}`);
+  };
+
+  rt = await startRuntime({ host: createKeychain(), home });
+  db = new DatabaseSync(join(home, 'creaone.sqlite'));
+  const profile = await apiCall('GET', '/assistant/profile');
+  assert.ok(profile.id);
+  await apiCall('PATCH', '/assistant/profile', {
+    proactiveEnabled: true,
+    proactiveDailyCap: 1,
+    defaultHarnessId: 'creaone-native',
+  });
+  const watch1 = (await apiCall('POST', '/assistant/watches', {
+    kind: 'periodic',
+    title: 'L05 未配模型检查',
+    prompt: '检查状态',
+    rule: { scheduleType: 'interval', everyMinutes: 10 },
+    checkMode: 'full_turn',
+    notifyPolicy: 'on_anomaly',
+    idempotencyKey: 'l05-w1',
+  })).watch;
+  const pastDue = new Date(Date.now() - 10_000).toISOString();
+  db.prepare('UPDATE assistant_watches SET next_due_at=? WHERE id=?').run(pastDue, watch1.id);
+  // 重启运行时触发真实调度器消费到期守望（不依赖私有路由）。
+  db.close();
+  await rt.close();
+  rt = await startRuntime({ host: createKeychain(), home });
+  db = new DatabaseSync(join(home, 'creaone.sqlite'));
+  await waitFor(() => Boolean(db.prepare('SELECT usage_state FROM assistant_watch_occurrences WHERE watch_id=?').get(watch1.id)), 'w1 落库');
+  await waitFor(() => db.prepare('SELECT usage_state FROM assistant_watch_occurrences WHERE watch_id=?').get(watch1.id)?.usage_state === 'waived', 'w1 豁免预占');
+
+  assert.equal(modelHits, 0, '未配置模型时不应发起任何模型请求');
+  const sumAfterFail = await apiCall('GET', '/assistant/usage');
+  assert.equal(sumAfterFail.calls, 0, '未配置模型启动失败不得占用调用次数');
+  assert.equal(sumAfterFail.proactiveRuns, 0, '未配置模型启动失败不得占用主动检查额度');
+  const occ1 = db.prepare('SELECT usage_state, runtime_turn_id FROM assistant_watch_occurrences WHERE watch_id=?').get(watch1.id);
+  assert.equal(occ1.usage_state, 'waived');
+  assert.equal(occ1.runtime_turn_id, null);
+
+  // 配置本地模拟模型后重启运行时，第二项到期应正常执行而不是 budget_blocked。
+  await apiCall('POST', '/models', {
+    name: 'L05Mock',
+    apiType: 'openai-compatible',
+    baseUrl: fake.baseUrl,
+    apiKey: 'smoke-secret',
+    models: ['primary'],
+    isDefault: true,
+  });
+  await apiCall('PATCH', '/assistant/profile', {
+    defaultHarnessId: 'creaone-native',
+    defaultModelId: 'primary',
+  });
+  const watch2 = (await apiCall('POST', '/assistant/watches', {
+    kind: 'periodic',
+    title: 'L05 已配模型检查',
+    prompt: '检查状态',
+    rule: { scheduleType: 'interval', everyMinutes: 10 },
+    checkMode: 'full_turn',
+    notifyPolicy: 'on_anomaly',
+    idempotencyKey: 'l05-w2',
+  })).watch;
+  db.prepare('UPDATE assistant_watches SET next_due_at=? WHERE id=?').run(new Date(Date.now() - 10_000).toISOString(), watch2.id);
+  db.close();
+  await rt.close();
+  rt = await startRuntime({ host: createKeychain(), home });
+  db = new DatabaseSync(join(home, 'creaone.sqlite'));
+  await waitFor(() => {
+    const row = db.prepare('SELECT last_result_json FROM assistant_watches WHERE id=?').get(watch2.id);
+    return Boolean(row?.last_result_json);
+  }, 'w2 结果落盘', 5_000).catch(() => {});
+  const debugW2 = db.prepare('SELECT last_result_json, next_due_at, enabled FROM assistant_watches WHERE id=?').get(watch2.id);
+  const debugOcc2 = db.prepare('SELECT phase, usage_state, last_error, runtime_turn_id FROM assistant_watch_occurrences WHERE watch_id=?').all(watch2.id);
+  const debugRuns2 = db.prepare('SELECT * FROM execution_runs WHERE watch_id=?').all(watch2.id);
+  assert.ok(
+    debugW2?.last_result_json && String(debugW2.last_result_json).includes('模型已就绪'),
+    `w2 未得出预期结论: w2=${JSON.stringify(debugW2)} occ2=${JSON.stringify(debugOcc2)} runs2=${JSON.stringify(debugRuns2)} modelHits=${modelHits}`,
+  );
+  assert.ok(modelHits >= 1, '配置模型并重启后，第二项应正常发起模型请求');
+  const sumAfterOk = await apiCall('GET', '/assistant/usage');
+  assert.equal(sumAfterOk.proactiveRuns, 1);
+});
+
+test('L06：跨午夜与中途变更时区时，无论用量先到或结果先到，两天汇总与次日检查资格完全一致', async t => {
+  for (const scenario of ['midnight_utc', 'timezone_change']) {
+    const outcomes = [];
+    for (const order of ['usage_first', 'result_first']) {
+      const home = makeTempDir();
+      let store = new Store(home);
+      let currentMs = Date.parse('2026-12-28T23:59:59.000Z');
+      let svc;
+      const runTurnId = `l06-${scenario}-${order}`;
+      t.after(async () => {
+        await svc?.close();
+        try { store.close(); } catch { /* 已关闭 */ }
+        removeTempDir(home);
+      });
+      const buildSvc = () => new PersonalAssistantService({
+        store,
+        now: () => new Date(currentMs),
+        fullTurnRunner: async (_watch, ctx) => {
+          const sessionId = svc.ensureHomeTopic().sessionId;
+          ctx.onRuntimeTurnStarted?.({ sessionId, turnId: runTurnId });
+          // 跨过午夜（2026-12-29T00:00:01Z），并按场景模拟中途改时区。
+          currentMs = Date.parse('2026-12-29T00:00:01.000Z');
+          if (scenario === 'timezone_change') {
+            svc.updateProfile({ timezone: 'Asia/Shanghai' });
+          }
+          if (order === 'usage_first') {
+            svc.observeTaskUsage({
+              sessionId, turnId: runTurnId,
+              calls: 1, inputTokens: 100, outputTokens: 20, elapsedMs: 50, costUsd: 0.01, revision: 1,
+            });
+          }
+          return {
+            status: 'normal', matched: false, anomaly: false, summary: 'cross-midnight',
+            evidence: { sessionId, turnId: runTurnId },
+            usageTrackedByRuntime: true,
+          };
+        },
+      });
+      svc = buildSvc();
+      const topic = svc.ensureHomeTopic();
+      svc.updateProfile({ timezone: 'UTC', proactiveEnabled: true, proactiveDailyCap: 1 });
+      const w = svc.createWatch({
+        kind: 'periodic', title: `L06-${scenario}-${order}`, prompt: 'p', originTopicId: topic.sessionId,
+        rule: { scheduleType: 'interval', everyMinutes: 60 }, checkMode: 'full_turn',
+        notifyPolicy: 'on_anomaly', idempotencyKey: `l06-${scenario}-${order}`,
+      }).watch;
+      store.run('UPDATE assistant_watches SET next_due_at=? WHERE id=?', new Date(currentMs).toISOString(), w.id);
+      await svc.tickWatches();
+      if (order === 'result_first') {
+        svc.observeTaskUsage({
+          sessionId: topic.sessionId, turnId: runTurnId,
+          calls: 1, inputTokens: 100, outputTokens: 20, elapsedMs: 50, costUsd: 0.01, revision: 1,
+        });
+      }
+      const usageRow = store.get('SELECT usage_day, usage_timezone FROM assistant_usage_turns WHERE turn_id=?', runTurnId);
+      const occRow = store.get('SELECT usage_day, usage_timezone, usage_state FROM assistant_watch_occurrences WHERE watch_id=?', w.id);
+      assert.equal(usageRow.usage_day, occRow.usage_day, '用量表统计日必须与守望槽位冻结日一致');
+      assert.equal(usageRow.usage_timezone, occRow.usage_timezone, '用量表时区必须与守望槽位冻结时区一致');
+
+      // 恢复到同一评估时区对比两天汇总与次日检查资格。
+      await svc.close();
+      store.close();
+      store = new Store(home);
+      svc = buildSvc();
+      svc.updateProfile({ timezone: 'UTC' });
+      const d28 = svc.repository.getDailyUsageSummary(new Date('2026-12-28T12:00:00.000Z'));
+      const d29 = svc.repository.getDailyUsageSummary(new Date('2026-12-29T12:00:00.000Z'));
+      const can29 = svc.canRunProactive('watch', new Date('2026-12-29T12:00:00.000Z')).allowed;
+      outcomes.push({ usageDay: usageRow.usage_day, d28: d28.proactiveRuns, d29: d29.proactiveRuns, can29 });
+    }
+    assert.deepEqual(outcomes[0], outcomes[1], `${scenario} 下交换事件顺序，两天汇总与次日检查资格必须完全一致`);
+  }
+});
+
+test('L07：内置引擎带 Git 工作树任务出队启动时必须实时发布 user_message，校验失败时持久化与发布均为 0', async t => {
+  const { execFileSync } = await import('node:child_process');
+  const { rmSync, writeFileSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { AgentLoop } = await import('../src/runtime/agent-loop.ts');
+  const { MessageQueues } = await import('../src/runtime/message-queue.ts');
+  const { SessionRouter } = await import('../src/runtime/harnesses/session-router.ts');
+  const { HarnessRegistry } = await import('../src/runtime/harnesses/registry.ts');
+  const { NativeAdapter } = await import('../src/runtime/harnesses/native-adapter.ts');
+  const { GitCheckpoints } = await import('../src/storage/git-checkpoints.ts');
+  const { Snapshots } = await import('../src/storage/snapshots.ts');
+  const { PermissionGate } = await import('../src/runtime/permission-gate.ts');
+  const { DatabaseWriter } = await import('../src/storage/database-writer.ts');
+  const { ProjectControlService } = await import('../src/runtime/project-control.ts');
+
+  const home = makeTempDir();
+  const repoDir = makeTempDir();
+  const ac = new AbortController();
+  const store = new Store(home);
+  const writer = new DatabaseWriter(home);
+  writeFileSync(join(repoDir, 'l07.txt'), 'v1\n');
+  execFileSync('git', ['-C', repoDir, 'init', '-q']);
+  execFileSync('git', ['-C', repoDir, 'add', '.']);
+  execFileSync('git', ['-C', repoDir, '-c', 'user.name=T', '-c', 'user.email=t@t.local', 'commit', '-qm', 'init']);
+  const commit1 = execFileSync('git', ['-C', repoDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const ws = store.createWorkspace({ name: 'L07Repo', kind: 'coding', rootPath: repoDir });
+
+  const publishedUserMsgs = [];
+  let releaseModel = null;
+  let modelGate = null;
+  let pc;
+  let router;
+  let queues;
+  let assistant;
+
+  const publish = (type, data) => {
+    if (type === 'user_message') publishedUserMsgs.push({ sessionId: data.sessionId, content: data.payload?.content });
+    if (pc) pc.observeEvent(type, data, { authoritative: true });
+  };
+  const { MockLanguageModelV3, simulateReadableStream } = await import('ai/test');
+  const modelSelection = {
+    id: 'm1',
+    provider: { id: 'p1', name: 'P1', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1:1', models: ['m1'] },
+  };
+  const mockModel = new MockLanguageModelV3({
+    modelId: 'm1',
+    doStream: async () => {
+      if (modelGate) await modelGate;
+      return {
+        stream: simulateReadableStream({
+          chunks: [
+            { type: 'text-start', id: 'l07-ans' },
+            { type: 'text-delta', id: 'l07-ans', delta: 'done' },
+            { type: 'text-end', id: 'l07-ans' },
+            { type: 'finish', finishReason: { unified: 'stop' }, usage: { inputTokens: { total: 5 }, outputTokens: { total: 2 } } },
+          ],
+        }),
+      };
+    },
+  });
+  const fakeModels = {
+    select: () => modelSelection,
+    contextWindow: () => 128_000,
+    maxOutputTokens: () => 4096,
+    utility: () => modelSelection,
+    resolveUtility: () => ({ selection: modelSelection, availability: 'ready', detail: 'ok' }),
+    connect: () => mockModel,
+  };
+  const loop = new AgentLoop(
+    store,
+    new Snapshots(store, home),
+    fakeModels,
+    publish,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    writer,
+  );
+  const nativeAdapter = new NativeAdapter(loop, store, fakeModels);
+  const registry = new HarnessRegistry([nativeAdapter], () => ({}));
+  router = new SessionRouter({
+    store, writer, native: nativeAdapter, registry,
+    checkpoints: new GitCheckpoints(store, home),
+    snapshots: new Snapshots(store, home),
+    gate: new PermissionGate(store, () => {}),
+    publish,
+  });
+  let forceBusy = false;
+  let busySessionId = '';
+  queues = new MessageQueues({
+    store, agent: router, publish, hasPending: () => false, acceptsInstruction: () => false,
+    isBusy: id => (forceBusy && id === busySessionId) || router.isActive(id),
+    checkAvailable: () => {}, startWorkflow: async () => {}, startDag: async () => {},
+    editDagPrompt: () => {}, cancelQueuedDag: () => {},
+    cancelQueuedExecutionRun: (runId, reason) => pc?.cancelQueuedExecutionRun(runId, reason),
+  });
+  assistant = new PersonalAssistantService({ store, signal: ac.signal });
+  pc = new ProjectControlService({
+    home, store, writer, agent: router, queues, registry, assistant, publish,
+    isBusy: id => (forceBusy && id === busySessionId) || router.isActive(id),
+    signal: ac.signal,
+  });
+
+  t.after(async () => {
+    releaseModel?.();
+    ac.abort();
+    pc?.dispose();
+    await assistant?.close();
+    try { await router?.close(); } finally { await writer.close(); }
+    try { store.close(); } catch { /* 已关闭 */ }
+    removeTempDir(home);
+    removeTempDir(repoDir);
+  });
+
+  // 场景 1：带 Git 工作树的内置引擎任务出队 -> DB 1 条且实时发布 1 条。
+  {
+    const sess = store.createSession({ workspaceId: ws.id, title: 'L07-wt', harnessId: 'creaone-native', permissionMode: 'standard' });
+    const task = await pc.createTask({ workspaceId: ws.id, title: 'L07 有工作树', description: 'check' });
+    store.run("UPDATE project_tasks SET status='failed' WHERE id=?", task.id);
+    busySessionId = sess.id;
+    forceBusy = true;
+    await pc.verifyTask(task.id, {
+      requestId: 'l07-with-wt',
+      expectedRevision: pc.repository.task(task.id).revision,
+      targetSha: commit1,
+      assigneeKind: 'agent',
+      assigneeId: 'creaone-native',
+      linkedSessionId: sess.id,
+      harnessId: 'creaone-native',
+    });
+    forceBusy = false;
+    modelGate = new Promise(res => { releaseModel = res; });
+    queues.advance(sess.id, true);
+    const deadline = Date.now() + 2500;
+    while (Date.now() < deadline && publishedUserMsgs.filter(m => m.sessionId === sess.id).length === 0) {
+      await new Promise(r => setTimeout(r, 15));
+    }
+    assert.equal(store.get("SELECT COUNT(*) AS n FROM events WHERE session_id=? AND type='user_message'", sess.id).n, 1);
+    assert.equal(publishedUserMsgs.filter(m => m.sessionId === sess.id).length, 1, '带工作树的内置引擎异步分支必须发布 user_message');
+    releaseModel();
+    modelGate = null;
+    while (Date.now() < deadline + 2000 && router.isActive(sess.id)) await new Promise(r => setTimeout(r, 15));
+  }
+
+  // 场景 2：无工作树对照组 -> DB 1 条且实时发布 1 条。
+  {
+    const sess = store.createSession({ workspaceId: ws.id, title: 'L07-no-wt', harnessId: 'creaone-native', permissionMode: 'standard' });
+    const task = await pc.createTask({ workspaceId: ws.id, title: 'L07 无工作树', description: 'check' });
+    busySessionId = sess.id;
+    forceBusy = true;
+    await pc.assignTask(task.id, {
+      requestId: 'l07-no-wt',
+      expectedRevision: task.revision,
+      assigneeKind: 'agent',
+      assigneeId: 'creaone-native',
+      linkedSessionId: sess.id,
+      harnessId: 'creaone-native',
+    });
+    forceBusy = false;
+    modelGate = new Promise(res => { releaseModel = res; });
+    queues.advance(sess.id, true);
+    const deadline = Date.now() + 2500;
+    while (Date.now() < deadline && publishedUserMsgs.filter(m => m.sessionId === sess.id).length === 0) {
+      await new Promise(r => setTimeout(r, 15));
+    }
+    assert.equal(store.get("SELECT COUNT(*) AS n FROM events WHERE session_id=? AND type='user_message'", sess.id).n, 1);
+    assert.equal(publishedUserMsgs.filter(m => m.sessionId === sess.id).length, 1);
+    releaseModel();
+    modelGate = null;
+    while (Date.now() < deadline + 2000 && router.isActive(sess.id)) await new Promise(r => setTimeout(r, 15));
+  }
+
+  // 场景 3：工作树目录丢失导致校验失败 -> 持久化 0 条、发布 0 条。
+  {
+    const sess = store.createSession({ workspaceId: ws.id, title: 'L07-fail', harnessId: 'creaone-native', permissionMode: 'standard' });
+    const task = await pc.createTask({ workspaceId: ws.id, title: 'L07 校验失败', description: 'check' });
+    store.run("UPDATE project_tasks SET status='failed' WHERE id=?", task.id);
+    busySessionId = sess.id;
+    forceBusy = true;
+    await pc.verifyTask(task.id, {
+      requestId: 'l07-fail-wt',
+      expectedRevision: pc.repository.task(task.id).revision,
+      targetSha: commit1,
+      assigneeKind: 'agent',
+      assigneeId: 'creaone-native',
+      linkedSessionId: sess.id,
+      harnessId: 'creaone-native',
+    });
+    forceBusy = false;
+    const run = pc.repository.taskDetail(task.id).runs[0];
+    rmSync(run.worktreePath, { recursive: true, force: true });
+    queues.advance(sess.id, true);
+    const deadline = Date.now() + 2500;
+    while (Date.now() < deadline && !queues.get(sess.id).paused) await new Promise(r => setTimeout(r, 15));
+    assert.equal(store.get("SELECT COUNT(*) AS n FROM events WHERE session_id=? AND type='user_message'", sess.id).n, 0);
+    assert.equal(publishedUserMsgs.filter(m => m.sessionId === sess.id).length, 0);
+  }
+});
+
+test('L08：重启清理临时工作树失败时必须保留数据库路径，解除故障后可重试清理干净，目录已消失时清除 Git 登记', async t => {
+  const { execFileSync } = await import('node:child_process');
+  const { existsSync, rmSync, writeFileSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { ProjectControlService } = await import('../src/runtime/project-control.ts');
+  const { MessageQueues } = await import('../src/runtime/message-queue.ts');
+  const { SessionRouter } = await import('../src/runtime/harnesses/session-router.ts');
+  const { HarnessRegistry } = await import('../src/runtime/harnesses/registry.ts');
+  const { NativeAdapter } = await import('../src/runtime/harnesses/native-adapter.ts');
+  const { GitCheckpoints } = await import('../src/storage/git-checkpoints.ts');
+  const { Snapshots } = await import('../src/storage/snapshots.ts');
+  const { PermissionGate } = await import('../src/runtime/permission-gate.ts');
+  const { DatabaseWriter } = await import('../src/storage/database-writer.ts');
+
+  const home = makeTempDir();
+  const repoDir = makeTempDir();
+  let ac = new AbortController();
+  let store = new Store(home);
+  let writer = new DatabaseWriter(home);
+  writeFileSync(join(repoDir, 'l08.txt'), 'v1\n');
+  execFileSync('git', ['-C', repoDir, 'init', '-q']);
+  execFileSync('git', ['-C', repoDir, 'add', '.']);
+  execFileSync('git', ['-C', repoDir, '-c', 'user.name=T', '-c', 'user.email=t@t.local', 'commit', '-qm', 'init']);
+  const commit1 = execFileSync('git', ['-C', repoDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const ws = store.createWorkspace({ name: 'L08Repo', kind: 'coding', rootPath: repoDir });
+
+  let pc;
+  let router;
+  let queues;
+  let assistant;
+  let failRemove = true;
+  let forceBusy = false;
+  let busySessionId = '';
+
+  const buildStack = () => {
+    const fakeNativeLoop = { isActive: () => false, run: () => {}, close: async () => {} };
+    const nativeAdapter = new NativeAdapter(fakeNativeLoop, store, {
+      select: () => ({ id: 'm1', provider: { id: 'p1', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1:1', models: ['m1'] } }),
+    });
+    const registry = new HarnessRegistry([nativeAdapter], () => ({}));
+    const publish = (type, data) => { if (pc) pc.observeEvent(type, data, { authoritative: true }); };
+    router = new SessionRouter({
+      store, writer, native: nativeAdapter, registry,
+      checkpoints: new GitCheckpoints(store, home),
+      snapshots: new Snapshots(store, home),
+      gate: new PermissionGate(store, () => {}),
+      publish,
+    });
+    queues = new MessageQueues({
+      store, agent: router, publish, hasPending: () => false, acceptsInstruction: () => false,
+      isBusy: id => (forceBusy && id === busySessionId) || router.isActive(id),
+      checkAvailable: () => {}, startWorkflow: async () => {}, startDag: async () => {},
+      editDagPrompt: () => {}, cancelQueuedDag: () => {},
+      cancelQueuedExecutionRun: (runId, reason) => pc?.cancelQueuedExecutionRun(runId, reason),
+    });
+    assistant = new PersonalAssistantService({ store, signal: ac.signal });
+    pc = new ProjectControlService({
+      home, store, writer, agent: router, queues, registry, assistant, publish,
+      isBusy: id => (forceBusy && id === busySessionId) || router.isActive(id),
+      signal: ac.signal,
+    });
+    const origRemove = pc.worktrees.removeWorktree.bind(pc.worktrees);
+    pc.worktrees.removeWorktree = async (repo, wtPath, branch) => {
+      if (failRemove) throw new Error('EBUSY: 模拟目录被占用');
+      return origRemove(repo, wtPath, branch);
+    };
+  };
+  const restartStack = async () => {
+    pc.dispose();
+    await assistant.close();
+    await router.close();
+    await writer.close();
+    store.close();
+    ac = new AbortController();
+    store = new Store(home);
+    writer = new DatabaseWriter(home);
+    buildStack();
+  };
+  t.after(async () => {
+    ac.abort();
+    pc?.dispose();
+    await assistant?.close();
+    try { await router?.close(); } finally { await writer.close(); }
+    try { store.close(); } catch { /* 已关闭 */ }
+    removeTempDir(home);
+    removeTempDir(repoDir);
+  });
+
+  buildStack();
+  // 1) 运行中中断工作树（临时故障失败保留路径，解除后重启清理完成）
+  const sess1 = store.createSession({ workspaceId: ws.id, title: 'L08-busy', harnessId: 'creaone-native', permissionMode: 'standard' });
+  const t1 = await pc.createTask({ workspaceId: ws.id, title: 'L08 占用故障', description: 'verify' });
+  store.run("UPDATE project_tasks SET status='failed' WHERE id=?", t1.id);
+  busySessionId = sess1.id;
+  forceBusy = true;
+  await pc.verifyTask(t1.id, {
+    requestId: 'l08-busy', expectedRevision: pc.repository.task(t1.id).revision,
+    targetSha: commit1, assigneeKind: 'agent', assigneeId: 'creaone-native', linkedSessionId: sess1.id, harnessId: 'creaone-native',
+  });
+  forceBusy = false;
+  const run1 = pc.repository.taskDetail(t1.id).runs[0];
+  const wt1 = run1.worktreePath;
+  store.run("UPDATE execution_runs SET status='running', turn_id='l08-t1', worktree_ephemeral=1 WHERE id=?", run1.id);
+  store.run("UPDATE session_queues SET items_json='[]', item_count=0, paused=NULL WHERE session_id=?", sess1.id);
+
+  // 2) 目录已被外部删除但 Git 仍留 prunable 登记
+  const sess2 = store.createSession({ workspaceId: ws.id, title: 'L08-gone', harnessId: 'creaone-native', permissionMode: 'standard' });
+  const t2 = await pc.createTask({ workspaceId: ws.id, title: 'L08 目录消失', description: 'verify' });
+  store.run("UPDATE project_tasks SET status='failed' WHERE id=?", t2.id);
+  busySessionId = sess2.id;
+  forceBusy = true;
+  await pc.verifyTask(t2.id, {
+    requestId: 'l08-gone', expectedRevision: pc.repository.task(t2.id).revision,
+    targetSha: commit1, assigneeKind: 'agent', assigneeId: 'creaone-native', linkedSessionId: sess2.id, harnessId: 'creaone-native',
+  });
+  forceBusy = false;
+  const run2 = pc.repository.taskDetail(t2.id).runs[0];
+  const wt2 = run2.worktreePath;
+  store.run("UPDATE execution_runs SET status='running', turn_id='l08-t2', worktree_ephemeral=1 WHERE id=?", run2.id);
+  store.run("UPDATE session_queues SET items_json='[]', item_count=0, paused=NULL WHERE session_id=?", sess2.id);
+  rmSync(wt2, { recursive: true, force: true });
+
+  // 3) 排队中任务工作树不得被误删
+  const sess3 = store.createSession({ workspaceId: ws.id, title: 'L08-queued', harnessId: 'creaone-native', permissionMode: 'standard' });
+  const t3 = await pc.createTask({ workspaceId: ws.id, title: 'L08 排队保留', description: 'verify' });
+  store.run("UPDATE project_tasks SET status='failed' WHERE id=?", t3.id);
+  queues.add(sess3.id, { content: 'blocker', harnessId: 'creaone-native' });
+  queues.pause(sess3.id, '已手动暂停');
+  await pc.verifyTask(t3.id, {
+    requestId: 'l08-queued', expectedRevision: pc.repository.task(t3.id).revision,
+    targetSha: commit1, assigneeKind: 'agent', assigneeId: 'creaone-native', linkedSessionId: sess3.id, harnessId: 'creaone-native',
+  });
+  const run3 = pc.repository.taskDetail(t3.id).runs[0];
+  const wt3 = run3.worktreePath;
+
+  // 首次重启（删除失败）：wt1 路径必须保留，目录与 Git 登记仍在。
+  failRemove = true;
+  await restartStack();
+  await pc.start();
+  const afterFail1 = pc.repository.run(run1.id);
+  assert.equal(afterFail1.status, 'interrupted');
+  assert.equal(afterFail1.worktreePath, wt1, '清理失败时严禁清空数据库 worktree_path');
+  assert.equal(existsSync(wt1), true);
+  assert.equal(pc.repository.run(run2.id).worktreePath, wt2, '清理失败时 wt2 路径同样须保留');
+  assert.equal(existsSync(wt3), true);
+
+  // 解除故障再次重启：wt1 与 wt2（含 prunable Git 登记）均彻底清理且路径清空；排队中 wt3 保留。
+  failRemove = false;
+  await restartStack();
+  await pc.start();
+  assert.equal(pc.repository.run(run1.id).worktreePath, null);
+  assert.equal(existsSync(wt1), false);
+  assert.equal(pc.repository.run(run2.id).worktreePath, null);
+  const wtList = execFileSync('git', ['-C', repoDir, 'worktree', 'list'], { encoding: 'utf8' });
+  assert.equal(wtList.includes(wt1), false);
+  assert.equal(wtList.includes(wt2), false);
+  assert.equal(existsSync(wt3), true);
+  assert.equal(pc.repository.run(run3.id).worktreePath, wt3);
+});

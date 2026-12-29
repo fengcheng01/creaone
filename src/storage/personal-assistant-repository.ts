@@ -244,6 +244,13 @@ function localDay(date: Date, timeZone: string): string {
   }
 }
 
+/** 将可选文本字段规范为去首尾空白的非空字符串或 null，避免空串/空白与省略产生分裂摘要。 */
+export function normalizeOptionalText(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
 /** 计算个人助手工具自动幂等键摘要（与 assistant-tools.ts 单一来源共用，用于旧库无 _originWorkspaceId 等价证明）。 */
 export function computeProjectTaskAutoDigest(fields: {
   topicId: string | null;
@@ -258,6 +265,79 @@ export function computeProjectTaskAutoDigest(fields: {
 }): string {
   const canonical = stableJson(fields);
   return createHash('sha256').update(canonical).digest('hex').slice(0, 24);
+}
+
+export interface ProjectTaskDigestCore {
+  topicId: string | null;
+  title: string;
+  effectiveDescription: string;
+  harnessId: string | null;
+  providerId: string | null;
+  modelId: string | null;
+  modelSource: string | null;
+  reasoning: string | null;
+}
+
+/**
+ * 枚举当前规范摘要及历史等价摘要（旧空正文、旧空串 providerId/modelId），
+ * 供工具重放与草案确认共享同一份单一权威等价判定来源。
+ */
+export function enumerateProjectTaskEquivalentDigests(
+  core: ProjectTaskDigestCore,
+  workspaceId: string | null,
+  options?: {
+    allowEmptyLegacyDescription?: boolean;
+    allowLegacyEmptyProviderModel?: boolean;
+  },
+): Array<{ digest: string; descriptionValue: string; usesLegacyEmptyProviderModel: boolean }> {
+  const descCandidates: string[] = [core.effectiveDescription];
+  if (
+    options?.allowEmptyLegacyDescription
+    && core.effectiveDescription === core.title.trim()
+    && core.effectiveDescription !== ''
+  ) {
+    descCandidates.push('');
+  }
+  const normalizedHarness = normalizeOptionalText(core.harnessId);
+  const normalizedProvider = normalizeOptionalText(core.providerId);
+  const normalizedModel = normalizeOptionalText(core.modelId);
+  const normalizedModelSource = normalizeOptionalText(core.modelSource);
+  const normalizedReasoning = normalizeOptionalText(core.reasoning);
+  const allowLegacyEmpty = options?.allowLegacyEmptyProviderModel !== false;
+  const providerCandidates: Array<string | null> = normalizedProvider === null && allowLegacyEmpty
+    ? [null, '']
+    : [normalizedProvider];
+  const modelCandidates: Array<string | null> = normalizedModel === null && allowLegacyEmpty
+    ? [null, '']
+    : [normalizedModel];
+
+  const results: Array<{ digest: string; descriptionValue: string; usesLegacyEmptyProviderModel: boolean }> = [];
+  const seen = new Set<string>();
+  for (const desc of descCandidates) {
+    for (const providerId of providerCandidates) {
+      for (const modelId of modelCandidates) {
+        const digest = computeProjectTaskAutoDigest({
+          topicId: core.topicId,
+          workspaceId,
+          title: core.title,
+          harnessId: normalizedHarness,
+          providerId,
+          modelId,
+          modelSource: normalizedModelSource,
+          reasoning: normalizedReasoning,
+          description: desc,
+        });
+        if (seen.has(digest)) continue;
+        seen.add(digest);
+        results.push({
+          digest,
+          descriptionValue: desc,
+          usesLegacyEmptyProviderModel: providerId === '' || modelId === '',
+        });
+      }
+    }
+  }
+  return results;
 }
 
 export function parseProjectTaskAutoKey(
@@ -302,11 +382,9 @@ function extractProjectTaskOriginCore(rec: {
   const parsedKey = parseProjectTaskAutoKey(rec.idempotencyKey);
   const pickStr = (originKey: string, fallbackKey: string): string | null => {
     if (Object.prototype.hasOwnProperty.call(rec.payload, originKey)) {
-      const v = rec.payload[originKey];
-      return typeof v === 'string' && v ? v : null;
+      return normalizeOptionalText(rec.payload[originKey]);
     }
-    const f = rec.payload[fallbackKey];
-    return typeof f === 'string' && f ? f : null;
+    return normalizeOptionalText(rec.payload[fallbackKey]);
   };
   const effectiveDescription = hasOriginDesc
     ? String(rec.payload._originDescription ?? '').trim()
@@ -316,15 +394,17 @@ function extractProjectTaskOriginCore(rec: {
     : (typeof rec.payload.description === 'string' ? rec.payload.description : '');
   const trimmedRaw = rawDescription.trim();
   const trimmedTitle = rec.title.trim();
-  // 仅对无 _originDescription 的非 req 历史自动键且正文等价标题时，允许兼容 e6deadd 空串摘要格式。
+  // L02：凡正文与标题等价（包括未填描述与显式将标题填入正文），均允许兼容历史空正文自动键。
   const allowEmptyLegacyDesc = Boolean(
-    !hasOriginDesc
-    && parsedKey
-    && parsedKey.mode !== 'req'
+    parsedKey
     && effectiveDescription === trimmedTitle
     && (
-      (trimmedRaw === '' && isLegacyTitleCompatibleSummary(rec.summary, rec.title))
-      || trimmedRaw === trimmedTitle
+      hasOriginDesc
+        ? (trimmedRaw === '' || trimmedRaw === trimmedTitle)
+        : (
+            (trimmedRaw === '' && isLegacyTitleCompatibleSummary(rec.summary, rec.title))
+            || trimmedRaw === trimmedTitle
+          )
     ),
   );
   return {
@@ -350,23 +430,10 @@ function doesAutoKeyDigestMatch(
   core: ProjectTaskOriginCore,
   allowEmptyLegacyDesc: boolean,
 ): boolean {
-  const base = {
-    topicId: core.topicId,
-    workspaceId,
-    title: core.title,
-    harnessId: core.harnessId,
-    providerId: core.providerId,
-    modelId: core.modelId,
-    modelSource: core.modelSource,
-    reasoning: core.reasoning,
-  };
-  if (digest === computeProjectTaskAutoDigest({ ...base, description: core.effectiveDescription })) {
-    return true;
-  }
-  if (allowEmptyLegacyDesc && digest === computeProjectTaskAutoDigest({ ...base, description: '' })) {
-    return true;
-  }
-  return false;
+  return enumerateProjectTaskEquivalentDigests(core, workspaceId, {
+    allowEmptyLegacyDescription: allowEmptyLegacyDesc,
+    allowLegacyEmptyProviderModel: true,
+  }).some(item => item.digest === digest);
 }
 
 /**
@@ -1648,16 +1715,18 @@ export class PersonalAssistantRepository {
     });
   }
 
-  /** K04：持久绑定守望计划时点与真实运行时会话/轮次，供预算抵扣与延迟 task_usage 识别。 */
+  /** K04：持久绑定守望计划时点与真实运行时会话/轮次，供预算抵扣与延迟 task_usage 识别（不覆盖已有非空字段）。 */
   bindWatchOccurrenceRuntimeTurn(
     occurrenceKey: string,
-    sessionId: string,
+    sessionId: string | null,
     turnId: string,
     nowDate = new Date(),
   ): void {
     this.store.run(
       `UPDATE assistant_watch_occurrences
-       SET runtime_session_id=?, runtime_turn_id=?, updated_at=?
+       SET runtime_session_id=coalesce(?, runtime_session_id),
+           runtime_turn_id=coalesce(?, runtime_turn_id),
+           updated_at=?
        WHERE occurrence_key=?`,
       sessionId, turnId, nowDate.toISOString(), occurrenceKey,
     );
@@ -1909,8 +1978,8 @@ export class PersonalAssistantRepository {
       `UPDATE assistant_watch_occurrences
        SET phase=CASE WHEN phase IN ('settled','abandoned') THEN phase ELSE 'evaluated' END,
            observed_at=?, outcome_json=?, usage_json=?,
-           usage_day=coalesce(?, usage_day),
-           usage_timezone=coalesce(?, usage_timezone),
+           usage_day=coalesce(usage_day, ?),
+           usage_timezone=coalesce(usage_timezone, ?),
            runtime_session_id=coalesce(?, runtime_session_id),
            runtime_turn_id=coalesce(?, runtime_turn_id),
            last_error=NULL, updated_at=?
@@ -2875,7 +2944,6 @@ export class PersonalAssistantRepository {
         const draftCore = extractProjectTaskOriginCore(draft);
         const parsedKey = draftCore.parsedKey;
         if (parsedKey) {
-          const originDesc = draftCore.effectiveDescription;
           const candidateKeys = new Set<string>([
             `proj:${parsedKey.turnId}:req:${parsedKey.digest}`,
             `proj:${parsedKey.turnId}:confirm:${parsedKey.digest}`,
@@ -2886,29 +2954,14 @@ export class PersonalAssistantRepository {
             : draftOrigin.kind === 'unspecified'
               ? [null]
               : [];
-          const rawTrimmed = draftCore.rawDescription.trim();
-          const descCandidates = new Set<string>([originDesc]);
-          if (
-            originDesc === draft.title.trim()
-            && (rawTrimmed === '' || rawTrimmed === draft.title.trim())
-          ) {
-            descCandidates.add('');
-          }
           for (const wsCandidate of wsForLookup) {
-            for (const descCandidate of descCandidates) {
-              const d = computeProjectTaskAutoDigest({
-                topicId: draftCore.topicId,
-                workspaceId: wsCandidate,
-                title: draftCore.title,
-                harnessId: draftCore.harnessId,
-                providerId: draftCore.providerId,
-                modelId: draftCore.modelId,
-                modelSource: draftCore.modelSource,
-                reasoning: draftCore.reasoning,
-                description: descCandidate,
-              });
+            const equivalentsForWs = enumerateProjectTaskEquivalentDigests(draftCore, wsCandidate, {
+              allowEmptyLegacyDescription: draftCore.allowEmptyLegacyDesc,
+              allowLegacyEmptyProviderModel: true,
+            });
+            for (const entry of equivalentsForWs) {
               for (const m of ['req', 'confirm', 'direct'] as const) {
-                candidateKeys.add(`proj:${parsedKey.turnId}:${m}:${d}`);
+                candidateKeys.add(`proj:${parsedKey.turnId}:${m}:${entry.digest}`);
               }
             }
           }
@@ -3324,24 +3377,30 @@ export class PersonalAssistantRepository {
     runId?: string;
     outboxId?: string;
   } {
+    const normalizedWorkspaceId = normalizeOptionalText(input.explicitWorkspaceId);
+    const normalizedHarnessId = normalizeOptionalText(input.harnessId);
+    const normalizedProviderId = normalizeOptionalText(input.providerId);
+    const normalizedModelId = normalizeOptionalText(input.modelId);
+    const normalizedModelSource = normalizeOptionalText(input.modelSource) as 'default' | 'native' | 'creaone' | null;
+    const normalizedReasoning = normalizeOptionalText(input.reasoning) as 'auto' | 'low' | 'medium' | 'high' | null;
     const enginePayload: Record<string, unknown> = {
       description: input.effectiveDescription,
-      ...(input.harnessId ? { harnessId: input.harnessId } : {}),
-      ...(input.providerId ? { providerId: input.providerId } : {}),
-      ...(input.modelId ? { modelId: input.modelId } : {}),
-      ...(input.modelSource ? { modelSource: input.modelSource } : {}),
-      ...(input.reasoning ? { reasoning: input.reasoning } : {}),
+      ...(normalizedHarnessId ? { harnessId: normalizedHarnessId } : {}),
+      ...(normalizedProviderId ? { providerId: normalizedProviderId } : {}),
+      ...(normalizedModelId ? { modelId: normalizedModelId } : {}),
+      ...(normalizedModelSource ? { modelSource: normalizedModelSource } : {}),
+      ...(normalizedReasoning ? { reasoning: normalizedReasoning } : {}),
     };
-    const originWsId = input.explicitWorkspaceId ?? null;
+    const originWsId = normalizedWorkspaceId;
     const originMeta: Record<string, unknown> = {
       _originWorkspaceId: originWsId,
       _originDescription: input.effectiveDescription,
       _originRawDescription: input.rawDescription,
-      _originHarnessId: input.harnessId ?? null,
-      _originProviderId: input.providerId ?? null,
-      _originModelId: input.modelId ?? null,
-      _originModelSource: input.modelSource ?? null,
-      _originReasoning: input.reasoning ?? null,
+      _originHarnessId: normalizedHarnessId,
+      _originProviderId: normalizedProviderId,
+      _originModelId: normalizedModelId,
+      _originModelSource: normalizedModelSource,
+      _originReasoning: normalizedReasoning,
     };
     const toResultByStatus = (mapped: AssistantActionDraft): {
       status: 'started' | 'created' | 'awaiting_confirmation' | 'cancelled' | 'expired';
@@ -3424,23 +3483,21 @@ export class PersonalAssistantRepository {
       const visibleDraftWsId = originWsId && this.isWorkspaceAuthorized(originWsId, profile)
         ? originWsId
         : null;
-      const getOriginField = (rec: AssistantActionDraft, originKey: string, fallbackKey: string): string | undefined => {
+      const getOriginField = (rec: AssistantActionDraft, originKey: string, fallbackKey: string): string | null => {
         if (Object.prototype.hasOwnProperty.call(rec.payload, originKey)) {
-          const v = rec.payload[originKey];
-          return typeof v === 'string' && v ? v : undefined;
+          return normalizeOptionalText(rec.payload[originKey]);
         }
-        const f = rec.payload[fallbackKey];
-        return typeof f === 'string' && f ? f : undefined;
+        return normalizeOptionalText(rec.payload[fallbackKey]);
       };
       const matchesCoreFields = (rec: AssistantActionDraft) => (
         rec.draftKind === 'project_task'
         && (rec.topicId ?? null) === input.topicId
         && rec.title === input.title
-        && getOriginField(rec, '_originHarnessId', 'harnessId') === (input.harnessId ?? undefined)
-        && getOriginField(rec, '_originProviderId', 'providerId') === (input.providerId ?? undefined)
-        && getOriginField(rec, '_originModelId', 'modelId') === (input.modelId ?? undefined)
-        && getOriginField(rec, '_originModelSource', 'modelSource') === (input.modelSource ?? undefined)
-        && getOriginField(rec, '_originReasoning', 'reasoning') === (input.reasoning ?? undefined)
+        && getOriginField(rec, '_originHarnessId', 'harnessId') === normalizedHarnessId
+        && getOriginField(rec, '_originProviderId', 'providerId') === normalizedProviderId
+        && getOriginField(rec, '_originModelId', 'modelId') === normalizedModelId
+        && getOriginField(rec, '_originModelSource', 'modelSource') === normalizedModelSource
+        && getOriginField(rec, '_originReasoning', 'reasoning') === normalizedReasoning
       );
       let cachedAllWsIds: string[] | null = null;
       const getAllWsIds = () => {
@@ -3552,7 +3609,8 @@ export class PersonalAssistantRepository {
           candidates.push({
             row: legacyRow,
             mapped: mapDraft(legacyRow),
-            allowEmpty: legacy.descriptionValue.trim() === '' && input.rawDescription.trim() === '',
+            // L02：只要当前有效正文等价于标题，即允许匹配历史空正文旧键（不同正文严格拒绝）。
+            allowEmpty: legacy.descriptionValue.trim() === '' && input.effectiveDescription === input.title.trim(),
             isLegacy: true,
             directFlag: legacy.directFlag,
           });

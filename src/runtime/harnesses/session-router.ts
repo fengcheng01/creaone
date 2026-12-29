@@ -1491,6 +1491,7 @@ export class SessionRouter {
       } else if (needsWorktreeVerification) {
         publishedSwitchInTask = true;
         task = Promise.resolve().then(async () => {
+          let nativeCommitted = false;
           try {
             controller.signal.throwIfAborted();
             await verifyExactRunWorktreeAsync(controller.signal);
@@ -1515,14 +1516,20 @@ export class SessionRouter {
               startedAt: executionStartedAt,
               ...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
             });
+            nativeCommitted = true;
+            if (promotedAssistantEngine) this.onAssistantTopicEnginePromoted?.(id);
             readiness.resolve();
+            if (queuedMessage) this.publish('user_message', queuedMessage);
+            if (event) this.publish('harness_switched', event, turnId, selectedEventId);
             return await running;
           } catch (error) {
-            readiness.reject(error);
-            try {
-              rejectQueued?.(error);
-            } catch {
-              // 队列状态写入失败不能覆盖本轮真实错误；原队列项仍会保留。
+            if (!nativeCommitted) {
+              readiness.reject(error);
+              try {
+                rejectQueued?.(error);
+              } catch {
+                // 队列状态写入失败不能覆盖本轮真实错误；原队列项仍会保留。
+              }
             }
             throw error;
           }

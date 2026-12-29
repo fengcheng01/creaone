@@ -1615,6 +1615,12 @@ export class PersonalAssistantService {
                         _usageTimezone: tzNow,
                       };
                   const rt = extractRuntimeTurn(recoveredOutcome, persisted, cachedEval);
+                  // L04 恢复双保险：结算清空 outcome_json 前，先将从历史 evidence 提取出的轮次持久绑定到槽位。
+                  if (rt.turnId && (!persisted.runtimeTurnId || (rt.sessionId && !persisted.runtimeSessionId))) {
+                    try {
+                      this.repository.bindWatchOccurrenceRuntimeTurn(occurrenceKey, rt.sessionId, rt.turnId, this.now());
+                    } catch { /* 绑定失败时保留原 outcome，继续按既有路径处理 */ }
+                  }
                   recordUsageThenSettle(
                     watch,
                     occurrenceKey,
@@ -1816,6 +1822,7 @@ export class PersonalAssistantService {
             }
 
             // 5. 先持久化领取（claimed），再执行真实探针或受限完整轮次检查。
+            let claimedRecord: ReturnType<PersonalAssistantRepository['getWatchOccurrence']> | null = null;
             try {
               const claimed = this.repository.claimWatchOccurrence({
                 occurrenceKey,
@@ -1827,6 +1834,7 @@ export class PersonalAssistantService {
                 skipped += 1;
                 continue;
               }
+              claimedRecord = claimed.record;
             } catch (error) {
               firstStorageError ??= error;
               skipped += 1;
@@ -1865,7 +1873,9 @@ export class PersonalAssistantService {
             const durationMs = Math.max(0, Date.now() - startedAt);
             const observedDate = this.now();
             const observedAt = observedDate.toISOString();
-            const usageTz = this.getProfile().timezone;
+            // L06：单次检查的统计日与时区以领取瞬间冻结的值为唯一权威，不因跨午夜或中途改时区漂移。
+            const usageTz = claimedRecord?.usageTimezone || this.getProfile().timezone;
+            const usageDay = claimedRecord?.usageDay || localDay(observedDate, usageTz);
             const runtimeSessionId = typeof outcome.evidence?.sessionId === 'string' && outcome.evidence.sessionId
               ? outcome.evidence.sessionId : null;
             const runtimeTurnId = typeof outcome.evidence?.turnId === 'string' && outcome.evidence.turnId
@@ -1876,7 +1886,7 @@ export class PersonalAssistantService {
               outputTokens: outcome.usage?.outputTokens ?? 0,
               durationMs: outcome.usage?.durationMs ?? durationMs,
               ...(outcome.usage?.costUsd !== undefined ? { costUsd: outcome.usage.costUsd } : {}),
-              _usageDay: localDay(observedDate, usageTz),
+              _usageDay: usageDay,
               _usageTimezone: usageTz,
             };
             // 先缓存到进程内存兜底（一并记录运行时轮次 ID），再立即落盘 evaluated 状态。
