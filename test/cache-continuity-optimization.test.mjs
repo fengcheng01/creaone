@@ -385,7 +385,8 @@ test('验收F：CodexAdapter 与 AcpAdapter 受控空闲回收与连接池复用
   const mockSpawn = () => {
     spawns += 1;
     const child = new EventEmitter();
-    child.pid = 10_000 + spawns;
+    // 内存模拟进程不分配真实 OS PID，避免 stopCli 在 Windows 上调用 taskkill 误杀或超时。
+    child.pid = undefined;
     child.exitCode = null;
     child.signalCode = null;
     child.stdin = new PassThrough();
@@ -443,7 +444,7 @@ test('验收F：CodexAdapter 与 AcpAdapter 受控空闲回收与连接池复用
   );
   const texts1 = [];
   await acp.run({
-    sessionId: 's-pool', turnId: 't1', cwd: '/tmp', input: { content: 'hi 1' },
+    sessionId: 's-pool', turnId: 't1', cwd: tmpdir(), input: { content: 'hi 1' },
     signal: new AbortController().signal, executablePath: process.execPath, depth: 0,
   }, {
     bind: () => {}, approve: async () => false,
@@ -454,7 +455,7 @@ test('验收F：CodexAdapter 与 AcpAdapter 受控空闲回收与连接池复用
 
   const texts2 = [];
   await acp.run({
-    sessionId: 's-pool', turnId: 't2', cwd: '/tmp', input: { content: 'hi 2' },
+    sessionId: 's-pool', turnId: 't2', cwd: tmpdir(), input: { content: 'hi 2' },
     signal: new AbortController().signal, executablePath: process.execPath, depth: 0,
     externalSessionId: 'acp-pool-sid',
   }, {
@@ -464,8 +465,8 @@ test('验收F：CodexAdapter 与 AcpAdapter 受控空闲回收与连接池复用
   assert.equal(spawns, 1, '空闲窗口内连续 2 轮同会话必须复用同一存活 ACP 进程');
   assert.equal(texts2.join(''), 'turn-2', '复用进程后第 2 轮通知必须准确路由到第 2 轮回调');
 
-  // 等待空闲窗口到期自动回收进程
-  await new Promise(r => setTimeout(r, 320));
+  // 使用有界条件等待取代固定延时，确认空闲窗口到期后自动回收进程。
+  await waitUntil(() => killed >= 1, 5_000, 20);
   assert.ok(killed >= 1, '超过完整空闲窗口后必须自动销毁空闲 ACP 进程');
   await acp.close();
 });

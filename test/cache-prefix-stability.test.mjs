@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
@@ -13,7 +13,45 @@ import { PromptCacheDiagnosticsStore } from '../src/runtime/prompt-cache-diagnos
 import { TaskBudgetLedger } from '../src/runtime/task-budget.ts';
 import { compareSimulatedPrefix, inspectOutboundSegments, startMockModelUpstream } from './helpers/mock-model-upstream.mjs';
 
-const CACHED_CLAUDE_BIN = '/Users/tangh/.cache/magpie/claude-code/2.1.337/claude';
+/**
+ * 解析离线测试可用的 Claude Code 二进制：
+ * - 优先使用显式环境变量 CREAONE_TEST_CLAUDE_BIN 或 CLAUDE_CODE_TEST_BIN（显式指定但不存在时直接返回 undefined）；
+ * - 否则按当前用户目录探测常见缓存路径（兼容 macOS/Linux/Windows）；缺失时返回 undefined 以跳过真实 CLI 用例。
+ */
+function resolveTestClaudeBinary() {
+  const explicit = process.env.CREAONE_TEST_CLAUDE_BIN?.trim() || process.env.CLAUDE_CODE_TEST_BIN?.trim();
+  if (explicit) {
+    return existsSync(explicit) ? explicit : undefined;
+  }
+  const cacheRoots = [
+    join(homedir(), '.cache', 'magpie', 'claude-code'),
+    process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'magpie', 'claude-code') : '',
+  ].filter(Boolean);
+  const candidates = process.platform === 'win32'
+    ? ['claude.exe', 'claude.cmd', 'claude']
+    : ['claude'];
+  for (const root of cacheRoots) {
+    if (!existsSync(root)) continue;
+    let versions = [];
+    try {
+      versions = readdirSync(root).sort().reverse();
+    } catch {
+      continue;
+    }
+    for (const version of versions) {
+      for (const name of candidates) {
+        const fullPath = join(root, version, name);
+        if (existsSync(fullPath)) return fullPath;
+      }
+    }
+  }
+  return undefined;
+}
+
+const TEST_CLAUDE_BIN = resolveTestClaudeBinary();
+const CLAUDE_SKIP_REASON = TEST_CLAUDE_BIN
+  ? false
+  : '未找到可用的测试 Claude Code 二进制（可通过 CREAONE_TEST_CLAUDE_BIN 指定）';
 
 test('验收3a：Anthropic→Chat 桥接保持首部 system 稳定，动态 system 保留原位且 schema 键序稳定', () => {
   const staticSys = 'STATIC_SYSTEM_' + 'S'.repeat(16_000);
@@ -83,7 +121,7 @@ test('验收3b：工具调用与 tool_result 配对在桥接转换后完整保�
   assert.equal(translated.messages[3].tool_call_id, 'tu_1');
 });
 
-test('验收3c：真实 Claude Code 2.1.337 CLI 离线经 Relay 桥接多轮调用保持工具与前缀稳定', { skip: !existsSync(CACHED_CLAUDE_BIN), timeout: 45_000 }, async t => {
+test('验收3c：真实 Claude Code CLI 离线经 Relay 桥接多轮调用保持工具与前缀稳定', { skip: CLAUDE_SKIP_REASON, timeout: 45_000 }, async t => {
   const workDir = mkdtempSync(join(tmpdir(), 'creaone-cc-prefix-ws-'));
   const cfgDir = mkdtempSync(join(tmpdir(), 'creaone-cc-prefix-cfg-'));
   writeFileSync(join(workDir, 'sample.txt'), 'creaone-real-cli-cache-check\n');
@@ -130,7 +168,7 @@ test('验收3c：真实 Claude Code 2.1.337 CLI 离线经 Relay 桥接多轮调�
   const env = buildClaudeSharedModelEnvironment({
     baseUrl: lease.baseUrl, token: lease.token, protocol: 'anthropic-messages',
     modelId: 'bridge-test', identity: lease.identity, expiresAt: lease.expiresAt,
-  }, { ...process.env, CLAUDE_CONFIG_DIR: cfgDir, HOME: cfgDir });
+  }, { ...process.env, CLAUDE_CONFIG_DIR: cfgDir, HOME: cfgDir, USERPROFILE: cfgDir });
 
   async function invokeClaude(prompt, resume) {
     const args = [
@@ -140,7 +178,7 @@ test('验收3c：真实 Claude Code 2.1.337 CLI 离线经 Relay 桥接多轮调�
       '--tools', 'Read,Glob,Grep', '--model', 'bridge-test',
     ];
     if (resume) args.push('--resume', resume);
-    const child = spawn(CACHED_CLAUDE_BIN, args, { cwd: workDir, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(TEST_CLAUDE_BIN, args, { cwd: workDir, env, stdio: ['pipe', 'pipe', 'pipe'] });
     let sessionId = '';
     const rl = createInterface({ input: child.stdout });
     child.stdin.write(JSON.stringify({ type: 'user', message: { role: 'user', content: prompt }, parent_tool_use_id: null, session_id: '' }) + '\n');
@@ -188,7 +226,7 @@ test('验收3c：真实 Claude Code 2.1.337 CLI 离线经 Relay 桥接多轮调�
   }
 });
 
-test('验收3d：真实 Claude Code 2.1.337 CLI 多轮返工离线回归（原生会话复用+前缀稳定+增量投递+预算1:1精准计量）', { skip: !existsSync(CACHED_CLAUDE_BIN), timeout: 60_000 }, async t => {
+test('验收3d：真实 Claude Code CLI 多轮返工离线回归（原生会话复用+前缀稳定+增量投递+预算1:1精准计量）', { skip: CLAUDE_SKIP_REASON, timeout: 60_000 }, async t => {
   // 注意：本测试验证的是本地模拟上游下的真实出站前缀稳定率与会话/预算一致性，
   // 真实厂商线上的 KV Cache 命中率仍需另行小额预算实测。
   const workDir = mkdtempSync(join(tmpdir(), 'creaone-cc-rework-ws-'));
@@ -247,7 +285,7 @@ test('验收3d：真实 Claude Code 2.1.337 CLI 多轮返工离线回归（原�
   const env = buildClaudeSharedModelEnvironment({
     baseUrl: lease.baseUrl, token: lease.token, protocol: 'anthropic-messages',
     modelId: 'bridge-rework', identity: lease.identity, expiresAt: lease.expiresAt,
-  }, { ...process.env, CLAUDE_CONFIG_DIR: cfgDir, HOME: cfgDir });
+  }, { ...process.env, CLAUDE_CONFIG_DIR: cfgDir, HOME: cfgDir, USERPROFILE: cfgDir });
 
   async function invokeClaude(prompt, resume) {
     const args = [
@@ -257,7 +295,7 @@ test('验收3d：真实 Claude Code 2.1.337 CLI 多轮返工离线回归（原�
       '--tools', 'Read,Glob,Grep', '--model', 'bridge-rework',
     ];
     if (resume) args.push('--resume', resume);
-    const child = spawn(CACHED_CLAUDE_BIN, args, { cwd: workDir, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(TEST_CLAUDE_BIN, args, { cwd: workDir, env, stdio: ['pipe', 'pipe', 'pipe'] });
     let sessionId = '';
     const rl = createInterface({ input: child.stdout });
     child.stdin.write(JSON.stringify({ type: 'user', message: { role: 'user', content: prompt }, parent_tool_use_id: null, session_id: '' }) + '\n');
