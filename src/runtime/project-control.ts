@@ -20,6 +20,8 @@ import { detectGitRepo, detectGitRepoStrictAsync, git } from '../storage/git-che
 import {
   GitWorktrees,
   normalizeComparableWorktreePath,
+  readRepoIdentity,
+  resolveGitCommonDir,
   resolveWorktreeCommonDir,
 } from '../storage/git-worktrees.ts';
 import { PersonalAssistantRepository } from '../storage/personal-assistant-repository.ts';
@@ -244,6 +246,7 @@ export class ProjectControlService {
         workspaceId: string;
         worktreePath: string;
         worktreeBranch?: string | null;
+        worktreeRepoId?: string | null;
         baseSha?: string | null;
         targetSha?: string | null;
       }>;
@@ -253,7 +256,7 @@ export class ProjectControlService {
         item.workspaceId,
         item.worktreePath,
         item.worktreeBranch,
-        { baseSha: item.baseSha, targetSha: item.targetSha },
+        { baseSha: item.baseSha, targetSha: item.targetSha, worktreeRepoId: item.worktreeRepoId ?? null },
       );
       // L08/M06：仅在目录与原仓库 Git worktree 登记均正面核验清理成功后才清空数据库路径。
       if (cleaned.ok) {
@@ -370,6 +373,7 @@ export class ProjectControlService {
     baseSha?: string | null;
     worktreeId?: string | null;
     worktreePath?: string | null;
+    worktreeRepoId?: string | null;
     worktreeEphemeral?: boolean;
     assignmentRevision?: number;
   }): ExecutionRun {
@@ -400,6 +404,7 @@ export class ProjectControlService {
       dagRunId: null,
       worktreeId: input.worktreeId ?? null,
       worktreePath: input.worktreePath ?? null,
+      worktreeRepoId: input.worktreeRepoId ?? null,
       worktreeEphemeral: input.worktreeEphemeral ?? false,
       baseSha: input.baseSha ?? null,
       targetSha: input.targetSha ?? null,
@@ -825,7 +830,7 @@ export class ProjectControlService {
     workspaceId: string,
     worktreePath: string | null | undefined,
     worktreeBranch?: string | null,
-    expectedCommits?: { baseSha?: string | null; targetSha?: string | null },
+    expectedMeta?: { baseSha?: string | null; targetSha?: string | null; worktreeRepoId?: string | null },
   ): Promise<{ ok: boolean; error?: string }> {
     if (!worktreePath) return { ok: true };
     try {
@@ -842,16 +847,28 @@ export class ProjectControlService {
         rootPath = null;
       }
       const repo = rootPath ? detectGitRepo(rootPath) : null;
+      const expectedRepoId = expectedMeta?.worktreeRepoId ?? null;
+
+      // N06：目录已消失时必须先核验当前仓库身份与建树时记录的原仓库完全一致（克隆/原路径替换绝不携带原标记）。
+      if (!preCommon && repo && expectedRepoId) {
+        const repoCommon = await resolveGitCommonDir(repo);
+        if (!repoCommon || readRepoIdentity(repoCommon) !== expectedRepoId) {
+          const error = '当前仓库与建树时的原仓库身份不一致，保留路径待原仓库恢复';
+          console.error('[ProjectControl] 清理临时工作树失败', { workspaceId, worktreePath, expectedRepoId, error });
+          return { ok: false, error };
+        }
+      }
+
       // M07：空分支名显式传 null，严禁再填 'creaone/wt/0' 占位符。
       const safeBranch = worktreeBranch && worktreeBranch.trim() ? worktreeBranch.trim() : null;
-      await this.worktrees.removeWorktree(repo, worktreePath, safeBranch);
+      await this.worktrees.removeWorktree(repo, worktreePath, safeBranch, { expectedRepoId });
       if (existsSync(worktreePath)) {
         const error = '临时工作树目录仍然存在';
         console.error('[ProjectControl] 清理临时工作树失败', { workspaceId, worktreePath, error });
         return { ok: false, error };
       }
 
-      // M06：确认可核验的原仓库目标。
+      // M06/N06：确认可核验的原仓库目标。
       let verifyCwd: string | null = null;
       let gitDirArgs: string[] = [];
       let isGitDir = false;
@@ -860,14 +877,23 @@ export class ProjectControlService {
         gitDirArgs = ['--git-dir', preCommon];
         isGitDir = true;
       } else if (repo) {
-        const expectedCommit = expectedCommits?.targetSha || expectedCommits?.baseSha || null;
-        if (expectedCommit) {
-          try {
-            await git(repo, ['cat-file', '-e', `${expectedCommit}^{commit}`]);
-          } catch {
-            const error = '工作区已指向其他仓库，无法核验原仓库工作树登记';
-            console.error('[ProjectControl] 清理临时工作树失败', { workspaceId, worktreePath, error });
+        if (expectedRepoId) {
+          const repoCommon = await resolveGitCommonDir(repo);
+          if (!repoCommon || readRepoIdentity(repoCommon) !== expectedRepoId) {
+            const error = '当前仓库与建树时的原仓库身份不一致，保留路径待原仓库恢复';
+            console.error('[ProjectControl] 清理临时工作树失败', { workspaceId, worktreePath, expectedRepoId, error });
             return { ok: false, error };
+          }
+        } else {
+          const expectedCommit = expectedMeta?.targetSha || expectedMeta?.baseSha || null;
+          if (expectedCommit) {
+            try {
+              await git(repo, ['cat-file', '-e', `${expectedCommit}^{commit}`]);
+            } catch {
+              const error = '工作区已指向其他仓库，无法核验原仓库工作树登记';
+              console.error('[ProjectControl] 清理临时工作树失败', { workspaceId, worktreePath, error });
+              return { ok: false, error };
+            }
           }
         }
         verifyCwd = repo;
@@ -907,7 +933,7 @@ export class ProjectControlService {
       run.workspaceId,
       run.worktreePath,
       run.worktreeBranch,
-      { baseSha: run.baseSha, targetSha: run.targetSha },
+      { baseSha: run.baseSha, targetSha: run.targetSha, worktreeRepoId: run.worktreeRepoId ?? null },
     );
     if (cleaned.ok) {
       await this.write({ type: 'clearWorktree', runId: run.id }).catch(() => {});
@@ -944,6 +970,7 @@ export class ProjectControlService {
     let baseSha: string | null = null;
     let worktreePath: string | null = null;
     let worktreeId: string | null = null;
+    let worktreeRepoId: string | null = null;
     if (rootPath) {
       const repo = detectGitRepo(rootPath);
       if (repo) {
@@ -952,11 +979,13 @@ export class ProjectControlService {
         else if (input.targetRef) targetSha = await this.resolveCommit(repo, input.targetRef);
         else targetSha = baseSha;
         worktreeId = randomUUID();
-        worktreePath = (await this.worktrees.createDetachedWorktree(repo, session.id, worktreeId, targetSha)).worktreePath;
+        const createdDetached = await this.worktrees.createDetachedWorktree(repo, session.id, worktreeId, targetSha);
+        worktreePath = createdDetached.worktreePath;
+        worktreeRepoId = createdDetached.worktreeRepoId;
         try {
           await this.assertWorktreeCommit(worktreePath, targetSha);
         } catch (error) {
-          await this.cleanupWorktree(task.workspaceId, worktreePath);
+          await this.cleanupWorktree(task.workspaceId, worktreePath, null, { worktreeRepoId });
           throw error;
         }
       }
@@ -964,7 +993,7 @@ export class ProjectControlService {
     const run = this.buildRun({
       task, session, harnessId, trigger: 'review', jobKind: 'regression',
       requestId: input.requestId, config: assignInput,
-      targetSha, baseSha, worktreeId, worktreePath, worktreeEphemeral: Boolean(worktreePath),
+      targetSha, baseSha, worktreeId, worktreePath, worktreeRepoId, worktreeEphemeral: Boolean(worktreePath),
     });
     const payload = this.deliveryPayload(
       assignInput,
@@ -1276,6 +1305,7 @@ export class ProjectControlService {
     meta?: {
       worktreePath: string;
       worktreeBranch?: string | null;
+      worktreeRepoId?: string | null;
       baseSha?: string | null;
       initialHeadSha?: string | null;
       initialStatusSnapshot?: string | null;
@@ -1314,7 +1344,7 @@ export class ProjectControlService {
       workspaceId,
       meta.worktreePath,
       meta.worktreeBranch,
-      { baseSha: meta.baseSha, targetSha: meta.initialHeadSha },
+      { baseSha: meta.baseSha, targetSha: meta.initialHeadSha, worktreeRepoId: meta.worktreeRepoId ?? null },
     );
     if (!cleaned.ok) return false;
     await this.write({ type: 'clearWorktree', runId }).catch(() => {});
@@ -1532,6 +1562,7 @@ export class ProjectControlService {
           worktreePath: string;
           worktreeBranch: string;
           worktreeBaseTree: string;
+          worktreeRepoId?: string | null;
           baseSha: string | null;
           initialHeadSha?: string | null;
           initialStatusSnapshot?: string | null;
@@ -1568,7 +1599,7 @@ export class ProjectControlService {
         promptToSend: `【执行边界提示：目标项目为非 Git 目录，直接在目标工作空间「${wsRoot}」内按标准审批边界执行。】\n\n${prompt}`,
       };
     }
-    let createdWorktree: { worktreePath: string; worktreeBranch: string; baseTree: string } | undefined;
+    let createdWorktree: { worktreePath: string; worktreeBranch: string; baseTree: string; worktreeRepoId?: string | null } | undefined;
     let baseSha: string | null = null;
     let initialHeadSha: string | null = null;
     let initialStatusSnapshot: string | null = null;
@@ -1590,6 +1621,7 @@ export class ProjectControlService {
       const wtMeta = {
         worktreePath: createdWorktree.worktreePath,
         worktreeBranch: createdWorktree.worktreeBranch,
+        worktreeRepoId: createdWorktree.worktreeRepoId ?? null,
         baseSha,
         initialHeadSha,
         initialStatusSnapshot,
@@ -1614,6 +1646,7 @@ export class ProjectControlService {
           worktreePath: createdWorktree.worktreePath,
           worktreeBranch: createdWorktree.worktreeBranch,
           worktreeBaseTree: createdWorktree.baseTree,
+          worktreeRepoId: createdWorktree.worktreeRepoId ?? null,
           baseSha,
           initialHeadSha,
           initialStatusSnapshot,
@@ -1719,6 +1752,7 @@ export class ProjectControlService {
       worktreePath: string;
       worktreeBranch: string;
       worktreeBaseTree: string;
+      worktreeRepoId?: string | null;
       baseSha: string | null;
       initialHeadSha?: string | null;
       initialStatusSnapshot?: string | null;

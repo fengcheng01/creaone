@@ -1095,6 +1095,8 @@ export async function startRuntime({
           { forceReadOnly: true, disableOrchestration: true },
         );
         turnId = started.turnId;
+        // N02：agent.start 返回后立即同步绑定轮次关联，确保内置引擎同步发出的 revision=1 首帧用量快照能命中冻结领取日。
+        ctx.onRuntimeTurnStarted?.({ sessionId: checkSession.id, turnId });
         const settled = await new Promise<{
           type: 'turn_completed' | 'turn_error' | 'aborted' | 'prestart_error';
           data: Record<string, unknown>;
@@ -1107,12 +1109,10 @@ export async function startRuntime({
           }, 120_000);
           timer.unref?.();
           watchTurnWaiters.set(turnId, { text: '', resolve, timer });
-          // M04：仅在 started.ready 完成（预检通过、即将/已启动适配器）时才绑定 runtimeTurnId；
-          // ready 拒绝证明尚未发起模型请求，显式返回 prestart_error 并豁免预占。
+          // M04/N02：started.ready 拒绝证明尚未启动模型请求，返回 prestart_error 并通过 prestartFailed 豁免预占、清理轮次绑定。
           void started.ready.then(
             () => {
               readyResolved = true;
-              ctx.onRuntimeTurnStarted?.({ sessionId: checkSession.id, turnId });
             },
             error => {
               const existing = watchTurnWaiters.get(turnId);
@@ -1136,6 +1136,7 @@ export async function startRuntime({
             evidence: { sessionId: checkSession.id, harnessId },
             usageTrackedByRuntime: true,
             noModelExecution: true,
+            prestartFailed: true,
           };
         }
         if (settled.type === 'aborted') {
@@ -1211,8 +1212,8 @@ export async function startRuntime({
           error: msg, summary: `检查启动失败：${msg}`,
           evidence: { sessionId: checkSession.id, ...(!notStarted ? { turnId } : {}), harnessId },
           usageTrackedByRuntime: true,
-          // L05/M04：仅在未取得 turnId 或 ready 尚未完成（尚未发起任何模型请求）时明确标记未执行。
-          ...(notStarted ? { noModelExecution: true } : {}),
+          // L05/M04/N02：仅在未取得 turnId 或 ready 尚未完成（尚未发起任何模型请求）时明确标记未执行。
+          ...(notStarted ? { noModelExecution: true, prestartFailed: true } : {}),
         };
       } finally {
         if (turnId) {

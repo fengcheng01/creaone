@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -82,6 +82,44 @@ export function normalizeComparableWorktreePath(targetPath: string): string {
   return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
 }
 
+const REPO_IDENTITY_FILE = 'creaone-repo-id';
+
+/** 通过 git rev-parse --git-common-dir 解析仓库的绝对 common dir（无 allowFailure，失败返回 null）。 */
+export async function resolveGitCommonDir(repoRoot: string): Promise<string | null> {
+  try {
+    const raw = (await git(repoRoot, ['rev-parse', '--git-common-dir'])).toString('utf8').trim();
+    return raw ? resolve(repoRoot, raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 只读读取原仓库私有身份标记（位于 .git/ 下，绝不会被 git clone 复制）。 */
+export function readRepoIdentity(commonDir: string): string | null {
+  try {
+    const file = join(commonDir, REPO_IDENTITY_FILE);
+    if (!existsSync(file)) return null;
+    const value = readFileSync(file, 'utf8').trim();
+    return value || null;
+  } catch {
+    return null;
+  }
+}
+
+/** 确保原仓库存在唯一的私有身份标记（wx 原子创建，防止并发覆盖）。 */
+export function ensureRepoIdentity(commonDir: string): string | null {
+  const existing = readRepoIdentity(commonDir);
+  if (existing) return existing;
+  try {
+    const file = join(commonDir, REPO_IDENTITY_FILE);
+    const created = randomUUID();
+    writeFileSync(file, `${created}\n`, { encoding: 'utf8', flag: 'wx' });
+    return created;
+  } catch {
+    return readRepoIdentity(commonDir);
+  }
+}
+
 /** 仅依据双向指针定位工作树所属原仓库的 common git dir（不触碰其他工作树）。 */
 export function resolveWorktreeCommonDir(path: string): string | null {
   return worktreeCommonDir(path);
@@ -159,14 +197,18 @@ export class GitWorktrees {
     const head = text(await git(repoRoot, ['rev-parse', '--verify', 'HEAD'], { allowFailure: true }));
     const commit = text(await git(repoRoot, ['-c', 'user.name=CreaOne', '-c', 'user.email=worktree@creaone.local',
       '-c', 'commit.gpgSign=false', 'commit-tree', baseTree, ...(head ? ['-p', head] : []), '-m', 'CreaOne 派单工作树基线']));
+    const commonDir = await resolveGitCommonDir(repoRoot);
+    const worktreeRepoId = commonDir ? ensureRepoIdentity(commonDir) : null;
     let branchCreated = false;
     try {
       await git(repoRoot, ['branch', worktreeBranch, commit]);
       branchCreated = true;
+      // N03：为本工作树写入专属基线锚点 ref，后续目录消失时必须核对原仓库基线未改指才允许删分支。
+      await git(repoRoot, ['update-ref', this.baseRef(worktreePath), commit]);
       await git(repoRoot, ['worktree', 'add', '--', worktreePath, worktreeBranch]);
-      return { worktreePath, worktreeBranch, baseTree };
+      return { worktreePath, worktreeBranch, baseTree, worktreeRepoId };
     } catch (error) {
-      if (branchCreated) await this.removeWorktree(repoRoot, worktreePath, worktreeBranch);
+      if (branchCreated) await this.removeWorktree(repoRoot, worktreePath, worktreeBranch, { expectedRepoId: worktreeRepoId });
       throw error;
     }
   }
@@ -185,12 +227,14 @@ export class GitWorktrees {
     mkdirSync(dirname(worktreePath), { recursive: true, mode: 0o700 });
     workspacePath(this.home, relative(this.home, worktreePath), true);
     if (existsSync(worktreePath)) throw new ApiError(40301, '审查工作树目录已存在');
+    const commonDir = await resolveGitCommonDir(repoRoot);
+    const worktreeRepoId = commonDir ? ensureRepoIdentity(commonDir) : null;
     try {
       await git(repoRoot, ['worktree', 'add', '--detach', '--', worktreePath, targetSha]);
-      return { worktreePath, worktreeBranch: '', baseTree: targetSha };
+      return { worktreePath, worktreeBranch: '', baseTree: targetSha, worktreeRepoId };
     } catch (error) {
       // M07：分离头指针工作树不拥有分支，回滚时显式传 null 严禁误删占位分支。
-      await this.removeWorktree(repoRoot, worktreePath, null).catch(() => {});
+      await this.removeWorktree(repoRoot, worktreePath, null, { expectedRepoId: worktreeRepoId }).catch(() => {});
       throw error;
     }
   }
@@ -212,6 +256,10 @@ export class GitWorktrees {
 
   private candidateRef(path: string) {
     return 'refs/creaone/worktrees/' + segment(basename(dirname(path))) + '/' + segment(basename(path)) + '/candidate';
+  }
+
+  private baseRef(path: string) {
+    return 'refs/creaone/worktree-bases/' + segment(basename(dirname(path))) + '/' + segment(basename(path));
   }
 
   private async agentCandidateTree(repoRoot: string, worktreePath: string) {
@@ -431,27 +479,65 @@ export class GitWorktrees {
     return pruneSingleWorktreeAdminEntry(commonDir, path);
   }
 
-  async removeWorktree(repoRoot: string | null, worktreePath: string, branch?: string | null) {
+  async removeWorktree(
+    repoRoot: string | null,
+    worktreePath: string,
+    branch?: string | null,
+    options?: { expectedRepoId?: string | null },
+  ) {
     const path = this.pathInPool(worktreePath);
     const expectedBranch = 'creaone/wt/' + basename(path).slice(0, 8);
     const normalizedBranch = typeof branch === 'string' && branch.trim() ? branch.trim() : null;
     if (normalizedBranch && !/^creaone\/wt\/[a-z0-9_-]{1,8}$/iu.test(normalizedBranch)) throw denied();
     const repo = repoRoot && detectGitRepo(repoRoot) === repoRoot && repoRoot !== path ? repoRoot : null;
+    const pathExists = existsSync(path);
     // 已登记的工作树可能还在，但工作区路径已指向另一个仓库。
-    const common = worktreeCommonDir(path);
+    const common = pathExists ? worktreeCommonDir(path) : null;
+    let commonDir: string | null = common;
+    if (!commonDir && repo) {
+      commonDir = await resolveGitCommonDir(repo);
+    }
+    // N03/N06：目录已消失且提供了 expectedRepoId 时，必须先确认当前仓库就是建树时的原仓库；
+    // 身份不匹配（如相同提交历史的克隆或被替换仓库）绝不触碰该仓库的任何分支、ref 或登记。
+    if (!pathExists && options?.expectedRepoId) {
+      if (!commonDir || readRepoIdentity(commonDir) !== options.expectedRepoId) {
+        console.warn('[GitWorktrees] 跳过清理：当前仓库与建树时的原仓库身份不一致', {
+          worktreePath: path,
+          expectedRepoId: options.expectedRepoId,
+        });
+        return;
+      }
+    }
     const cwd = common ?? repo;
     const gitDir = common ? ['--git-dir', common] : [];
 
-    // M07：只有分支名严格匹配本工作树任务标识，且目标目录仍检出该分支（或目录已不存在）时才允许删除分支。
-    let canDeleteBranch = Boolean(normalizedBranch && normalizedBranch === expectedBranch);
-    if (canDeleteBranch && existsSync(path)) {
-      try {
-        const symRef = text(await git(path, ['symbolic-ref', '-q', 'HEAD'], { allowFailure: true }));
-        if (symRef !== `refs/heads/${normalizedBranch}`) {
-          canDeleteBranch = false;
+    // M07/N03：只有严格证明归属且拿到 expectedBranchOldOid 时，才允许通过 CAS 原子删除分支。
+    let expectedBranchOldOid: string | null = null;
+    if (cwd && normalizedBranch && normalizedBranch === expectedBranch) {
+      if (pathExists && common) {
+        try {
+          const symRef = text(await git(path, ['symbolic-ref', '-q', 'HEAD'], { allowFailure: true }));
+          if (symRef === `refs/heads/${normalizedBranch}`) {
+            const oid = text(await git(path, ['rev-parse', '--verify', 'HEAD'], { allowFailure: true }));
+            if (oid) expectedBranchOldOid = oid;
+          }
+        } catch {
+          expectedBranchOldOid = null;
         }
-      } catch {
-        canDeleteBranch = false;
+      } else if (!pathExists) {
+        // N03：目录已消失时必须核验专属基线锚点 baseRef 与当前分支指向完全一致；缺失或已改指一律保留分支。
+        const baseOid = text(await git(cwd, [...gitDir, 'rev-parse', '--verify', this.baseRef(path)], { allowFailure: true }));
+        const currentOid = text(await git(cwd, [...gitDir, 'rev-parse', '--verify', `refs/heads/${normalizedBranch}`], { allowFailure: true }));
+        if (baseOid && currentOid && baseOid === currentOid) {
+          expectedBranchOldOid = baseOid;
+        } else if (currentOid) {
+          console.warn('[GitWorktrees] 跳过删除分支：缺少原仓库基线归属依据或分支已改指其他提交', {
+            worktreePath: path,
+            branch: normalizedBranch,
+            baseOid: baseOid || null,
+            currentOid,
+          });
+        }
       }
     }
 
@@ -461,22 +547,11 @@ export class GitWorktrees {
     await rm(this.pathInPool(path), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
     if (cwd) {
       // M02：只定向清除当前目标 worktreePath 对应的单一管理目录，彻底禁止全仓 git worktree prune。
-      let commonDir = common;
-      if (!commonDir) {
-        try {
-          const rawCommon = text(await git(cwd, [...gitDir, 'rev-parse', '--git-common-dir']));
-          if (rawCommon) commonDir = resolve(cwd, rawCommon);
-        } catch {
-          commonDir = null;
-        }
-      }
       if (commonDir && existsSync(commonDir)) {
         await pruneSingleWorktreeAdminEntry(commonDir, path);
       }
-      await git(cwd, [...gitDir, 'update-ref', '-d', this.readyRef(path)], { allowFailure: true });
-      await git(cwd, [...gitDir, 'update-ref', '-d', this.candidateRef(path)], { allowFailure: true });
-      if (canDeleteBranch && normalizedBranch) {
-        // M07：确认没有其他工作树仍检出该分支后才删除。
+      if (expectedBranchOldOid && normalizedBranch) {
+        // M07/N03：确认没有其他工作树仍检出该分支后，使用 update-ref -d <ref> <oldOid> 原子 CAS 删除。
         let branchCheckedOutElsewhere = false;
         try {
           const wtList = (await git(cwd, [...gitDir, 'worktree', 'list', '--porcelain'])).toString('utf8');
@@ -491,9 +566,12 @@ export class GitWorktrees {
           branchCheckedOutElsewhere = true;
         }
         if (!branchCheckedOutElsewhere) {
-          await git(cwd, [...gitDir, 'branch', '-D', '--', normalizedBranch], { allowFailure: true });
+          await git(cwd, [...gitDir, 'update-ref', '-d', `refs/heads/${normalizedBranch}`, expectedBranchOldOid], { allowFailure: true });
         }
       }
+      await git(cwd, [...gitDir, 'update-ref', '-d', this.readyRef(path)], { allowFailure: true });
+      await git(cwd, [...gitDir, 'update-ref', '-d', this.candidateRef(path)], { allowFailure: true });
+      await git(cwd, [...gitDir, 'update-ref', '-d', this.baseRef(path)], { allowFailure: true });
     }
     try { rmdirSync(dirname(path)); } catch { /* 同会话可能还有其他工作树。 */ }
   }

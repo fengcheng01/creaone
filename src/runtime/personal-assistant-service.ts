@@ -62,6 +62,8 @@ export interface WatchProbeOutcome {
   usageTrackedByRuntime?: boolean;
   /** 仅在启动真实模型/轮次之前即被拦截失败时为 true，允许安全豁免 pending 预占。 */
   noModelExecution?: boolean;
+  /** N02：已预绑定 turnId 但 started.ready 在启动前拒绝，允许安全豁免并清理未启动轮次绑定。 */
+  prestartFailed?: boolean;
   usage?: {
     inputTokens?: number;
     outputTokens?: number;
@@ -1400,6 +1402,9 @@ export class PersonalAssistantService {
         });
         return true;
       };
+      let budgetStateUncertain = false;
+      let deferredDueToUncertainBudget = false;
+      let waivedInBatch = false;
       const settleEvaluatedOutcome = (
         watch: AssistantWatch,
         occurrenceKey: string,
@@ -1407,6 +1412,7 @@ export class PersonalAssistantService {
         observedAt: string,
         outcome: WatchProbeOutcome,
         waiveUsage = false,
+        clearRuntimeTurn = false,
       ) => {
         if (this.disposed || this.signal?.aborted || !this.getProfile().proactiveEnabled) {
           skipped += 1;
@@ -1433,6 +1439,7 @@ export class PersonalAssistantService {
               nextDueAt: settleNextDue,
               nowDate: settleNow,
               ...(waiveUsage ? { waiveUsage: true } : {}),
+              ...(clearRuntimeTurn ? { clearRuntimeTurn: true } : {}),
             });
             if (failRes.recorded && failRes.watch) {
               this.emit({ entity: 'watch', action: 'updated', id: failRes.watch.id, revision: failRes.watch.revision });
@@ -1508,6 +1515,7 @@ export class PersonalAssistantService {
         runtimeTurnId?: string | null,
       ) => {
         let waiveOnSettle = false;
+        let clearRuntimeTurnOnSettle = false;
         if (outcome.usageTrackedByRuntime && !usageAlreadyRecorded) {
           let effectiveSessionId = runtimeSessionId ?? (typeof outcome.evidence?.sessionId === 'string' && outcome.evidence.sessionId ? outcome.evidence.sessionId : null);
           let effectiveTurnId = runtimeTurnId ?? (typeof outcome.evidence?.turnId === 'string' && outcome.evidence.turnId ? outcome.evidence.turnId : null);
@@ -1526,12 +1534,15 @@ export class PersonalAssistantService {
             try {
               this.repository.markWatchOccurrenceUsageRecorded(occurrenceKey, this.now());
             } catch { /* 已有真实 assistant_usage_turns，容忍次生状态写错 */ }
-          } else if (!effectiveTurnId && outcome.noModelExecution === true) {
-            // M05：仅正面确证启动前未执行模型且无绑定轮次时豁免；豁免写入失败严禁吞错清空 outcome_json。
+          } else if (outcome.noModelExecution === true && (!effectiveTurnId || outcome.prestartFailed === true)) {
+            // M05/N02：仅正面确证启动前未执行模型且无真实用量记录时豁免；豁免写入失败严禁吞错清空 outcome_json。
             waiveOnSettle = true;
+            clearRuntimeTurnOnSettle = Boolean(outcome.prestartFailed);
             try {
-              this.repository.markWatchOccurrenceUsageWaived(occurrenceKey, this.now());
+              this.repository.markWatchOccurrenceUsageWaived(occurrenceKey, this.now(), clearRuntimeTurnOnSettle);
+              waivedInBatch = true;
             } catch (error) {
+              budgetStateUncertain = true;
               firstStorageError ??= error;
               try {
                 this.repository.recordWatchOccurrenceError(
@@ -1568,6 +1579,7 @@ export class PersonalAssistantService {
             }, new Date(observedAt));
             this.repository.markWatchOccurrenceUsageRecorded(occurrenceKey, this.now());
           } catch (error) {
+            budgetStateUncertain = true;
             firstStorageError ??= error;
             try {
               this.repository.recordWatchOccurrenceError(
@@ -1580,7 +1592,7 @@ export class PersonalAssistantService {
             return;
           }
         }
-        settleEvaluatedOutcome(watch, occurrenceKey, scheduledFor, observedAt, outcome, waiveOnSettle);
+        settleEvaluatedOutcome(watch, occurrenceKey, scheduledFor, observedAt, outcome, waiveOnSettle, clearRuntimeTurnOnSettle);
       };
       try {
         do {
@@ -1827,6 +1839,14 @@ export class PersonalAssistantService {
             // 4. 预算与频率门禁检查。
             const gate = this.canRunProactive('watch', now);
             if (!gate.allowed) {
+              // N04：当日存在豁免写失败或待恢复豁免记录时，预算暂不可核实；暂缓执行而不写入终态 budget_blocked（保护 once 计划）。
+              const todayTz = this.getProfile().timezone;
+              const todayDay = localDay(now, todayTz);
+              if (budgetStateUncertain || this.repository.hasPendingWaivableWatchOccurrence(todayDay, todayTz)) {
+                deferredDueToUncertainBudget = true;
+                skipped += 1;
+                continue;
+              }
               runAtomicOp(occurrenceKey, () => {
                 this.repository.advanceWatchAfterCheck(watch.id, {
                   expectedRevision: watch.revision,
@@ -1949,6 +1969,12 @@ export class PersonalAssistantService {
               runtimeSessionId,
               runtimeTurnId,
             );
+          }
+          if (deferredDueToUncertainBudget && waivedInBatch && !budgetStateUncertain) {
+            // N04：本轮有豁免成功释放额度且此前有计划因预算待核实被暂缓，立即同轮补扫一次。
+            deferredDueToUncertainBudget = false;
+            waivedInBatch = false;
+            this.tickAgain = true;
           }
         } while (this.tickAgain && !this.disposed && !this.signal?.aborted);
       } finally {
