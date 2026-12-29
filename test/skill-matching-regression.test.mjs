@@ -139,6 +139,9 @@ test('Motion Skill 跨插件回归：办公与视频任务不误触发，与 UI 
     '优化 Agent 执行任务的卡顿',
     '只做 UI 布局，不做动画',
     '检查 /motion/index.ts 的导出内容',
+    '修复代码折叠功能',
+    '不要加按钮悬停效果',
+    '给 PPT 幻灯片加展开效果',
   ];
   for (const text of negativeCases) {
     assert.equal(matchesSkillIntent(motionSkill, text), false, `Motion Skill 不应误匹配：${text}`);
@@ -147,6 +150,8 @@ test('Motion Skill 跨插件回归：办公与视频任务不误触发，与 UI 
   const positiveCases = [
     '请为登录权限设置弹窗优化微交互',
     '优化 API 请求过程的按钮加载动效',
+    '侧栏展开收起效果',
+    '按钮悬停效果',
   ];
   for (const text of positiveCases) {
     assert.equal(matchesSkillIntent(motionSkill, text), true, `Motion Skill 应正常匹配：${text}`);

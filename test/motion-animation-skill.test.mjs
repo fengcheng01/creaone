@@ -234,6 +234,10 @@ test('Motion Skill 自动匹配覆盖动效与性能场景，并严防普通编�
     '给接口报错提示条加一个轻量淡入淡出过渡',
     '给标签页切换加一个克制的弹簧动效，不要过度弹跳',
     '给这个 PPT 做一个在线 Web 预览页，用 motion/react 做切换动效',
+    '侧栏展开收起效果',
+    '按钮悬停效果',
+    '优化卡片的 hover 效果与按压反馈',
+    '弹窗淡入淡出效果',
   ];
   for (const text of positiveCases) {
     assert.equal(matchesSkillIntent(motion, text), true, `应命中 Motion Skill：${text}`);
@@ -252,6 +256,9 @@ test('Motion Skill 自动匹配覆盖动效与性能场景，并严防普通编�
     '优化 Agent 执行任务的卡顿',
     '修复状态机 transition 转换错误',
     '优化文件拖拽上传逻辑',
+    '修复代码折叠功能',
+    '不要加按钮悬停效果',
+    '给 PPT 幻灯片加展开效果',
     '帮我优化这份 Word 文档的排版，原文不变',
     '给这个 PPT 幻灯片加切换动画和翻页效果',
     '给 PPT 加切换动画。同时优化动画性能',
