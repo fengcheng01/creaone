@@ -328,3 +328,16 @@ test("切换会话引擎不再弹右下角成功 Toast，但保留失败提示�
   assert.doesNotMatch(workbench, /已切换会话引擎为/);
   assert.match(workbench, /切换会话引擎失败/);
 });
+
+test("切换会话引擎不清空已选 Skill 草稿，斜杠菜单支持 /motion 检索，编辑与重试重发保留 skillIds", () => {
+  const workbench = read("../src/stores/workbench.tsx");
+  const chatStage = read("../src/components/ChatStage.tsx");
+
+  const switchFnMatch = workbench.match(/const switchSessionHarness = useCallback\([\s\S]*?\n  \);/);
+  assert.ok(switchFnMatch, "应存在 switchSessionHarness 定义");
+  assert.doesNotMatch(switchFnMatch[0], /selectedSkillDrafts|commitSelectedSkillDrafts|setSelectedSkillId/);
+
+  assert.match(chatStage, /function filterSlashSkills\([\s\S]*?sk\.name\.toLowerCase\(\)\.includes\(q\)/);
+  assert.match(chatStage, /skillIds:\s*prevEditCopy\.skillId\s*\?\s*\[prevEditCopy\.skillId\]\s*:\s*undefined/);
+  assert.match(chatStage, /sendMessage\(source\.content,\s*\{\s*isolated:\s*true,\s*skillIds:\s*source\.skillIds,/);
+});

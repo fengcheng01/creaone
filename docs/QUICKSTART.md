@@ -263,6 +263,10 @@ Codex、Claude Code 和支持 HTTP MCP 的 ACP 引擎无需切回内置，会通
 
 内置插件 `ui-design-craft` 提供「UI 设计与精修」Skill：可在输入框显式选择，也会在明确的界面创建、重构、视觉精修或 UI 评审任务中按需触发，普通后端任务不会加载。停用后重启保持停用；规则、参考文件与许可说明见 [UI-DESIGN-SKILL.md](./UI-DESIGN-SKILL.md)。
 
+## Motion 动效设计 Skill
+
+内置插件 `motion-animation-craft` 提供「Motion 动效设计」Skill（基于官方免费 MIT 版 `/motion` 指南）：输入 `/motion` 或在输入框显式选择，也会在明确的 UI 动效、微交互、手势/布局过渡或动画性能优化任务中按需触发。普通编码、聊天、Word/PPT 排版与视频生成不会误触发，完全离线可用且不依赖 Motion MCP 或 Motion+；规则、参考文件与许可说明见 [MOTION-ANIMATION-SKILL.md](./MOTION-ANIMATION-SKILL.md)。
+
 ## 选择权限模式
 
 输入框左下角可切换当前会话的权限模式。出厂默认是「标准审批」，新会话的默认值在「设置 → 权限与偏好」设置；可以显式把「完整访问」设为新会话默认，首次切换时会提示作用范围。已存在的会话保持各自当前模式，升级后沿用原有完整访问语义，无需重新授权。

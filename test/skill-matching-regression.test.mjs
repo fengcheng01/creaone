@@ -3,10 +3,16 @@ import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { matchesSkillIntent, resolveSkillPrompt, UI_DESIGN_PLUGIN_ID } from '../src/runtime/skill-prompt.ts';
+import {
+  MOTION_ANIMATION_PLUGIN_ID,
+  UI_DESIGN_PLUGIN_ID,
+  matchesSkillIntent,
+  resolveSkillPrompt,
+} from '../src/runtime/skill-prompt.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const uiManifest = JSON.parse(readFileSync(join(repoRoot, 'assets/builtin/plugins/ui-design-craft/plugin.json'), 'utf8'));
+const motionManifest = JSON.parse(readFileSync(join(repoRoot, 'assets/builtin/plugins/motion-animation-craft/plugin.json'), 'utf8'));
 const officeManifest = JSON.parse(readFileSync(join(repoRoot, 'assets/builtin/plugins/office-craft/plugin.json'), 'utf8'));
 
 function toSkill(pluginId, manifestSkill) {
@@ -26,9 +32,10 @@ function toSkill(pluginId, manifestSkill) {
 }
 
 const uiSkill = toSkill(UI_DESIGN_PLUGIN_ID, uiManifest.skills[0]);
+const motionSkill = toSkill(MOTION_ANIMATION_PLUGIN_ID, motionManifest.skills[0]);
 const officeSkills = officeManifest.skills.map(item => toSkill('office-craft', item));
-const allSkills = [uiSkill, ...officeSkills];
-const allEnabled = new Set([UI_DESIGN_PLUGIN_ID, 'office-craft']);
+const allSkills = [uiSkill, motionSkill, ...officeSkills];
+const allEnabled = new Set([UI_DESIGN_PLUGIN_ID, MOTION_ANIMATION_PLUGIN_ID, 'office-craft']);
 
 test('UI Skill 不再误匹配 Word、PPT、Excel 排版与报告润色任务', () => {
   const negativeCases = [
@@ -110,7 +117,7 @@ test('显式选择 Skill 优先级最高，无相关任务仅提供精简目录�
     userText: '你好，请问今天适合做什么？',
   });
   assert.deepEqual(unrelatedOffice.includedIds, []);
-  assert.equal(unrelatedOffice.catalogIds.length, 5);
+  assert.equal(unrelatedOffice.catalogIds.length, 6);
   assert.doesNotMatch(unrelatedOffice.prompt, /测试正文-/u);
 
   const unrelatedCoding = resolveSkillPrompt({
@@ -118,5 +125,25 @@ test('显式选择 Skill 优先级最高，无相关任务仅提供精简目录�
     userText: '修复登录接口的空指针异常',
   });
   assert.deepEqual(unrelatedCoding.includedIds, []);
-  assert.deepEqual(unrelatedCoding.catalogIds, [uiSkill.id]);
+  assert.deepEqual(unrelatedCoding.catalogIds, [uiSkill.id, motionSkill.id]);
+});
+
+test('Motion Skill 跨插件回归：办公与视频任务不误触发，与 UI 设计协同加载', () => {
+  const negativeCases = [
+    '帮我优化这份 Word 文档的排版，不要修改文字、数据和图片内容',
+    '给这份 PPT 演示文稿加切换动画并美化排版',
+    '帮我做 Excel 图表和样式优化，保留原有公式',
+    '帮我生成 20 秒产品宣传片视频，带转场动画和配音',
+  ];
+  for (const text of negativeCases) {
+    assert.equal(matchesSkillIntent(motionSkill, text), false, `Motion Skill 不应误匹配：${text}`);
+  }
+
+  const dual = resolveSkillPrompt({
+    skills: allSkills, enabledPluginIds: allEnabled, scene: 'coding', projectRoot: null,
+    userText: '重构这个设置页面的布局，并优化展开折叠动画性能',
+  });
+  assert.ok(dual.includedIds.includes(uiSkill.id));
+  assert.ok(dual.includedIds.includes(motionSkill.id));
+  assert.match(dual.prompt, /多技能协同分工/u);
 });

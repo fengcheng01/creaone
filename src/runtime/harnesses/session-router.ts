@@ -1256,6 +1256,7 @@ export class SessionRouter {
     };
     const commitUserMessageAsync = async () => {
       const message = { turnId, content: effectiveContent, attachedFiles, attachments: attachmentMetas,
+        ...(input.skillIds?.length ? { skillIds: input.skillIds } : {}),
         ...(replyTo ? { replyTo } : {}),
         harnessId: target,
         ...(modelId ? { modelId } : {}),

@@ -57,6 +57,7 @@ const platformSuite = [
   'test/macos-compatibility.test.mjs',
   'test/fastsh-acceleration.test.mjs',
   'test/ui-design-skill.test.mjs',
+  'test/motion-animation-skill.test.mjs',
   'test/mcp.test.mjs',
   'test/mcp-sharing.test.mjs',
   'test/personal-access-mcp.test.mjs',
@@ -115,7 +116,7 @@ const rules = [
     platforms: ['darwin'],
   },
   {
-    pattern: /^test\/(?:acp-adapter|pi-adapter|package-cancel-cleanup|window-appearance|system-fonts|database-writer|write-recovery|workflow-queue|browser-host-lifecycle|message-queue|packaging-update|autonomous-collaboration-runtime|autonomous-orchestrator|task-reminders|project-control|personal-assistant|session-router|release-governance|release-rehearsal|acceptance-timeout|fastsh-acceleration|ui-design-skill|mcp|mcp-sharing|personal-access-mcp|orchestrator-mcp|idea-integration|idea-routes|idea-builtin-migration|harness-install|harness-updates|background-update-scheduler|computer-use-(?:observations|read|driver|manager|assets|runtime|packaging|vision))\.test\.mjs$/u,
+    pattern: /^test\/(?:acp-adapter|pi-adapter|package-cancel-cleanup|window-appearance|system-fonts|database-writer|write-recovery|workflow-queue|browser-host-lifecycle|message-queue|packaging-update|autonomous-collaboration-runtime|autonomous-orchestrator|task-reminders|project-control|personal-assistant|session-router|release-governance|release-rehearsal|acceptance-timeout|fastsh-acceleration|ui-design-skill|motion-animation-skill|mcp|mcp-sharing|personal-access-mcp|orchestrator-mcp|idea-integration|idea-routes|idea-builtin-migration|harness-install|harness-updates|background-update-scheduler|computer-use-(?:observations|read|driver|manager|assets|runtime|packaging|vision))\.test\.mjs$/u,
     tests: path => [path],
     platform: true,
   },
@@ -245,9 +246,10 @@ const rules = [
     platform: true,
   },
   {
-    pattern: /^src\/runtime\/(?:orchestrator-mcp|skill-prompt)\.|^assets\/builtin\/plugins\/(?:ui-design-craft|office-craft)\//u,
+    pattern: /^src\/runtime\/(?:orchestrator-mcp|skill-prompt)\.|^assets\/builtin\/plugins\/(?:ui-design-craft|office-craft|motion-animation-craft)\//u,
     tests: () => [
       'test/ui-design-skill.test.mjs',
+      'test/motion-animation-skill.test.mjs',
       'test/skill-matching-regression.test.mjs',
       'test/windows-stability.test.mjs',
     ],
