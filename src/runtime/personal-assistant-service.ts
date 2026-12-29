@@ -307,6 +307,8 @@ type CachedWatchEvaluation = {
     outputTokens: number;
     durationMs: number;
     costUsd?: number | null;
+    _usageDay?: string;
+    _usageTimezone?: string;
   };
 };
 
@@ -760,6 +762,7 @@ export class PersonalAssistantService {
   private executeMemoryUpkeep(now: Date, turnId: string, nextAt: string) {
     const startedAt = Date.now();
     const result = this.repository.runMemoryUpkeepAtomic(now, { maxBatch: 200, nextAt });
+    try { this.repository.pruneSettledWatchOccurrences(now); } catch { /* 清理失败不影响记忆整理主流程 */ }
     const durationMs = Math.max(0, Date.now() - startedAt);
     const home = this.ensureHomeTopic();
     this.repository.recordUsageTurn({
@@ -1359,12 +1362,24 @@ export class PersonalAssistantService {
         if (!usageAlreadyRecorded && !outcome.usageTrackedByRuntime) {
           try {
             const usageTopicId = watch.originTopicId ?? this.ensureHomeTopic().sessionId;
+            const profileTz = this.getProfile().timezone;
+            const usageTz = usage._usageTimezone || profileTz;
+            const usageDay = usage._usageDay || localDay(new Date(observedAt), usageTz);
+            const cleanUsage = {
+              calls: usage.calls,
+              inputTokens: usage.inputTokens,
+              outputTokens: usage.outputTokens,
+              durationMs: usage.durationMs,
+              ...(usage.costUsd !== undefined ? { costUsd: usage.costUsd } : {}),
+            };
+            // J05：锁定原检查发生时的统计日与时区补账，避免跨午夜污染次日额度。
             this.repository.recordUsageTurn({
               sessionId: usageTopicId,
               turnId: occurrenceKey,
               kind: 'watch',
-              usage,
-            }, this.now());
+              usage: cleanUsage,
+              usageDayOverride: { day: usageDay, timezone: usageTz },
+            }, new Date(observedAt));
             this.repository.markWatchOccurrenceUsageRecorded(occurrenceKey, this.now());
           } catch (error) {
             firstStorageError ??= error;
@@ -1399,53 +1414,43 @@ export class PersonalAssistantService {
             }
             const scheduledFor = watch.nextDueAt ?? now.toISOString();
             const occurrenceKey = `watch:${watch.id}:${scheduledFor}:gen${watch.cursorGeneration}`;
-
-            // I06：最优先实时重检截止时间，过期直接停用，绝不续发任何过期通知或重跑探针。
-            if (settleExpiredIfNeeded(watch, occurrenceKey, now)) {
-              this.inMemoryEvaluatedOccurrences.delete(occurrenceKey);
-              continue;
-            }
-
-            // 1. 实时复核授权：撤销后立即停用并记录 skipped。
-            if (watch.workspaceId && !this.repository.isWorkspaceAuthorized(watch.workspaceId)) {
-              this.inMemoryEvaluatedOccurrences.delete(occurrenceKey);
-              runAtomicOp(occurrenceKey, () => {
-                const updated = this.repository.advanceWatchAfterCheck(watch.id, {
-                  expectedRevision: watch.revision,
-                  enabled: false,
-                  nextDueAt: null,
-                  occurrenceKey,
-                  lastResult: { at: now.toISOString(), status: 'revoked', summary: '项目授权已撤销，已自动暂停' },
-                  nowDate: now,
-                  skipRun: { occurrenceKey, scheduledFor, reason: 'workspace_authorization_revoked' },
-                });
-                this.emit({ entity: 'watch', action: 'updated', id: updated.id, revision: updated.revision });
-                return { skipped: true };
-              });
-              continue;
-            }
-
             const nextFutureDue = nextScheduleDue(watch.rule, watch.timezone, now);
 
-            // I07：优先检查持久化状态机与同进程兜底缓存，严格避免重复探测与丢失短暂命中。
+            // I07/J05：先检查是否已有已完成但待补账/待结算的记录；
+            // 已发生的消耗必须先按原检查统计日补账，再在 settleEvaluatedOutcome 内按当前时钟重检截止线停用（绝不漏记也绝不发过期通知）。
             const persisted = this.repository.getWatchOccurrence(occurrenceKey);
             const cachedEval = this.inMemoryEvaluatedOccurrences.get(occurrenceKey);
             if (persisted && persisted.watchRevision === watch.revision) {
               if (persisted.phase === 'evaluated' || persisted.phase === 'usage_recorded') {
                 const recoveredOutcome = persisted.outcome as unknown as WatchProbeOutcome | null;
                 if (recoveredOutcome && typeof recoveredOutcome.status === 'string') {
-                  const recoveredUsage = (persisted.usage as CachedWatchEvaluation['usage'] | null) ?? {
-                    calls: recoveredOutcome.usage?.calls ?? 1,
-                    inputTokens: recoveredOutcome.usage?.inputTokens ?? 0,
-                    outputTokens: recoveredOutcome.usage?.outputTokens ?? 0,
-                    durationMs: recoveredOutcome.usage?.durationMs ?? 0,
-                    ...(recoveredOutcome.usage?.costUsd !== undefined ? { costUsd: recoveredOutcome.usage.costUsd } : {}),
-                  };
+                  const obsAt = persisted.observedAt ?? now.toISOString();
+                  const tzNow = this.getProfile().timezone;
+                  const rawUsage = persisted.usage as CachedWatchEvaluation['usage'] | null;
+                  const recoveredUsage: CachedWatchEvaluation['usage'] = rawUsage
+                    ? {
+                        calls: rawUsage.calls ?? recoveredOutcome.usage?.calls ?? 1,
+                        inputTokens: rawUsage.inputTokens ?? recoveredOutcome.usage?.inputTokens ?? 0,
+                        outputTokens: rawUsage.outputTokens ?? recoveredOutcome.usage?.outputTokens ?? 0,
+                        durationMs: rawUsage.durationMs ?? recoveredOutcome.usage?.durationMs ?? 0,
+                        ...(rawUsage.costUsd !== undefined ? { costUsd: rawUsage.costUsd } : {}),
+                        _usageDay: rawUsage._usageDay || localDay(new Date(obsAt), rawUsage._usageTimezone || tzNow),
+                        _usageTimezone: rawUsage._usageTimezone || tzNow,
+                      }
+                    : {
+                        calls: recoveredOutcome.usage?.calls ?? 1,
+                        inputTokens: recoveredOutcome.usage?.inputTokens ?? 0,
+                        outputTokens: recoveredOutcome.usage?.outputTokens ?? 0,
+                        durationMs: recoveredOutcome.usage?.durationMs ?? 0,
+                        ...(recoveredOutcome.usage?.costUsd !== undefined ? { costUsd: recoveredOutcome.usage.costUsd } : {}),
+                        _usageDay: localDay(new Date(obsAt), tzNow),
+                        _usageTimezone: tzNow,
+                      };
                   recordUsageThenSettle(
                     watch,
                     occurrenceKey,
                     persisted.scheduledFor,
-                    persisted.observedAt ?? now.toISOString(),
+                    obsAt,
                     recoveredOutcome,
                     recoveredUsage,
                     persisted.phase === 'usage_recorded',
@@ -1540,6 +1545,31 @@ export class PersonalAssistantService {
                 cachedEval.usage,
                 false,
               );
+              continue;
+            }
+
+            // I06：尚未执行探针的守望，最优先实时重检截止时间，过期直接停用，既不跑探针也不记账。
+            if (settleExpiredIfNeeded(watch, occurrenceKey, now)) {
+              this.inMemoryEvaluatedOccurrences.delete(occurrenceKey);
+              continue;
+            }
+
+            // 1. 实时复核授权：撤销后立即停用并记录 skipped。
+            if (watch.workspaceId && !this.repository.isWorkspaceAuthorized(watch.workspaceId)) {
+              this.inMemoryEvaluatedOccurrences.delete(occurrenceKey);
+              runAtomicOp(occurrenceKey, () => {
+                const updated = this.repository.advanceWatchAfterCheck(watch.id, {
+                  expectedRevision: watch.revision,
+                  enabled: false,
+                  nextDueAt: null,
+                  occurrenceKey,
+                  lastResult: { at: now.toISOString(), status: 'revoked', summary: '项目授权已撤销，已自动暂停' },
+                  nowDate: now,
+                  skipRun: { occurrenceKey, scheduledFor, reason: 'workspace_authorization_revoked' },
+                });
+                this.emit({ entity: 'watch', action: 'updated', id: updated.id, revision: updated.revision });
+                return { skipped: true };
+              });
               continue;
             }
 
@@ -1649,13 +1679,17 @@ export class PersonalAssistantService {
               break;
             }
             const durationMs = Math.max(0, Date.now() - startedAt);
-            const observedAt = this.now().toISOString();
+            const observedDate = this.now();
+            const observedAt = observedDate.toISOString();
+            const usageTz = this.getProfile().timezone;
             const usageEntry: CachedWatchEvaluation['usage'] = {
               calls: outcome.usage?.calls ?? 1,
               inputTokens: outcome.usage?.inputTokens ?? 0,
               outputTokens: outcome.usage?.outputTokens ?? 0,
               durationMs: outcome.usage?.durationMs ?? durationMs,
               ...(outcome.usage?.costUsd !== undefined ? { costUsd: outcome.usage.costUsd } : {}),
+              _usageDay: localDay(observedDate, usageTz),
+              _usageTimezone: usageTz,
             };
             // 先缓存到进程内存兜底，再立即落盘 evaluated 状态。
             rememberEvaluation(occurrenceKey, {
@@ -1684,6 +1718,9 @@ export class PersonalAssistantService {
         } while (this.tickAgain && !this.disposed && !this.signal?.aborted);
       } finally {
         this.ticking = false;
+      }
+      if (!this.disposed && !this.signal?.aborted) {
+        try { this.repository.pruneSettledWatchOccurrences(this.now()); } catch { /* 非致命历史清理异常 */ }
       }
       if (firstStorageError !== undefined && !this.disposed && !this.signal?.aborted) {
         throw firstStorageError;

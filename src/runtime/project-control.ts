@@ -162,15 +162,26 @@ export class ProjectControlService {
     // I03：挂接队列出队生命周期，覆盖出队异步预检期的精确中止与取消不暂停队列。
     this.queueLifecycleHook = {
       onExecutionRunStarting: ({ runId, sessionId, turnId, ready }) => {
+        let taskId: string | null = null;
         try {
           const run = this.repository.run(runId);
+          taskId = run.taskId ?? null;
           this.registerStartedRun(run, sessionId, turnId);
         } catch {
           this.activeStartedRunByRunId.set(runId, { taskId: null, sessionId, turnId });
           this.activeStartedRunByTurnId.set(turnId, { runId, taskId: null, sessionId });
         }
         this.inFlightReadyByRunId.set(runId, ready);
-        void ready.catch(() => {}).finally(() => {
+        // J06：队列预检失败且未绑定到持久化运行时，立即按精确 turnId 清理内存登记与早到终态缓存。
+        void ready.catch(() => {
+          try {
+            if (!this.repository.runByTurnId(turnId)) {
+              this.clearActiveStartedRunForTask(taskId, runId, turnId);
+            }
+          } catch {
+            this.clearActiveStartedRunForTask(taskId, runId, turnId);
+          }
+        }).finally(() => {
           if (this.inFlightReadyByRunId.get(runId) === ready) {
             this.inFlightReadyByRunId.delete(runId);
           }
@@ -590,7 +601,7 @@ export class ProjectControlService {
     }
     if (taskId) {
       const tracked = this.activeStartedRunByTask.get(taskId);
-      if (tracked && (!runId || tracked.runId === runId)) {
+      if (tracked && (!runId || tracked.runId === runId) && (!resolvedTurnId || tracked.turnId === resolvedTurnId)) {
         this.activeStartedRunByTask.delete(taskId);
       }
     }

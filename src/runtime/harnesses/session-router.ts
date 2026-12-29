@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
@@ -714,11 +715,12 @@ export class SessionRouter {
       status: string;
       configSnapshotJson: string;
       worktreePath: string | null;
+      targetSha: string | null;
     };
     const exactRun = execution?.executionRunId
       ? this.store.get<ExecutionRunGuardRow>(
         `SELECT id, trigger, status, config_snapshot_json AS configSnapshotJson,
-          worktree_path AS worktreePath
+          worktree_path AS worktreePath, target_sha AS targetSha
          FROM execution_runs WHERE id=? AND session_id=? LIMIT 1`,
         execution.executionRunId, id,
       )
@@ -833,6 +835,27 @@ export class SessionRouter {
     // 若已绑定 worktreePath 但目录不存在，立即阻断启动，绝不静默回退直接修改原工作区。
     if (exactRun?.worktreePath && !existsSync(exactRun.worktreePath)) {
       throw new ApiError(40901, '任务隔离工作树目录已不存在，已阻断启动以保护原工作区');
+    }
+    // J02：固定提交复验出队前必须强校验隔离工作树存在且 HEAD 精确等于 targetSha，严禁回退到主仓库或其他提交。
+    if (exactRun?.trigger === 'review' && exactRun.targetSha) {
+      if (!exactRun.worktreePath || !existsSync(exactRun.worktreePath)) {
+        throw new ApiError(40901, '复验隔离工作树目录已缺失，已暂停队列以防止在错误提交上执行复验');
+      }
+      let actualSha = '';
+      try {
+        actualSha = execFileSync('git', ['-C', exactRun.worktreePath, 'rev-parse', '--verify', 'HEAD'], {
+          encoding: 'utf8',
+          timeout: 3000,
+        }).trim();
+      } catch {
+        throw new ApiError(40901, '无法校验复验隔离工作树提交版本，已暂停队列');
+      }
+      if (actualSha !== exactRun.targetSha) {
+        throw new ApiError(
+          40901,
+          `复验隔离工作树提交与目标提交不一致（期望 ${exactRun.targetSha.slice(0, 8)}，实际 ${actualSha.slice(0, 8)}），已暂停队列`,
+        );
+      }
     }
     const executionRun = exactRun?.worktreePath ? { worktreePath: exactRun.worktreePath } : undefined;
     let rootPath = executionRun?.worktreePath ?? workspaceRoot;

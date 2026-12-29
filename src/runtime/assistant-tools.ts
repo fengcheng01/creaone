@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { ApiError } from '../shared/errors.ts';
+import { computeProjectTaskAutoDigest } from '../storage/personal-assistant-repository.ts';
 
 function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
@@ -318,8 +319,8 @@ export class AssistantToolController {
       modelSource: input.modelSource ?? null,
       reasoning: input.reasoning ?? null,
     };
-    // H02：稳定新默认主键不含 direct/confirm 动态权限段，防止权限变更并确认后重放双建任务。
-    const primaryKey = `proj:${context.turnId}:req:${stableDigest({
+    // H02/J01：稳定新默认主键不含 direct/confirm 动态权限段，统一复用仓储摘要函数。
+    const primaryKey = `proj:${context.turnId}:req:${computeProjectTaskAutoDigest({
       ...requestBaseFields,
       description: effectiveTaskPrompt,
     })}`;
@@ -327,13 +328,13 @@ export class AssistantToolController {
     for (const mode of ['confirm', 'direct'] as const) {
       const directFlag = mode === 'direct';
       legacyKeys.push({
-        key: `proj:${context.turnId}:${mode}:${stableDigest({ ...requestBaseFields, description: effectiveTaskPrompt })}`,
+        key: `proj:${context.turnId}:${mode}:${computeProjectTaskAutoDigest({ ...requestBaseFields, description: effectiveTaskPrompt })}`,
         descriptionValue: effectiveTaskPrompt,
         directFlag,
       });
       if (input.description.trim() === '') {
         legacyKeys.push({
-          key: `proj:${context.turnId}:${mode}:${stableDigest({ ...requestBaseFields, description: input.description })}`,
+          key: `proj:${context.turnId}:${mode}:${computeProjectTaskAutoDigest({ ...requestBaseFields, description: input.description })}`,
           descriptionValue: input.description,
           directFlag,
         });

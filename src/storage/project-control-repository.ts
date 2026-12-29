@@ -1138,6 +1138,7 @@ export class ProjectControlRepository {
         `SELECT id, run_id AS runId FROM execution_outbox WHERE delivery_kind='execution' AND state='dispatching'`,
       );
       const timestamp = now();
+      let ambiguousCount = 0;
       for (const row of rows) {
         // I04：重启前若运行已成功写入会话队列，直接补齐 dispatched 回执而非误标为 ambiguous。
         let reconciledQueued = false;
@@ -1185,8 +1186,9 @@ export class ProjectControlRepository {
           reason: '派发期间进程重启，状态待人工核对',
           eventMessage: '执行投递状态因重启待核对，已停止自动重试',
         });
+        ambiguousCount += 1;
       }
-      return rows.length;
+      return ambiguousCount;
     });
   }
 
@@ -1199,6 +1201,8 @@ export class ProjectControlRepository {
     const cleanupWorktrees: Array<{ runId: string; workspaceId: string; worktreePath: string }> = [];
     const seenWorktrees = new Set<string>();
     const collectWorktree = (run: ExecutionRun) => {
+      // J02：硬不变量——只回收已进入终态运行的临时工作树，严禁删除已恢复排队或仍在执行的复验工作树。
+      if (!TERMINAL_RUN_STATUSES.has(run.status)) return;
       if (run.worktreeEphemeral && run.worktreePath && !seenWorktrees.has(run.id)) {
         seenWorktrees.add(run.id);
         cleanupWorktrees.push({ runId: run.id, workspaceId: run.workspaceId, worktreePath: run.worktreePath });

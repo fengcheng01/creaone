@@ -70,6 +70,8 @@ export class MessageQueues {
   private readonly waitingGuidance = new Map<string, string>();
   /** 用户已明确选择继续队列时放行的未确认引导；之后的自动推进不再被同一条历史结果反复拦下。 */
   private readonly allowedGuidance = new Set<string>();
+  /** J06：记录因队首自身启动/预检失败而设置的暂停对应项 ID，便于移除该队首后精准解除旧错误暂停。 */
+  private readonly headFailurePauseItemId = new Map<string, string>();
   private executionLifecycle?: ExecutionQueueLifecycleHook;
 
   constructor(options: Options) {
@@ -365,8 +367,25 @@ export class MessageQueues {
     return input.content;
   }
 
+  /** J06：移除队首后重判暂停状态，清除该队首遗留的失败暂停但严格保留手动暂停、审批与系统引导暂停。 */
+  private reconcilePauseAfterHeadRemoved(sessionId: string, q: MessageQueue, prevHeadId?: string): boolean {
+    if (!prevHeadId || !q.items.length || q.items[0]?.id === prevHeadId || !q.paused) return false;
+    const isProtectedPause = q.paused === '已手动暂停'
+      || q.paused === approval
+      || q.paused === guidancePendingPause
+      || q.paused === guidanceUnconfirmedPause
+      || q.paused === '应用已重启，请确认后继续'
+      || q.paused === missed;
+    const isRecordedHeadFailure = this.headFailurePauseItemId.get(sessionId) === prevHeadId;
+    if (!isRecordedHeadFailure && isProtectedPause) return false;
+    this.headFailurePauseItemId.delete(sessionId);
+    q.paused = this.options.hasPending(sessionId) ? approval : null;
+    return !q.paused;
+  }
+
   edit(id: string, change: Input<'queueEdit'>) {
     const q = this.get(id);
+    const prevHeadId = q.items[0]?.id;
     if (q.revision !== change.revision || !q.items.length) throw new ApiError(40301, '队列已变化，请核对后重试');
     // 允许用户在异步启动核对（如外部会话续接校验）期间手动暂停队列，其余变更仍需等待本次启动落定。
     if (this.starting.has(id) && change.op !== 'pause') throw new ApiError(40301, '队列项正在启动，请稍候');
@@ -382,6 +401,7 @@ export class MessageQueues {
         throw new ApiError(40901, '请先处理「停止当前轮并发送」，再继续原有队列', 'OPERATION_ACTIVE');
       }
       q.paused = null;
+      this.headFailurePauseItemId.delete(id);
       this.save(q);
       if (blocking) {
         // 用户明确选择继续：这条未确认的历史引导不再反复拦下后续自动推进。
@@ -394,7 +414,10 @@ export class MessageQueues {
     let dagEdit: { runId: string; content: string } | null = null;
     let removedDagRunId: string | null = null;
     let removedExecutionRunId: string | null = null;
-    if (change.op === 'pause') q.paused = '已手动暂停';
+    if (change.op === 'pause') {
+      this.headFailurePauseItemId.delete(id);
+      q.paused = '已手动暂停';
+    }
     else {
       const i = q.items.findIndex(item => item.id === change.id);
       if (i < 0) throw new ApiError(40001, '未找到待发送指令');
@@ -449,6 +472,9 @@ export class MessageQueues {
     }
     // 先完成容量预检，再让队列、DAG 需求/取消、入队历史及关联执行取消在同一事务里一起生效。
     this.checkCapacity(q);
+    const clearedFailurePause = change.op === 'remove'
+      ? this.reconcilePauseAfterHeadRemoved(id, q, prevHeadId)
+      : false;
     if (dagEdit || retiredStep || removedExecutionRunId || removedDagRunId) {
       const callbacks = this.options.store.transaction(() => {
         const list: Array<() => void> = [];
@@ -481,9 +507,16 @@ export class MessageQueues {
       });
       for (const callback of callbacks) callback();
       this.notify(q);
+      if (clearedFailurePause && !this.isBusy(id)) {
+        queueMicrotask(() => this.advance(id));
+      }
       return q;
     }
-    return this.save(q);
+    const saved = this.save(q);
+    if (clearedFailurePause && !this.isBusy(id)) {
+      queueMicrotask(() => this.advance(id));
+    }
+    return saved;
   }
 
   // 仅在上一轮释放会话与仓库锁后，或用户主动继续时尝试一次。
@@ -552,7 +585,10 @@ export class MessageQueues {
         }
         // 外部会话续接的最终核对在启动微任务内完成；未落用户消息时暂停同一队首，
         // 避免本轮结束后自动推进又把必然失败的请求连续重试。
-        if (current.items[0]?.id === head.id) this.pause(id, apiError(error).message);
+        if (current.items[0]?.id === head.id) {
+          this.pause(id, apiError(error).message);
+          this.headFailurePauseItemId.set(id, head.id);
+        }
       }, undefined, {
         ...(head.executionRunId ? { executionRunId: head.executionRunId, queueItemId: head.id } : {}),
         ...(head.queuedAt ? { queuedAt: head.queuedAt } : {}),
@@ -585,6 +621,7 @@ export class MessageQueues {
     } catch (error) {
       this.starting.delete(id);
       this.pause(id, apiError(error).message);
+      this.headFailurePauseItemId.set(id, head.id);
     }
   }
 
@@ -659,13 +696,18 @@ export class MessageQueues {
   /** 转派或取消任务时静默移除对应执行记录的残留队列项，不额外触发取消回调。 */
   removeExecutionRun(sessionId: string, runId: string, queueItemId?: string | null): boolean {
     const q = this.get(sessionId);
+    const prevHeadId = q.items[0]?.id;
     const next = q.items.filter(item => !(
       item.kind === 'message'
       && (item.executionRunId === runId || (Boolean(queueItemId) && item.id === queueItemId))
     ));
     if (next.length === q.items.length) return false;
     q.items = next;
+    const clearedFailurePause = this.reconcilePauseAfterHeadRemoved(sessionId, q, prevHeadId);
     this.save(q);
+    if (clearedFailurePause && !this.isBusy(sessionId)) {
+      queueMicrotask(() => this.advance(sessionId));
+    }
     return true;
   }
 }
