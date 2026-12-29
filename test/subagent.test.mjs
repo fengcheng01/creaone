@@ -232,7 +232,16 @@ for (const [previousTurns, tokens, expected] of [[2, 90_000, true], [2, 89_855, 
       assert.ok(!summaryInput.includes('本轮的独有任务'));
       assert.ok(forModel.includes(fakeSummary.split('\n')[0]));
       assert.ok(!forModel.includes('早前问题 0'));
-      assert.deepEqual(history.find(event => event.type === 'session_compacted').payload, compacted);
+      assert.equal(compacted.stats.sessionCostSummary?.status, 'unknown');
+      assert.ok(compacted.stats.sessionCostSummary.unknownRequests > 0);
+      assert.deepEqual(compacted.stats.sessionCostSummary.byCurrency, {});
+      const {
+        sessionCostSummary: _sessionCostSummary,
+        ...persistedStats
+      } = compacted.stats;
+      const persistedCompacted = history.find(event => event.type === 'session_compacted').payload;
+      assert.equal(persistedCompacted.stats.sessionCostSummary, undefined);
+      assert.deepEqual(persistedCompacted, { ...compacted, stats: persistedStats });
       assert.ok(history.find(event => event.payload.content === '本轮的独有任务').seq > compacted.compactedBeforeSeq);
       assert.equal((await api('/sessions')).find(item => item.id === session.id).summaryText, fakeSummary);
     } else {

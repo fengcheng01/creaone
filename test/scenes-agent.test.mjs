@@ -188,7 +188,20 @@ test('自定义场景保留工具并注入提示词，长链路不再被旧步�
     turnId: completed.turnId, content: deltas.join(''),
   });
   assert.deepEqual(persisted.find(event => event.type === 'reasoning_delta').payload, { turnId: completed.turnId, delta: reasoning });
-  assert.deepEqual(persisted.find(event => event.type === 'turn_completed').payload, completed);
+  for (const summary of [completed.stats.sessionCostSummary, completed.stats.turnCostSummary]) {
+    assert.equal(summary?.status, 'unknown');
+    assert.ok(summary.unknownRequests > 0);
+    assert.deepEqual(summary.byCurrency, {});
+  }
+  const {
+    sessionCostSummary: _sessionCostSummary,
+    turnCostSummary: _turnCostSummary,
+    ...persistedStats
+  } = completed.stats;
+  const persistedCompleted = persisted.find(event => event.type === 'turn_completed').payload;
+  assert.equal(persistedCompleted.stats.sessionCostSummary, undefined);
+  assert.equal(persistedCompleted.stats.turnCostSummary, undefined);
+  assert.deepEqual(persistedCompleted, { ...completed, stats: persistedStats });
 
   await api('/scenes/' + scene, 'DELETE');
   await runTurn(route, '验证场景回退');

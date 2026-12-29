@@ -251,8 +251,8 @@ async function verifyExtensions({ api, raw, fake, temp, workspace, endpoint, tok
   const model = (await api('/models')).find(provider => provider.isDefault);
   const discover = await api('/models/discover', 'POST', { providerId: model.id });
   assert.deepEqual(discover.models, [{ id: 'primary', displayName: '主模型', ownedBy: 'local', contextWindow: 96000,
-    maxInputTokens: 96000, routingKind: 'model' },
-  { id: 'utility', displayName: 'utility', routingKind: 'model' }]);
+    maxInputTokens: 96000, routingKind: 'model', metadata: { maxInputTokens: 96000 } },
+  { id: 'utility', displayName: 'utility', routingKind: 'model', metadata: {} }]);
   assert.deepEqual(await api('/models/discover', 'POST', { apiType: 'openai', baseUrl: fake.baseUrl, apiKey: 'smoke-secret' }), discover);
   const anthropic = await api('/models/discover', 'POST', { apiType: 'anthropic', baseUrl: fake.baseUrl.replace('/v1', '/anthropic'),
     apiKey: 'anthropic-secret' });
@@ -505,7 +505,19 @@ export async function verifySmoke() {
     assert.equal(stats.lastTurnTelemetry?.tokens.totalTokens, 3912);
     assert.equal(stats.lastTurnTelemetry?.tokens.lastContextTokens, 1304);
     assert.equal(stats.lastTurnTelemetry?.tokens.reasoningTokens, null);
-    const { throughput: _throughput, lastTurnTelemetry: _lastTurnTelemetry, ...accounting } = stats;
+    const {
+      throughput: _throughput,
+      lastTurnTelemetry: _lastTurnTelemetry,
+      sessionCostSummary,
+      turnCostSummary,
+      ...accounting
+    } = stats;
+    for (const summary of [sessionCostSummary, turnCostSummary]) {
+      assert.equal(summary?.status, 'unknown');
+      assert.equal(summary?.unknownRequests, 3);
+      assert.equal(summary?.partialRequests, 0);
+      assert.deepEqual(summary?.byCurrency, {});
+    }
     assert.deepEqual({ ...accounting, tokensPerSec: undefined }, {
       rounds: 1, steps: 3, inputTokens: 3840, outputTokens: 72, cachedInputTokens: 2880, totalTokens: 3912,
       lastContextTokens: 1304, contextWindow: 96000, contextInputLimit: 96000,
@@ -558,17 +570,41 @@ export async function verifySmoke() {
     stage = '验证会话压缩、事件推送与摘要落盘';
     const beforeCompact = await api('/sessions/' + id + '/events');
     const compacted = await api('/sessions/' + id + '/compact', 'POST');
-    assert.deepEqual(compacted, {
-      sessionId: id, summaryText: fakeSummary, compactedBeforeSeq: beforeCompact.at(-1).seq, compactedCount: 2,
-      stats: { ...stats, lastContextTokens: estimateTokens(fakeSummary) },
-    });
+    assert.equal(compacted.sessionId, id);
+    assert.equal(compacted.summaryText, fakeSummary);
+    assert.equal(compacted.compactedBeforeSeq, beforeCompact.at(-1).seq);
+    assert.equal(compacted.compactedCount, 2);
+    assert.deepEqual(Object.keys(compacted).sort(), [
+      'compactedBeforeSeq', 'compactedCount', 'sessionId', 'stats', 'summaryText',
+    ]);
+    const {
+      sessionCostSummary: compactedSessionCost,
+      turnCostSummary: compactedTurnCost,
+      ...compactedAccounting
+    } = compacted.stats;
+    const {
+      sessionCostSummary: _statsSessionCost,
+      turnCostSummary: _statsTurnCost,
+      ...statsAccounting
+    } = stats;
+    assert.deepEqual(compactedAccounting, { ...statsAccounting, lastContextTokens: estimateTokens(fakeSummary) });
+    for (const summary of [compactedSessionCost, compactedTurnCost]) {
+      assert.equal(summary?.status, 'unknown');
+      assert.ok(summary.unknownRequests > 0);
+      assert.deepEqual(summary.byCurrency, {});
+    }
     assert.equal(fake.contexts.at(-1).model, 'utility');
     assert.deepEqual((await api('/sessions?workspaceId=' + workspace.id))[0].stats, compacted.stats);
     const afterCompact = await api('/sessions/' + id + '/events');
     assert.deepEqual(afterCompact.slice(0, -1), beforeCompact);
     assert.equal(afterCompact.at(-1).type, 'session_compacted');
     const { compactedCount, ...compactionEvent } = compacted;
-    assert.deepEqual(afterCompact.at(-1).payload, compactionEvent);
+    const {
+      sessionCostSummary: _persistedSessionCost,
+      turnCostSummary: _persistedTurnCost,
+      ...persistedCompactStats
+    } = compactionEvent.stats;
+    assert.deepEqual(afterCompact.at(-1).payload, { ...compactionEvent, stats: persistedCompactStats });
     for (;;) {
       const { value, done } = await second.next();
       if (done) assert.fail('事件流提前关闭');
