@@ -6,7 +6,7 @@ import {
 } from '../../shared/contract.ts';
 import { ApiError } from '../../shared/errors.ts';
 import {
-  dagDecisionSchema, dagModuleSchema, dagRolePresetSchema, dagTriggerCheckSchema, dagWorkflowDraftSchema,
+  dagDecisionSchema, dagModuleSchema, dagRetryNodeSchema, dagRolePresetSchema, dagTriggerCheckSchema, dagWorkflowDraftSchema,
   dagWorkflowSchema, startDagWorkflowSchema,
 } from '../../shared/workflow-dag.ts';
 import type { DatabaseWriter } from '../../storage/database-writer.ts';
@@ -223,11 +223,8 @@ export async function handleOrchestrationRoutes(ctx: OrchestrationRouteContext):
       return true;
     }
     if (count === 3 && id && action === 'retry' && method === 'POST') {
-      const input = await readBody(req, z.strictObject({
-        nodeId: z.string().min(1), expectedRevision: z.number().int().min(1),
-        feedback: z.string().max(8000).optional(),
-      }));
-      send(res, dag!.retry(id, input.nodeId, input.expectedRevision, input.feedback));
+      const input = await readBody(req, dagRetryNodeSchema);
+      send(res, await dag!.retry(id, input.nodeId, input.expectedRevision, input));
       return true;
     }
     if (count === 3 && id && action === 'abort' && method === 'POST') {

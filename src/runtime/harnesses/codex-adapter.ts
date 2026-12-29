@@ -1096,7 +1096,9 @@ export class CodexAdapter implements HarnessAdapter {
       if (this.stopped) throw new ApiError(40301, 'Codex 引擎已关闭');
       if (request.externalSessionId) await this.retireConnections('', false, request.signal);
       const env: NodeJS.ProcessEnv = { ...process.env, CREAONE_MODEL_TOKEN: request.modelRoute.token };
-      for (const name of ['OPENAI_API_KEY', 'CODEX_API_KEY']) delete env[name];
+      for (const name of Object.keys(env)) {
+        if (['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_BASE_URL'].includes(name.toUpperCase())) delete env[name];
+      }
       const connection = new CodexConnection(this.spawn(request.executablePath, { env }));
       this.isolated.add(connection);
       let evidence;

@@ -47,15 +47,34 @@ type RunnerOptions = {
   approve: (name: string, input: Record<string, unknown>, callId: string, signal?: AbortSignal, blockedPath?: string) => Promise<boolean>;
 };
 
+const CLAUDE_SHARED_STRIP_ENV_KEYS = new Set([
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_AUTH_TOKEN',
+  'ANTHROPIC_BASE_URL',
+  'ANTHROPIC_MODEL',
+  'ANTHROPIC_SMALL_FAST_MODEL',
+  'ANTHROPIC_DEFAULT_SONNET_MODEL',
+  'ANTHROPIC_DEFAULT_OPUS_MODEL',
+  'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+  'ANTHROPIC_CUSTOM_HEADERS',
+  'CLAUDE_CODE_OAUTH_TOKEN',
+  'CLAUDE_CODE_USE_BEDROCK',
+  'CLAUDE_CODE_USE_VERTEX',
+  'CLAUDE_CODE_USE_FOUNDRY',
+  'AWS_ACCESS_KEY_ID',
+  'AWS_SECRET_ACCESS_KEY',
+  'AWS_SESSION_TOKEN',
+]);
+
 export function buildClaudeSharedModelEnvironment(route: NonNullable<HarnessTurnRequest['modelRoute']>, base: NodeJS.ProcessEnv = process.env) {
   if (route.protocol !== 'anthropic-messages') {
     throw new ApiError(40001, 'Claude Code 需要 Anthropic Messages 协议连接');
   }
   const env = { ...base };
-  for (const name of [
-    'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_USE_BEDROCK',
-    'CLAUDE_CODE_USE_VERTEX', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN',
-  ]) delete env[name];
+  // 大小写不敏感剥离来自宿主/Windows/CC Switch 的原生环境变量，不修改传入的 base 对象。
+  for (const name of Object.keys(env)) {
+    if (CLAUDE_SHARED_STRIP_ENV_KEYS.has(name.toUpperCase())) delete env[name];
+  }
   env.ANTHROPIC_BASE_URL = route.baseUrl;
   env.ANTHROPIC_AUTH_TOKEN = route.token;
   env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
@@ -293,17 +312,23 @@ function createClaudeExternalSessions(reader: () => Promise<ClaudeSessionReader>
     },
   };
 }
-// 引擎返回的失败按统一分类给出原因（限流、鉴权、上下文超限、进程/网络等），无法归类时沿用兜底文案。
+// 引擎返回的失败按统一分类给出原因（限流、鉴权、模型不匹配、协议不兼容、上下文超限、进程/网络等），无法归类时沿用兜底文案。
 const resultError = (detail?: unknown, stderrTail = '') => {
-  const providerErr = providerFailure(detail ?? stderrTail,
-    'Claude Code 未成功完成请求，请检查登录态或会话配置');
-  if (providerErr.message !== 'Claude Code 未成功完成请求，请检查登录态或会话配置') {
-    return providerErr;
-  }
   const errorText = [
     detail && typeof detail === 'object' ? JSON.stringify(detail) : String(detail ?? ''),
     stderrTail,
   ].filter(Boolean).join('\n');
+  const providerErr = providerFailure(detail ?? stderrTail,
+    'Claude Code 未成功完成请求，请检查登录态或会话配置');
+  if (providerErr.message !== 'Claude Code 未成功完成请求，请检查登录态或会话配置') {
+    const mismatchMatch = errorText.match(/The supported API model names[^"\r\n]{0,220}/iu)
+      ?? errorText.match(/supported API model names[^"\r\n]{0,220}/iu);
+    if (mismatchMatch && /模型与当前请求渠道不匹配/u.test(providerErr.message)) {
+      const sanitizedSnippet = redactSensitiveText(mismatchMatch[0]).trim().slice(0, 200);
+      return new ApiError(50001, `${providerErr.message}（上游提示：${sanitizedSnippet}）`);
+    }
+    return providerErr;
+  }
   const classified = classifyTurnError(undefined, errorText, 'Claude Code 未成功完成请求，请检查登录态或会话配置');
   if (classified.category !== 'unknown') {
     return new ApiError(50001, classified.message);

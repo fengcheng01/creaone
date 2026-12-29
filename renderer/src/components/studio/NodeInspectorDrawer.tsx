@@ -10,6 +10,12 @@ import { remainingRevisions } from "../../../../common/workflow-routing";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { MarkdownRenderer } from "../MarkdownRenderer";
+import { UnifiedModelPicker } from "../UnifiedModelPicker";
+import {
+  formatWorkflowFailureBanner,
+  formatWorkflowRouteBadge,
+  type UnifiedModelSelection,
+} from "../../utils/unifiedModelSelection";
 import { apiClient } from "../../api/client";
 import type {
   GitCheckpoint,
@@ -72,10 +78,17 @@ interface NodeInspectorDrawerProps {
   onDeleteNode: (nodeId: string) => void;
   onUpdateEdge: (edgeId: string, patch: Partial<WorkflowGraphEdge>) => void;
   onDeleteEdge: (edgeId: string) => void;
-  /** 单独重跑某阶段（可就地覆盖引擎/模型/思考等级） */
+  /** 单独重跑某阶段（支持显式跨来源/跨厂商切换引擎、模型、连接与思考等级） */
   onRetryStage?: (
     role: "planner" | "frontend" | "backend" | "reviewer",
-    override: { harnessId?: HarnessId; modelId?: string; reasoning?: ReasoningLevel }
+    override: {
+      harnessId?: HarnessId;
+      modelId?: string;
+      modelSource?: "inherit" | "native" | "creaone";
+      sharedConnectionId?: string;
+      reasoning?: ReasoningLevel;
+      confirmRouteChange?: boolean;
+    }
   ) => void;
   retryingStage?: boolean;
   /** 由画布横幅或诊断区发起的精确定位请求 */
@@ -244,21 +257,6 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
     return () => window.removeEventListener("keydown", closeOnEscape);
   }, [onClose]);
 
-  /** 汇总 CreaOne 内置引擎可选模型清单 */
-  const nativeModels = useMemo(() => {
-    const seen = new Set<string>();
-    const list: Array<{ id: string; label: string }> = [];
-    for (const provider of models) {
-      for (const m of provider.models) {
-        if (m && !seen.has(m)) {
-          seen.add(m);
-          list.push({ id: m, label: m });
-        }
-      }
-    }
-    return list;
-  }, [models]);
-
   const selectedNode = useMemo(
     () => (selected?.kind === "node" ? nodes.find((n) => n.id === selected.id) ?? null : null),
     [nodes, selected]
@@ -312,16 +310,39 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
   }, [activeRun, runtimeNode]);
 
 
-  // 单阶段重跑的就地覆盖状态（引擎/模型/思考等级），随选中节点重置为节点当前配置
-  const [retryEngine, setRetryEngine] = useState("");
-  const [retryModel, setRetryModel] = useState("");
-  const [retryReasoning, setRetryReasoning] = useState<ReasoningLevel>("auto");
+  // 单阶段重跑的就地覆盖状态（完整模型身份：引擎/来源/连接/模型/思考等级），优先回显冻结的 profileSnapshot。
+  const [retrySelection, setRetrySelection] = useState<UnifiedModelSelection>({
+    harnessId: "creaone-native",
+    modelSource: "native",
+    modelId: "",
+    reasoning: "auto",
+  });
   useEffect(() => {
     if (!selectedNode) return;
-    setRetryEngine(selectedNode.harnessId ?? "");
-    setRetryModel(selectedNode.modelId ?? "");
-    setRetryReasoning(selectedNode.reasoning ?? "auto");
-  }, [selectedNode?.id]);
+    const roleKey = selectedNode.role === "planner" || selectedNode.role === "frontend" ||
+      selectedNode.role === "backend" || selectedNode.role === "reviewer"
+      ? selectedNode.role
+      : null;
+    const frozenRole = activeRun && roleKey ? activeRun.profileSnapshot.roles[roleKey] : undefined;
+    const frozenBinding = frozenRole?.modelBinding;
+    const harnessId = frozenRole?.harnessId ?? selectedNode.harnessId ?? "creaone-native";
+    const modelSource = frozenBinding?.source
+      ?? frozenRole?.modelSource
+      ?? selectedNode.modelSource
+      ?? (frozenRole?.sharedConnectionId || selectedNode.sharedConnectionId ? "creaone" : "inherit");
+    const sharedConnectionId = modelSource === "creaone"
+      ? (frozenBinding?.connectionId ?? frozenRole?.sharedConnectionId ?? selectedNode.sharedConnectionId ?? "")
+      : undefined;
+    const modelId = frozenBinding?.modelId ?? frozenRole?.modelId ?? selectedNode.modelId ?? "";
+    const reasoning = frozenRole?.reasoning ?? selectedNode.reasoning ?? "auto";
+    setRetrySelection({
+      harnessId,
+      modelSource,
+      ...(sharedConnectionId ? { sharedConnectionId } : {}),
+      modelId,
+      reasoning,
+    });
+  }, [activeRun?.id, activeRun?.revision, selectedNode?.id]);
 
   // 右侧抽屉宽度可拖拽调整并记忆（内容多时便于查看）
   const [drawerWidth, setDrawerWidth] = useState<number>(() => {
@@ -1021,113 +1042,136 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
           selectedNode &&
           selectedNode.type === "role" &&
           (selectedNode.role === "planner" || selectedNode.role === "frontend" ||
-            selectedNode.role === "backend" || selectedNode.role === "reviewer") && (
-            <div className="studio-form-group studio-retry-stage">
-              <label className="studio-form-label">重跑本阶段（可就地切换引擎 / 模型 / 思考等级）</label>
-              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                <Select
-                  className="studio-form-select"
-                  style={{ flex: "1 1 140px" }}
-                  value={retryEngine}
-                  onChange={(e) => {
-                    const id = e.target.value;
-                    setRetryEngine(id);
-                    const target = harnesses.find((h) => h.id === id);
-                    const models = target?.models ?? [];
-                    setRetryModel(target?.defaultModel || models[0]?.id || "");
-                  }}
-                >
-                  {harnesses.map((h) => (
-                    <Select.Option key={h.id} value={h.id}>
-                      {h.name}
-                      {h.available && h.authenticated ? "" : "（未就绪）"}
-                    </Select.Option>
-                  ))}
-                </Select>
-                {(() => {
-                  const target = harnesses.find((h) => h.id === retryEngine);
-                  const models = target?.models ?? [];
-                  if (models.length > 0) {
-                    return (
-                      <Select
-                        className="studio-form-select"
-                        style={{ flex: "1 1 160px" }}
-                        value={retryModel}
-                        onChange={(e) => setRetryModel(e.target.value)}
-                      >
-                        <Select.Option value="">默认（{target?.defaultModel || "跟随引擎"}）</Select.Option>
-                        {models.map((model) => (
-                          <Select.Option key={model.id} value={model.id}>
-                            {model.label || model.id}
-                          </Select.Option>
-                        ))}
-                      </Select>
-                    );
-                  }
-                  return (
-                    <input
-                      className="studio-form-input"
-                      style={{ flex: "1 1 160px" }}
-                      value={retryModel}
-                      onChange={(e) => setRetryModel(e.target.value)}
-                      placeholder="该引擎未返回模型列表，可手填模型 ID"
-                    />
-                  );
-                })()}
+            selectedNode.role === "backend" || selectedNode.role === "reviewer") && (() => {
+            const latestRoleStage = [...activeRun.stages].reverse().find((s) => s.role === selectedNode.role);
+            const failureBanner = latestRoleStage?.status === "failed"
+              ? formatWorkflowFailureBanner(latestRoleStage.failureCategory)
+              : activeRun.haltReason === "model_route_changed"
+                ? formatWorkflowFailureBanner("route_changed")
+                : null;
+            return (
+              <div className="studio-form-group studio-retry-stage">
+                <label className="studio-form-label">重跑本阶段（可就地切换引擎 / 模型 / 厂商连接 / 思考等级）</label>
+                {latestRoleStage && (
+                  <div style={{ fontSize: "var(--ui-font-xs)", color: "var(--text-secondary)", marginBottom: 6 }}>
+                    上次执行路由：{formatWorkflowRouteBadge({
+                      harnessId: latestRoleStage.harnessId,
+                      modelId: latestRoleStage.modelId,
+                      modelSource: latestRoleStage.modelSource,
+                      sharedConnectionId: latestRoleStage.sharedConnectionId,
+                      providerName: latestRoleStage.providerName,
+                      connectionName: latestRoleStage.connectionName,
+                    }, agentModelConnections)}{latestRoleStage.modelId ? ` · ${latestRoleStage.modelId}` : ""}
+                  </div>
+                )}
+                {failureBanner && (
+                  <div
+                    role="alert"
+                    style={{
+                      fontSize: "var(--ui-font-xs)",
+                      lineHeight: 1.45,
+                      padding: "6px 8px",
+                      marginBottom: 6,
+                      borderRadius: 6,
+                      border: "1px solid var(--red, #e5484d)",
+                      background: "color-mix(in srgb, var(--red, #e5484d) 8%, transparent)",
+                      color: "var(--red, #e5484d)",
+                    }}
+                  >
+                    <strong>{failureBanner.title}</strong>
+                    <div style={{ marginTop: 2, color: "var(--text-primary)" }}>{failureBanner.hint}</div>
+                  </div>
+                )}
+                <UnifiedModelPicker
+                  compact
+                  showReasoning
+                  idPrefix={`studio-retry-${selectedNode.id}`}
+                  value={retrySelection}
+                  onChange={setRetrySelection}
+                  harnesses={harnesses}
+                  models={models}
+                  connections={agentModelConnections}
+                  engineLabel="重跑引擎"
+                  modelLabel="重跑模型（自动携带来源与连接）"
+                />
+                <div style={{ display: "flex", gap: 6, marginTop: 6, alignItems: "center", flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn btn-subtle"
+                    onClick={() =>
+                      (onSaveNodeConfig ?? onUpdateNode)(selectedNode.id, {
+                        harnessId: retrySelection.harnessId,
+                        modelSource: retrySelection.modelSource,
+                        sharedConnectionId: retrySelection.modelSource === "creaone"
+                          ? (retrySelection.sharedConnectionId ?? "")
+                          : undefined,
+                        modelId: retrySelection.modelId,
+                        reasoning: retrySelection.reasoning && retrySelection.reasoning !== "auto"
+                          ? retrySelection.reasoning
+                          : undefined,
+                      })
+                    }
+                  >
+                    保存配置
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-accent"
+                    disabled={retryingStage || retryPlanBlocked}
+                    title={retryPlanBlocked ? "当前计划尚未批准，不能重跑实现并写入工作区" : undefined}
+                    onClick={() => {
+                      const roleKey = selectedNode.role as "planner" | "frontend" | "backend" | "reviewer";
+                      const frozenRole = activeRun.profileSnapshot.roles[roleKey];
+                      const frozenBinding = frozenRole?.modelBinding;
+                      const prevHarness = frozenRole?.harnessId ?? selectedNode.harnessId;
+                      const prevSource = frozenBinding?.source ?? frozenRole?.modelSource ?? "inherit";
+                      const prevConnId = prevSource === "creaone"
+                        ? (frozenBinding?.connectionId ?? frozenRole?.sharedConnectionId ?? "")
+                        : "";
+                      const prevModel = frozenBinding?.modelId ?? frozenRole?.modelId ?? "";
+                      const nextConnId = retrySelection.modelSource === "creaone"
+                        ? (retrySelection.sharedConnectionId ?? "")
+                        : "";
+                      const routeTargetChanged =
+                        retrySelection.harnessId !== prevHarness ||
+                        retrySelection.modelSource !== prevSource ||
+                        nextConnId !== prevConnId;
+                      const modelChanged = retrySelection.modelId.trim() !== prevModel;
+                      const needsRouteConfirm = activeRun.haltReason === "model_route_changed" && !routeTargetChanged;
+                      const override = routeTargetChanged || needsRouteConfirm
+                        ? {
+                          harnessId: retrySelection.harnessId,
+                          modelSource: retrySelection.modelSource,
+                          sharedConnectionId: retrySelection.modelSource === "creaone" ? nextConnId : "",
+                          modelId: retrySelection.modelId.trim(),
+                          ...(retrySelection.reasoning && retrySelection.reasoning !== "auto"
+                            ? { reasoning: retrySelection.reasoning }
+                            : {}),
+                          ...(needsRouteConfirm ? { confirmRouteChange: true } : {}),
+                        }
+                        : {
+                          ...(modelChanged ? { modelId: retrySelection.modelId.trim() } : {}),
+                          ...(retrySelection.reasoning && retrySelection.reasoning !== "auto"
+                            ? { reasoning: retrySelection.reasoning }
+                            : {}),
+                        };
+                      onRetryStage?.(roleKey, override);
+                    }}
+                  >
+                    {retryingStage ? "重跑中…" : activeRun.haltReason === "model_route_changed"
+                      ? "↻ 确认新路由并重跑"
+                      : selectedNode.role === "reviewer" && routed && nodes.some(n => n.role === "custom")
+                        ? "↻ 重跑全部审测" : "↻ 重跑本阶段"}
+                  </button>
+                </div>
+                <div style={{ fontSize: "var(--ui-font-xs)", color: "var(--text-muted)", marginTop: 4 }}>
+                  {retryPlanBlocked
+                    ? "当前计划尚未批准或规划已变化，只能查看和调整节点配置；请先确认计划后再重跑实现。"
+                    : "选择模型时会自动携带对应来源与厂商连接；重跑仅影响本阶段，已完成阶段与工作树保持不变，不会改变权限或跳过审批。"}
+                </div>
               </div>
-              <div style={{ display: "flex", gap: 6, marginTop: 6, alignItems: "center", flexWrap: "wrap" }}>
-                <Select
-                  className="studio-form-select"
-                  style={{ flex: "1 1 120px" }}
-                  value={retryReasoning}
-                  onChange={(e) => setRetryReasoning(e.target.value as ReasoningLevel)}
-                >
-                  <Select.Option value="auto">思考：自动</Select.Option>
-                  <Select.Option value="low">思考：低</Select.Option>
-                  <Select.Option value="medium">思考：中</Select.Option>
-                  <Select.Option value="high">思考：高</Select.Option>
-                </Select>
-                <button
-                  type="button"
-                  className="btn btn-subtle"
-                  onClick={() =>
-                    (onSaveNodeConfig ?? onUpdateNode)(selectedNode.id, {
-                      harnessId: retryEngine,
-                      ...(retryEngine !== selectedNode.harnessId ? { sharedConnectionId: undefined } : {}),
-                      modelId: retryModel,
-                      reasoning: retryReasoning === "auto" ? undefined : retryReasoning
-                    })
-                  }
-                >
-                  保存配置
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-accent"
-                  disabled={retryingStage || retryPlanBlocked}
-                  title={retryPlanBlocked ? "当前计划尚未批准，不能重跑实现并写入工作区" : undefined}
-                  onClick={() =>
-                    onRetryStage?.(
-                      selectedNode.role as "planner" | "frontend" | "backend" | "reviewer",
-                      {
-                        ...(retryEngine ? { harnessId: retryEngine } : {}),
-                        ...(retryModel.trim() ? { modelId: retryModel.trim() } : {}),
-                        ...(retryReasoning !== "auto" ? { reasoning: retryReasoning } : {})
-                      }
-                    )
-                  }
-                >
-                  {retryingStage ? "重跑中…" : selectedNode.role === "reviewer" && routed && nodes.some(n => n.role === "custom")
-                    ? "↻ 重跑全部审测" : "↻ 重跑本阶段"}
-                </button>
-              </div>
-              <div style={{ fontSize: "var(--ui-font-xs)", color: "var(--text-muted)", marginTop: 4 }}>
-                {retryPlanBlocked
-                  ? "当前计划尚未批准或规划已变化，只能查看和调整节点配置；请先确认计划后再重跑实现。"
-                  : "切换引擎后「模型」会列出该引擎可用模型；「保存配置」写入该节点，「重跑本阶段」按当前选择重跑。实现阶段在隔离工作树下会自动合并改动，其余阶段保持不变。"}
-              </div>
-            </div>
-          )}
+            );
+          })()}
 
         {mode === "design" && !selectedNode && !selectedEdge && (
           <>
@@ -1281,173 +1325,31 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
               <ReadonlyNote>每轮在综合审测前只读执行，使用审测角色的引擎和模型。可在执行规则中管理专项。</ReadonlyNote>
             ) : <>
             <div className="studio-form-group">
-              <label className="studio-form-label" htmlFor="studio-node-engine">
-                绑定执行引擎（支持跨厂商混搭）
-              </label>
-              <Select
-                id="studio-node-engine"
-                className="studio-form-select"
-                value={selectedNode.harnessId}
-                onChange={(e) => {
-                  const nextHarnessId = e.target.value as HarnessId;
-                  const info = harnesses.find((h) => h.id === nextHarnessId);
-                  const previousSource = selectedNode.modelSource ??
-                    (selectedNode.sharedConnectionId ? "creaone" : "inherit");
+              <UnifiedModelPicker
+                compact
+                idPrefix={`studio-node-${selectedNode.id}`}
+                value={{
+                  harnessId: selectedNode.harnessId,
+                  modelSource: selectedNode.modelSource ?? (selectedNode.sharedConnectionId ? "creaone" : "inherit"),
+                  ...(selectedNode.sharedConnectionId ? { sharedConnectionId: selectedNode.sharedConnectionId } : {}),
+                  modelId: selectedNode.modelId,
+                  reasoning: selectedNode.reasoning,
+                }}
+                onChange={(next) => {
                   onUpdateNode(selectedNode.id, {
-                    harnessId: nextHarnessId,
-                    modelSource: previousSource === "native" ? "native" : "inherit",
-                    sharedConnectionId: undefined,
-                    modelId:
-                      nextHarnessId === "creaone-native"
-                        ? nativeModels[0]?.id ?? ""
-                        : info?.defaultModel || info?.models[0]?.id || ""
+                    harnessId: next.harnessId,
+                    modelSource: next.modelSource,
+                    sharedConnectionId: next.modelSource === "creaone" ? next.sharedConnectionId : undefined,
+                    modelId: next.modelId,
                   });
                 }}
-              >
-                {harnesses.map((h) => (
-                  <Select.Option key={h.id} value={h.id}>
-                    {h.name}（{h.available && h.authenticated ? "已就绪" : h.available ? "未认证" : "未检测"}）
-                  </Select.Option>
-                ))}
-              </Select>
+                harnesses={harnesses}
+                models={models}
+                connections={agentModelConnections}
+                engineLabel="绑定执行引擎（支持跨厂商混搭）"
+                modelLabel="模型（自动携带来源与厂商连接）"
+              />
             </div>
-
-            {(() => {
-              const selectedHarnessInfo = harnesses.find((h) => h.id === selectedNode.harnessId);
-              const sharedConnections = agentModelConnections.filter(connection =>
-                connection.supportedHarnesses.includes(selectedNode.harnessId));
-              const modelSource = selectedNode.modelSource ??
-                (selectedNode.sharedConnectionId ? "creaone" : "inherit");
-              const selectedSharedConnection = sharedConnections.find(connection =>
-                connection.id === (modelSource === "creaone"
-                  ? selectedNode.sharedConnectionId
-                  : modelSource === "inherit" ? selectedHarnessInfo?.sharedConnectionId : undefined));
-              const modelOptions =
-                selectedNode.harnessId === "creaone-native"
-                  ? nativeModels
-                  : selectedSharedConnection
-                    ? selectedSharedConnection.models.map(id => ({ id, label: id }))
-                  : (selectedHarnessInfo?.models ?? []).map((m) => ({
-                      id: m.id,
-                      label: m.label && m.label !== m.id ? `${m.label} (${m.id})` : m.id
-                    }));
-              const datalistId = `studio-models-${selectedNode.id}`;
-              return (
-                <div className="studio-form-group">
-                  {selectedNode.harnessId !== "creaone-native" && (
-                    <>
-                      <label className="studio-form-label" htmlFor="studio-node-model-source">
-                        模型来源
-                      </label>
-                      <Select
-                        id="studio-node-model-source"
-                        className="studio-form-select"
-                        value={modelSource}
-                        onChange={e => {
-                          const nextSource = e.target.value as "inherit" | "native" | "creaone";
-                          const connection = nextSource === "creaone"
-                            ? sharedConnections.find(item => item.id === selectedNode.sharedConnectionId) ??
-                              sharedConnections[0]
-                            : undefined;
-                          onUpdateNode(selectedNode.id, {
-                            modelSource: nextSource,
-                            sharedConnectionId: connection?.id,
-                            modelId: connection?.models[0] ?? ""
-                          });
-                        }}
-                      >
-                        <Select.Option value="inherit">继承 {selectedHarnessInfo?.name ?? selectedNode.harnessId} 的默认模型来源</Select.Option>
-                        <Select.Option value="native">使用 Agent 自己的配置（原生）</Select.Option>
-                        <Select.Option
-                          value="creaone"
-                          disabled={sharedConnections.length === 0 && !selectedNode.sharedConnectionId}
-                        >
-                          指定 CreaOne 共享模型
-                        </Select.Option>
-                      </Select>
-                    </>
-                  )}
-                  {selectedNode.harnessId !== "creaone-native" && modelSource === "creaone" && (
-                    <>
-                      <label className="studio-form-label" htmlFor="studio-node-shared-connection">
-                        共享连接
-                      </label>
-                      <Select
-                        id="studio-node-shared-connection"
-                        className="studio-form-select"
-                        value={selectedNode.sharedConnectionId ?? ""}
-                        onChange={e => {
-                          const connection = sharedConnections.find(item => item.id === e.target.value);
-                          onUpdateNode(selectedNode.id, {
-                            modelSource: "creaone",
-                            sharedConnectionId: connection?.id,
-                            modelId: connection?.models[0] ?? selectedHarnessInfo?.defaultModel ?? ""
-                          });
-                        }}
-                      >
-                        {selectedNode.sharedConnectionId && !selectedSharedConnection && (
-                          <Select.Option value={selectedNode.sharedConnectionId} disabled>
-                            已失效的连接 · {selectedNode.sharedConnectionId}
-                          </Select.Option>
-                        )}
-                        {sharedConnections.map(connection => (
-                          <Select.Option key={connection.id} value={connection.id}>CreaOne · {connection.name}</Select.Option>
-                        ))}
-                      </Select>
-                    </>
-                  )}
-                  <label className="studio-form-label" htmlFor="studio-node-model">
-                    {selectedSharedConnection
-                      ? "共享模型"
-                      : modelSource === "native"
-                        ? "Agent 原生模型（留空使用默认）"
-                        : "指定模型（留空跟随默认来源）"}
-                  </label>
-                  <input
-                    id="studio-node-model"
-                    className="studio-form-input"
-                    list={modelOptions.length > 0 ? datalistId : undefined}
-                    value={selectedNode.modelId}
-                    onChange={(e) => onUpdateNode(selectedNode.id, { modelId: e.target.value })}
-                    placeholder={
-                      selectedHarnessInfo?.defaultModel
-                        ? `默认：${selectedHarnessInfo.defaultModel}`
-                        : "留空使用引擎默认模型，或直接输入模型 ID"
-                    }
-                  />
-                  {modelOptions.length > 0 && (
-                    <>
-                      <datalist id={datalistId}>
-                        {modelOptions.map((m) => (
-                          <option key={m.id} value={m.id} />
-                        ))}
-                      </datalist>
-                      <Select
-                        aria-label="快速选择模型"
-                        className="studio-form-select"
-                        value={
-                          modelOptions.some((m) => m.id === selectedNode.modelId)
-                            ? selectedNode.modelId
-                            : ""
-                        }
-                        onChange={(e) => {
-                          if (e.target.value) {
-                            onUpdateNode(selectedNode.id, { modelId: e.target.value });
-                          }
-                        }}
-                      >
-                        <Select.Option value="">默认 / 从探测列表选择…</Select.Option>
-                        {modelOptions.map((m) => (
-                          <Select.Option key={m.id} value={m.id}>
-                            {m.label}
-                          </Select.Option>
-                        ))}
-                      </Select>
-                    </>
-                  )}
-                </div>
-              );
-            })()}
 
             {selectedNode.type === "role" && (
               <div className="studio-form-group">

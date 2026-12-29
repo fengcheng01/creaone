@@ -1162,6 +1162,11 @@ export interface AgentTaskRecord {
   taskPrompt: string;
   mode: AgentTaskMode;
   modelId: string;
+  /** 派单时冻结的脱敏模型来源与连接展示身份（不含 API Key 或 relay token）。 */
+  modelSource?: 'native' | 'creaone';
+  sharedConnectionId?: string;
+  providerName?: string;
+  connectionName?: string;
   status: AgentTaskStatus;
   worktreePath: string | null;
   worktreeBranch: string | null;
@@ -1322,8 +1327,12 @@ export const workflowModelBindingSchema = z.strictObject({
   connectionId: id.optional(),
   connectionRevision: label.optional(),
   protocol: agentModelProtocolSchema.optional(),
+  upstreamProtocol: agentModelProtocolSchema.optional(),
   baseUrl: baseUrl.optional(),
   authMode: agentModelAuthModeSchema.optional(),
+  providerId: id.optional(),
+  providerName: label.optional(),
+  connectionName: label.optional(),
 });
 export type WorkflowModelBinding = z.infer<typeof workflowModelBindingSchema>;
 
@@ -1454,6 +1463,11 @@ export interface OrchestrationPreflightRole {
   modelId: string;
   modelSource?: 'native' | 'creaone';
   sharedConnectionId?: string;
+  providerName?: string;
+  connectionName?: string;
+  protocol?: AgentModelProtocol;
+  verificationState?: 'ready' | 'native_unverified' | 'blocked';
+  warning?: string | null;
   available: boolean;
   authenticated: boolean;
   name: string;
@@ -1521,9 +1535,14 @@ export const workflowApproveSchema = z.strictObject({
     .refine(actions => new Set(actions).size === actions.length, '验证动作不能重复').optional(),
 });
 export type WorkflowApproveInput = z.infer<typeof workflowApproveSchema>;
-/** 单独重跑某阶段的覆盖设置（可就地切换引擎/模型/思考等级） */
+/** 单独重跑某阶段的覆盖设置（支持显式跨来源/跨厂商切换引擎、模型、连接与思考等级） */
 export const workflowRetryStageSchema = z.strictObject({
-  harnessId: id.optional(), modelId: label.optional(), reasoning: reasoningLevelSchema.optional(),
+  harnessId: id.optional(),
+  modelId: z.string().trim().max(256).optional(),
+  modelSource: orchestrationModelSourceSchema.optional(),
+  sharedConnectionId: z.union([id, z.literal('')]).optional(),
+  reasoning: reasoningLevelSchema.optional(),
+  confirmRouteChange: z.boolean().optional(),
 });
 export type WorkflowRetryStageInput = z.infer<typeof workflowRetryStageSchema>;
 /** 单独重跑某阶段的结果：运行保持重跑前的终态与失败原因；retryError 是这次重跑自身的失败原因，成功时为 null。 */
@@ -1704,6 +1723,8 @@ export interface WorkflowStageHandoff {
   writeScope: string;
   verificationCommands: string[];
 }
+export type WorkflowFailureCategory =
+  'model_mismatch' | 'auth' | 'connection_missing' | 'protocol_incompatible' | 'route_changed' | 'other';
 export interface WorkflowStageRecord {
   lastActivityAt?: string;
   /** 所属执行尝试；取消与恢复按该标识隔离旧尝试留下的阶段。 */
@@ -1721,6 +1742,13 @@ export interface WorkflowStageRecord {
   round: number;
   harnessId: HarnessId;
   modelId: string;
+  /** 阶段实际使用的脱敏模型来源与厂商/连接展示身份（不含 API Key 或 relay token）。 */
+  modelSource?: 'native' | 'creaone';
+  sharedConnectionId?: string;
+  providerName?: string;
+  connectionName?: string;
+  protocol?: AgentModelProtocol;
+  failureCategory?: WorkflowFailureCategory;
   taskId?: string;
   status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
   summary: string;

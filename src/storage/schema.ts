@@ -1258,6 +1258,9 @@ export function migrate(db: DatabaseSync): void {
       // 自主协同：单任务用量、声明范围、越界文件、审批次数与用户拒绝终态。
       usage_json: 'TEXT', file_scope_json: 'TEXT', out_of_scope_files_json: 'TEXT',
       approval_count: 'INTEGER NOT NULL DEFAULT 0', denial_reason: 'TEXT',
+      // 脱敏模型路由审计字段（不含 API Key 或 relay token）。
+      model_source: 'TEXT', shared_connection_id: 'TEXT',
+      provider_name: 'TEXT', connection_name: 'TEXT',
     });
     addMissingColumns(db, 'workflow_runs', {
       recovery_records_json: "TEXT NOT NULL DEFAULT '[]'", graph_snapshot_json: 'TEXT', runtime_visual_json: 'TEXT',

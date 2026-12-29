@@ -305,18 +305,20 @@ const checkpointColumns = 'id, session_id AS sessionId, turn_id AS turnId, harne
   'files_json AS filesJson, reverted, created_at AS createdAt';
 
 export type StoredAgentTask = AgentTaskRecord & { baseTree: string | null };
-type AgentTaskRow = Omit<StoredAgentTask, 'files' | 'draft' | 'usage' | 'fileScope' | 'outOfScopeFiles'> & {
+type AgentTaskRow = Omit<StoredAgentTask, 'files' | 'draft' | 'usage' | 'fileScope' | 'outOfScopeFiles' | 'modelSource' | 'sharedConnectionId' | 'providerName' | 'connectionName'> & {
   filesJson: string; draftJson: string | null;
   usageJson: string | null; fileScopeJson: string | null; outOfScopeFilesJson: string | null; approvalCount: number;
+  modelSource: string | null; sharedConnectionId: string | null; providerName: string | null; connectionName: string | null;
 };
 type CreateAgentTask = Pick<StoredAgentTask, 'id' | 'sessionId' | 'parentTurnId' | 'masterHarness' | 'workerHarness' |
-  'role' | 'taskPrompt' | 'mode' | 'modelId'> & Pick<StoredAgentTask, 'fileScope'>;
+  'role' | 'taskPrompt' | 'mode' | 'modelId'> & Pick<StoredAgentTask, 'fileScope' | 'modelSource' | 'sharedConnectionId' | 'providerName' | 'connectionName'>;
 const taskColumns = 'id, session_id AS sessionId, parent_turn_id AS parentTurnId, master_harness AS masterHarness, ' +
   'worker_harness AS workerHarness, role, task_prompt AS taskPrompt, mode, model_id AS modelId, status, ' +
   'worktree_path AS worktreePath, worktree_branch AS worktreeBranch, base_tree AS baseTree, summary, ' +
   'error_message AS errorMessage, files_json AS filesJson, created_at AS createdAt, started_at AS startedAt, ' +
   'finished_at AS finishedAt, merged_at AS mergedAt, draft_json AS draftJson, usage_json AS usageJson, ' +
-  'file_scope_json AS fileScopeJson, out_of_scope_files_json AS outOfScopeFilesJson, approval_count AS approvalCount, denial_reason AS denialReason';
+  'file_scope_json AS fileScopeJson, out_of_scope_files_json AS outOfScopeFilesJson, approval_count AS approvalCount, denial_reason AS denialReason, ' +
+  'model_source AS modelSource, shared_connection_id AS sharedConnectionId, provider_name AS providerName, connection_name AS connectionName';
 const mutableTaskColumns = {
   status: 'status', worktreePath: 'worktree_path', worktreeBranch: 'worktree_branch', baseTree: 'base_tree',
   summary: 'summary', errorMessage: 'error_message', files: 'files_json', startedAt: 'started_at',
@@ -378,15 +380,23 @@ function parseJsonColumn<T>(value: string | null): T | undefined {
   return value ? JSON.parse(value) as T : undefined;
 }
 
-function taskValue({ filesJson, draftJson, usageJson, fileScopeJson, outOfScopeFilesJson, approvalCount, ...task }: AgentTaskRow): StoredAgentTask {
+function taskValue({
+  filesJson, draftJson, usageJson, fileScopeJson, outOfScopeFilesJson, approvalCount,
+  modelSource, sharedConnectionId, providerName, connectionName, ...task
+}: AgentTaskRow): StoredAgentTask {
   const draft = draftJson ? JSON.parse(draftJson) as StoredAgentTask['draft'] : undefined;
   const usage = parseJsonColumn<StoredAgentTask['usage']>(usageJson);
   const fileScope = parseJsonColumn<string[]>(fileScopeJson);
   const outOfScopeFiles = parseJsonColumn<string[]>(outOfScopeFilesJson);
+  const source = modelSource === 'native' || modelSource === 'creaone' ? modelSource : undefined;
   return {
     ...task, approvalCount: Number.isInteger(approvalCount) && approvalCount >= 0 ? approvalCount : 0,
     denialReason: task.denialReason ?? undefined,
     files: JSON.parse(filesJson) as GitCheckpointFile[],
+    ...(source ? { modelSource: source } : {}),
+    ...(sharedConnectionId ? { sharedConnectionId } : {}),
+    ...(providerName ? { providerName } : {}),
+    ...(connectionName ? { connectionName } : {}),
     ...(draft ? { draft } : {}), ...(usage ? { usage } : {}), ...(fileScope ? { fileScope } : {}),
     ...(outOfScopeFiles ? { outOfScopeFiles } : {}),
   };
@@ -2025,9 +2035,11 @@ export class Store extends DatabaseConnection {
 
   createAgentTask(task: CreateAgentTask) {
     this.run('INSERT INTO agent_tasks (id,session_id,parent_turn_id,master_harness,worker_harness,role,task_prompt,mode,model_id,status,created_at,' +
-      'file_scope_json) VALUES (?,?,?,?,?,?,?,?,?,\'queued\',?,?)', task.id, task.sessionId, task.parentTurnId, task.masterHarness,
+      'file_scope_json,model_source,shared_connection_id,provider_name,connection_name) VALUES (?,?,?,?,?,?,?,?,?,\'queued\',?,?,?,?,?,?)',
+    task.id, task.sessionId, task.parentTurnId, task.masterHarness,
     task.workerHarness, task.role, task.taskPrompt, task.mode, task.modelId, now(),
-    task.fileScope ? JSON.stringify(task.fileScope) : null);
+    task.fileScope ? JSON.stringify(task.fileScope) : null,
+    task.modelSource ?? null, task.sharedConnectionId ?? null, task.providerName ?? null, task.connectionName ?? null);
     return this.agentTask(task.id)!;
   }
 

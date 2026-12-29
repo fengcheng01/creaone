@@ -75,6 +75,8 @@ export interface OrchestratorContext {
   botId?: string;
   /** 本轮冻结的任务级浏览器路由，用于保持内置/外部 Agent 目标一致性。 */
   browserRoute?: TaskBrowserRoute;
+  /** 主对话自身冻结的共享模型路由；自主协同派发同引擎 Worker 时自动沿用，避免误走原生渠道。 */
+  masterModelBinding?: WorkflowModelBinding;
 }
 
 const idSchema = z.string().min(1).max(128);
@@ -433,7 +435,7 @@ export class OrchestratorEngine {
       ? detectGitRepo(rootPath) : null;
     const config = this.store.harnessConfig(workerHarness);
     const sharedConfig = config as { sharedConnectionId?: string; sharedModelId?: string } | undefined;
-    const frozenBinding = workerHarness === NATIVE_HARNESS ? undefined : authorization?.modelBinding;
+    let frozenBinding = workerHarness === NATIVE_HARNESS ? undefined : authorization?.modelBinding;
     let providerId: string | undefined;
     if (workerHarness !== NATIVE_HARNESS && frozenBinding) {
       if (frozenBinding.source === 'creaone') {
@@ -443,10 +445,43 @@ export class OrchestratorEngine {
         providerId = frozenBinding.connectionId;
       }
       modelId = frozenBinding.modelId || modelId;
+    } else if (
+      workerHarness !== NATIVE_HARNESS &&
+      !authorization?.modelConnectionId &&
+      workerHarness === ctx.masterHarness &&
+      ctx.masterModelBinding?.source === 'creaone' &&
+      ctx.masterModelBinding.connectionId &&
+      (!requestedModelId ||
+        requestedModelId === ctx.masterModelBinding.modelId ||
+        Boolean(this.options.sharedModels?.canUse(workerHarness, ctx.masterModelBinding.connectionId, requestedModelId)))
+    ) {
+      // 自主协同派发同引擎 Worker 时，若主对话本身使用 CreaOne 共享连接，则继承并核验冻结绑定。
+      if (!this.options.sharedModels) throw new ApiError(50001, '共享模型路由尚未初始化');
+      const inheritedBinding: WorkflowModelBinding = {
+        ...ctx.masterModelBinding,
+        modelId: requestedModelId || ctx.masterModelBinding.modelId,
+      };
+      const problem = this.options.sharedModels.validateBinding(workerHarness, inheritedBinding);
+      if (problem) throw new ModelRouteChangedError(problem);
+      frozenBinding = inheritedBinding;
+      providerId = inheritedBinding.connectionId;
+      modelId = inheritedBinding.modelId;
     } else {
       providerId = workerHarness === NATIVE_HARNESS ? undefined
         : authorization?.modelConnectionId ?? sharedConfig?.sharedConnectionId;
       if (providerId && !modelId && sharedConfig?.sharedConnectionId === providerId) modelId = sharedConfig.sharedModelId;
+      if (workerHarness !== NATIVE_HARNESS && providerId && this.options.sharedModels) {
+        const resolved = this.options.sharedModels.resolveModelBinding(workerHarness, {
+          modelSource: 'creaone',
+          sharedConnectionId: providerId,
+          modelId: modelId || '',
+        });
+        if (!resolved.binding) {
+          throw new ApiError(40001, resolved.reason ?? '无法解析 Worker 的 CreaOne 模型连接');
+        }
+        frozenBinding = resolved.binding;
+        modelId = resolved.binding.modelId;
+      }
     }
     // 范围规范化、并发写重叠与依赖守卫只针对自主协同派单。
     const normalizedScope = autonomous
@@ -478,10 +513,16 @@ export class OrchestratorEngine {
         };
       }
     }
+    const effectiveModelSource: 'native' | 'creaone' =
+      workerHarness === NATIVE_HARNESS ? 'native' : (frozenBinding?.source ?? (providerId ? 'creaone' : 'native'));
     const task = this.store.transaction(() => {
       const record = this.store.createAgentTask({
         id: randomUUID(), sessionId: session.id, parentTurnId: ctx.turnId, masterHarness: ctx.masterHarness,
         workerHarness, role, taskPrompt, mode, modelId: modelId ?? config?.defaultModel ?? '',
+        modelSource: effectiveModelSource,
+        ...(effectiveModelSource === 'creaone' && providerId ? { sharedConnectionId: providerId } : {}),
+        ...(frozenBinding?.providerName ? { providerName: frozenBinding.providerName } : {}),
+        ...(frozenBinding?.connectionName ? { connectionName: frozenBinding.connectionName } : {}),
         ...(normalizedScope && { fileScope: normalizedScope }),
       });
       this.store.append(session.id, 'tool', 'task_dispatched', this.turnEvent(record));

@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
+import { resolveInheritedModelPolicy } from '../../common/model-binding-policy.ts';
 import type {
   AgentModelAuthMode, AgentModelConnection, AgentModelProtocol, HarnessId, HostBridge, ModelCheckReport, ModelProvider,
   OrchestrationModelSource, PublicAgentModelConnection, VisionCheckReport, WorkflowModelBinding,
 } from '../shared/contract.ts';
-import { NATIVE_HARNESS } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import { isLoopbackUrl } from '../shared/contract.ts';
 import type { Store } from '../storage/db.ts';
@@ -71,6 +71,7 @@ export class SharedModelRouter {
   private readonly modelLimits: Pick<Models, 'contextWindow' | 'maxOutputTokens'> &
     Partial<Pick<Models, 'discoverConnection' | 'recordVisionVerification' | 'visionCacheKeyForSelection'>>;
   private readonly harnessVersion?: (id: HarnessId) => string | null | undefined;
+  private readonly harnessNativeModels?: (id: HarnessId) => readonly string[] | undefined;
   private readonly leases = new Map<string, RelayLease>();
   private readonly leaseIds = new Map<string, string>();
 
@@ -80,13 +81,17 @@ export class SharedModelRouter {
     relay: LocalModelRelay,
     modelLimits: Pick<Models, 'contextWindow' | 'maxOutputTokens'> &
       Partial<Pick<Models, 'discoverConnection' | 'recordVisionVerification' | 'visionCacheKeyForSelection'>> = new Models(store, host),
-    options: { harnessVersion?: (id: HarnessId) => string | null | undefined } = {},
+    options: {
+      harnessVersion?: (id: HarnessId) => string | null | undefined;
+      harnessNativeModels?: (id: HarnessId) => readonly string[] | undefined;
+    } = {},
   ) {
     this.store = store;
     this.host = host;
     this.relay = relay;
     this.modelLimits = modelLimits;
     this.harnessVersion = options.harnessVersion;
+    this.harnessNativeModels = options.harnessNativeModels;
   }
 
   private automaticConnections(): ResolvedAgentModelConnection[] {
@@ -389,45 +394,69 @@ export class SharedModelRouter {
     return true;
   }
 
-  /** 预检与派单共用：把角色三态选择解析成可冻结的实际模型来源。 */
+  /** 预检与派单共用：与前端统一使用 resolveInheritedModelPolicy 把三态选择解析为可冻结绑定或歧义阻断。 */
   resolveModelBinding(
     harness: HarnessId,
     input: { modelSource?: OrchestrationModelSource; sharedConnectionId?: string; modelId?: string },
     defaultModel = '',
+    options?: { nativeModelIds?: readonly string[] },
   ): ModelBindingResolution {
     const requestedSource = input.modelSource ?? (input.sharedConnectionId ? 'creaone' : 'inherit');
-    if (harness === NATIVE_HARNESS || requestedSource === 'native') {
-      return { requestedSource, binding: { source: 'native', modelId: input.modelId || defaultModel } };
-    }
     const config = this.store.harnessConfig(harness) as {
       sharedConnectionId?: string; sharedModelId?: string; defaultModel?: string;
     } | undefined;
-    const connectionId = requestedSource === 'creaone' ? input.sharedConnectionId : config?.sharedConnectionId;
-    if (!connectionId) {
-      if (requestedSource === 'inherit') {
-        return { requestedSource, binding: { source: 'native', modelId: input.modelId || config?.defaultModel || defaultModel } };
-      }
-      return { requestedSource, reason: '尚未选择 CreaOne 模型连接' };
+    const compatibleConnections = this.publicConnections()
+      .filter(conn => conn.supportedHarnesses.includes(harness))
+      .map(conn => ({ id: conn.id, models: conn.models }));
+    const nativeModelIds = options?.nativeModelIds ?? this.harnessNativeModels?.(harness);
+    const decision = resolveInheritedModelPolicy({
+      harnessId: harness,
+      modelSource: requestedSource,
+      sharedConnectionId: input.sharedConnectionId,
+      modelId: input.modelId,
+      harnessDefaultSharedConnectionId: config?.sharedConnectionId,
+      harnessDefaultSharedModelId: config?.sharedModelId,
+      harnessDefaultModel: config?.defaultModel || defaultModel,
+      nativeModelIds,
+      compatibleConnections,
+    });
+    if (decision.kind === 'missing_connection' || decision.kind === 'ambiguous') {
+      return { requestedSource, reason: decision.reason };
     }
-    const configuredModel = config?.sharedConnectionId === connectionId ? config.sharedModelId ?? '' : '';
-    const modelId = input.modelId || configuredModel;
+    if (decision.kind === 'native') {
+      return { requestedSource, binding: { source: 'native', modelId: decision.modelId } };
+    }
+    const { connectionId, modelId } = decision;
     if (!modelId) return { requestedSource, reason: '尚未选择该共享连接中的模型' };
     const problem = this.sharedProblem(harness, connectionId, modelId);
     if (problem) return { requestedSource, reason: problem };
     const connection = this.resolveConnection(connectionId)!;
+    let providerName: string | undefined;
+    try {
+      providerName = this.store.provider(connection.providerId).name;
+    } catch {
+      return { requestedSource, reason: '模型连接关联的供应商已删除，请重新选择模型来源' };
+    }
     return {
       requestedSource,
       binding: {
         source: 'creaone', modelId, connectionId, connectionRevision: connection.revision,
-        protocol: connection.protocol, baseUrl: connection.baseUrl, authMode: connection.authMode,
+        protocol: connection.protocol, upstreamProtocol: connection.upstreamProtocol,
+        baseUrl: connection.baseUrl, authMode: connection.authMode,
+        providerId: connection.providerId,
+        providerName,
+        connectionName: connection.name,
       },
     };
   }
 
-  private bindingMismatch(connection: { revision: string; protocol: AgentModelProtocol; baseUrl: string; authMode: string },
-    binding: WorkflowModelBinding) {
+  private bindingMismatch(
+    connection: { revision: string; protocol: AgentModelProtocol; upstreamProtocol: AgentModelProtocol; baseUrl: string; authMode: string },
+    binding: WorkflowModelBinding,
+  ) {
     if (binding.connectionRevision && connection.revision !== binding.connectionRevision) return true;
     if (binding.protocol && connection.protocol !== binding.protocol) return true;
+    if (binding.upstreamProtocol && connection.upstreamProtocol !== binding.upstreamProtocol) return true;
     if (binding.baseUrl && connection.baseUrl !== binding.baseUrl) return true;
     return Boolean(binding.authMode && connection.authMode !== binding.authMode);
   }
@@ -443,11 +472,15 @@ export class SharedModelRouter {
     return this.sharedProblem(harness, binding.connectionId, binding.modelId);
   }
 
-  private assertExpectedBinding(connection: { revision: string; protocol: AgentModelProtocol; baseUrl: string; authMode: string },
-    expected?: WorkflowModelBinding) {
+  private assertExpectedBinding(
+    connection: { revision: string; protocol: AgentModelProtocol; upstreamProtocol: AgentModelProtocol; baseUrl: string; authMode: string },
+    expected?: WorkflowModelBinding,
+  ) {
     if (!expected || expected.source !== 'creaone') return;
     if (!expected.connectionId || connection.revision !== expected.connectionRevision ||
-        connection.protocol !== expected.protocol || connection.baseUrl !== expected.baseUrl ||
+        connection.protocol !== expected.protocol ||
+        (expected.upstreamProtocol && connection.upstreamProtocol !== expected.upstreamProtocol) ||
+        connection.baseUrl !== expected.baseUrl ||
         connection.authMode !== expected.authMode) {
       throw new ModelRouteChangedError();
     }

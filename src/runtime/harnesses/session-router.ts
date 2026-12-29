@@ -1172,8 +1172,12 @@ export class SessionRouter {
       this.publish('harness_handoff_result', result, undefined, eventId);
     };
     // 本轮冻结的协同快照随编排上下文透传：MCP 令牌与内置编排工具都只认这一份。
+    const masterModelBinding = target !== NATIVE_HARNESS && modelSource === 'creaone' && providerId && this.sharedModels
+      ? this.sharedModels.resolveModelBinding(target, { modelSource: 'creaone', sharedConnectionId: providerId, modelId }).binding
+      : undefined;
     const context = { sessionId: id, turnId, masterHarness: target, depth: 0, signal: controller.signal, permissionCap,
       autonomousSnapshot: autonomy.snapshot, collaborationMode: autonomy.mode, workspaceRoot: rootPath,
+      ...(masterModelBinding ? { masterModelBinding } : {}),
       ...(effectiveBotId ? { botId: effectiveBotId } : {}),
       ...(botAllowed !== undefined ? { allowedHarnesses: botAllowed } : {}) };
     // 主 Agent 的协同指引：单 Agent 模式只说明边界与会话内能力，不鼓励派单。
@@ -1872,6 +1876,14 @@ export class SessionRouter {
             ...scope, masterHarness: adapter.id, depth: 0, signal,
             autonomousSnapshot: autonomy.snapshot, collaborationMode: autonomy.mode,
             browserRoute,
+            ...(request.providerId && request.modelId && this.sharedModels
+              ? (() => {
+                const resolved = this.sharedModels.resolveModelBinding(adapter.id, {
+                  modelSource: 'creaone', sharedConnectionId: request.providerId, modelId: request.modelId,
+                });
+                return resolved.binding ? { masterModelBinding: resolved.binding } : {};
+              })()
+              : {}),
             ...(request.permissionCap ? { permissionCap: request.permissionCap } : {}),
             ...(request.botId ? { botId: request.botId } : {}),
             ...(options.toolGroups.length && { toolGroups: options.toolGroups }),

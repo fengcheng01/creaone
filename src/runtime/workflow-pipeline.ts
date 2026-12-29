@@ -16,7 +16,7 @@ import type {
   WorkflowTraceEntry, WorkflowWorkspaceFingerprint, WorkflowWorkspaceVerification, WorkflowAttachmentRef,
   WorkflowValidationResult, ProjectActionId,
 } from '../shared/contract.ts';
-import { ApiError, apiError } from '../shared/errors.ts';
+import { ApiError, apiError, classifyWorkflowFailure } from '../shared/errors.ts';
 import {
   effectiveOrchestrationModelSource, mapOrchestrationRoles, orchestrationRoleNames, orchestrationRoles,
 } from '../shared/orchestration-profile.ts';
@@ -887,8 +887,9 @@ export class WorkflowPipelineEngine {
       const harnessConfig = this.store.harnessConfig(harnessId) as { sharedConnectionId?: string; sharedModelId?: string } | undefined;
       const needsShared = requestedSource === 'creaone' ||
         (requestedSource === 'inherit' && Boolean(harnessConfig?.sharedConnectionId));
+      const nativeModelIds = 'models' in info && Array.isArray(info.models) ? info.models.map(item => item.id) : undefined;
       const resolution = this.options.sharedModels
-        ? this.options.sharedModels.resolveModelBinding(harnessId, config, info.defaultModel)
+        ? this.options.sharedModels.resolveModelBinding(harnessId, config, info.defaultModel, { nativeModelIds })
         : needsShared
           ? { requestedSource, reason: '共享模型路由尚未初始化' }
           : { requestedSource, binding: { source: 'native' as const, modelId: modelId || info.defaultModel } };
@@ -906,10 +907,37 @@ export class WorkflowPipelineEngine {
       const reason = available && authenticated
         ? null
         : resolution.reason || info.reason || (available ? '引擎尚未认证' : '引擎不可用');
+      // 原生模式下「引擎已认证」并不等同于用户指定的模型在原生渠道上可用，显式标为待验证并提示核对。
+      let warning: string | null = null;
+      if (available && authenticated && binding.source === 'native' && harnessId !== NATIVE_HARNESS) {
+        const nativeModels = 'models' in info && Array.isArray(info.models) ? info.models : [];
+        const modelInNativeList = !binding.modelId || !nativeModels.length || nativeModels.some(item => item.id === binding.modelId);
+        const sharedConnections = this.options.sharedModels?.publicConnections()
+          .filter(conn => conn.supportedHarnesses.includes(harnessId)) ?? [];
+        const existsInShared = Boolean(binding.modelId && sharedConnections.some(conn => conn.models.includes(binding.modelId)));
+        if (binding.modelId && !modelInNativeList && existsInShared) {
+          warning = `当前使用 Agent 原生配置，模型「${binding.modelId}」未在原生探测列表中确认；如需使用 CreaOne 厂商模型，请从「CreaOne 模型」分组重新选择`;
+        } else if (binding.modelId && !modelInNativeList) {
+          warning = `原生模型待验证：模型「${binding.modelId}」未在 ${info.name} 原生探测列表中出现，启动后将由原生渠道校验`;
+        } else if (binding.modelId) {
+          warning = `原生模型待验证：${info.name} 已认证，具体模型「${binding.modelId}」可用性由原生渠道决定`;
+        } else {
+          warning = `原生模型待验证：将使用 ${info.name} 原生默认配置`;
+        }
+      }
+      const verificationState: OrchestrationPreflightRole['verificationState'] =
+        available && authenticated
+          ? (binding.source === 'native' && harnessId !== NATIVE_HARNESS ? 'native_unverified' : 'ready')
+          : 'blocked';
       return {
         role, harnessId, modelId: binding.modelId || modelId || info.defaultModel,
         modelSource: binding.source,
         ...(binding.source === 'creaone' && binding.connectionId ? { sharedConnectionId: binding.connectionId } : {}),
+        ...(binding.providerName ? { providerName: binding.providerName } : {}),
+        ...(binding.connectionName ? { connectionName: binding.connectionName } : {}),
+        ...(binding.protocol ? { protocol: binding.protocol } : {}),
+        verificationState,
+        warning,
         name: info.name, available, authenticated, reason, binding,
       };
     });
@@ -1133,6 +1161,20 @@ export class WorkflowPipelineEngine {
     let launched = false;
     try {
       if (original.graphSnapshot?.execution) validateWorkflowGraph(original.graphSnapshot);
+      const routeProblem = this.workflowModelProblem(original);
+      if (routeProblem) {
+        const haltedRun = this.store.updateWorkflowRun(original.id, {
+          status: 'halted',
+          currentPhase: 'halted',
+          haltReason: 'model_route_changed',
+          errorMessage: routeProblem,
+          activeEdgeIds: [],
+          loopTriggered: false,
+          finalReportMd: '## 终审报告\n\n' + routeProblem,
+        });
+        this.publish(haltedRun);
+        throw new ApiError(40901, routeProblem);
+      }
       const profile = JSON.parse(JSON.stringify(original.profileSnapshot)) as OrchestrationProfile;
       const workspace = this.store.workspace(original.workspaceId);
       const context: OrchestratorContext = {
@@ -1210,47 +1252,110 @@ export class WorkflowPipelineEngine {
     let retryRouteProblem: string | undefined;
     if (override) {
       const previous = profile.roles[role];
-      const harnessChanged = Boolean(override.harnessId && override.harnessId !== previous.harnessId);
+      const nextHarnessId = override.harnessId ?? previous.harnessId;
+      const harnessChanged = nextHarnessId !== previous.harnessId;
       const modelChanged = override.modelId !== undefined && override.modelId !== previous.modelId;
-      const previousSource = effectiveOrchestrationModelSource(previous);
-      profile.roles[role] = {
-        ...previous,
-        ...(override.harnessId ? { harnessId: override.harnessId } : {}),
-        ...(override.modelId !== undefined ? { modelId: override.modelId } : {}),
-        ...(override.reasoning ? { reasoning: override.reasoning } : {}),
-      };
-      if (harnessChanged) {
-        profile.roles[role].modelSource = previousSource === 'native' ? 'native' : 'inherit';
-        delete profile.roles[role].sharedConnectionId;
-      }
-      // 只切换模型时沿用原连接版本。连接地址、协议或鉴权方式若已变化，由后续冻结绑定校验暂停本次重跑；
-      // “换模型”不是用户对另一条连接地址的确认。
-      const retainedBinding = !harnessChanged && modelChanged ? previous.modelBinding : undefined;
-      if (retainedBinding) {
-        const binding: WorkflowModelBinding = {
-          ...retainedBinding,
-          modelId: profile.roles[role].modelId,
+      const previousSource = previous.modelBinding?.source ?? effectiveOrchestrationModelSource(previous);
+      const previousConnectionId = previous.modelBinding?.source === 'creaone'
+        ? (previous.modelBinding.connectionId ?? '')
+        : (previousSource === 'creaone' ? (previous.sharedConnectionId ?? '') : '');
+      const explicitSourceOrConnProvided =
+        override.modelSource !== undefined || override.sharedConnectionId !== undefined;
+      const hasExplicitConnection = override.sharedConnectionId !== undefined && override.sharedConnectionId !== '';
+      const nextSource = explicitSourceOrConnProvided
+        ? (override.modelSource ?? (hasExplicitConnection ? 'creaone' : (override.sharedConnectionId === '' ? 'native' : previousSource)))
+        : (harnessChanged ? (previousSource === 'native' ? 'native' : 'inherit') : previousSource);
+      const nextSharedConnectionId = nextSource !== 'creaone'
+        ? ''
+        : (override.sharedConnectionId !== undefined
+          ? override.sharedConnectionId
+          : (harnessChanged ? '' : previousConnectionId));
+      const sourceChanged = explicitSourceOrConnProvided && nextSource !== previousSource;
+      const connectionChanged = explicitSourceOrConnProvided && nextSource === 'creaone' &&
+        nextSharedConnectionId !== previousConnectionId;
+      // 仅切换引擎、来源、连接 ID 或显式传 confirmRouteChange=true 才允许重绑新路由；
+      // 仅改 reasoning / modelId 或原样回传原连接 ID 均保留原冻结版本并严格校验。
+      const isExplicitNewRoute =
+        harnessChanged || sourceChanged || connectionChanged || override.confirmRouteChange === true;
+      if (isExplicitNewRoute) {
+        const routeIdentityChanged =
+          harnessChanged ||
+          nextSource !== previousSource ||
+          nextSharedConnectionId !== previousConnectionId;
+        const nextModelId = override.modelId !== undefined
+          ? override.modelId
+          : (routeIdentityChanged ? '' : previous.modelId);
+        const nextRoleConfig: OrchestrationProfile['roles'][OrchestrationRoleId] = {
+          ...previous,
+          harnessId: nextHarnessId,
+          modelSource: nextSource,
+          modelId: nextModelId,
+          ...(nextSharedConnectionId ? { sharedConnectionId: nextSharedConnectionId } : {}),
+          ...(override.reasoning ? { reasoning: override.reasoning } : {}),
         };
-        profile.roles[role].modelBinding = binding;
-        profile.roles[role].modelSource = binding.source;
-        if (binding.source === 'creaone' && binding.connectionId) {
-          profile.roles[role].sharedConnectionId = binding.connectionId;
+        delete nextRoleConfig.modelBinding;
+        if (!nextSharedConnectionId) delete nextRoleConfig.sharedConnectionId;
+        if (nextHarnessId !== NATIVE_HARNESS) {
+          const info = await this.probe(nextHarnessId);
+          if (!info.available || !this.options.registry.has(nextHarnessId)) {
+            throw new ApiError(40001, `${info.name || nextHarnessId} 不可用：${info.reason || '请检查引擎设置'}`);
+          }
+          const needsShared = nextSource === 'creaone' ||
+            (nextSource === 'inherit' && Boolean((this.store.harnessConfig(nextHarnessId) as { sharedConnectionId?: string } | undefined)?.sharedConnectionId));
+          const nativeModelIds = 'models' in info && Array.isArray(info.models) ? info.models.map(item => item.id) : undefined;
+          const resolved = this.options.sharedModels
+            ? this.options.sharedModels.resolveModelBinding(nextHarnessId, nextRoleConfig, info.defaultModel, { nativeModelIds })
+            : needsShared
+              ? { requestedSource: nextSource, reason: '共享模型路由尚未初始化' }
+              : { requestedSource: nextSource, binding: { source: 'native' as const, modelId: nextModelId || info.defaultModel } };
+          if (!resolved.binding) {
+            throw new ApiError(40001, resolved.reason || '无法解析新的模型路由，请检查模型来源与连接');
+          }
+          if (resolved.binding.source === 'native' && !(info.nativeAuthenticated ?? info.authenticated)) {
+            throw new ApiError(40001, `${info.name || nextHarnessId} 原生渠道尚未认证，无法切换到原生模型；请选择 CreaOne 模型或完成引擎认证`);
+          }
+          nextRoleConfig.modelBinding = resolved.binding;
+          nextRoleConfig.modelSource = resolved.binding.source;
+          nextRoleConfig.modelId = resolved.binding.modelId;
+          if (resolved.binding.source === 'creaone' && resolved.binding.connectionId) {
+            nextRoleConfig.sharedConnectionId = resolved.binding.connectionId;
+          } else {
+            delete nextRoleConfig.sharedConnectionId;
+          }
         } else {
-          delete profile.roles[role].sharedConnectionId;
+          nextRoleConfig.modelSource = 'native';
+          nextRoleConfig.modelBinding = { source: 'native', modelId: nextModelId };
+          delete nextRoleConfig.sharedConnectionId;
         }
-      } else if (!harnessChanged && modelChanged && previousSource !== 'native') {
-        // 旧运行没有可核对的连接版本时，不能用当前配置补一个看似相等的绑定。
-        retryRouteProblem = '原阶段缺少冻结的模型连接版本，无法只切换模型重跑；请重新启动任务并确认当前路由';
-      } else if (harnessChanged || modelChanged) {
-        delete profile.roles[role].modelBinding;
-        const binding = this.roleModelBinding(profile.roles[role]);
-        profile.roles[role].modelBinding = binding;
-        profile.roles[role].modelSource = binding.source;
-        profile.roles[role].modelId = binding.modelId;
-        if (binding.source === 'creaone' && binding.connectionId) {
-          profile.roles[role].sharedConnectionId = binding.connectionId;
-        } else {
-          delete profile.roles[role].sharedConnectionId;
+        profile.roles[role] = nextRoleConfig;
+      } else {
+        profile.roles[role] = {
+          ...previous,
+          ...(override.modelId !== undefined ? { modelId: override.modelId } : {}),
+          ...(override.reasoning ? { reasoning: override.reasoning } : {}),
+        };
+        // 未确认新路由（含仅改思考等级/模型名或原样回传原连接 ID）时沿用原冻结连接版本，由后续校验阻断变更后的连接。
+        const retainedBinding = modelChanged ? previous.modelBinding : undefined;
+        if (retainedBinding) {
+          const binding: WorkflowModelBinding = {
+            ...retainedBinding,
+            modelId: profile.roles[role].modelId,
+          };
+          profile.roles[role].modelBinding = binding;
+          profile.roles[role].modelSource = binding.source;
+          if (binding.source === 'creaone' && binding.connectionId) {
+            profile.roles[role].sharedConnectionId = binding.connectionId;
+          } else {
+            delete profile.roles[role].sharedConnectionId;
+          }
+        } else if (modelChanged && previousSource !== 'native') {
+          // 旧运行没有可核对的连接版本时，不能用当前配置补一个看似相等的绑定。
+          retryRouteProblem = '原阶段缺少冻结的模型连接版本，无法只切换模型重跑；请显式选择模型来源与连接后再重跑';
+        }
+        const effectiveBinding = profile.roles[role].modelBinding;
+        if (!retryRouteProblem && effectiveBinding?.source === 'creaone') {
+          const problem = this.modelBindingProblem(profile.roles[role], effectiveBinding);
+          if (problem) retryRouteProblem = problem;
         }
       }
     }
@@ -2332,7 +2437,13 @@ export class WorkflowPipelineEngine {
     const upstream = this.currentUpstreamEvidence(run, role, phase);
     const stage: WorkflowStageRecord = {
       id: randomUUID(), attemptId: execution.attemptId, phase, role, round: run.round,
-      harnessId, modelId, status: 'queued', summary: '', queuedAt: now(),
+      harnessId, modelId,
+      modelSource: binding.source,
+      ...(binding.source === 'creaone' && binding.connectionId ? { sharedConnectionId: binding.connectionId } : {}),
+      ...(binding.providerName ? { providerName: binding.providerName } : {}),
+      ...(binding.connectionName ? { connectionName: binding.connectionName } : {}),
+      ...(binding.protocol ? { protocol: binding.protocol } : {}),
+      status: 'queued', summary: '', queuedAt: now(),
       nodeId: roleNodeId(run, role), ...meta,
     };
     this.update(execution, { stages: [...run.stages, stage] });
@@ -2421,6 +2532,7 @@ export class WorkflowPipelineEngine {
       const finishedAt = now();
       if (this.isStageCurrent(execution, stage.id)) this.updateStage(execution, stage.id, {
         status: cancelled ? 'cancelled' : 'failed', summary: cancelled ? '任务已中止' : apiError(error).message, finishedAt,
+        ...(!cancelled ? { failureCategory: classifyWorkflowFailure(error, task?.errorMessage ?? undefined) } : {}),
         traces: execution.run.stages.find(item => item.id === stage.id)?.traces?.map(trace => trace.status === 'running'
           ? { ...trace, status: 'error', finishedAt, durationMs: Math.max(trace.durationMs, Date.parse(finishedAt) - Date.parse(trace.startedAt)) }
           : trace),

@@ -216,6 +216,7 @@ export async function startRuntime({
   let registryRef: HarnessRegistry | undefined;
   const sharedModels = new SharedModelRouter(store, host, modelRelay, models, {
     harnessVersion: id => registryRef?.cachedInfo(id)?.version,
+    harnessNativeModels: id => registryRef?.cachedInfo(id)?.models?.map(model => model.id),
   });
   models.setSharedUtilityResolver((connectionId, modelId) =>
     sharedModels.resolveUtilityTarget(connectionId, modelId));
@@ -878,11 +879,13 @@ export async function startRuntime({
   });
   dag = new DagWorkflowEngine({
     store, orchestrator, publish: publishAll, projectActionExecutor,
-    resolveModelBinding: (harnessId, node, sessionId) => sharedModels.resolveModelBinding(harnessId, {
+    resolveModelBinding: (harnessId, node, sessionId, nativeModelIds) => sharedModels.resolveModelBinding(harnessId, {
       modelSource: node.modelSource,
       ...(node.sharedConnectionId ? { sharedConnectionId: node.sharedConnectionId } : {}),
       ...(node.modelId ? { modelId: node.modelId } : {}),
-    }, harnessId === NATIVE_HARNESS && sessionId ? store.session(sessionId).activeModel : ''),
+    }, harnessId === NATIVE_HARNESS && sessionId ? store.session(sessionId).activeModel : '',
+    nativeModelIds ? { nativeModelIds } : undefined),
+    validateModelBinding: (harnessId, binding) => sharedModels.validateBinding(harnessId, binding),
     checkNativeModel(modelId) {
       try {
         models.select(undefined, modelId || undefined);
@@ -898,6 +901,7 @@ export async function startRuntime({
           name: info.name, available: info.available && registry.has(harnessId),
           authenticated: info.authenticated, nativeAuthenticated: info.nativeAuthenticated,
           reason: info.reason,
+          nativeModelIds: Array.isArray(info.models) ? info.models.map(model => model.id) : undefined,
         };
       } catch (error) {
         return {

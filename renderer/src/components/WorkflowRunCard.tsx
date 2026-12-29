@@ -20,6 +20,7 @@ import { apiClient } from "../api/client";
 import { UsageBadge } from "./UsageBadge";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { resolveHarnessDisplayMeta } from "../utils/harness";
+import { formatWorkflowRouteBadge } from "../utils/unifiedModelSelection";
 import {
   ORCHESTRATION_ROLE_META,
   resolveStageStatusMeta,
@@ -374,6 +375,16 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
                         {stage.modelId && (
                           <span className="workflow-stage-model">{stage.modelId}</span>
                         )}
+                        <span className="source-tag">
+                          {formatWorkflowRouteBadge({
+                            harnessId: stage.harnessId,
+                            modelId: stage.modelId,
+                            modelSource: stage.modelSource,
+                            sharedConnectionId: stage.sharedConnectionId,
+                            providerName: stage.providerName,
+                            connectionName: stage.connectionName,
+                          })}
+                        </span>
                       </div>
                       <div className="workflow-stage-right">
                         {stage.summary && (

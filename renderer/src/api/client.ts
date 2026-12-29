@@ -1,7 +1,7 @@
 import { readArtifactStream } from "./artifact-stream.ts";
 import type { VersionStorage, VersionStorageReminder, VersionReminderHistoryEntry, MoveResult, FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StorageDeletion, StorageBatchDeletion, StorageOverview, StorageRetentionState, StorageRetentionRunResult, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, TurnActivityPage, WriteRecovery, TurnInputOperation, TurnInputReasonCode, TurnInputSnapshot, PromptPolishReasonCode, PromptPolishRequest, PromptPolishResult, UtilityUsageSummary, UtilityModelState, UtilityModelTarget, ComputerUseConfigPatchInput, ComputerUseDiagnostics, ComputerUseView, DesktopPermissionRefreshResult, DesktopPublicState } from "../types/contract";
 import type {
-  DagDecisionInput, DagModule, DagRolePreset, DagWorkflow, DagWorkflowReadinessBlocker,
+  DagDecisionInput, DagModule, DagRolePreset, DagWorkflow, DagWorkflowReadinessBlocker, DagWorkflowReadinessWarning,
   DagWorkflowRecord, DagWorkflowRun, StartDagWorkflowInput,
 } from "../../../src/shared/workflow-dag.ts";
 /**
@@ -1813,6 +1813,7 @@ class CreaOneApiClient {
   public previewDagTemplate(workflow: DagWorkflow, prompt = "", sessionId = ""): Promise<{
     ok: boolean; issues: Array<{ code: string; message: string; nodeId?: string }>;
     blockers: DagWorkflowReadinessBlocker[];
+    warnings?: DagWorkflowReadinessWarning[];
     executionHash: string; plan: Array<{ nodeId: string; level: number; title: string }>;
     parallelGroups: string[][];
     inputs: Array<{
@@ -1927,9 +1928,37 @@ class CreaOneApiClient {
     });
   }
 
-  public retryDagNode(runId: string, nodeId: string, expectedRevision: number, feedback?: string): Promise<DagWorkflowRun> {
+  public retryDagNode(
+    runId: string,
+    nodeId: string,
+    expectedRevision: number,
+    optionsOrFeedback?: string | {
+      feedback?: string;
+      harnessId?: string;
+      modelId?: string;
+      modelSource?: "inherit" | "native" | "creaone";
+      sharedConnectionId?: string;
+      reasoning?: "auto" | "low" | "medium" | "high";
+      confirmRouteChange?: boolean;
+    },
+  ): Promise<DagWorkflowRun> {
+    const body = typeof optionsOrFeedback === "string"
+      ? { nodeId, expectedRevision, ...(optionsOrFeedback ? { feedback: optionsOrFeedback } : {}) }
+      : {
+        nodeId,
+        expectedRevision,
+        ...(optionsOrFeedback?.feedback ? { feedback: optionsOrFeedback.feedback } : {}),
+        ...(optionsOrFeedback?.harnessId ? { harnessId: optionsOrFeedback.harnessId } : {}),
+        ...(optionsOrFeedback?.modelId !== undefined ? { modelId: optionsOrFeedback.modelId } : {}),
+        ...(optionsOrFeedback?.modelSource ? { modelSource: optionsOrFeedback.modelSource } : {}),
+        ...(optionsOrFeedback?.sharedConnectionId !== undefined
+          ? { sharedConnectionId: optionsOrFeedback.sharedConnectionId }
+          : {}),
+        ...(optionsOrFeedback?.reasoning ? { reasoning: optionsOrFeedback.reasoning } : {}),
+        ...(optionsOrFeedback?.confirmRouteChange ? { confirmRouteChange: true } : {}),
+      };
     return this.request<DagWorkflowRun>(`/dag-runs/${encodeURIComponent(runId)}/retry`, {
-      method: 'POST', body: JSON.stringify({ nodeId, expectedRevision, ...(feedback ? { feedback } : {}) }),
+      method: 'POST', body: JSON.stringify(body),
     });
   }
 

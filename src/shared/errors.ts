@@ -110,16 +110,25 @@ export function toolFailureSummary(error: unknown): string {
 }
 
 /** 模型供应商与外部引擎失败的统一分类，主循环、模型层与 Harness 适配层共用。 */
-export type ProviderErrorKind = 'retryable_stream' | 'unsupported_vision' | 'rate_limited' | 'context_overflow' | 'auth_failed';
+export type ProviderErrorKind =
+  | 'retryable_stream'
+  | 'unsupported_vision'
+  | 'rate_limited'
+  | 'context_overflow'
+  | 'auth_failed'
+  | 'model_mismatch'
+  | 'protocol_incompatible';
 
 const maxProviderErrorNodes = 16;
-// 仅这些状态码的响应正文可能是输入类错误（图片不兼容等），鉴权、限流等响应不读取正文以免误判。
-const inputErrorStatuses = new Set([400, 415, 422]);
+// 仅这些状态码的响应正文可能是输入类错误（图片不兼容、模型不匹配等），鉴权、限流等响应不读取正文以免误判。
+const inputErrorStatuses = new Set([400, 404, 415, 422]);
 const authPattern = /invalid[_ ]api[_ ]key|incorrect api key|authentication_error|authentication failed|unauthori[sz]ed|invalid x-api-key|(?:no|missing) api key|api key not valid|account (?:deactivated|disabled|suspended)/iu;
 const rateLimitPattern = /rate[_ ]?limit|too many requests|quota|credit balance|billing|usage limit|overloaded|resource(?: has been|_)exhausted/iu;
 const contextOverflowPattern = /context[_ ]?(?:length|window|size|limit)|maximum context|prompt is too long|(?:input|prompt|request) (?:is )?too long|too many tokens|exceeds? (?:the )?(?:model'?s? )?(?:maximum|context)|input length/iu;
 const imagePattern = /image|vision|multimodal|image_url|media_type|content[_ ]?type|input_image/iu;
 const imageUnsupportedPattern = /not\s+support|unsupported|does\s+not\s+support|cannot\s+(?:read|process|accept)|invalid|only\s+text|text\s+only|not\s+allowed|unknown\s+part/iu;
+const modelMismatchPattern = /supported\s+api\s+model\s+names?|but\s+you\s+passed|model[_ ]?not[_ ]?found|unknown\s+model|invalid\s+model|is\s+not\s+a\s+valid\s+model|no\s+such\s+model|unsupported\s+model|model\s+.{1,120}\s+(?:does\s+not\s+exist|not\s+supported)|模型不存在|不支持此模型|所选模型不在|模型与当前请求渠道不匹配/iu;
+const protocolIncompatiblePattern = /协议.*不兼容|protocol.*incompatible|unsupported.*protocol|请选择\s+\S+\s+协议连接|当前版本不能把\s+\S+\s+转换为|需要\s+Anthropic\s+Messages\s+协议连接|需要\s+OpenAI\s+Responses\s+协议连接|需要\s+OpenAI\s+Chat\s+Completions\s+协议连接/iu;
 const interruptedTextPattern = /ended without a finish reason|other side closed|socket hang up|premature close|terminated/iu;
 
 type ProviderErrorNode = {
@@ -196,6 +205,8 @@ export function classifyProviderError(error: unknown): ProviderErrorKind | undef
   if (hasStatus(413) || contextOverflowPattern.test(text)) return 'context_overflow';
   const inputText = nodes.filter(node => node.readable).map(node => [node.message, ...node.text].join('\n')).join('\n');
   if (imagePattern.test(inputText) && imageUnsupportedPattern.test(inputText)) return 'unsupported_vision';
+  if (protocolIncompatiblePattern.test(inputText)) return 'protocol_incompatible';
+  if (modelMismatchPattern.test(inputText)) return 'model_mismatch';
   // 响应正文不作为断流特征：只看错误自身的 message 与错误链中的纯文本。
   if (nodes.some(node => node.plain ? interruptedTextPattern.test(node.message) : isInterruptedNode(node))) return 'retryable_stream';
   return undefined;
@@ -206,6 +217,8 @@ const providerFailureMessages: Record<ProviderErrorKind, string> = {
   rate_limited: '模型或引擎触发限流或额度不足，请稍后重试并检查用量',
   context_overflow: '请求内容超出模型上下文上限，请压缩会话、减少附件或切换模型',
   unsupported_vision: '当前模型或引擎不支持图片输入',
+  model_mismatch: '模型与当前请求渠道不匹配（HTTP 400）：所选模型不被当前接口支持，请检查模型来源（Agent 原生 / CreaOne 模型）与厂商连接后重试',
+  protocol_incompatible: '模型连接协议与当前引擎不兼容，请切换兼容连接或引擎后重试',
   retryable_stream: '模型或引擎连接意外中断，请重试',
 };
 
@@ -240,6 +253,13 @@ export function apiError(error: unknown): ApiError {
       return new ApiError(50001, `模型上下文超出上限（HTTP ${statusCode}），请压缩会话或切换模型`);
     }
     if (statusCode === 400 || statusCode === 422) {
+      const kind = classifyProviderError(error);
+      if (kind === 'model_mismatch') {
+        return new ApiError(50001, providerFailureMessages.model_mismatch);
+      }
+      if (kind === 'protocol_incompatible') {
+        return new ApiError(50001, providerFailureMessages.protocol_incompatible);
+      }
       return new ApiError(50001, `模型接口拒绝了本次请求（HTTP ${statusCode}），可能是参数不兼容或上下文超限`);
     }
     if (statusCode >= 500) {
@@ -341,11 +361,11 @@ export function classifyTurnError(
       message: existingMessage || '请求内容超出模型上下文上限，请压缩会话、减少附件或切换模型',
     };
   }
-  if (providerKind === 'unsupported_vision' || modelConfigPattern.test(combined)) {
+  if (providerKind === 'unsupported_vision' || providerKind === 'model_mismatch' || providerKind === 'protocol_incompatible' || modelConfigPattern.test(combined)) {
     return {
       category: 'model',
       recoveryMode: 'fix_config',
-      message: existingMessage || '当前模型不可用或不支持本次请求配置，请检查模型设置后重试',
+      message: existingMessage || (providerKind ? providerFailureMessages[providerKind] : '当前模型不可用或不支持本次请求配置，请检查模型设置后重试'),
     };
   }
   if (processCrashPattern.test(combined)) {
@@ -385,4 +405,35 @@ export function classifyTurnError(
     recoveryMode: 'retry_original',
     message: defaultMessage,
   };
+}
+
+/** 编排阶段/节点失败的结构化分类，用于界面精准提示与引导对应修复入口。 */
+export type WorkflowFailureKind =
+  | 'model_mismatch'
+  | 'auth'
+  | 'connection_missing'
+  | 'protocol_incompatible'
+  | 'route_changed'
+  | 'other';
+
+export function classifyWorkflowFailure(error: unknown, detail?: string): WorkflowFailureKind {
+  const combined = collectErrorText(error, detail);
+  const name = error && typeof error === 'object' && 'name' in error ? String((error as { name?: unknown }).name ?? '') : '';
+  if (/连接不存在|连接已删除|供应商已删除|缺少.*连接/iu.test(combined)) {
+    return 'connection_missing';
+  }
+  if (name === 'ModelRouteChangedError' || /已变更|连接版本|model_route_changed/iu.test(combined)) {
+    return 'route_changed';
+  }
+  if (protocolIncompatiblePattern.test(combined)) {
+    return 'protocol_incompatible';
+  }
+  const providerKind = classifyProviderError(error ?? detail);
+  if (providerKind === 'model_mismatch' || modelMismatchPattern.test(combined)) {
+    return 'model_mismatch';
+  }
+  if (providerKind === 'auth_failed' || /鉴权|认证失败|登录态|HTTP 401|HTTP 403|api key/iu.test(combined)) {
+    return 'auth';
+  }
+  return 'other';
 }

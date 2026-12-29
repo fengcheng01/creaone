@@ -397,12 +397,30 @@ export class ProjectControlService {
       const draftReasoning = meta.payload.reasoning === 'auto' || meta.payload.reasoning === 'low'
         || meta.payload.reasoning === 'medium' || meta.payload.reasoning === 'high'
         ? meta.payload.reasoning : undefined;
+      const effectiveSource = input.modelSource ?? draftModelSource ?? profile.defaultModelSource;
+      const explicitNonCreaOne = input.modelSource === 'native' || input.modelSource === 'default';
+      const draftHarness = typeof meta.payload.harnessId === 'string' ? meta.payload.harnessId : undefined;
+      const sameDraftHarness = !draftHarness || draftHarness === harnessId;
+      const sameProfileHarness = !profile.defaultHarnessId || profile.defaultHarnessId === harnessId;
       const effectiveConfig: Partial<Pick<AssignProjectTaskInput, 'modelId' | 'providerId' | 'modelSource' | 'reasoning'>> = {
-        modelId: input.modelId ?? draftModelId ?? (profile.defaultModelId || undefined),
-        providerId: input.providerId ?? draftProviderId ?? (profile.defaultProviderId || undefined),
-        modelSource: input.modelSource ?? draftModelSource ?? profile.defaultModelSource,
+        modelId: input.modelId
+          ?? (sameDraftHarness ? draftModelId : undefined)
+          ?? (sameProfileHarness ? (profile.defaultModelId || undefined) : undefined),
+        providerId: explicitNonCreaOne
+          ? undefined
+          : (input.providerId
+            ?? (sameDraftHarness ? draftProviderId : undefined)
+            ?? (sameProfileHarness ? (profile.defaultProviderId || undefined) : undefined)),
+        modelSource: explicitNonCreaOne
+          ? input.modelSource
+          : (!sameDraftHarness && !input.modelSource && !input.providerId
+            ? (sameProfileHarness ? profile.defaultModelSource : 'default')
+            : effectiveSource),
         reasoning: input.reasoning ?? draftReasoning ?? profile.defaultReasoning,
       };
+      if (effectiveConfig.modelSource !== 'creaone' && !input.providerId) {
+        delete effectiveConfig.providerId;
+      }
       const linked = this.validateLinkedSession(task, input.linkedSessionId) ?? null;
       const run = this.buildRun({
         task,
