@@ -7,6 +7,8 @@ import test from 'node:test';
 import { MockLanguageModelV3, simulateReadableStream } from 'ai/test';
 import { AgentLoop } from '../src/runtime/agent-loop.ts';
 import { resolveDefaultMaxOutputTokens } from '../src/runtime/models.ts';
+import { COMPACTION_SYSTEM_PROMPT, estimateCompactionInputTokens } from '../src/runtime/history-messages.ts';
+import { TaskBudgetLedger } from '../src/runtime/task-budget.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { Store } from '../src/storage/db.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
@@ -40,7 +42,7 @@ function summaryResponse(text = '预生成摘要') {
   };
 }
 
-function setup(t, model, { enabled = false, resolution, acquireRequestSlot } = {}) {
+function setup(t, model, { enabled = false, resolution, acquireRequestSlot, budgetLedger = false } = {}) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-bg-summary-')));
   const store = new Store(home);
   const session = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: '后台摘要测试', permissionMode: 'standard' });
@@ -58,18 +60,19 @@ function setup(t, model, { enabled = false, resolution, acquireRequestSlot } = {
     acquireRequestSlot: acquireRequestSlot ?? (async () => () => {}),
   };
   utilitySelection = models.select();
+  const ledger = budgetLedger ? new TaskBudgetLedger({ persistence: store }) : undefined;
   const agent = new AgentLoop(store, new Snapshots(store, home), models, (type, data) => {
     events.push({ type, data });
     emitter.emit(type, data);
     if (type === 'turn_error' || type === 'turn_completed') emitter.emit('terminal', { type, data });
-  });
+  }, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, ledger);
   t.after(async () => {
     await agent.close();
     store.close();
     rmSync(home, { recursive: true, force: true });
   });
   return {
-    agent, store, session, events, emitter, models,
+    agent, store, session, events, emitter, models, ledger,
     setUtilitySelection: next => { utilitySelection = next; },
   };
 }
@@ -86,6 +89,55 @@ function setHighContext(store, session) {
   store.updateSessionStats(session.id,
     { ...store.session(session.id).stats, contextWindow: 128_000, lastContextTokens: 120_000, rounds: 2 });
 }
+
+/** 大段中文历史：按字符数除以 4 估算会低估近四倍，用来对照前后台摘要预留口径。 */
+function seedChineseHistory(store, session) {
+  for (let index = 0; index < 4; index++) {
+    const user = index % 2 === 0;
+    store.append(session.id, user ? 'user' : 'assistant', user ? 'user_message' : 'assistant_message',
+      { turnId: 'zh' + index, content: '请保留用户约束并验证结果'.repeat(250) });
+  }
+}
+
+test('前后台摘要预留统一按 estimateTokens 计量：中文载荷不再低估近四倍，两处口径一致且结算后无悬挂预留', { timeout: 15_000 }, async t => {
+  const usagelessSummary = text => ({
+    content: [{ type: 'text', text }], finishReason: { unified: 'stop' },
+    usage: { inputTokens: { total: undefined }, outputTokens: { total: undefined } }, warnings: [],
+  });
+  const model = new MockLanguageModelV3({
+    doGenerate: [usagelessSummary('前台摘要'), usagelessSummary('后台摘要')], doStream: [textResponse()],
+  });
+  const { agent, store, session, events, emitter, models, ledger } = setup(t, model, { enabled: true, budgetLedger: true });
+  // 同一份中文历史分别走前台（轮初自动摘要）与后台（显式触发）路径。
+  seedChineseHistory(store, session);
+  setHighContext(store, session);
+  const done = once(emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  agent.start(session.id, { content: '继续' });
+  await done;
+  const back = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: '后台摘要预留', permissionMode: 'standard' });
+  seedChineseHistory(store, back);
+  await agent.backgroundSummaries.runNow(back.id, models.select());
+
+  // 摘要请求的载荷是 user 消息正文；system 指令另计。
+  const payloadOf = call => call.prompt.find(message => message.role === 'user').content[0].text;
+  const [frontPrompt, backPrompt] = model.doGenerateCalls.map(payloadOf);
+  assert.equal(backPrompt, frontPrompt, '两条路径应使用同一载荷');
+  const expected = estimateCompactionInputTokens(frontPrompt);
+  const legacy = Math.max(64, Math.ceil((COMPACTION_SYSTEM_PROMPT.length + frontPrompt.length) / 4));
+  assert.ok(expected >= legacy * 3, `中文估值 ${expected} 应至少为旧字符算法 ${legacy} 的三倍`);
+  assert.ok(events.some(({ type }) => type === 'session_compacted'), '默认不限额时前台摘要照常提交');
+
+  const frontId = ledger.getSessionAnchor(session.id)?.logicalTaskId ?? `turn:${session.id}:compact`;
+  const backId = ledger.getSessionAnchor(back.id)?.logicalTaskId ?? `turn:${back.id}:bg-compact`;
+  for (const [id, prefix] of [[frontId, 'compact:'], [backId, 'bg-compact:']]) {
+    const snapshot = ledger.snapshot(id);
+    assert.notEqual(snapshot.status, 'paused', '默认不限额不新增拦截');
+    assert.equal(snapshot.used.estimatedTokensIncluded, expected, `${prefix} 上游缺 usage 时应按统一估值计入守卫`);
+    const record = store.loadTaskBudgetLedger(id);
+    assert.equal(record.recentRequests.filter(item => item.requestId?.startsWith(prefix)).length, 1, `${prefix} 只结算一次`);
+    assert.equal(record.inFlightReservations?.length ?? 0, 0, `${prefix} 结算后无悬挂预留`);
+  }
+});
 
 test('后台摘要命中时直接落库，跳过本轮开头的摘要模型往返', { timeout: 10_000 }, async t => {
   const model = new MockLanguageModelV3({ doGenerate: [summaryResponse('预生成摘要A')], doStream: [textResponse()] });

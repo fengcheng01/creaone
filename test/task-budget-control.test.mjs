@@ -5,11 +5,13 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { ClaudeCodeAdapter } from '../src/runtime/harnesses/claude-code-adapter.ts';
 import { evaluateTurnSettlement } from '../src/runtime/harnesses/turn-outcome.ts';
+import { COMPACTION_SYSTEM_PROMPT, estimateCompactionInputTokens } from '../src/runtime/history-messages.ts';
 import { startLocalModelRelay } from '../src/runtime/local-model-relay.ts';
 import { BudgetExhaustedError, defaultTaskBudgetLimits, TaskBudgetLedger } from '../src/runtime/task-budget.ts';
 import { TurnProgressGuard } from '../src/runtime/progress-guard.ts';
 import { classifyDetailedErrorKind, classifyTurnError, classifyWorkflowFailure, parseRetryAfterMs } from '../src/shared/errors.ts';
 import { Store } from '../src/storage/db.ts';
+import { estimateTokens } from '../common/token-estimate.ts';
 import { startMockModelUpstream } from './helpers/mock-model-upstream.mjs';
 
 test('验收1：模拟 300 次大输入请求、换租约、切模型、重启恢复均无法绕过用户费用预算硬熔断', async t => {
@@ -459,4 +461,58 @@ test('旧账本兼容恢复：仅因 requests 暂停自动解除并保留累计�
     store.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('摘要预留按 estimateTokens 计量：中英文与混合代码口径统一，显式费用上限下预检更早生效，默认不限额不新增拦截', () => {
+  const legacyEstimate = payload => Math.max(64, Math.ceil((COMPACTION_SYSTEM_PROMPT.length + payload.length) / 4));
+  const samples = {
+    中文: JSON.stringify({ 已有摘要: null, 新增对话: [{ role: 'user', content: '请保留用户约束并验证结果'.repeat(250) }] }),
+    英文: JSON.stringify({ 已有摘要: null, 新增对话: [{ role: 'user', content: 'Keep the constraints and verify the result. '.repeat(250) }] }),
+    混合代码: JSON.stringify({ 已有摘要: null, 新增对话: [{ role: 'assistant', content: 'const label = "订单";\nassert.ok(check());\n'.repeat(250) }] }),
+  };
+  const estimates = {};
+  for (const [name, payload] of Object.entries(samples)) {
+    estimates[name] = estimateCompactionInputTokens(payload);
+    // 指令与载荷分别按通用口径计量后求和，保留 64 的最低预留；仍是估算而非精确计数。
+    assert.equal(estimates[name], Math.max(64, estimateTokens(COMPACTION_SYSTEM_PROMPT) + estimateTokens(payload)), name);
+    assert.equal(estimates[name], estimateCompactionInputTokens(payload), `${name} 估值应确定`);
+    assert.ok(estimates[name] >= 64, name);
+  }
+  // 中文约 1 字 1 token：旧字符算法低估近四倍；纯英文两者接近，不应被放大。
+  assert.ok(estimates.中文 >= legacyEstimate(samples.中文) * 3, `中文 ${estimates.中文} 对旧值 ${legacyEstimate(samples.中文)}`);
+  assert.ok(estimates.英文 <= legacyEstimate(samples.英文) * 1.1, `英文 ${estimates.英文} 对旧值 ${legacyEstimate(samples.英文)}`);
+
+  const ctx = { sessionId: 's-summary', phase: 'compaction', harnessId: 'creaone-native', modelSource: 'creaone', controlMode: 'enforced_pre_request' };
+  // 账本创建记录时把累计输入与未命中上限固定为 null，用户能显式配置的只有费用上限。单价固定时输入估值
+  // 低估近四倍会让费用预留同比例偏低：上限落在两者之间时，旧估值放行、新估值被拦截，预检因此更早生效。
+  const pricing = { inputPerMillionUsd: 3, outputPerMillionUsd: 15 };
+  const reserveCostUsd = tokens => tokens * 3 * 1.2 / 1e6 + 2048 * 15 / 1e6;
+  const maxCostUsd = (reserveCostUsd(legacyEstimate(samples.中文)) + reserveCostUsd(estimates.中文)) / 2;
+  const costCtx = { ...ctx, modelId: 'priced-model' };
+  const legacy = new TaskBudgetLedger({ pricingResolver: () => pricing });
+  legacy.reserveRequest({ ...costCtx, logicalTaskId: 'summary-legacy' }, {
+    requestId: 'compact:s:1', estimatedInputTokens: legacyEstimate(samples.中文), maxOutputTokens: 2048, limitsOverride: { maxCostUsd },
+  });
+  assert.notEqual(legacy.snapshot('summary-legacy').status, 'paused');
+  const limited = new TaskBudgetLedger({ pricingResolver: () => pricing });
+  assert.throws(() => limited.reserveRequest({ ...costCtx, logicalTaskId: 'summary-limited' }, {
+    requestId: 'compact:s:1', estimatedInputTokens: estimates.中文, maxOutputTokens: 2048, limitsOverride: { maxCostUsd },
+  }), BudgetExhaustedError);
+  assert.equal(limited.snapshot('summary-limited').pauseDimension, 'cost_usd');
+
+  // 默认不限额：预留直接放行，不进入暂停；同一预留重复结算只计一次，取消不留悬挂预留。
+  const open = new TaskBudgetLedger();
+  const reservation = open.reserveRequest({ ...ctx, logicalTaskId: 'summary-open' },
+    { requestId: 'compact:s:1', estimatedInputTokens: estimates.中文 });
+  assert.notEqual(open.snapshot('summary-open').status, 'paused');
+  const settled = { requestId: 'compact:s:1', source: 'provider', inputTokens: 12_136, outputTokens: 100, cacheReported: false, outcome: 'complete' };
+  reservation.settle(settled);
+  reservation.settle(settled);
+  const cancelled = open.reserveRequest({ ...ctx, logicalTaskId: 'summary-open' },
+    { requestId: 'compact:s:2', estimatedInputTokens: estimates.中文 });
+  cancelled.cancel();
+  const snapshot = open.snapshot('summary-open');
+  assert.equal(snapshot.status, 'ok');
+  assert.equal(snapshot.used.generationRequests, 1, '重复结算与取消的预留都不应计入请求数');
+  assert.equal(snapshot.used.totalInputTokens, 12_136, '实报结算替换估值且只计一次');
 });

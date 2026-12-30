@@ -3,7 +3,7 @@ import { generateText } from 'ai';
 import type { ModelProvider } from '../shared/contract.ts';
 import { redactSensitiveText } from '../shared/redaction.ts';
 import type { Store } from '../storage/db.ts';
-import { COMPACTION_SYSTEM_PROMPT, uncompressedMessages } from './history-messages.ts';
+import { COMPACTION_SYSTEM_PROMPT, estimateCompactionInputTokens, uncompressedMessages } from './history-messages.ts';
 import type { Models, ModelTransportOverride } from './models.ts';
 import type { TaskBudgetLedger, TaskBudgetReservation } from './task-budget.ts';
 import { filterCurrentWorkflowReports } from './workflow-report-history.ts';
@@ -276,7 +276,7 @@ export class BackgroundSummarizer {
         if (this.budgetLedger) {
           budgetLogicalId = this.budgetLedger.getSessionAnchor(sessionId)?.logicalTaskId ?? `turn:${sessionId}:bg-compact`;
           if (this.budgetLedger.isPaused(budgetLogicalId)) return;
-          const estInput = Math.max(64, Math.ceil((COMPACTION_SYSTEM_PROMPT.length + promptPayload.length) / 4));
+          const estInput = estimateCompactionInputTokens(promptPayload);
           reservation = this.budgetLedger.reserveRequest(
             {
               logicalTaskId: budgetLogicalId,

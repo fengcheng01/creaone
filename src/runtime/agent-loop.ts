@@ -86,7 +86,7 @@ import { removePathWhenReleased } from '../platform/process.ts';
 import { formatOrchestrationPrompt } from './workflow-pipeline.ts';
 import { sliceWorkflowAttachmentText, WorkflowAttachmentTextCache } from './workflow-attachment-cache.ts';
 import { filterCurrentWorkflowReports } from './workflow-report-history.ts';
-import { COMPACTION_SYSTEM_PROMPT, summaryPrefix, uncompressedMessages } from './history-messages.ts';
+import { COMPACTION_SYSTEM_PROMPT, estimateCompactionInputTokens, summaryPrefix, uncompressedMessages } from './history-messages.ts';
 import { BackgroundSummarizer } from './background-summary.ts';
 import { estimateTokens } from '../../common/token-estimate.ts';
 import { decideWorkerApproval, dynamicProbeGuidance } from './worker-approval.ts';
@@ -888,7 +888,8 @@ export class AgentLoop {
     try {
       if (this.budgetLedger) {
         this.budgetLedger.assertNotPaused(compactLogicalTaskId);
-        const estInput = Math.max(64, Math.ceil((COMPACTION_SYSTEM_PROMPT.length + promptPayload.length) / 4));
+        // 中文按字符数除以 4 会低估约四倍；前后台摘要统一按 estimateTokens 计量预留，预检口径一致。
+        const estInput = estimateCompactionInputTokens(promptPayload);
         compactReservation = this.budgetLedger.reserveRequest(
           {
             logicalTaskId: compactLogicalTaskId,
