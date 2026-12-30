@@ -33,7 +33,7 @@ const windowsTargets = [
   {
     id: 'context-delivery-recovery',
     file: 'test/context-delivery-efficiency.test.mjs',
-    pattern: 'ContextDeliveryTracker 原生压缩按需恢复|真实 SessionRouter 续发|投递确认以计划生成时的代次为准|真实 SessionRouter 全场景边界回归',
+    pattern: 'ContextDeliveryTracker 原生压缩按需恢复|真实 SessionRouter 续发|投递确认以计划生成时的代次为准|任务状态补缺开启后|真实 SessionRouter 全场景边界回归',
   },
   {
     id: 'workflow-rework-recovery',
@@ -71,7 +71,7 @@ const macTargets = [
   {
     id: 'context-delivery-recovery',
     file: 'test/context-delivery-efficiency.test.mjs',
-    pattern: 'ContextDeliveryTracker 原生压缩按需恢复|真实 SessionRouter 续发|投递确认以计划生成时的代次为准|真实 SessionRouter 全场景边界回归',
+    pattern: 'ContextDeliveryTracker 原生压缩按需恢复|真实 SessionRouter 续发|投递确认以计划生成时的代次为准|任务状态补缺开启后|真实 SessionRouter 全场景边界回归',
   },
   {
     id: 'workflow-rework-recovery',

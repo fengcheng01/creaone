@@ -325,7 +325,7 @@ v1.3.9 的验证 run `51525972621` 三次 attempt：
 
 ### 9.2 本次改动
 
-- `scripts/stability-evidence.mjs`：两平台各新增 `context-delivery-recovery`（4 个用例：Tracker 原生压缩恢复、真实 SessionRouter 续发与取消恢复、投递代次确认竞态、全场景边界回归）与 `workflow-rework-recovery`（6 个用例：返工后重新确认、返工中断恢复、恢复前工作区变化、自动重审触发返工、恢复后重审期间再改文件、返工证据与门禁同源）。目标总数 10 → 14（每平台 7）。
+- `scripts/stability-evidence.mjs`：两平台各新增 `context-delivery-recovery`（5 个用例：Tracker 原生压缩恢复、真实 SessionRouter 续发与取消恢复、投递代次确认竞态、任务状态补缺开关、全场景边界回归）与 `workflow-rework-recovery`（6 个用例：返工后重新确认、返工中断恢复、恢复前工作区变化、自动重审触发返工、恢复后重审期间再改文件、返工证据与门禁同源）。目标总数 10 → 14（每平台 7）。
 - `scripts/ci-plan.mjs`：两份测试文件加入平台专项与 `stabilityFallback`；新增规则使 `context-delivery.ts`、`session-router.ts` 在静态选路下进入稳定性（不新增测试选择，`platformTests` 不变）。有指纹时仍按闭包精确到目标。
 - 治理回归：`release-governance` / `release-evidence` 中写死的 10 / 50 改为按目标清单推导；指纹夹具补齐两份测试文件，并新增“投递确认或返工依赖变化只使对应恢复目标双平台失效”的断言；选路回归覆盖有无指纹、仅改专项测试、只改恢复依赖、普通文档与无关模块。
 - 本地实测（Node v24.14.0，macOS）：`context-delivery-recovery` 子集 4 个用例 4.25 s，`workflow-rework-recovery` 子集 6 个用例 5.02 s；真实闭包文件数分别为 271 与 292（双平台一致）。治理回归 47 项通过。
