@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { parse } from 'yaml';
 import { COMPUTER_USE_HELPER_VERSION, COMPUTER_USE_PROTOCOL_VERSION } from '../common/computer-use.ts';
 import { locateDesktopHelper } from '../src/integrations/computer-use/helper-assets.ts';
-import { planCi } from '../scripts/ci-plan.mjs';
+import { allStabilityTargets, planCi } from '../scripts/ci-plan.mjs';
 import {
   DESKTOP_HELPER, DESKTOP_HELPER_BUNDLE_IDENTIFIER, buildDesktopHelper, desktopHelperFileName,
   macosHelperCompilerArgs, macosHelperSignArgs, resolveMacosSigningConfig, windowsHelperBuildArgs,
@@ -200,7 +200,7 @@ test('ci-plan 把电脑操作各层映射到专项测试，并按保守口径触
     assert.deepEqual(plan.tests, expected, path);
     assert.deepEqual(plan.platformTests, expected, path);
     assert.equal(plan.stability, true, path + '：子进程生命周期组件的源码变更不能跳过稳定性');
-    assert.equal(plan.stabilityTargets.length, 10, path);
+    assert.equal(plan.stabilityTargets.length, allStabilityTargets().length, path);
   }
   const testOnly = planCi(['test/computer-use-driver.test.mjs']);
   assert.equal(testOnly.platform, true, '单独修改电脑操作跨平台测试也必须触发平台 CI');

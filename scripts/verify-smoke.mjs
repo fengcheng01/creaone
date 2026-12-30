@@ -50,7 +50,7 @@ async function verifyScenesAndAgent({ api, raw, fake, workspace }) {
   const config = '/app/agent/config';
   assert.deepEqual(await api(config), {
     defaultPermissionMode: 'standard', defaultHarnessId: '', backgroundSummaryEnabled: false,
-    fastshAccelerationEnabled: true,
+    fastshAccelerationEnabled: true, taskStateRecoveryEnabled: false,
   });
   const invalid = await raw(config, 'PATCH', { maxModelSteps: 8 });
   assert.equal(invalid.status, 400);
