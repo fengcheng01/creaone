@@ -1,0 +1,289 @@
+/**
+ * CreaOne 全局交互动效规范层（最后加载，统一收口运动语言）
+ *
+ * 原则：
+ * - 统一消费 tokens.css 中的 motion tokens（90–120ms 按压、110–150ms 状态、150–180ms 菜单、180–220ms 面板/导航）；
+ * - 仅动画 opacity / transform 等合成层属性，绝不使用 transition: all 或模糊重绘；
+ * - 流式正文、代码块、长列表、审批提示条与实时统计数值严禁叠加反复动画；
+ * - 同时尊重应用内 html[data-reduced-motion="on"] 与系统 @media (prefers-reduced-motion: reduce)。
+ */
+
+@keyframes crea-view-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, var(--motion-shift-view), 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes crea-group-reveal {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -2px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes crea-menu-up {
+  from {
+    opacity: 0;
+    transform: translate3d(0, var(--motion-shift-menu), 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes crea-menu-down {
+  from {
+    opacity: 0;
+    transform: translate3d(0, calc(var(--motion-shift-menu) * -1), 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes crea-dialog-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, var(--motion-shift-dialog), 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes crea-backdrop-enter {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes crea-status-swap {
+  from {
+    opacity: 0.45;
+    transform: translate3d(0, 1.5px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+/* ================= 1. 页面切换与设置内容微过渡 ================= */
+[data-view-transition] {
+  animation: crea-view-enter 190ms var(--ease-standard) both;
+}
+
+.settings-dialog .modal-body {
+  animation: crea-view-enter 170ms var(--ease-standard) both;
+}
+
+/* ================= 2. 侧栏工作空间折叠展开（整组轻过渡，绝不对长列表逐项交错） ================= */
+.group-collapse svg {
+  transition: transform var(--motion-menu) var(--ease-standard);
+}
+
+.session-group-list {
+  animation: crea-group-reveal 150ms var(--ease-standard) both;
+}
+
+/* ================= 3. 顶栏连续滑动高亮指示器 ================= */
+.titlebar .titlebar-view-switcher {
+  position: relative;
+}
+
+.titlebar .titlebar-view-indicator {
+  position: absolute;
+  top: 2px;
+  left: 0;
+  height: 28px;
+  border-radius: 6px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-sm);
+  pointer-events: none;
+  z-index: 0;
+  transform: translate3d(var(--indicator-x, 2px), 0, 0);
+  width: var(--indicator-w, 30px);
+}
+
+.titlebar .titlebar-view-indicator.is-ready {
+  transition:
+    transform var(--motion-panel) var(--ease-standard),
+    width var(--motion-panel) var(--ease-standard);
+}
+
+html[data-theme="dark"] .titlebar .titlebar-view-indicator {
+  background: var(--bg-elevated);
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
+.titlebar .titlebar-view-switcher.has-indicator .titlebar-view-tab {
+  position: relative;
+  z-index: 1;
+  transition: color var(--motion-fast) var(--ease-standard), background-color var(--motion-fast) var(--ease-standard);
+}
+
+.titlebar .titlebar-view-switcher.has-indicator .titlebar-view-tab.active,
+html[data-theme="dark"] .titlebar .titlebar-view-switcher.has-indicator .titlebar-view-tab.active {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+/* ================= 4. 下拉菜单与浮层（从真实锚点方向展开，150–180ms） ================= */
+.composer-plus-popover,
+.composer-perm-popover.policy-hub,
+.composer-more-menu,
+.slash-popover,
+.desktop-status-popover,
+.telemetry-detail-popover.telemetry-rate-detail-panel {
+  transform-origin: bottom center;
+  animation: crea-menu-up var(--motion-menu) var(--ease-standard) both;
+}
+
+.composer-plus-popover,
+.telemetry-detail-popover.telemetry-rate-detail-panel {
+  transform-origin: bottom left;
+}
+
+.composer-perm-popover.policy-hub,
+.composer-more-menu,
+.desktop-status-popover {
+  transform-origin: bottom right;
+}
+
+.slim-mp-popover {
+  transform-origin: bottom left;
+  animation: crea-menu-up var(--motion-menu) var(--ease-standard) both;
+}
+
+.slim-mp-popover[data-placement="bottom"] {
+  transform-origin: top left;
+  animation-name: crea-menu-down;
+}
+
+.slim-mp-popover[data-placement="center"] {
+  transform-origin: center center;
+  animation-name: crea-dialog-enter;
+}
+
+.crea-select-popover {
+  transform-origin: top center;
+  animation: crea-menu-down var(--motion-menu) var(--ease-standard) both;
+}
+
+/* ================= 5. 设置中心与通用弹窗（200ms 轻位移+淡入，绝不缩放整窗或文字） ================= */
+.modal-backdrop {
+  animation: crea-backdrop-enter 180ms var(--ease-standard) both;
+}
+
+.settings-dialog[open]::backdrop,
+.confirm-dialog[open]::backdrop {
+  animation: crea-backdrop-enter 180ms var(--ease-standard) both;
+}
+
+.settings-dialog .modal-shell,
+.dialog-card,
+.confirm-dialog[open] {
+  animation: crea-dialog-enter 200ms var(--ease-standard) both;
+}
+
+/* ================= 6. 按钮按压、开关与任务短状态微过渡 ================= */
+:is(
+  .btn,
+  .send-btn,
+  .stop-btn,
+  .guide-btn,
+  .titlebar-view-tab,
+  .right-tab,
+  .msg-action-btn,
+  .msg-assistant-action-btn,
+  .composer-plus-item,
+  .modal-tab
+):not(:disabled):not([aria-busy="true"]) {
+  transition:
+    background-color var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard),
+    opacity var(--motion-fast) var(--ease-standard),
+    transform var(--motion-fast) var(--ease-press);
+}
+
+:is(
+  .btn,
+  .send-btn,
+  .stop-btn,
+  .guide-btn,
+  .titlebar-view-tab,
+  .right-tab,
+  .msg-action-btn,
+  .msg-assistant-action-btn
+):active:not(:disabled):not([aria-busy="true"]) {
+  transform: scale(0.975);
+}
+
+:is(.icon-btn, .more-btn):active:not(:disabled):not([aria-busy="true"]) {
+  transform: scale(0.93);
+}
+
+/* 任务状态图标与短状态文字：仅在状态切换时执行一次 130ms 微过渡 */
+.turn-status-swap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  animation: crea-status-swap var(--motion-status) var(--ease-standard) both;
+}
+
+/* ================= 7. 减少动态效果双重保护 ================= */
+html[data-reduced-motion="on"] :is(
+  [data-view-transition],
+  .settings-dialog .modal-body,
+  .session-group-list,
+  .composer-plus-popover,
+  .composer-perm-popover.policy-hub,
+  .composer-more-menu,
+  .slash-popover,
+  .desktop-status-popover,
+  .telemetry-detail-popover.telemetry-rate-detail-panel,
+  .slim-mp-popover,
+  .crea-select-popover,
+  .modal-backdrop,
+  .settings-dialog .modal-shell,
+  .dialog-card,
+  .confirm-dialog[open],
+  .turn-status-swap
+) {
+  animation: none !important;
+}
+
+html[data-reduced-motion="on"] .titlebar .titlebar-view-indicator,
+html[data-reduced-motion="on"] .group-collapse svg,
+html[data-reduced-motion="on"] .u433-sw,
+html[data-reduced-motion="on"] .u433-sw::before,
+html[data-reduced-motion="on"] .u433-sw::after {
+  transition: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -277,8 +277,10 @@ export const TurnActivity = memo(function TurnActivity({
         <button type="button" className={`trace-summary ${state}${state === "done" && hasIssues ? " has-issues" : ""}${recent ? " is-status-bar" : ""}`} aria-expanded={expanded}
           aria-controls={expanded ? panelId : undefined} onClick={() => setExpanded(!expanded)}>
           <span className="activity-state">
-            <StateIcon className="activity-icon" size={15} />
-            <span className="activity-title" title={label}>{label}</span>
+            <span key={`${state}:${stopping ? "stopping" : ""}:${waiting ? "waiting" : ""}`} className="turn-status-swap">
+              <StateIcon className="activity-icon" size={15} />
+              <span className="activity-title" title={label}>{label}</span>
+            </span>
             {!!displayDoneCount && <span className="activity-meta">{displayDoneCount} 步完成</span>}
             {counts && counts.running > 1 && <span>{counts.running} 项并行</span>}
             {!!displayErrorCount && <strong className="activity-failure">{displayErrorCount} 项失败</strong>}

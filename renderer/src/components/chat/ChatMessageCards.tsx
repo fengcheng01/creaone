@@ -230,7 +230,9 @@ export const SessionStatsReadout = memo(function SessionStatsReadout({
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        const focusInside = popoverRef.current?.contains(document.activeElement);
         setDetailOpen(false);
+        if (focusInside) anchorRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
       }
     };
     document.addEventListener("pointerdown", onPointerDown);

@@ -212,6 +212,7 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
   );
   const [isCentered, setIsCentered] = useState<boolean>(false);
   const [isCompactHeight, setIsCompactHeight] = useState<boolean>(false);
+  const [placement, setPlacement] = useState<"top" | "bottom" | "center">("top");
   const [popoverStyle, setPopoverStyle] = useState<React.CSSProperties>({
     visibility: "hidden",
   });
@@ -226,14 +227,16 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
   const updatePosition = useCallback(() => {
     const anchor = anchorRef.current;
     if (!anchor) return;
+    const anchorRect = anchor.getBoundingClientRect();
     const layout = computeModelPopoverLayout({
-      anchorRect: anchor.getBoundingClientRect(),
-      viewportWidth: window.innerWidth,
-      viewportHeight: window.innerHeight,
+      anchorRect,
+      viewportWidth: window.visualViewport?.width ?? window.innerWidth,
+      viewportHeight: window.visualViewport?.height ?? window.innerHeight,
     });
     setIsNarrow(layout.isNarrow);
     setIsCentered(layout.isCentered);
     setIsCompactHeight(layout.isCompactHeight);
+    setPlacement(layout.isCentered ? "center" : layout.top >= anchorRect.bottom - 2 ? "bottom" : "top");
     setPopoverStyle({
       visibility: "visible",
       left: layout.left,
@@ -249,9 +252,13 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
     updatePosition();
     window.addEventListener("resize", updatePosition);
     window.addEventListener("scroll", updatePosition, true);
+    window.visualViewport?.addEventListener("resize", updatePosition);
+    window.visualViewport?.addEventListener("scroll", updatePosition);
     return () => {
       window.removeEventListener("resize", updatePosition);
       window.removeEventListener("scroll", updatePosition, true);
+      window.visualViewport?.removeEventListener("resize", updatePosition);
+      window.visualViewport?.removeEventListener("scroll", updatePosition);
     };
   }, [open, updatePosition]);
 
@@ -599,6 +606,7 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
       className={`slim-mp-popover${isNarrow ? " is-narrow" : ""}${isCentered ? " is-centered" : ""}${isCompactHeight ? " is-compact-height" : ""}`}
       data-narrow-step={narrowStep}
       data-centered={isCentered ? "true" : "false"}
+      data-placement={placement}
       style={popoverStyle}
       role="dialog"
       aria-label="选择 Agent 引擎与模型"

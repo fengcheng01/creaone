@@ -71,11 +71,21 @@
   --font-serif: "Instrument Serif", "Songti SC", "SimSun", Georgia, serif;
   --system-mono: "JetBrains Mono", "Cascadia Code", "SF Mono", "Menlo", Consolas, "PingFang SC", "Microsoft YaHei", monospace;
 
-  /* 圆角与缓动曲线 */
+  /* 圆角与动效令牌（统一减速曲线，无过冲回弹，优先 opacity / transform） */
   --radius-sm: 6px;
   --radius-md: 10px;
   --radius-lg: 14px;
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-standard: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --ease-press: cubic-bezier(0.2, 0, 0, 1);
+  --motion-fast: 100ms;
+  --motion-status: 130ms;
+  --motion-menu: 165ms;
+  --motion-panel: 210ms;
+  --motion-shift-view: 3px;
+  --motion-shift-menu: 5px;
+  --motion-shift-dialog: 6px;
 }
 
 /* 石墨暗色主题令牌（精密曜石三阶表面） */

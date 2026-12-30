@@ -200,7 +200,9 @@ const WorkbenchShell: React.FC = () => {
       <StorageReminderWatcher />
       {mainView === "studio" ? (
         <ErrorBoundary scope="编排画布">
-          <Suspense fallback={<div className="empty-stage">正在加载编排画布…</div>}><OrchestratorStudio /></Suspense>
+          <Suspense fallback={<div className="empty-stage">正在加载编排画布…</div>}>
+            <div key="view-studio" data-view-transition="" style={{ display: "contents" }}><OrchestratorStudio /></div>
+          </Suspense>
         </ErrorBoundary>
       ) : (
         <div
@@ -215,11 +217,23 @@ const WorkbenchShell: React.FC = () => {
         >
           <ErrorBoundary scope="会话侧栏"><Sidebar /></ErrorBoundary>
           {mainView === "tasks" ? (
-            <ErrorBoundary scope="任务中心"><TaskCenterMainView /></ErrorBoundary>
+            <ErrorBoundary scope="任务中心">
+              <div key="view-tasks" data-view-transition="" style={{ flex: 1, minWidth: 0, minHeight: 0, display: "flex", flexDirection: "column" }}>
+                <TaskCenterMainView />
+              </div>
+            </ErrorBoundary>
           ) : mainView === "assistant" ? (
-            <ErrorBoundary scope="个人助手"><PersonalAssistantPage /></ErrorBoundary>
+            <ErrorBoundary scope="个人助手">
+              <div key="view-assistant" data-view-transition="" style={{ flex: 1, minWidth: 0, minHeight: 0, display: "flex", flexDirection: "column" }}>
+                <PersonalAssistantPage />
+              </div>
+            </ErrorBoundary>
           ) : <DeliverableProvider>
-            <ErrorBoundary scope="对话"><ChatStage /></ErrorBoundary>
+            <ErrorBoundary scope="对话">
+              <div key="view-chat" data-view-transition="" style={{ display: "contents" }}>
+                <ChatStage />
+              </div>
+            </ErrorBoundary>
             {(panelOpened || !rightCollapsed) && <>
               {!rightCollapsed && <button
                 type="button"

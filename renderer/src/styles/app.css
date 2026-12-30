@@ -275,7 +275,7 @@ html[data-theme="dark"] .win-btn.close:hover {
   font-size: var(--ui-font-detail);
   color: var(--text-secondary);
   border: 1px solid transparent;
-  transition: all 0.15s;
+  transition: background-color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
   white-space: nowrap;
 }
 
@@ -890,7 +890,7 @@ html[data-theme="dark"] .win-btn.close:hover {
   border: 1px solid var(--border-hairline);
   background: var(--bg-panel);
   color: var(--text-secondary);
-  transition: all 0.14s;
+  transition: background-color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
 }
 
 .md-code-copy:hover {
@@ -2117,7 +2117,7 @@ html[data-theme="dark"] .trace-step .badge.cap-skill {
   font-size: var(--ui-font-sm);
   font-weight: 600;
   border: 1px solid var(--border-hairline);
-  transition: all 0.14s;
+  transition: background-color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard), opacity var(--motion-fast) var(--ease-standard);
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -4232,14 +4232,12 @@ html[data-theme="dark"] .result-export {
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(18, 17, 15, 0.52);
-  backdrop-filter: blur(4px);
+  background: rgba(14, 14, 16, 0.48);
   z-index: 100;
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 20px;
-  animation: fadeSlideUp 0.16s var(--ease);
 }
 
 .settings-dialog {
@@ -4262,12 +4260,11 @@ html[data-theme="dark"] .result-export {
 }
 
 .settings-dialog::backdrop {
-  background: rgba(18, 17, 15, 0.52);
-  backdrop-filter: blur(4px);
+  background: rgba(14, 14, 16, 0.48);
 }
 
 .settings-dialog .modal-shell {
-  animation: fadeSlideUp 0.16s var(--ease);
+  outline: none;
 }
 
 .modal-shell {
@@ -4386,8 +4383,7 @@ html[data-theme="dark"] .result-export {
 }
 
 .confirm-dialog::backdrop {
-  background: rgba(18, 17, 15, 0.52);
-  backdrop-filter: blur(4px);
+  background: rgba(14, 14, 16, 0.48);
 }
 
 .confirm-dialog-body {
@@ -5262,7 +5258,7 @@ html[data-reduced-motion="on"] {
   font-size: var(--ui-font-sm);
   font-weight: 500;
   color: var(--text-secondary);
-  transition: all 0.14s;
+  transition: background-color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
 }
 
 .preset-chip:hover {
@@ -5341,7 +5337,7 @@ html[data-reduced-motion="on"] {
   color: var(--text-secondary);
   background: var(--bg-shell);
   border: 1px solid var(--border-hairline);
-  transition: all 0.14s;
+  transition: background-color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
 }
 
 .filter-pill:hover {
@@ -5504,7 +5500,7 @@ html[data-reduced-motion="on"] {
   background: var(--bg-panel);
   font-size: var(--ui-font-detail);
   color: var(--text-secondary);
-  transition: all 0.12s;
+  transition: background-color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
   max-width: 100%;
 }
 
@@ -9261,7 +9257,7 @@ html[data-theme="dark"] .acp-preset-btn.active {
   border: 1px solid var(--border-hairline);
   background: var(--bg-elevated);
   color: var(--text-secondary);
-  transition: all 0.14s;
+  transition: background-color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
 }
 
 .orch-round-pill:hover {
@@ -10301,7 +10297,7 @@ html[data-theme="dark"] {
   font-weight: 600;
   color: var(--text-secondary);
   white-space: nowrap;
-  transition: all 0.16s var(--ease);
+  transition: background-color var(--motion-menu) var(--ease-standard), border-color var(--motion-menu) var(--ease-standard), color var(--motion-menu) var(--ease-standard);
 }
 
 .studio-mode-tab:hover {
@@ -10421,7 +10417,7 @@ html[data-theme="dark"] {
   border-radius: var(--radius-md);
   border: 1px solid var(--border-hairline);
   background: var(--bg-elevated);
-  transition: all 0.15s var(--ease);
+  transition: background-color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
 }
 
 .studio-preset-card:hover {
@@ -10493,7 +10489,7 @@ html[data-theme="dark"] {
   border: 1px dashed var(--border-strong);
   background: var(--bg-elevated);
   text-align: left;
-  transition: all 0.15s var(--ease);
+  transition: background-color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
 }
 
 .studio-palette-btn:hover {
@@ -11611,7 +11607,7 @@ svg.studio-edge-layer {
   background: var(--bg-elevated);
   border: 2px solid var(--border-strong);
   cursor: crosshair;
-  transition: all 0.14s var(--ease);
+  transition: background-color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-standard);
   z-index: 5;
 }
 
@@ -11768,7 +11764,7 @@ html[data-reduced-motion="off"] {
   background: var(--bg-elevated);
   flex-shrink: 0;
   font-size: var(--ui-font-sm);
-  transition: all 0.14s var(--ease);
+  transition: background-color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
 }
 
 .studio-monitor-chip:hover {
@@ -12977,7 +12973,7 @@ html[data-reduced-motion="off"] {
   border: 1px solid var(--border-hairline);
   font-size: var(--ui-font-detail);
   text-align: left;
-  transition: all 0.14s var(--ease);
+  transition: background-color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
 }
 
 .mini-node:hover {

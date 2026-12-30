@@ -2759,7 +2759,9 @@ export const ChatStage: React.FC = () => {
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        const focusInside = desktopPopoverRef.current?.contains(document.activeElement);
         setDesktopPopoverOpen(false);
+        if (focusInside) desktopPillWrapRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
       }
     };
     window.addEventListener("resize", onResize);

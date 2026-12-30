@@ -3,7 +3,7 @@
  * 支持 Mac / Win 窗口控制按钮适配与宿主 IPC 调用、Runtime 在线指示、空间面包屑与主题开关
  */
 
-import React, { useState } from "react";
+import React, { useLayoutEffect, useRef, useState } from "react";
 import { ChevronRight, GitBranch, MessageSquare, Moon, PanelLeft, PanelRight, Settings2, Sun, Workflow } from "lucide-react";
 import { TaskButton, confirmLeaveStudio } from "./TaskCenter";
 import brandIcon from "../../../build/icon.png";
@@ -83,6 +83,39 @@ export const TitleBar: React.FC<{
   const [connDialogOpen, setConnDialogOpen] = useState(false);
   const [devUrl, setDevUrl] = useState("http://127.0.0.1:47123");
   const [devToken, setDevToken] = useState("");
+  const viewSwitcherRef = useRef<HTMLElement>(null);
+  const [indicator, setIndicator] = useState<{ left: number; width: number; ready: boolean }>({
+    left: 2,
+    width: 30,
+    ready: false,
+  });
+  const activeViewKey = mainView === "chat" ? "chat" : dagStudioOpen ? "dag" : "orchestrator";
+
+  // 顶栏连续滑动高亮：仅在视图切换或容器尺寸变化时测量一次，空闲零定时器与零 rAF。
+  useLayoutEffect(() => {
+    const nav = viewSwitcherRef.current;
+    if (!nav) return;
+    const measure = (markReady: boolean) => {
+      const activeBtn = nav.querySelector<HTMLButtonElement>(`[data-view="${activeViewKey}"]`);
+      if (!activeBtn) return;
+      const nextLeft = activeBtn.offsetLeft;
+      const nextWidth = activeBtn.offsetWidth;
+      if (nextWidth <= 0) return;
+      setIndicator((prev) => ({
+        left: nextLeft,
+        width: nextWidth,
+        ready: markReady ? true : prev.ready,
+      }));
+    };
+    measure(indicator.ready);
+    if (!indicator.ready) {
+      const raf = requestAnimationFrame(() => measure(true));
+      return () => cancelAnimationFrame(raf);
+    }
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => measure(true)) : null;
+    ro?.observe(nav);
+    return () => ro?.disconnect();
+  }, [activeViewKey, indicator.ready]);
 
   /** 调用 Electron 窗口控制接口，非桌面壳环境给出提示 */
   const handleWindowAction = async (action: "minimize" | "maximize" | "close-to-tray") => {
@@ -245,7 +278,15 @@ export const TitleBar: React.FC<{
         </div>
 
         <div className="tb-right">
-          <nav className="titlebar-view-switcher" role="tablist" aria-label="主工作区视图">
+          <nav ref={viewSwitcherRef} className="titlebar-view-switcher has-indicator" role="tablist" aria-label="主工作区视图">
+            <span
+              className={`titlebar-view-indicator${indicator.ready ? " is-ready" : ""}`}
+              aria-hidden="true"
+              style={{
+                "--indicator-x": `${indicator.left}px`,
+                "--indicator-w": `${indicator.width}px`,
+              } as React.CSSProperties}
+            />
             <button
               type="button"
               role="tab"
