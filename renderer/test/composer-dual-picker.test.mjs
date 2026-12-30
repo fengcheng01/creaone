@@ -20,6 +20,7 @@ import {
   resolveAtomicHarnessSwitchPayload,
   resolveSlashMenuState
 } from "../src/utils/harnessModelSelection.ts";
+import { computeEngineBarLayout } from "../src/utils/modelPopoverLayout.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const chatStage = readFileSync(join(root, "src/components/ChatStage.tsx"), "utf8");
@@ -262,4 +263,72 @@ test("输入框优先显示模型名，连接和供应商名称置后，悬停�
   // 轻量化改造：对话框模型触发器仅展示模型名（与图标/必要推理档位），不再拼装连接后缀
   assert.doesNotMatch(chatStage, /className="model-trigger-provider"/u);
   assert.doesNotMatch(chatStage, /\$\{selectedSharedConnection\.name\} · \$\{selectedHarnessModelId\}/u);
+});
+
+test("引擎栏布局按实际可用宽度自适应：选中引擎始终可见，溢出项收进更多菜单", () => {
+  const items = [
+    { id: "creaone-native", width: 62 },
+    { id: "codex", width: 58 },
+    { id: "claude-code", width: 82 },
+    { id: "antigravity", width: 86 },
+    { id: "opencode", width: 76 },
+  ];
+  const wide = computeEngineBarLayout({
+    availableWidth: 500,
+    items,
+    selectedId: "claude-code",
+    moreWidth: 56,
+  });
+  assert.deepEqual(wide.visibleIds, items.map((item) => item.id));
+  assert.deepEqual(wide.overflowIds, []);
+  assert.equal(wide.showMore, false);
+
+  const narrow = computeEngineBarLayout({
+    availableWidth: 220,
+    items,
+    selectedId: "antigravity",
+    moreWidth: 56,
+  });
+  assert.ok(narrow.showMore, "宽度不足时必须出现更多按钮");
+  assert.ok(narrow.visibleIds.includes("antigravity"), "当前选中引擎必须始终可见");
+  assert.deepEqual(narrow.overflowIds, items.map((item) => item.id).filter((id) => !narrow.visibleIds.includes(id)));
+  assert.ok(narrow.overflowIds.length > 0);
+
+  // 窗口极窄到只能容纳当前选中引擎时，它仍可见，其余全部进入更多菜单。
+  const tight = computeEngineBarLayout({
+    availableWidth: 90,
+    items,
+    selectedId: "opencode",
+    moreWidth: 56,
+  });
+  assert.deepEqual(tight.visibleIds, ["opencode"]);
+  assert.deepEqual(tight.overflowIds, ["creaone-native", "codex", "claude-code", "antigravity"]);
+  assert.equal(tight.showMore, true);
+
+  // 选中最后一项且刚好放下全部时，不出现更多按钮。
+  const exact = computeEngineBarLayout({
+    availableWidth: 62 + 58 + 82 + 86 + 76 + 4 * 4,
+    items,
+    selectedId: "opencode",
+    moreWidth: 56,
+  });
+  assert.equal(exact.visibleIds.length, items.length);
+  assert.equal(exact.showMore, false);
+});
+
+test("引擎栏不再依赖隐藏横向滚动，溢出使用键盘可操作的更多菜单并恢复焦点", () => {
+  const cssSlim = readFileSync(join(root, "src/styles/workbench-slim.css"), "utf8");
+  const enginesStart = cssSlim.indexOf(".slim-mp-engines {");
+  const enginesBody = cssSlim.slice(enginesStart, cssSlim.indexOf("}", enginesStart));
+  assert.doesNotMatch(enginesBody, /overflow-x:\s*auto/u);
+  assert.match(cssSlim, /\.slim-mp-engine-menu-item:focus-visible/u);
+  assert.match(cssSlim, /@media \(prefers-reduced-motion: reduce\)/u);
+
+  assert.match(modelPopover, /computeEngineBarLayout/u);
+  assert.match(modelPopover, /slim-mp-engine-measure/u);
+  assert.match(modelPopover, /aria-haspopup="menu"/u);
+  assert.match(modelPopover, /role="menuitemradio"/u);
+  assert.match(modelPopover, /moreTriggerRef\.current\?\.focus\(\)/u);
+  assert.match(modelPopover, /event\.key === "Escape" && overflowOpen/u);
+  assert.match(modelPopover, /event\.key === "ArrowDown"/u);
 });

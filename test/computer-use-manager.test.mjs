@@ -1906,7 +1906,12 @@ test('任务范围实际绑定与超范围集中追加确认：按已批准动�
     rejRig.gate.resolve(rejExpandA.approvalId, 'reject');
     await assert.rejects(rejSaveP, error => code(error) === 'approval_denied');
     assert.equal(rejRig.sim.requests.some(request => request.method === 'window/act'), false, '拒绝追加不得派发任何动作');
-    assert.deepEqual(rejRig.manager.publicState(rejRig.session.id).binding?.taskScope?.allowedActions, ['read', 'form_edit']);
+    assert.equal(rejRig.manager.publicState(rejRig.session.id).binding, null, '拒绝追加授权后当前窗口交互必须立即停止');
+    await assert.rejects(
+      rejRig.manager.observe(rejTurn, { windowBindingId: rejObs.windowBindingId }),
+      error => code(error) === 'not_bound',
+      '拒绝追加后不能通过重新观察继续使用旧绑定',
+    );
   });
 
 test('授权有效期收口：仅本次追加不延续到后续任务，换任务正确区分本轮授权与会话授权',
@@ -2007,31 +2012,29 @@ test('授权有效期收口：仅本次追加不延续到后续任务，换任�
       rig.gate.resolve(expandA.approvalId, 'allow_once');
       await saveP;
 
-      // 同轮内换新任务（仍在会话基线内）：0 新增弹窗，但剥离上一任务临时追加的 save。
+      // 同轮内仅模型改写任务描述（范围未变）：0 新增弹窗；宿主任务目的与已批准的临时追加均不被覆盖或降权。
       const obsNextTask = await rig.manager.observe(turn, {
         windowBindingId: obs1.windowBindingId,
         scope: { capabilities: ['read', 'act'], taskSummary: '同轮第二个任务', allowedActions: ['read', 'form_edit'] },
       });
-      assert.equal(rig.approvals.length, 2, '在会话基线内换任务不应增加弹窗');
+      assert.equal(rig.approvals.length, 2, '同轮描述变化未超出已批准范围，不应增加弹窗');
       assert.deepEqual(rig.manager.publicState(rig.session.id).binding?.taskScope, {
-        summary: '同轮第二个任务',
-        allowedActions: ['read', 'form_edit'],
+        summary: '同轮第一个任务',
+        allowedActions: ['read', 'form_edit', 'save'],
       });
-      const saveNextP = rig.manager.act(turn, {
+      const saveNext = await rig.manager.act(turn, {
         windowBindingId: obsNextTask.windowBindingId,
         observationId: obsNextTask.observationId,
         retry: true,
         action: { actionId: 'same-turn-save-2', kind: 'click', elementId: obsNextTask.elements.find(el => el.name === '保存').elementId, purpose: '第二任务保存' },
       });
-      const expandNextA = await rig.nextApproval();
-      assert.equal(expandNextA.title, '允许追加本任务窗口的动作范围？');
-      rig.gate.resolve(expandNextA.approvalId, 'reject');
-      await assert.rejects(saveNextP, error => code(error) === 'approval_denied');
+      assert.equal(saveNext.receipts.length, 1);
+      assert.equal(rig.approvals.length, 2, '已批准的临时追加在同轮继续有效，不因描述文案变化丢失或重新审批');
     }
 
-    // 场景 C：仅本轮授权（allow_once）→ 同轮换新任务必须重新确认，不得静默复用前任务授权。
+    // 场景 C：仅本轮授权（allow_once）→ 同轮仅描述变化仍复用宿主稳定任务授权，不降权、不重复审批。
     {
-      const rig = await createDesktopRig(t, { config: { stage: 'm2' }, permissionMode: 'full', bridge: { apps } });
+      const rig = await createDesktopRig(t, { config: { stage: 'm3' }, permissionMode: 'full', bridge: { apps } });
       const turn = userScope(rig.session.id);
       const ref = await rig.listMainTarget(turn);
       const bindP = rig.manager.observe(turn, {
@@ -2041,6 +2044,8 @@ test('授权有效期收口：仅本次追加不延续到后续任务，换任�
       const a1 = await rig.nextApproval();
       rig.gate.resolve(a1.approvalId, 'allow_once');
       const obsA = await bindP;
+      const taskIdBefore = rig.manager.publicState(rig.session.id).binding?.taskId;
+      assert.ok(taskIdBefore);
 
       // 同任务内修改标题与勾选：0 额外弹窗。
       await rig.manager.act(turn, {
@@ -2053,16 +2058,32 @@ test('授权有效期收口：仅本次追加不延续到后续任务，换任�
       });
       assert.equal(rig.approvals.length, 1);
 
-      // 同轮换新任务B：必须重新弹确认卡，且不得复用任务A的仅本次授权。
-      const taskBP = rig.manager.observe(turn, {
+      // 同轮仅描述文案变为任务B：范围未变化 → 复用同一宿主任务授权与 taskId，不覆盖已批准任务目的。
+      const obsB = await rig.manager.observe(turn, {
         windowBindingId: obsA.windowBindingId,
         scope: { capabilities: ['read', 'act'], taskSummary: '仅本次任务B', allowedActions: ['read', 'form_edit'] },
       });
-      const a2 = await rig.nextApproval();
-      assert.equal(a2.title, '允许真实电脑操作（一次确认本任务授权范围）？');
-      assert.match(a2.detail, /任务目标：仅本次任务B/u);
-      rig.gate.resolve(a2.approvalId, 'reject');
-      await assert.rejects(taskBP, error => code(error) === 'approval_denied');
+      assert.equal(obsB.windowBindingId, obsA.windowBindingId);
+      assert.equal(rig.approvals.length, 1, '同轮描述变化未超出已批准范围，不应重新弹授权');
+      const stateAfter = rig.manager.publicState(rig.session.id).binding;
+      assert.equal(stateAfter?.taskId, taskIdBefore, '宿主任务标识必须稳定，不随模型描述文案变化');
+      assert.equal(stateAfter?.taskScope?.summary, '仅本次任务A', '已批准任务目的不得被后续描述覆盖');
+      assert.deepEqual(stateAfter?.capabilities.sort(), ['act', 'read'], '临时只读/描述变化不得降级已批准读写权限');
+
+      // 同轮真正申请新能力（vision）仍必须重新确认，且审批卡必须明确说明是在现有范围上扩大。
+      const widenP = rig.manager.observe(turn, {
+        windowBindingId: obsA.windowBindingId,
+        scope: { capabilities: ['read', 'act', 'vision'] },
+      });
+      const widenA = await rig.nextApproval();
+      assert.equal(widenA.title, '允许扩大该窗口授权范围（一次确认本任务授权）？');
+      assert.match(widenA.detail, /当前已批准范围：/u);
+      assert.match(widenA.detail, /本次新增能力：/u);
+      rig.gate.resolve(widenA.approvalId, 'allow_once');
+      const widened = await widenP;
+      assert.equal(widened.windowBindingId, obsA.windowBindingId);
+      assert.deepEqual(rig.manager.publicState(rig.session.id).binding?.capabilities.sort(), ['act', 'read', 'vision']);
+      assert.equal(rig.approvals.length, 2);
     }
 
     // 场景 D：会话授权 + 扩权卡选 allow_once → 轮次结束后保留原会话基线、不延续临时扩权。
@@ -2963,4 +2984,141 @@ test('增量观察按上次实际返回的筛选结果比较，切换筛选条�
   const changed = await rig.manager.observe(scope, { ...input, query: '备选新' });
   assert.equal(changed.fullRequired, true);
   assert.equal(changed.elements.length, 1);
+});
+
+test('任务级授权独立回归：读写与截图交替、只读请求与描述变化不降权、真实扩权保留原能力、诊断脱敏', { timeout: 30000 }, async t => {
+  const pngBytes = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+  const rig = await createDesktopRig(t, {
+    config: { stage: 'm3', sessionImageProjection: true },
+    permissionMode: 'full',
+    bridge: {
+      capabilities: { inputGuard: false, modes: ['background'], vision: true },
+      permissions: { accessibility: true, screenRecording: true, inputObservation: false },
+      respond(method) {
+        if (method === 'window/capture') {
+          return {
+            mimeType: 'image/png', width: 100, height: 60, bytes: pngBytes, frameRevision: 1,
+            windowWidth: 100, windowHeight: 60, scale: 1, roi: { x: 0, y: 0, width: 100, height: 60 },
+          };
+        }
+        return undefined;
+      },
+    },
+  });
+  const turn = userScope(rig.session.id);
+  const targetRef = await rig.listMainTarget(turn);
+  const bindP = rig.manager.observe(turn, {
+    targetRef,
+    scope: {
+      capabilities: ['read', 'act', 'vision'],
+      taskSummary: '填写并核对当前表单',
+      allowedActions: ['read', 'form_edit', 'navigate', 'save'],
+    },
+  });
+  const firstApproval = await rig.nextApproval();
+  assert.equal(firstApproval.title, '允许真实电脑操作（一次确认本任务授权范围）？');
+  rig.gate.resolve(firstApproval.approvalId, 'allow_once');
+  const obs0 = await bindP;
+  const taskId = rig.manager.publicState(rig.session.id).binding?.taskId;
+  assert.ok(taskId);
+  assert.deepEqual(rig.manager.publicState(rig.session.id).binding?.capabilities.sort(), ['act', 'read', 'vision']);
+  assert.equal(rig.approvals.length, 1);
+
+  // 临时只读请求 + 新的任务描述：已被现有授权覆盖，不能降权、不能重复审批、不能覆盖已冻结任务目的。
+  const readOnlyObs = await rig.manager.observe(turn, {
+    windowBindingId: obs0.windowBindingId,
+    scope: { capabilities: ['read'], taskSummary: '只读复查页面标题' },
+  });
+  assert.equal(readOnlyObs.windowBindingId, obs0.windowBindingId);
+  assert.equal(rig.approvals.length, 1, '临时只读请求不得触发重新授权或降级');
+  assert.deepEqual(rig.manager.publicState(rig.session.id).binding?.capabilities.sort(), ['act', 'read', 'vision']);
+  assert.equal(rig.manager.publicState(rig.session.id).binding?.taskScope?.summary, '填写并核对当前表单');
+  assert.equal(rig.manager.publicState(rig.session.id).binding?.taskId, taskId);
+
+  // 连续读写、重新观察与截图交替：全程复用同一授权。
+  const textRead = await rig.manager.read(turn, { windowBindingId: obs0.windowBindingId, mode: 'text' });
+  assert.equal(textRead.mode, 'text');
+  const formBatch = await rig.manager.act(turn, {
+    windowBindingId: obs0.windowBindingId,
+    observationId: readOnlyObs.observationId,
+    observeAfter: true,
+    steps: [
+      { actionId: 'auth-fe-1', kind: 'click', elementId: readOnlyObs.elements.find(el => el.name === '自动保存').elementId, purpose: '勾选自动保存' },
+      { actionId: 'auth-fe-2', kind: 'set_value', elementId: readOnlyObs.elements.find(el => el.name === '标题').elementId, value: '授权回归标题', purpose: '修改标题' },
+    ],
+  });
+  assert.equal(formBatch.receipts.length, 2);
+  const shot = await rig.manager.screenshot(turn, { windowBindingId: obs0.windowBindingId });
+  assert.ok(shot.screenshotId);
+  const afterShotObs = await rig.manager.observe(turn, {
+    windowBindingId: obs0.windowBindingId,
+    scope: { capabilities: ['read', 'act'], taskSummary: '截图后继续核对' },
+  });
+  const saveP = rig.manager.act(turn, {
+    windowBindingId: afterShotObs.windowBindingId,
+    observationId: afterShotObs.observationId,
+    retry: true,
+    action: { actionId: 'auth-save', kind: 'click', elementId: afterShotObs.elements.find(el => el.name === '保存').elementId, purpose: '保存修改' },
+  });
+  const saveResult = await saveP;
+  assert.equal(saveResult.receipts.length, 1);
+  assert.equal(rig.approvals.length, 1, '读写、重新观察与截图交替不得反复确认');
+  assert.equal(rig.manager.publicState(rig.session.id).binding?.taskId, taskId);
+
+  // 真正新增能力（paginate）必须集中确认一次，且扩大后保留原 act/vision 能力与 taskId。
+  const widenP = rig.manager.observe(turn, {
+    windowBindingId: obs0.windowBindingId,
+    scope: { capabilities: ['read', 'paginate'] },
+  });
+  const widenApproval = await rig.nextApproval();
+  assert.equal(widenApproval.title, '允许扩大该窗口授权范围（一次确认本任务授权）？');
+  assert.match(widenApproval.detail, /当前已批准范围：/u);
+  assert.match(widenApproval.detail, /本次新增能力：/u);
+  rig.gate.resolve(widenApproval.approvalId, 'allow_once');
+  const widenedObs = await widenP;
+  assert.equal(rig.approvals.length, 2);
+  assert.equal(rig.manager.publicState(rig.session.id).binding?.taskId, taskId, '扩权应沿用同一宿主任务标识');
+  assert.deepEqual(
+    rig.manager.publicState(rig.session.id).binding?.capabilities.sort(),
+    ['act', 'paginate', 'read', 'vision'],
+  );
+  // 扩权后原有动作能力仍在，无需再次确认。
+  const actAfterWiden = await rig.manager.act(turn, {
+    windowBindingId: widenedObs.windowBindingId,
+    observationId: widenedObs.observationId,
+    action: { actionId: 'auth-nav', kind: 'click', elementId: widenedObs.elements.find(el => el.name === '自动保存').elementId, purpose: '勾选自动保存' },
+  });
+  assert.equal(actAfterWiden.receipts.length, 1);
+  assert.equal(rig.approvals.length, 2, '扩权不得丢失原有已批准能力');
+
+  // 脱敏诊断记录：覆盖触发原因、任务标识、目标身份、有效范围、请求范围与变化原因；不含窗口标题/输入内容/截图。
+  const diagnostics = (await rig.manager.view()).authorizationDiagnostics ?? [];
+  assert.ok(diagnostics.length > 0);
+  const events = new Set(diagnostics.map(item => item.event));
+  for (const expected of ['approval_requested', 'approval_decided', 'grant_issued', 'grant_reused', 'grant_expanded']) {
+    assert.ok(events.has(expected), `诊断应包含 ${expected}`);
+  }
+  assert.ok(diagnostics.every(item => item.taskId === taskId || item.taskId === '-'));
+  const expansion = diagnostics.find(item => item.event === 'grant_expanded');
+  assert.ok(expansion);
+  assert.ok(expansion.requested?.capabilities.includes('paginate'));
+  assert.ok(expansion.changeReason?.includes('新增能力'));
+  const serialized = JSON.stringify(diagnostics);
+  assert.equal(serialized.includes('测试文稿'), false, '诊断不得记录窗口标题');
+  assert.equal(serialized.includes('授权回归标题'), false, '诊断不得记录输入内容');
+  assert.equal(serialized.includes('data:image'), false, '诊断不得记录截图数据');
+
+  // 撤销后立即停止；同轮拒绝新绑定后不能通过重新调用其他工具绕过。
+  await rig.manager.revokeSession(rig.session.id);
+  assert.equal(rig.manager.publicState(rig.session.id).binding, null);
+  const turn2 = userScope(rig.session.id);
+  const rejectP = rig.manager.observe(turn2, { targetRef, scope: { capabilities: ['read'] } });
+  const rejectApproval = await rig.nextApproval();
+  rig.gate.resolve(rejectApproval.approvalId, 'reject');
+  await assert.rejects(rejectP, error => code(error) === 'approval_denied');
+  await assert.rejects(
+    rig.manager.read(turn2, { targetRef, mode: 'text' }),
+    error => code(error) === 'approval_denied',
+  );
+  assert.equal(rig.manager.publicState(rig.session.id).binding, null);
 });

@@ -3672,6 +3672,8 @@ export interface DesktopHostBridge {
 
 export interface DesktopBindingView {
   windowBindingId: string;
+  /** 宿主分配并维护的稳定任务标识，不随模型任务描述文案变化。 */
+  taskId?: string;
   appName: string;
   title: string;
   appId: string;
@@ -3751,6 +3753,8 @@ export interface ComputerUseView {
   visionStatus?: ComputerUseVisionStatus;
   /** 最近若干行已脱敏的 helper 诊断输出。 */
   helperLog: string[];
+  /** 脱敏授权诊断记录：审批触发原因、宿主任务标识、目标身份与授权变化，不含页面内容或截图。 */
+  authorizationDiagnostics?: import('../../common/computer-use.ts').DesktopAuthorizationDiagnostic[];
 }
 
 /** 设置页自检：只验证安装包内的 helper 能否完成握手、读出系统权限并列出可授权应用数；不读窗口内容、不截图。 */

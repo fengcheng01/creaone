@@ -11,7 +11,7 @@
 
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ChevronLeft, Search } from "lucide-react";
+import { ChevronDown, ChevronLeft, Search } from "lucide-react";
 import type {
   HarnessId,
   HarnessInfo,
@@ -31,7 +31,7 @@ import { formatContextWindowTag, type ModelOptionMeta } from "../utils/telemetry
 import { formatContextWindowTooltip } from "../utils/modelContext";
 import { EngineBrandIcon, ModelBrandIcon, ProviderBrandIcon } from "./icons/ModelBrandIcon";
 import { resolveEngineBrand, resolveModelBrand, resolveProviderBrand } from "./icons/brandResolve";
-import { computeModelPopoverLayout } from "../utils/modelPopoverLayout";
+import { computeEngineBarLayout, computeModelPopoverLayout } from "../utils/modelPopoverLayout";
 
 const RECENT_MODELS_KEY = "creaone:recent-composer-models:v1";
 const MAX_RECENT_MODELS = 6;
@@ -223,6 +223,234 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
     () => harnessChoiceGroups.flatMap((group) => group.items),
     [harnessChoiceGroups]
   );
+
+  // 引擎栏自适应单行：按实际可用宽度测量并计算可见项，当前选中引擎始终可见，溢出收进「更多」菜单。
+  const enginesBarRef = useRef<HTMLDivElement | null>(null);
+  const engineLabelRef = useRef<HTMLSpanElement | null>(null);
+  const engineMeasureRefs = useRef<Record<string, HTMLSpanElement | null>>({});
+  const moreMeasureRef = useRef<HTMLSpanElement | null>(null);
+  const moreTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const engineMenuRef = useRef<HTMLDivElement | null>(null);
+  const [engineMetrics, setEngineMetrics] = useState<{
+    availableWidth: number;
+    widths: Record<string, number>;
+    moreWidth: number;
+  }>({ availableWidth: 0, widths: {}, moreWidth: 0 });
+  const [overflowOpen, setOverflowOpen] = useState(false);
+  const [overflowIndex, setOverflowIndex] = useState(0);
+  const [overflowStyle, setOverflowStyle] = useState<React.CSSProperties>({});
+
+  const measureEngines = useCallback(() => {
+    const bar = enginesBarRef.current;
+    if (!bar) return;
+    const labelWidth = engineLabelRef.current?.offsetWidth ?? 0;
+    const widths: Record<string, number> = {};
+    for (const h of allHarnesses) {
+      const width = engineMeasureRefs.current[h.id]?.offsetWidth ?? 0;
+      if (width > 0) widths[h.id] = width;
+    }
+    const moreWidth = moreMeasureRef.current?.offsetWidth ?? 0;
+    setEngineMetrics((prev) => {
+      const same =
+        prev.availableWidth === Math.max(0, bar.clientWidth - labelWidth - 6) &&
+        prev.moreWidth === moreWidth &&
+        allHarnesses.every((h) => (prev.widths[h.id] ?? 0) === (widths[h.id] ?? 0));
+      if (same) return prev;
+      return {
+        availableWidth: Math.max(0, bar.clientWidth - labelWidth - 6),
+        widths,
+        moreWidth,
+      };
+    });
+  }, [allHarnesses]);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    measureEngines();
+    const raf = window.requestAnimationFrame(measureEngines);
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measureEngines) : null;
+    if (enginesBarRef.current) observer?.observe(enginesBarRef.current);
+    window.addEventListener("resize", measureEngines);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      observer?.disconnect();
+      window.removeEventListener("resize", measureEngines);
+    };
+  }, [open, measureEngines]);
+
+  const engineWidthsReady = Boolean(
+    engineMetrics.availableWidth > 0 &&
+    engineMetrics.moreWidth > 0 &&
+    allHarnesses.every((h) => (engineMetrics.widths[h.id] ?? 0) > 0)
+  );
+  const engineLayout = useMemo(
+    () =>
+      engineWidthsReady
+        ? computeEngineBarLayout({
+            availableWidth: engineMetrics.availableWidth,
+            items: allHarnesses.map((h) => ({ id: h.id, width: engineMetrics.widths[h.id] ?? 0 })),
+            selectedId: allHarnesses.some((h) => h.id === browsingHarnessId) ? browsingHarnessId : undefined,
+            moreWidth: engineMetrics.moreWidth,
+          })
+        : {
+            visibleIds: allHarnesses.map((h) => h.id),
+            overflowIds: [] as string[],
+            showMore: false,
+          },
+    [allHarnesses, browsingHarnessId, engineMetrics, engineWidthsReady]
+  );
+  const visibleHarnesses = useMemo(
+    () => allHarnesses.filter((h) => engineLayout.visibleIds.includes(h.id)),
+    [allHarnesses, engineLayout.visibleIds]
+  );
+  const overflowHarnesses = useMemo(
+    () => allHarnesses.filter((h) => engineLayout.overflowIds.includes(h.id)),
+    [allHarnesses, engineLayout.overflowIds]
+  );
+
+  const selectBrowsingEngine = useCallback(
+    (id: HarnessId) => {
+      setBrowsingHarnessId(id);
+      setKbIndex(0);
+    },
+    [setBrowsingHarnessId]
+  );
+
+  const closeOverflowMenu = useCallback((restoreFocus: boolean) => {
+    setOverflowOpen(false);
+    if (restoreFocus) {
+      window.requestAnimationFrame(() => moreTriggerRef.current?.focus());
+    }
+  }, []);
+
+  const openOverflowMenu = useCallback(
+    (startIndex?: number) => {
+      if (overflowHarnesses.length === 0) return;
+      const selectedIndex = overflowHarnesses.findIndex((h) => h.id === browsingHarnessId);
+      setOverflowIndex(
+        startIndex !== undefined
+          ? Math.max(0, Math.min(startIndex, overflowHarnesses.length - 1))
+          : selectedIndex >= 0
+            ? selectedIndex
+            : 0
+      );
+      setOverflowOpen(true);
+    },
+    [browsingHarnessId, overflowHarnesses]
+  );
+
+  const updateOverflowPosition = useCallback(() => {
+    const trigger = moreTriggerRef.current;
+    if (!trigger) return;
+    const rect = trigger.getBoundingClientRect();
+    const width = Math.min(240, Math.max(180, window.innerWidth - 16));
+    const estimatedHeight = Math.min(320, Math.max(1, overflowHarnesses.length) * 30 + 10);
+    const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
+    const openUp = rect.bottom + 6 + estimatedHeight > window.innerHeight - 8 && rect.top - 6 - estimatedHeight >= 8;
+    const top = openUp
+      ? Math.max(8, rect.top - 6 - estimatedHeight)
+      : Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 8 - estimatedHeight));
+    setOverflowStyle({ left, top, width });
+  }, [overflowHarnesses.length]);
+
+  useLayoutEffect(() => {
+    if (!overflowOpen) return;
+    updateOverflowPosition();
+    window.addEventListener("resize", updateOverflowPosition);
+    window.addEventListener("scroll", updateOverflowPosition, true);
+    return () => {
+      window.removeEventListener("resize", updateOverflowPosition);
+      window.removeEventListener("scroll", updateOverflowPosition, true);
+    };
+  }, [overflowOpen, updateOverflowPosition]);
+
+  useEffect(() => {
+    if (!overflowOpen) return;
+    const current = Math.max(0, Math.min(overflowIndex, overflowHarnesses.length - 1));
+    const item = engineMenuRef.current?.querySelector<HTMLElement>(`[data-engine-menu-idx="${current}"]`);
+    item?.focus();
+  }, [overflowOpen, overflowIndex, overflowHarnesses.length]);
+
+  useEffect(() => {
+    if (overflowOpen && !engineLayout.showMore) setOverflowOpen(false);
+  }, [overflowOpen, engineLayout.showMore]);
+
+  useEffect(() => {
+    if (!open) setOverflowOpen(false);
+  }, [open]);
+
+  useEffect(() => {
+    if (!overflowOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (target && (engineMenuRef.current?.contains(target) || moreTriggerRef.current?.contains(target))) return;
+      setOverflowOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => document.removeEventListener("pointerdown", onPointerDown, true);
+  }, [overflowOpen]);
+
+  const handleMoreTriggerKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (event.key === "Escape" && overflowOpen) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeOverflowMenu(true);
+      return;
+    }
+    if (event.key === "ArrowDown" || event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      event.stopPropagation();
+      if (overflowOpen) closeOverflowMenu(true);
+      else openOverflowMenu();
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      event.stopPropagation();
+      openOverflowMenu(overflowHarnesses.length - 1);
+    }
+  };
+
+  const handleEngineMenuKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const length = overflowHarnesses.length;
+    if (!length) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeOverflowMenu(true);
+    } else if (event.key === "ArrowDown") {
+      event.preventDefault();
+      event.stopPropagation();
+      setOverflowIndex((overflowIndex + 1) % length);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      event.stopPropagation();
+      setOverflowIndex((overflowIndex - 1 + length) % length);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      event.stopPropagation();
+      setOverflowIndex(0);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      event.stopPropagation();
+      setOverflowIndex(length - 1);
+    } else if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      event.stopPropagation();
+      const target = overflowHarnesses[Math.max(0, Math.min(overflowIndex, length - 1))];
+      if (target) {
+        selectBrowsingEngine(target.id);
+        closeOverflowMenu(true);
+      }
+    } else if (event.key === "Tab") {
+      closeOverflowMenu(true);
+    }
+  };
+
+  const engineStatusText = (h: HarnessInfo): string =>
+    h.available ? (h.authenticated ? "已连接" : "未认证") : "不可用";
+  const enginePillLabel = (h: HarnessInfo): string =>
+    h.id === "creaone-native" ? "内置" : resolveHarnessDisplayMeta(h.id, harnesses).shortLabel;
+  const enginePillTitle = (h: HarnessInfo): string =>
+    `${h.name}${h.id === activeHarness ? "（当前会话）" : ""} · ${engineStatusText(h)}`;
 
   // 动态定位：基于纯函数约束在视口内，矮窗自动切换为居中弹层并按真实可用高度限制尺寸
   const updatePosition = useCallback(() => {
@@ -567,6 +795,12 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
   }, [open, selectedGroupKey, browsingHarnessId]);
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "Escape" && overflowOpen) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeOverflowMenu(true);
+      return;
+    }
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
@@ -603,7 +837,9 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
   const isEngineReady = browsingHarnessInfo.available && browsingHarnessInfo.authenticated;
   const handoffMode = sessionHandoffMap.get(browsingHarnessId) ?? "none";
 
-  return createPortal(
+  return (
+    <>
+      {createPortal(
     <div
       className={`slim-mp-popover${isNarrow ? " is-narrow" : ""}${isCentered ? " is-centered" : ""}${isCompactHeight ? " is-compact-height" : ""}`}
       data-narrow-step={narrowStep}
@@ -618,10 +854,9 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
     >
       {/* 顶部：独立引擎切换栏 + 搜索框 */}
       <div className="slim-mp-top">
-        <div className="slim-mp-engines" data-testid="dual-em-left" role="group" aria-label="执行引擎">
-          <span className="slim-mp-engine-label">引擎</span>
-          {allHarnesses.map((h) => {
-            const meta = resolveHarnessDisplayMeta(h.id, harnesses);
+        <div className="slim-mp-engines" ref={enginesBarRef} data-testid="dual-em-left" role="group" aria-label="执行引擎">
+          <span className="slim-mp-engine-label" ref={engineLabelRef}>引擎</span>
+          {visibleHarnesses.map((h) => {
             const dotCls = h.available ? (h.authenticated ? "ready" : "unauth") : "offline";
             const isBrowsing = h.id === browsingHarnessId;
             return (
@@ -629,18 +864,60 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
                 key={h.id}
                 type="button"
                 className={`slim-mp-engine-pill${isBrowsing ? " active" : ""}`}
+                aria-pressed={isBrowsing}
                 onClick={() => {
-                  setBrowsingHarnessId(h.id);
-                  setKbIndex(0);
+                  selectBrowsingEngine(h.id);
+                  if (overflowOpen) closeOverflowMenu(false);
                 }}
-                title={`${h.name}${h.id === activeHarness ? "（当前会话）" : ""}`}
+                title={enginePillTitle(h)}
               >
                 <span className={`harness-dot ${dotCls}`} />
                 <EngineBrandIcon harnessId={h.id} size={13} />
-                <span>{h.id === "creaone-native" ? "内置" : meta.shortLabel}</span>
+                <span>{enginePillLabel(h)}</span>
               </button>
             );
           })}
+          {engineLayout.showMore && (
+            <button
+              ref={moreTriggerRef}
+              type="button"
+              className={`slim-mp-engine-pill slim-mp-engine-more${overflowOpen ? " is-open" : ""}`}
+              aria-haspopup="menu"
+              aria-expanded={overflowOpen}
+              aria-label={`更多执行引擎（${overflowHarnesses.length}）`}
+              title={`更多引擎（${overflowHarnesses.length}）`}
+              onClick={() => {
+                if (overflowOpen) closeOverflowMenu(true);
+                else openOverflowMenu();
+              }}
+              onKeyDown={handleMoreTriggerKeyDown}
+            >
+              <span>更多</span>
+              <ChevronDown size={12} aria-hidden="true" />
+            </button>
+          )}
+        </div>
+        <div className="slim-mp-engine-measure" aria-hidden="true">
+          {allHarnesses.map((h) => {
+            const dotCls = h.available ? (h.authenticated ? "ready" : "unauth") : "offline";
+            return (
+              <span
+                key={h.id}
+                ref={(node) => {
+                  engineMeasureRefs.current[h.id] = node;
+                }}
+                className={`slim-mp-engine-pill${h.id === browsingHarnessId ? " active" : ""}`}
+              >
+                <span className={`harness-dot ${dotCls}`} />
+                <EngineBrandIcon harnessId={h.id} size={13} />
+                <span>{enginePillLabel(h)}</span>
+              </span>
+            );
+          })}
+          <span ref={moreMeasureRef} className="slim-mp-engine-pill slim-mp-engine-more">
+            <span>更多</span>
+            <ChevronDown size={12} aria-hidden="true" />
+          </span>
         </div>
 
         <div className="slim-mp-search-wrap">
@@ -837,6 +1114,47 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
         </button>
       </div>
     </div>,
-    document.body
+        document.body
+      )}
+      {overflowOpen &&
+        createPortal(
+          <div
+            ref={engineMenuRef}
+            className="slim-mp-engine-menu"
+            role="menu"
+            aria-label="更多执行引擎"
+            style={overflowStyle}
+            onKeyDown={handleEngineMenuKeyDown}
+          >
+            {overflowHarnesses.map((h, idx) => {
+              const dotCls = h.available ? (h.authenticated ? "ready" : "unauth") : "offline";
+              const isBrowsing = h.id === browsingHarnessId;
+              return (
+                <button
+                  key={h.id}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={isBrowsing}
+                  data-engine-menu-idx={idx}
+                  className={`slim-mp-engine-menu-item${isBrowsing ? " active" : ""}`}
+                  title={enginePillTitle(h)}
+                  onMouseEnter={() => setOverflowIndex(idx)}
+                  onClick={() => {
+                    selectBrowsingEngine(h.id);
+                    closeOverflowMenu(true);
+                  }}
+                >
+                  <span className={`harness-dot ${dotCls}`} />
+                  <EngineBrandIcon harnessId={h.id} size={13} />
+                  <span className="slim-mp-engine-menu-name">{enginePillLabel(h)}</span>
+                  <span className="slim-mp-engine-menu-status">{engineStatusText(h)}</span>
+                  {isBrowsing && <span className="slim-mp-engine-menu-check">✓</span>}
+                </button>
+              );
+            })}
+          </div>,
+          document.body
+        )}
+    </>
   );
 };

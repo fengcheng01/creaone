@@ -53,6 +53,8 @@ export class DesktopTargetRegistry {
 /** 已授权的窗口绑定：绑定当前会话、轮次、窗口身份、能力与授权代次。 */
 export interface DesktopBinding {
   windowBindingId: string;
+  /** 宿主分配并维护的稳定任务标识：不依赖模型每次生成的 taskSummary 文案。 */
+  taskId: string;
   sessionId: string;
   turnId: string;
   identity: DesktopWindowIdentity;
@@ -76,6 +78,8 @@ export interface DesktopBinding {
 /** 当前会话内跨轮复用的单目标桌面授权记录（仅限常规 background 模式，不含 drive / 高风险动作）。 */
 export interface DesktopSessionGrant {
   windowBindingId: string;
+  /** 宿主分配并维护的稳定任务标识，跨轮复用同一授权基线时保持不变。 */
+  taskId: string;
   sessionId: string;
   identity: DesktopWindowIdentity;
   capabilities: DesktopCapability[];
@@ -91,6 +95,11 @@ export interface DesktopSessionGrant {
 
 export function newBindingId(): string {
   return randomBytes(12).toString('hex');
+}
+
+/** 宿主生成稳定任务标识，避免把模型每次生成的描述文本当成任务身份。 */
+export function newTaskId(): string {
+  return randomBytes(8).toString('hex');
 }
 
 export function grantExpired(expiresAt: string, now = Date.now()): boolean {

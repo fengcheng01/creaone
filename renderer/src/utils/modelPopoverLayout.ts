@@ -102,3 +102,63 @@ export function computeModelPopoverLayout(input: ModelPopoverLayoutInput): Model
     isCompactHeight: height < 320,
   };
 }
+
+/**
+ * 引擎栏自适应单行布局纯逻辑：
+ * - 所有引擎能完整放下时全部显示，不出现「更多」；
+ * - 放不下时保留当前选中引擎始终可见，其余按原顺序尽量显示，剩余统一收进「更多」菜单；
+ * - 不写死引擎数量，完全由实际可用宽度与各引擎实测宽度决定。
+ */
+export interface EngineBarLayoutItem {
+  id: string;
+  width: number;
+}
+
+export interface EngineBarLayoutInput {
+  availableWidth: number;
+  items: readonly EngineBarLayoutItem[];
+  selectedId?: string;
+  moreWidth: number;
+  gap?: number;
+}
+
+export interface EngineBarLayoutResult {
+  visibleIds: string[];
+  overflowIds: string[];
+  showMore: boolean;
+}
+
+export function computeEngineBarLayout(input: EngineBarLayoutInput): EngineBarLayoutResult {
+  const { availableWidth, items, selectedId, moreWidth, gap = 4 } = input;
+  const allIds = items.map((item) => item.id);
+  const usable = Math.max(0, availableWidth);
+  const allWidth = items.reduce((sum, item, index) => sum + Math.max(0, item.width) + (index > 0 ? gap : 0), 0);
+  if (allWidth <= usable) {
+    return { visibleIds: allIds, overflowIds: [], showMore: false };
+  }
+
+  const selected = selectedId ? items.find((item) => item.id === selectedId) : undefined;
+  const visible = new Set<string>();
+  let used = 0;
+  let count = 0;
+  if (selected) {
+    // 当前选中引擎永远可见，即使窗口宽度只够放下它。
+    visible.add(selected.id);
+    used = Math.max(0, selected.width);
+    count = 1;
+  }
+  // 溢出时还要为「更多」按钮及其前置间距预留位置。
+  const contentLimit = Math.max(0, usable - Math.max(0, moreWidth) - gap);
+  for (const item of items) {
+    if (item.id === selected?.id || visible.has(item.id)) continue;
+    const next = used + Math.max(0, item.width) + (count > 0 ? gap : 0);
+    if (count > 0 && next > contentLimit) continue;
+    if (count === 0 && Math.max(0, item.width) > contentLimit) continue;
+    visible.add(item.id);
+    used = next;
+    count += 1;
+  }
+  const visibleIds = allIds.filter((id) => visible.has(id));
+  const overflowIds = allIds.filter((id) => !visible.has(id));
+  return { visibleIds, overflowIds, showMore: overflowIds.length > 0 };
+}

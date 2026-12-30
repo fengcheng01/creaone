@@ -105,6 +105,18 @@ const UIA_TIMEOUT: HRESULT = HRESULT(0x8013_1505u32 as i32);
 const OBSERVE_BUDGET: Duration = Duration::from_secs(6);
 /** 正文 UTF-8 字节预算上限：超出部分按「部分」如实标注，宿主再按 maxChars 分页读取。 */
 const TEXT_BYTE_LIMIT: usize = 256 * 1024;
+/// Chromium/Gecko 的网页文档无障碍树会在窗口出现后异步初始化；浏览器窗口未见 web_area 时短轮询重试。
+const BROWSER_DOCUMENT_POLLS: usize = 8;
+const BROWSER_DOCUMENT_POLL_INTERVAL: Duration = Duration::from_millis(80);
+const BROWSER_PROCESSES: &[&str] = &[
+    "msedge.exe", "chrome.exe", "brave.exe", "opera.exe", "vivaldi.exe", "arc.exe", "firefox.exe",
+];
+
+/// 仅按可执行文件名判断是否浏览器进程；用于区分浏览器异步网页文档与普通桌面应用。
+fn is_browser_process(exe_name: &str) -> bool {
+    let lower = exe_name.to_ascii_lowercase();
+    BROWSER_PROCESSES.contains(&lower.as_str())
+}
 
 /// 可以经 Invoke 或 SelectionItem 执行点击的角色。
 const CLICKABLE: &[&str] = &[
@@ -858,6 +870,9 @@ fn observe(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
     let mut elements: Vec<Value> = Vec::new();
     let mut truncated: Option<&'static str> = None;
     let started = Instant::now();
+    let is_browser = is_browser_process(&app_identity(win.pid).0);
+    let mut has_web_area = false;
+    let mut full_observe = false;
 
     if let Some(path) = path_of(params.get("focus").and_then(|focus| focus.get("path"))) {
         // 定点回读：只返回该控件及其直接子控件，供宿主在派发前核对目标此刻的状态。
@@ -872,50 +887,72 @@ fn observe(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
             }
         }
     } else {
-        // 广度优先：先看到窗口上的主要容器，再逐层深入；达到任一上限即停止并如实标注。
-        let mut root_children = children(walker, &root, max_nodes.saturating_add(1));
-        if root_children.len() > max_nodes {
-            truncated.get_or_insert("node_limit");
-            root_children.truncate(max_nodes);
-        }
-        let mut queue: Vec<(IUIAutomationElement, Vec<u32>)> = root_children
-            .into_iter()
-            .enumerate()
-            .map(|(index, child)| (child, vec![index as u32]))
-            .collect();
-        let mut cursor = 0;
-        while cursor < queue.len() {
-            let (element, path) = queue[cursor].clone();
-            cursor += 1;
-            if elements.len() >= max_nodes {
+        full_observe = true;
+        let attempts = if is_browser { BROWSER_DOCUMENT_POLLS } else { 1 };
+        for attempt in 1..=attempts {
+            elements.clear();
+            redactions.clear();
+            truncated = None;
+            // 广度优先：先看到窗口上的主要容器，再逐层深入；达到任一上限即停止并如实标注。
+            let mut root_children = children(walker, &root, max_nodes.saturating_add(1));
+            if root_children.len() > max_nodes {
                 truncated.get_or_insert("node_limit");
-                break;
+                root_children.truncate(max_nodes);
             }
-            if path.len() > max_depth {
-                truncated.get_or_insert("depth_limit");
-                continue;
-            }
-            if started.elapsed() > OBSERVE_BUDGET || cancelled() {
-                truncated.get_or_insert("capability");
-                break;
-            }
-            let desc = describe(&element);
-            elements.push(wire(&desc, &path, include_values, max_chars, origin, scale, &mut redactions));
-            if path.len() < max_depth {
-                // 收紧预入队上限至 max_nodes * 2，避免 Chromium 等复杂树白白遍历数千个不会被输出的子节点。
-                let room = max_nodes.saturating_mul(2).saturating_sub(queue.len());
-                let mut next_children = children(walker, &element, room.saturating_add(1));
-                if next_children.len() > room {
+            let mut queue: Vec<(IUIAutomationElement, Vec<u32>)> = root_children
+                .into_iter()
+                .enumerate()
+                .map(|(index, child)| (child, vec![index as u32]))
+                .collect();
+            let mut cursor = 0;
+            while cursor < queue.len() {
+                let (element, path) = queue[cursor].clone();
+                cursor += 1;
+                if elements.len() >= max_nodes {
                     truncated.get_or_insert("node_limit");
-                    next_children.truncate(room);
+                    break;
                 }
-                for (index, child) in next_children.into_iter().enumerate() {
-                    let mut child_path = path.clone();
-                    child_path.push(index as u32);
-                    queue.push((child, child_path));
+                if path.len() > max_depth {
+                    truncated.get_or_insert("depth_limit");
+                    continue;
                 }
+                if started.elapsed() > OBSERVE_BUDGET || cancelled() {
+                    truncated.get_or_insert("capability");
+                    break;
+                }
+                let desc = describe(&element);
+                if desc.role == "web_area" {
+                    has_web_area = true;
+                }
+                elements.push(wire(&desc, &path, include_values, max_chars, origin, scale, &mut redactions));
+                if path.len() < max_depth {
+                    // 收紧预入队上限至 max_nodes * 2，避免 Chromium 等复杂树白白遍历数千个不会被输出的子节点。
+                    let room = max_nodes.saturating_mul(2).saturating_sub(queue.len());
+                    let mut next_children = children(walker, &element, room.saturating_add(1));
+                    if next_children.len() > room {
+                        truncated.get_or_insert("node_limit");
+                        next_children.truncate(room);
+                    }
+                    for (index, child) in next_children.into_iter().enumerate() {
+                        let mut child_path = path.clone();
+                        child_path.push(index as u32);
+                        queue.push((child, child_path));
+                    }
+                }
+            }
+            // 浏览器窗口首次观察时 Chromium 无障碍树可能尚未挂出网页文档：在预算内短轮询重试，
+            // 仍拿不到时如实标注 partial/capability，绝不把只有窗口外壳的树当作完整观察。
+            if !is_browser || has_web_area || attempt == attempts || started.elapsed() > OBSERVE_BUDGET || cancelled() {
+                break;
+            }
+            std::thread::sleep(BROWSER_DOCUMENT_POLL_INTERVAL);
+            if cancelled() {
+                break;
             }
         }
+    }
+    if is_browser && full_observe && !has_web_area {
+        truncated.get_or_insert("capability");
     }
 
     Ok(json!({
@@ -1122,13 +1159,14 @@ fn read(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
     let win = resolve(identity)?;
     let (root, _) = window_root(ctx, &win)?;
     let (_, walker) = ctx.uia()?;
+    let is_browser = is_browser_process(&app_identity(win.pid).0);
     let mode = str_of(params, "mode").unwrap_or("table");
     let wanted: &[i32] = match mode {
         "table" => &[DATA_GRID, TABLE],
         "list" => &[LIST],
         "tree" => &[TREE],
-        // 正文优先取文档控件；没有文档时取带文本模式的编辑框。
-        "text" => &[DOCUMENT, 50004],
+        // 浏览器正文只能取网页文档（DOCUMENT）；地址栏是 Edit，绝不能当作网页正文。
+        "text" => if is_browser { &[DOCUMENT] } else { &[DOCUMENT, 50004] },
         _ => return Err(err(INVALID_REQUEST, "invalid_mode")),
     };
     let max_rows = params.get("limits").and_then(|limits| limits.get("maxRows")).and_then(Value::as_i64).unwrap_or(2000).clamp(1, 2000) as usize;
@@ -1142,7 +1180,7 @@ fn read(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
     // 轻量容器判定：禁止在 BFS 搜索中对每个非容器节点调用完整 describe()，避免 2000×13 次 COM IPC 爆炸。
     let is_container = |element: &IUIAutomationElement| wanted.contains(&control_of(element));
     // 指定的控件自己就是目标结构时直接读取；text 模式下指定了静态标签或带 TextPattern 的控件也允许直接读取。
-    let container = match (is_container(&scope), mode, requested.is_some()) {
+    let mut container = match (is_container(&scope), mode, requested.is_some()) {
         (true, _, _) => Some(scope.clone()),
         (false, "text", true) if unsafe { scope.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }.is_ok()
             || matches!(map_role(control_of(&scope), false, ""), "static_text" | "text") => Some(scope.clone()),
@@ -1170,8 +1208,26 @@ fn read(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
         }
         _ => find(walker, &scope, 16, 2000, |element, _| is_container(element)).map(|(element, _)| element),
     };
+    // 浏览器网页文档异步挂载：未指定容器时短轮询等待 DOCUMENT；仍找不到则明确报 no_document，
+    // 绝不回退到地址栏 Edit（其 ValuePattern 是 URL，会伪装成正文）。
+    if container.is_none() && mode == "text" && requested.is_none() && is_browser {
+        for _ in 0..BROWSER_DOCUMENT_POLLS {
+            std::thread::sleep(BROWSER_DOCUMENT_POLL_INTERVAL);
+            if cancelled() {
+                break;
+            }
+            if let Some((element, _)) = find(walker, &scope, 16, 2000, |element, _| control_of(element) == DOCUMENT) {
+                container = Some(element);
+                break;
+            }
+        }
+    }
     let Some(container) = container else {
-        return Err(err(UNSUPPORTED, "no_pattern"));
+        return Err(err(UNSUPPORTED, if is_browser && mode == "text" && requested.is_none() {
+            "no_document"
+        } else {
+            "no_pattern"
+        }));
     };
 
     let mut redactions: Vec<&'static str> = Vec::new();
@@ -1361,7 +1417,7 @@ fn read(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
             // 优先 TextPattern（限制单次读取字符上限防超大网页卡死）；
             // 对 DOCUMENT（网页文档）绝不回落 ValuePattern（Edge 中其值为 URL 而非正文！），改为子树文本收集。
             let mut known_total = true;
-            let (full, limit) = match unsafe { container.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) } {
+            let (mut full, mut limit) = match unsafe { container.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) } {
                 Ok(pattern) => {
                     let range = unsafe { pattern.DocumentRange() }.map_err(com)?;
                     // 每个 UTF-16 单元至少占一个 UTF-8 字节。探测预算外一位，避免把前缀误报为全文。
@@ -1394,6 +1450,39 @@ fn read(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
                     }
                 },
             };
+            // 文档刚挂载时正文可能尚未就绪：浏览器内短轮询，仍为空时如实返回 unknown 而不是臆测正文。
+            if is_browser && container_ctrl == DOCUMENT && full.trim().is_empty() {
+                for _ in 0..BROWSER_DOCUMENT_POLLS {
+                    std::thread::sleep(BROWSER_DOCUMENT_POLL_INTERVAL);
+                    if cancelled() {
+                        break;
+                    }
+                    let mut ready = None;
+                    if let Ok(pattern) = unsafe { container.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) } {
+                        if let Ok(range) = unsafe { pattern.DocumentRange() } {
+                            if let Ok(raw) = unsafe { range.GetText((TEXT_BYTE_LIMIT + 1) as i32) } {
+                                let txt = raw.to_string();
+                                if !txt.trim().is_empty() {
+                                    known_total = raw.len() <= TEXT_BYTE_LIMIT;
+                                    ready = Some((txt, None));
+                                }
+                            }
+                        }
+                    }
+                    if ready.is_none() {
+                        let (text, reason) = collect_document_text(walker, &container, 800, TEXT_BYTE_LIMIT);
+                        if !text.trim().is_empty() {
+                            known_total = false;
+                            ready = Some((text, reason));
+                        }
+                    }
+                    if let Some((text, reason)) = ready {
+                        full = text;
+                        limit = reason;
+                        break;
+                    }
+                }
+            }
             check_cancelled()?;
             object.insert("headers".into(), Value::Null);
             object.insert("rows".into(), json!([]));
@@ -2004,5 +2093,15 @@ mod tests {
         assert!(!is_list_chrome_control(LIST_ITEM));
         assert!(!is_list_chrome_control(DATA_ITEM));
         assert!(!is_list_chrome_control(TREE_ITEM));
+    }
+
+    #[test]
+    fn browser_process_detection_matches_known_browsers_only() {
+        assert!(is_browser_process("msedge.exe"));
+        assert!(is_browser_process("Chrome.EXE"));
+        assert!(is_browser_process("firefox.exe"));
+        assert!(!is_browser_process("notepad.exe"));
+        assert!(!is_browser_process("explorer.exe"));
+        assert!(!is_browser_process(""));
     }
 }

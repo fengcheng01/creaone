@@ -821,6 +821,31 @@ export interface DesktopTaskScope {
   allowedActions: DesktopTaskActionCategory[];
 }
 
+/** 脱敏授权诊断记录：只含触发原因、宿主任务标识、目标身份哈希所需字段与授权范围，绝不记录页面内容、输入值或截图。 */
+export interface DesktopAuthorizationDiagnostic {
+  at: string;
+  event: 'approval_requested' | 'approval_decided' | 'grant_issued' | 'grant_reused' | 'grant_expanded' | 'grant_revoked' | 'grant_invalidated' | 'request_blocked';
+  /** 稳定触发原因码（如 initial_bind / scope_expansion / high_impact_action）。 */
+  reason: string;
+  taskId: string;
+  target: { appId: string; pid: number; nativeWindowId: string; windowEpoch: number } | null;
+  effectiveGrant: {
+    capabilities: DesktopCapability[];
+    mode: DesktopMode;
+    grantScope: 'turn' | 'session';
+    actionGrant: DesktopActionGrantLevel;
+    allowedActions: DesktopTaskActionCategory[];
+    grantEpoch: number;
+  } | null;
+  requested: {
+    capabilities: DesktopCapability[];
+    mode?: DesktopMode;
+    allowedActions?: DesktopTaskActionCategory[];
+  } | null;
+  decision?: 'allow_once' | 'allow_session' | 'reject' | 'not_shown';
+  changeReason?: string;
+}
+
 const DESKTOP_FORM_CLICK_ROLES: ReadonlySet<string> = new Set([
   'checkbox', 'radio', 'switch', 'toolbar_item_toggle',
 ]);
