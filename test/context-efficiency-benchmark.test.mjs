@@ -117,7 +117,7 @@ test('验收5：中等规模编程任务上下文与前缀修复前后实测对�
   assert.ok(afterUncachedBytes < beforeUncachedBytes * 0.1, '修复后模拟未命中增量字节应大幅低于修复前');
 });
 
-test('验收6：跨模型、跨权限、跨引擎禁止盲目复用原生会话；上下文暴涨守卫及时收敛', () => {
+test('验收6：跨模型、跨权限、跨引擎禁止盲目复用原生会话；上下文暴涨只观察不收敛', () => {
   const base = {
     role: 'backend',
     harnessId: 'claude-code',
@@ -134,9 +134,14 @@ test('验收6：跨模型、跨权限、跨引擎禁止盲目复用原生会话�
   assert.equal(canReuseNativeSession(base, { ...base, role: 'reviewer' }), false);
   assert.equal(canReuseNativeSession(base, { ...base, connectionIdentity: 'conn-2' }), false);
 
+  // 输入暴涨只记录为观察：三次命中均计入 contextGrowthObservations，不提醒、不收敛、不计入执行干预。
   const guard = new TurnProgressGuard();
-  assert.equal(guard.recordContextGrowth(20_000, false).action, 'continue');
-  assert.equal(guard.recordContextGrowth(40_000, false).action, 'continue');
-  assert.equal(guard.recordContextGrowth(80_000, false).action, 'nudge');
-  assert.equal(guard.recordContextGrowth(160_000, false).action, 'stop');
+  assert.deepEqual([20_000, 40_000, 80_000, 160_000].map(n => guard.recordContextGrowth(n, false).action),
+    ['continue', 'continue', 'continue', 'continue']);
+  assert.equal(guard.contextGrowthObservationCount, 3);
+  assert.equal(guard.interventionCount, 0);
+  // 只调用工具、没有正文的步骤属于正常探索，不计为暴涨；增长不足 1.5 倍或不足 15,000 也不计。
+  assert.equal(guard.recordContextGrowth(320_000, true).action, 'continue');
+  assert.equal(guard.recordContextGrowth(325_000, false).action, 'continue');
+  assert.equal(guard.contextGrowthObservationCount, 3);
 });

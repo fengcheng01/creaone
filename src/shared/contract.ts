@@ -2598,6 +2598,8 @@ export interface TurnTelemetrySummary {
   toolFailures: number;
   retries: number;
   progressInterventions: number;
+  /** 仅观察、未干预的上下文输入暴涨步数；不计入 progressInterventions。旧记录缺省，不能按 0 解读。 */
+  contextGrowthObservations?: number;
   ttftMs: number | null;
   modelDecodeMs: number | null;
   tokens: TurnTelemetryTokens;

@@ -236,7 +236,7 @@ export class TurnProgressGuard {
   private lastCommandSignature: string | null = null;
   private lastCommandWriteVersion = -1;
   private lastInputTokens = 0;
-  private consecutiveInputSpikeSteps = 0;
+  private contextGrowthObservations = 0;
   private browserRoute?: TaskBrowserRoute;
   private failedChannels = new Set<'work_browser' | 'desktop_browser' | 'temp_script'>();
   private channelFailureCounts = new Map<'work_browser' | 'desktop_browser' | 'temp_script', number>();
@@ -261,39 +261,26 @@ export class TurnProgressGuard {
   /** 用户中途引导继续或发生真实新写入时重置无进展计数。 */
   noteProgress() {
     this.consecutiveNoProgress = 0;
-    this.consecutiveInputSpikeSteps = 0;
   }
 
-  /** 检测上下文输入 Token 异常暴涨且无实质推进（连续 3 次大幅增长且未产生写入）。 */
+  /** 获取本轮仅观察、未干预的上下文输入暴涨步数；与 interventionCount 分开统计，用于区分观察与干预。 */
+  get contextGrowthObservationCount(): number {
+    return this.contextGrowthObservations;
+  }
+
+  /**
+   * 记录上下文输入 Token 的单步暴涨（达到前值 1.5 倍且至少增加 15,000）。
+   * 仅观察，始终返回 continue：输入增长本身不能证明空转——边读边解释、逐页读取大文件、
+   * 无工具正文都会命中——因此不提醒也不收敛，更不计入执行干预。真正的空转由工具级
+   * 无进展、重复失败与不确定写入判定负责。
+   */
   recordContextGrowth(inputTokens: number, hasProgress = false): ProgressAction {
     if (!Number.isFinite(inputTokens) || inputTokens <= 0) return { action: 'continue' };
-    if (hasProgress) {
-      this.consecutiveInputSpikeSteps = 0;
-      this.lastInputTokens = inputTokens;
-      return { action: 'continue' };
-    }
     const prev = this.lastInputTokens;
     this.lastInputTokens = inputTokens;
-    if (prev > 0 && inputTokens >= prev * 1.5 && inputTokens - prev >= 15_000) {
-      this.consecutiveInputSpikeSteps += 1;
-      if (this.consecutiveInputSpikeSteps >= 3) {
-        this.interventions++;
-        return {
-          action: 'stop',
-          kind: 'no_progress',
-          reason: '检测到上下文输入 Token 连续异常增长且无实质进展，已主动收敛暂停；请核对当前进展后决定是否继续。',
-        };
-      }
-      if (this.consecutiveInputSpikeSteps === 2) {
-        this.interventions++;
-        return {
-          action: 'nudge',
-          kind: 'no_progress',
-          reason: '上下文输入体积持续显著膨胀且尚无新改动，请停止读取大块无关内容，直接基于已有信息收敛结果。',
-        };
-      }
-    } else {
-      this.consecutiveInputSpikeSteps = 0;
+    // 有进展信号（本轮只调用了工具、没有正文）的步骤不计数；读取大文件带来的增长属于正常探索。
+    if (!hasProgress && prev > 0 && inputTokens >= prev * 1.5 && inputTokens - prev >= 15_000) {
+      this.contextGrowthObservations += 1;
     }
     return { action: 'continue' };
   }

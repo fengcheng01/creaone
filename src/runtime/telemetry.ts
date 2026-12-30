@@ -504,6 +504,7 @@ export class TurnDiagnosticsMeter {
   snapshot(options: {
     now?: number;
     progressInterventions: number;
+    contextGrowthObservations?: number;
     lastContextTokens: number;
     model?: ModelThroughputStats;
     firstOutputAt?: number;
@@ -537,6 +538,7 @@ export class TurnDiagnosticsMeter {
       toolFailures: this.toolFailures,
       retries: this.retries,
       progressInterventions: options.progressInterventions,
+      contextGrowthObservations: options.contextGrowthObservations ?? 0,
       ttftMs: options.model?.ttftMs !== undefined ? Math.round(options.model.ttftMs) : null,
       modelDecodeMs: options.model?.decodeMs !== undefined ? Math.round(options.model.decodeMs) : null,
       tokens: {

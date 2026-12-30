@@ -1710,19 +1710,14 @@ export class AgentLoop {
               },
               { ...(modelRequestId ? { requestId: modelRequestId } : {}), source: 'provider' });
             if (stepInputTokens !== undefined) {
-              const growth = progressGuard.recordContextGrowth(stepInputTokens, toolCount > 0 && !stepText);
-              if (growth.action === 'nudge') {
-                turn.pendingProgressNotices ??= [];
-                turn.pendingProgressNotices.push(growth.reason);
-              } else if (growth.action === 'stop') {
-                turn.progressStopReason = growth.reason;
-                turn.pendingProgressNotices ??= [];
-                turn.pendingProgressNotices.push(growth.reason);
-              }
+              // 输入暴涨只记录为观察（计入 contextGrowthObservations）：边读边解释或无工具正文都会命中，
+              // 不能据此写入提示或强制收尾；异常空转仍由工具级无进展、重复失败和不确定写入判定处理。
+              progressGuard.recordContextGrowth(stepInputTokens, toolCount > 0 && !stepText);
             }
             // 当前轮首个模型用量取得后才提供本轮明细，避免流式快照沿用上一轮。
             stats = { ...stats, lastTurnTelemetry: diagnostics.snapshot({
               progressInterventions: progressGuard.interventionCount,
+              contextGrowthObservations: progressGuard.contextGrowthObservationCount,
               lastContextTokens: stats.lastContextTokens,
               model: stats.throughput?.model,
               ...(firstOutputAt !== undefined ? { firstOutputAt } : {}),
@@ -1889,6 +1884,7 @@ export class AgentLoop {
         ...stats,
         lastTurnTelemetry: diagnostics.snapshot({
           progressInterventions: progressGuard.interventionCount,
+          contextGrowthObservations: progressGuard.contextGrowthObservationCount,
           lastContextTokens: stats.lastContextTokens,
           model: stats.throughput?.model,
           ...(firstOutputAt !== undefined ? { firstOutputAt } : {}),
@@ -1928,6 +1924,7 @@ export class AgentLoop {
           ...stats,
           lastTurnTelemetry: diagnostics.snapshot({
             progressInterventions: progressGuard.interventionCount,
+            contextGrowthObservations: progressGuard.contextGrowthObservationCount,
             lastContextTokens: stats.lastContextTokens,
             model: stats.throughput?.model,
             ...(firstOutputAt !== undefined ? { firstOutputAt } : {}),
@@ -1940,6 +1937,7 @@ export class AgentLoop {
           ...stats,
           lastTurnTelemetry: diagnostics.snapshot({
             progressInterventions: progressGuard.interventionCount,
+            contextGrowthObservations: progressGuard.contextGrowthObservationCount,
             lastContextTokens: stats.lastContextTokens,
             model: stats.throughput?.model,
             ...(firstOutputAt !== undefined ? { firstOutputAt } : {}),

@@ -772,3 +772,52 @@ test('后台 Worker 的审批等待只从自身回执扣除，不污染父轮次
     '后台工具回执不能包含约 500ms 审批等待');
   assert.deepEqual(store.session(session.id).stats.lastTurnTelemetry, parentMetrics, '后台工具不能改写父轮次统计');
 });
+
+/** 一步读取：可选带可见正文，并按给定 inputTokens 上报用量，用来隔离“输入暴涨”分支。 */
+function growthReadStep(id, inputTokens, path, narrate) {
+  const chunks = [];
+  if (narrate) chunks.push(
+    { type: 'text-start', id: `note-${id}` }, { type: 'text-delta', id: `note-${id}`, delta: `先核对 ${path}。` }, { type: 'text-end', id: `note-${id}` });
+  chunks.push(toolCall(`read-${id}`, 'read_file', { path }));
+  chunks.push({ type: 'finish', finishReason: { unified: 'tool-calls' }, usage: { inputTokens: { total: inputTokens }, outputTokens: { total: 5 } } });
+  return { stream: simulateReadableStream({ chunks }) };
+}
+
+const growthInputs = [20_000, 40_000, 80_000, 160_000];
+
+for (const [label, narrate, expectedObservations] of [['边读边解释', true, 3], ['只调用工具没有正文', false, 0]]) {
+  test(`输入 Token 连续暴涨且${label}时只观察：不写提示、不强制收尾，工具仍可继续调用`, { timeout: 10_000 }, async t => {
+    // 第五步仍是工具调用，证明第四步之后没有被强制收尾；最后一步正文自然结束。
+    const model = new MockLanguageModelV3({ doStream: [
+      ...growthInputs.map((input, index) => growthReadStep(index, input, `page-${index}.txt`, narrate)),
+      growthReadStep(4, 170_000, 'page-4.txt', narrate),
+      textResponse(),
+    ] });
+    // 1,000,000 的窗口让 92% 轮内裁剪与 75% 自动摘要都不触发；五个不同文件避免命中重复读取判定。
+    const fixture = setup(t, model, undefined, 'openai-compatible', true, 1_000_000);
+    const { events, root, session, store } = fixture;
+    for (let index = 0; index < 5; index++) writeFileSync(join(root, `page-${index}.txt`), `第 ${index} 页内容\n`);
+    await runWorkspaceTurn(fixture, false, 'growth-turn');
+
+    const prompts = model.doStreamCalls.map(promptText);
+    assert.equal(model.doStreamCalls.length, 6, '四步暴涨后第五步仍应执行工具，再由第六步正文结束');
+    const results = events.filter(({ type }) => type === 'tool_result');
+    assert.deepEqual(results.map(({ data }) => [data.callId, data.ok]),
+      [['read-0', true], ['read-1', true], ['read-2', true], ['read-3', true], ['read-4', true]]);
+    assert.ok(prompts.every(text => !text.includes('执行收敛保护') && !text.includes('请停止读取大块无关内容')),
+      '单纯输入增长不得写入收敛提示或强制无工具总结');
+
+    const telemetry = store.session(session.id).stats.lastTurnTelemetry;
+    assert.equal(telemetry.progressInterventions, 0, '观察不计入执行干预');
+    assert.equal(telemetry.contextGrowthObservations, expectedObservations);
+    // 流式 turn_metrics 与终态一致：干预计数始终为 0，观察计数单调不减且终态等于最后一次流式快照。
+    const streamed = events.filter(({ type, data }) => type === 'turn_metrics' && data.stats?.lastTurnTelemetry)
+      .map(({ data }) => [data.stats.lastTurnTelemetry.progressInterventions, data.stats.lastTurnTelemetry.contextGrowthObservations]);
+    assert.ok(streamed.length >= 5, `应有逐步的流式遥测，实际 ${streamed.length} 条`);
+    assert.ok(streamed.every(([interventions, observations]) => interventions === 0 && observations <= expectedObservations));
+    assert.deepEqual(streamed.map(([, observations]) => observations), streamed.map(([, observations]) => observations).sort((a, b) => a - b));
+    assert.deepEqual(streamed.at(-1), [telemetry.progressInterventions, telemetry.contextGrowthObservations]);
+    const terminal = events.find(({ type }) => type === 'turn_completed');
+    assert.deepEqual(terminal.data.stats.lastTurnTelemetry, telemetry, 'turn_completed 终态遥测应与落库快照一致');
+  });
+}
