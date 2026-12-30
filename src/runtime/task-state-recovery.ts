@@ -1,6 +1,6 @@
 import { workflowReviewEvidence } from '../../common/workflow-delivery.ts';
 import { activeWorkflowStatuses, type HistoryEvent, type WorkflowRun, type PendingApprovalRecord } from '../shared/contract.ts';
-import { redactSensitiveText } from '../shared/redaction.ts';
+import { redactSensitiveLogText } from '../shared/redaction.ts';
 import type { ContextBlock } from './context-delivery.ts';
 
 /**
@@ -42,7 +42,7 @@ export interface TaskStateItems {
 
 function clip(text: unknown, max = ITEM_CHARS): string {
   if (typeof text !== 'string') return '';
-  const line = redactSensitiveText(text).trim().replace(/\s+/gu, ' ');
+  const line = redactSensitiveLogText(text).trim().replace(/\s+/gu, ' ');
   return line.length > max ? line.slice(0, max) + '…' : line;
 }
 
@@ -62,7 +62,7 @@ function firstProblemLine(text: unknown): string {
 /** 从来源白名单提取任务状态条目；返回值为空表示目标端没有需要补的缺项。 */
 export function collectTaskState(input: TaskStateInput): TaskStateItems {
   const cursor = input.compactedBeforeSeq ?? 0;
-  const normalize = (value: string) => redactSensitiveText(value).trim().replace(/\s+/gu, ' ');
+  const normalize = (value: string) => redactSensitiveLogText(value).trim().replace(/\s+/gu, ' ');
   const visible = (input.visible ?? []).map(normalize);
   const covered = (value: string) => {
     const normalized = normalize(value);
@@ -158,10 +158,10 @@ export function collectTaskState(input: TaskStateInput): TaskStateItems {
   const evidence = failed.slice(-EVIDENCE_LIMIT).map(item => '失败：' + item);
   if (snapshotRef) evidence.push(snapshotRef);
   return {
-    open: open.slice(-3).map(item => redactSensitiveText(item)),
+    open: open.slice(-3).map(item => redactSensitiveLogText(item)),
     goal: [...goal].filter(([full, excerpt]) => !covered(full) && !covered(excerpt))
       .map(([, excerpt]) => '用户要求：' + excerpt),
-    evidence: evidence.map(item => redactSensitiveText(item)),
+    evidence: evidence.map(item => redactSensitiveLogText(item)),
   };
 }
 

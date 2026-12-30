@@ -1321,7 +1321,10 @@ test('任务状态补缺保留运行中阶段、排队工作与真实首错，�
       sessionId: 's', seq: 2, type: 'tool_result',
       payload: {
         turnId: 'start', toolName: 'run_shell', ok: false, summary: '命令执行失败或超时',
-        output: { exitCode: 1, timedOut: false, stdout: 'ok 1\n# fail 1\n', stderr: '\nAssertionError: expected 2\n    at retry.test.mjs:7' },
+        output: {
+          exitCode: 1, timedOut: false, stdout: 'ok 1\n# fail 1\n',
+          stderr: '\nAssertionError: expected 2 token=secret-value\n    at retry.test.mjs:7',
+        },
       },
     },
     { sessionId: 's', seq: 3, type: 'checkpoint_created', payload: { turnId: 'start', checkpoint: { files: [] } } },
@@ -1345,7 +1348,7 @@ test('任务状态补缺保留运行中阶段、排队工作与真实首错，�
   assert.ok(items.open.some(item => /阶段排队中 reviewing\/reviewer.*stage-queued.*等待审测/u.test(item)));
   assert.doesNotMatch(items.open.join('\n'), /已经完成|旧尝试不应恢复/u);
   assert.deepEqual(items.evidence, [
-    '失败：run_shell：退出码 1：AssertionError: expected 2',
+    '失败：run_shell：退出码 1：AssertionError: expected 2 [已隐藏]',
     '最近检查点 事件 #3',
   ]);
 });

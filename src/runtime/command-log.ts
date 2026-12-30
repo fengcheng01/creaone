@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { ModelMessage } from 'ai';
 import { ApiError } from '../shared/errors.ts';
-import { redactSensitiveText } from '../shared/redaction.ts';
+import { redactSensitiveLogText } from '../shared/redaction.ts';
 
 type ShellOutput = { stdout: string; stderr: string; exitCode: number; timedOut: false; truncated: false };
 type Entry = { lines: string[]; callId: string; exitCode: number; excerpt: string; brief: string; archive: string };
@@ -11,14 +11,6 @@ const progress = /^(?:ok \d+ - |✔ |✓ |PASS |# Subtest: |\s*(?:duration_ms: \
 const problem = /(?:error|fail|exception|warning|panic|assert|timeout|not ok|错误|失败|警告|超时|✖|✗)/iu;
 const maxPage = 80;
 const maxBytes = 2 * 1024 * 1024;
-
-// 通用字段匹配可能把 “ERROR: token=…” 整体当成普通键值。先处理嵌套的敏感赋值。
-function safeLog(value: string) {
-  return redactSensitiveText(value.replace(
-    /(?<![\w-])(?:["']?[\w-]{0,128}(?:secret|token|password|passwd|credential|authorization|cookie|api[_-]?key|private[_-]?key|access[_-]?key|signing[_-]?key)["']?[ \t]*[:=][ \t]*|--[\w-]{0,128}(?:secret|token|password|key)[ \t]+)[^\r\n]*/giu,
-    '[已隐藏]',
-  ));
-}
 
 function isComplete(value: unknown): value is ShellOutput {
   if (!value || typeof value !== 'object') return false;
@@ -42,7 +34,7 @@ export class TurnCommandLogs {
     if (original.some(line => line.length > 2000 || /^\s*(?:[\[{]|diff --git |@@ )/u.test(line))
       || output.stderr.split(/\r?\n/u).some(line => line.length > 2000)
       || original.filter(line => progress.test(line)).length < original.length / 2) return output;
-    const lines = safeLog(output.stdout).split(/\r?\n/u);
+    const lines = redactSensitiveLogText(output.stdout).split(/\r?\n/u);
     if (lines.length !== original.length) return output;
     const kept: string[] = [];
     const errors: string[] = [];
@@ -64,7 +56,7 @@ export class TurnCommandLogs {
     this.entries.set(handle, { lines, callId, exitCode: output.exitCode, excerpt,
       brief: brief.length < excerpt.length ? brief : excerpt, archive });
     this.bytes += bytes;
-    return { ...output, stdout: excerpt, stderr: safeLog(output.stderr) };
+    return { ...output, stdout: excerpt, stderr: redactSensitiveLogText(output.stderr) };
   }
 
   read(query: string) {
