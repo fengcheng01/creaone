@@ -429,6 +429,10 @@ test("验收卡展示验收状态、候选变更与执行统计；审测问题�
   assert.match(panel, /if \(role\.legacy\) return "历史未记录"/u);
   assert.match(panel, /item\.status === "no_tests" \? "未实际执行测试"/u);
 
+  assert.match(panel, /case "missing": return "待验证"/u);
+  assert.match(panel, /item\.status === "aborted"\) return "已取消"/u);
+  assert.match(panel, /item\.status === "rejected"\) return "未获批准"/u);
+  assert.match(panel, /item\.status === "approval_timeout"\) return "审批超时"/u);
   const issues = read("../src/components/studio/WorkflowIssueList.tsx");
   assert.match(issues, /workflowIssueBlockingLabel\(issue\.severity\)/u);
   assert.match(issues, /workflowIssueImpactLabel\(issue\.impact\)/u);

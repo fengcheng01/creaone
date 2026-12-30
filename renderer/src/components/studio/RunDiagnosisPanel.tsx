@@ -242,8 +242,15 @@ function roleEvidenceLabel(role: WorkflowRoleEvidence) {
 function validationEvidenceLabel(item: WorkflowValidationEvidence) {
   switch (item.state) {
     case "passed": return "通过（当前内容）";
-    case "failed": return item.status === "no_tests" ? "未实际执行测试" : "未通过";
-    case "missing": return "未执行";
+    case "failed":
+      if (item.status === "rejected") return "未获批准";
+      if (item.status === "approval_timeout") return "审批超时";
+      if (item.status === "aborted") return "已取消";
+      if (item.status === "dependencies_missing") return "依赖未准备";
+      if (item.status === "env_error") return "环境异常";
+      if (item.status === "timed_out") return "执行超时";
+      return item.status === "no_tests" ? "未实际执行测试" : "未通过";
+    case "missing": return "待验证";
     case "stale": return "旧候选结果";
     case "unrecorded": return "历史未记录";
     case "expired": return "验证已过期";
@@ -365,7 +372,7 @@ function DeliveryEvidence({
         <article className={`delivery-evidence-card is-${evidence.review.state}`}>
           <div>
             <span>有效审测</span>
-            <em>{evidence.review.passed ? "通过" : evidence.review.label}</em>
+            <em>{evidence.review.state === "passed" ? "通过" : evidence.review.label}</em>
           </div>
           <strong>{evidence.review.label}</strong>
           <p>{reviewEvidenceDetail(evidence.review)}</p>

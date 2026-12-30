@@ -1,3 +1,4 @@
+import { handoffMeasurements } from '../src/runtime/request-footprint.ts';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -424,6 +425,10 @@ test('P0-2：真实 SessionRouter 续发（含 delta_handoff）、取消恢复�
 });
 
 test('P0-2b：任务状态补缺开启后只在原生压缩后的交接末尾追加一次，不进系统块，正常续发不补', { timeout: 30_000 }, async t => {
+  const preparation = [];
+  const measure = data => preparation.push(data);
+  handoffMeasurements.subscribe(measure);
+  t.after(() => handoffMeasurements.unsubscribe(measure));
   const home = mkdtempSync(join(tmpdir(), 'creaone-ctx-taskstate-'));
   const initDb = new Store(home);
   initDb.saveHarnessConfig('claude-code', { executablePath: process.execPath });
@@ -432,7 +437,18 @@ test('P0-2b：任务状态补缺开启后只在原生压缩后的交接末尾追
 
   const seen = [];
   let triggerNativeCompact = false;
+  let forceFallback = false;
   const adapter = makeFakeClaudeAdapter(async (request, callbacks) => {
+    if (forceFallback) {
+      assert.ok(request.resumeFallbackPrefix);
+      callbacks.resumeFallback();
+      seen.push({ handoffPrefix: request.resumeFallbackPrefix, systemAppend: request.systemAppend });
+      callbacks.bind('new-fallback-thread');
+      callbacks.delivered();
+      callbacks.emit('text_delta', { delta: 'fallback-ok' });
+      forceFallback = false;
+      return;
+    }
     seen.push({ systemAppend: request.systemAppend ?? '', handoffPrefix: request.handoffPrefix ?? '', prompt: request.input.content });
     callbacks.delivered?.();
     callbacks.bind(request.externalSessionId || 'native-claude-sess-001');
@@ -442,6 +458,7 @@ test('P0-2b：任务状态补缺开启后只在原生压缩后的交接末尾追
     }
     callbacks.emit('text_delta', { delta: `turn-${seen.length}-ok` });
   });
+  adapter.resumeFallbackHandoff = true;
   const runtime = await startRuntime({ home, host: createKeychain(), externalHarnesses: [adapter] });
   t.after(async () => {
     await runtime.close();
@@ -484,12 +501,32 @@ test('P0-2b：任务状态补缺开启后只在原生压缩后的交接末尾追
   // 缺项哈希已随本次计划确认：之后的正常续发不再补投。
   await send('再次续发');
   assert.doesNotMatch(seen[4].handoffPrefix, marker);
+  assert.ok(preparation.some(item => item.mode === 'resume' && item.fallbackBytes > 0 && item.preparationMs >= 0));
+  assert.equal(preparation.at(-1).deliveredBytes, 0, '预备回退字节不计入正常续发');
+  triggerNativeCompact = true;
+  await send('以最新约束为准，保留原始报错');
+  await send('以最新约束为准，保留原始报错');
+  assert.doesNotMatch(seen[6].handoffPrefix, /保留原始报错/u, '正文已有的要求不补发');
+  triggerNativeCompact = true;
+  await send('重新验证并保留首个错误');
+  forceFallback = true;
+  await send('继续处理');
+  assert.equal(seen[8].handoffPrefix.split('重新验证并保留首个错误').length - 1, 1, '实际回退按完整交接重新核对');
+  assert.doesNotMatch(seen[8].systemAppend, marker);
+  await send('回退后正常续发');
+  assert.doesNotMatch(seen[9].handoffPrefix, marker);
+  assert.ok(preparation.some(item => item.fallback && item.deliveredBytes > 0));
+  assert.doesNotMatch(JSON.stringify(preparation), /修复订单/u);
 });
 
 test('P0-3：Claude Code 与 Codex 适配器被动感知原生压缩事件', async () => {
   const compactedClaude = [];
   const claude = new ClaudeCodeAdapter(async function* () {
-    yield { type: 'system', subtype: 'compact_boundary', session_id: 'cc-1', compact_metadata: { trigger: 'auto', pre_tokens: 185000 } };
+    const boundary = { type: 'system', uuid: 'cc-op-1', subtype: 'compact_boundary', session_id: 'cc-1',
+      compact_metadata: { trigger: 'auto', pre_tokens: 185000 } };
+    yield boundary;
+    yield boundary;
+    yield { ...boundary, uuid: 'child-op', parent_tool_use_id: 'child' };
     yield { type: 'assistant', session_id: 'cc-1', message: { id: 'm1', content: [{ type: 'text', text: 'ok' }] } };
     yield { type: 'result', subtype: 'success', session_id: 'cc-1', num_turns: 1, is_error: false, result: 'ok' };
   });
@@ -520,6 +557,11 @@ test('P0-3：Claude Code 与 Codex 适配器被动感知原生压缩事件', asy
           child.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: 'cx-1' } } }) + '\n');
         } else if (msg.method === 'turn/start') {
           child.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: 'tr-1' } } }) + '\n');
+          child.stdout.write(JSON.stringify({ method: 'thread/compacted', params: { threadId: 'cx-1', turnId: 'tr-1', itemId: 'cmp-1' } }) + '\n');
+          for (const id of ['cmp-2', 'cmp-2']) {
+            child.stdout.write(JSON.stringify({ method: 'item/completed', params: { threadId: 'cx-1', turnId: 'tr-1',
+              item: { id, type: 'contextCompaction' } } }) + '\n');
+          }
           child.stdout.write(JSON.stringify({ method: 'thread/compacted', params: { threadId: 'cx-1', turnId: 'tr-1' } }) + '\n');
           child.stdout.write(JSON.stringify({ method: 'item/completed', params: { threadId: 'cx-1', turnId: 'tr-1', item: { id: 'cmp-1', type: 'contextCompaction' } } }) + '\n');
           child.stdout.write(JSON.stringify({ method: 'turn/completed', params: { threadId: 'cx-1', turnId: 'tr-1', turn: { id: 'tr-1', status: 'completed' } } }) + '\n');
@@ -541,7 +583,8 @@ test('P0-3：Claude Code 与 Codex 适配器被动感知原生压缩事件', asy
   } finally {
     await codex.close();
   }
-  assert.deepEqual(compactedCodex, [{ trigger: 'thread/compacted' }, { trigger: 'contextCompaction' }]);
+  assert.deepEqual(compactedCodex, [{ trigger: 'thread/compacted' }, { trigger: 'contextCompaction' },
+    { trigger: 'thread/compacted' }], '仅同一操作 ID 去重，独立操作与无 ID 通知均保留');
 });
 
 test('P0-4：普通开发任务电脑操作指引精简对照与安全约束保留', () => {
@@ -1220,4 +1263,41 @@ test('P1-B：真实 startRuntime 币种切换全链路同步（底栏/任务预�
   const reloadedBudget = (await api(`/task-budgets/${encodeURIComponent(logicalTaskId)}`)).json.data;
   assert.equal(reloadedBudget.limits.maxCostUsd, 10, '重启后必须保留用户设置的费用预算');
   assert.equal(reloadedBudget.used.costSummary?.convertedEstimate?.currency, 'CNY');
+});
+
+test('任务状态补缺限定任务起点、当前审批与退出码，按实际剩余字节截取整块', () => {
+  const events = [
+    ['user_message', 'old', { content: '旧任务要求' }],
+    ['user_message', 'start', { content: '当前任务要求' }],
+    ['tool_result', 'start', { toolName: 'run_shell', ok: true, output: { exitCode: 2, timedOut: true, summary: '构建失败' } }],
+    ['checkpoint_created', 'start', { checkpoint: { files: [{ filePath: '/private/path' }] } }],
+    ['user_message', 'current', { content: '本轮正文' }],
+  ].map(([type, turnId, payload], index) => ({ sessionId: 's', seq: index + 1, type, payload: { ...payload, turnId } }));
+  const input = { events, sessionId: 's', startTurnId: 'start', currentTurnId: 'current', pending: [
+    { sessionId: 's', turnId: 'start', approvalId: 'pending-a' },
+    { sessionId: 'other', turnId: 'start', approvalId: 'pending-b' },
+    { sessionId: 's', turnId: 'old', approvalId: 'pending-c' },
+  ] };
+  const workflow = {
+    sessionId: 's', turnId: 'start', status: 'halted', planVersion: 2, stages: [],
+    reviews: [{ planVersion: 2, round: 1, passed: false, issues: [
+      { severity: 'major', id: 'bug-1', summary: '并发结果未核实' },
+      { severity: 'minor', id: 'minor', summary: '格式调整' },
+    ] }],
+  };
+  const issues = run => collectTaskState({ ...input, workflow: run, pending: [] }).open;
+  assert.deepEqual(issues(workflow), ['审测待核对 bug-1 并发结果未核实']);
+  assert.deepEqual(issues({ ...workflow, planVersion: 3 }), []);
+  assert.deepEqual(issues({ ...workflow, status: 'cancelled' }), []);
+  const text = blocks => blocks.map(block => block.content).join('\n\n');
+  const blocks = buildTaskStateBlocks(input);
+  assert.deepEqual(blocks.map(block => block.key), ['task_goal', 'task_open', 'task_evidence']);
+  assert.match(text(blocks), /pending-a.*尚未授权/u);
+  assert.match(text(blocks), /退出码 2.*超时.*构建失败/u);
+  assert.match(text(blocks), /检查点 事件 #4/u);
+  assert.doesNotMatch(text(blocks), /本轮正文|旧任务|pending-b|pending-c|private/u);
+  assert.deepEqual(buildTaskStateBlocks({ ...input, maxBytes: 1 }), []);
+  assert.deepEqual(buildTaskStateBlocks({ ...input, visible: [text(blocks)] }), []);
+  assert.deepEqual(buildTaskStateBlocks({ ...input, pending: [] }).map(block => block.key), ['task_goal', 'task_evidence']);
+  assert.ok(Buffer.byteLength(text(buildTaskStateBlocks({ ...input, maxBytes: 220 }))) <= 220);
 });

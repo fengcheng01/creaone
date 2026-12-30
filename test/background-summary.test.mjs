@@ -525,3 +525,14 @@ test('后台摘要排队取得名额后重新核对辅助目标，期间切换�
   assert.equal(agent.backgroundSummaries.take(session.id, cursor,
     agent.backgroundSummaries.versionFor(models.select())), undefined);
 });
+
+test('摘要逐字核对同前缀纠正，长消息尾部不丢，已覆盖最新要求时不复活更早指令', () => {
+  const messages = ['旧约束', '继续处理', '保留测试', '请在当前仓库中完成这个任务，禁止发布'].map((content, seq) =>
+    ({ role: 'user', turnId: String(seq), content, seq }));
+  const fixed = buildSummarySupplement('请在当前仓库中完成这个任务，允许发布', messages);
+  assert.match(fixed, /禁止发布/u);
+  assert.doesNotMatch(fixed, /旧约束/u);
+  assert.equal(buildSummarySupplement(messages.slice(1).map(item => item.content).join('，'), messages), '');
+  const long = buildSummarySupplement('', [{ ...messages[0], content: '请核对'.repeat(200) + '，最后不要推送' }]);
+  assert.match(long, /最后不要推送/u);
+});

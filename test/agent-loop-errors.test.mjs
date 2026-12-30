@@ -821,3 +821,36 @@ for (const [label, narrate, expectedObservations] of [['边读边解释', true, 
     assert.deepEqual(terminal.data.stats.lastTurnTelemetry, telemetry, 'turn_completed 终态遥测应与落库快照一致');
   });
 }
+
+test('固定十轮回放：观察不增加请求，主线程与 Worker 分组，实际 SDK 工具、缓存标记与历史逐字节一致',
+  { timeout: 30_000 }, async t => {
+    const { requestFootprints } = await import('../src/runtime/request-footprint.ts');
+    const model = new MockLanguageModelV3({ doStream: Array.from({ length: 22 }, () => textResponse()) });
+    const fixture = setup(t, model, undefined, 'anthropic', true);
+    const { store, session, agent } = fixture;
+    const rows = [];
+    const capture = row => rows.push(row);
+    const baseline = store.createSession({ workspaceId: session.workspaceId, title: session.title, permissionMode: session.permissionMode });
+    const send = async (id, index) => {
+      agent.start(id, { content: '核对第 ' + index + ' 条需求' });
+      await agent.waitForTurn(id);
+      assert.equal(store.events(id).at(-1).type, 'turn_completed');
+      const { tools, prompt, providerOptions } = model.doStreamCalls.at(-1);
+      return JSON.stringify({ tools, prompt, providerOptions });
+    };
+    const expected = [];
+    for (let index = 0; index < 10; index++) expected.push(await send(baseline.id, index));
+    requestFootprints.subscribe(capture);
+    t.after(() => requestFootprints.unsubscribe(capture));
+    for (let index = 0; index < 10; index++) {
+      const actual = await send(session.id, index);
+      assert.ok(actual === expected[index], '出站请求不一致，轮次 ' + index);
+    }
+    assert.equal(model.doStreamCalls.length, 20);
+    assert.equal(rows.length, 10);
+    assert.ok(rows.every(row => row.scope === 'main' && row.inputTokens === row.legacyInput + row.toolTokens && row.toolTokens > 0));
+    await runWorkspaceTurn(fixture, true, 'footprint-worker');
+    assert.equal(rows.at(-1).scope, 'worker');
+    assert.equal(rows.length, 11);
+    assert.doesNotMatch(JSON.stringify(rows), /核对第|执行回归测试|read_file/u);
+  });

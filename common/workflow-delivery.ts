@@ -301,7 +301,7 @@ function latestReviewNodeId(run: WorkflowRun, review?: WorkflowReviewRound) {
     stage.phase === 'reviewing' && stage.round === review.round)?.nodeId ?? reviewer;
 }
 
-function workflowReviewEvidence(run: WorkflowRun): WorkflowReviewEvidence {
+export function workflowReviewEvidence(run: WorkflowRun): WorkflowReviewEvidence {
   const review = run.reviews.at(-1);
   if (!review) {
     return {

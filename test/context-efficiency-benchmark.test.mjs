@@ -146,3 +146,18 @@ test('验收6：跨模型、跨权限、跨引擎禁止盲目复用原生会话�
   assert.equal(guard.recordContextGrowth(325_000, false).action, 'continue');
   assert.equal(guard.contextGrowthObservationCount, 3);
 });
+
+test('只读长任务可以继续翻页和取新证据，完全相同的空转仍会收敛', () => {
+  const guard = new TurnProgressGuard();
+  const read = (offset, output) => guard.record({
+    toolName: 'read_file', input: { path: 'notes.md', offset }, ok: true, summary: '读取成功', output,
+  });
+  for (let index = 0; index < 100; index++) {
+    assert.equal(read(index, '相同文本').action, 'continue');
+    assert.equal(read(index, '新版本').action, 'continue');
+  }
+  assert.equal(guard.interventionCount, 0);
+  for (let index = 0; index < 11; index++) assert.notEqual(read(index, '新版本').action, 'stop');
+  assert.equal(read(11, '新版本').action, 'stop');
+  assert.equal(read(12, '更多新证据').action, 'continue');
+});

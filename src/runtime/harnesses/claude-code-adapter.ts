@@ -849,6 +849,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       },
     });
     let pendingSessionId = '';
+    const compactBoundaries = new Set<string>();
     let reportedSessionId = '';
     let reportedSignature = '';
     const reportSource = () => {
@@ -874,7 +875,10 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       const isSubagent = ClaudeStreamMerger.isSubagentEvent(event, stream);
       recordEventCount(eventType === 'stream_event' && streamType ? `stream:${streamType}` : eventType);
       // 被动感知 Claude Code 原生上下文压缩边界（不干预引擎自身压缩时机与策略）。
-      if (eventType === 'system' && string(event.subtype) === 'compact_boundary') {
+      if (!isSubagent && eventType === 'system' && string(event.subtype) === 'compact_boundary') {
+        const uuid = string(event.uuid);
+        if (uuid && compactBoundaries.has(uuid)) continue;
+        if (uuid) compactBoundaries.add(uuid);
         const meta = object(event.compact_metadata);
         const trigger = string(meta.trigger) || undefined;
         const preTokens = nonNegativeInt(meta.pre_tokens);

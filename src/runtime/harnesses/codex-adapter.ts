@@ -43,6 +43,7 @@ type ActiveTurn = {
   toolResultCount: number;
   sideEffectToolCount: number;
   toolStates: Map<string, { settled: boolean; failed: boolean }>;
+  compactedIds?: Set<string>;
   eventCounts: Record<string, number>;
   snapshotFilled: boolean;
   usage?: HarnessUsage;
@@ -657,12 +658,16 @@ class CodexConnection {
     const { callbacks } = turn;
     try {
       // 被动感知 Codex 原生上下文压缩事件（不干预引擎自身压缩时机与策略）。
-      if (method === 'thread/compacted') {
-        callbacks.nativeCompacted?.({ trigger: 'thread/compacted' });
-        return;
-      }
-      if (method === 'item/completed' && string(object(params.item).type) === 'contextCompaction') {
-        callbacks.nativeCompacted?.({ trigger: 'contextCompaction' });
+      const compactItem = method === 'item/completed' && string(object(params.item).type) === 'contextCompaction';
+      if (method === 'thread/compacted' || compactItem) {
+        // 一轮可以压缩多次。只合并同一原生操作的兼容通知，不按轮次或时间猜测。
+        const id = string(params.compactionId) || string(params.itemId) || string(object(params.item).id);
+        if (id) {
+          const seen = turn.compactedIds ??= new Set();
+          if (seen.has(id)) return;
+          seen.add(id);
+        }
+        callbacks.nativeCompacted?.({ trigger: compactItem ? 'contextCompaction' : 'thread/compacted' });
         return;
       }
       if (method === 'turn/completed') turn.notify(remote);

@@ -88,6 +88,9 @@ import { sliceWorkflowAttachmentText, WorkflowAttachmentTextCache } from './work
 import { filterCurrentWorkflowReports } from './workflow-report-history.ts';
 import { COMPACTION_SYSTEM_PROMPT, estimateCompactionInputTokens, summaryPrefix, supplementSummaryText, uncompressedMessages } from './history-messages.ts';
 import { BackgroundSummarizer } from './background-summary.ts';
+import {
+  type CommandSource, type FootprintInput, estimateRequestFootprint, footprintExperiment, inputWindow, requestFootprints, toolDefinitionCost,
+} from './request-footprint.ts';
 import { estimateTokens } from '../../common/token-estimate.ts';
 import { decideWorkerApproval, dynamicProbeGuidance } from './worker-approval.ts';
 import type { DynamicProbeGuidance, WorkerValidationGrant } from './worker-approval.ts';
@@ -162,6 +165,7 @@ export async function extractReadableAttachmentText(
 }
 
 interface Turn {
+  commandSources?: Map<string, CommandSource>;
   answerStart?: number;
   outputPosition?: () => { textOffset: number; reasoningOffset: number } | undefined;
   session: Session;
@@ -296,16 +300,6 @@ const essentialToolNames = new Set([
   'orchestrator_list_agents', 'orchestrator_dispatch_task', 'orchestrator_wait_tasks',
   'orchestrator_get_task_output', 'orchestrator_cancel_task',
 ]);
-
-function toolDefinitionCost(tools: ToolSet) {
-  let text = '';
-  try {
-    text = JSON.stringify(tools, (_key, value) => typeof value === 'function' ? undefined : value) ?? '';
-  } catch {
-    // 无法序列化时按每个工具保守估算。
-  }
-  return Math.max(Object.keys(tools).length * 90, estimateTokens(text));
-}
 
 /** 小窗口先移除预览、MCP、浏览器等可选工具，再拿剩余预算裁剪历史。 */
 function fitToolsToBudget(tools: ToolSet, budget: number): ToolSet {
@@ -728,7 +722,12 @@ export class AgentLoop {
         request.permissionCap, request.botId, undefined, undefined, undefined, 'tool'), request.systemAppend]
         .filter(Boolean).join('\n\n');
       const workerWindow = this.models.contextWindow?.(selection) ?? session.stats.contextWindow;
-      const workerFixedTokens = estimateTokens(workerSystem) + toolDefinitionCost(tools);
+      const experiment = footprintExperiment();
+      const workerSystemTokens = estimateTokens(workerSystem);
+      const workerToolTokens = toolDefinitionCost(tools);
+      const workerFixedTokens = workerSystemTokens + workerToolTokens;
+      const workerCache: FootprintInput['cache'] = experiment.enabled ? new WeakMap() : undefined;
+      const workerResolution = experiment.enabled ? this.models.resolveContextWindow?.(selection) : undefined;
       let workerStepSeq = 0;
       let activeWorkerReservation: TaskBudgetReservation | undefined;
       try {
@@ -739,7 +738,21 @@ export class AgentLoop {
         }
         const result = streamText({
           prepareStep: async ({ messages: stepMessages }) => {
-            if (workerWindow > 0) turn.skillBudget?.reset(workerWindow * 0.8 - workerFixedTokens - estimateTokens(JSON.stringify(stepMessages)));
+            const footprint = experiment.enabled ? estimateRequestFootprint({
+              systemTokens: workerSystemTokens, toolTokens: workerToolTokens, messages: stepMessages, sources: turn.commandSources, cache: workerCache,
+              contextWindow: workerWindow, budgetMode: workerResolution?.budgetMode,
+              maxInputTokens: workerResolution?.maxInputTokens, maxOutputTokens: this.models.maxOutputTokens(selection),
+            }) : undefined;
+            const useWindow = experiment.window && footprint?.remaining !== undefined;
+            const useBudget = experiment.budget && footprint && !footprint.missing;
+            const legacy = (workerWindow > 0 && !useWindow) || (this.budgetLedger && !useBudget) || requestFootprints.hasSubscribers
+              ? estimateTokens(JSON.stringify(stepMessages)) : 0;
+            if (workerWindow > 0) turn.skillBudget?.reset(useWindow
+              ? Math.floor(footprint.capacity! * 0.8) - footprint.inputTokens
+              : workerWindow * 0.8 - workerFixedTokens - legacy);
+            if (footprint && requestFootprints.hasSubscribers) {
+              requestFootprints.publish({ ...footprint, scope: 'worker', legacyInput: workerSystemTokens + legacy });
+            }
             // 每个模型步骤单独排队；工具执行、审批等待和下一步之间不占用供应商并发名额。
             if (activeWorkerReservation) {
               activeWorkerReservation.settle({
@@ -755,7 +768,7 @@ export class AgentLoop {
             turn.releaseModelSlot = releaseModelSlot;
             if (this.budgetLedger) {
               const stepReqId = `${worker.taskId ?? turnId}:step:${workerStepSeq++}`;
-              const estInput = estimateTokens(workerSystem) + estimateTokens(JSON.stringify(stepMessages ?? request.input.content));
+              const estInput = useBudget ? footprint.inputTokens : workerSystemTokens + legacy;
               activeWorkerReservation = this.budgetLedger.reserveRequest(
                 { ...workerBudgetContext, connectionIdentity: `${selection.provider.id}:${selection.id}` },
                 {
@@ -1283,25 +1296,24 @@ export class AgentLoop {
       const promptText = buildPromptText(modelContent, textBlocks, imageAttachments);
       let history: ReturnType<typeof uncompressedMessages> = fullHistory;
       const contextWindow = stats.contextWindow;
+      const experiment = footprintExperiment();
+      const windowSpec = { contextWindow, budgetMode: windowResolution?.budgetMode,
+        maxInputTokens: windowResolution?.maxInputTokens, maxOutputTokens };
+      const messageCache: FootprintInput['cache'] = experiment.enabled ? new WeakMap() : undefined;
+      const systemCost = estimateTokens(system);
+      let toolCost = 0;
       let skillInputCapacity = contextWindow;
       if (contextWindow > 0) {
         const budgetMode = windowResolution?.budgetMode ?? 'total';
-        const maxInputTokens = windowResolution?.maxInputTokens
-          ?? (budgetMode === 'input' ? contextWindow : undefined);
-        const systemCost = estimateTokens(system);
         const currentCost = estimateTokens(promptText) + imageAttachments.length * 1024;
         const handoffCost = handoffPrefix ? estimateTokens(handoffPrefix) : 0;
         const originalMaxOutputTokens = maxOutputTokens;
-        const outputReserve = budgetMode === 'total'
-          ? Math.min(originalMaxOutputTokens ?? 8_192, Math.max(256, Math.floor(contextWindow * 0.2)))
-          : 0;
-        const inputCapacity = budgetMode === 'total'
-          ? Math.min(contextWindow - outputReserve, maxInputTokens ?? contextWindow)
-          : contextWindow;
+        const { capacity, outputReserve } = inputWindow(windowSpec);
+        const inputCapacity = !experiment.window && budgetMode === 'input' ? contextWindow : capacity ?? contextWindow;
         const summaryCost = summary ? estimateTokens(summaryPrefix + summary) : 0;
         const toolBudget = inputCapacity - systemCost - currentCost - handoffCost - summaryCost;
         tools = fitToolsToBudget(tools, toolBudget);
-        const toolCost = toolDefinitionCost(tools);
+        toolCost = toolDefinitionCost(tools);
         skillInputCapacity = inputCapacity - toolCost;
         const mandatoryCost = systemCost + currentCost + handoffCost + toolCost + summaryCost;
         if (mandatoryCost > inputCapacity) {
@@ -1314,6 +1326,7 @@ export class AgentLoop {
         const historyBudget = inputCapacity - mandatoryCost;
         history = fitHistoryToBudget(fullHistory, historyBudget);
       }
+      if (experiment.enabled && !contextWindow) toolCost = toolDefinitionCost(tools);
       if (summary) messages.push({ role: 'user', content: summaryPrefix + summary });
       for (const { role, content } of history) messages.push({ role, content });
       if (handoffPrefix) messages.push({ role: 'user', content: handoffPrefix });
@@ -1384,18 +1397,24 @@ export class AgentLoop {
           if (step > 0) {
             collapseStaleDesktopObservations(messages);
           }
-          // 多步工具循环中动态监控上下文占用，接近窗口上限时裁剪较早的大工具输出，避免中途 context_overflow。
+          // 工具集合与历史以真正出站的本步为准。替换过的消息是新对象，旧的成本不会复用。
+          const measure = () => estimateRequestFootprint({
+            ...windowSpec, systemTokens: systemCost, toolTokens: stepTools ? toolCost : 0,
+            messages, frames: projectedFrames, cache: messageCache, sources: turn.commandSources,
+          });
+          const initialFootprint = experiment.window ? measure() : undefined;
+          const legacyInput = () => messages.reduce((sum, msg) => {
+            const raw = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content);
+            return sum + estimateTokens(raw ?? '');
+          }, systemCost);
           if (contextWindow > 0) {
-            const estimateMessageTokens = () => messages.reduce((sum, msg) => {
-              const raw = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content);
-              return sum + estimateTokens(raw ?? '');
-            }, estimateTokens(system) + projectedFrames.length * 1024);
-            const threshold = Math.floor((
-              windowResolution?.budgetMode === 'input'
-                ? contextWindow
-                : Math.min(contextWindow, windowResolution?.maxInputTokens ?? contextWindow)
-            ) * 0.92);
-            let usedTokens = estimateMessageTokens();
+            const measured = initialFootprint?.remaining !== undefined ? initialFootprint : undefined;
+            const estimateMessageTokens = () => measured
+              ? measure().inputTokens : legacyInput() + projectedFrames.length * 1024;
+            const threshold = Math.floor((measured?.capacity ?? (
+              windowResolution?.budgetMode === 'input' ? contextWindow :
+                Math.min(contextWindow, windowResolution?.maxInputTokens ?? contextWindow))) * 0.92);
+            let usedTokens = measured?.inputTokens ?? estimateMessageTokens();
             if (step > 0 && usedTokens > threshold) {
               for (let i = 1; i < messages.length - 4; i++) {
                 const msg = messages[i];
@@ -1432,7 +1451,7 @@ export class AgentLoop {
                 }
               }
             }
-            turn.skillBudget?.reset(Math.min(threshold, skillInputCapacity) - usedTokens);
+            turn.skillBudget?.reset((measured ? threshold : Math.min(threshold, skillInputCapacity)) - usedTokens);
           }
           executedCallIds.clear();
           const stepStartMs = performance.now();
@@ -1548,11 +1567,14 @@ export class AgentLoop {
             // start-step 要等上游响应头到达后才出现；请求起点必须落在取得模型名额、
             // 即将调用 streamText 发起 HTTP 请求的位置，否则长首字等待会被漏掉。
             beginModelRequest();
+            const footprint = experiment.enabled ? measure() : undefined;
+            const useBudget = experiment.budget && footprint && !footprint.missing;
+            const legacy = requestFootprints.hasSubscribers || (this.budgetLedger && !useBudget) ? legacyInput() : undefined;
+            if (footprint && requestFootprints.hasSubscribers) {
+              requestFootprints.publish({ ...footprint, scope: 'main', step, legacyInput: legacy });
+            }
             if (this.budgetLedger) {
-              const estInput = messages.reduce((sum, msg) => {
-                const raw = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content);
-                return sum + estimateTokens(raw ?? '');
-              }, estimateTokens(system));
+              const estInput = useBudget ? footprint.inputTokens : legacy!;
               budgetReservation = this.budgetLedger.reserveRequest(
                 { ...budgetContext, connectionIdentity: `${selection.provider.id}:${selection.id}` },
                 {
@@ -2223,6 +2245,7 @@ export class AgentLoop {
         let ok = false;
         let code: number | undefined;
         let executionInput = input;
+        let validationExecution: ValidationGrantExecution | undefined;
         let caughtError: unknown;
         try {
           const permissionMode = currentMode();
@@ -2292,7 +2315,6 @@ export class AgentLoop {
           let autoApprove = desktopManaged;
           let dynamicRetry = false;
           let gatedReason = '该操作需要用户授权';
-          let validationExecution: ValidationGrantExecution | undefined;
           if (worker) {
             if (name === 'run_shell' && worker.taskId) {
               dynamicRetry = Boolean(this.inspectDynamicProbe(worker.taskId, request.commandOrPath));
@@ -2585,6 +2607,12 @@ export class AgentLoop {
         const execution = desktopTrace
           ? { ...(baseExecution ?? { backend: 'desktop' as const }), computerUse: desktopTrace }
           : baseExecution;
+        if (name === 'run_shell' && requestFootprints.hasSubscribers) {
+          const source = validationExecution ? 'project' : baseExecution?.backend === 'fastsh' ? 'fastsh'
+            : baseExecution?.backend !== 'native' ? 'unknown'
+              : (output as { truncated?: boolean })?.truncated === false ? 'native' : 'truncated';
+          (turn.commandSources ??= new Map()).set(callId, source);
+        }
         if (!worker) {
           const uncertainWrite = (name === 'desktop_act'
             && (summary.includes('结果未知') || summary.includes('后置条件未核实')))

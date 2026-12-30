@@ -36,7 +36,8 @@ import { assessShellCommand } from '../../tools/shell-tool.ts';
 import type { PermissionGate } from '../permission-gate.ts';
 import type { PromptCacheDiagnosticsStore } from '../prompt-cache-diagnostics.ts';
 import type { ContextBlock, ContextDeliveryPlan, ContextDeliveryScope, ContextDeliveryTracker } from '../context-delivery.ts';
-import { buildTaskStateBlocks, TASK_STATE_MAX_BYTES } from '../task-state-recovery.ts';
+import { handoffMeasurements } from '../request-footprint.ts';
+import { buildTaskStateBlocks } from '../task-state-recovery.ts';
 import type { TaskBudgetContext, TaskBudgetLedger } from '../task-budget.ts';
 import { decideWorkerApproval } from '../worker-approval.ts';
 import type { AttachmentStore } from '../attachments.ts';
@@ -1161,21 +1162,16 @@ export class SessionRouter {
       Boolean(adapter.capabilities?.canInjectMcp))
       : { text: undefined, blocks: [] as ContextBlock[], unavailable: [], loaded: [], timing: { skillMatchMs: 0, memoryQueryMs: 0 } };
     const planningSystem = externalPrompt.text ?? '';
-    // 任务状态补缺（默认关闭）：开关开启且该线程已发生过原生压缩时，为交接末尾的缺项预留字节，
-    // 让交接与缺项共享同一窗口预算，避免预算耗尽后再尾拼。关闭时不预留、不生成，路径与原来一致。
-    const taskStateRecovery = external && Boolean(this.contextDelivery)
-      && this.store.agentConfig().taskStateRecoveryEnabled === true;
-    const taskStateReserve = taskStateRecovery
-      && (this.contextDelivery?.getNativeCompactionEpoch(`chat:${id}:${target}`) ?? 0) > 0
-      ? 'x'.repeat(TASK_STATE_MAX_BYTES) : '';
-    const handoffExtraContext = [selectedContext, taskStateReserve].filter(Boolean).join('\n\n');
+    // 补缺只能使用实际交接剩余的空间，不能改变路由、挤占选区或给正常续发预留容量。
+    const taskStateRecovery = external && Boolean(this.contextDelivery) && !input.newTask && !exactRun &&
+      this.store.agentConfig().taskStateRecoveryEnabled === true;
     const fullHandoffBytes = external ? handoffMaxBytes({
-      contextWindow, systemText: planningSystem, currentInput: effectiveContent, extraContext: handoffExtraContext,
+      contextWindow, systemText: planningSystem, currentInput: effectiveContent, extraContext: selectedContext,
     }) : 0;
     const deltaHandoffBytes = external && plannedMode === 'delta_handoff'
       ? handoffMaxBytes({
         contextWindow, systemText: planningSystem, currentInput: effectiveContent,
-        extraContext: handoffExtraContext,
+        extraContext: selectedContext,
         retainedContextTokens: targetStats?.lastContextTokens ?? 0,
       })
       : fullHandoffBytes;
@@ -1188,7 +1184,7 @@ export class SessionRouter {
       const resumeFits = plannedMode === 'resume' && modelChanged
         ? resumeFitsContextWindow({
           contextWindow, systemText: planningSystem, currentInput: effectiveContent,
-          extraContext: handoffExtraContext, retainedContextTokens: targetStats?.lastContextTokens,
+          extraContext: selectedContext, retainedContextTokens: targetStats?.lastContextTokens,
         })
         : undefined;
       if ((plannedMode === 'delta_handoff' && deltaHandoffBytes === 0) || resumeFits === false) {
@@ -1221,9 +1217,51 @@ export class SessionRouter {
     let stopTracking: (() => void) | undefined;
     const declaredWrites = new Set<string>();
     let actualHandoffPrefix = '';
+    const recoverHandoff = (prefix: string | undefined, fallback: boolean) => {
+      const meta = request as HarnessTurnRequest & { _deliveryPlan?: ContextDeliveryPlan };
+      const plan = meta._deliveryPlan;
+      if (!taskStateRecovery || !plan || !this.contextDelivery) return prefix;
+      const native = plan.invalidateReason === 'native_compacted';
+      const switched = (!same && Boolean(session.activeHarness)) ||
+        Boolean(pendingSwitch && !pendingSwitch.payload.receiverChanged);
+      const interrupted = actualMode === 'delta_handoff' &&
+        history.some(event => event.seq > (binding?.lastSyncedSeq ?? 0) && event.type === 'turn_error' &&
+          (event.payload.interrupted || event.payload.recoverable));
+      if (!native && !fallback && !contextFallback && !interrupted && !(switched && actualMode !== 'resume')) return prefix;
+      const resumed = !fallback && (actualMode === 'resume' || actualMode === 'delta_handoff');
+      const retainedContextTokens = resumed ? targetStats?.lastContextTokens : undefined;
+      const budget = handoffMaxBytes({
+        contextWindow, systemText: planningSystem, currentInput: effectiveContent, extraContext: selectedContext,
+        retainedContextTokens,
+      });
+      const used = Math.max(0, Buffer.byteLength(prefix ?? '') - Buffer.byteLength(selectedContext ?? ''));
+      const maxBytes = budget - used - (prefix ? 2 : 0);
+      if (maxBytes <= 0) return prefix;
+      const workflowId = logicalTaskId.startsWith('workflow:') ? logicalTaskId.slice(9) : undefined;
+      const workflow = workflowId && origins().some(item => item.runId === workflowId)
+        ? this.store.workflowRun(workflowId) : undefined;
+      const startTurnId = workflow?.turnId ?? (logicalTaskId.startsWith('turn:' + id + ':')
+        ? logicalTaskId.slice(('turn:' + id + ':').length) : undefined);
+      if (!startTurnId || (workflow && workflow.workspaceId !== session.workspaceId)) return prefix;
+      const blocks = buildTaskStateBlocks({
+        sessionId: id, events: history, startTurnId, currentTurnId: turnId, workflow,
+        compactedBeforeSeq: Math.max(session.compactedBeforeSeq ?? 0,
+          resumed && !native ? binding?.lastSyncedSeq ?? 0 : 0),
+        pending: this.gate.listPending(id), visible: [prefix ?? '', effectiveContent], maxBytes,
+      });
+      if (!blocks.length) return prefix;
+      const { toDeliver, mergedPlan } = this.contextDelivery.planAdditionalBlocks(plan, blocks);
+      if (!toDeliver.length) return prefix;
+      const result = [prefix, ...toDeliver.map(item => item.content)].filter(Boolean).join('\n\n');
+      if (!handoffMaxBytes({ contextWindow, systemText: planningSystem, currentInput: effectiveContent,
+        extraContext: result, retainedContextTokens })) return prefix;
+      meta._deliveryPlan = mergedPlan;
+      return result;
+    };
     const preparedHandoff = (value?: string) => {
-      actualHandoffPrefix = value?.trim() ? value : '';
-      return value;
+      const prefix = taskStateRecovery ? recoverHandoff(value, false) : value;
+      actualHandoffPrefix = prefix?.trim() ? prefix : '';
+      return prefix;
     };
     const beforeTurn = async () => {
       controller.signal.throwIfAborted();
@@ -1235,6 +1273,7 @@ export class SessionRouter {
         }
       }
       controller.signal.throwIfAborted();
+      const preparationStart = external && handoffMeasurements.hasSubscribers ? performance.now() : undefined;
       const status = repo && (actualMode === 'delta_handoff' || actualMode === 'full_handoff' || needsFallbackHandoff)
         ? await gitStatus(cwd).catch(() => undefined) : undefined;
       const backgroundTasks = this.store.agentTasks(id);
@@ -1247,6 +1286,12 @@ export class SessionRouter {
           ? [fallback, selectedContext].filter(Boolean).join('\n\n') || undefined
           : undefined;
         request.fallbackRequiresHandoff = fallbackRequiresHandoff;
+      }
+      if (preparationStart !== undefined) {
+        handoffMeasurements.publish({
+          mode: actualMode, preparationMs: performance.now() - preparationStart,
+          fallbackBytes: Buffer.byteLength(request.resumeFallbackPrefix ?? ''),
+        });
       }
       if (contextFallback) {
         const automatic = this.handoff.build(session, undefined, history, status, fullHandoffBytes, historyLookup, origins(),
@@ -1457,6 +1502,7 @@ export class SessionRouter {
         skillScene: planningSession.scene,
         hasSkills: externalPrompt.blocks.some(block => block.key === 'skill_catalog' || block.key === 'skill_active'),
         contextBlocks: externalPrompt.blocks,
+        recoverFallback: taskStateRecovery ? prefix => recoverHandoff(prefix, true) : undefined,
         ...(contextFallback ? {
           contextFallback: {
             reason: 'context_window',
@@ -1569,11 +1615,8 @@ export class SessionRouter {
           _nativeSessionReuse?: ContextDeliveryDiagnosticSummary['nativeSessionReuse'];
           _nativeCompactionCount?: number;
           _deliveryReinjectReason?: string;
-          /** 原生压缩后补到交接末尾的任务缺项；只记录实际发出的文本。 */
-          _taskStateRecoveryText?: string;
         };
         let pendingDeliveryPlan: ContextDeliveryPlan | undefined;
-        let taskStateRecoveryText: string | undefined;
         let deliveryScope: ContextDeliveryScope | undefined;
         const deliveryRouteId = this.deliveryRouteIdentity(target, providerId, modelId);
         const reusingNativeSession = (actualMode === 'resume' || actualMode === 'delta_handoff') && Boolean(request.externalSessionId);
@@ -1604,20 +1647,6 @@ export class SessionRouter {
           };
           const plan = this.contextDelivery.planDelivery(deliveryScope, externalPrompt.blocks);
           pendingDeliveryPlan = plan;
-          // 原生压缩后按来源白名单把任务缺项补到交接末尾：只在开关开启且确为原生压缩失效时生成，
-          // 首次建连、权限或目录变化导致的重建不补投。哈希并入本次计划，只确认实际发出的部分。
-          if (taskStateRecovery && plan.invalidateReason === 'native_compacted') {
-            const taskBlocks = buildTaskStateBlocks({
-              events: this.store.conversationEvents(id),
-              compactedBeforeSeq: session.compactedBeforeSeq ?? 0,
-              currentTurnId: turnId,
-            });
-            if (taskBlocks.length) {
-              const { toDeliver, mergedPlan } = this.contextDelivery.planAdditionalBlocks(plan, taskBlocks);
-              pendingDeliveryPlan = mergedPlan;
-              taskStateRecoveryText = toDeliver.map(item => item.content).join('\n\n') || undefined;
-            }
-          }
           if (reusingNativeSession && !plan.rebuilt) {
             request.systemAppend = plan.toDeliver.map(item => item.content).join('\n\n') || undefined;
           } else {
@@ -1634,7 +1663,6 @@ export class SessionRouter {
         metaRequest._resumeFallbackTriggered = false;
         metaRequest._nativeSessionReuse = nativeSessionReuse;
         metaRequest._nativeCompactionCount = nativeCompactionEpoch;
-        metaRequest._taskStateRecoveryText = taskStateRecoveryText;
         const creaoneModelRequests = this.store.countUtilityUsageBySession(id).total;
         const deliverySummary = buildContextDeliverySummary({
           plan: pendingDeliveryPlan,
@@ -2051,6 +2079,7 @@ export class SessionRouter {
       skillScene: string;
       hasSkills: boolean;
       contextBlocks?: ContextBlock[];
+      recoverFallback?: (prefix?: string) => string | undefined;
     }) {
     const sessionId = session.id;
     const importedHarness = adapter.id === 'claude-code' ? 'claude-code' as const
@@ -2298,11 +2327,8 @@ export class SessionRouter {
           _resumeFallbackTriggered?: boolean;
           _nativeSessionReuse?: ContextDeliveryDiagnosticSummary['nativeSessionReuse'];
           _deliveryReinjectReason?: string;
-          _taskStateRecoveryText?: string;
         };
         metaRequest._resumeFallbackTriggered = true;
-        // 回退新线程走完整交接，其中已含目标与证据；不尾拼按旧线程计划的缺项。
-        metaRequest._taskStateRecoveryText = undefined;
         metaRequest._nativeSessionReuse = 'fallback_new';
         metaRequest._deliveryReinjectReason = 'resume_fallback';
         deferredCommitPlan = undefined;
@@ -2326,6 +2352,10 @@ export class SessionRouter {
             metaRequest._deliveryBlocks,
           );
         }
+        // 旧线程的补缺已失效。仅在实际回退时，按新计划与完整交接重新核对。
+        if (options.recoverFallback && request.resumeFallbackPrefix) {
+          request.resumeFallbackPrefix = options.recoverFallback(request.resumeFallbackPrefix);
+        }
         const fallbackPrompt = turnPrompt({ ...request, handoffPrefix: request.resumeFallbackPrefix ?? request.handoffPrefix });
         updateSkillCapacity(estimateTokens(fallbackPrompt));
         meter.begin(fallbackPrompt, 0);
@@ -2347,6 +2377,11 @@ export class SessionRouter {
       },
       delivered: () => {
         if (dropLateIfStale() || delivered) return;
+        if (handoffMeasurements.hasSubscribers) {
+          const fallback = Boolean((request as HarnessTurnRequest & { _resumeFallbackTriggered?: boolean })._resumeFallbackTriggered);
+          handoffMeasurements.publish({ mode: options.contextMode, fallback,
+            deliveredBytes: Buffer.byteLength((fallback ? request.resumeFallbackPrefix : undefined) ?? request.handoffPrefix ?? '') });
+        }
         delivered = true;
         confirmedStartedAtIso ??= new Date().toISOString();
         updateSteering(active.steer);
@@ -2447,11 +2482,6 @@ export class SessionRouter {
         meter.contextAssembly(performance.now() - contextAssemblyStartedAt);
       }
       signal.throwIfAborted();
-      // 任务缺项只在原生压缩后追加到交接末尾一次，当前正文仍保持最后。
-      const taskStateMeta = request as HarnessTurnRequest & { _taskStateRecoveryText?: string };
-      if (taskStateMeta._taskStateRecoveryText) {
-        request.handoffPrefix = [request.handoffPrefix, taskStateMeta._taskStateRecoveryText].filter(Boolean).join('\n\n');
-      }
       const mcp = this.orchestratorMcp;
       const browserRoute = this.browserRoutes.resolveAndUpdate(sessionId, {
         userText: request.input.content,

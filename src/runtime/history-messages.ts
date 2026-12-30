@@ -1,5 +1,6 @@
 import type { AttachmentMeta, HistoryEvent } from '../shared/contract.ts';
 import { redactSensitiveText } from '../shared/redaction.ts';
+import { estimateRequestFootprint } from './request-footprint.ts';
 import { estimateTokens } from '../../common/token-estimate.ts';
 
 export const summaryPrefix = '[历史对话压缩摘要]：\n';
@@ -14,7 +15,11 @@ export const COMPACTION_SYSTEM_PROMPT =
  * 分别计量后求和，保留 64 的最低预留。仍是估算而非精确计数，只用于预算预留与预检。
  */
 export function estimateCompactionInputTokens(promptPayload: string): number {
-  return Math.max(64, estimateTokens(COMPACTION_SYSTEM_PROMPT) + estimateTokens(promptPayload));
+  const footprint = estimateRequestFootprint({
+    systemTokens: estimateTokens(COMPACTION_SYSTEM_PROMPT), toolTokens: 0,
+    messages: [{ role: 'user', content: promptPayload }],
+  });
+  return Math.max(64, footprint.inputTokens);
 }
 
 export type UncompressedMessage = { role: 'user' | 'assistant'; content: string; turnId: string; seq: number };
@@ -39,14 +44,13 @@ export function uncompressedMessages(events: HistoryEvent[], compactedBeforeSeq:
   });
 }
 
-/** 补缺文本的字节上限、条目上限与逐字核对片段长度：只补摘要确实没带到的最近几条用户要求。 */
+/** 补缺文本的字节上限与条目上限：只补摘要确实没带到的最近几条用户要求。 */
 export const SUMMARY_SUPPLEMENT_MAX_BYTES = 1_200;
 const SUMMARY_SUPPLEMENT_LIMIT = 3;
-const SUMMARY_PROBE_CHARS = 12;
 export const SUMMARY_SUPPLEMENT_HEADER = '摘要未逐字带到的最近用户要求（原话摘录，以原要求为准）：';
 
 /**
- * 摘要未逐字带到的最近用户要求，按原序号补回。只做确定性的逐字核对（取每条要求的开头片段在摘要中查找），
+ * 摘要未逐字带到的最近用户要求，按原序号补回。只做确定性的逐字核对（按完整的规范化要求核对，避免同前缀的最新纠正被跳过），
  * 不做推断：摘要已逐字包含的要求不重复；未提停止条件、等待对象等内容不补，也绝不据此拒用摘要。
  * 前后台摘要共用，结果随摘要与游标同事务提交。
  */
@@ -55,16 +59,20 @@ export function buildSummarySupplement(
   history: readonly UncompressedMessage[],
   { maxBytes = SUMMARY_SUPPLEMENT_MAX_BYTES, limit = SUMMARY_SUPPLEMENT_LIMIT }: { maxBytes?: number; limit?: number } = {},
 ): string {
-  const normalizedSummary = summaryText.replace(/\s+/gu, ' ');
+  const normalize = (text: string) => text.trim().replace(/\s+/gu, ' ');
+  const normalizedSummary = normalize(summaryText);
   const items: string[] = [];
-  for (const message of [...history].reverse()) {
+  const seen = new Set<string>();
+  for (let index = history.length - 1; index >= 0 && seen.size < limit; index--) {
+    const message = history[index];
     if (message.role !== 'user') continue;
-    const content = message.content.trim();
-    if (!content) continue;
-    // 摘要已逐字带到的要求不再补入。
-    if (normalizedSummary.includes(content.replace(/\s+/gu, ' ').slice(0, SUMMARY_PROBE_CHARS))) continue;
-    items.unshift(`用户要求（序号 ${message.seq}）：${content.length > 200 ? content.slice(0, 200) + '…' : content}`);
-    if (items.length >= limit) break;
+    const content = normalize(redactSensitiveText(message.content));
+    if (!content || seen.has(content)) continue;
+    seen.add(content);
+    if (normalizedSummary.includes(content)) continue;
+    // 长指令尾部常有最新限制，保留首尾，并在摘录前脱敏。
+    const excerpt = content.length > 200 ? content.slice(0, 100) + '…' + content.slice(-100) : content;
+    items.unshift(`用户要求（序号 ${message.seq}）：${excerpt}`);
   }
   // 从最早的一条开始丢弃，直到总字节不超过上限；一条都装不下则不补。
   const render = (kept: readonly string[]) => kept.length ? `${SUMMARY_SUPPLEMENT_HEADER}\n${kept.map(item => `- ${item}`).join('\n')}` : '';
