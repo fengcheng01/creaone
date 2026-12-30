@@ -352,7 +352,7 @@ export const Select = Object.assign(function SelectComponent<T extends SelectVal
       <div
         ref={menuRef}
         className={"crea-select-menu is-" + position.placement}
-        data-state={menuPresence.state}
+        {...menuPresence.props}
         style={menuStyle}
         onKeyDown={onKeyDown}
       >

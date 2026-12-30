@@ -339,7 +339,7 @@ export const SessionStatsReadout = memo(function SessionStatsReadout({
           ref={popoverRef}
           id={popoverId}
           className="telemetry-detail-popover telemetry-rate-detail-panel"
-          data-state={detailPresence.state}
+          {...detailPresence.props}
           role="dialog"
           aria-label="用量与费用明细"
           data-testid="telemetry-detail-popover"

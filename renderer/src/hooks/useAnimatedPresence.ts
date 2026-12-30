@@ -2,9 +2,11 @@
  * 轻量退场过渡 Hook（零依赖，仅用于下拉菜单与普通弹层的短时收尾动画）。
  *
  * 原则：
- * - 打开时立即清除退场定时器，保证快速反向开关零滞后、不闪烁；
- * - 关闭时若处于减少动态效果模式或无 DOM 环境，立即卸载；
- * - 否则维持 closing 状态 exitMs（默认 115ms），配合 CSS `pointer-events: none` 确保不拦截后续点击；
+ * - 在 open 由 true→false 的首次渲染中同步切换为 closing，保留原 DOM 节点身份（不先卸载再重挂载）；
+ * - 退场期间附加 `data-state="closing"`、`aria-hidden="true"` 与原生 `inert`，同时配合 CSS `pointer-events: none`，
+ *   彻底禁用鼠标与键盘（Tab / Enter / Space）交互并移出焦点；
+ * - 打开时立即取消退场定时器并切回 open，保证快速反向开关零滞后、不闪烁；
+ * - 减少动态效果模式或无 DOM 环境时，关闭首帧直接卸载；
  * - 严禁用于审批提示条、流式正文、代码块、长列表或实时统计数值。
  */
 
@@ -22,12 +24,31 @@ export function isReducedMotionPreferred(): boolean {
 export interface AnimatedPresenceState {
   mounted: boolean;
   state: "open" | "closing";
+  /** 透传到退场容器的标准属性：退场期间禁用鼠标与键盘交互并标记对辅助技术隐藏。 */
+  props: {
+    "data-state": "open" | "closing";
+    "aria-hidden"?: true;
+    inert?: boolean;
+  };
 }
 
 export function useAnimatedPresence(open: boolean, exitMs = 115): AnimatedPresenceState {
-  const [closing, setClosing] = useState(false);
+  const [prevOpen, setPrevOpen] = useState(open);
+  const [phase, setPhase] = useState<"closed" | "open" | "closing">(open ? "open" : "closed");
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const wasOpenRef = useRef(open);
+
+  // 使用 render 期同步状态迁移，避免关闭时先渲染未挂载再在 effect 中补挂载播放退场动画。
+  let effectivePhase = phase;
+  if (open !== prevOpen) {
+    setPrevOpen(open);
+    if (open) {
+      effectivePhase = "open";
+      setPhase("open");
+    } else {
+      effectivePhase = exitMs <= 0 || isReducedMotionPreferred() ? "closed" : "closing";
+      setPhase(effectivePhase);
+    }
+  }
 
   useEffect(() => {
     const clearTimer = () => {
@@ -36,42 +57,23 @@ export function useAnimatedPresence(open: boolean, exitMs = 115): AnimatedPresen
         timerRef.current = null;
       }
     };
-
-    if (open) {
-      clearTimer();
-      wasOpenRef.current = true;
-      setClosing(false);
-      return;
-    }
-
-    // 仅在由打开切向关闭且未开启减少动态效果时进入短退场状态。
-    if (wasOpenRef.current) {
-      wasOpenRef.current = false;
-      if (exitMs <= 0 || isReducedMotionPreferred()) {
-        clearTimer();
-        setClosing(false);
-        return;
-      }
-      setClosing(true);
+    if (effectivePhase === "closing") {
       clearTimer();
       timerRef.current = setTimeout(() => {
         timerRef.current = null;
-        setClosing(false);
+        setPhase("closed");
       }, exitMs);
+    } else {
+      // 打开或已关闭时立刻取消遗留退场定时器，确保快速重开不会被旧定时器误卸载。
+      clearTimer();
     }
-
     return clearTimer;
-  }, [open, exitMs]);
+  }, [effectivePhase, exitMs]);
 
-  useEffect(() => {
-    return () => {
-      if (timerRef.current !== null) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
-    };
-  }, []);
-
-  if (open) return { mounted: true, state: "open" };
-  return { mounted: closing, state: "closing" };
+  const state: "open" | "closing" = effectivePhase === "closing" ? "closing" : "open";
+  const mounted = effectivePhase !== "closed";
+  const props: AnimatedPresenceState["props"] = state === "closing"
+    ? { "data-state": "closing", "aria-hidden": true, inert: true }
+    : { "data-state": "open" };
+  return { mounted, state, props };
 }

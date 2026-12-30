@@ -609,7 +609,7 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
       data-narrow-step={narrowStep}
       data-centered={isCentered ? "true" : "false"}
       data-placement={placement}
-      data-state={presence.state}
+      {...presence.props}
       style={popoverStyle}
       role="dialog"
       aria-label="选择 Agent 引擎与模型"

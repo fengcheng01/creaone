@@ -3987,7 +3987,7 @@ export const ChatStage: React.FC = () => {
                     ref={plusPopoverRef}
                     className="composer-plus-popover"
                     data-placement={plusPopoverPos.placement}
-                    data-state={plusPopoverPresence.state}
+                    {...plusPopoverPresence.props}
                     role="menu"
                     style={{
                       left: `${plusPopoverPos.left}px`,
@@ -4273,7 +4273,7 @@ export const ChatStage: React.FC = () => {
                 {permPopoverPresence.mounted && (
                   <div
                     className="composer-perm-popover policy-hub"
-                    data-state={permPopoverPresence.state}
+                    {...permPopoverPresence.props}
                     onClick={(e) => e.stopPropagation()}
                     onKeyDown={(e) => {
                       if (e.key === "Escape") {
@@ -4541,7 +4541,7 @@ export const ChatStage: React.FC = () => {
                   {moreMenuPresence.mounted && (
                     <div
                       className="composer-more-menu"
-                      data-state={moreMenuPresence.state}
+                      {...moreMenuPresence.props}
                       role="menu"
                       onClick={(e) => e.stopPropagation()}
                       onKeyDown={(e) => {
@@ -4825,7 +4825,7 @@ export const ChatStage: React.FC = () => {
         <div
           ref={desktopPopoverRef}
           className="desktop-status-popover"
-          data-state={desktopPopoverPresence.state}
+          {...desktopPopoverPresence.props}
           role="dialog"
           aria-label="电脑操作状态与授权详情"
           style={{

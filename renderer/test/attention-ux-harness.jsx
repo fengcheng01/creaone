@@ -1,5 +1,6 @@
-import React from "react";
+import React, { useEffect } from "react";
 import { createRoot } from "react-dom/client";
+import { useAnimatedPresence } from "../src/hooks/useAnimatedPresence";
 import { WorkbenchProvider, useWorkbench } from "../src/stores/workbench";
 import { TaskCenter, TaskCenterMainView } from "../src/components/TaskCenter";
 import { TitleBar } from "../src/components/TitleBar";
@@ -249,6 +250,102 @@ window.runAttentionUxScenarios = async () => {
     return stage && getComputedStyle(stage).display !== "contents";
   }, "对话页过渡动画挂在拥有真实渲染盒的 .main-stage 上");
   await waitFor(() => find(".titlebar-view-indicator")?.dataset.visible === "true", "对话视图下顶栏滑动高亮可见");
+
+  // 动效复审 P2 回归：useAnimatedPresence 首帧同步进入 closing、保留原 DOM 节点身份、单次卸载、快速重开取消退场、禁用交互与焦点移出。
+  {
+    const prevReduced = document.documentElement.dataset.reducedMotion;
+    delete document.documentElement.dataset.reducedMotion;
+    let mounts = 0;
+    let unmounts = 0;
+    let itemClicks = 0;
+    const ChildMenu = ({ presence }) => {
+      useEffect(() => {
+        mounts += 1;
+        return () => { unmounts += 1; };
+      }, []);
+      return (
+        <div data-testid="presence-probe-menu" {...presence.props}>
+          <button
+            type="button"
+            data-testid="presence-probe-btn"
+            onClick={() => { if (presence.state === "open") itemClicks += 1; }}
+          >
+            菜单项
+          </button>
+        </div>
+      );
+    };
+    const ProbeHost = ({ open }) => {
+      const presence = useAnimatedPresence(open, 115);
+      return presence.mounted ? <ChildMenu presence={presence} /> : null;
+    };
+    const hostEl = document.createElement("div");
+    document.body.appendChild(hostEl);
+    const probeRoot = createRoot(hostEl);
+
+    probeRoot.render(<ProbeHost open={true} />);
+    await waitFor(() => Boolean(hostEl.querySelector("[data-testid='presence-probe-menu']")), "退场探针打开挂载");
+    const el1 = hostEl.querySelector("[data-testid='presence-probe-menu']");
+    const btn1 = hostEl.querySelector("[data-testid='presence-probe-btn']");
+    check(mounts === 1 && unmounts === 0, "退场探针初始仅挂载一次");
+    btn1.focus();
+    check(document.activeElement === btn1, "退场探针打开时内部按钮可聚焦");
+
+    // 关闭首帧：原 DOM 节点身份不变、未先卸载再重挂载、立即进入 closing + inert + aria-hidden、焦点移出且不可再聚焦。
+    probeRoot.render(<ProbeHost open={false} />);
+    await sleep(16);
+    const elClosing = hostEl.querySelector("[data-testid='presence-probe-menu']");
+    check(elClosing === el1, "关闭期间必须保留原 DOM 节点身份，绝不先卸载再重挂载");
+    check(mounts === 1 && unmounts === 0, "关闭首帧不得卸载或重挂载内部组件");
+    check(elClosing.dataset.state === "closing", "关闭首帧即进入 closing 状态");
+    check(elClosing.inert === true && elClosing.getAttribute("aria-hidden") === "true", "退场期间必须附加 inert 与 aria-hidden");
+    check(document.activeElement !== btn1, "退场期间焦点必须移出 inert 菜单");
+    btn1.focus();
+    check(document.activeElement !== btn1, "退场期间 inert 菜单内按钮不得被重新聚焦");
+    check(itemClicks === 0, "退场期间未发生误触");
+
+    // 快速重新打开：取消退场定时器，节点身份与挂载计数不变，超过 115ms 后仍保持挂载。
+    probeRoot.render(<ProbeHost open={true} />);
+    await sleep(40);
+    const elReopened = hostEl.querySelector("[data-testid='presence-probe-menu']");
+    check(elReopened === el1 && elReopened.dataset.state === "open" && elReopened.inert === false, "快速重开恢复 open 且移除 inert");
+    await sleep(150);
+    check(hostEl.querySelector("[data-testid='presence-probe-menu']") === el1, "原退场定时器必须已取消，节点未被误卸载");
+    check(mounts === 1 && unmounts === 0, "快速重开全程无额外挂载或卸载");
+
+    // 正常关闭：115ms 后仅卸载一次。
+    probeRoot.render(<ProbeHost open={false} />);
+    await waitFor(() => !hostEl.querySelector("[data-testid='presence-probe-menu']"), "退场完成后卸载", 500);
+    check(unmounts === 1, "正常关闭完成后仅卸载一次");
+
+    // 减少动态效果模式：关闭后立即卸载不留 closing 态。
+    document.documentElement.dataset.reducedMotion = "on";
+    probeRoot.render(<ProbeHost open={true} />);
+    await waitFor(() => Boolean(hostEl.querySelector("[data-testid='presence-probe-menu']")), "减弱动效下正常打开");
+    probeRoot.render(<ProbeHost open={false} />);
+    await sleep(16);
+    check(!hostEl.querySelector("[data-testid='presence-probe-menu']"), "减弱动效模式下关闭必须立即卸载");
+
+    probeRoot.unmount();
+    hostEl.remove();
+
+    // 先恢复减弱动效设置，再验证真实工作台「+」按钮菜单的退场节点身份与 inert。
+    if (prevReduced === undefined) delete document.documentElement.dataset.reducedMotion;
+    else document.documentElement.dataset.reducedMotion = prevReduced;
+
+    const plusBtn = find(".composer-plus-btn");
+    if (plusBtn) {
+      plusBtn.click();
+      await waitFor(() => Boolean(find(".composer-plus-popover")), "打开真实工作台 + 菜单");
+      const plusEl = find(".composer-plus-popover");
+      plusBtn.click();
+      await sleep(16);
+      const plusClosing = find(".composer-plus-popover");
+      check(plusClosing === plusEl, "真实工作台 + 菜单关闭首帧保留同一 DOM 节点");
+      check(plusClosing.dataset.state === "closing" && plusClosing.inert === true, "真实工作台 + 菜单退场期禁用交互");
+      await waitFor(() => !find(".composer-plus-popover"), "真实工作台 + 菜单退场后卸载", 500);
+    }
+  }
 
   // 合并回归：终态异常的忽略/恢复与新侧栏分类摘要必须使用一致口径。
   await waitFor(() => find(".task-open")?.textContent.includes("1 失败"), "任务中心摘要显示终态失败");

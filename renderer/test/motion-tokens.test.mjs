@@ -86,15 +86,15 @@ test("顶栏滑动指示器、页面微过渡、锚点方向感知与任务状�
   assert.match(modelPop, /data-placement=\{placement\}/u);
   assert.match(modelPop, /visualViewport\?\.addEventListener\("resize"/u);
   assert.match(modelPop, /useAnimatedPresence\(open/u);
-  assert.match(modelPop, /data-state=\{presence\.state\}/u);
+  assert.match(modelPop, /\{\.\.\.presence\.props\}/u);
 
   const selectTsx = readSrc("components/ui/Select.tsx");
   assert.match(selectTsx, /useAnimatedPresence\(open/u);
-  assert.match(selectTsx, /data-state=\{menuPresence\.state\}/u);
+  assert.match(selectTsx, /\{\.\.\.menuPresence\.props\}/u);
 
   const cardsTsx = readSrc("components/chat/ChatMessageCards.tsx");
   assert.match(cardsTsx, /useAnimatedPresence\(detailOpen/u);
-  assert.match(cardsTsx, /data-state=\{detailPresence\.state\}/u);
+  assert.match(cardsTsx, /\{\.\.\.detailPresence\.props\}/u);
 
   const motionCss = readStyle("motion.css");
   assert.match(motionCss, /animation:\s*crea-view-enter 190ms var\(--ease-standard\) backwards;/u);
@@ -108,6 +108,8 @@ test("顶栏滑动指示器、页面微过渡、锚点方向感知与任务状�
   const presenceHook = readSrc("hooks/useAnimatedPresence.ts");
   assert.match(presenceHook, /isReducedMotionPreferred/u);
   assert.match(presenceHook, /prefers-reduced-motion: reduce/u);
+  assert.match(presenceHook, /setPrevOpen/u);
+  assert.match(presenceHook, /inert:\s*true/u);
   assert.match(presenceHook, /clearTimeout/u);
 
   const turnActivity = readSrc("components/chat/TurnActivity.tsx");
