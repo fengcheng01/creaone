@@ -2,8 +2,9 @@
  * OMP 状态分类、缓存防污染、启动报错精准透传、安装渠道识别与原渠道更新专项测试。
  */
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -14,7 +15,7 @@ import { OMP_PACKAGE_NAME, inspectHarnessInstallation } from '../src/runtime/har
 import { OMP_ACP_ARGS, ompMessages } from '../src/runtime/harnesses/omp-acp.ts';
 import { HarnessRegistry } from '../src/runtime/harnesses/registry.ts';
 import {
-  checkHarnessUpdates, ompExpectedBinaryName, ompStencilTarget, ompVersionSources,
+  checkHarnessUpdates, downloadAndReplaceOmpBinary, ompExpectedBinaryName, ompStencilTarget, ompVersionSources,
   upgradeHarness, verifyOmpBuildManifest,
 } from '../src/runtime/harnesses/updates.ts';
 
@@ -343,6 +344,322 @@ test('upgradeHarness 原渠道更新 OMP standalone：失败时保留并恢复�
     assert.equal(readFileSync(configFile, 'utf8'), '{"keep":"yes"}');
   } finally {
     globalThis.fetch = originalFetch;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/** 构造用于本地模拟 Stencil 服务的发布响应（精确还原顶层 download 字段与 RSA-SHA256 签名清单）。 */
+async function startMockStencilServer(options) {
+  const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const target = options.target;
+  const binaryName = options.binaryName;
+  const version = options.version;
+  const manifestSha = options.manifestSha ?? createHash('sha256').update(options.payload).digest('hex');
+  const manifestText = [
+    'product omp',
+    `version ${version}`,
+    'channel stable',
+    `file ${manifestSha} ${options.payload.length} ${target} ${binaryName}`,
+  ].join('\n') + '\n';
+  const sig = cryptoSign('RSA-SHA256', Buffer.from(`stencil.build-manifest.v1\n${manifestText}`, 'utf8'), privateKey);
+  const requests = [];
+  let server;
+  server = createServer((req, res) => {
+    const reqUrl = req.url ?? '';
+    requests.push(reqUrl);
+    const port = server.address().port;
+    if (reqUrl.startsWith(`/api/products/omp/latest/${target}`)) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      // 真实官方响应结构：download 在顶层，file.download 不存在。
+      res.end(JSON.stringify({
+        build: { id: '20261229-mock', product: 'omp', version, channel: 'stable' },
+        file: {
+          name: binaryName,
+          platform: target.split('-')[0],
+          arch: target.split('-')[1],
+          kind: 'archive',
+          size: options.payload.length,
+          sha256: manifestSha,
+          url: `/d/omp/${binaryName}`,
+        },
+        download: `http://127.0.0.1:${port}/d/omp/${binaryName}`,
+      }));
+      return;
+    }
+    if (reqUrl === `/web/omp/${version}/omp-build-manifest.txt`) {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end(manifestText);
+      return;
+    }
+    if (reqUrl === `/web/omp/${version}/omp-build-manifest.txt.sig`) {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+      res.end(sig);
+      return;
+    }
+    if (reqUrl === `/d/omp/${binaryName}`) {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+      res.end(options.payload);
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  return {
+    baseUrl,
+    publicKeyPem,
+    requests,
+    close: () => new Promise(resolve => server.close(resolve)),
+  };
+}
+
+function minimalPeX64Binary() {
+  const buf = Buffer.alloc(128, 0);
+  buf[0] = 0x4d; // M
+  buf[1] = 0x5a; // Z
+  buf.writeUInt32LE(64, 0x3c); // PE header offset
+  buf.write('PE\0\0', 64, 'ascii');
+  buf.writeUInt16LE(0x8664, 68); // IMAGE_FILE_MACHINE_AMD64
+  return buf;
+}
+
+test('downloadAndReplaceOmpBinary 按真实顶层 download 字段完成 Windows PE 元数据校验、验签、SHA256 与原地替换', async () => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-omp-win-dl-')));
+  const targetPath = join(dir, 'omp.exe');
+  writeFileSync(targetPath, Buffer.from('old-omp-18.20.3'));
+  const pePayload = minimalPeX64Binary();
+  const mock = await startMockStencilServer({
+    target: 'windows-x86_64',
+    binaryName: 'omp-windows-x64.exe',
+    version: '19.9.0',
+    payload: pePayload,
+  });
+  try {
+    const res = await downloadAndReplaceOmpBinary(targetPath, AbortSignal.timeout(10_000), {
+      platform: 'win32',
+      arch: 'x64',
+      buildBaseUrl: mock.baseUrl,
+      publicKeyPem: mock.publicKeyPem,
+    });
+    assert.deepEqual(res, { version: '19.9.0', replaced: true });
+    assert.deepEqual(readFileSync(targetPath), pePayload);
+    assert.ok(mock.requests.includes('/d/omp/omp-windows-x64.exe'));
+  } finally {
+    await mock.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('upgradeHarness OMP 备用更新完整模拟：成功替换、SHA256 不匹配回滚、握手失败回滚及回滚复核失败保留备份', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('POSIX 可执行脚本模拟端到端 --version 复核；Windows PE 替换链路已由独立用例覆盖');
+    return;
+  }
+  const target = ompStencilTarget(process.platform, process.arch);
+  const binaryName = ompExpectedBinaryName(process.platform, process.arch);
+  const newPayload = Buffer.from('#!/bin/sh\nif [ "$1" = "--version" ]; then echo omp/19.9.0; exit 0; fi\nexit 0\n');
+  const oldHealthyScript = '#!/bin/sh\nif [ "$1" = "--version" ]; then echo omp/18.20.3; exit 0; fi\nexit 1\n';
+  const makeHarness = (executablePath, version, available) => ({
+    id: 'omp', name: 'Oh My Pi (ACP)', presetId: 'omp', command: 'omp',
+    executablePath, configuredPath: '', defaultModel: '', version,
+    available, authenticated: available,
+    reason: available ? null : 'ACP 握手失败',
+    models: [],
+    capabilities: { supportsResume: true, supportsStreaming: true, supportsTools: true, supportsImages: false, supportsWriteWorker: false },
+    checkedAt: new Date().toISOString(),
+  });
+  const backupDirsIn = (dir) => readdirSync(dir).filter(name => name.startsWith('.creaone-omp-backup-'));
+
+  const originalFetch = globalThis.fetch;
+  try {
+    // 1. 正常链路：omp update 返回 exit 1 -> 自动走备用下载（顶层 download）-> 验签替换 -> reprobe 握手通过 -> 清理备份
+    {
+      const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-omp-fb-ok-')));
+      const ompExe = join(dir, 'omp');
+      writeFileSync(ompExe, oldHealthyScript, { mode: 0o755 });
+      const fakeOmpHome = join(dir, 'dot-omp');
+      mkdirSync(fakeOmpHome, { recursive: true });
+      writeFileSync(join(fakeOmpHome, 'settings.json'), '{"keep":"ok"}');
+      const mock = await startMockStencilServer({ target, binaryName, version: '19.9.0', payload: newPayload });
+      globalThis.fetch = (url, init) => {
+        if (String(url).includes('build.stencil.so/api/products/omp/latest')) {
+          return Promise.resolve(new Response(JSON.stringify({ build: { version: '19.9.0', channel: 'stable' } }), { status: 200 }));
+        }
+        return originalFetch(url, init);
+      };
+      try {
+        const upgraded = await upgradeHarness(
+          makeHarness(ompExe, '18.20.3', true),
+          AbortSignal.timeout(15_000),
+          async () => makeHarness(ompExe, '19.9.0', true),
+          { ompFallbackOptions: { buildBaseUrl: mock.baseUrl, publicKeyPem: mock.publicKeyPem } },
+        );
+        assert.equal(upgraded.result.installed, true);
+        assert.equal(upgraded.harness.version, '19.9.0');
+        assert.equal(readFileSync(ompExe, 'utf8'), newPayload.toString('utf8'));
+        assert.equal(readFileSync(join(fakeOmpHome, 'settings.json'), 'utf8'), '{"keep":"ok"}');
+        assert.deepEqual(backupDirsIn(dir), [], '升级成功后应清理临时备份目录');
+      } finally {
+        await mock.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
+    // 2. 异常链路 A：SHA256 不匹配 -> 拒绝替换并复核恢复的旧版 18.20.3 可执行 -> 清理备份
+    {
+      const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-omp-fb-sha-')));
+      const ompExe = join(dir, 'omp');
+      writeFileSync(ompExe, oldHealthyScript, { mode: 0o755 });
+      const mock = await startMockStencilServer({
+        target, binaryName, version: '19.9.0', payload: newPayload,
+        manifestSha: '0'.repeat(64),
+      });
+      globalThis.fetch = (url, init) => {
+        if (String(url).includes('build.stencil.so/api/products/omp/latest')) {
+          return Promise.resolve(new Response(JSON.stringify({ build: { version: '19.9.0', channel: 'stable' } }), { status: 200 }));
+        }
+        return originalFetch(url, init);
+      };
+      try {
+        await assert.rejects(
+          () => upgradeHarness(
+            makeHarness(ompExe, '18.20.3', true),
+            AbortSignal.timeout(15_000),
+            async () => makeHarness(ompExe, '19.9.0', true),
+            { ompFallbackOptions: { buildBaseUrl: mock.baseUrl, publicKeyPem: mock.publicKeyPem } },
+          ),
+          error => {
+            assert.match(error.message, /SHA256 校验失败/u);
+            assert.match(error.message, /已安全恢复原可用版本/u);
+            return true;
+          },
+        );
+        assert.equal(readFileSync(ompExe, 'utf8'), oldHealthyScript);
+        assert.deepEqual(backupDirsIn(dir), [], '旧版复核通过后应清理备份目录');
+      } finally {
+        await mock.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
+    // 3. 异常链路 B：替换后 reprobe() ACP 握手失败 -> 自动回滚旧版并复核通过 -> 清理备份
+    {
+      const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-omp-fb-reprobe-')));
+      const ompExe = join(dir, 'omp');
+      writeFileSync(ompExe, oldHealthyScript, { mode: 0o755 });
+      const mock = await startMockStencilServer({ target, binaryName, version: '19.9.0', payload: newPayload });
+      globalThis.fetch = (url, init) => {
+        if (String(url).includes('build.stencil.so/api/products/omp/latest')) {
+          return Promise.resolve(new Response(JSON.stringify({ build: { version: '19.9.0', channel: 'stable' } }), { status: 200 }));
+        }
+        return originalFetch(url, init);
+      };
+      try {
+        await assert.rejects(
+          () => upgradeHarness(
+            makeHarness(ompExe, '18.20.3', true),
+            AbortSignal.timeout(15_000),
+            async () => makeHarness(ompExe, '19.9.0', false),
+            { ompFallbackOptions: { buildBaseUrl: mock.baseUrl, publicKeyPem: mock.publicKeyPem } },
+          ),
+          error => {
+            assert.match(error.message, /升级后启动检查失败/u);
+            assert.match(error.message, /已安全恢复原可用版本/u);
+            return true;
+          },
+        );
+        assert.equal(readFileSync(ompExe, 'utf8'), oldHealthyScript);
+        assert.deepEqual(backupDirsIn(dir), [], '回滚旧版复核通过后应清理备份目录');
+      } finally {
+        await mock.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
+    // 4. 回滚复核失败：旧版备份执行 --version 退出码非 0 -> 不得清理备份、不得伪报已安全恢复原可用版本
+    {
+      const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-omp-rb-fail-')));
+      const ompExe = join(dir, 'omp');
+      const flakyOldScript = '#!/bin/sh\nexit 1\n';
+      writeFileSync(ompExe, flakyOldScript, { mode: 0o755 });
+      const mock = await startMockStencilServer({ target, binaryName, version: '19.9.0', payload: newPayload });
+      globalThis.fetch = (url, init) => {
+        if (String(url).includes('build.stencil.so/api/products/omp/latest')) {
+          return Promise.resolve(new Response(JSON.stringify({ build: { version: '19.9.0', channel: 'stable' } }), { status: 200 }));
+        }
+        return originalFetch(url, init);
+      };
+      try {
+        await assert.rejects(
+          () => upgradeHarness(
+            makeHarness(ompExe, '18.20.3', true),
+            AbortSignal.timeout(15_000),
+            async () => makeHarness(ompExe, '19.9.0', false),
+            { ompFallbackOptions: { buildBaseUrl: mock.baseUrl, publicKeyPem: mock.publicKeyPem } },
+          ),
+          error => {
+            assert.doesNotMatch(error.message, /已安全恢复原可用版本/u);
+            assert.match(error.message, /未能自动验证原版本恢复，备份已保留在：/u);
+            return true;
+          },
+        );
+        const backups = backupDirsIn(dir);
+        assert.equal(backups.length, 1, '回滚复核失败时必须保留备份目录');
+        assert.equal(existsSync(join(dir, backups[0], 'omp.bak')), true);
+      } finally {
+        await mock.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('HarnessRegistry.resolveLaunchTargetAsync 严格执行工作区排除约束，禁止回退到未经校验的探测路径', async () => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-excluded-launch-')));
+  const workspace = join(dir, 'workspace');
+  mkdirSync(workspace, { recursive: true });
+  const inWorkspaceExe = join(workspace, process.platform === 'win32' ? 'omp.cmd' : 'omp');
+  writeFileSync(inWorkspaceExe, process.platform === 'win32' ? '@echo omp/19.3.0\r\n' : '#!/bin/sh\necho omp/19.3.0\n', { mode: 0o755 });
+
+  try {
+    // 1. 模拟自动探测误返回工作区内路径：resolveLaunchTargetAsync 绝不得回退采纳
+    const autoAdapter = {
+      id: 'omp', name: 'Oh My Pi (ACP)', kind: 'acp',
+      capabilities: { supportsResume: true, supportsStreaming: true, supportsTools: true, supportsImages: false, supportsWriteWorker: false },
+      probe: async () => ({
+        id: 'omp', name: 'Oh My Pi (ACP)', kind: 'acp', presetId: 'omp',
+        available: true, authenticated: true, probeStatus: 'ready',
+        executablePath: inWorkspaceExe, configuredPath: '', defaultModel: '', models: [],
+        version: '19.3.0', reason: null, checkedAt: new Date().toISOString(),
+        capabilities: { supportsResume: true, supportsStreaming: true, supportsTools: true, supportsImages: false, supportsWriteWorker: false },
+      }),
+      run: async () => {},
+    };
+    const autoRegistry = new HarnessRegistry([autoAdapter], () => ({ command: 'omp' }));
+    await assert.rejects(
+      () => autoRegistry.resolveLaunchTargetAsync('omp', { command: 'omp' }, { excludedRoots: [workspace] }),
+      error => {
+        assert.match(error.message, /工作区内.*排除/u);
+        return true;
+      },
+    );
+    await autoRegistry.close();
+
+    // 2. 手动配置工作区内路径：同样被拒绝
+    const manualRegistry = new HarnessRegistry([autoAdapter], () => ({ executablePath: inWorkspaceExe }));
+    await assert.rejects(
+      () => manualRegistry.resolveLaunchTargetAsync('omp', { executablePath: inWorkspaceExe }, { excludedRoots: [workspace] }),
+      error => {
+        assert.match(error.message, /工作区内.*排除/u);
+        return true;
+      },
+    );
+    await manualRegistry.close();
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

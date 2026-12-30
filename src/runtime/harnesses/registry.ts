@@ -527,6 +527,9 @@ export class HarnessRegistry {
     }
     const manual = effective?.executablePath?.trim();
     if (manual) {
+      if (isExcludedPath(expandHostPath(manual), options.excludedRoots)) {
+        throw new ApiError(40001, `配置的引擎路径位于当前工作区内，已按安全策略排除：${manual}`);
+      }
       const manualResolved = this.resolveExecutable(id, effective, options);
       if (!manualResolved) {
         throw new ApiError(40001, `配置的引擎路径不存在或不可执行：${manual}`);
@@ -535,12 +538,13 @@ export class HarnessRegistry {
     const fingerprint = this.cacheFingerprint(id, effective);
     const inMemory = this.verifiedExecutables.get(id);
     const cachedInfo = this.cachedInfo(id);
-    const verifiedPath = inMemory?.fingerprint === fingerprint
+    const rawVerifiedPath = inMemory?.fingerprint === fingerprint
       ? inMemory.path
       : cachedInfo?.available && cachedInfo.executablePath &&
           this.options.probeCache?.get(id)?.fingerprint === fingerprint
         ? cachedInfo.executablePath
         : null;
+    const verifiedPath = rawVerifiedPath ? canonicalExistingExecutable(rawVerifiedPath) : null;
     if (verifiedPath && !isExcludedPath(verifiedPath, options.excludedRoots) && !cachedCliLaunchFailure(verifiedPath)) {
       return { executablePath: verifiedPath, info: cachedInfo };
     }
@@ -549,8 +553,12 @@ export class HarnessRegistry {
     if (!probed.available) {
       throw new ApiError(40001, probed.reason || '引擎启动或握手失败，请检查引擎设置');
     }
-    const verified = this.resolveExecutable(id, effective, options) ?? probed.executablePath;
+    // 严格复用 resolveExecutable 的规范化与工作区排除校验，禁止直接回退到未经校验的 probed.executablePath。
+    const verified = this.resolveExecutable(id, effective, options);
     if (!verified) {
+      if (probed.executablePath && isExcludedPath(probed.executablePath, options.excludedRoots)) {
+        throw new ApiError(40001, '检测到的引擎程序位于当前工作区内，已按安全策略排除，请在设置中指定工作区外的可执行路径');
+      }
       throw new ApiError(40001, probed.reason || '未找到可用的引擎程序，请检查引擎设置');
     }
     return { executablePath: verified, info: probed };

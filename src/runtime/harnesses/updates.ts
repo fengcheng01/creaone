@@ -353,15 +353,17 @@ export function verifyOmpBuildManifest(params: {
  * 通过官方 Stencil 发布服务下载并验签替换单个 OMP standalone 可执行文件（不制造第二份入口，不触碰 ~/.omp）。
  * 仅在 `omp update` 不可用/失败/版本未前进时作为原渠道安全回退。
  */
-async function downloadAndReplaceOmpBinary(
+export interface OmpFallbackDownloadOptions {
+  platform?: NodeJS.Platform;
+  arch?: NodeJS.Architecture;
+  buildBaseUrl?: string;
+  publicKeyPem?: string;
+}
+
+export async function downloadAndReplaceOmpBinary(
   targetPath: string,
   signal: AbortSignal,
-  options: {
-    platform?: NodeJS.Platform;
-    arch?: NodeJS.Architecture;
-    buildBaseUrl?: string;
-    publicKeyPem?: string;
-  } = {},
+  options: OmpFallbackDownloadOptions = {},
 ): Promise<{ version: string; replaced: boolean }> {
   const platform = options.platform ?? process.platform;
   const arch = options.arch ?? process.arch;
@@ -378,13 +380,16 @@ async function downloadAndReplaceOmpBinary(
   if (!metaRes.ok) {
     throw new ApiError(50001, `查询 OMP 官方稳定版失败（HTTP ${metaRes.status}）`);
   }
+  // build.stencil.so 实际返回结构：{ build: { version, channel }, file: { name, ... }, download: "<presigned-url>" }
+  // 下载校验仍只采信经 RSA-SHA256 验签后的 omp-build-manifest.txt 中的 SHA256，不信任 JSON 里的 file.sha256。
   const meta = await metaRes.json() as {
     build?: { version?: unknown; channel?: unknown };
-    file?: { name?: unknown; download?: unknown };
+    file?: { name?: unknown };
+    download?: unknown;
   };
   const version = typeof meta?.build?.version === 'string' ? meta.build.version.trim() : '';
   const fileName = typeof meta?.file?.name === 'string' ? meta.file.name.trim() : '';
-  const downloadUrl = typeof meta?.file?.download === 'string' ? meta.file.download.trim() : '';
+  const downloadUrl = typeof meta?.download === 'string' ? meta.download.trim() : '';
   if (!version || cliVersion(version) !== version || meta?.build?.channel !== 'stable' ||
       fileName !== expectedBinary || !/^https?:\/\//iu.test(downloadUrl)) {
     throw new ApiError(50001, 'OMP 官方发布元数据校验未通过，已中止替换');
@@ -695,6 +700,8 @@ export async function upgradeHarness(
   reprobe: () => Promise<HarnessInfo>,
   options: {
     onDiagnostic?: (record: Omit<HarnessUpdateDiagnosticRecord, 'diagnosticId' | 'recordedAt'>) => void;
+    /** 仅供测试注入本地模拟发布服务与公钥；生产调用不传，始终使用官方常量。 */
+    ompFallbackOptions?: OmpFallbackDownloadOptions;
   } = {},
 ) {
   const [info] = await checkHarnessUpdates([h], signal);
@@ -735,7 +742,11 @@ export async function upgradeHarness(
   const isOmpNative = (h.presetId || h.id) === 'omp' && plan.method === 'native';
   const existingHealthy = !isRepair && verifyExecutableBinary(h.executablePath, { packageName: info.packageName }).valid;
 
-  const restoreNativeBinaryBackup = () => {
+  const restoreNativeBinaryBackup = async (): Promise<{
+    rolledBack: boolean;
+    verified: boolean;
+    retainedBackupPath?: string;
+  }> => {
     const snapshot = nativeBinaryBackup;
     if (!snapshot) return { rolledBack: false, verified: false };
     try {
@@ -748,12 +759,43 @@ export async function upgradeHarness(
       }
       copyFileSync(snapshot.backupPath, snapshot.targetPath);
       if (process.platform !== 'win32') chmodSync(snapshot.targetPath, 0o755);
-      rmSync(snapshot.backupRoot, { recursive: true, force: true });
-      nativeBinaryBackup = null;
-      return { rolledBack: true, verified: true };
     } catch {
       return { rolledBack: false, verified: false, retainedBackupPath: snapshot.backupRoot };
     }
+    if (!existingHealthy) {
+      rmSync(snapshot.backupRoot, { recursive: true, force: true });
+      nativeBinaryBackup = null;
+      return { rolledBack: true, verified: true };
+    }
+    // 必须复核恢复后的旧二进制格式有效性、可执行性与版本号，全部通过才允许清理备份。
+    const restoredBinary = verifyExecutableBinary(snapshot.targetPath, { packageName: null });
+    if (!restoredBinary.valid) {
+      return { rolledBack: true, verified: false, retainedBackupPath: snapshot.backupRoot };
+    }
+    try {
+      const versionCheck = await runProcess(
+        snapshot.targetPath,
+        ['--version'],
+        homedir(),
+        AbortSignal.timeout(5_000),
+        5_000,
+        agentCliEnvironment(process.env),
+      );
+      if (versionCheck.exitCode === 0) {
+        const combined = `${versionCheck.stdout}\n${versionCheck.stderr}`;
+        const restoredVersion = ompVersionFromOutput(combined) ?? cliVersion(combined);
+        const matchesOriginal = Boolean(restoredVersion) &&
+          (!info.currentVersion || compareVersions(restoredVersion!, info.currentVersion) === 0);
+        if (matchesOriginal) {
+          rmSync(snapshot.backupRoot, { recursive: true, force: true });
+          nativeBinaryBackup = null;
+          return { rolledBack: true, verified: true };
+        }
+      }
+    } catch {
+      // 恢复后的旧版本无法启动或核验失败，保留备份目录供人工排查。
+    }
+    return { rolledBack: true, verified: false, retainedBackupPath: snapshot.backupRoot };
   };
 
   if (isOmpNative) {
@@ -855,7 +897,7 @@ export async function upgradeHarness(
     const nativeCmdFailed = !result || result.timedOut || result.exitCode !== 0 || Boolean(launchError);
     if (isOmpNative && nativeCmdFailed) {
       failureStage = 'omp_official_binary_fallback';
-      const fallback = await downloadAndReplaceOmpBinary(h.executablePath, signal);
+      const fallback = await downloadAndReplaceOmpBinary(h.executablePath, signal, options.ompFallbackOptions);
       usedOfficialBinaryFallback = fallback.replaced;
       output = `${output}\n已通过官方签名校验通道替换 OMP 二进制（v${fallback.version}）`.trim().slice(-800);
     } else if (launchError) {
@@ -933,7 +975,7 @@ export async function upgradeHarness(
 
     failureStage = 'binary_verify';
     const verifyTarget = harness.executablePath || h.executablePath;
-    const binaryCheck = verifyExecutableBinary(verifyTarget, { packageName: info.packageName });
+    let binaryCheck = verifyExecutableBinary(verifyTarget, { packageName: info.packageName });
     if (!binaryCheck.valid) {
       throw new ApiError(50001, '升级后二进制校验失败：' + (binaryCheck.reason || '可执行文件格式无效'));
     }
@@ -943,7 +985,7 @@ export async function upgradeHarness(
       : cliVersion(harness.version);
     if (isOmpNative && !usedOfficialBinaryFallback && (!version || (info.latestVersion && compareVersions(version, info.latestVersion) < 0))) {
       failureStage = 'omp_official_binary_fallback';
-      const fallback = await downloadAndReplaceOmpBinary(h.executablePath, signal);
+      const fallback = await downloadAndReplaceOmpBinary(h.executablePath, signal, options.ompFallbackOptions);
       usedOfficialBinaryFallback = fallback.replaced;
       output = `${output}\n已通过官方签名校验通道替换 OMP 二进制（v${fallback.version}）`.trim().slice(-800);
       forgetCliLaunchFailure(h.executablePath);
@@ -959,6 +1001,7 @@ export async function upgradeHarness(
         failureStage = 'binary_verify';
         throw new ApiError(50001, '升级后二进制校验失败：' + (fallbackBinaryCheck.reason || '可执行文件格式无效'));
       }
+      binaryCheck = fallbackBinaryCheck;
       version = ompVersionFromOutput(harness.version ?? '') ?? cliVersion(harness.version);
     }
 
@@ -1008,7 +1051,7 @@ export async function upgradeHarness(
   } catch (error) {
     // P1-4：无论取消、超时、非零退出还是校验失败，统一执行回滚并复核旧版本可执行性后才清理备份。
     const rollback = nativeBinaryBackup
-      ? restoreNativeBinaryBackup()
+      ? await restoreNativeBinaryBackup()
       : await rollbackAndVerifyBackup(backup, h.executablePath, info.packageName, existingHealthy);
     const suffix = formatRollbackSuffix(rollback);
     const baseMessage = error instanceof ApiError
