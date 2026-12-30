@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { resolveCliExecutable } from '../src/platform/process.ts';
+import { ApiError } from '../src/shared/errors.ts';
 import { Store } from '../src/storage/db.ts';
 import { PersonalAssistantService } from '../src/runtime/personal-assistant-service.ts';
 import { AssistantToolController } from '../src/runtime/assistant-tools.ts';
@@ -12,6 +13,11 @@ import { buildAssistantIdentityContext, buildAssistantMemoryContext } from '../s
 import { ProjectControlRepository } from '../src/storage/project-control-repository.ts';
 import { hasRegisteredWorktree, makeTempDir, removeTempDir, withPrependedPath } from './fixtures/personal-assistant-helpers.mjs';
 import { writeNodeCli } from './fixtures/node-cli.mjs';
+
+/** 非 Pi 引擎的启动解析找不到可执行文件时，resolveLaunchTargetAsync 自己抛 40001，不会返回空路径。 */
+function launchTargetMissing() {
+  return new ApiError(40001, '未找到可用的引擎程序，请检查引擎设置');
+}
 
 function seedWorkspace(store, id, name = id) {
   const now = new Date().toISOString();
@@ -4405,7 +4411,7 @@ test('PersonalAssistantService 调度容错：瞬时异常后自动恢复、分�
   }
 });
 
-test('H01 & H03：异步预检挂起时停止/转派零旧轮次启动；预检失败与早到终态均正确收敛并清缓存', async t => {
+test('H01 & H03：异步预检挂起时停止/转派零旧轮次启动；预检失败与早到终态均正确收敛并清缓存', { timeout: 60_000 }, async t => {
   const { execFileSync } = await import('node:child_process');
   const { writeFileSync } = await import('node:fs');
   const { join } = await import('node:path');
@@ -4479,17 +4485,18 @@ test('H01 & H03：异步预检挂起时停止/转派零旧轮次启动；预检�
     },
   };
   const registry = new HarnessRegistry([nativeAdapter, fakeExternalAdapter], () => ({}));
-  // 直接覆盖实例方法以精确模拟异步预检挂起（刻意忽略 signal 验证 raceWithAbort）、返回 null 与抛错。
-  registry.resolveExecutableAsync = async () => {
+  // 直接覆盖实例方法以精确模拟异步预检挂起（刻意忽略 signal 验证 raceWithAbort）、抛错。
+  // 路由器对非 Pi 引擎走 resolveLaunchTargetAsync：成功返回 { executablePath }，找不到时由它自己抛 40001。
+  registry.resolveLaunchTargetAsync = async () => {
     if (resolveMode === 'pause') {
       resolveMode = 'ok';
       pauseEnteredResolve();
       await pauseGate;
-      return process.execPath;
+      return { executablePath: process.execPath };
     }
-    if (resolveMode === 'missing') return null;
+    if (resolveMode === 'missing') throw launchTargetMissing();
     if (resolveMode === 'throw') throw new Error('模拟异步路径解析异常');
-    return process.execPath;
+    return { executablePath: process.execPath };
   };
   const publish = (type, data) => {
     const signal = tracker.accept(type, data);
@@ -5222,7 +5229,7 @@ test('I01 & I02 & I08：旧库双记录重放与直接确认单事务收敛；�
   assert.equal(replayStarted.runId, 'run-i08-manual');
 });
 
-test('I03 & I04 & I05：出队预检停止释放会话且不阻塞普通消息；入队回执失败去重补齐；转派失败不恢复虚假排队态', async t => {
+test('I03 & I04 & I05：出队预检停止释放会话且不阻塞普通消息；入队回执失败去重补齐；转派失败不恢复虚假排队态', { timeout: 60_000 }, async t => {
   const { execFileSync } = await import('node:child_process');
   const { writeFileSync } = await import('node:fs');
   const { join } = await import('node:path');
@@ -5289,14 +5296,13 @@ test('I03 & I04 & I05：出队预检停止释放会话且不阻塞普通消息�
     },
   };
   const registry = new HarnessRegistry([nativeAdapter, fakeExternalAdapter], () => ({}));
-  registry.resolveExecutableAsync = async () => {
+  registry.resolveLaunchTargetAsync = async () => {
     if (resolveMode === 'pause') {
       resolveMode = 'ok';
       pauseEnteredResolve();
       await pauseGate;
-      return process.execPath;
     }
-    return process.execPath;
+    return { executablePath: process.execPath };
   };
   const publish = (type, data) => {
     const sig = tracker.accept(type, data);
@@ -5768,7 +5774,7 @@ test('J01 & J03：旧库未授权 confirm(NULL) 与授权 direct(A) 同摘要双
   assert.notEqual(cTitle.taskId, cBody.taskId);
 });
 
-test('J02 & J06：复验入队回执未写即重启保留工作树并运行在目标 SHA；队列反复预检失败清内存且不卡普通消息', async t => {
+test('J02 & J06：复验入队回执未写即重启保留工作树并运行在目标 SHA；队列反复预检失败清内存且不卡普通消息', { timeout: 60_000 }, async t => {
   const { execFileSync } = await import('node:child_process');
   const { rmSync, writeFileSync } = await import('node:fs');
   const { join } = await import('node:path');
@@ -5838,7 +5844,10 @@ test('J02 & J06：复验入队回执未写即重启保留工作树并运行在�
       },
     };
     const registry = new HarnessRegistry([nativeAdapter, fakeExt], () => ({}));
-    registry.resolveExecutableAsync = async () => (resolveMode === 'missing' ? null : process.execPath);
+    registry.resolveLaunchTargetAsync = async () => {
+      if (resolveMode === 'missing') throw launchTargetMissing();
+      return { executablePath: process.execPath };
+    };
     const publish = (type, data) => {
       const sig = tracker.accept(type, data);
       if (pc) pc.observeEvent(type, data, { authoritative: true, taskResult: sig });
@@ -6446,9 +6455,10 @@ test('K02：队列处于手动暂停、上一轮已停止或等待确认时移�
     },
   };
   const registry = new HarnessRegistry([nativeAdapter, fakeExt], () => ({}));
-  registry.resolveExecutableAsync = async () => {
+  registry.resolveLaunchTargetAsync = async () => {
     if (resolveGate) await resolveGate;
-    return resolveMode === 'missing' ? null : process.execPath;
+    if (resolveMode === 'missing') throw launchTargetMissing();
+    return { executablePath: process.execPath };
   };
   const publish = (type, data) => {
     if (pc) pc.observeEvent(type, data, { authoritative: true });
@@ -6778,7 +6788,7 @@ test('K04 & K05 & K08：full_turn 消耗不双计不漏检；删待补账守望�
   }
 });
 
-test('K06 & K07：预检等待中切换复验提交或删除目录必须阻断且不消费队首；running 复验崩溃重启必须清理临时工作树', async t => {
+test('K06 & K07：预检等待中切换复验提交或删除目录必须阻断且不消费队首；running 复验崩溃重启必须清理临时工作树', { timeout: 60_000 }, async t => {
   const { execFileSync } = await import('node:child_process');
   const { existsSync, rmSync, writeFileSync } = await import('node:fs');
   const { join } = await import('node:path');
@@ -6846,10 +6856,10 @@ test('K06 & K07：预检等待中切换复验提交或删除目录必须阻断�
       },
     };
     const registry = new HarnessRegistry([nativeAdapter, fakeExt], () => ({}));
-    registry.resolveExecutableAsync = async () => {
+    registry.resolveLaunchTargetAsync = async () => {
       onResolveStarted?.();
       if (resolveGate) await resolveGate;
-      return process.execPath;
+      return { executablePath: process.execPath };
     };
     const publish = (type, data) => {
       if (pc) pc.observeEvent(type, data, { authoritative: true });
@@ -6877,7 +6887,7 @@ test('K06 & K07：预检等待中切换复验提交或删除目录必须阻断�
   };
   buildStack();
 
-  // K06：队列出队路径在 resolveExecutableAsync 等待期间切换临时复验工作树至 commit2 或删除目录 -> 必须阻断启动、保留队首、零适配器调用。
+  // K06：队列出队路径在 resolveLaunchTargetAsync 等待期间切换临时复验工作树至 commit2 或删除目录 -> 必须阻断启动、保留队首、零适配器调用。
   for (const tamperMode of ['switch_sha', 'remove_dir']) {
     const sess = store.createSession({ workspaceId: ws.id, title: `K06-${tamperMode}`, harnessId: 'codex', permissionMode: 'standard' });
     const task = await pc.createTask({ workspaceId: ws.id, title: `K06-${tamperMode}`, description: 'verify' });
@@ -7745,7 +7755,7 @@ test('L02：旧版 e6deadd 仅标题记录升级后以 description=title 重放�
   }
 });
 
-test('L03：更新或删除自定义 ACP 引擎后 pause_kind 转为 config_changed，取消或删除队首绝不自动发送后续消息', async t => {
+test('L03：更新或删除自定义 ACP 引擎后 pause_kind 转为 config_changed，取消或删除队首绝不自动发送后续消息', { timeout: 60_000 }, async t => {
   const { MessageQueues } = await import('../src/runtime/message-queue.ts');
   const { SessionRouter } = await import('../src/runtime/harnesses/session-router.ts');
   const { HarnessRegistry } = await import('../src/runtime/harnesses/registry.ts');
@@ -7796,7 +7806,10 @@ test('L03：更新或删除自定义 ACP 引擎后 pause_kind 转为 config_chan
       },
     };
     const registry = new HarnessRegistry([nativeAdapter, fakeCodex, fakeAcp], () => ({}));
-    registry.resolveExecutableAsync = async () => (resolveMissing ? null : process.execPath);
+    registry.resolveLaunchTargetAsync = async () => {
+      if (resolveMissing) throw launchTargetMissing();
+      return { executablePath: process.execPath };
+    };
     const publish = (type, data) => {
       if (pc) pc.observeEvent(type, data, { authoritative: true });
     };
