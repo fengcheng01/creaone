@@ -9,6 +9,10 @@ import { startRuntime } from '../src/runtime/server.ts';
 import { TaskBudgetLedger } from '../src/runtime/task-budget.ts';
 import { TaskUsageTracker } from '../src/runtime/task-usage.ts';
 import { Store } from '../src/storage/db.ts';
+import {
+  createTaskBudgetSnapshotPersistence,
+  guardTaskBudgetLedgerWrites,
+} from './fixtures/task-budget-snapshot-persistence.mjs';
 
 test('P2-6：阶段明细、Agent/API 次数分离、加权缓存、零值与未上报区分、Relay+CLI 防重复累计', () => {
   const dir = mkdtempSync(join(tmpdir(), 'creaone-diag-'));
@@ -270,11 +274,12 @@ test('阶段缓存计数器持久化、补报不漂移、冻结汇率透传与�
 test('P1-1a：513 笔同阶段超窗淘汰后阶段人民币费用保留历史冻结汇率并在补报时差额校正', () => {
   const dir = mkdtempSync(join(tmpdir(), 'creaone-p1-1a-'));
   const store = new Store(dir);
+  const snapshot = createTaskBudgetSnapshotPersistence();
   const rate7 = { from: 'USD', to: 'CNY', rate: 7.0, updatedAt: '2026-12-30T00:00:00Z', source: 'manual' };
   const rate8 = { from: 'USD', to: 'CNY', rate: 8.0, updatedAt: '2026-12-31T00:00:00Z', source: 'live' };
   let activeRates = [rate7];
-  const makeLedger = () => new TaskBudgetLedger({
-    persistence: store,
+  const makeLedger = persistence => new TaskBudgetLedger({
+    persistence,
     unifiedPricingResolver: () => ({
       currency: 'USD',
       billingMode: 'payg',
@@ -289,7 +294,7 @@ test('P1-1a：513 笔同阶段超窗淘汰后阶段人民币费用保留历史�
 
   try {
     const logicalTaskId = 'chat:p1-1a-513';
-    const ledger1 = makeLedger();
+    const ledger1 = makeLedger(snapshot.persistence);
     ledger1.ensureTask(
       { logicalTaskId, kind: 'chat', sessionId: 's-p1-1a', turnId: 't1', phase: 'main', modelId: 'model-x' },
       { maxGenerationRequests: 1000, maxTotalInputTokens: 10_000_000, maxUncachedInputTokens: 10_000_000 },
@@ -312,8 +317,11 @@ test('P1-1a：513 笔同阶段超窗淘汰后阶段人民币费用保留历史�
     }
 
     // 切换现时汇率到 8.0 并模拟进程重启重建账本
+    assert.ok(snapshot.saveCount() > 1000, '513 笔快照夹具不得逐笔同步写 SQLite');
     activeRates = [rate8];
-    const ledger2 = makeLedger();
+    const guardedStore = guardTaskBudgetLedgerWrites(store, 8);
+    snapshot.checkpointToStore(guardedStore, logicalTaskId);
+    const ledger2 = makeLedger(guardedStore);
     const conv = { targetCurrency: 'CNY', fallbackRates: activeRates };
     const snap = ledger2.snapshot(logicalTaskId, conv);
     const [phase] = ledger2.breakdowns(logicalTaskId, conv);
@@ -341,6 +349,7 @@ test('P1-1a：513 笔同阶段超窗淘汰后阶段人民币费用保留历史�
     assert.equal(snapAfter.used.costSummary.convertedEstimate.total, 3598);
     assert.equal(phaseAfter.costSummary.convertedEstimate.rateBasis, 'historical_snapshot');
     assert.equal(phaseAfter.costSummary.convertedEstimate.total, 3598);
+    assert.ok(guardedStore.writeCount() <= 8, '大批量淘汰夹具不得逐笔同步写 SQLite');
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });
@@ -350,11 +359,12 @@ test('P1-1a：513 笔同阶段超窗淘汰后阶段人民币费用保留历史�
 test('P1-1b：旧账本多阶段均超窗且缺阶段级汇率归档时明确标为参考换算，绝不伪称 historical_snapshot', () => {
   const dir = mkdtempSync(join(tmpdir(), 'creaone-p1-1b-'));
   const store = new Store(dir);
+  const snapshot = createTaskBudgetSnapshotPersistence();
   const rate7 = { from: 'USD', to: 'CNY', rate: 7.0, updatedAt: '2026-12-30T00:00:00Z', source: 'manual' };
   const rate8 = { from: 'USD', to: 'CNY', rate: 8.0, updatedAt: '2026-12-31T00:00:00Z', source: 'live' };
   let activeRates = [rate7];
-  const makeLedger = () => new TaskBudgetLedger({
-    persistence: store,
+  const makeLedger = persistence => new TaskBudgetLedger({
+    persistence,
     unifiedPricingResolver: () => ({
       currency: 'USD',
       billingMode: 'payg',
@@ -369,7 +379,7 @@ test('P1-1b：旧账本多阶段均超窗且缺阶段级汇率归档时明确标
 
   try {
     const logicalTaskId = 'chat:p1-1b-legacy';
-    const ledger1 = makeLedger();
+    const ledger1 = makeLedger(snapshot.persistence);
     ledger1.ensureTask(
       { logicalTaskId, kind: 'chat', sessionId: 's-p1-1b', turnId: 't1', phase: 'main', modelId: 'model-x' },
       { maxGenerationRequests: 1000, maxTotalInputTokens: 10_000_000, maxUncachedInputTokens: 10_000_000 },
@@ -392,13 +402,17 @@ test('P1-1b：旧账本多阶段均超窗且缺阶段级汇率归档时明确标
     }
 
     // 模拟旧账本：删除阶段级冻结汇率归档账本，仅保留 archivedBreakdownCostSummaries
-    const raw = store.loadTaskBudgetLedger(logicalTaskId);
+    assert.ok(snapshot.saveCount() > 1000, '514 笔快照夹具不得逐笔同步写 SQLite');
+    const raw = snapshot.load(logicalTaskId);
+    assert.ok(raw);
     delete raw.archivedBreakdownConversionLedgers;
     raw.archivedBreakdownCostSummaries['followup||1||model-x'] = structuredClone(raw.archivedBreakdownCostSummaries['main||1||model-x']);
-    store.saveTaskBudgetLedger(raw);
+    snapshot.save(raw);
 
     activeRates = [rate8];
-    const ledger2 = makeLedger();
+    const guardedStore = guardTaskBudgetLedgerWrites(store, 4);
+    snapshot.checkpointToStore(guardedStore, logicalTaskId);
+    const ledger2 = makeLedger(guardedStore);
     const conv = { targetCurrency: 'CNY', fallbackRates: activeRates };
     const mainPhase = ledger2.breakdowns(logicalTaskId, conv).find(item => item.phase === 'main');
     assert.ok(mainPhase?.costSummary?.convertedEstimate);
@@ -407,6 +421,7 @@ test('P1-1b：旧账本多阶段均超窗且缺阶段级汇率归档时明确标
       'historical_snapshot',
       '旧账本多阶段缺失阶段级冻结汇率归档时严禁伪称 historical_snapshot',
     );
+    assert.ok(guardedStore.writeCount() <= 4, '旧账本升级夹具只允许迁移检查点写 SQLite');
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });
@@ -416,12 +431,13 @@ test('P1-1b：旧账本多阶段均超窗且缺阶段级汇率归档时明确标
 test('P1-2：旧账本升级并续发时阶段缓存分母纳入历史归档，绝不跳到 100%', () => {
   const dir = mkdtempSync(join(tmpdir(), 'creaone-p1-2-'));
   const store = new Store(dir);
-  const makeLedger = () => new TaskBudgetLedger({ persistence: store });
+  const snapshot = createTaskBudgetSnapshotPersistence();
+  const makeLedger = persistence => new TaskBudgetLedger({ persistence });
 
   try {
     // 场景 A：单阶段超 512 笔淘汰，累计真实缓存率 80%（含已淘汰请求），升级后删除 breakdownCacheCounters 再续发
     const taskA = 'chat:p1-2-a';
-    const l1 = makeLedger();
+    const l1 = makeLedger(snapshot.persistence);
     l1.ensureTask(
       { logicalTaskId: taskA, kind: 'chat', sessionId: 's-p1-2a', turnId: 't1', phase: 'main', modelId: 'model-c' },
       { maxGenerationRequests: 1000, maxTotalInputTokens: 100_000_000, maxUncachedInputTokens: 100_000_000 },
@@ -441,15 +457,19 @@ test('P1-2：旧账本升级并续发时阶段缓存分母纳入历史归档，�
         outcome: 'complete',
       });
     }
-    const rawA = store.loadTaskBudgetLedger(taskA);
+    assert.ok(snapshot.saveCount() > 1000, '场景 A 的 513 笔快照夹具不得逐笔同步写 SQLite');
+    const rawA = snapshot.load(taskA);
+    assert.ok(rawA);
     delete rawA.breakdownCacheCounters;
     for (const item of Object.values(rawA.breakdowns)) {
       delete item.cacheCoverage;
       delete item.reportedInputTokens;
     }
-    store.saveTaskBudgetLedger(rawA);
+    snapshot.save(rawA);
 
-    const l2 = makeLedger();
+    const guardedStore = guardTaskBudgetLedgerWrites(store, 8);
+    snapshot.checkpointToStore(guardedStore, taskA);
+    const l2 = makeLedger(guardedStore);
     const rA = l2.reserveRequest(
       { logicalTaskId: taskA, sessionId: 's-p1-2a', turnId: 't1', phase: 'main', modelId: 'model-c' },
       { requestId: 'a-514' },
@@ -470,7 +490,7 @@ test('P1-2：旧账本升级并续发时阶段缓存分母纳入历史归档，�
 
     // 场景 B：多阶段同时存在已淘汰历史且混合上报/未上报，升级后删除 breakdownCacheCounters 再续发 -> 诚实保持 partial，绝不伪造 complete 或跳到 100%
     const taskB = 'chat:p1-2-b';
-    const l3 = makeLedger();
+    const l3 = makeLedger(snapshot.persistence);
     l3.ensureTask(
       { logicalTaskId: taskB, kind: 'chat', sessionId: 's-p1-2b', turnId: 't1', phase: 'main', modelId: 'model-c' },
       { maxGenerationRequests: 1000, maxTotalInputTokens: 100_000_000, maxUncachedInputTokens: 100_000_000 },
@@ -492,15 +512,18 @@ test('P1-2：旧账本升级并续发时阶段缓存分母纳入历史归档，�
         outcome: 'complete',
       });
     }
-    const rawB = store.loadTaskBudgetLedger(taskB);
+    assert.ok(snapshot.saveCount() > 2000, '场景 B 的 520 笔快照夹具不得逐笔同步写 SQLite');
+    const rawB = snapshot.load(taskB);
+    assert.ok(rawB);
     delete rawB.breakdownCacheCounters;
     for (const item of Object.values(rawB.breakdowns)) {
       delete item.cacheCoverage;
       delete item.reportedInputTokens;
     }
-    store.saveTaskBudgetLedger(rawB);
+    snapshot.save(rawB);
 
-    const l4 = makeLedger();
+    snapshot.checkpointToStore(guardedStore, taskB);
+    const l4 = makeLedger(guardedStore);
     const rB = l4.reserveRequest(
       { logicalTaskId: taskB, sessionId: 's-p1-2b', turnId: 't1', phase: 'main', modelId: 'model-c' },
       { requestId: 'b-521' },
@@ -520,6 +543,7 @@ test('P1-2：旧账本升级并续发时阶段缓存分母纳入历史归档，�
     assert.equal(phaseBMain.cacheCoverage, 'partial', '无法唯一还原历史时必须保持 partial，绝不伪造 complete');
     assert.equal(phaseBFollowup.cacheCoverage, 'unknown', 'followup 历史均已淘汰且无活跃样本时必须诚实显示 unknown');
     assert.equal(phaseBFollowup.cacheHitRate, null);
+    assert.ok(guardedStore.writeCount() <= 8, '大批量迁移检查点之外不得逐笔同步写 SQLite');
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });
@@ -529,11 +553,12 @@ test('P1-2：旧账本升级并续发时阶段缓存分母纳入历史归档，�
 test('旧账本 513 笔升级后继续第 514 笔及补报：阶段与顶部冻结汇率归档严格守恒', () => {
   const dir = mkdtempSync(join(tmpdir(), 'creaone-legacy-513-514-'));
   const store = new Store(dir);
+  const snapshot = createTaskBudgetSnapshotPersistence();
   const rate7 = { from: 'USD', to: 'CNY', rate: 7.0, updatedAt: '2026-12-30T00:00:00Z', source: 'manual' };
   const rate8 = { from: 'USD', to: 'CNY', rate: 8.0, updatedAt: '2026-12-31T00:00:00Z', source: 'live' };
   let activeRates = [rate7];
-  const makeLedger = () => new TaskBudgetLedger({
-    persistence: store,
+  const makeLedger = persistence => new TaskBudgetLedger({
+    persistence,
     unifiedPricingResolver: () => ({
       currency: 'USD',
       billingMode: 'payg',
@@ -549,7 +574,7 @@ test('旧账本 513 笔升级后继续第 514 笔及补报：阶段与顶部冻�
   try {
     // 场景 1：旧账本单归档阶段 513 笔（汇率 7）-> 删除 archivedBreakdownConversionLedgers 模拟旧格式 -> 升级加载 -> 续发 514/515 -> 补报第 1 笔
     const taskSingle = 'chat:legacy-513-single';
-    const l1 = makeLedger();
+    const l1 = makeLedger(snapshot.persistence);
     l1.ensureTask(
       { logicalTaskId: taskSingle, kind: 'chat', sessionId: 's-leg-1', turnId: 't1', phase: 'main', modelId: 'model-x' },
       { maxGenerationRequests: 1000, maxTotalInputTokens: 10_000_000, maxUncachedInputTokens: 10_000_000 },
@@ -569,12 +594,16 @@ test('旧账本 513 笔升级后继续第 514 笔及补报：阶段与顶部冻�
         outcome: 'complete',
       });
     }
-    const rawSingle = store.loadTaskBudgetLedger(taskSingle);
+    assert.ok(snapshot.saveCount() > 1000, '场景 1 的 513 笔快照夹具不得逐笔同步写 SQLite');
+    const rawSingle = snapshot.load(taskSingle);
+    assert.ok(rawSingle);
     delete rawSingle.archivedBreakdownConversionLedgers;
-    store.saveTaskBudgetLedger(rawSingle);
+    snapshot.save(rawSingle);
 
     // 升级后仍显示 ¥3,591
-    const l2 = makeLedger();
+    const guardedSingle = guardTaskBudgetLedgerWrites(store, 8);
+    snapshot.checkpointToStore(guardedSingle, taskSingle);
+    const l2 = makeLedger(guardedSingle);
     const conv7 = { targetCurrency: 'CNY', fallbackRates: activeRates };
     assert.equal(l2.snapshot(taskSingle, conv7).used.costSummary.convertedEstimate.total, 3591);
     assert.equal(l2.breakdowns(taskSingle, conv7)[0].costSummary.convertedEstimate.total, 3591);
@@ -633,11 +662,12 @@ test('旧账本 513 笔升级后继续第 514 笔及补报：阶段与顶部冻�
     assert.equal(l2.snapshot(taskSingle, conv8).used.costSummary.convertedEstimate.total, 3613);
     assert.equal(l2.breakdowns(taskSingle, conv8)[0].costSummary.convertedEstimate.total, 3613);
     assert.equal(l2.breakdowns(taskSingle, conv8)[0].costSummary.convertedEstimate.rateBasis, 'historical_snapshot');
+    assert.ok(guardedSingle.writeCount() <= 8, '批量旧账本场景不得逐笔同步写 SQLite');
 
     // 场景 2：多归档阶段旧账本（含 1 笔已淘汰可校正 cli + 1 笔不可校正 relay），删除 archivedBreakdownConversionLedgers 后续发淘汰与补报
     activeRates = [rate7];
     const taskMulti = 'chat:legacy-multi-archived';
-    const l3 = makeLedger();
+    const l3 = makeLedger(snapshot.persistence);
     l3.ensureTask(
       { logicalTaskId: taskMulti, kind: 'chat', sessionId: 's-leg-2', turnId: 't1', phase: 'main', modelId: 'model-x' },
       { maxGenerationRequests: 1000, maxTotalInputTokens: 10_000_000, maxUncachedInputTokens: 10_000_000 },
@@ -658,12 +688,16 @@ test('旧账本 513 笔升级后继续第 514 笔及补报：阶段与顶部冻�
         outcome: 'complete',
       });
     }
-    const rawMulti = store.loadTaskBudgetLedger(taskMulti);
+    assert.ok(snapshot.saveCount() > 2000, '场景 2 的 516 笔快照夹具不得逐笔同步写 SQLite');
+    const rawMulti = snapshot.load(taskMulti);
+    assert.ok(rawMulti);
     delete rawMulti.archivedBreakdownConversionLedgers;
-    store.saveTaskBudgetLedger(rawMulti);
+    snapshot.save(rawMulti);
 
     activeRates = [rate8];
-    const l4 = makeLedger();
+    const guardedMulti = guardTaskBudgetLedgerWrites(store, 8);
+    snapshot.checkpointToStore(guardedMulti, taskMulti);
+    const l4 = makeLedger(guardedMulti);
     const convMulti = { targetCurrency: 'CNY', fallbackRates: activeRates };
     // 继续第 517 笔（main 阶段，汇率 8，$1）-> 不得丢失旧归档且不得伪称 historical_snapshot
     const r517 = l4.reserveRequest(
@@ -700,6 +734,7 @@ test('旧账本 513 笔升级后继续第 514 笔及补报：阶段与顶部冻�
     const mainAfter = l4.breakdowns(taskMulti, convMulti).find(item => item.phase === 'main');
     assert.equal(mainAfter.costSummary.convertedEstimate.total, 3614);
     assert.notEqual(mainAfter.costSummary.convertedEstimate.rateBasis, 'historical_snapshot');
+    assert.ok(guardedMulti.writeCount() <= 8, '批量多阶段旧账本场景不得逐笔同步写 SQLite');
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

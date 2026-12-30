@@ -50,6 +50,7 @@ const platformSuite = [
   'test/task-reminders.test.mjs',
   'test/project-control.test.mjs',
   'test/personal-assistant.test.mjs',
+  'test/personal-assistant-recovery.test.mjs',
   'test/session-router.test.mjs',
   'test/release-governance.test.mjs',
   'test/release-rehearsal.test.mjs',
@@ -116,12 +117,12 @@ const rules = [
     platforms: ['darwin'],
   },
   {
-    pattern: /^test\/(?:acp-adapter|pi-adapter|package-cancel-cleanup|window-appearance|system-fonts|database-writer|write-recovery|workflow-queue|browser-host-lifecycle|message-queue|packaging-update|autonomous-collaboration-runtime|autonomous-orchestrator|task-reminders|project-control|personal-assistant|session-router|release-governance|release-rehearsal|acceptance-timeout|fastsh-acceleration|ui-design-skill|motion-animation-skill|mcp|mcp-sharing|personal-access-mcp|orchestrator-mcp|idea-integration|idea-routes|idea-builtin-migration|harness-install|harness-updates|background-update-scheduler|computer-use-(?:observations|read|driver|manager|assets|runtime|packaging|vision))\.test\.mjs$/u,
+    pattern: /^test\/(?:acp-adapter|pi-adapter|package-cancel-cleanup|window-appearance|system-fonts|database-writer|write-recovery|workflow-queue|browser-host-lifecycle|message-queue|packaging-update|autonomous-collaboration-runtime|autonomous-orchestrator|task-reminders|project-control|personal-assistant(?:-recovery)?|session-router|release-governance|release-rehearsal|acceptance-timeout|fastsh-acceleration|ui-design-skill|motion-animation-skill|mcp|mcp-sharing|personal-access-mcp|orchestrator-mcp|idea-integration|idea-routes|idea-builtin-migration|harness-install|harness-updates|background-update-scheduler|computer-use-(?:observations|read|driver|manager|assets|runtime|packaging|vision))\.test\.mjs$/u,
     tests: path => [path],
     platform: true,
   },
   {
-    pattern: /^test\/(?:acp-adapter|pi-adapter|database-writer|write-recovery|package-cancel-cleanup|packaging-update|workflow-queue|browser-host-lifecycle|message-queue|autonomous-collaboration-runtime|autonomous-orchestrator|project-control|personal-assistant)\.test\.mjs$/u,
+    pattern: /^test\/(?:acp-adapter|pi-adapter|database-writer|write-recovery|package-cancel-cleanup|packaging-update|workflow-queue|browser-host-lifecycle|message-queue|autonomous-collaboration-runtime|autonomous-orchestrator|project-control|personal-assistant(?:-recovery)?)\.test\.mjs$/u,
     tests: path => [path],
     platform: true,
     stabilityFallback: true,
@@ -199,6 +200,7 @@ const rules = [
       'test/autonomous-collaboration-runtime.test.mjs',
       'test/project-control.test.mjs',
       'test/personal-assistant.test.mjs',
+      'test/personal-assistant-recovery.test.mjs',
     ],
     platform: true,
   },
@@ -207,6 +209,7 @@ const rules = [
     tests: () => [
       'test/project-control.test.mjs',
       'test/personal-assistant.test.mjs',
+      'test/personal-assistant-recovery.test.mjs',
       'test/task-navigation.test.mjs',
       'test/task-reminders.test.mjs',
     ],
@@ -217,6 +220,7 @@ const rules = [
     pattern: /^(?:src\/runtime\/(?:personal-assistant-service|assistant-tools)\.|src\/runtime\/routes\/personal-assistant-routes\.|src\/storage\/personal-assistant-repository\.|src\/shared\/personal-assistant\.)/u,
     tests: () => [
       'test/personal-assistant.test.mjs',
+      'test/personal-assistant-recovery.test.mjs',
       'test/project-control.test.mjs',
       'test/database-writer.test.mjs',
     ],
@@ -225,7 +229,11 @@ const rules = [
   },
   {
     pattern: /^(?:common\/memory-budget\.|src\/runtime\/memory-context\.|src\/shared\/schedule-natural-language\.)/u,
-    tests: () => ['test/personal-assistant.test.mjs', 'test/project-control.test.mjs'],
+    tests: () => [
+      'test/personal-assistant.test.mjs',
+      'test/personal-assistant-recovery.test.mjs',
+      'test/project-control.test.mjs',
+    ],
     platform: true,
   },
   {

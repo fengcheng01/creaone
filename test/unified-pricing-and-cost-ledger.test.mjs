@@ -20,6 +20,10 @@ import { startRuntime } from '../src/runtime/server.ts';
 import { TaskBudgetLedger } from '../src/runtime/task-budget.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { Store } from '../src/storage/db.ts';
+import {
+  createTaskBudgetSnapshotPersistence,
+  guardTaskBudgetLedgerWrites,
+} from './fixtures/task-budget-snapshot-persistence.mjs';
 
 function withStore(t) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-cost-')));
@@ -853,6 +857,7 @@ test('P1-6 / P2-1 / P2-2 独立复现：已派发后中止保留请求与未知�
 
 test('P1 独立复现：超过 512 笔结算明细淘汰后，原币种、冻结汇率换算、阶段/轮次汇总与重复结算去重全部守恒', t => {
   const { home, store } = withStore(t);
+  const snapshot = createTaskBudgetSnapshotPersistence();
   let currentUsdToCny = 7;
   let provideRates = true;
   const makeLedger = (persistence) => new TaskBudgetLedger({
@@ -880,7 +885,7 @@ test('P1 独立复现：超过 512 笔结算明细淘汰后，原币种、冻结
       : [],
   });
 
-  const ledger = makeLedger(store);
+  const ledger = makeLedger(snapshot.persistence);
   const baseCtx = {
     logicalTaskId: 'task-evict-513',
     kind: 'chat_standard',
@@ -916,6 +921,10 @@ test('P1 独立复现：超过 512 笔结算明细淘汰后，原币种、冻结
   const r513 = ledger.reserveRequest({ ...baseCtx, phase: 'main' }, { requestId: 'req-513', estimatedInputTokens: 1, maxOutputTokens: 1 });
   r513.settle({ requestId: 'req-513', source: 'provider', inputTokens: 1, outputTokens: 0, cacheReported: false, outcome: 'complete' });
 
+  assert.ok(snapshot.saveCount() > 1000, '大批量淘汰夹具应使用快照适配器而非逐笔同步写 SQLite');
+  const dbPersistence = guardTaskBudgetLedgerWrites(store, 2);
+  snapshot.checkpointToStore(dbPersistence, 'task-evict-513');
+  assert.equal(dbPersistence.writeCount(), 1, '筛查过程只允许单次 SQLite 迁移检查点');
   const persistedAfter513 = store.loadTaskBudgetLedger('task-evict-513');
   assert.equal(Object.keys(persistedAfter513?.settledRequests ?? {}).length, 512, '活跃明细窗口必须保持 512 不膨胀');
   assert.equal(persistedAfter513?.settledRequests?.['req-1'], undefined, '第 1 笔应已从活跃窗口淘汰');
@@ -948,19 +957,22 @@ test('P1 独立复现：超过 512 笔结算明细淘汰后，原币种、冻结
 
   const reopenedStore = new Store(home);
   try {
-    const reloadedLedger = makeLedger(reopenedStore);
+    const reopenedPersistence = guardTaskBudgetLedgerWrites(reopenedStore, 4);
+    const reloadedLedger = makeLedger(reopenedPersistence);
     const replayDisk = reloadedLedger.reserveRequest({ ...baseCtx, phase: 'planning' }, { requestId: 'req-1', estimatedInputTokens: 1, maxOutputTokens: 1 });
     replayDisk.settle({ requestId: 'req-1', source: 'provider', inputTokens: 1, outputTokens: 0, cacheReported: false, outcome: 'complete' });
     const afterReload = reloadedLedger.snapshot('task-evict-513', { targetCurrency: 'CNY', fallbackRates: ratesAt8 });
     assert.equal(afterReload?.used.generationRequests, 513, '重启后重放已淘汰 req-1 不得双计');
     assert.equal(afterReload?.used.costSummary?.byCurrency.USD?.total, 513);
     assert.equal(afterReload?.used.costSummary?.convertedEstimate?.total, 3592);
+    assert.ok(reopenedPersistence.writeCount() <= 4);
   } finally {
     reopenedStore.close();
   }
 
   // 验证无快照记录被淘汰后标注为 mixed 并走 fallbackRates
-  const mixedLedger = makeLedger(store);
+  const mixedSnapshot = createTaskBudgetSnapshotPersistence();
+  const mixedLedger = makeLedger(mixedSnapshot.persistence);
   const mixedCtx = { ...baseCtx, logicalTaskId: 'task-evict-mixed', sessionId: 'sess-evict-mixed', turnId: 'turn-mixed', phase: 'main' };
   provideRates = false;
   const rm1 = mixedLedger.reserveRequest(mixedCtx, { requestId: 'm-1', estimatedInputTokens: 1, maxOutputTokens: 1 });
@@ -975,6 +987,7 @@ test('P1 独立复现：超过 512 笔结算明细淘汰后，原币种、冻结
   assert.equal(mixedSnap?.used.costSummary?.byCurrency.USD?.total, 513);
   assert.equal(mixedSnap?.used.costSummary?.convertedEstimate?.total, 512 * 7 + 1 * 8);
   assert.equal(mixedSnap?.used.costSummary?.convertedEstimate?.rateBasis, 'mixed');
+  assert.ok(mixedSnapshot.saveCount() > 1000, 'mixed 大批量夹具不得逐笔同步写 SQLite');
 });
 
 test('P1 独立复现：归档后未知费用补报、更权威结算覆盖与重复事件拦截（含重启后补报）', t => {
@@ -1038,7 +1051,8 @@ test('P1 独立复现：归档后未知费用补报、更权威结算覆盖与�
   assert.equal(after10?.used.costSummary?.status, 'exact');
 
   // 2. 超 512 笔归档后真实补报（513 笔 + 改汇率 8 + 关闭重开 Store 后补报第 1 笔）
-  const l513 = makeLedger(store);
+  const backfillSnapshot = createTaskBudgetSnapshotPersistence();
+  const l513 = makeLedger(backfillSnapshot.persistence);
   const ctx513 = { ...baseCtx, logicalTaskId: 'task-backfill-513', sessionId: 'sess-bf-513', turnId: 'turn-bf-513' };
   l513.reserveRequest({ ...ctx513, phase: 'planning' }, { requestId: 'bf-1', estimatedInputTokens: 1, maxOutputTokens: 1 })
     .settle({ requestId: 'bf-1', source: 'provider', cacheReported: false, outcome: 'cancelled' });
@@ -1050,11 +1064,16 @@ test('P1 独立复现：归档后未知费用补报、更权威结算覆盖与�
   assert.equal(before513?.used.generationRequests, 513);
   assert.equal(before513?.used.costSummary?.byCurrency.USD?.total, 512);
   assert.equal(before513?.used.costSummary?.unknownRequests, 1);
+  assert.ok(backfillSnapshot.saveCount() > 1000, '归档补报批量夹具不得逐笔同步写 SQLite');
 
   currentUsdToCny = 8;
+  const backfillDbPersistence = guardTaskBudgetLedgerWrites(store, 2);
+  backfillSnapshot.checkpointToStore(backfillDbPersistence, 'task-backfill-513');
+  assert.equal(backfillDbPersistence.writeCount(), 1);
   const reopened = new Store(home);
   try {
-    const reloaded = makeLedger(reopened);
+    const reopenedPersistence = guardTaskBudgetLedgerWrites(reopened, 4);
+    const reloaded = makeLedger(reopenedPersistence);
     reloaded.recordObservedUsage(
       { ...ctx513, phase: 'planning' },
       { requestId: 'bf-1', source: 'provider', inputTokens: 1, outputTokens: 0, cacheReported: false, outcome: 'complete' },
@@ -1085,13 +1104,15 @@ test('P1 独立复现：归档后未知费用补报、更权威结算覆盖与�
     const afterDup = reloaded.snapshot('task-backfill-513');
     assert.equal(afterDup?.used.generationRequests, 513);
     assert.equal(afterDup?.used.costSummary?.byCurrency.USD?.total, 513);
+    assert.ok(reopenedPersistence.writeCount() <= 4);
   } finally {
     reopened.close();
   }
 
   // 3. 超 512 笔归档后更权威来源覆盖（adapter $0.50 -> relay $1.00，以及低权威重复拦截）
   currentUsdToCny = 7;
-  const lAuth = makeLedger(store);
+  const authSnapshot = createTaskBudgetSnapshotPersistence();
+  const lAuth = makeLedger(authSnapshot.persistence);
   const ctxAuth = { ...baseCtx, logicalTaskId: 'task-auth-513', sessionId: 'sess-auth-513', turnId: 'turn-auth-513', phase: 'main' };
   lAuth.recordObservedUsage(ctxAuth, { requestId: 'a-1', source: 'adapter', inputTokens: 0.5, outputTokens: 0, cacheReported: false, outcome: 'complete' });
   for (let i = 2; i <= 513; i++) {
@@ -1111,4 +1132,5 @@ test('P1 独立复现：归档后未知费用补报、更权威结算覆盖与�
   lAuth.recordObservedUsage(ctxAuth, { requestId: 'a-1', source: 'provider', inputTokens: 3, outputTokens: 0, cacheReported: false, outcome: 'complete' });
   assert.equal(lAuth.snapshot('task-auth-513')?.used.costSummary?.byCurrency.USD?.total, 513);
   assert.equal(lAuth.snapshot('task-auth-513')?.used.generationRequests, 513);
+  assert.ok(authSnapshot.saveCount() > 1000, '权威覆盖大批量夹具不得逐笔同步写 SQLite');
 });

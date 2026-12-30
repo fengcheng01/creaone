@@ -1129,6 +1129,7 @@ test('CI 影响分析：纯文档最小检查、已知模块裁剪、未知或�
   assert.equal(router.platform, true);
   assert.deepEqual(router.platformTests, [
     'test/autonomous-collaboration-runtime.test.mjs',
+    'test/personal-assistant-recovery.test.mjs',
     'test/personal-assistant.test.mjs',
     'test/project-control.test.mjs',
     'test/session-router.test.mjs',
@@ -1137,6 +1138,11 @@ test('CI 影响分析：纯文档最小检查、已知模块裁剪、未知或�
   const assistantTools = planCi(['src/runtime/assistant-tools.ts']);
   assert.equal(assistantTools.platform, true);
   assert.ok(assistantTools.platformTests.includes('test/personal-assistant.test.mjs'));
+  assert.ok(assistantTools.platformTests.includes('test/personal-assistant-recovery.test.mjs'));
+  const assistantRecoveryTests = planCi(['test/personal-assistant-recovery.test.mjs']);
+  assert.equal(assistantRecoveryTests.platform, true);
+  assert.equal(assistantRecoveryTests.stability, true);
+  assert.ok(assistantRecoveryTests.tests.includes('test/personal-assistant-recovery.test.mjs'));
   assert.equal(planCi(['test/release-governance.test.mjs']).platform, true);
   assert.equal(planCi(['docs/example.js']).full, true);
   assert.equal(planCi(['src/storage/database-writer.ts']).stability, true);
