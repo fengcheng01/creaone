@@ -293,6 +293,65 @@
   border-color: color-mix(in srgb, var(--green) 34%, transparent);
 }
 
+.usage-budget-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.usage-link-btn {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: var(--ui-font-caption);
+  cursor: pointer;
+}
+
+.usage-link-btn:hover {
+  text-decoration: underline;
+}
+
+.usage-budget-unset {
+  margin: 0;
+  font-size: var(--ui-font-caption);
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.usage-budget-editor {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-shell);
+}
+
+.usage-budget-editor-label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: var(--ui-font-caption);
+  color: var(--text-secondary);
+}
+
+.usage-budget-editor-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.usage-budget-editor-row input {
+  width: 96px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: var(--ui-font-xs);
+}
+
 .usage-budget-list {
   display: flex;
   flex-direction: column;

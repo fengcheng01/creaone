@@ -656,6 +656,15 @@ class CodexConnection {
     turn.eventCounts[method] = (turn.eventCounts[method] ?? 0) + 1;
     const { callbacks } = turn;
     try {
+      // 被动感知 Codex 原生上下文压缩事件（不干预引擎自身压缩时机与策略）。
+      if (method === 'thread/compacted') {
+        callbacks.nativeCompacted?.({ trigger: 'thread/compacted' });
+        return;
+      }
+      if (method === 'item/completed' && string(object(params.item).type) === 'contextCompaction') {
+        callbacks.nativeCompacted?.({ trigger: 'contextCompaction' });
+        return;
+      }
       if (method === 'turn/completed') turn.notify(remote);
       if (method === 'thread/tokenUsage/updated') {
         const usage = object(params.tokenUsage);

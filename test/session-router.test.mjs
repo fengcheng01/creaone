@@ -609,7 +609,7 @@ test('外部轮次走共享审批、同会话增量交接与中止', { timeout: 
     assert.equal(requests[0].handoffPrefix, undefined);
     assert.match(requests[1].handoffPrefix, /第一问/u);
     assert.equal(requests[2].externalSessionId, 'claude-code-thread');
-    assert.doesNotMatch(requests[2].systemAppend, /保留旧数据/u);
+    assert.doesNotMatch(requests[2].systemAppend ?? '', /保留旧数据/u);
     assert.match(requests[2].handoffPrefix, /第二问/u);
     assert.doesNotMatch(requests[2].handoffPrefix, /第一问/u);
     assert.equal(await turn('claude-code', '中止后的核对'), 'stop');

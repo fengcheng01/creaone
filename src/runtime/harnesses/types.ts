@@ -205,6 +205,8 @@ export interface HarnessTurnCallbacks {
   sourceEvidence?(evidence: HarnessTurnSourceEvidence): void;
   /** 上报本轮终态裁决与脱敏诊断所需的结构化证据（不含正文或敏感参数）。 */
   reportOutcome?(evidence: Partial<HarnessTurnOutcomeEvidence>): void;
+  /** 被动感知外部引擎发生了原生上下文压缩（绝不干预引擎自身压缩策略）。 */
+  nativeCompacted?(info: { trigger?: string; preTokens?: number }): void;
   /** 支持安全插入时注册实时引导处理器；不支持则保持缺省，界面必须明确降级为排队。 */
   setSteer?(steer: HarnessSteer | undefined): void;
   resumeFallback?(): void;

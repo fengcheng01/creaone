@@ -337,6 +337,10 @@ export interface UsagePanelViewModel {
   scope: "task_ledger" | "turn_only";
   subtitle: string;
   isPaused: boolean;
+  /** 是否已由用户配置任意一项有效硬上限；为 false 时不显示虚假剩余额度或进度条。 */
+  limitsConfigured: boolean;
+  /** 当前已设置的费用预算上限（USD，未设置则为 null）。 */
+  maxCostUsd: number | null;
   controlModeLabel: string | null;
   controlModeBadge: { text: string; tone: "amber" | "green" | "neutral"; tooltip: string } | null;
   badge: {
@@ -472,26 +476,44 @@ export function buildUsagePanelViewModel(
     : `本轮用量：输入 ${turnInput.toLocaleString()} · 输出 ${turnOutput.toLocaleString()} · 总计 ${turnTotal.toLocaleString()} tok`;
 
   // 控制模式标签与徽章
+  const limitsConfigured = Boolean(
+    budget && (
+      budget.limitsConfigured ?? (
+        (budget.limits.maxTotalInputTokens !== null && budget.limits.maxTotalInputTokens > 0) ||
+        (budget.limits.maxUncachedInputTokens !== null && budget.limits.maxUncachedInputTokens > 0) ||
+        (budget.limits.maxCostUsd !== null && budget.limits.maxCostUsd !== undefined && budget.limits.maxCostUsd > 0)
+      )
+    ),
+  );
+  const maxCostUsd = budget?.limits.maxCostUsd && budget.limits.maxCostUsd > 0 ? budget.limits.maxCostUsd : null;
   const controlModeLabel = budget
-    ? (budget.controlMode === "enforced_pre_request" ? "逐请求发送前硬保护" : "流式事后预警")
+    ? limitsConfigured
+      ? (budget.controlMode === "enforced_pre_request" ? "逐请求发送前硬保护" : "流式事后预警")
+      : "未设置预算（仅统计与预警）"
     : null;
   const controlModeBadge = budget
-    ? budget.controlMode === "enforced_pre_request"
+    ? !limitsConfigured
       ? {
-          text: budget.hardCostGuaranteed ? "硬保护" : "部分硬保护",
-          tone: budget.hardCostGuaranteed ? ("green" as const) : ("amber" as const),
-          tooltip: budget.hardCostGuaranteed
-            ? "逐请求发送前硬保护，已确认费率与费用上限"
-            : "逐请求发送前保证 Token 预算上限，费用按参考单价或未知单价保护",
+          text: "仅统计",
+          tone: "neutral" as const,
+          tooltip: "未设置任务预算硬上限，仅统计用量、成本、缓存命中率与异常消耗预警，不会自动暂停任务",
         }
-      : {
-          text: "事后预警",
-          tone: "amber" as const,
-          tooltip: "原生直连，仅支持流式事后预警，不保证硬费用上限",
-        }
+      : budget.controlMode === "enforced_pre_request"
+        ? {
+            text: budget.hardCostGuaranteed ? "硬保护" : "部分硬保护",
+            tone: budget.hardCostGuaranteed ? ("green" as const) : ("amber" as const),
+            tooltip: budget.hardCostGuaranteed
+              ? "逐请求发送前硬保护，已确认费率与费用上限"
+              : "逐请求发送前保证已设置的预算上限，费用按参考单价或未知单价保护",
+          }
+        : {
+            text: "事后预警",
+            tone: "amber" as const,
+            tooltip: "原生直连，仅支持流式事后预警，不保证硬费用上限",
+          }
     : null;
 
-  // 预算细进度条：直接读取 budget.used / limits / remaining，绝不从百分比反推数值
+  // 预算细进度条：仅展示用户或系统明确设置的非 null 正数上限维度，绝不显示虚假剩余额度或进度条
   const budgetBars: UsageBudgetBarView[] = [];
   if (budget) {
     const warnRatio = budget.limits.warningRatio ?? 0.75;
@@ -528,28 +550,43 @@ export function buildUsagePanelViewModel(
       };
     };
 
-    budgetBars.push(
-      makeBar(
-        "total_input_tokens",
-        "输入 Token",
-        budget.used.totalInputTokens,
-        budget.limits.maxTotalInputTokens,
-        budget.remaining.totalInputTokens,
-        "accent",
-        formatCompactNumber,
-        n => `${n.toLocaleString()} tok`,
-      ),
-      makeBar(
-        "uncached_input_tokens",
-        "未命中输入",
-        budget.used.uncachedInputTokens,
-        budget.limits.maxUncachedInputTokens,
-        budget.remaining.uncachedInputTokens,
-        "green",
-        formatCompactNumber,
-        n => `${n.toLocaleString()} tok`,
-      ),
-    );
+    if (
+      budget.limits.maxTotalInputTokens !== null &&
+      budget.limits.maxTotalInputTokens > 0 &&
+      budget.remaining.totalInputTokens !== null
+    ) {
+      budgetBars.push(
+        makeBar(
+          "total_input_tokens",
+          "输入 Token",
+          budget.used.totalInputTokens,
+          budget.limits.maxTotalInputTokens,
+          budget.remaining.totalInputTokens,
+          "accent",
+          formatCompactNumber,
+          n => `${n.toLocaleString()} tok`,
+        ),
+      );
+    }
+
+    if (
+      budget.limits.maxUncachedInputTokens !== null &&
+      budget.limits.maxUncachedInputTokens > 0 &&
+      budget.remaining.uncachedInputTokens !== null
+    ) {
+      budgetBars.push(
+        makeBar(
+          "uncached_input_tokens",
+          "未命中输入",
+          budget.used.uncachedInputTokens,
+          budget.limits.maxUncachedInputTokens,
+          budget.remaining.uncachedInputTokens,
+          "green",
+          formatCompactNumber,
+          n => `${n.toLocaleString()} tok`,
+        ),
+      );
+    }
 
     if (
       budget.limits.maxCostUsd !== null &&
@@ -584,7 +621,16 @@ export function buildUsagePanelViewModel(
         text: budget.pauseReason ?? "任务已达到预算保护上限，增加预算后可从检查点恢复执行。",
       });
     }
-    if (!budget.hardCostGuaranteed) {
+    if (budget.anomalyWarnings?.length) {
+      budget.anomalyWarnings.forEach((warning, idx) => {
+        riskNotices.push({
+          key: `anomaly-${idx}`,
+          severity: "warning",
+          text: warning,
+        });
+      });
+    }
+    if (limitsConfigured && !budget.hardCostGuaranteed) {
       if (budget.controlMode === "advisory_stream") {
         riskNotices.push({
           key: "hard-cost",
@@ -598,7 +644,7 @@ export function buildUsagePanelViewModel(
           key: "hard-cost",
           severity: "warning",
           lead: "单价未知",
-          text: "仅保证 Token 预算保护，不保证费用硬上限。",
+          text: "无法精确计价，仅保证已设置的 Token 预算上限。",
         });
       } else {
         riskNotices.push({
@@ -700,6 +746,8 @@ export function buildUsagePanelViewModel(
     scope,
     subtitle: buildSubtitle(scope, breakdowns),
     isPaused,
+    limitsConfigured,
+    maxCostUsd,
     controlModeLabel,
     controlModeBadge,
     badge: {

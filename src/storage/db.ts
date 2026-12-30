@@ -4195,12 +4195,16 @@ export class Store extends DatabaseConnection {
   loadContextDeliveryRecord(scopeKey: string): import('../runtime/context-delivery.ts').PersistedContextDeliveryRecord | undefined {
     const row = this.get<{
       scopeKey: string; sessionId: string; harnessId: string; externalSessionId: string;
-      routeId: string; permissionCap: string; cwd: string; compactionCursor: number;
+      routeId: string; permissionCap: string; permissionMode: string; cwd: string;
+      compactionCursor: number; nativeCompactionEpoch: number; deliveredCompactionEpoch: number;
       blocksJson: string; updatedAt: string;
     }>(
       `SELECT scope_key AS scopeKey, session_id AS sessionId, harness_id AS harnessId,
               external_session_id AS externalSessionId, route_id AS routeId, permission_cap AS permissionCap,
-              cwd, compaction_cursor AS compactionCursor, blocks_json AS blocksJson, updated_at AS updatedAt
+              permission_mode AS permissionMode, cwd, compaction_cursor AS compactionCursor,
+              native_compaction_epoch AS nativeCompactionEpoch,
+              delivered_compaction_epoch AS deliveredCompactionEpoch,
+              blocks_json AS blocksJson, updated_at AS updatedAt
        FROM context_delivery_fingerprints WHERE scope_key=?`,
       scopeKey,
     );
@@ -4214,8 +4218,11 @@ export class Store extends DatabaseConnection {
         externalSessionId: row.externalSessionId,
         routeId: row.routeId,
         permissionCap: row.permissionCap,
+        permissionMode: row.permissionMode ?? '',
         cwd: row.cwd,
         compactionCursor: row.compactionCursor,
+        nativeCompactionEpoch: row.nativeCompactionEpoch ?? 0,
+        deliveredCompactionEpoch: row.deliveredCompactionEpoch ?? 0,
         blocks: blocks && typeof blocks === 'object' ? blocks : {},
         updatedAt: row.updatedAt,
       };
@@ -4228,20 +4235,24 @@ export class Store extends DatabaseConnection {
   saveContextDeliveryRecord(record: import('../runtime/context-delivery.ts').PersistedContextDeliveryRecord) {
     this.run(
       `INSERT INTO context_delivery_fingerprints(
-         scope_key, session_id, harness_id, external_session_id, route_id, permission_cap, cwd, compaction_cursor, blocks_json, updated_at
-       ) VALUES(?,?,?,?,?,?,?,?,?,?)
+         scope_key, session_id, harness_id, external_session_id, route_id, permission_cap, permission_mode, cwd, compaction_cursor, native_compaction_epoch, delivered_compaction_epoch, blocks_json, updated_at
+       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
        ON CONFLICT(scope_key) DO UPDATE SET
          session_id = excluded.session_id,
          harness_id = excluded.harness_id,
          external_session_id = excluded.external_session_id,
          route_id = excluded.route_id,
          permission_cap = excluded.permission_cap,
+         permission_mode = excluded.permission_mode,
          cwd = excluded.cwd,
          compaction_cursor = excluded.compaction_cursor,
+         native_compaction_epoch = excluded.native_compaction_epoch,
+         delivered_compaction_epoch = excluded.delivered_compaction_epoch,
          blocks_json = excluded.blocks_json,
          updated_at = excluded.updated_at`,
       record.scopeKey, record.sessionId, record.harnessId, record.externalSessionId,
-      record.routeId, record.permissionCap, record.cwd, record.compactionCursor,
+      record.routeId, record.permissionCap, record.permissionMode ?? '', record.cwd,
+      record.compactionCursor, record.nativeCompactionEpoch ?? 0, record.deliveredCompactionEpoch ?? 0,
       JSON.stringify(record.blocks), record.updatedAt,
     );
   }
@@ -5709,6 +5720,22 @@ export class Store extends DatabaseConnection {
       }
     }
     return record;
+  }
+
+  /** 统计指定会话中由 CreaOne 自身发起的辅助模型请求次数（仅返回脱敏计数，不含正文）。 */
+  countUtilityUsageBySession(sessionId: string): { total: number; byKind: Record<string, number> } {
+    const rows = this.all<{ kind: string; count: number }>(
+      `SELECT kind, COUNT(*) AS count FROM utility_usage_logs WHERE session_id = ? GROUP BY kind`,
+      sessionId,
+    );
+    const byKind: Record<string, number> = {};
+    let total = 0;
+    for (const row of rows) {
+      const count = Number(row.count) || 0;
+      byKind[row.kind] = count;
+      total += count;
+    }
+    return { total, byKind };
   }
 
   /** 查询辅助小模型用量聚合与最近 N 条明细（默认 50，上限 200），明确区分未知与部分用量。 */

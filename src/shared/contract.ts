@@ -960,6 +960,32 @@ export interface TurnDiagnosticRecord {
   lateEventsDropped: number;
   autoRetried: boolean;
   settlementReason: string;
+  /** 脱敏上下文投递统计（不含原文、密钥或隐私数据）。 */
+  contextDelivery?: ContextDeliveryDiagnosticSummary;
+}
+
+/** 脱敏上下文投递统计摘要（仅含大小、短哈希、比例、原因与复用状态）。 */
+export interface ContextDeliveryDiagnosticSummary {
+  nativeSessionReuse: 'created' | 'resumed' | 'delta_resumed' | 'fallback_new' | 'switched';
+  reinjectReason: string;
+  nativeCompactionCount: number;
+  creaoneModelRequests: number;
+  totalCandidateBytes: number;
+  totalCandidateChars: number;
+  deliveredBytes: number;
+  deliveredChars: number;
+  skippedBytes: number;
+  skippedChars: number;
+  newOrChangedRatio: number;
+  duplicateSkippedRatio: number;
+  blocks: Array<{
+    key: string;
+    chars: number;
+    bytes: number;
+    digest: string;
+    status: 'delivered' | 'skipped';
+    reason: string;
+  }>;
 }
 
 /** 引擎更新/安装脱敏结构化诊断记录。 */
@@ -3105,14 +3131,18 @@ export interface SessionContinuityEvent {
   skippedContextBlocks?: number;
   deliveredContextBlocks?: number;
   savedContextBytes?: number;
+  /** 脱敏投递统计（分块大小、短哈希、重复/新增比例、重新注入原因、原生复用状态与辅助请求数）。 */
+  contextDelivery?: ContextDeliveryDiagnosticSummary;
 }
 
 export interface TaskBudgetLimit {
   /** 已取消固定生成请求次数硬上限；null/undefined 表示不限制（避免使用无法 JSON 序列化的 Infinity）。 */
   maxGenerationRequests?: number | null;
-  maxTotalInputTokens: number;
-  maxUncachedInputTokens: number;
-  /** 仅当模型单价可确定时启用；null/undefined 表示未设置费用上限。 */
+  /** null/undefined 表示未设置硬上限，仅统计与异常预警。 */
+  maxTotalInputTokens: number | null;
+  /** null/undefined 表示未设置硬上限，仅统计与异常预警。 */
+  maxUncachedInputTokens: number | null;
+  /** 仅当模型单价可确定或用户显式设置时启用；null/undefined 表示未设置费用上限。 */
   maxCostUsd?: number | null;
   /** 软预警百分比（0~1），默认 0.75。 */
   warningRatio?: number;
@@ -3155,6 +3185,10 @@ export interface TaskBudgetSnapshot {
   hardCostGuaranteed: boolean;
   /** 预算守卫能力标识：exact_known_pricing / estimated_pre_request / advisory_stream。 */
   budgetGuardKind?: 'exact_known_pricing' | 'estimated_pre_request' | 'advisory_stream';
+  /** 是否已由用户配置任意一项有效硬上限（为 false 时仅统计与软预警，不暂停）。 */
+  limitsConfigured: boolean;
+  /** 未配置硬上限时的异常消耗软预警提示（仅提醒，绝不触发任务暂停）。 */
+  anomalyWarnings?: string[];
   limits: TaskBudgetLimit;
   used: {
     agentExecutions: number;
@@ -3180,8 +3214,10 @@ export interface TaskBudgetSnapshot {
   remaining: {
     /** 已取消固定生成请求次数硬上限；不限制时固定为 null。 */
     generationRequests?: number | null;
-    totalInputTokens: number;
-    uncachedInputTokens: number;
+    /** 未配置硬上限时固定为 null，绝不展示虚假剩余额度。 */
+    totalInputTokens: number | null;
+    /** 未配置硬上限时固定为 null，绝不展示虚假剩余额度。 */
+    uncachedInputTokens: number | null;
     costUsd: number | null;
   };
   warningDimensions: TaskBudgetDimension[];

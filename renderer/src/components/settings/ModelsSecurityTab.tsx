@@ -2226,22 +2226,53 @@ export const ModelsSecurityTab: React.FC = () => {
                       : "未拉取（离线可用）"}
                   </span>
                 )}
-                <span className="pd-currency-bar" style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                  <label htmlFor="global-display-currency" style={{ color: "var(--text-secondary)" }}>费用显示币种：</label>
-                  <Select
-                    id="global-display-currency"
+                <span className="pd-currency-bar">
+                  <span className="pd-currency-label">费用显示：</span>
+                  <span
+                    className="pd-currency-segmented"
+                    role="radiogroup"
                     aria-label="全局费用显示币种"
-                    value={costDisplayConfig.displayCurrency}
-                    disabled={savingCostDisplay}
-                    onChange={(event) => {
-                      const next = event.target.value === "CNY" ? "CNY" : "USD";
-                      void saveCostDisplayConfig({ displayCurrency: next });
-                    }}
-                    style={{ height: 24, fontSize: "var(--ui-font-xs)", padding: "0 6px" }}
+                    data-testid="global-display-currency"
                   >
-                    <option value="USD">USD（$）</option>
-                    <option value="CNY">CNY（¥）</option>
-                  </Select>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={costDisplayConfig.displayCurrency === "USD"}
+                      disabled={savingCostDisplay}
+                      onClick={() => {
+                        if (costDisplayConfig.displayCurrency !== "USD") {
+                          void saveCostDisplayConfig({ displayCurrency: "USD" });
+                        }
+                      }}
+                    >
+                      美元 $
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={costDisplayConfig.displayCurrency === "CNY"}
+                      disabled={savingCostDisplay}
+                      onClick={() => {
+                        if (costDisplayConfig.displayCurrency !== "CNY") {
+                          void saveCostDisplayConfig({ displayCurrency: "CNY" });
+                        }
+                      }}
+                    >
+                      人民币 ¥
+                    </button>
+                  </span>
+                </span>
+              </div>
+
+              {costDisplayConfig.displayCurrency === "CNY" && (
+                <div className="pd-cny-rate-panel" data-testid="cny-rate-panel">
+                  <span className="pd-cny-rate-info" style={{ color: exchangeRateStatus?.unavailable || exchangeRateStatus?.stale ? "var(--amber)" : "var(--text-muted)" }}>
+                    {(() => {
+                      const usdCny = exchangeRateStatus?.rates.find(r => r.from === "USD" && r.to === "CNY");
+                      if (!usdCny) return `汇率：${formatExchangeRateSourceLabel(exchangeRateStatus?.source)}`;
+                      return `1 USD = ${usdCny.rate} CNY（${formatExchangeRateSourceLabel(usdCny.source)}${usdCny.effectiveDate ? ` · ${usdCny.effectiveDate}` : ""}）`;
+                    })()}
+                  </span>
                   <button
                     type="button"
                     className="btn btn-subtle"
@@ -2252,15 +2283,6 @@ export const ModelsSecurityTab: React.FC = () => {
                   >
                     刷新汇率
                   </button>
-                  {exchangeRateStatus && (
-                    <span style={{ fontSize: "var(--ui-font-xs)", color: exchangeRateStatus.unavailable || exchangeRateStatus.stale ? "var(--amber)" : "var(--text-muted)" }}>
-                      {(() => {
-                        const usdCny = exchangeRateStatus.rates.find(r => r.from === "USD" && r.to === "CNY");
-                        if (!usdCny) return `汇率：${formatExchangeRateSourceLabel(exchangeRateStatus.source)}`;
-                        return `1 USD = ${usdCny.rate} CNY（${formatExchangeRateSourceLabel(usdCny.source)}${usdCny.effectiveDate ? ` · ${usdCny.effectiveDate}` : ""}）`;
-                      })()}
-                    </span>
-                  )}
                   <input
                     type="number"
                     step="0.0001"
@@ -2292,8 +2314,8 @@ export const ModelsSecurityTab: React.FC = () => {
                   >
                     {manualRateDraft.trim() === "" && costDisplayConfig.exchangeRateMode === "manual" ? "恢复自动" : "应用汇率"}
                   </button>
-                </span>
-              </div>
+                </div>
+              )}
 
               <div className="pd-test-bar">
                 {m.models.length > 0 && (

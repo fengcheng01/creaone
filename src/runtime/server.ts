@@ -937,7 +937,7 @@ export async function startRuntime({
     store, writer, native, registry, checkpoints, snapshots, gate, publish: publishTurn, orchestrator, orchestratorMcp, attachments, titles,
     diagnostics, budgetLedger: taskBudgetLedger, prefixDiagnostics: promptCacheDiagnostics, contextDelivery,
     fastshGuidance: context => sessionHostTools.fastshGuidance(context),
-    desktopGuidance: ({ sessionId }) => desktop.promptGuidance(sessionId),
+    desktopGuidance: ({ sessionId, userText }) => desktop.promptGuidance(sessionId, userText !== undefined ? { userText } : undefined),
     releaseFastshSession: sessionId => mcp.releaseFastshSession(sessionId),
     sharedModels,
     externalSessionContinuity: externalSessions,
@@ -1748,6 +1748,21 @@ export async function startRuntime({
 
     if (resource === 'task-budgets' && id && count === 3) {
       const logicalTaskId = decodeURIComponent(id);
+      if (action === 'limits' && method === 'PUT') {
+        const body = await readBody(req, z.strictObject({
+          maxTotalInputTokens: z.number().int().min(1).max(1_000_000_000).nullable().optional(),
+          maxUncachedInputTokens: z.number().int().min(1).max(500_000_000).nullable().optional(),
+          maxCostUsd: z.number().min(0.0001).max(10_000).nullable().optional(),
+          reason: z.string().max(240).optional(),
+        }));
+        const costConfig = store.costDisplayConfig();
+        const rateStatus = exchangeRates.getStatus(costConfig);
+        send(res, taskBudgetLedger.configureBudget(logicalTaskId, body, {
+          targetCurrency: costConfig.displayCurrency,
+          fallbackRates: rateStatus.rates,
+        }));
+        return;
+      }
       if (action === 'increase' && method === 'POST') {
         const body = await readBody(req, z.strictObject({
           addedRequests: z.number().int().min(0).max(5_000).optional(),
@@ -1756,7 +1771,12 @@ export async function startRuntime({
           addedCostUsd: z.number().min(0).max(1_000).optional(),
           reason: z.string().max(240).optional(),
         }));
-        send(res, taskBudgetLedger.increaseBudget(logicalTaskId, body));
+        const costConfig = store.costDisplayConfig();
+        const rateStatus = exchangeRates.getStatus(costConfig);
+        send(res, taskBudgetLedger.increaseBudget(logicalTaskId, body, {
+          targetCurrency: costConfig.displayCurrency,
+          fallbackRates: rateStatus.rates,
+        }));
         return;
       }
       if (action === 'diagnostics' && method === 'GET') {

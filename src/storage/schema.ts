@@ -63,8 +63,11 @@ const schema = /* sql */ `
     external_session_id TEXT NOT NULL DEFAULT '',
     route_id TEXT NOT NULL DEFAULT '',
     permission_cap TEXT NOT NULL DEFAULT '',
+    permission_mode TEXT NOT NULL DEFAULT '',
     cwd TEXT NOT NULL DEFAULT '',
     compaction_cursor INTEGER NOT NULL DEFAULT 0,
+    native_compaction_epoch INTEGER NOT NULL DEFAULT 0,
+    delivered_compaction_epoch INTEGER NOT NULL DEFAULT 0,
     blocks_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
@@ -1430,6 +1433,11 @@ export function migrate(db: DatabaseSync): void {
     addMissingColumns(db, 'session_harness_bindings', {
       receiver_version: 'INTEGER NOT NULL DEFAULT 0',
       route_id: "TEXT NOT NULL DEFAULT ''",
+    });
+    addMissingColumns(db, 'context_delivery_fingerprints', {
+      permission_mode: "TEXT NOT NULL DEFAULT ''",
+      native_compaction_epoch: 'INTEGER NOT NULL DEFAULT 0',
+      delivered_compaction_epoch: 'INTEGER NOT NULL DEFAULT 0',
     });
     const externalMessageColumns = db.prepare('PRAGMA table_info(external_session_messages)').all().map(column => column.name);
     addMissingColumns(db, 'external_session_messages', {

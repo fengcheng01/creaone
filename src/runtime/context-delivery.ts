@@ -4,8 +4,55 @@ import { createHash } from 'node:crypto';
 export interface ContextBlock {
   /** 本轮用户明确指定的指令，即使内容未变也要送达。 */
   alwaysDeliver?: boolean;
+  /** 外部引擎发生原生上下文压缩后，是否需要按需重新投递该块。 */
+  reinjectAfterNativeCompaction?: boolean;
   key: string;
   content: string;
+}
+
+export type ContextDeliveryBlockReason =
+  | 'first_delivery'
+  | 'changed'
+  | 'always_deliver'
+  | 'rebuilt'
+  | 'native_compacted'
+  | 'unchanged';
+
+export type ContextDeliveryReinjectReason =
+  | 'none'
+  | 'no_history'
+  | 'external_session_changed'
+  | 'route_changed'
+  | 'permission_changed'
+  | 'cwd_changed'
+  | 'compacted'
+  | 'native_compacted'
+  | 'harness_changed'
+  | 'resume_fallback'
+  | 'blocks_changed'
+  | 'explicit_always';
+
+export interface ContextDeliveryBlockTelemetry {
+  key: string;
+  chars: number;
+  bytes: number;
+  digest: string;
+  status: 'delivered' | 'skipped';
+  reason: ContextDeliveryBlockReason;
+}
+
+/** 脱敏投递统计（绝不包含原文、密钥或隐私数据）。 */
+export interface ContextDeliveryTelemetry {
+  blocks: ContextDeliveryBlockTelemetry[];
+  totalCandidateBytes: number;
+  totalCandidateChars: number;
+  deliveredBytes: number;
+  deliveredChars: number;
+  skippedBytes: number;
+  skippedChars: number;
+  newOrChangedRatio: number;
+  duplicateSkippedRatio: number;
+  reinjectReason: ContextDeliveryReinjectReason;
 }
 
 export interface ContextDeliveryScope {
@@ -18,8 +65,12 @@ export interface ContextDeliveryScope {
   requireExternalSessionMatch?: boolean;
   routeId?: string;
   permissionCap?: string;
+  /** 会话权限模式（standard / workspace / full），切换后须重新确认受影响指令。 */
+  permissionMode?: string;
   cwd?: string;
   compactionCursor?: number;
+  /** 外部引擎原生上下文压缩代次（被动感知，递增时仅重投必要恢复块，不触发全量重建）。 */
+  nativeCompactionEpoch?: number;
 }
 
 export interface PersistedContextDeliveryRecord {
@@ -29,8 +80,13 @@ export interface PersistedContextDeliveryRecord {
   externalSessionId: string;
   routeId: string;
   permissionCap: string;
+  permissionMode?: string;
   cwd: string;
   compactionCursor: number;
+  /** 外部引擎已发生的原生上下文压缩总次数（权威最新代次）。 */
+  nativeCompactionEpoch?: number;
+  /** 最近一次确认送达的恢复块所对应的原生压缩代次。 */
+  deliveredCompactionEpoch?: number;
   blocks: Record<string, string>;
   updatedAt: string;
 }
@@ -44,7 +100,7 @@ export interface ContextDeliveryPersistence {
 
 export interface ContextDeliveryPlan {
   scope: ContextDeliveryScope;
-  /** 本次需要真正投递的上下文块（首次、环境失效或哈希变化）。 */
+  /** 本次需要真正投递的上下文块（首次、环境失效、原生压缩按需恢复或哈希变化）。 */
   toDeliver: ContextBlock[];
   /** 因未变化且原上下文仍有效而跳过的上下文块键名。 */
   skippedKeys: string[];
@@ -52,9 +108,11 @@ export interface ContextDeliveryPlan {
   savedBytes: number;
   /** 是否因会话重建、压缩、路由/权限/目录变化导致全量重投。 */
   rebuilt: boolean;
-  invalidateReason?: 'no_history' | 'external_session_changed' | 'route_changed' | 'permission_changed' | 'cwd_changed' | 'compacted' | 'harness_changed';
+  invalidateReason?: 'no_history' | 'external_session_changed' | 'route_changed' | 'permission_changed' | 'cwd_changed' | 'compacted' | 'native_compacted' | 'harness_changed';
   /** 全部候选块的最新哈希映射（仅在 commitDelivery 时落库，严禁在计划阶段提前写入）。 */
   pendingHashes: Record<string, string>;
+  /** 脱敏投递统计明细（仅记录大小、短哈希与原因）。 */
+  telemetry: ContextDeliveryTelemetry;
 }
 
 /** 计算文本块的稳定 SHA-256 短指纹（前 16 位十六进制）。 */
@@ -62,11 +120,18 @@ export function contextBlockDigest(content: string): string {
   return createHash('sha256').update(content).digest('hex').slice(0, 16);
 }
 
+function roundRatio(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  if (value >= 1) return 1;
+  return Math.round(value * 10_000) / 10_000;
+}
+
 /**
- * 参考 Orca PR #71711 的持久化上下文增量投递追踪器：
- * - 按作用域（会话 + 引擎 + 原生线程 + 路由 + 权限 + 目录 + 压缩游标）持久化已送达块哈希；
+ * 持久化上下文增量投递追踪器：
+ * - 按作用域（会话 + 引擎 + 原生线程 + 路由 + 权限 + 目录 + 压缩游标 + 原生压缩代次）持久化已送达块哈希；
  * - 计划阶段仅比对差异并产出增量块，绝不提前标记已送达；
  * - 仅在引擎确认接收（delivered）后调用 commitDelivery 落库，失败或中止不会吞掉上下文；
+ * - 外部引擎原生上下文压缩时仅重投标记为 reinjectAfterNativeCompaction 的必要恢复块；
  * - 压缩、重建、换模型/路由、权限变更、切项目或回滚时按实际失效范围重新投递。
  */
 export class ContextDeliveryTracker {
@@ -86,12 +151,58 @@ export class ContextDeliveryTracker {
     return this.memory.get(scopeKey);
   }
 
+  /** 读取当前作用域记录的原生上下文压缩代次（无记录时为 0）。 */
+  getNativeCompactionEpoch(scopeKey: string): number {
+    return this.load(scopeKey)?.nativeCompactionEpoch ?? 0;
+  }
+
+  /**
+   * 外部引擎发生原生上下文压缩时递增代次并持久化（不清空原生会话 ID，不触发全量历史重投）。
+   */
+  recordNativeCompaction(scopeKey: string, fallbackScope?: Partial<Pick<ContextDeliveryScope, 'sessionId' | 'harnessId' | 'externalSessionId'>>): number {
+    const existing = this.load(scopeKey);
+    const nextEpoch = (existing?.nativeCompactionEpoch ?? 0) + 1;
+    if (existing) {
+      const updated: PersistedContextDeliveryRecord = {
+        ...existing,
+        nativeCompactionEpoch: nextEpoch,
+        updatedAt: new Date().toISOString(),
+      };
+      this.memory.set(scopeKey, updated);
+      this.persistence?.saveContextDeliveryRecord(updated);
+      return nextEpoch;
+    }
+    if (fallbackScope?.sessionId && fallbackScope?.harnessId) {
+      const seeded: PersistedContextDeliveryRecord = {
+        scopeKey,
+        sessionId: fallbackScope.sessionId,
+        harnessId: fallbackScope.harnessId,
+        externalSessionId: fallbackScope.externalSessionId ?? '',
+        routeId: '',
+        permissionCap: '',
+        permissionMode: '',
+        cwd: '',
+        compactionCursor: 0,
+        nativeCompactionEpoch: nextEpoch,
+        deliveredCompactionEpoch: 0,
+        blocks: {},
+        updatedAt: new Date().toISOString(),
+      };
+      this.memory.set(scopeKey, seeded);
+      this.persistence?.saveContextDeliveryRecord(seeded);
+    }
+    return nextEpoch;
+  }
+
   private checkInvalidation(
     existing: PersistedContextDeliveryRecord | undefined,
     scope: ContextDeliveryScope,
   ): ContextDeliveryPlan['invalidateReason'] {
     if (!existing) return 'no_history';
     if (existing.harnessId !== scope.harnessId) return 'harness_changed';
+    if ((scope.routeId ?? '') !== existing.routeId) return 'route_changed';
+    if ((scope.permissionCap ?? '') !== existing.permissionCap) return 'permission_changed';
+    if ((scope.permissionMode ?? '') !== (existing.permissionMode ?? '')) return 'permission_changed';
     const nextExt = scope.externalSessionId ?? '';
     const prevExt = existing.externalSessionId ?? '';
     // 新建 Worker 或缺失原生会话 ID 时严禁沿用旧原生会话的已投递记录。
@@ -101,21 +212,23 @@ export class ContextDeliveryTracker {
     if (prevExt !== nextExt) {
       return 'external_session_changed';
     }
-    if ((scope.routeId ?? '') !== existing.routeId) return 'route_changed';
-    if ((scope.permissionCap ?? '') !== existing.permissionCap) return 'permission_changed';
     if ((scope.cwd ?? '') !== existing.cwd) return 'cwd_changed';
     if ((scope.compactionCursor ?? 0) !== existing.compactionCursor) return 'compacted';
+    const latestEpoch = Math.max(existing.nativeCompactionEpoch ?? 0, scope.nativeCompactionEpoch ?? 0);
+    if ((existing.deliveredCompactionEpoch ?? 0) < latestEpoch) return 'native_compacted';
     return undefined;
   }
 
   /**
    * 计算本轮需要投递的增量上下文块（只读计算，不更新持久化状态）。
+   * 若仅发生外部引擎原生上下文压缩，则不标记全量重建，仅重投必要恢复块及内容变化块。
    */
   planDelivery(scope: ContextDeliveryScope, rawBlocks: readonly ContextBlock[]): ContextDeliveryPlan {
     const blocks = rawBlocks.filter(item => item.key && item.content.trim().length > 0);
     const existing = this.load(scope.scopeKey);
     const invalidateReason = this.checkInvalidation(existing, scope);
-    const rebuilt = Boolean(invalidateReason);
+    const nativeCompacted = invalidateReason === 'native_compacted';
+    const rebuilt = Boolean(invalidateReason && !nativeCompacted);
     const prevHashes = rebuilt ? {} : (existing?.blocks ?? {});
 
     const toDeliver: ContextBlock[] = [];
@@ -123,16 +236,66 @@ export class ContextDeliveryTracker {
     let savedBytes = 0;
     const pendingHashes: Record<string, string> = {};
 
+    const telemetryBlocks: ContextDeliveryBlockTelemetry[] = [];
+    let totalCandidateBytes = 0;
+    let totalCandidateChars = 0;
+    let deliveredBytes = 0;
+    let deliveredChars = 0;
+    let skippedChars = 0;
+    let hasChanged = false;
+    let hasAlways = false;
+
     for (const block of blocks) {
       const digest = contextBlockDigest(block.content);
+      const bytes = Buffer.byteLength(block.content, 'utf8');
+      const chars = block.content.length;
       pendingHashes[block.key] = digest;
-      if (!block.alwaysDeliver && !rebuilt && prevHashes[block.key] === digest) {
-        skippedKeys.push(block.key);
-        savedBytes += Buffer.byteLength(block.content, 'utf8');
-      } else {
+      totalCandidateBytes += bytes;
+      totalCandidateChars += chars;
+
+      const prevDigest = prevHashes[block.key];
+      const unchanged = prevDigest === digest;
+      let shouldDeliver = false;
+      let reason: ContextDeliveryBlockReason = 'unchanged';
+
+      if (rebuilt) {
+        shouldDeliver = true;
+        reason = invalidateReason === 'no_history' ? 'first_delivery' : 'rebuilt';
+      } else if (block.alwaysDeliver) {
+        shouldDeliver = true;
+        reason = 'always_deliver';
+        hasAlways = true;
+      } else if (nativeCompacted && block.reinjectAfterNativeCompaction) {
+        shouldDeliver = true;
+        reason = 'native_compacted';
+      } else if (!unchanged) {
+        shouldDeliver = true;
+        reason = prevDigest === undefined ? 'first_delivery' : 'changed';
+        hasChanged = true;
+      }
+
+      if (shouldDeliver) {
         toDeliver.push(block);
+        deliveredBytes += bytes;
+        deliveredChars += chars;
+        telemetryBlocks.push({ key: block.key, chars, bytes, digest, status: 'delivered', reason });
+      } else {
+        skippedKeys.push(block.key);
+        savedBytes += bytes;
+        skippedChars += chars;
+        telemetryBlocks.push({ key: block.key, chars, bytes, digest, status: 'skipped', reason: 'unchanged' });
       }
     }
+
+    const reinjectReason: ContextDeliveryReinjectReason = invalidateReason
+      ? invalidateReason
+      : toDeliver.length === 0
+        ? 'none'
+        : hasChanged
+          ? 'blocks_changed'
+          : hasAlways
+            ? 'explicit_always'
+            : 'blocks_changed';
 
     return {
       scope,
@@ -142,12 +305,114 @@ export class ContextDeliveryTracker {
       rebuilt,
       ...(invalidateReason ? { invalidateReason } : {}),
       pendingHashes,
+      telemetry: {
+        blocks: telemetryBlocks,
+        totalCandidateBytes,
+        totalCandidateChars,
+        deliveredBytes,
+        deliveredChars,
+        skippedBytes: savedBytes,
+        skippedChars,
+        newOrChangedRatio: totalCandidateBytes > 0 ? roundRatio(deliveredBytes / totalCandidateBytes) : 0,
+        duplicateSkippedRatio: totalCandidateBytes > 0 ? roundRatio(savedBytes / totalCandidateBytes) : 0,
+        reinjectReason,
+      },
     };
   }
 
   /**
+   * 为运行时动态确认后才挂载的额外块（如 ACP/Pi 握手后的宿主指引）做去重计划，并合并进主计划。
+   */
+  planAdditionalBlocks(
+    basePlan: ContextDeliveryPlan,
+    rawBlocks: readonly ContextBlock[],
+  ): { toDeliver: ContextBlock[]; mergedPlan: ContextDeliveryPlan } {
+    const blocks = rawBlocks.filter(item => item.key && item.content.trim().length > 0);
+    if (!blocks.length) return { toDeliver: [], mergedPlan: basePlan };
+    const existing = this.load(basePlan.scope.scopeKey);
+    const nativeCompacted = basePlan.invalidateReason === 'native_compacted';
+    const prevHashes = basePlan.rebuilt ? {} : (existing?.blocks ?? {});
+
+    const toDeliver: ContextBlock[] = [];
+    const addedSkippedKeys: string[] = [];
+    let addedSavedBytes = 0;
+    let addedSavedChars = 0;
+    let addedDeliveredBytes = 0;
+    let addedDeliveredChars = 0;
+    let addedTotalBytes = 0;
+    let addedTotalChars = 0;
+    const addedHashes: Record<string, string> = {};
+    const addedTelemetry: ContextDeliveryBlockTelemetry[] = [];
+
+    for (const block of blocks) {
+      if (Object.hasOwn(basePlan.pendingHashes, block.key)) continue;
+      const digest = contextBlockDigest(block.content);
+      const bytes = Buffer.byteLength(block.content, 'utf8');
+      const chars = block.content.length;
+      addedHashes[block.key] = digest;
+      addedTotalBytes += bytes;
+      addedTotalChars += chars;
+      const prevDigest = prevHashes[block.key];
+      const shouldDeliver = basePlan.rebuilt
+        || Boolean(block.alwaysDeliver)
+        || (nativeCompacted && Boolean(block.reinjectAfterNativeCompaction))
+        || prevDigest !== digest;
+      const reason: ContextDeliveryBlockReason = basePlan.rebuilt
+        ? (basePlan.invalidateReason === 'no_history' ? 'first_delivery' : 'rebuilt')
+        : block.alwaysDeliver
+          ? 'always_deliver'
+          : (nativeCompacted && block.reinjectAfterNativeCompaction)
+            ? 'native_compacted'
+            : prevDigest !== digest
+              ? (prevDigest === undefined ? 'first_delivery' : 'changed')
+              : 'unchanged';
+      if (shouldDeliver) {
+        toDeliver.push(block);
+        addedDeliveredBytes += bytes;
+        addedDeliveredChars += chars;
+        addedTelemetry.push({ key: block.key, chars, bytes, digest, status: 'delivered', reason });
+      } else {
+        addedSkippedKeys.push(block.key);
+        addedSavedBytes += bytes;
+        addedSavedChars += chars;
+        addedTelemetry.push({ key: block.key, chars, bytes, digest, status: 'skipped', reason: 'unchanged' });
+      }
+    }
+
+    const totalCandidateBytes = basePlan.telemetry.totalCandidateBytes + addedTotalBytes;
+    const totalCandidateChars = basePlan.telemetry.totalCandidateChars + addedTotalChars;
+    const deliveredBytes = basePlan.telemetry.deliveredBytes + addedDeliveredBytes;
+    const deliveredChars = basePlan.telemetry.deliveredChars + addedDeliveredChars;
+    const skippedBytes = basePlan.telemetry.skippedBytes + addedSavedBytes;
+    const skippedChars = basePlan.telemetry.skippedChars + addedSavedChars;
+    const allToDeliver = [...basePlan.toDeliver, ...toDeliver];
+    const mergedPlan: ContextDeliveryPlan = {
+      ...basePlan,
+      toDeliver: allToDeliver,
+      skippedKeys: [...basePlan.skippedKeys, ...addedSkippedKeys],
+      savedBytes: basePlan.savedBytes + addedSavedBytes,
+      pendingHashes: { ...basePlan.pendingHashes, ...addedHashes },
+      telemetry: {
+        blocks: [...basePlan.telemetry.blocks, ...addedTelemetry],
+        totalCandidateBytes,
+        totalCandidateChars,
+        deliveredBytes,
+        deliveredChars,
+        skippedBytes,
+        skippedChars,
+        newOrChangedRatio: totalCandidateBytes > 0 ? roundRatio(deliveredBytes / totalCandidateBytes) : 0,
+        duplicateSkippedRatio: totalCandidateBytes > 0 ? roundRatio(skippedBytes / totalCandidateBytes) : 0,
+        reinjectReason: basePlan.telemetry.reinjectReason === 'none' && toDeliver.length > 0
+          ? 'blocks_changed'
+          : basePlan.telemetry.reinjectReason,
+      },
+    };
+    return { toDeliver, mergedPlan };
+  }
+
+  /**
    * 仅在引擎确认接收本轮输入后提交已送达哈希记录；
-   * 若本轮为增量投递，则保留之前已送达且未被本次移除的块哈希。
+   * 以本次活跃候选块全集为准（不再无限保留已消失块的旧哈希，避免动态块移除再恢复时漏投）。
    */
   commitDelivery(plan: ContextDeliveryPlan, actualExternalSessionId?: string) {
     const existing = plan.rebuilt ? undefined : this.load(plan.scope.scopeKey);
@@ -157,10 +422,7 @@ export class ContextDeliveryTracker {
       this.invalidateScope(plan.scope.scopeKey);
       return;
     }
-    const mergedBlocks: Record<string, string> = {
-      ...(existing?.blocks ?? {}),
-      ...plan.pendingHashes,
-    };
+    const nextEpoch = Math.max(plan.scope.nativeCompactionEpoch ?? 0, existing?.nativeCompactionEpoch ?? 0);
     const record: PersistedContextDeliveryRecord = {
       scopeKey: plan.scope.scopeKey,
       sessionId: plan.scope.sessionId,
@@ -168,9 +430,12 @@ export class ContextDeliveryTracker {
       externalSessionId: resolvedExt,
       routeId: plan.scope.routeId ?? '',
       permissionCap: plan.scope.permissionCap ?? '',
+      permissionMode: plan.scope.permissionMode ?? '',
       cwd: plan.scope.cwd ?? '',
       compactionCursor: plan.scope.compactionCursor ?? 0,
-      blocks: mergedBlocks,
+      nativeCompactionEpoch: nextEpoch,
+      deliveredCompactionEpoch: nextEpoch,
+      blocks: { ...plan.pendingHashes },
       updatedAt: new Date().toISOString(),
     };
     this.memory.set(plan.scope.scopeKey, record);

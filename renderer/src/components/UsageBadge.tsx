@@ -65,6 +65,8 @@ export function UsageBadge({ turnId, stopping: stopRequested = false }: { turnId
   const [open, setOpen] = useState(false);
   const [actionFeedback, setActionFeedback] = useState<ActionFeedback | null>(null);
   const [localBudgetOverride, setLocalBudgetOverride] = useState<TaskBudgetSnapshot | null>(null);
+  const [costBudgetDraft, setCostBudgetDraft] = useState("");
+  const [editingCostBudget, setEditingCostBudget] = useState(false);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -75,6 +77,8 @@ export function UsageBadge({ turnId, stopping: stopRequested = false }: { turnId
   useEffect(() => {
     setLocalBudgetOverride(null);
     setActionFeedback(null);
+    setEditingCostBudget(false);
+    setCostBudgetDraft("");
   }, [logicalTaskId]);
 
   const [now, setNow] = useState(Date.now);
@@ -114,16 +118,64 @@ export function UsageBadge({ turnId, stopping: stopRequested = false }: { turnId
     budgetOverride: localBudgetOverride,
   });
 
+  const usdToCnyRate = costDisplay.rates.find(r => r.from === "USD" && r.to === "CNY" && r.rate > 0)?.rate;
+  const activeCostCurrency = costDisplay.displayCurrency === "CNY" && usdToCnyRate ? "CNY" : "USD";
+  const activeCurrencySymbol = activeCostCurrency === "CNY" ? "¥" : "$";
+
+  const handleSaveCostBudget = async (clear = false) => {
+    if (!row.logicalTaskId || busy) return;
+    let maxCostUsd: number | null = null;
+    if (!clear) {
+      const parsed = Number(costBudgetDraft.trim());
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        setActionFeedback({ tone: "error", text: "请输入大于 0 的费用预算金额。" });
+        return;
+      }
+      maxCostUsd = activeCostCurrency === "CNY" && usdToCnyRate
+        ? Math.round((parsed / usdToCnyRate) * 1_000_000) / 1_000_000
+        : Math.round(parsed * 1_000_000) / 1_000_000;
+    }
+    setBusy(true);
+    setActionFeedback(null);
+    try {
+      const updated = await apiClient.updateTaskBudgetLimits(row.logicalTaskId, {
+        maxCostUsd,
+        reason: clear ? "用户在用量面板清除费用预算" : "用户在用量面板设置费用预算",
+      });
+      setLocalBudgetOverride(updated);
+      patchBudgetSnapshot(row.logicalTaskId, updated);
+      void refreshSessionUsage(row.sessionId);
+      setEditingCostBudget(false);
+      setCostBudgetDraft("");
+      setActionFeedback({
+        tone: "success",
+        text: clear
+          ? "已清除费用预算上限，当前仅统计用量、成本与异常预警。"
+          : `已设置费用预算上限为 ${formatDisplayAmount(maxCostUsd!, "USD", costDisplay)}。`,
+      });
+    } catch (error) {
+      setActionFeedback({
+        tone: "error",
+        text: error instanceof Error ? error.message : "保存费用预算失败",
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleIncreaseBudget = async () => {
     if (!row.logicalTaskId || busy) return;
     setBusy(true);
     setActionFeedback(null);
     try {
-      const updated = await apiClient.increaseTaskBudget(row.logicalTaskId, {
-        addedInputTokens: 6_000_000,
-        addedUncachedInputTokens: 1_500_000,
-        reason: "用户在用量面板手动增加预算",
-      });
+      const isCostPause = row.budget?.pauseDimension === "cost_usd" || localBudgetOverride?.pauseDimension === "cost_usd";
+      const updated = await apiClient.increaseTaskBudget(row.logicalTaskId, isCostPause
+        ? { addedCostUsd: 5, reason: "用户在用量面板手动追加费用预算" }
+        : {
+            addedInputTokens: 6_000_000,
+            addedUncachedInputTokens: 1_500_000,
+            reason: "用户在用量面板手动增加预算",
+          });
       setLocalBudgetOverride(updated);
       patchBudgetSnapshot(row.logicalTaskId, updated);
       void refreshSessionUsage(row.sessionId);
@@ -310,43 +362,106 @@ export function UsageBadge({ turnId, stopping: stopRequested = false }: { turnId
                 </div>
               </section>
 
-              {vm.budgetBars.length > 0 && (
+              {(vm.scope === "task_ledger" || vm.budgetBars.length > 0 || vm.riskNotices.length > 0) && (
                 <section className="usage-section" data-testid="usage-budget-summary">
                   <div className="usage-section-title">
                     <h3>预算使用</h3>
-                    {vm.controlModeBadge && (
-                      <span
-                        className={`usage-mode-badge is-${vm.controlModeBadge.tone}`}
-                        title={vm.controlModeBadge.tooltip}
-                      >
-                        {vm.controlModeBadge.text}
-                      </span>
-                    )}
+                    <div className="usage-budget-head-actions">
+                      {vm.controlModeBadge && (
+                        <span
+                          className={`usage-mode-badge is-${vm.controlModeBadge.tone}`}
+                          title={vm.controlModeBadge.tooltip}
+                        >
+                          {vm.controlModeBadge.text}
+                        </span>
+                      )}
+                      {row.logicalTaskId && !editingCostBudget && (
+                        <button
+                          type="button"
+                          className="usage-link-btn"
+                          onClick={() => {
+                            if (vm.maxCostUsd !== null) {
+                              const draftVal = activeCostCurrency === "CNY" && usdToCnyRate
+                                ? (vm.maxCostUsd * usdToCnyRate).toFixed(2)
+                                : vm.maxCostUsd.toFixed(2);
+                              setCostBudgetDraft(draftVal);
+                            } else {
+                              setCostBudgetDraft("");
+                            }
+                            setEditingCostBudget(true);
+                          }}
+                        >
+                          {vm.maxCostUsd !== null ? "修改预算" : "设置费用预算"}
+                        </button>
+                      )}
+                    </div>
                   </div>
 
-                  <div className="usage-budget-list">
-                    {vm.budgetBars.map(bar => (
-                      <div key={bar.dimension} className={`usage-budget-row is-${bar.status}`} data-budget-dimension={bar.dimension}>
-                        <span className="usage-budget-name">{bar.label}</span>
-                        <span className="usage-budget-value" title={bar.tooltip}>
-                          <b>{bar.usedText}</b> / {bar.limitText} · 剩 {bar.remainingText}
-                        </span>
-                        <div
-                          className="usage-track"
-                          role="progressbar"
-                          aria-label={bar.label}
-                          aria-valuemin={0}
-                          aria-valuemax={bar.ariaValueMax}
-                          aria-valuenow={bar.ariaValueNow}
-                        >
+                  {!vm.limitsConfigured && vm.budgetBars.length === 0 && (
+                    <p className="usage-budget-unset" data-testid="usage-budget-unset">
+                      未设置预算 — 仅统计用量、成本、缓存命中率与异常消耗预警，不会自动暂停任务。
+                    </p>
+                  )}
+
+                  {vm.budgetBars.length > 0 && (
+                    <div className="usage-budget-list">
+                      {vm.budgetBars.map(bar => (
+                        <div key={bar.dimension} className={`usage-budget-row is-${bar.status}`} data-budget-dimension={bar.dimension}>
+                          <span className="usage-budget-name">{bar.label}</span>
+                          <span className="usage-budget-value" title={bar.tooltip}>
+                            <b>{bar.usedText}</b> / {bar.limitText} · 剩 {bar.remainingText}
+                          </span>
                           <div
-                            className={`usage-fill is-${bar.fillTone}`}
-                            style={{ width: `${bar.percent.toFixed(2)}%` }}
-                          />
+                            className="usage-track"
+                            role="progressbar"
+                            aria-label={bar.label}
+                            aria-valuemin={0}
+                            aria-valuemax={bar.ariaValueMax}
+                            aria-valuenow={bar.ariaValueNow}
+                          >
+                            <div
+                              className={`usage-fill is-${bar.fillTone}`}
+                              style={{ width: `${bar.percent.toFixed(2)}%` }}
+                            />
+                          </div>
                         </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {editingCostBudget && row.logicalTaskId && (
+                    <div className="usage-budget-editor" data-testid="usage-cost-budget-editor">
+                      <label className="usage-budget-editor-label" htmlFor="usage-cost-budget-input">
+                        费用上限（{activeCostCurrency} {activeCurrencySymbol}）
+                      </label>
+                      <div className="usage-budget-editor-row">
+                        <input
+                          id="usage-cost-budget-input"
+                          type="number"
+                          min="0.01"
+                          step="0.1"
+                          placeholder={activeCostCurrency === "CNY" ? "例如 50" : "例如 10"}
+                          value={costBudgetDraft}
+                          onChange={e => setCostBudgetDraft(e.target.value)}
+                          disabled={busy}
+                        />
+                        <button type="button" className="usage-btn is-primary" disabled={busy} onClick={() => void handleSaveCostBudget(false)}>
+                          保存
+                        </button>
+                        {vm.maxCostUsd !== null && (
+                          <button type="button" className="usage-btn" disabled={busy} onClick={() => void handleSaveCostBudget(true)}>
+                            清除
+                          </button>
+                        )}
+                        <button type="button" className="usage-btn is-secondary" disabled={busy} onClick={() => setEditingCostBudget(false)}>
+                          取消
+                        </button>
                       </div>
-                    ))}
-                  </div>
+                      {costDisplay.displayCurrency === "CNY" && !usdToCnyRate && (
+                        <p className="usage-meta-note">当前暂无可用 USD→CNY 汇率，请输入美元（USD）金额。</p>
+                      )}
+                    </div>
+                  )}
 
                   {vm.riskNotices.length > 0 && (
                     <div className="usage-risk-list">

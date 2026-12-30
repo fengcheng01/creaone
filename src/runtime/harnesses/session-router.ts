@@ -8,7 +8,8 @@ import {
 } from '../../platform/paths.ts';
 import { NATIVE_HARNESS } from '../../shared/contract.ts';
 import type {
-  AttachmentInput, AttachmentMeta, AutonomousTurnSnapshot, CollaborationMode, HandoffFallbackReason, HandoffMode,
+  AttachmentInput, AttachmentMeta, AutonomousTurnSnapshot, CollaborationMode, ContextDeliveryDiagnosticSummary,
+  HandoffFallbackReason, HandoffMode,
   HarnessHandoffOutcome, HarnessHandoffResultPayload, HarnessId, HarnessSwitchedPayload, Input, MessageInput, ModelProvider,
   MessageReplyReference,
   Publish, ReasoningLevel, Role, ToolGroupId,
@@ -73,6 +74,7 @@ import {
 import type { SharedModelRouter, SharedModelLease } from '../shared-model-router.ts';
 import type { ExternalSessionCompletedTurn, ExternalSessionContinuity } from '../external-sessions.ts';
 import type { RuntimeDiagnosticsStore } from '../runtime-diagnostics.ts';
+import { hasDesktopTaskIntent } from '../../tools/desktop-tools.ts';
 import {
   decisionLifecyclePhase, evaluateTurnSettlement, isSideEffectToolName, mergeOutcomeEvidence,
   type HarnessTurnOutcomeEvidence,
@@ -107,17 +109,76 @@ function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> 
     );
   });
 }
+const webTaskIntentPattern = /(?:网页|网站|网址|链接|浏览器|搜索|检索|打开.*页|抓取|爬|访问|文档站|博客|新闻|论坛|github\.com|https?:\/\/|www\.|\b(?:url|http|browser|webpage|website|search|fetch|browse|open\s+page)\b)/iu;
+const officeTaskIntentPattern = /(?:word|excel|pdf|ppt|pptx|docx|xlsx|csv|电子表格|表格预览|幻灯片|演示文稿|报告导出|排版|工作报告|周报|月报)/iu;
+
+/** 按实际就绪插件与任务意图组装精简的宿主工具可用性说明（不重复罗列与任务无关的模块）。 */
+function buildHostToolAvailabilityNote(options: {
+  readyPlugins: ReadonlySet<string>;
+  desktopEnabled: boolean;
+  userText: string;
+  includeOrchestrationHint: boolean;
+}): string {
+  const { readyPlugins, desktopEnabled, userText, includeOrchestrationHint } = options;
+  const caps: string[] = [];
+  if (readyPlugins.has('office-suite') && officeTaskIntentPattern.test(userText)) {
+    caps.push('办公工具（office_read_*/office_export_*/emit_table_preview）');
+  }
+  if (readyPlugins.has('work-browser') && webTaskIntentPattern.test(userText)) {
+    caps.push('工作浏览器（browser_*）');
+  }
+  if (desktopEnabled && hasDesktopTaskIntent(userText)) {
+    caps.push('本机桌面窗口工具（desktop_*）');
+  }
+  if (!caps.length) {
+    return 'CreaOne 宿主工具遵守当前会话审批权限，可用性以本次工具列表为准。' +
+      (includeOrchestrationHint ? '编码写入任务默认在独立 Git 工作树完成，由用户在 Diff 面板采纳。' : '');
+  }
+  return `当前相关的 CreaOne 工具（${caps.join('、')}）遵守当前会话审批权限，可用性以本次工具列表为准。` +
+    (includeOrchestrationHint ? '需要处理文档或工作浏览器时可直接调用，也可派单给 creaone-native。编码写入任务默认在独立 Git 工作树完成，由用户在 Diff 面板采纳。' : '');
+}
+
 const orchestrationInstructions = '可通过 creaone-orchestrator 查询可用引擎、并发派单、等待、读取或中止任务，并调用 read_session_history 回查当前会话。' +
-  '当前连通的 CreaOne 工具还会按当前启用状态直接提供 office_read_*、office_export_*、emit_table_preview、browser_* 及已授权时的本机桌面窗口工具；' +
-  '它们由当前会话执行并遵守当前审批权限，工具可用性以本次实际提供的列表为准。' +
-  '需要处理 Word/Excel/PDF 或工作浏览器时可直接调用对应工具，也可派单给 creaone-native。' +
+  'CreaOne 宿主工具遵守当前会话审批权限，可用性以本次工具列表为准。' +
   '编码写入任务默认在独立 Git 工作树完成，由用户在 Diff 面板采纳。';
-/** 会话内直接提供的办公、浏览器与桌面工具说明；自主协同指引与单 Agent 模式都保留这一段。 */
-const hostToolInstructions = '当前连通的 CreaOne 工具还会按当前启用状态直接提供 office_read_*、office_export_*、emit_table_preview、browser_* 及已授权时的本机桌面窗口工具；' +
-  '它们由当前会话执行并遵守当前审批权限，工具可用性以本次实际提供的列表为准。' +
-  '需要处理 Word/Excel/PDF 或工作浏览器时可直接调用对应工具。';
-/** 单 Agent 模式：撤除派单工具后仍保留的会话内能力说明。 */
+/** 会话内直接提供的宿主工具精简说明。 */
+const hostToolInstructions = 'CreaOne 宿主工具遵守当前会话审批权限，可用性以本次工具列表为准。';
+/** 单 Agent 模式：撤除派单工具后仍保留的最小必要边界说明。 */
 const singleAgentInstructions = '可通过 read_session_history 按序号回查当前会话。' + hostToolInstructions;
+/** 构建脱敏上下文投递统计摘要（不含原文、密钥或隐私数据）。 */
+function buildContextDeliverySummary(options: {
+  plan?: ContextDeliveryPlan;
+  nativeSessionReuse: ContextDeliveryDiagnosticSummary['nativeSessionReuse'];
+  nativeCompactionCount: number;
+  creaoneModelRequests: number;
+  overrideReinjectReason?: string;
+}): ContextDeliveryDiagnosticSummary | undefined {
+  const { plan, nativeSessionReuse, nativeCompactionCount, creaoneModelRequests, overrideReinjectReason } = options;
+  if (!plan) return undefined;
+  const telemetry = plan.telemetry;
+  return {
+    nativeSessionReuse,
+    reinjectReason: overrideReinjectReason ?? telemetry.reinjectReason,
+    nativeCompactionCount,
+    creaoneModelRequests,
+    totalCandidateBytes: telemetry.totalCandidateBytes,
+    totalCandidateChars: telemetry.totalCandidateChars,
+    deliveredBytes: telemetry.deliveredBytes,
+    deliveredChars: telemetry.deliveredChars,
+    skippedBytes: telemetry.skippedBytes,
+    skippedChars: telemetry.skippedChars,
+    newOrChangedRatio: telemetry.newOrChangedRatio,
+    duplicateSkippedRatio: telemetry.duplicateSkippedRatio,
+    blocks: telemetry.blocks.map(item => ({
+      key: item.key,
+      chars: item.chars,
+      bytes: item.bytes,
+      digest: item.digest,
+      status: item.status,
+      reason: item.reason,
+    })),
+  };
+}
 type Active = {
   turnId: string;
   harnessId: HarnessId;
@@ -192,8 +253,8 @@ export class SessionRouter {
   private readonly orchestrator?: OrchestratorEngine;
   private readonly orchestratorMcp?: OrchestratorMcpServer;
   private readonly fastshGuidance?: (context: { sessionId: string; turnId: string }) => string;
-  /** 电脑操作工具的使用规则；未启用时返回空串，普通对话不增加提示。 */
-  private readonly desktopGuidance?: (context: { sessionId: string; turnId: string }) => string;
+  /** 电脑操作工具的使用规则；未启用时返回空串，普通对话按需精简。 */
+  private readonly desktopGuidance?: (context: { sessionId: string; turnId: string; userText?: string }) => string;
   private readonly releaseFastshSession?: (sessionId: string) => Promise<void> | void;
   private readonly attachments?: AttachmentStore;
   private readonly titles: SessionTitleService;
@@ -217,7 +278,7 @@ export class SessionRouter {
     snapshots: Snapshots; gate: PermissionGate; publish: Publish;
     orchestrator?: OrchestratorEngine; orchestratorMcp?: OrchestratorMcpServer; attachments?: AttachmentStore;
     fastshGuidance?: (context: { sessionId: string; turnId: string }) => string;
-    desktopGuidance?: (context: { sessionId: string; turnId: string }) => string;
+    desktopGuidance?: (context: { sessionId: string; turnId: string; userText?: string }) => string;
     releaseFastshSession?: (sessionId: string) => Promise<void> | void;
     onCapabilitiesChanged?: (id: string, turnId: string) => void;
     titles?: SessionTitleService; onSettled?: (id: string) => void;
@@ -1088,7 +1149,8 @@ export class SessionRouter {
       ? 'deferred' : usesNativeSkills ? 'native_only' : 'manual_only';
     const externalPrompt = external ? this.externalSystemPrompt(planningSession, rootPath, attachedPaths,
       !execution?.disableOrchestration && adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp), 0, autonomy,
-      input.skillIds ?? [], effectiveContent, turnId, effectiveBotId, permissionCap, execution?.systemAppendExtra, skillLoadingMode)
+      input.skillIds ?? [], effectiveContent, turnId, effectiveBotId, permissionCap, execution?.systemAppendExtra, skillLoadingMode,
+      Boolean(adapter.capabilities?.canInjectMcp))
       : { text: undefined, blocks: [] as ContextBlock[], unavailable: [], loaded: [], timing: { skillMatchMs: 0, memoryQueryMs: 0 } };
     const planningSystem = externalPrompt.text ?? '';
     const fullHandoffBytes = external ? handoffMaxBytes({
@@ -1479,7 +1541,7 @@ export class SessionRouter {
           if (!this.attachments) throw new ApiError(50001, '附件存储未初始化');
           materializedTemps = this.attachments.materializeTemps(id, tempAttachmentIds);
         }
-        // 参考 Orca PR #71711：仅在原生会话续接（resume）时按持久化指纹跳过未变化块；
+        // 仅在复用同一原生会话（resume 或 delta_handoff）时按持久化指纹跳过未变化块；
         // 计划阶段绝不提前标记已送达，待引擎触发 delivered 回调后才提交。
         type RequestDeliveryMeta = HarnessTurnRequest & {
           _deliveryPlan?: ContextDeliveryPlan;
@@ -1488,25 +1550,42 @@ export class SessionRouter {
           _fullSystemAppend?: string;
           _initialSystemAppend?: string;
           _resumeFallbackTriggered?: boolean;
+          _nativeSessionReuse?: ContextDeliveryDiagnosticSummary['nativeSessionReuse'];
+          _nativeCompactionCount?: number;
+          _deliveryReinjectReason?: string;
         };
         let pendingDeliveryPlan: ContextDeliveryPlan | undefined;
         let deliveryScope: ContextDeliveryScope | undefined;
         const deliveryRouteId = this.deliveryRouteIdentity(target, providerId, modelId);
+        const reusingNativeSession = (actualMode === 'resume' || actualMode === 'delta_handoff') && Boolean(request.externalSessionId);
+        const deliveryScopeKey = `chat:${id}:${target}`;
+        const nativeCompactionEpoch = this.contextDelivery?.getNativeCompactionEpoch(deliveryScopeKey) ?? 0;
+        const nativeSessionReuse: ContextDeliveryDiagnosticSummary['nativeSessionReuse'] = contextFallback
+          ? 'fallback_new'
+          : actualMode === 'resume' && request.externalSessionId
+            ? 'resumed'
+            : actualMode === 'delta_handoff' && request.externalSessionId
+              ? 'delta_resumed'
+              : event
+                ? 'switched'
+                : 'created';
         if (this.contextDelivery && externalPrompt.blocks.length) {
           deliveryScope = {
-            scopeKey: `chat:${id}:${target}`,
+            scopeKey: deliveryScopeKey,
             sessionId: id,
             harnessId: target,
-            externalSessionId: actualMode === 'resume' ? request.externalSessionId : undefined,
+            externalSessionId: reusingNativeSession ? request.externalSessionId : undefined,
             requireExternalSessionMatch: true,
             routeId: deliveryRouteId,
             permissionCap: permissionCap ?? '',
+            permissionMode: effectivePermissionMode,
             cwd,
             compactionCursor: session.compactedBeforeSeq ?? 0,
+            nativeCompactionEpoch,
           };
           const plan = this.contextDelivery.planDelivery(deliveryScope, externalPrompt.blocks);
           pendingDeliveryPlan = plan;
-          if (actualMode === 'resume' && request.externalSessionId && !plan.rebuilt) {
+          if (reusingNativeSession && !plan.rebuilt) {
             request.systemAppend = plan.toDeliver.map(item => item.content).join('\n\n') || undefined;
           } else {
             request.systemAppend = planningSystem;
@@ -1520,6 +1599,15 @@ export class SessionRouter {
         metaRequest._deliveryScope = deliveryScope;
         metaRequest._deliveryBlocks = externalPrompt.blocks;
         metaRequest._resumeFallbackTriggered = false;
+        metaRequest._nativeSessionReuse = nativeSessionReuse;
+        metaRequest._nativeCompactionCount = nativeCompactionEpoch;
+        const creaoneModelRequests = this.store.countUtilityUsageBySession(id).total;
+        const deliverySummary = buildContextDeliverySummary({
+          plan: pendingDeliveryPlan,
+          nativeSessionReuse,
+          nativeCompactionCount: nativeCompactionEpoch,
+          creaoneModelRequests,
+        });
         this.prefixDiagnostics?.recordContinuity({
           at: new Date().toISOString(),
           logicalTaskId,
@@ -1528,21 +1616,24 @@ export class SessionRouter {
           ...(request.externalSessionId ? { externalSessionId: request.externalSessionId } : {}),
           action: contextFallback
             ? 'fallback_handoff'
-            : actualMode === 'resume' && request.externalSessionId
+            : reusingNativeSession
               ? 'resumed'
               : 'created',
           reason: contextFallback
             ? 'context_window_fallback'
             : actualMode === 'resume' && request.externalSessionId
               ? 'compatible_native_resume'
-              : actualMode,
+              : actualMode === 'delta_handoff' && request.externalSessionId
+                ? 'compatible_native_delta_resume'
+                : actualMode,
           modelSource: modelSource === 'creaone' ? 'creaone' : 'native',
           connectionIdentity: deliveryRouteId || undefined,
           ...(pendingDeliveryPlan ? {
-            skippedContextBlocks: actualMode === 'resume' && !pendingDeliveryPlan.rebuilt ? pendingDeliveryPlan.skippedKeys.length : 0,
-            deliveredContextBlocks: actualMode === 'resume' && !pendingDeliveryPlan.rebuilt ? pendingDeliveryPlan.toDeliver.length : externalPrompt.blocks.length,
-            savedContextBytes: actualMode === 'resume' && !pendingDeliveryPlan.rebuilt ? pendingDeliveryPlan.savedBytes : 0,
+            skippedContextBlocks: reusingNativeSession && !pendingDeliveryPlan.rebuilt ? pendingDeliveryPlan.skippedKeys.length : 0,
+            deliveredContextBlocks: reusingNativeSession && !pendingDeliveryPlan.rebuilt ? pendingDeliveryPlan.toDeliver.length : externalPrompt.blocks.length,
+            savedContextBytes: reusingNativeSession && !pendingDeliveryPlan.rebuilt ? pendingDeliveryPlan.savedBytes : 0,
           } : {}),
+          ...(deliverySummary ? { contextDelivery: deliverySummary } : {}),
         });
         if (!providerId && this.prefixDiagnostics) {
           // 外部原生 CLI 绕过本机 Relay：诚实标注无法观测完整出站前缀，不伪造稳定率或命中率。
@@ -1793,7 +1884,8 @@ export class SessionRouter {
   private externalSystemPrompt(session: Session, root: string | null, attached: string[], orchestrated: boolean, depth = 0,
     autonomy?: AutonomousTurnPlan, skillIds: string[] = [], userText = '', turnId?: string, _unusedBotId?: string,
     permissionCap?: 'read_only', extraSystemAppend?: string,
-    skillLoadingMode: SkillLoadingMode = 'manual_only'):
+    skillLoadingMode: SkillLoadingMode = 'manual_only',
+    canInjectMcpNow = false):
     {
       text: string | undefined;
       blocks: ContextBlock[];
@@ -1818,47 +1910,67 @@ export class SessionRouter {
         })
       : buildMemoryContext(this.store, session.workspaceId, undefined, this.writer);
     const memoryQueryMs = performance.now() - memoryQueryStartedAt;
-    // 普通聊天（depth 0）的派单指引按本轮冻结的协同计划组装；单 Agent 模式只说明边界与会话内能力，不鼓励派单。
-    // 第三方 CLI 引擎内部自带的原生子代理不受 CreaOne 控制，这里只能撤除派单工具并如实说明。
+    const desktopText = orchestrated && depth === 0 && turnId && permissionCap !== 'read_only' && !isAssistantTopic
+      ? (this.desktopGuidance?.({ sessionId: session.id, turnId, userText }) ?? '') : '';
+    const desktopEnabled = Boolean(desktopText && !desktopText.includes('功能当前未启用') && !desktopText.includes('处于隔离暂停状态'));
+    const hostAvailabilityNote = buildHostToolAvailabilityNote({
+      readyPlugins: ready,
+      desktopEnabled,
+      userText,
+      includeOrchestrationHint: Boolean(autonomy ? autonomy.mode !== 'single' : orchestrated),
+    });
+    // 普通聊天（depth 0）的派单指引按本轮冻结的协同计划组装；单 Agent 模式只保留最小边界与当前相关能力。
     const orchestration = depth !== 0 ? ''
       : autonomy ? autonomy.guidance + '\n' + (autonomy.mode === 'single'
-        ? singleAgentInstructions + '（如引擎自身带有原生子代理能力，请本轮不要使用，与用户保持单 Agent 执行。）'
-        : hostToolInstructions)
-      : orchestrated && orchestrationInstructions;
+        ? '可通过 read_session_history 按序号回查当前会话。' + hostAvailabilityNote + '（如引擎自身带有原生子代理能力，请本轮不要使用，与用户保持单 Agent 执行。）'
+        : hostAvailabilityNote)
+      : orchestrated ? orchestrationInstructions : '';
     const sceneText = this.store.scenes().find(scene => scene.id === session.scene)?.instruction || '';
-    const browserText = depth === 0 ? (() => {
-      const route = resolveTaskBrowserRoute({
-        userText,
-        preferWorkBrowser: session.preferWorkBrowser,
-        previousRoute: this.browserRoutes.get(session.id),
-      });
+    const route = depth === 0 ? resolveTaskBrowserRoute({
+      userText,
+      preferWorkBrowser: session.preferWorkBrowser,
+      previousRoute: this.browserRoutes.get(session.id),
+    }) : undefined;
+    const hasBrowserConstraint = Boolean(route && hasTaskBrowserRouteConstraint(route));
+    const browserText = depth === 0 && route ? (() => {
       const workAvailable = ready.has('work-browser');
-      if (hasTaskBrowserRouteConstraint(route)) return formatTaskBrowserRouteGuidance(route, workAvailable);
-      return session.preferWorkBrowser
-        ? workBrowserPreference(true)
-        : (orchestrated && defaultWorkBrowserGuidance(workAvailable) || '');
+      if (hasBrowserConstraint) return formatTaskBrowserRouteGuidance(route, workAvailable);
+      if (session.preferWorkBrowser) return workBrowserPreference(true);
+      // 自动模式仅在用户本轮明显涉及网页/浏览器时才注入默认浏览器路由指引，避免纯开发任务承担无关开销。
+      return orchestrated && webTaskIntentPattern.test(userText) ? (defaultWorkBrowserGuidance(workAvailable) || '') : '';
     })() : '';
     const identityText = isAssistantTopic ? buildAssistantIdentityContext(this.store, session.assistantWorkspaceId ?? null) : '';
     const attachedText = attached.length ? '用户附加文件：\n' + attached.join('\n') : '';
     const orchText = orchestrated && depth === 0 && orchestration ? orchestration : '';
     const fastshText = orchestrated && depth === 0 && turnId && permissionCap !== 'read_only'
       ? (this.fastshGuidance?.({ sessionId: session.id, turnId }) ?? '') : '';
-    const desktopText = orchestrated && depth === 0 && turnId && permissionCap !== 'read_only' && !isAssistantTopic
-      ? (this.desktopGuidance?.({ sessionId: session.id, turnId }) ?? '') : '';
     const profileText = depth === 0 && autonomy?.mode !== 'single'
       ? (formatOrchestrationPrompt(this.store.orchestrationProfile()) ?? '') : '';
+    const hasSkillsBlock = Boolean(skillPrompt.catalogPrompt || skillPrompt.activePrompt);
+    // 可直接注入 MCP 的引擎在规划阶段就把 load_skill 使用指引纳入指纹块，避免后续 enableMcp 绕过去重重复拼接。
+    const hostSkillGuidanceText = orchestrated && depth === 0 && permissionCap !== 'read_only'
+      && canInjectMcpNow && Boolean(this.orchestratorMcp?.hasHostTools) && hasSkillsBlock
+      ? SKILL_TOOL_GUIDANCE : '';
+    const desktopNeedsCompactionRecovery = Boolean(desktopText && (
+      desktopText.includes('已绑定本机浏览器')
+      || desktopText.includes('已授权窗口')
+      || desktopText.includes('缺少系统「辅助功能」权限')
+      || desktopText.includes('处于隔离暂停状态')
+      || hasDesktopTaskIntent(userText)
+    ));
     const blocks: ContextBlock[] = [
-      { key: 'scene', content: sceneText },
-      { key: 'browser_route', content: browserText },
-      { key: 'assistant_identity', content: identityText },
+      { key: 'scene', content: sceneText, reinjectAfterNativeCompaction: true },
+      { key: 'browser_route', content: browserText, reinjectAfterNativeCompaction: hasBrowserConstraint || Boolean(session.preferWorkBrowser) },
+      { key: 'assistant_identity', content: identityText, reinjectAfterNativeCompaction: true },
       { key: 'memory', content: memoryContext || '' },
-      { key: 'extra_system', content: extraSystemAppend || '' },
+      { key: 'extra_system', content: extraSystemAppend || '', reinjectAfterNativeCompaction: true },
       { key: 'skill_catalog', content: skillPrompt.catalogPrompt || '' },
-      { key: 'skill_active', content: skillPrompt.activePrompt || '', alwaysDeliver: skillIds.length > 0 },
+      { key: 'skill_active', content: skillPrompt.activePrompt || '', alwaysDeliver: skillIds.length > 0, reinjectAfterNativeCompaction: true },
+      { key: 'host_skill_guidance', content: hostSkillGuidanceText, reinjectAfterNativeCompaction: true },
       { key: 'attached_files', content: attachedText },
-      { key: 'orchestration_guidance', content: orchText },
+      { key: 'orchestration_guidance', content: orchText, reinjectAfterNativeCompaction: true },
       { key: 'fastsh_guidance', content: fastshText },
-      { key: 'desktop_guidance', content: desktopText },
+      { key: 'desktop_guidance', content: desktopText, reinjectAfterNativeCompaction: desktopNeedsCompactionRecovery },
       { key: 'orchestration_profile', content: profileText },
     ].filter(block => block.content.trim().length > 0);
     const text = blocks.map(block => block.content).join('\n\n') || undefined;
@@ -2109,6 +2221,32 @@ export class SessionRouter {
         meter.metric(event);
         publishMetrics(event.type === 'usage' || event.type === 'finish');
       },
+      nativeCompacted: info => {
+        if (dropLateIfStale()) return;
+        const metaRequest = request as HarnessTurnRequest & {
+          _deliveryScope?: ContextDeliveryScope;
+          _nativeCompactionCount?: number;
+        };
+        const scopeKey = metaRequest._deliveryScope?.scopeKey ?? `chat:${sessionId}:${adapter.id}`;
+        const nextEpoch = this.contextDelivery?.recordNativeCompaction(scopeKey, {
+          sessionId,
+          harnessId: adapter.id,
+          externalSessionId: externalId || request.externalSessionId,
+        }) ?? ((metaRequest._nativeCompactionCount ?? 0) + 1);
+        metaRequest._nativeCompactionCount = nextEpoch;
+        const compactLogicalId = request.logicalTaskId ?? request.budgetContext?.logicalTaskId ?? `turn:${sessionId}:${scope.turnId}`;
+        this.prefixDiagnostics?.markCompacted(compactLogicalId);
+        this.prefixDiagnostics?.recordContinuity({
+          at: new Date().toISOString(),
+          logicalTaskId: compactLogicalId,
+          sessionId,
+          harnessId: adapter.id,
+          ...(externalId || request.externalSessionId ? { externalSessionId: externalId || request.externalSessionId } : {}),
+          action: 'compacted',
+          reason: info.trigger ? `native_compacted:${info.trigger}` : 'native_compacted',
+          modelSource: options.modelSource === 'creaone' ? 'creaone' : 'native',
+        });
+      },
       resumeFallback: () => {
         if (dropLateIfStale()) return;
         const metaRequest = request as HarnessTurnRequest & {
@@ -2118,8 +2256,12 @@ export class SessionRouter {
           _fullSystemAppend?: string;
           _initialSystemAppend?: string;
           _resumeFallbackTriggered?: boolean;
+          _nativeSessionReuse?: ContextDeliveryDiagnosticSummary['nativeSessionReuse'];
+          _deliveryReinjectReason?: string;
         };
         metaRequest._resumeFallbackTriggered = true;
+        metaRequest._nativeSessionReuse = 'fallback_new';
+        metaRequest._deliveryReinjectReason = 'resume_fallback';
         deferredCommitPlan = undefined;
         // 续接失败回退新开线程：必须先作废旧作用域并清除增量计划，防止 delivered 误标未发送块为已送达。
         const scopeKey = metaRequest._deliveryScope?.scopeKey ?? `chat:${sessionId}:${adapter.id}`;
@@ -2167,6 +2309,7 @@ export class SessionRouter {
         updateSteering(active.steer);
         const metaRequest = request as HarnessTurnRequest & {
           _deliveryPlan?: ContextDeliveryPlan;
+          _committedDeliveryPlan?: ContextDeliveryPlan;
           _resumeFallbackTriggered?: boolean;
         };
         // 若已触发续接回退，严禁回落使用失效的旧 request.externalSessionId 绑定上下文指纹。
@@ -2177,6 +2320,7 @@ export class SessionRouter {
         // 仅在引擎确认接收本轮输入后，才提交已送达上下文块指纹（失败/中止绝不提前标记）。
         const plan = metaRequest._deliveryPlan;
         if (plan && this.contextDelivery) {
+          metaRequest._committedDeliveryPlan = plan;
           if (plan.scope.requireExternalSessionMatch && !resolvedExtId) {
             // 某些适配器先触发 delivered 再触发 bind；暂存至 bind 获得新线程 ID 后再提交。
             deferredCommitPlan = plan;
@@ -2268,7 +2412,9 @@ export class SessionRouter {
       if (request.depth === 0 && !request.disableOrchestration && adapter.capabilities?.canBeMaster && mcp) {
         const { autonomy, autonomyPrompt: guidance } = options;
         const enableMcp = () => {
-          if (options.hasSkills && mcp.hasHostTools && request.permissionCap !== 'read_only') {
+          const metaRequest = request as HarnessTurnRequest & { _deliveryBlocks?: ContextBlock[] };
+          const skillGuidanceAlreadyInBlocks = Boolean(metaRequest._deliveryBlocks?.some(block => block.key === 'host_skill_guidance'));
+          if (options.hasSkills && mcp.hasHostTools && request.permissionCap !== 'read_only' && !skillGuidanceAlreadyInBlocks) {
             request.hostSkillGuidance = SKILL_TOOL_GUIDANCE;
             updateSkillCapacity(estimateTokens(turnPrompt(request)) + (request.externalSessionId ? session.stats.lastContextTokens ?? 0 : 0));
           }
@@ -2300,14 +2446,24 @@ export class SessionRouter {
             plugin => plugin.id === 'work-browser' && plugin.enabled && plugin.status === 'ready');
           const routeNote = hasTaskBrowserRouteConstraint(browserRoute)
             ? formatTaskBrowserRouteGuidance(browserRoute, workBrowserReady)
-            : (!session.preferWorkBrowser && workBrowserReady ? defaultWorkBrowserGuidance(true) : '');
-          request.systemAppend = [
-            request.systemAppend,
-            guidance,
-            routeNote,
-            allowFastsh && this.fastshGuidance?.({ sessionId, turnId: request.turnId }),
-            allowDesktop && this.desktopGuidance?.({ sessionId, turnId: request.turnId }),
-          ].filter(Boolean).join('\n\n');
+            : (!session.preferWorkBrowser && workBrowserReady && webTaskIntentPattern.test(request.input.content)
+              ? defaultWorkBrowserGuidance(true) : '');
+          const extraBlocks: ContextBlock[] = [
+            { key: 'orchestration_guidance', content: guidance, reinjectAfterNativeCompaction: true },
+            { key: 'browser_route', content: routeNote, reinjectAfterNativeCompaction: hasTaskBrowserRouteConstraint(browserRoute) || Boolean(session.preferWorkBrowser) },
+            { key: 'fastsh_guidance', content: allowFastsh ? (this.fastshGuidance?.({ sessionId, turnId: request.turnId }) ?? '') : '' },
+            { key: 'desktop_guidance', content: allowDesktop ? (this.desktopGuidance?.({ sessionId, turnId: request.turnId, userText: request.input.content }) ?? '') : '', reinjectAfterNativeCompaction: hasDesktopTaskIntent(request.input.content) },
+          ].filter(block => block.content.trim().length > 0);
+          const metaRequest = request as HarnessTurnRequest & { _deliveryPlan?: ContextDeliveryPlan };
+          if (this.contextDelivery && metaRequest._deliveryPlan) {
+            const { toDeliver, mergedPlan } = this.contextDelivery.planAdditionalBlocks(metaRequest._deliveryPlan, extraBlocks);
+            metaRequest._deliveryPlan = mergedPlan;
+            if (toDeliver.length) {
+              request.systemAppend = [request.systemAppend, ...toDeliver.map(b => b.content)].filter(Boolean).join('\n\n');
+            }
+          } else if (extraBlocks.length) {
+            request.systemAppend = [request.systemAppend, ...extraBlocks.map(b => b.content)].filter(Boolean).join('\n\n');
+          }
         };
         if (adapter.kind === 'acp') {
           request.enableMcp = () => {
@@ -2627,6 +2783,20 @@ export class SessionRouter {
         activeBackgroundTaskCount: signal.aborted ? 0 : this.orchestrator?.unfinishedTaskCount(sessionId, scope.turnId) ?? 0,
         adapterOutcome,
       });
+      const turnMeta = request as HarnessTurnRequest & {
+        _deliveryPlan?: ContextDeliveryPlan;
+        _committedDeliveryPlan?: ContextDeliveryPlan;
+        _nativeSessionReuse?: ContextDeliveryDiagnosticSummary['nativeSessionReuse'];
+        _nativeCompactionCount?: number;
+        _deliveryReinjectReason?: string;
+      };
+      const turnContextSummary = buildContextDeliverySummary({
+        plan: turnMeta._committedDeliveryPlan ?? turnMeta._deliveryPlan,
+        nativeSessionReuse: turnMeta._nativeSessionReuse ?? (request.externalSessionId ? 'resumed' : 'created'),
+        nativeCompactionCount: turnMeta._nativeCompactionCount ?? 0,
+        creaoneModelRequests: this.store.countUtilityUsageBySession(sessionId).total,
+        overrideReinjectReason: turnMeta._deliveryReinjectReason,
+      });
       const diagnostic = this.diagnostics?.recordTurn({
         sessionId,
         turnId: scope.turnId,
@@ -2659,6 +2829,7 @@ export class SessionRouter {
         lateEventsDropped,
         autoRetried,
         settlementReason: settledDecision.settlementReason,
+        ...(turnContextSummary ? { contextDelivery: turnContextSummary } : {}),
       });
       if (failure && diagnostic) failure.diagnosticId = diagnostic.diagnosticId;
     } catch (error) {

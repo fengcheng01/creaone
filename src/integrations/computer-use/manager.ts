@@ -514,7 +514,7 @@ export class DesktopControlManager {
   // ---------- 上下文、事件与审计 ----------
 
   /** 生成给内置 Agent 与外部引擎共用的实时能力提示；绝不触发 helper 启动。 */
-  promptGuidance(sessionId?: string): string {
+  promptGuidance(sessionId?: string, options?: { userText?: string }): string {
     const context = sessionId ? this.contexts.get(sessionId) : undefined;
     const activeBinding = this.lock.phaseState === 'active' ? context?.binding : undefined;
     const sessionGrant = activeBinding ? undefined : this.validSessionGrant(context);
@@ -542,6 +542,7 @@ export class DesktopControlManager {
       stage: this.effectiveStage(),
       adaptive: this.isAdaptive(),
       visionAvailable: this.resolveVisionStatus(sessionId).available,
+      ...(options?.userText !== undefined ? { userText: options.userText } : {}),
       tools: this.registeredTools(sessionId),
       binding,
       permissions: this.lastPermissions,

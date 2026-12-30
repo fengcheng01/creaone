@@ -954,6 +954,21 @@ class CreaOneApiClient {
     });
   }
 
+  public updateTaskBudgetLimits(
+    logicalTaskId: string,
+    patch: {
+      maxTotalInputTokens?: number | null;
+      maxUncachedInputTokens?: number | null;
+      maxCostUsd?: number | null;
+      reason?: string;
+    },
+  ) {
+    return this.request<TaskBudgetSnapshot>(`/task-budgets/${encodeURIComponent(logicalTaskId)}/limits`, {
+      method: "PUT",
+      body: JSON.stringify(patch),
+    });
+  }
+
   public exportTaskBudgetDiagnostics(logicalTaskId: string): Promise<TaskBudgetDiagnosticsReport> {
     return this.request<TaskBudgetDiagnosticsReport>(`/task-budgets/${encodeURIComponent(logicalTaskId)}/diagnostics`);
   }

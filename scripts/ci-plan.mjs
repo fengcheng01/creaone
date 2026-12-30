@@ -196,6 +196,7 @@ const rules = [
     pattern: /^src\/runtime\/harnesses\/session-router\./u,
     tests: () => [
       'test/session-router.test.mjs',
+      'test/context-delivery-efficiency.test.mjs',
       'test/turn-reliability.test.mjs',
       'test/autonomous-collaboration-runtime.test.mjs',
       'test/project-control.test.mjs',
@@ -286,6 +287,7 @@ const rules = [
       'test/task-budget-control.test.mjs',
       'test/cache-prefix-stability.test.mjs',
       'test/cache-continuity-optimization.test.mjs',
+      'test/context-delivery-efficiency.test.mjs',
       'test/runtime-cost-control-e2e.test.mjs',
       'test/large-workspace-review-recovery.test.mjs',
       'test/context-efficiency-benchmark.test.mjs',

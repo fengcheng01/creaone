@@ -1471,6 +1471,57 @@ html[data-theme="dark"] .prov-row.active {
 .pd-meta-strip code {
   color: var(--text-primary);
 }
+.pd-currency-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.pd-currency-label {
+  color: var(--text-secondary);
+}
+.pd-currency-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-shell);
+}
+.pd-currency-segmented button {
+  height: 20px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--ui-font-xs);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.pd-currency-segmented button[aria-checked="true"] {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-weight: 560;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 10%);
+}
+.pd-currency-segmented button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.pd-cny-rate-panel {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: color-mix(in srgb, var(--bg-shell) 35%, transparent);
+  font-size: var(--ui-font-xs);
+}
+.pd-cny-rate-info {
+  margin-right: 2px;
+}
 .pd-test-bar {
   display: flex;
   align-items: center;

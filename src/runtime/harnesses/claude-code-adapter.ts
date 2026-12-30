@@ -873,6 +873,16 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       const streamType = string(stream.type);
       const isSubagent = ClaudeStreamMerger.isSubagentEvent(event, stream);
       recordEventCount(eventType === 'stream_event' && streamType ? `stream:${streamType}` : eventType);
+      // 被动感知 Claude Code 原生上下文压缩边界（不干预引擎自身压缩时机与策略）。
+      if (eventType === 'system' && string(event.subtype) === 'compact_boundary') {
+        const meta = object(event.compact_metadata);
+        const trigger = string(meta.trigger) || undefined;
+        const preTokens = nonNegativeInt(meta.pre_tokens);
+        callbacks.nativeCompacted?.({
+          ...(trigger ? { trigger } : {}),
+          ...(preTokens !== undefined ? { preTokens } : {}),
+        });
+      }
       // 严禁仅凭 system 帧、session_id 或空 success / num_turns=0 的 result 确认送达。
       // 只有协议给出实际消费输入的证据后才确认送达并绑定会话，否则异常空终态不会推进同步游标。
       const resultHasContent = event.type === 'result' && !event.is_error &&

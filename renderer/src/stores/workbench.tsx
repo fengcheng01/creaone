@@ -7956,7 +7956,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           rates: res.exchangeRateStatus.rates,
           rateStatus: res.exchangeRateStatus,
         });
-        // 切换全局币种或手动汇率后，轻量拉取当前活跃会话以同步后端按历史快照重算的费用投影。
+        // 切换全局币种或手动汇率后，同步拉取当前活跃会话统计与用量账本，刷新后端按目标币种换算的费用投影。
         const currentSid = activeSessionIdRef.current;
         if (currentSid) {
           void apiClient.getSession(currentSid).then((refreshed) => {
@@ -7964,6 +7964,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               setSessions((prev) => prev.map((s) => (s.id === currentSid ? { ...s, stats: refreshed.stats } : s)));
             }
           }).catch(() => { /* 忽略网络波动，前端已使用最新显示上下文 */ });
+          void loadUsage(currentSid).catch(() => { /* 忽略网络波动，前端已使用最新显示上下文 */ });
         }
         if (patch.displayCurrency !== undefined) {
           pushToast(`已将费用显示币种切换为 ${res.config.displayCurrency}（原始定价与历史账本保持不变）`);
@@ -7978,7 +7979,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setSavingCostDisplay(false);
       }
     },
-    [pushToast]
+    [pushToast, loadUsage]
   );
 
   /** 手动刷新在线参考汇率缓存。 */
@@ -7993,6 +7994,15 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         rates: res.exchangeRateStatus.rates,
         rateStatus: res.exchangeRateStatus,
       });
+      const currentSid = activeSessionIdRef.current;
+      if (currentSid) {
+        void apiClient.getSession(currentSid).then((refreshed) => {
+          if (refreshed && activeSessionIdRef.current === currentSid) {
+            setSessions((prev) => prev.map((s) => (s.id === currentSid ? { ...s, stats: refreshed.stats } : s)));
+          }
+        }).catch(() => { /* 忽略网络波动 */ });
+        void loadUsage(currentSid).catch(() => { /* 忽略网络波动 */ });
+      }
       if (res.exchangeRateStatus.unavailable) {
         pushToast(res.exchangeRateStatus.lastError || "暂未获取到有效参考汇率", "error");
       } else {
@@ -8005,7 +8015,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     } finally {
       setSavingCostDisplay(false);
     }
-  }, [pushToast]);
+  }, [pushToast, loadUsage]);
 
   /** 保存托盘低内存策略；实际计时由桌面主进程在隐藏窗口时读取最新配置。 */
   const saveTrayLowMemory = useCallback(

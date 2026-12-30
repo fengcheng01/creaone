@@ -96,17 +96,24 @@ export function shouldUseDeterministicSessionTitle(prompt: string, fallbackLabel
 export class SessionTitleService {
   private readonly options: SessionTitleServiceOptions;
   private readonly pending = new Set<Promise<void>>();
+  private readonly inFlightBySession = new Map<string, Promise<void>>();
 
   constructor(options: SessionTitleServiceOptions) {
     this.options = options;
   }
 
-  /** 异步触发标题总结并纳入跟踪集合，关闭前统一等待，防止 SQLite 已关闭后仍写入 */
+  /** 异步触发标题总结并纳入跟踪集合，同会话并发请求去重，关闭前统一等待。 */
   schedule(sessionId: string, request: SessionTitleRequest) {
+    const existing = this.inFlightBySession.get(sessionId);
+    if (existing) return existing;
     const task = this.summarize(sessionId, request).catch(() => {
       // 标题总结失败时保留原名，不影响已完成的轮次。
-    }).finally(() => this.pending.delete(task));
+    }).finally(() => {
+      this.pending.delete(task);
+      if (this.inFlightBySession.get(sessionId) === task) this.inFlightBySession.delete(sessionId);
+    });
     this.pending.add(task);
+    this.inFlightBySession.set(sessionId, task);
     return task;
   }
 
