@@ -64,13 +64,51 @@ test("顶栏滑动指示器、页面微过渡、锚点方向感知与任务状�
   const titleBar = readSrc("components/TitleBar.tsx");
   assert.match(titleBar, /titlebar-view-indicator/u);
   assert.match(titleBar, /ResizeObserver/u);
+  assert.match(titleBar, /mainView === "studio"\s*\?\s*\(dagStudioOpen \? "dag" : "orchestrator"\)\s*:\s*null/u);
+  assert.match(titleBar, /data-visible=\{activeViewKey !== null \? "true" : "false"\}/u);
+  assert.match(titleBar, /is-hidden/u);
 
   const appTsx = readSrc("App.tsx");
   assert.match(appTsx, /data-view-transition/u);
+  assert.doesNotMatch(appTsx, /data-view-transition=""[^>]*display:\s*"contents"/u);
+
+  const chatStage = readSrc("components/ChatStage.tsx");
+  assert.match(chatStage, /className=\{`main-stage \$\{welcome \? "welcome" : ""\}`\} data-view-transition=""/u);
+  assert.match(chatStage, /useAnimatedPresence\(plusPopoverOpen/u);
+  assert.match(chatStage, /useAnimatedPresence\(permPopoverOpen/u);
+  assert.match(chatStage, /useAnimatedPresence\(moreMenuOpen/u);
+  assert.match(chatStage, /useAnimatedPresence\(desktopPopoverOpen && desktopPillModel\.visible/u);
+
+  const studio = readSrc("components/studio/OrchestratorStudio.tsx");
+  assert.match(studio, /className="studio-root"[^>]*data-view-transition=""/u);
 
   const modelPop = readSrc("components/ComposerModelPopover.tsx");
   assert.match(modelPop, /data-placement=\{placement\}/u);
   assert.match(modelPop, /visualViewport\?\.addEventListener\("resize"/u);
+  assert.match(modelPop, /useAnimatedPresence\(open/u);
+  assert.match(modelPop, /data-state=\{presence\.state\}/u);
+
+  const selectTsx = readSrc("components/ui/Select.tsx");
+  assert.match(selectTsx, /useAnimatedPresence\(open/u);
+  assert.match(selectTsx, /data-state=\{menuPresence\.state\}/u);
+
+  const cardsTsx = readSrc("components/chat/ChatMessageCards.tsx");
+  assert.match(cardsTsx, /useAnimatedPresence\(detailOpen/u);
+  assert.match(cardsTsx, /data-state=\{detailPresence\.state\}/u);
+
+  const motionCss = readStyle("motion.css");
+  assert.match(motionCss, /animation:\s*crea-view-enter 190ms var\(--ease-standard\) backwards;/u);
+  assert.match(motionCss, /\[data-state="closing"\]/u);
+  assert.match(motionCss, /pointer-events:\s*none\s*!important;/u);
+  assert.match(motionCss, /@keyframes crea-select-top-enter[\s\S]*translateY\(-100%\)/u);
+  assert.match(motionCss, /@keyframes crea-select-top-exit[\s\S]*translateY\(-100%\)/u);
+  assert.match(motionCss, /\.crea-select-menu\.is-top\s*\{[\s\S]*animation:\s*crea-select-top-enter/u);
+  assert.match(motionCss, /\.titlebar \.titlebar-view-indicator\.is-hidden/u);
+
+  const presenceHook = readSrc("hooks/useAnimatedPresence.ts");
+  assert.match(presenceHook, /isReducedMotionPreferred/u);
+  assert.match(presenceHook, /prefers-reduced-motion: reduce/u);
+  assert.match(presenceHook, /clearTimeout/u);
 
   const turnActivity = readSrc("components/chat/TurnActivity.tsx");
   assert.match(turnActivity, /className="turn-status-swap"/u);

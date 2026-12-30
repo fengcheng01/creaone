@@ -23,6 +23,7 @@ import type {
 import { apiClient } from "../api/client";
 import { formatModelPriceTag } from "../utils/costFormat";
 import { useCostDisplay } from "../hooks/useCostDisplay";
+import { useAnimatedPresence } from "../hooks/useAnimatedPresence";
 import type { SwitchSessionHarnessOptions } from "../utils/harnessModelSelection";
 import { resolveHandoffModeLabel, resolveHarnessDisplayMeta } from "../utils/harness";
 import { REASONING_LABELS, REASONING_OPTION_LABELS } from "../utils/reasoning";
@@ -595,7 +596,8 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
     }
   };
 
-  if (!open) return null;
+  const presence = useAnimatedPresence(open, 115);
+  if (!presence.mounted) return null;
 
   let lastSection = "";
   const isEngineReady = browsingHarnessInfo.available && browsingHarnessInfo.authenticated;
@@ -607,6 +609,7 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
       data-narrow-step={narrowStep}
       data-centered={isCentered ? "true" : "false"}
       data-placement={placement}
+      data-state={presence.state}
       style={popoverStyle}
       role="dialog"
       aria-label="选择 Agent 引擎与模型"

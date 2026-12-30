@@ -2,6 +2,7 @@ import React from "react";
 import { createRoot } from "react-dom/client";
 import { WorkbenchProvider, useWorkbench } from "../src/stores/workbench";
 import { TaskCenter, TaskCenterMainView } from "../src/components/TaskCenter";
+import { TitleBar } from "../src/components/TitleBar";
 import { DeliverableProvider } from "../src/components/Deliverable";
 import { Sidebar } from "../src/components/Sidebar";
 import { ChatStage } from "../src/components/ChatStage";
@@ -16,6 +17,7 @@ function Shell() {
   workbench = useWorkbench();
   return (
     <div className="app-shell">
+      <TitleBar leftCollapsed={false} onToggleLeft={() => {}} />
       {workbench.mainView === "studio" ? (
         <div data-testid="dag-studio-probe">DAG Studio 已打开</div>
       ) : workbench.mainView === "tasks" ? (
@@ -241,10 +243,22 @@ window.runAttentionUxScenarios = async () => {
   probe.remove();
   clearLocalStreamRate("probe");
 
+  // 动效审查回归：真实工作台下对话页过渡容器不得为 display: contents；进入任务中心时顶栏滑动高亮必须隐藏。
+  await waitFor(() => {
+    const stage = find(".main-stage[data-view-transition]");
+    return stage && getComputedStyle(stage).display !== "contents";
+  }, "对话页过渡动画挂在拥有真实渲染盒的 .main-stage 上");
+  await waitFor(() => find(".titlebar-view-indicator")?.dataset.visible === "true", "对话视图下顶栏滑动高亮可见");
+
   // 合并回归：终态异常的忽略/恢复与新侧栏分类摘要必须使用一致口径。
   await waitFor(() => find(".task-open")?.textContent.includes("1 失败"), "任务中心摘要显示终态失败");
   find(".task-open").click();
   await waitFor(() => find(".task-main-view .task-dismiss-action:not(.is-dismissed)"), "进入需处理列表并可忽略终态失败");
+  await waitFor(() => {
+    const indicator = find(".titlebar-view-indicator");
+    return indicator && indicator.dataset.visible === "false" && indicator.classList.contains("is-hidden");
+  }, "进入任务中心后顶栏滑动高亮必须隐藏");
+  check(!find(".titlebar-view-tab.active"), "进入任务中心后顶栏三个导航 tab 均无 active 态");
   find(".task-main-view .task-dismiss-action:not(.is-dismissed)").click();
   await waitFor(() => !find(".task-open")?.textContent.includes("1 失败"), "忽略后任务中心摘要不再计入该失败");
   check(find(".task-open").textContent.includes("3 待确认"), "忽略终态异常不会减少待确认计数");

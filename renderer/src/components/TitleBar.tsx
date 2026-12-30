@@ -89,12 +89,18 @@ export const TitleBar: React.FC<{
     width: 30,
     ready: false,
   });
-  const activeViewKey = mainView === "chat" ? "chat" : dagStudioOpen ? "dag" : "orchestrator";
+  // 严格匹配顶栏三个导航项；进入「任务中心」或「我的 Bot」等非导航视图时返回 null 以隐藏滑动高亮。
+  const activeViewKey: "chat" | "orchestrator" | "dag" | null =
+    mainView === "chat"
+      ? "chat"
+      : mainView === "studio"
+        ? (dagStudioOpen ? "dag" : "orchestrator")
+        : null;
 
-  // 顶栏连续滑动高亮：仅在视图切换或容器尺寸变化时测量一次，空闲零定时器与零 rAF。
+  // 顶栏连续滑动高亮：仅在对应视图切换或容器尺寸变化时测量一次，空闲零定时器与零 rAF。
   useLayoutEffect(() => {
     const nav = viewSwitcherRef.current;
-    if (!nav) return;
+    if (!nav || activeViewKey === null) return;
     const measure = (markReady: boolean) => {
       const activeBtn = nav.querySelector<HTMLButtonElement>(`[data-view="${activeViewKey}"]`);
       if (!activeBtn) return;
@@ -280,7 +286,8 @@ export const TitleBar: React.FC<{
         <div className="tb-right">
           <nav ref={viewSwitcherRef} className="titlebar-view-switcher has-indicator" role="tablist" aria-label="主工作区视图">
             <span
-              className={`titlebar-view-indicator${indicator.ready ? " is-ready" : ""}`}
+              className={`titlebar-view-indicator${indicator.ready ? " is-ready" : ""}${activeViewKey === null ? " is-hidden" : ""}`}
+              data-visible={activeViewKey !== null ? "true" : "false"}
               aria-hidden="true"
               style={{
                 "--indicator-x": `${indicator.left}px`,

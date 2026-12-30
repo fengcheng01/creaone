@@ -852,7 +852,7 @@ export const OrchestratorStudio: React.FC = () => {
   const isInterruptedRecovery = Boolean(observedRun && observedRun.status === "cancelled" && workflowRunInterrupted(observedRun));
 
   return (
-    <div className="studio-root" data-unsaved={isDirty || savingGraph}>
+    <div className="studio-root" data-unsaved={isDirty || savingGraph} data-view-transition="">
       {/* 指挥台次级工具栏 */}
       <div className="studio-topbar">
         <div className="studio-brand-group">

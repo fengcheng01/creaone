@@ -3,6 +3,7 @@ import {
   type CSSProperties, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
+import { useAnimatedPresence } from "../../hooks/useAnimatedPresence";
 
 type SelectValue = string | number | boolean | null | undefined;
 
@@ -136,6 +137,7 @@ export const Select = Object.assign(function SelectComponent<T extends SelectVal
   const searchRef = useRef<HTMLInputElement>(null);
   const listboxRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
+  const menuPresence = useAnimatedPresence(open, 115);
   const [query, setQuery] = useState("");
   const [position, setPosition] = useState<MenuPosition>({
     left: menuMargin, top: menuMargin, width: 0, maxHeight: menuMaxHeight, placement: "bottom",
@@ -322,7 +324,7 @@ export const Select = Object.assign(function SelectComponent<T extends SelectVal
   const label = selected?.label || (currentValue === null || currentValue === undefined || currentValue === ""
     ? placeholder
     : String(currentValue));
-  const portalHost = open && triggerRef.current
+  const portalHost = menuPresence.mounted && triggerRef.current
     ? triggerRef.current.closest('dialog[open], [role="dialog"][aria-modal="true"]') ?? document.body
     : document.body;
 
@@ -346,10 +348,11 @@ export const Select = Object.assign(function SelectComponent<T extends SelectVal
       <span className="crea-select-value">{label}</span>
       <span className="crea-select-caret" aria-hidden="true" />
     </button>
-    {open && createPortal(
+    {menuPresence.mounted && createPortal(
       <div
         ref={menuRef}
         className={"crea-select-menu is-" + position.placement}
+        data-state={menuPresence.state}
         style={menuStyle}
         onKeyDown={onKeyDown}
       >

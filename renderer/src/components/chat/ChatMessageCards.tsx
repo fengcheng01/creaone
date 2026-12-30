@@ -25,6 +25,7 @@ import {
   resolveEffectiveTurnCostSummary,
 } from "../../utils/costFormat";
 import { useCostDisplay } from "../../hooks/useCostDisplay";
+import { useAnimatedPresence } from "../../hooks/useAnimatedPresence";
 import {
   resolveSceneMeta,
   type AgentTaskRecord,
@@ -149,6 +150,7 @@ export const SessionStatsReadout = memo(function SessionStatsReadout({
   const compactCache = formatCompactCacheLabel(cacheDisplay, stats);
   const cacheBreakdown = resolveSessionCacheBreakdown(stats);
   const [detailOpen, setDetailOpen] = useState(false);
+  const detailPresence = useAnimatedPresence(detailOpen, 115);
   const [popoverStyle, setPopoverStyle] = useState<React.CSSProperties | null>(null);
   const anchorRef = useRef<HTMLDivElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
@@ -332,11 +334,12 @@ export const SessionStatsReadout = memo(function SessionStatsReadout({
         />
       </button>
 
-      {detailOpen && typeof document !== "undefined" && createPortal(
+      {detailPresence.mounted && typeof document !== "undefined" && createPortal(
         <div
           ref={popoverRef}
           id={popoverId}
           className="telemetry-detail-popover telemetry-rate-detail-panel"
+          data-state={detailPresence.state}
           role="dialog"
           aria-label="用量与费用明细"
           data-testid="telemetry-detail-popover"

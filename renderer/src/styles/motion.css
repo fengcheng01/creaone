@@ -15,7 +15,7 @@
   }
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
+    transform: none;
   }
 }
 
@@ -52,6 +52,50 @@
   }
 }
 
+@keyframes crea-menu-up-exit {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, 2px, 0) scale(0.985);
+  }
+}
+
+@keyframes crea-menu-down-exit {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, -2px, 0) scale(0.985);
+  }
+}
+
+@keyframes crea-select-top-enter {
+  from {
+    opacity: 0;
+    transform: translateY(-100%) translate3d(0, var(--motion-shift-menu), 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(-100%);
+  }
+}
+
+@keyframes crea-select-top-exit {
+  from {
+    opacity: 1;
+    transform: translateY(-100%);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-100%) translate3d(0, 2px, 0) scale(0.985);
+  }
+}
+
 @keyframes crea-dialog-enter {
   from {
     opacity: 0;
@@ -60,6 +104,17 @@
   to {
     opacity: 1;
     transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes crea-dialog-exit {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, 3px, 0);
   }
 }
 
@@ -85,7 +140,8 @@
 
 /* ================= 1. 页面切换与设置内容微过渡 ================= */
 [data-view-transition] {
-  animation: crea-view-enter 190ms var(--ease-standard) both;
+  /* 仅用 backwards，避免动画结束后永久保留 transform 给内部 fixed 弹层创建新包含块。 */
+  animation: crea-view-enter 190ms var(--ease-standard) backwards;
 }
 
 .settings-dialog .modal-body {
@@ -124,7 +180,13 @@
 .titlebar .titlebar-view-indicator.is-ready {
   transition:
     transform var(--motion-panel) var(--ease-standard),
-    width var(--motion-panel) var(--ease-standard);
+    width var(--motion-panel) var(--ease-standard),
+    opacity var(--motion-fast) var(--ease-standard);
+}
+
+.titlebar .titlebar-view-indicator.is-hidden {
+  opacity: 0;
+  transform: translate3d(var(--indicator-x, 2px), 0, 0) scale(0.95);
 }
 
 html[data-theme="dark"] .titlebar .titlebar-view-indicator {
@@ -182,9 +244,49 @@ html[data-theme="dark"] .titlebar .titlebar-view-switcher.has-indicator .titleba
   animation-name: crea-dialog-enter;
 }
 
-.crea-select-popover {
+.crea-select-menu.is-bottom {
   transform-origin: top center;
   animation: crea-menu-down var(--motion-menu) var(--ease-standard) both;
+}
+
+.crea-select-menu.is-top {
+  transform-origin: bottom center;
+  animation: crea-select-top-enter var(--motion-menu) var(--ease-standard) both;
+}
+
+/* 轻量退场衔接（115ms，强制穿透点击不阻塞后续交互） */
+:is(
+  .composer-plus-popover,
+  .composer-perm-popover.policy-hub,
+  .composer-more-menu,
+  .desktop-status-popover,
+  .telemetry-detail-popover.telemetry-rate-detail-panel
+)[data-state="closing"] {
+  pointer-events: none !important;
+  animation: crea-menu-up-exit 115ms var(--ease-exit) both;
+}
+
+.slim-mp-popover[data-state="closing"] {
+  pointer-events: none !important;
+  animation: crea-menu-up-exit 115ms var(--ease-exit) both;
+}
+
+.slim-mp-popover[data-placement="bottom"][data-state="closing"] {
+  animation-name: crea-menu-down-exit;
+}
+
+.slim-mp-popover[data-placement="center"][data-state="closing"] {
+  animation-name: crea-dialog-exit;
+}
+
+.crea-select-menu.is-bottom[data-state="closing"] {
+  pointer-events: none !important;
+  animation: crea-menu-down-exit 115ms var(--ease-exit) both;
+}
+
+.crea-select-menu.is-top[data-state="closing"] {
+  pointer-events: none !important;
+  animation: crea-select-top-exit 115ms var(--ease-exit) both;
 }
 
 /* ================= 5. 设置中心与通用弹窗（200ms 轻位移+淡入，绝不缩放整窗或文字） ================= */
@@ -261,7 +363,7 @@ html[data-reduced-motion="on"] :is(
   .desktop-status-popover,
   .telemetry-detail-popover.telemetry-rate-detail-panel,
   .slim-mp-popover,
-  .crea-select-popover,
+  .crea-select-menu,
   .modal-backdrop,
   .settings-dialog .modal-shell,
   .dialog-card,

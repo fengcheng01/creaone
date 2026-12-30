@@ -73,6 +73,7 @@ import {
 import { desktopPermissionMeta, formatDesktopGrantSummary, macOsUpgradePermissionHint } from "../utils/computerUse";
 import { buildDesktopStatusPillModel } from "../utils/desktopStatusPill";
 import { computeFloatingTooltipPosition, type TooltipPosition } from "../utils/floatingTooltip";
+import { useAnimatedPresence } from "../hooks/useAnimatedPresence";
 import type { DesktopPermissionKey } from "../types/contract";
 import {
   FILE_INPUT_ACCEPT,
@@ -598,12 +599,14 @@ export const ChatStage: React.FC = () => {
     messageId: string; role: "user" | "assistant"; excerpt: string;
   } | null>(null);
   const [plusPopoverOpen, setPlusPopoverOpen] = useState(false);
+  const plusPopoverPresence = useAnimatedPresence(plusPopoverOpen, 115);
   const [browsingHarnessId, setBrowsingHarnessId] = useState<string>(activeHarness);
 
   useEffect(() => { setReplyTarget(null); }, [activeSession?.id]);
 
   const [sessionHandoffOptions, setSessionHandoffOptions] = useState<SessionHandoffOption[] | null>(null);
   const [permPopoverOpen, setPermPopoverOpen] = useState(false);
+  const permPopoverPresence = useAnimatedPresence(permPopoverOpen, 115);
   const [pendingFullConfirm, setPendingFullConfirm] = useState(false);
   useLayoutEffect(() => {
     setPendingFullConfirm(false);
@@ -629,6 +632,7 @@ export const ChatStage: React.FC = () => {
   }, [activeDraftSessionId, collabChoice]);
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const moreMenuPresence = useAnimatedPresence(moreMenuOpen, 115);
   const [stoppingAndSending, setStoppingAndSending] = useState(false);
   const [modelSearchQuery, setModelSearchQuery] = useState("");
   const [agentModelConnections, setAgentModelConnections] = useState<PublicAgentModelConnection[]>([]);
@@ -2703,6 +2707,7 @@ export const ChatStage: React.FC = () => {
     [desktopState, missingDesktopPermission, readyPermissionKey, loadingSessionData, waitingDesktopApproval],
   );
   const [desktopPopoverOpen, setDesktopPopoverOpen] = useState(false);
+  const desktopPopoverPresence = useAnimatedPresence(desktopPopoverOpen && desktopPillModel.visible, 115);
   const desktopPillWrapRef = useRef<HTMLDivElement | null>(null);
   const desktopPopoverRef = useRef<HTMLDivElement | null>(null);
   const [desktopPopoverPos, setDesktopPopoverPos] = useState<TooltipPosition>({
@@ -2874,7 +2879,7 @@ export const ChatStage: React.FC = () => {
 
   return (
     <TaskContext.Provider value={taskContext}>
-    <main className={`main-stage ${welcome ? "welcome" : ""}`}>
+    <main className={`main-stage ${welcome ? "welcome" : ""}`} data-view-transition="">
       {/* Prompt Cache 延迟生效提示条 */}
       {cacheDirty && (
         <div className="cache-notice">
@@ -3977,11 +3982,12 @@ export const ChatStage: React.FC = () => {
                   )}
                 </button>
 
-                {plusPopoverOpen && typeof document !== "undefined" && createPortal(
+                {plusPopoverPresence.mounted && typeof document !== "undefined" && createPortal(
                   <div
                     ref={plusPopoverRef}
                     className="composer-plus-popover"
                     data-placement={plusPopoverPos.placement}
+                    data-state={plusPopoverPresence.state}
                     role="menu"
                     style={{
                       left: `${plusPopoverPos.left}px`,
@@ -4264,9 +4270,10 @@ export const ChatStage: React.FC = () => {
                   <ChevronDown className="model-trigger-caret" size={12} />
                 </button>
 
-                {permPopoverOpen && (
+                {permPopoverPresence.mounted && (
                   <div
                     className="composer-perm-popover policy-hub"
+                    data-state={permPopoverPresence.state}
                     onClick={(e) => e.stopPropagation()}
                     onKeyDown={(e) => {
                       if (e.key === "Escape") {
@@ -4531,9 +4538,10 @@ export const ChatStage: React.FC = () => {
                   >
                     <MoreVertical size={15} />
                   </button>
-                  {moreMenuOpen && (
+                  {moreMenuPresence.mounted && (
                     <div
                       className="composer-more-menu"
+                      data-state={moreMenuPresence.state}
                       role="menu"
                       onClick={(e) => e.stopPropagation()}
                       onKeyDown={(e) => {
@@ -4813,10 +4821,11 @@ export const ChatStage: React.FC = () => {
           </aside>
         </div>
       )}
-      {desktopPopoverOpen && desktopPillModel.visible && typeof document !== "undefined" && createPortal(
+      {desktopPopoverPresence.mounted && typeof document !== "undefined" && createPortal(
         <div
           ref={desktopPopoverRef}
           className="desktop-status-popover"
+          data-state={desktopPopoverPresence.state}
           role="dialog"
           aria-label="电脑操作状态与授权详情"
           style={{

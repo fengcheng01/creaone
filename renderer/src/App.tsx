@@ -201,7 +201,7 @@ const WorkbenchShell: React.FC = () => {
       {mainView === "studio" ? (
         <ErrorBoundary scope="编排画布">
           <Suspense fallback={<div className="empty-stage">正在加载编排画布…</div>}>
-            <div key="view-studio" data-view-transition="" style={{ display: "contents" }}><OrchestratorStudio /></div>
+            <OrchestratorStudio />
           </Suspense>
         </ErrorBoundary>
       ) : (
@@ -230,9 +230,7 @@ const WorkbenchShell: React.FC = () => {
             </ErrorBoundary>
           ) : <DeliverableProvider>
             <ErrorBoundary scope="对话">
-              <div key="view-chat" data-view-transition="" style={{ display: "contents" }}>
-                <ChatStage />
-              </div>
+              <ChatStage />
             </ErrorBoundary>
             {(panelOpened || !rightCollapsed) && <>
               {!rightCollapsed && <button
