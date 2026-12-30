@@ -3108,7 +3108,8 @@ export interface SessionContinuityEvent {
 }
 
 export interface TaskBudgetLimit {
-  maxGenerationRequests: number;
+  /** 已取消固定生成请求次数硬上限；null/undefined 表示不限制（避免使用无法 JSON 序列化的 Infinity）。 */
+  maxGenerationRequests?: number | null;
   maxTotalInputTokens: number;
   maxUncachedInputTokens: number;
   /** 仅当模型单价可确定时启用；null/undefined 表示未设置费用上限。 */
@@ -3150,7 +3151,7 @@ export interface TaskBudgetSnapshot {
   logicalTaskId: string;
   status: TaskBudgetStatus;
   controlMode: TaskBudgetControlMode;
-  /** 模型单价是否全部已知且可提供硬费用保证；为 false 时仅保证请求数/Token 硬上限。 */
+  /** 模型单价是否全部已知且可提供硬费用保证；为 false 时仅保证 Token 硬上限。 */
   hardCostGuaranteed: boolean;
   /** 预算守卫能力标识：exact_known_pricing / estimated_pre_request / advisory_stream。 */
   budgetGuardKind?: 'exact_known_pricing' | 'estimated_pre_request' | 'advisory_stream';
@@ -3177,7 +3178,8 @@ export interface TaskBudgetSnapshot {
     unreconciledInFlightRequests?: number;
   };
   remaining: {
-    generationRequests: number;
+    /** 已取消固定生成请求次数硬上限；不限制时固定为 null。 */
+    generationRequests?: number | null;
     totalInputTokens: number;
     uncachedInputTokens: number;
     costUsd: number | null;

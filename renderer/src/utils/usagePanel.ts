@@ -360,6 +360,7 @@ export interface UsagePanelViewModel {
     durationVerbose: string;
     durationLabel: string;
     agentExecutions: number | null;
+    generationRequests: number | null;
     usageIncomplete: boolean;
   };
   budgetBars: UsageBudgetBarView[];
@@ -410,6 +411,9 @@ export function buildUsagePanelViewModel(
   const agentExecutions = budget
     ? budget.used.agentExecutions
     : (row.agentExecutions ?? null);
+  const generationRequests = budget
+    ? budget.used.generationRequests
+    : (row.generationRequests ?? null);
   const costStatus: TaskCostStatus = budget?.used.costStatus ?? row.costStatus ?? "unknown";
   const cacheRate = budget ? budget.used.cacheHitRate : row.cacheHitRate;
   const cacheCoverage: UsageCacheCoverage | undefined = budget?.used.cacheCoverage;
@@ -478,7 +482,7 @@ export function buildUsagePanelViewModel(
           tone: budget.hardCostGuaranteed ? ("green" as const) : ("amber" as const),
           tooltip: budget.hardCostGuaranteed
             ? "逐请求发送前硬保护，已确认费率与费用上限"
-            : "逐请求发送前保证请求数/Token 硬上限，费用按参考单价或未知单价保护",
+            : "逐请求发送前保证 Token 预算上限，费用按参考单价或未知单价保护",
         }
       : {
           text: "事后预警",
@@ -525,16 +529,6 @@ export function buildUsagePanelViewModel(
     };
 
     budgetBars.push(
-      makeBar(
-        "requests",
-        "API 生成请求",
-        budget.used.generationRequests,
-        budget.limits.maxGenerationRequests,
-        budget.remaining.generationRequests,
-        "accent",
-        n => n.toLocaleString(),
-        n => `${n.toLocaleString()} 次`,
-      ),
       makeBar(
         "total_input_tokens",
         "输入 Token",
@@ -604,7 +598,7 @@ export function buildUsagePanelViewModel(
           key: "hard-cost",
           severity: "warning",
           lead: "单价未知",
-          text: "仅保证请求与 Token 硬上限，不保证费用硬上限。",
+          text: "仅保证 Token 预算保护，不保证费用硬上限。",
         });
       } else {
         riskNotices.push({
@@ -729,6 +723,7 @@ export function buildUsagePanelViewModel(
       durationVerbose,
       durationLabel: stopping ? "本轮已冻结耗时" : "本轮执行耗时",
       agentExecutions,
+      generationRequests,
       usageIncomplete: budget ? budget.used.usageCompleteness !== "complete" : row.partialCalls > 0,
     },
     budgetBars,

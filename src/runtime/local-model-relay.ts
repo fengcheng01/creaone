@@ -428,8 +428,8 @@ async function forwardAnthropicToChat(
             throw error;
           }
         }
-        const enforceLeaseLimit = !hasLedgerControl || grant.maxRequests !== undefined;
-        if (enforceLeaseLimit && grant.generationRequests >= Math.max(1, grant.maxRequests ?? 120)) {
+        // 已取消默认 120 次租约累计上限：仅在调用方显式指定 maxRequests 时才拦截。
+        if (grant.maxRequests !== undefined && grant.generationRequests >= Math.max(1, grant.maxRequests)) {
           activeReservation?.cancel();
           activeReservation = undefined;
           sendAnthropicError(response, 429, '本次任务的模型生成请求次数已达上限', 'rate_limit_error', 'ticket_request_limit');
@@ -669,7 +669,8 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
   let reservation: TaskBudgetReservation | undefined;
   let requestId: string | undefined;
   if (isCountRequest) {
-    if (grant.countRequests >= Math.max(1, grant.maxCountRequests ?? 600)) {
+    // 已取消默认 600 次计数请求累计上限：仅在调用方显式指定 maxCountRequests 时才拦截。
+    if (grant.maxCountRequests !== undefined && grant.countRequests >= Math.max(1, grant.maxCountRequests)) {
       sendError(response, 429, 'ticket_count_limit', '本次任务的上下文计数请求次数已达上限');
       return;
     }
@@ -704,10 +705,8 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
         throw error;
       }
     }
-    // 已接入统一任务账本时由任务预算权威管控请求次数，不再被孤立的 120 次租约限制割裂；
-    // 未绑定账本（兼容旧单测）或显式指定了租约上限时保留 ticket_request_limit 兜底。
-    const enforceLeaseLimit = !hasLedgerControl || grant.maxRequests !== undefined;
-    if (enforceLeaseLimit && grant.generationRequests >= Math.max(1, grant.maxRequests ?? 120)) {
+    // 已取消默认 120 次租约累计请求上限：仅在调用方显式指定 maxRequests 时才拦截。
+    if (grant.maxRequests !== undefined && grant.generationRequests >= Math.max(1, grant.maxRequests)) {
       reservation?.cancel();
       sendError(response, 429, 'ticket_request_limit', '本次任务的模型生成请求次数已达上限');
       return;

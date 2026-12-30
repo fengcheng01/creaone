@@ -268,7 +268,7 @@ function buildMultiPhaseRow() {
       hardCostGuaranteed: false,
       budgetGuardKind: "advisory_stream",
       limits: {
-        maxGenerationRequests: 80,
+        maxGenerationRequests: null,
         maxTotalInputTokens: 12_000_000,
         maxUncachedInputTokens: 2_500_000,
         warningRatio: 0.75,
@@ -289,7 +289,7 @@ function buildMultiPhaseRow() {
         usageCompleteness: "complete",
       },
       remaining: {
-        generationRequests: 26,
+        generationRequests: null,
         totalInputTokens: 6_024_718,
         uncachedInputTokens: 2_156_654,
         costUsd: null,
@@ -382,7 +382,8 @@ test("usagePanel 纯函数：紧凑格式化与口径边界（未上报 vs 真�
   assert.equal(vm.summary.cost.primaryText, "未知");
   assert.equal(vm.summary.cost.isUnknown, true);
   assert.match(vm.summary.cost.tooltip, /暂无可用单价/u);
-  assert.equal(vm.budgetBars.length, 3);
+  assert.equal(vm.budgetBars.length, 2, "已取消固定请求次数上限，不再渲染请求次数进度条");
+  assert.ok(vm.budgetBars.every(bar => bar.dimension !== "requests"));
   assert.equal(vm.budgetBars[0].status, "normal");
   assert.ok(vm.riskNotices.some(n => n.lead === "单价未知" && n.text.includes("原生直连")));
 
@@ -463,12 +464,12 @@ test("真实 UsageBadge 组件：累计与本轮分离、默认收起、暂停�
         pauseDimension: undefined,
         pauseReason: undefined,
         limits: {
-          maxGenerationRequests: row.budget.limits.maxGenerationRequests + delta.addedRequests,
+          maxGenerationRequests: null,
           maxTotalInputTokens: row.budget.limits.maxTotalInputTokens + delta.addedInputTokens,
           maxUncachedInputTokens: row.budget.limits.maxUncachedInputTokens + delta.addedUncachedInputTokens,
         },
         remaining: {
-          generationRequests: 40,
+          generationRequests: null,
           totalInputTokens: 6_000_000,
           uncachedInputTokens: 1_500_000,
           costUsd: null,
@@ -507,6 +508,8 @@ test("真实 UsageBadge 组件：累计与本轮分离、默认收起、暂停�
   assert.match(cumText, /部分/u, "部分可观测缓存带明确标注");
   assert.match(cumText, /未知/u, "未知费用显示未知");
   assert.match(cumText, /本轮耗时/u, "累计区耗时明确标为本轮耗时");
+  assert.match(cumText, /API 54 次/u, "顶部仅显示已发生的 API 请求次数");
+  assert.doesNotMatch(cumText, /54\s*\/\s*80|剩\s*26/u, "不再显示固定请求次数上限或剩余次数");
   assert.doesNotMatch(cumText, /\$0/u, "绝不显示虚假 $0");
   assert.doesNotMatch(cumText, /623,432/u, "累计区不得混入本轮总 Token");
 
@@ -541,16 +544,16 @@ test("真实 UsageBadge 组件：累计与本轮分离、默认收起、暂停�
   // 切换到预算暂停态并点击「增加预算并准备继续」 -> 立即刷新恢复
   const pausedRow = structuredClone(row);
   pausedRow.budget.status = "paused";
-  pausedRow.budget.pauseDimension = "requests";
-  pausedRow.budget.pauseReason = "已达到 API 请求硬上限";
-  pausedRow.budget.remaining.generationRequests = 0;
-  pausedRow.budget.used.generationRequests = 80;
+  pausedRow.budget.pauseDimension = "total_input_tokens";
+  pausedRow.budget.pauseReason = "已达到累计输入 Token 硬上限";
+  pausedRow.budget.remaining.totalInputTokens = 0;
+  pausedRow.budget.used.totalInputTokens = 12_000_000;
   globalThis.__usageBadgeContexts.set(UsageContext.id, new Map([[row.turnId, pausedRow]]));
   hooks.rerender({ turnId: row.turnId });
   await flushMicrotasks();
 
   tree = expand(hooks.tree);
-  assert.match(textContent(tree), /已达到 API 请求硬上限/u);
+  assert.match(textContent(tree), /已达到累计输入 Token 硬上限/u);
   const incBtn = findAll(tree, n => n.type === "button" && textContent(n).includes("增加预算并准备继续"))[0];
   assert.ok(incBtn, "暂停态必须展示增加预算按钮");
   incBtn.props.onClick();
@@ -558,7 +561,9 @@ test("真实 UsageBadge 组件：累计与本轮分离、默认收起、暂停�
 
   tree = expand(hooks.tree);
   assert.equal(patchedSnapshots.length, 1, "应通知 UsageActionsContext 更新预算快照");
-  assert.equal(apiCalls.some(c => c.method === "increaseTaskBudget"), true);
+  const incCall = apiCalls.find(c => c.method === "increaseTaskBudget");
+  assert.ok(incCall);
+  assert.equal("addedRequests" in incCall.delta, false, "增加预算不再发送 addedRequests");
   assert.equal(findAll(tree, n => n.type === "button" && textContent(n).includes("增加预算并准备继续")).length, 0, "恢复后应隐藏暂停按钮");
   feedback = findAll(tree, n => String(n.props?.className ?? "").includes("usage-feedback"))[0];
   assert.ok(feedback?.props.className.includes("is-success"));

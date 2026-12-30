@@ -613,11 +613,11 @@ test('缺陷4端到端：费用硬上限拦截、缺失usage保守结算、在�
   assert.equal(concAllowed, 2, '未命中输入并发预留上限 1500，600×4 最多放行 2 次');
   assert.equal(concBlocked, 2);
 
-  // 4c. 请求在途时崩溃重启：1 次上限下重启后不能再发第 2 次
+  // 4c. 请求在途时崩溃重启：Token 上限下重启后不能再发第 2 次
   const inflightLedger1 = new TaskBudgetLedger({ persistence: store });
   inflightLedger1.ensureTask(
     { logicalTaskId: 'inflight-crash-1', kind: 'chat_standard', modelId: 'claude-sonnet-4-5' },
-    { maxGenerationRequests: 1, maxTotalInputTokens: 100_000, maxUncachedInputTokens: 100_000 },
+    { maxTotalInputTokens: 600, maxUncachedInputTokens: 600 },
   );
   inflightLedger1.reserveRequest(
     { logicalTaskId: 'inflight-crash-1', modelId: 'claude-sonnet-4-5', phase: 'main' },
@@ -784,11 +784,12 @@ test('第四轮P1-3回归：严格上游拒绝中段 system 时逐次独立预�
     ],
   };
 
-  // 子场景1：请求上限 = 1 时，第 1 次被 400 拒绝后绝不绕过上限发出第 2 次 HTTP 请求！
+  // 子场景1：Token 预算仅够 1 次请求时，第 1 次被 400 拒绝后绝不绕过上限发出第 2 次 HTTP 请求！
+  const estPayloadTokens = Math.max(1, Math.ceil(Buffer.byteLength(JSON.stringify(payload), 'utf8') / 4));
   const ledgerCap1 = new TaskBudgetLedger({ prefixStore: new PromptCacheDiagnosticsStore() });
   ledgerCap1.ensureTask(
     { logicalTaskId: 'strict-cap-1', modelId: 'strict-model', phase: 'main' },
-    { maxGenerationRequests: 1, maxTotalInputTokens: 100_000, maxUncachedInputTokens: 100_000 },
+    { maxTotalInputTokens: estPayloadTokens + 10, maxUncachedInputTokens: estPayloadTokens + 10 },
   );
   const leaseCap1 = relay.issue({
     connectionId: 'strict-cap1', revision: 'r1', protocol: 'anthropic-messages', upstreamProtocol: 'openai-chat-completions',
@@ -1380,8 +1381,8 @@ test('第五轮P1-4回归：伪造同会话前缀但不存在的 logicalTaskId �
   assert.ok(anchor?.logicalTaskId);
   const rec = dbPause.loadTaskBudgetLedger(anchor.logicalTaskId);
   rec.status = 'paused';
-  rec.pauseDimension = 'requests';
-  rec.pauseReason = '已达到请求次数硬上限';
+  rec.pauseDimension = 'total_input_tokens';
+  rec.pauseReason = '已达到累计输入 Token 硬上限';
   rec.revision += 1;
   dbPause.saveTaskBudgetLedger(rec);
   dbPause.saveSessionActiveLogicalTask({ ...anchor, state: 'paused', updatedAt: new Date().toISOString() });

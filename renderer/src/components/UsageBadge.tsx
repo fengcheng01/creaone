@@ -120,7 +120,6 @@ export function UsageBadge({ turnId, stopping: stopRequested = false }: { turnId
     setActionFeedback(null);
     try {
       const updated = await apiClient.increaseTaskBudget(row.logicalTaskId, {
-        addedRequests: 40,
         addedInputTokens: 6_000_000,
         addedUncachedInputTokens: 1_500_000,
         reason: "用户在用量面板手动增加预算",
@@ -298,6 +297,14 @@ export function UsageBadge({ turnId, stopping: stopRequested = false }: { turnId
                     <>
                       <span className="usage-dot" aria-hidden="true" />
                       <span>Agent <b>{vm.summary.agentExecutions} 次</b></span>
+                    </>
+                  )}
+                  {vm.summary.generationRequests !== null && (
+                    <>
+                      <span className="usage-dot" aria-hidden="true" />
+                      <span title={`任务累计真实 API 生成请求：${vm.summary.generationRequests.toLocaleString()} 次（已去重，仅用于用量统计与诊断，不设固定次数上限）`}>
+                        API <b>{vm.summary.generationRequests.toLocaleString()} 次</b>
+                      </span>
                     </>
                   )}
                 </div>

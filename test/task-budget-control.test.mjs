@@ -6,7 +6,8 @@ import test from 'node:test';
 import { ClaudeCodeAdapter } from '../src/runtime/harnesses/claude-code-adapter.ts';
 import { evaluateTurnSettlement } from '../src/runtime/harnesses/turn-outcome.ts';
 import { startLocalModelRelay } from '../src/runtime/local-model-relay.ts';
-import { BudgetExhaustedError, TaskBudgetLedger } from '../src/runtime/task-budget.ts';
+import { BudgetExhaustedError, defaultTaskBudgetLimits, TaskBudgetLedger } from '../src/runtime/task-budget.ts';
+import { TurnProgressGuard } from '../src/runtime/progress-guard.ts';
 import { classifyDetailedErrorKind, classifyTurnError, classifyWorkflowFailure, parseRetryAfterMs } from '../src/shared/errors.ts';
 import { Store } from '../src/storage/db.ts';
 import { startMockModelUpstream } from './helpers/mock-model-upstream.mjs';
@@ -137,7 +138,7 @@ test('验收1b：并发请求原子预留不超额', async () => {
   const logicalTaskId = 'concurrent-test';
   ledger.ensureTask(
     { logicalTaskId, kind: 'chat_simple' },
-    { maxGenerationRequests: 3, maxTotalInputTokens: 1_000_000, maxUncachedInputTokens: 1_000_000 },
+    { maxTotalInputTokens: 300, maxUncachedInputTokens: 300 },
   );
   const acquired = [];
   let rejected = 0;
@@ -160,7 +161,7 @@ test('验收1c：外部原生 CLI 绕过 Relay 时标记 advisory_stream 并尽�
   const logicalTaskId = 'native-cli-test';
   ledger.ensureTask(
     { logicalTaskId, kind: 'chat_simple', controlMode: 'advisory_stream' },
-    { maxGenerationRequests: 2, maxTotalInputTokens: 50_000, maxUncachedInputTokens: 50_000 },
+    { maxTotalInputTokens: 25_000, maxUncachedInputTokens: 50_000 },
   );
   const r1 = ledger.recordObservedUsage(
     { logicalTaskId, harnessId: 'claude-code', modelSource: 'native', modelId: 'claude-sonnet-4-5', controlMode: 'advisory_stream' },
@@ -276,4 +277,159 @@ test('验收2b：Relay 透传上游真实 429 的 Retry-After 头并标记 upstr
   assert.equal(res.headers.get('retry-after'), '12');
   assert.equal(res.headers.get('x-creaone-upstream-status'), '429');
   assert.equal(res.headers.get('x-creaone-relay-failure'), null);
+});
+
+test('取消固定 API 请求次数硬上限：普通/编排/外部 Agent/共享代理跨过 40/80/160 次均不中断，仅保留统计', async t => {
+  for (const kind of ['chat_simple', 'chat_standard', 'workflow', 'workflow_free']) {
+    const limits = defaultTaskBudgetLimits(kind);
+    assert.equal(limits.maxGenerationRequests, null, `${kind} 不应设默认固定请求次数上限`);
+    assert.equal(JSON.parse(JSON.stringify(limits)).maxGenerationRequests, null);
+  }
+
+  const ledger = new TaskBudgetLedger();
+  for (const [kind, controlMode] of [
+    ['chat_simple', 'enforced_pre_request'],
+    ['workflow', 'enforced_pre_request'],
+    ['chat_standard', 'advisory_stream'],
+  ]) {
+    const logicalTaskId = `no-req-cap-${kind}`;
+    const snapInit = ledger.ensureTask({ logicalTaskId, kind, controlMode }, { maxGenerationRequests: 5 });
+    assert.equal(snapInit.limits.maxGenerationRequests, null, '即使传入覆盖参数也不得重新启用固定次数硬上限');
+    assert.equal(snapInit.remaining.generationRequests, null);
+    for (let i = 1; i <= 170; i++) {
+      if (controlMode === 'advisory_stream') {
+        const obs = ledger.recordObservedUsage(
+          { logicalTaskId, phase: 'main', controlMode: 'advisory_stream' },
+          { requestId: `${kind}-${i}`, source: 'cli', inputTokens: 100, outputTokens: 10, cacheReported: false },
+        );
+        assert.equal(obs.paused, false, `${kind} 第 ${i} 次请求不得因请求次数暂停`);
+      } else {
+        const res = ledger.reserveRequest({ logicalTaskId, phase: 'main' }, { requestId: `${kind}-${i}`, estimatedInputTokens: 100 });
+        res.settle({ source: 'relay', inputTokens: 100, outputTokens: 10, cacheReported: false, outcome: 'complete' });
+      }
+    }
+    const snap = ledger.snapshot(logicalTaskId);
+    assert.equal(snap.status, 'ok');
+    assert.equal(snap.used.generationRequests, 170, '请求次数应继续精确累计用于统计与诊断');
+    assert.equal(snap.limits.maxGenerationRequests, null);
+    assert.equal(snap.remaining.generationRequests, null);
+    assert.doesNotMatch(JSON.stringify(snap), /Infinity|NaN/u);
+    assert.ok(!snap.warningDimensions.includes('requests'));
+  }
+
+  // 共享代理（未绑定账本）跨过旧 120 次生成请求和旧 600 次 count_tokens 均不被本地 429 拦截
+  const up = await startMockModelUpstream({
+    usageFor: () => ({ inputTokens: 10, cachedTokens: 0, outputTokens: 5 }),
+  });
+  const relay = await startLocalModelRelay();
+  t.after(async () => {
+    await relay.close();
+    await up.close();
+  });
+  const lease = relay.issue({
+    connectionId: 'no-cap-relay', revision: 'r1', protocol: 'openai-chat-completions',
+    baseUrl: up.baseUrl, apiKey: 'sk-test', authMode: 'bearer', modelId: 'm-no-cap',
+  });
+  for (let i = 0; i < 125; i++) {
+    const r = await fetch(lease.baseUrl + '/v1/chat/completions', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + lease.token, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'm-no-cap', messages: [{ role: 'user', content: `q-${i}` }] }),
+    });
+    assert.equal(r.status, 200, `第 ${i + 1} 次代理生成请求不得被默认 120 次限制拦截`);
+  }
+  const anthLease = relay.issue({
+    connectionId: 'no-cap-count', revision: 'r1', protocol: 'anthropic-messages', upstreamProtocol: 'openai-chat-completions',
+    baseUrl: up.baseUrl, apiKey: 'sk-test', authMode: 'bearer', modelId: 'm-no-cap',
+  });
+  for (let i = 0; i < 602; i++) {
+    const r = await fetch(anthLease.baseUrl + '/v1/messages/count_tokens', {
+      method: 'POST',
+      headers: { 'x-api-key': anthLease.token, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'm-no-cap', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(r.status, 200, `第 ${i + 1} 次 count_tokens 不得被默认 600 次限制拦截`);
+  }
+});
+
+test('旧账本兼容恢复：仅因 requests 暂停自动解除并保留累计用量；同时超 Token/费用则保持暂停并切换维度；无进展循环仍拦截', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'creaone-legacy-req-pause-'));
+  const store = new Store(dir);
+  try {
+    // 场景 1：旧账本仅因 requests 暂停 -> 自动恢复 ok，保留累计用量与检查点，锚点同步 active
+    const sid = store.createSession({ workspaceId: store.workspaces()[0].id, title: '旧请求暂停恢复' }).id;
+    const taskId = `turn:${sid}:legacy-req`;
+    const ledger1 = new TaskBudgetLedger({ persistence: store });
+    ledger1.ensureTask(
+      { logicalTaskId: taskId, kind: 'chat_standard', sessionId: sid, phase: 'main' },
+      { maxTotalInputTokens: 1_000_000, maxUncachedInputTokens: 1_000_000 },
+    );
+    ledger1.setCheckpoint(taskId, 'cp-legacy-1');
+    const r1 = ledger1.reserveRequest({ logicalTaskId: taskId, sessionId: sid, phase: 'main' }, { requestId: 'lr-1', estimatedInputTokens: 500 });
+    r1.settle({ source: 'relay', inputTokens: 1200, cacheReadInputTokens: 800, uncachedInputTokens: 400, outputTokens: 50, cacheReported: true, outcome: 'complete' });
+    const raw1 = store.loadTaskBudgetLedger(taskId);
+    raw1.limits.maxGenerationRequests = 80;
+    raw1.requests = 80;
+    raw1.status = 'paused';
+    raw1.pauseDimension = 'requests';
+    raw1.pauseReason = '已达到任务级生成请求次数硬上限';
+    raw1.warningDimensions = ['requests'];
+    store.saveTaskBudgetLedger(raw1);
+    store.saveSessionActiveLogicalTask({
+      sessionId: sid, logicalTaskId: taskId, state: 'paused', sourceKind: 'chat_standard', updatedAt: new Date().toISOString(),
+    });
+
+    const ledger2 = new TaskBudgetLedger({ persistence: store });
+    const snap = ledger2.snapshot(taskId);
+    assert.equal(snap.status, 'ok', '仅因 requests 暂停的旧账本必须自动恢复');
+    assert.equal(snap.pauseDimension, undefined);
+    assert.equal(snap.pauseReason, undefined);
+    assert.equal(snap.limits.maxGenerationRequests, null);
+    assert.equal(snap.remaining.generationRequests, null);
+    assert.equal(snap.used.generationRequests, 80, '保留原累计请求数');
+    assert.equal(snap.used.totalInputTokens, 1200, '保留原累计 Token');
+    assert.equal(snap.checkpointId, 'cp-legacy-1', '保留原检查点');
+    assert.equal(store.loadSessionActiveLogicalTask(sid)?.state, 'active', '会话锚点同步恢复 active');
+    const r2 = ledger2.reserveRequest({ logicalTaskId: taskId, sessionId: sid, phase: 'followup' }, { requestId: 'lr-2', estimatedInputTokens: 500 });
+    r2.settle({ source: 'relay', inputTokens: 500, uncachedInputTokens: 500, outputTokens: 20, cacheReported: false, outcome: 'complete' });
+    assert.equal(ledger2.snapshot(taskId).used.generationRequests, 81);
+
+    // 场景 2：旧账本 pauseDimension=requests 但同时已超出 total_input_tokens -> 保持 paused 并切换 pauseDimension
+    const taskId2 = 'chat:legacy-req-plus-tok';
+    const ledger3 = new TaskBudgetLedger({ persistence: store });
+    ledger3.ensureTask(
+      { logicalTaskId: taskId2, kind: 'chat_standard', phase: 'main' },
+      { maxTotalInputTokens: 1000, maxUncachedInputTokens: 1000 },
+    );
+    const raw2 = store.loadTaskBudgetLedger(taskId2);
+    raw2.limits.maxGenerationRequests = 80;
+    raw2.requests = 80;
+    raw2.totalInputTokens = 1500;
+    raw2.status = 'paused';
+    raw2.pauseDimension = 'requests';
+    raw2.pauseReason = '已达到请求次数上限';
+    store.saveTaskBudgetLedger(raw2);
+
+    const ledger4 = new TaskBudgetLedger({ persistence: store });
+    const snap2 = ledger4.snapshot(taskId2);
+    assert.equal(snap2.status, 'paused', '仍超真实 Token 上限时必须保持暂停');
+    assert.equal(snap2.pauseDimension, 'total_input_tokens');
+
+    // 场景 3：无进展死循环守卫仍正常触发 stop
+    const guard = new TurnProgressGuard();
+    let lastAction = { action: 'continue' };
+    for (let i = 0; i < 6; i++) {
+      lastAction = guard.record({
+        toolName: 'run_command',
+        input: { command: 'npm test' },
+        ok: false,
+        code: 1,
+        summary: 'AssertionError: boom',
+      });
+    }
+    assert.equal(lastAction.action, 'stop');
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
