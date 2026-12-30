@@ -3136,13 +3136,13 @@ export interface SessionContinuityEvent {
 }
 
 export interface TaskBudgetLimit {
-  /** 已取消固定生成请求次数硬上限；null/undefined 表示不限制（避免使用无法 JSON 序列化的 Infinity）。 */
+  /** 已永久移除任务级 API 生成请求次数硬上限；固定为 null。 */
   maxGenerationRequests?: number | null;
-  /** null/undefined 表示未设置硬上限，仅统计与异常预警。 */
+  /** 已永久移除任务级累计输入 Token 硬上限；固定为 null。 */
   maxTotalInputTokens: number | null;
-  /** null/undefined 表示未设置硬上限，仅统计与异常预警。 */
+  /** 已永久移除任务级未命中输入 Token 硬上限；固定为 null。 */
   maxUncachedInputTokens: number | null;
-  /** 仅当模型单价可确定或用户显式设置时启用；null/undefined 表示未设置费用上限。 */
+  /** 默认 null（不限制费用）；仅保留用户主动设置的费用预算上限。 */
   maxCostUsd?: number | null;
   /** 软预警百分比（0~1），默认 0.75。 */
   warningRatio?: number;

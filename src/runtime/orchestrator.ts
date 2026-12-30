@@ -1135,7 +1135,7 @@ export class OrchestratorEngine {
             harnessId: work.adapter.id,
             modelSource: work.providerId ? (work.modelBinding?.source ?? 'creaone') : 'native',
             providerName: work.modelBinding?.providerName,
-            modelId: modelId || undefined,
+            modelId: modelId || work.budgetContext.modelId || undefined,
             controlMode: work.providerId || workerHarness === NATIVE_HARNESS ? 'enforced_pre_request' : 'advisory_stream',
           }
         : {

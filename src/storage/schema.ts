@@ -1314,9 +1314,20 @@ export function migrate(db: DatabaseSync): void {
       ambient_memory_enabled,proactive_enabled,memory_upkeep_enabled,revision,created_at,updated_at
     ) VALUES ('default','我的 Bot','','自然、简洁、主动跟进重要事项','creaone-native','','','default',
       'auto','standard','[]','Asia/Shanghai',
-      200000,120,3600000,2.0,
+      NULL,NULL,NULL,NULL,
       'pause_proactive',24,2,
       1,0,0,1,?,?)`).run(cutoverNow, cutoverNow);
+    const assistantBudgetCleanupMigration = db.prepare(
+      "SELECT 1 AS migrated FROM app_settings WHERE key='assistant-remove-token-call-budget-v1'",
+    ).get();
+    if (!assistantBudgetCleanupMigration) {
+      // 彻底移除 Bot 默认及历史 Token / 调用次数硬上限；对从未被用户改过的默认行一并清除默认成本与时长上限。
+      db.exec(`UPDATE assistant_profile SET daily_token_budget=NULL, daily_call_budget=NULL;`);
+      db.exec(`UPDATE assistant_profile
+        SET daily_cost_budget_usd=NULL, daily_duration_ms_budget=NULL
+        WHERE id='default' AND revision=1 AND daily_cost_budget_usd=2.0;`);
+      db.prepare("INSERT OR REPLACE INTO app_settings(key, value_json) VALUES ('assistant-remove-token-call-budget-v1', '1')").run();
+    }
     const assistantDefaultNameMigration = db.prepare(
       "SELECT 1 AS migrated FROM app_settings WHERE key='assistant-default-name-v1'",
     ).get();

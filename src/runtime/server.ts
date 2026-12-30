@@ -1750,8 +1750,6 @@ export async function startRuntime({
       const logicalTaskId = decodeURIComponent(id);
       if (action === 'limits' && method === 'PUT') {
         const body = await readBody(req, z.strictObject({
-          maxTotalInputTokens: z.number().int().min(1).max(1_000_000_000).nullable().optional(),
-          maxUncachedInputTokens: z.number().int().min(1).max(500_000_000).nullable().optional(),
           maxCostUsd: z.number().min(0.0001).max(10_000).nullable().optional(),
           reason: z.string().max(240).optional(),
         }));
@@ -1765,10 +1763,7 @@ export async function startRuntime({
       }
       if (action === 'increase' && method === 'POST') {
         const body = await readBody(req, z.strictObject({
-          addedRequests: z.number().int().min(0).max(5_000).optional(),
-          addedInputTokens: z.number().int().min(0).max(500_000_000).optional(),
-          addedUncachedInputTokens: z.number().int().min(0).max(200_000_000).optional(),
-          addedCostUsd: z.number().min(0).max(1_000).optional(),
+          addedCostUsd: z.number().min(0.0001).max(10_000).optional(),
           reason: z.string().max(240).optional(),
         }));
         const costConfig = store.costDisplayConfig();

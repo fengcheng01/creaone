@@ -175,8 +175,6 @@ function AssistantSettingsDialog({
     defaultProviderId: profile.defaultProviderId,
     defaultModelId: profile.defaultModelId,
     defaultModelSource: profile.defaultModelSource,
-    dailyTokenBudget: String(profile.dailyTokenBudget ?? ""),
-    dailyCallBudget: String(profile.dailyCallBudget ?? ""),
     dailyDurationMin: profile.dailyDurationMsBudget ? String(Math.round(profile.dailyDurationMsBudget / 60_000)) : "",
     dailyCostBudgetUsd: String(profile.dailyCostBudgetUsd ?? ""),
     proactiveDailyCap: String(profile.proactiveDailyCap),
@@ -247,8 +245,6 @@ function AssistantSettingsDialog({
       { id: "pi", label: "Pi" },
     ];
   }, [harnesses]);
-  const [dailyTokenBudget, setDailyTokenBudget] = useState(String(profile.dailyTokenBudget ?? ""));
-  const [dailyCallBudget, setDailyCallBudget] = useState(String(profile.dailyCallBudget ?? ""));
   const [dailyDurationMin, setDailyDurationMin] = useState(
     profile.dailyDurationMsBudget ? String(Math.round(profile.dailyDurationMsBudget / 60_000)) : "",
   );
@@ -300,12 +296,6 @@ function AssistantSettingsDialog({
         patch.defaultProviderId = chosenSpec.providerId;
         patch.defaultModelId = chosenSpec.modelId;
         patch.defaultModelSource = chosenSpec.modelSource;
-      }
-      if (dailyTokenBudget.trim() !== snap.dailyTokenBudget) {
-        patch.dailyTokenBudget = dailyTokenBudget.trim() ? Number(dailyTokenBudget) : null;
-      }
-      if (dailyCallBudget.trim() !== snap.dailyCallBudget) {
-        patch.dailyCallBudget = dailyCallBudget.trim() ? Number(dailyCallBudget) : null;
       }
       if (dailyDurationMin.trim() !== snap.dailyDurationMin) {
         patch.dailyDurationMsBudget = dailyDurationMin.trim() ? Number(dailyDurationMin) * 60_000 : null;
@@ -470,24 +460,6 @@ function AssistantSettingsDialog({
             <div className="pa-setting-group">
               <h4 className="pa-setting-group-title">预算与主动行为</h4>
               <div className="pa-setting-rows">
-                <label className="pa-setting-row">
-                  <span className="pa-setting-label">
-                    <strong>每日 Token 上限</strong>
-                    <small>留空表示不限制</small>
-                  </span>
-                  <span className="pa-setting-control">
-                    <input className="pa-input" type="number" min={1000} step={1000} value={dailyTokenBudget} onChange={(e) => setDailyTokenBudget(e.target.value)} />
-                  </span>
-                </label>
-                <label className="pa-setting-row">
-                  <span className="pa-setting-label">
-                    <strong>每日调用次数上限</strong>
-                    <small>限制单日总调用次数</small>
-                  </span>
-                  <span className="pa-setting-control">
-                    <input className="pa-input" type="number" min={1} value={dailyCallBudget} onChange={(e) => setDailyCallBudget(e.target.value)} />
-                  </span>
-                </label>
                 <label className="pa-setting-row">
                   <span className="pa-setting-label">
                     <strong>每日时长上限（分钟）</strong>
@@ -960,8 +932,8 @@ export function PersonalAssistantPage() {
 
       {usage && (
         <div className="pa-usage-strip" aria-label="今日用量统计">
-          <span>今日 Token：<strong>{usage.totalTokens}</strong>{profile?.dailyTokenBudget ? ` / ${profile.dailyTokenBudget}` : ""}</span>
-          <span>调用：<strong>{usage.calls}</strong>{profile?.dailyCallBudget ? ` / ${profile.dailyCallBudget}` : ""}</span>
+          <span>今日 Token：<strong>{usage.totalTokens}</strong></span>
+          <span>调用：<strong>{usage.calls}</strong></span>
           <span>主动任务：<strong>{usage.proactiveRuns}</strong>{profile ? ` / ${profile.proactiveDailyCap}` : ""}</span>
           {hasCostSummaryData(usage.costSummary)
             ? (

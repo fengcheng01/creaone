@@ -341,12 +341,12 @@ test('验收E：压缩成本策略绝不发送保活ping；后台压缩受同一
   const ledger = new TaskBudgetLedger({ persistence: store });
   ledger.bindSessionLogicalTask(sessionId, 'paused-task-1', 'paused', 'chat_standard');
   ledger.ensureTask(
-    { logicalTaskId: 'paused-task-1', sessionId, phase: 'main' },
-    { maxGenerationRequests: 1, maxTotalInputTokens: 100, maxUncachedInputTokens: 100 },
+    { logicalTaskId: 'paused-task-1', sessionId, phase: 'main', modelId: 'claude-sonnet-4-5' },
+    { maxCostUsd: 0.0005 },
   );
-  // 强制触发 paused
+  // 强制触发用户费用预算 paused（200 输入 + 10 输出，参考单价约 $0.00075 > $0.0005）
   ledger.recordObservedUsage(
-    { logicalTaskId: 'paused-task-1', sessionId, phase: 'main' },
+    { logicalTaskId: 'paused-task-1', sessionId, phase: 'main', modelId: 'claude-sonnet-4-5' },
     { requestId: 'p1', source: 'provider', inputTokens: 200, outputTokens: 10, cacheReported: false },
   );
   assert.equal(ledger.isPaused('paused-task-1'), true);

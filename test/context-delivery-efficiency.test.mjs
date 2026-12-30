@@ -483,71 +483,140 @@ test('P1-A：默认无硬上限（超 1200 万输入 / 250 万未命中不误停
   assert.equal(snap.remaining.totalInputTokens, null, '未配置上限时不得返回虚假剩余额度');
   assert.equal(snap.remaining.uncachedInputTokens, null, '未配置上限时不得返回虚假剩余额度');
 
-  // 3. 兼容旧账本：旧版默认 12M/2.5M 导致暂停的账本加载后自动解除，且保留检查点与历史费用/统计
+  // 3. 兼容旧账本：模拟 12M -> 18M（含 increaseHistory）-> 再次触达 18.5M 暂停的旧账本，
+  //    升级后必须统一取消 Token/请求次数上限并解除暂停，同时保留检查点、原生会话绑定、历史费用与缓存统计。
+  const legacySession = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: '旧12M-18M暂停恢复' });
+  store.saveHarnessBinding(legacySession.id, 'claude-code', {
+    externalSessionId: 'ext-legacy-12m-18m',
+    lastSyncedSeq: 12,
+    receiverVersion: 1,
+    routeId: 'route-legacy',
+  });
   const legacyDefaultPaused = {
     logicalTaskId: 'chat:legacy-default',
     kind: 'chat_standard',
-    sessionId: 's-legacy-def',
-    turnIds: ['t1'],
+    sessionId: legacySession.id,
+    turnIds: ['t1', 't2'],
     taskIds: [],
     agentExecutions: 2,
     controlMode: 'enforced_pre_request',
-    limits: { maxGenerationRequests: null, maxTotalInputTokens: 12_000_000, maxUncachedInputTokens: 2_500_000, maxCostUsd: null, warningRatio: 0.75 },
+    limits: { maxGenerationRequests: 200, maxTotalInputTokens: 18_000_000, maxUncachedInputTokens: 4_000_000, maxCostUsd: null, warningRatio: 0.75 },
     status: 'paused',
-    warningDimensions: ['total_input_tokens'],
+    warningDimensions: ['total_input_tokens', 'uncached_input_tokens'],
     pauseDimension: 'total_input_tokens',
-    pauseReason: '旧版默认上限触发暂停',
+    pauseReason: '旧版 12M 扩至 18M 后再次触达累计输入上限',
     checkpointId: 'ckpt-keep-me',
-    requests: 140,
-    totalInputTokens: 12_500_000,
-    reportedInputTokens: 12_500_000,
-    uncachedInputTokens: 1_200_000,
-    cacheReadTokens: 11_300_000,
+    requests: 190,
+    totalInputTokens: 18_500_000,
+    reportedInputTokens: 18_500_000,
+    uncachedInputTokens: 4_200_000,
+    cacheReadTokens: 14_300_000,
     cacheCreationTokens: 0,
-    outputTokens: 50_000,
-    knownCostSumUsd: 4.5,
-    knownCostRequests: 140,
+    outputTokens: 65_000,
+    knownCostSumUsd: 6.75,
+    knownCostRequests: 190,
     unknownCostRequests: 0,
-    usageKnownRequests: 140,
+    usageKnownRequests: 190,
     usageUnknownRequests: 0,
-    reportedCacheRequests: 140,
+    reportedCacheRequests: 190,
     unreportedCacheRequests: 0,
     breakdownCacheCounters: {},
     breakdowns: {},
-    increaseHistory: [],
+    increaseHistory: [
+      {
+        at: '2026-12-29T10:00:00.000Z',
+        addedRequests: 80,
+        addedInputTokens: 6_000_000,
+        addedUncachedInputTokens: 1_500_000,
+        reason: '从 12M 追加至 18M',
+      },
+    ],
     recentRequests: [],
     settledRequests: {},
     reconciledTurns: {},
     inFlightReservations: [],
     updatedAt: new Date().toISOString(),
-    revision: 1,
+    revision: 3,
   };
   store.saveTaskBudgetLedger(legacyDefaultPaused);
+  store.saveSessionActiveLogicalTask({
+    sessionId: legacySession.id,
+    logicalTaskId: 'chat:legacy-default',
+    state: 'paused',
+    sourceKind: 'chat_standard',
+    updatedAt: new Date().toISOString(),
+  });
 
   // 用户明确设置了 maxCostUsd 的旧账本：默认 Token 上限清除，但 maxCostUsd 暂停必须严格保留！
   const legacyUserCostPaused = {
     ...legacyDefaultPaused,
     logicalTaskId: 'chat:legacy-user-cost',
     sessionId: 's-legacy-cost',
-    limits: { maxGenerationRequests: null, maxTotalInputTokens: 12_000_000, maxUncachedInputTokens: 2_500_000, maxCostUsd: 2, warningRatio: 0.75 },
+    limits: { maxGenerationRequests: 200, maxTotalInputTokens: 18_000_000, maxUncachedInputTokens: 4_000_000, maxCostUsd: 2, warningRatio: 0.75 },
     pauseDimension: 'total_input_tokens',
-    knownCostSumUsd: 4.5,
+    knownCostSumUsd: 6.75,
   };
   store.saveTaskBudgetLedger(legacyUserCostPaused);
 
   const reloaded = new TaskBudgetLedger({ persistence: store });
   const defSnap = reloaded.snapshot('chat:legacy-default');
-  assert.equal(defSnap.status, 'ok', '旧版默认 Token 暂停必须自动解除');
+  assert.equal(defSnap.status, 'ok', '旧版 12M->18M->再次暂停账本必须自动解除');
+  assert.equal(defSnap.pauseDimension, undefined);
+  assert.equal(defSnap.pauseReason, undefined);
+  assert.equal(defSnap.limits.maxGenerationRequests, null);
   assert.equal(defSnap.limits.maxTotalInputTokens, null);
   assert.equal(defSnap.limits.maxUncachedInputTokens, null);
   assert.equal(defSnap.checkpointId, 'ckpt-keep-me', '必须保留原检查点');
-  assert.equal(defSnap.used.totalInputTokens, 12_500_000, '必须保留历史 Token 统计');
-  assert.equal(defSnap.used.knownCostUsd, 4.5, '必须保留历史费用');
+  assert.equal(defSnap.used.generationRequests, 190, '必须保留历史请求次数');
+  assert.equal(defSnap.used.totalInputTokens, 18_500_000, '必须保留历史 Token 统计');
+  assert.equal(defSnap.used.uncachedInputTokens, 4_200_000, '必须保留历史未命中统计');
+  assert.equal(defSnap.used.cacheReadTokens, 14_300_000, '必须保留历史缓存读取统计');
+  assert.equal(defSnap.used.knownCostUsd, 6.75, '必须保留历史费用');
+  assert.equal(defSnap.increaseHistory.length, 1, '必须保留历史增额审计记录');
+  assert.equal(store.loadSessionActiveLogicalTask(legacySession.id)?.state, 'active', '会话逻辑任务锚点必须同步恢复 active');
+  assert.equal(
+    store.get('SELECT external_session_id FROM session_harness_bindings WHERE session_id=? AND harness_id=?', legacySession.id, 'claude-code')?.external_session_id,
+    'ext-legacy-12m-18m',
+    '原生会话绑定必须完整保留',
+  );
+
+  // 解冻后继续续接：跨过 25M 累计输入 / 6M 未命中 / 300 次请求仍不误停，且历史统计守恒累加
+  const legacyCtx = {
+    logicalTaskId: 'chat:legacy-default',
+    kind: 'chat_standard',
+    sessionId: legacySession.id,
+    harnessId: 'claude-code',
+    modelSource: 'native',
+    modelId: 'claude-sonnet-4-5',
+    controlMode: 'advisory_stream',
+  };
+  for (let i = 1; i <= 120; i++) {
+    const obs = reloaded.recordObservedUsage(legacyCtx, {
+      requestId: `legacy-cont-${i}`,
+      source: 'cli',
+      inputTokens: 60_000,
+      uncachedInputTokens: 20_000,
+      cacheReadInputTokens: 40_000,
+      outputTokens: 200,
+      cacheReported: true,
+    });
+    assert.equal(obs.paused, false, `解冻后续接第 ${i} 次请求不应误停`);
+  }
+  const afterContSnap = reloaded.snapshot('chat:legacy-default');
+  assert.equal(afterContSnap.status, 'ok');
+  assert.equal(afterContSnap.used.generationRequests, 310);
+  assert.equal(afterContSnap.used.totalInputTokens, 18_500_000 + 120 * 60_000);
+  assert.equal(afterContSnap.used.uncachedInputTokens, 4_200_000 + 120 * 20_000);
+  assert.ok(afterContSnap.used.totalInputTokens > 25_000_000);
+  assert.ok(afterContSnap.used.uncachedInputTokens > 6_000_000);
 
   const userCostSnap = reloaded.snapshot('chat:legacy-user-cost');
   assert.equal(userCostSnap.status, 'paused', '用户明确设置的 maxCostUsd 暂停必须保留');
   assert.equal(userCostSnap.pauseDimension, 'cost_usd');
   assert.equal(userCostSnap.limits.maxCostUsd, 2);
+  assert.equal(userCostSnap.limits.maxTotalInputTokens, null);
+  assert.equal(userCostSnap.limits.maxUncachedInputTokens, null);
+  assert.equal(userCostSnap.limits.maxGenerationRequests, null);
 
   // 4. 用户通过 configureBudget 主动调高/清除费用预算后恢复正常
   const cleared = reloaded.configureBudget('chat:legacy-user-cost', { maxCostUsd: null });

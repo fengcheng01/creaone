@@ -163,37 +163,33 @@ export function UsageBadge({ turnId, stopping: stopRequested = false }: { turnId
     }
   };
 
-  const handleIncreaseBudget = async () => {
+  const handleIncreaseCostBudget = async () => {
     if (!row.logicalTaskId || busy) return;
     setBusy(true);
     setActionFeedback(null);
     try {
-      const isCostPause = row.budget?.pauseDimension === "cost_usd" || localBudgetOverride?.pauseDimension === "cost_usd";
-      const updated = await apiClient.increaseTaskBudget(row.logicalTaskId, isCostPause
-        ? { addedCostUsd: 5, reason: "用户在用量面板手动追加费用预算" }
-        : {
-            addedInputTokens: 6_000_000,
-            addedUncachedInputTokens: 1_500_000,
-            reason: "用户在用量面板手动增加预算",
-          });
+      const updated = await apiClient.increaseTaskBudget(row.logicalTaskId, {
+        addedCostUsd: 5,
+        reason: "用户在用量面板手动追加费用预算",
+      });
       setLocalBudgetOverride(updated);
       patchBudgetSnapshot(row.logicalTaskId, updated);
       void refreshSessionUsage(row.sessionId);
       if (updated.status === "paused") {
         setActionFeedback({
           tone: "error",
-          text: updated.pauseReason ?? "已增加预算，但仍超出上限，请继续追加对应额度。",
+          text: updated.pauseReason ?? "已追加费用预算，但仍超出上限，请继续追加或清除费用预算。",
         });
       } else {
         setActionFeedback({
           tone: "success",
-          text: "已增加预算额度，请点击「继续」从检查点恢复执行。",
+          text: "已追加费用预算额度，请点击「继续」从检查点恢复执行。",
         });
       }
     } catch (error) {
       setActionFeedback({
         tone: "error",
-        text: error instanceof Error ? error.message : "增加预算失败",
+        text: error instanceof Error ? error.message : "追加费用预算失败",
       });
     } finally {
       setBusy(false);
@@ -399,7 +395,7 @@ export function UsageBadge({ turnId, stopping: stopRequested = false }: { turnId
 
                   {!vm.limitsConfigured && vm.budgetBars.length === 0 && (
                     <p className="usage-budget-unset" data-testid="usage-budget-unset">
-                      未设置预算 — 仅统计用量、成本、缓存命中率与异常消耗预警，不会自动暂停任务。
+                      未设置费用预算 — 仅统计实际 Token、缓存命中率、请求次数与估算费用，异常消耗预警不会自动中断任务。
                     </p>
                   )}
 
@@ -589,10 +585,10 @@ export function UsageBadge({ turnId, stopping: stopRequested = false }: { turnId
                       type="button"
                       className="usage-btn is-primary"
                       disabled={busy}
-                      onClick={() => void handleIncreaseBudget()}
+                      onClick={() => void handleIncreaseCostBudget()}
                     >
                       <PlusCircle size={14} aria-hidden="true" />
-                      <span>增加预算并准备继续</span>
+                      <span>追加费用预算并准备继续</span>
                     </button>
                   )}
                   <button

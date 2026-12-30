@@ -475,139 +475,69 @@ export function buildUsagePanelViewModel(
     ? `任务累计：输入 ${inputTokens.toLocaleString()} · 输出 ${outputTokens.toLocaleString()} · 总计 ${totalTokens.toLocaleString()} tok｜本轮 ${turnTotal.toLocaleString()} tok`
     : `本轮用量：输入 ${turnInput.toLocaleString()} · 输出 ${turnOutput.toLocaleString()} · 总计 ${turnTotal.toLocaleString()} tok`;
 
-  // 控制模式标签与徽章
-  const limitsConfigured = Boolean(
-    budget && (
-      budget.limitsConfigured ?? (
-        (budget.limits.maxTotalInputTokens !== null && budget.limits.maxTotalInputTokens > 0) ||
-        (budget.limits.maxUncachedInputTokens !== null && budget.limits.maxUncachedInputTokens > 0) ||
-        (budget.limits.maxCostUsd !== null && budget.limits.maxCostUsd !== undefined && budget.limits.maxCostUsd > 0)
-      )
-    ),
-  );
+  // 控制模式标签与徽章：仅用户主动设置的费用预算生效
   const maxCostUsd = budget?.limits.maxCostUsd && budget.limits.maxCostUsd > 0 ? budget.limits.maxCostUsd : null;
+  const limitsConfigured = maxCostUsd !== null;
   const controlModeLabel = budget
     ? limitsConfigured
-      ? (budget.controlMode === "enforced_pre_request" ? "逐请求发送前硬保护" : "流式事后预警")
-      : "未设置预算（仅统计与预警）"
+      ? (budget.controlMode === "enforced_pre_request" ? "逐请求发送前费用保护" : "流式事后费用预警")
+      : "未设置费用预算（仅统计与预警）"
     : null;
   const controlModeBadge = budget
     ? !limitsConfigured
       ? {
           text: "仅统计",
           tone: "neutral" as const,
-          tooltip: "未设置任务预算硬上限，仅统计用量、成本、缓存命中率与异常消耗预警，不会自动暂停任务",
+          tooltip: "已移除任务级 Token 与请求次数上限；未设置费用预算时仅统计实际用量、缓存命中率、请求次数与异常预警，不会自动暂停任务",
         }
       : budget.controlMode === "enforced_pre_request"
         ? {
-            text: budget.hardCostGuaranteed ? "硬保护" : "部分硬保护",
+            text: budget.hardCostGuaranteed ? "费用硬保护" : "费用估算保护",
             tone: budget.hardCostGuaranteed ? ("green" as const) : ("amber" as const),
             tooltip: budget.hardCostGuaranteed
-              ? "逐请求发送前硬保护，已确认费率与费用上限"
-              : "逐请求发送前保证已设置的预算上限，费用按参考单价或未知单价保护",
+              ? "已确认费率，逐请求发送前按费用上限保护"
+              : "费用按参考单价或保守估算保护，非账单级精确硬保证",
           }
         : {
-            text: "事后预警",
+            text: "费用预警",
             tone: "amber" as const,
-            tooltip: "原生直连，仅支持流式事后预警，不保证硬费用上限",
+            tooltip: "原生直连，仅支持流式事后费用预警，不保证硬费用上限",
           }
     : null;
 
-  // 预算细进度条：仅展示用户或系统明确设置的非 null 正数上限维度，绝不显示虚假剩余额度或进度条
+  // 预算细进度条：已彻底移除 Token / 请求次数进度条与虚假剩余额度，仅在用户主动设置费用预算且费用已知时展示
   const budgetBars: UsageBudgetBarView[] = [];
-  if (budget) {
+  if (
+    budget &&
+    maxCostUsd !== null &&
+    budget.used.knownCostUsd !== null &&
+    budget.remaining.costUsd !== null
+  ) {
     const warnRatio = budget.limits.warningRatio ?? 0.75;
-    const makeBar = (
-      dimension: TaskBudgetDimension,
-      label: string,
-      used: number,
-      limit: number,
-      remaining: number,
-      defaultTone: "accent" | "green",
-      formatter: (n: number) => string,
-      exactFormatter: (n: number) => string,
-    ): UsageBudgetBarView => {
-      const guardedConsumed = limit > 0 ? Math.max(used, Math.max(0, limit - remaining)) : used;
-      const ratio = limit > 0 ? guardedConsumed / limit : 0;
-      const percent = limit > 0 ? Math.min(100, Math.max(0, ratio * 100)) : 0;
-      const isDanger = budget.pauseDimension === dimension || (limit > 0 && (used >= limit || remaining <= 0));
-      const isWarning = !isDanger && (budget.warningDimensions.includes(dimension) || (limit > 0 && ratio >= warnRatio));
-      const status: UsageBudgetBarView["status"] = isDanger ? "danger" : isWarning ? "warning" : "normal";
-      const fillTone: UsageBudgetBarView["fillTone"] = isDanger ? "red" : isWarning ? "amber" : defaultTone;
-      const guardGapNote = guardedConsumed > used ? "（剩余已扣除保守估算或在途预留）" : "";
-      return {
-        dimension,
-        label,
-        usedText: formatter(used),
-        limitText: formatter(limit),
-        remainingText: formatter(remaining),
-        percent,
-        status,
-        fillTone,
-        ariaValueNow: Math.round(used),
-        ariaValueMax: Math.round(limit),
-        tooltip: `已用 ${exactFormatter(used)} / 上限 ${exactFormatter(limit)}，剩余 ${exactFormatter(remaining)}${guardGapNote}`,
-      };
-    };
-
-    if (
-      budget.limits.maxTotalInputTokens !== null &&
-      budget.limits.maxTotalInputTokens > 0 &&
-      budget.remaining.totalInputTokens !== null
-    ) {
-      budgetBars.push(
-        makeBar(
-          "total_input_tokens",
-          "输入 Token",
-          budget.used.totalInputTokens,
-          budget.limits.maxTotalInputTokens,
-          budget.remaining.totalInputTokens,
-          "accent",
-          formatCompactNumber,
-          n => `${n.toLocaleString()} tok`,
-        ),
-      );
-    }
-
-    if (
-      budget.limits.maxUncachedInputTokens !== null &&
-      budget.limits.maxUncachedInputTokens > 0 &&
-      budget.remaining.uncachedInputTokens !== null
-    ) {
-      budgetBars.push(
-        makeBar(
-          "uncached_input_tokens",
-          "未命中输入",
-          budget.used.uncachedInputTokens,
-          budget.limits.maxUncachedInputTokens,
-          budget.remaining.uncachedInputTokens,
-          "green",
-          formatCompactNumber,
-          n => `${n.toLocaleString()} tok`,
-        ),
-      );
-    }
-
-    if (
-      budget.limits.maxCostUsd !== null &&
-      budget.limits.maxCostUsd !== undefined &&
-      budget.limits.maxCostUsd > 0 &&
-      budget.used.knownCostUsd !== null &&
-      budget.remaining.costUsd !== null
-    ) {
-      budgetBars.push(
-        makeBar(
-          "cost_usd",
-          costStatus === "exact" ? "已确认费用上限" : "参考费用上限",
-          budget.used.knownCostUsd,
-          budget.limits.maxCostUsd,
-          budget.remaining.costUsd,
-          "accent",
-          n => formatDisplayAmount(n, "USD", costDisplay),
-          n => formatDisplayAmount(n, "USD", costDisplay),
-        ),
-      );
-    }
+    const used = budget.used.knownCostUsd;
+    const limit = maxCostUsd;
+    const remaining = budget.remaining.costUsd;
+    const guardedConsumed = limit > 0 ? Math.max(used, Math.max(0, limit - remaining)) : used;
+    const ratio = limit > 0 ? guardedConsumed / limit : 0;
+    const percent = limit > 0 ? Math.min(100, Math.max(0, ratio * 100)) : 0;
+    const isDanger = budget.pauseDimension === "cost_usd" || (limit > 0 && (used >= limit || remaining <= 0));
+    const isWarning = !isDanger && (budget.warningDimensions.includes("cost_usd") || (limit > 0 && ratio >= warnRatio));
+    const status: UsageBudgetBarView["status"] = isDanger ? "danger" : isWarning ? "warning" : "normal";
+    const fillTone: UsageBudgetBarView["fillTone"] = isDanger ? "red" : isWarning ? "amber" : "accent";
+    const guardGapNote = guardedConsumed > used ? "（剩余已扣除保守估算或在途预留）" : "";
+    budgetBars.push({
+      dimension: "cost_usd",
+      label: costStatus === "exact" ? "已确认费用预算" : "参考费用预算",
+      usedText: formatDisplayAmount(used, "USD", costDisplay),
+      limitText: formatDisplayAmount(limit, "USD", costDisplay),
+      remainingText: formatDisplayAmount(remaining, "USD", costDisplay),
+      percent,
+      status,
+      fillTone,
+      ariaValueNow: Math.round(used),
+      ariaValueMax: Math.round(limit),
+      tooltip: `已用 ${formatDisplayAmount(used, "USD", costDisplay)} / 上限 ${formatDisplayAmount(limit, "USD", costDisplay)}，剩余 ${formatDisplayAmount(remaining, "USD", costDisplay)}${guardGapNote}`,
+    });
   }
 
   // 风险提示（仅实际风险才使用橙色 / 红色）

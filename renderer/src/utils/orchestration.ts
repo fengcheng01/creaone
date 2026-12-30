@@ -571,7 +571,7 @@ export function resolveWorkflowHaltReasonLabel(reason: WorkflowHaltReason | null
     case "model_route_changed":
       return "模型连接的地址、协议或鉴权方式已变化，本次计划已暂停，请重新启动并确认模型来源";
     case "budget_exhausted":
-      return "已达到任务预算保护上限，已暂停后续请求并保留当前改动与恢复点；请确认增加预算后继续";
+      return "已达到用户设置的费用预算上限，已暂停后续请求并保留当前改动与恢复点；请追加或清除费用预算后继续";
     case "contract_conflict":
       return "审测发现跨端接口契约冲突，已自动熔断并交由人工裁决";
     case "repeated_error":

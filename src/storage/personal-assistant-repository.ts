@@ -1096,8 +1096,8 @@ export class PersonalAssistantRepository {
         nextPermissionCap,
         JSON.stringify(nextAuthorized),
         input.timezone ?? current.timezone,
-        input.dailyTokenBudget !== undefined ? input.dailyTokenBudget : current.dailyTokenBudget,
-        input.dailyCallBudget !== undefined ? input.dailyCallBudget : current.dailyCallBudget,
+        null, // 已彻底移除 Bot 每日 Token 硬上限
+        null, // 已彻底移除 Bot 每日调用次数硬上限
         input.dailyDurationMsBudget !== undefined ? input.dailyDurationMsBudget : current.dailyDurationMsBudget,
         input.dailyCostBudgetUsd !== undefined ? input.dailyCostBudgetUsd : current.dailyCostBudgetUsd,
         input.budgetExceededAction ?? current.budgetExceededAction,
@@ -4590,12 +4590,7 @@ export class PersonalAssistantRepository {
     const totalTokens = inputTokens + outputTokens;
     const costIncomplete = !costKnown;
     const reasons: string[] = [];
-    if (profile.dailyTokenBudget !== null && totalTokens >= profile.dailyTokenBudget) {
-      reasons.push(`每日 Token 已达上限（${totalTokens}/${profile.dailyTokenBudget}）`);
-    }
-    if (profile.dailyCallBudget !== null && calls >= profile.dailyCallBudget) {
-      reasons.push(`每日调用次数已达上限（${calls}/${profile.dailyCallBudget}）`);
-    }
+    // 已彻底移除 Bot 每日 Token 与调用次数硬上限；仅保留用户主动设置的时长与成本预算。
     if (profile.dailyDurationMsBudget !== null && durationMs >= profile.dailyDurationMsBudget) {
       reasons.push('每日执行时长已达上限');
     }

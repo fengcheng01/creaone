@@ -151,7 +151,7 @@ test('缺陷1端到端：增额后发送“继续”继承原账本；暂停后�
   await waitUntil(() => adapterCalls === 1);
   await new Promise(r => setTimeout(r, 150));
 
-  // 通过真实 SQLite 读出本轮逻辑任务 ID，并将其预算上限设为 250 万（使 300 万已消耗处于暂停态）
+  // 通过真实 SQLite 读出本轮逻辑任务 ID，并将其用户费用预算上限设为 $5（首轮 300 万 Sonnet Token 约 $9 处于暂停态）
   const db1 = new Store(home);
   const anchor1 = db1.loadSessionActiveLogicalTask(sessionId);
   assert.ok(anchor1?.logicalTaskId, '应持久化会话逻辑任务锚点');
@@ -159,10 +159,10 @@ test('缺陷1端到端：增额后发送“继续”继承原账本；暂停后�
   const ledger1 = db1.loadTaskBudgetLedger(originalLogicalId);
   assert.ok(ledger1);
   assert.equal(ledger1.totalInputTokens, 3_000_000);
-  ledger1.limits.maxTotalInputTokens = 2_500_000;
+  ledger1.limits.maxCostUsd = 5;
   ledger1.status = 'paused';
-  ledger1.pauseDimension = 'total_input_tokens';
-  ledger1.pauseReason = '已达到累计输入 Token 硬上限';
+  ledger1.pauseDimension = 'cost_usd';
+  ledger1.pauseReason = '已达到用户设置的费用预算上限';
   ledger1.revision += 1;
   db1.saveTaskBudgetLedger(ledger1);
   db1.saveSessionActiveLogicalTask({
@@ -188,14 +188,14 @@ test('缺陷1端到端：增额后发送“继续”继承原账本；暂停后�
   assert.equal(blockedRes.status, 429, `期望 HTTP 429 预算拦截，实际 ${blockedRes.status}: ${blockedRes.text}`);
   assert.equal(adapterCalls, 1, '暂停态重启后未增加预算续发，绝不能调用 Agent');
 
-  // 通过真实 HTTP 接口增加预算（首轮 300 万未报告缓存全部计入 uncachedInputTokens，需同时扩容输入与未命中输入额度）
+  // 通过真实 HTTP 接口追加费用预算继续
   const incRes = await apiJson(runtime, `/task-budgets/${encodeURIComponent(originalLogicalId)}/increase`, {
     method: 'POST',
-    body: JSON.stringify({ addedInputTokens: 2_000_000, addedUncachedInputTokens: 2_000_000, reason: '用户确认扩容继续' }),
+    body: JSON.stringify({ addedCostUsd: 10, reason: '用户确认追加费用预算继续' }),
   });
   assert.equal(incRes.status, 200, incRes.text);
   assert.equal(incRes.json.status, 'ok');
-  assert.equal(incRes.json.limits.maxTotalInputTokens, 4_500_000);
+  assert.equal(incRes.json.limits.maxCostUsd, 15);
 
   // 增额后发送“继续”：必须继承原 logicalTaskId 并保留原 300 万累计 Token！
   const contRes = await apiJson(runtime, `/sessions/${sessionId}/messages`, {
@@ -379,18 +379,18 @@ test('缺陷2端到端：原生外部Worker、只读子代理与自由编排DAG�
   const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
   const parentLogicalId = 'workflow:parent-e2e';
   ledger.ensureTask(
-    { logicalTaskId: parentLogicalId, kind: 'workflow', sessionId, runId: 'parent-e2e' },
-    { maxGenerationRequests: 10, maxTotalInputTokens: 500, maxUncachedInputTokens: 500 },
+    { logicalTaskId: parentLogicalId, kind: 'workflow', sessionId, runId: 'parent-e2e', modelId: 'claude-sonnet-4-5' },
+    { maxCostUsd: 0.001 },
   );
 
-  // 原生外部 Worker 无 providerId：上报 600 > 500 上限必须触发熔断与中止信号
+  // 原生外部 Worker 无 providerId：上报 600 Sonnet Token（约 $0.0018 > $0.001 上限）必须触发熔断与中止信号
   const task = orchestrator.dispatchTask(
     {
       sessionId,
       turnId: 't1',
       masterHarness: 'claude-code',
       depth: 0,
-      budgetContext: { logicalTaskId: parentLogicalId, kind: 'workflow', sessionId, runId: 'parent-e2e', phase: 'implementing' },
+      budgetContext: { logicalTaskId: parentLogicalId, kind: 'workflow', sessionId, runId: 'parent-e2e', phase: 'implementing', modelId: 'claude-sonnet-4-5' },
     },
     { workerHarness: 'claude-code', role: '实现', taskPrompt: '测试预算接入', mode: 'read_only' },
   );
@@ -398,7 +398,7 @@ test('缺陷2端到端：原生外部Worker、只读子代理与自由编排DAG�
     const tRec = store.agentTasks(sessionId).find(item => item.id === task.id);
     return tRec && !['queued', 'running'].includes(tRec.status);
   });
-  assert.equal(ledger.isPaused(parentLogicalId), true, '原生外部 Worker 消耗超限必须暂停父任务账本');
+  assert.equal(ledger.isPaused(parentLogicalId), true, '原生外部 Worker 消耗超用户费用上限必须暂停父任务账本');
   assert.equal(ledger.snapshot(parentLogicalId).used.generationRequests, 1, 'Worker 终态汇总绝不能重复计次');
   void abortedWorker;
 
@@ -406,7 +406,6 @@ test('缺陷2端到端：原生外部Worker、只读子代理与自由编排DAG�
   const subLogicalId = 'turn:subagent-e2e';
   ledger.ensureTask(
     { logicalTaskId: subLogicalId, kind: 'chat_standard', sessionId },
-    { maxGenerationRequests: 1, maxTotalInputTokens: 50_000, maxUncachedInputTokens: 50_000 },
   );
   const subModel = new MockLanguageModelV3({
     doStream: async () => ({
@@ -499,7 +498,7 @@ test('缺陷4端到端：费用硬上限拦截、缺失usage保守结算、在�
   const costLedger = new TaskBudgetLedger({ persistence: store });
   costLedger.ensureTask(
     { logicalTaskId: 'cost-cap-1', kind: 'chat_standard', modelId: 'claude-opus-4' },
-    { maxGenerationRequests: 10, maxTotalInputTokens: 5_000_000, maxUncachedInputTokens: 5_000_000, maxCostUsd: 0.01 },
+    { maxCostUsd: 0.01 },
   );
   const costLease = relay.issue({
     connectionId: 'c-cost', revision: 'r1', protocol: 'openai-chat-completions',
@@ -517,17 +516,32 @@ test('缺陷4端到端：费用硬上限拦截、缺失usage保守结算、在�
   assert.equal(costBlocked.headers.get('x-creaone-relay-failure'), 'task_budget_exhausted');
   assert.equal(up.requests.length, 0, '超出费用硬上限的请求绝不能发往上游');
 
-  // 4b. 缺失 usage：上限 1000，连续 5 次预计 900 输入 Token，第 2 次起必须拦截（不得计为 0 放行）
+  // 4b. 缺失 usage：未知单价无费用上限时不因 Token 拦截；已知单价设置 maxCostUsd=$0.005 时，5×900 只能放行 1 次
+  const unknownLedger = new TaskBudgetLedger({ persistence: store });
+  unknownLedger.ensureTask(
+    { logicalTaskId: 'missing-usage-unknown-free', kind: 'chat_standard', modelId: 'unknown-vendor-model' },
+  );
+  for (let i = 0; i < 5; i++) {
+    const r = unknownLedger.reserveRequest(
+      { logicalTaskId: 'missing-usage-unknown-free', modelId: 'unknown-vendor-model', phase: 'main' },
+      { requestId: `mu-${i}`, estimatedInputTokens: 900 },
+    );
+    r.settle({ requestId: `mu-${i}`, source: 'relay', cacheReported: false, outcome: 'complete' });
+  }
+  assert.equal(unknownLedger.snapshot('missing-usage-unknown-free').used.generationRequests, 5, '未设费用上限时不因 Token 硬上限拦截未知单价模型');
+  assert.equal(unknownLedger.snapshot('missing-usage-unknown-free').hardCostGuaranteed, false, '未知单价模型必须诚实标注不保证硬费用上限');
+
   const missingLedger = new TaskBudgetLedger({ persistence: store });
+  // 默认保守输出预留 1024 token ($0.01536) + 900*1.2*3.75/M ($0.00405) = $0.01941；上限 $0.025 放行 1 次
   missingLedger.ensureTask(
-    { logicalTaskId: 'missing-usage-1', kind: 'chat_standard', modelId: 'unknown-vendor-model' },
-    { maxGenerationRequests: 10, maxTotalInputTokens: 1000, maxUncachedInputTokens: 1000 },
+    { logicalTaskId: 'missing-usage-1', kind: 'chat_standard', modelId: 'claude-sonnet-4-5' },
+    { maxCostUsd: 0.025 },
   );
   let allowedMissing = 0;
   for (let i = 0; i < 5; i++) {
     try {
       const r = missingLedger.reserveRequest(
-        { logicalTaskId: 'missing-usage-1', modelId: 'unknown-vendor-model', phase: 'main' },
+        { logicalTaskId: 'missing-usage-1', modelId: 'claude-sonnet-4-5', phase: 'main' },
         { requestId: `m-${i}`, estimatedInputTokens: 900 },
       );
       allowedMissing++;
@@ -536,13 +550,13 @@ test('缺陷4端到端：费用硬上限拦截、缺失usage保守结算、在�
       assert.ok(err instanceof BudgetExhaustedError);
     }
   }
-  assert.equal(allowedMissing, 1, '缺失 usage 时按发送前预估保守占用，5×900 在 1000 上限下只能放行 1 次');
+  assert.equal(allowedMissing, 1, '缺失 usage 时按发送前预估保守占用费用额度，5×900 在 $0.025 上限下只能放行 1 次');
   const mSnap = missingLedger.snapshot('missing-usage-1');
   assert.equal(mSnap.used.usageCompleteness, 'unknown');
   assert.equal(mSnap.used.estimatedTokensIncluded, 900);
-  assert.equal(mSnap.hardCostGuaranteed, false, '未知单价模型必须诚实标注不保证硬费用上限');
+  assert.equal(mSnap.hardCostGuaranteed, false, '基于参考单价与估算时必须诚实标注不保证硬费用上限');
 
-  // 4b-http. 真实 Relay + 无 usage 上游 HTTP 回归：上限 1000，5 次预计 ~900 输入请求只能放行 1 次
+  // 4b-http. 真实 Relay + 无 usage 上游 HTTP 回归：费用上限 $0.005，5 次预计 ~900 输入请求只能放行 1 次
   const { createServer: createNoUsageServer } = await import('node:http');
   let noUsageUpstreamHits = 0;
   const noUsageServer = createNoUsageServer(async (req, res) => {
@@ -553,7 +567,7 @@ test('缺陷4端到端：费用硬上限拦截、缺失usage保守结算、在�
       id: 'no-usage-1',
       object: 'chat.completion',
       created: Math.floor(Date.now() / 1000),
-      model: 'unknown-vendor-model',
+      model: 'claude-sonnet-4-5',
       choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
     }));
   });
@@ -565,16 +579,16 @@ test('缺陷4端到端：费用硬上限拦截、缺失usage保守结算、在�
   });
   const noUsageLedger = new TaskBudgetLedger({ persistence: store });
   noUsageLedger.ensureTask(
-    { logicalTaskId: 'relay-no-usage-1', kind: 'chat_standard', modelId: 'unknown-vendor-model' },
-    { maxGenerationRequests: 10, maxTotalInputTokens: 1000, maxUncachedInputTokens: 1000 },
+    { logicalTaskId: 'relay-no-usage-1', kind: 'chat_standard', modelId: 'claude-sonnet-4-5' },
+    { maxCostUsd: 0.025 },
   );
   const noUsageLease = relay.issue({
     connectionId: 'c-no-usage', revision: 'r1', protocol: 'openai-chat-completions',
-    baseUrl: `http://127.0.0.1:${noUsagePort}/v1`, apiKey: 'sk-test', authMode: 'bearer', modelId: 'unknown-vendor-model',
+    baseUrl: `http://127.0.0.1:${noUsagePort}/v1`, apiKey: 'sk-test', authMode: 'bearer', modelId: 'claude-sonnet-4-5',
     budgetLedger: noUsageLedger,
-    budgetContext: { logicalTaskId: 'relay-no-usage-1', modelId: 'unknown-vendor-model', phase: 'main' },
+    budgetContext: { logicalTaskId: 'relay-no-usage-1', modelId: 'claude-sonnet-4-5', phase: 'main' },
   });
-  const body900 = JSON.stringify({ model: 'unknown-vendor-model', messages: [{ role: 'user', content: 'X'.repeat(3500) }] });
+  const body900 = JSON.stringify({ model: 'claude-sonnet-4-5', messages: [{ role: 'user', content: 'X'.repeat(3500) }] });
   let relayOkCount = 0;
   let relayBlockedCount = 0;
   for (let i = 0; i < 5; i++) {
@@ -586,22 +600,22 @@ test('缺陷4端到端：费用硬上限拦截、缺失usage保守结算、在�
     if (r.status === 200) relayOkCount++;
     else if (r.status === 429 && r.headers.get('x-creaone-relay-failure') === 'task_budget_exhausted') relayBlockedCount++;
   }
-  assert.equal(relayOkCount, 1, '真实 Relay 无 usage 上游场景下，5×~900 输入在 1000 上限内只能放行 1 次');
+  assert.equal(relayOkCount, 1, '真实 Relay 无 usage 上游场景下，5×~900 输入在 $0.025 上限内只能放行 1 次');
   assert.equal(relayBlockedCount, 4);
   assert.equal(noUsageUpstreamHits, 1, '上游只能收到 1 次请求');
 
-  // 4b-concurrent. 并发未命中输入预留保护（上限 1500，并发 4 次预计 600 未命中输入最多放行 2 次）
+  // 4b-concurrent. 并发费用预留保护（上限 $0.04，并发 4 次预计 600 Sonnet 输入+1024 输出每次约 $0.01806，最多放行 2 次）
   const concLedger = new TaskBudgetLedger({ persistence: store });
   concLedger.ensureTask(
-    { logicalTaskId: 'conc-uncached-1', kind: 'chat_standard', modelId: 'unknown-vendor-model' },
-    { maxGenerationRequests: 10, maxTotalInputTokens: 10_000, maxUncachedInputTokens: 1500 },
+    { logicalTaskId: 'conc-uncached-1', kind: 'chat_standard', modelId: 'claude-sonnet-4-5' },
+    { maxCostUsd: 0.04 },
   );
   let concAllowed = 0;
   let concBlocked = 0;
   for (let i = 0; i < 4; i++) {
     try {
       concLedger.reserveRequest(
-        { logicalTaskId: 'conc-uncached-1', modelId: 'unknown-vendor-model', phase: 'main' },
+        { logicalTaskId: 'conc-uncached-1', modelId: 'claude-sonnet-4-5', phase: 'main' },
         { requestId: `cu-${i}`, estimatedInputTokens: 600 },
       );
       concAllowed++;
@@ -610,14 +624,14 @@ test('缺陷4端到端：费用硬上限拦截、缺失usage保守结算、在�
       else throw err;
     }
   }
-  assert.equal(concAllowed, 2, '未命中输入并发预留上限 1500，600×4 最多放行 2 次');
+  assert.equal(concAllowed, 2, '费用上限 $0.04 并发预留 600×4 最多放行 2 次');
   assert.equal(concBlocked, 2);
 
-  // 4c. 请求在途时崩溃重启：Token 上限下重启后不能再发第 2 次
+  // 4c. 请求在途时崩溃重启：用户费用上限下重启后不能再发第 2 次（500 input + 1024 output ≈ $0.01761）
   const inflightLedger1 = new TaskBudgetLedger({ persistence: store });
   inflightLedger1.ensureTask(
     { logicalTaskId: 'inflight-crash-1', kind: 'chat_standard', modelId: 'claude-sonnet-4-5' },
-    { maxTotalInputTokens: 600, maxUncachedInputTokens: 600 },
+    { maxCostUsd: 0.025 },
   );
   inflightLedger1.reserveRequest(
     { logicalTaskId: 'inflight-crash-1', modelId: 'claude-sonnet-4-5', phase: 'main' },
@@ -633,7 +647,7 @@ test('缺陷4端到端：费用硬上限拦截、缺失usage保守结算、在�
       { requestId: 'in-flight-2', estimatedInputTokens: 500 },
     ),
     BudgetExhaustedError,
-    '在途预留必须跨重启保留，1 次上限下绝不能放行第 2 次',
+    '在途预留必须跨重启保留，费用上限下绝不能放行第 2 次',
   );
   assert.equal(inflightLedger2.snapshot('inflight-crash-1').used.unreconciledInFlightRequests, 1);
 
@@ -657,7 +671,6 @@ test('缺陷4端到端：费用硬上限拦截、缺失usage保守结算、在�
   const highLedger = new TaskBudgetLedger({ persistence: store });
   highLedger.ensureTask(
     { logicalTaskId: 'unified-125', kind: 'workflow', modelId: 'mimo-v2.6-flash' },
-    { maxGenerationRequests: 130, maxTotalInputTokens: 10_000_000, maxUncachedInputTokens: 10_000_000 },
   );
   const highLease = relay.issue({
     connectionId: 'c-125', revision: 'r1', protocol: 'openai-chat-completions',
@@ -774,7 +787,7 @@ test('第四轮P1-3回归：严格上游拒绝中段 system 时逐次独立预�
   });
 
   const payload = {
-    model: 'strict-model',
+    model: 'claude-sonnet-4-5',
     max_tokens: 64,
     system: [{ type: 'text', text: '静态系统前缀' }],
     messages: [
@@ -784,43 +797,44 @@ test('第四轮P1-3回归：严格上游拒绝中段 system 时逐次独立预�
     ],
   };
 
-  // 子场景1：Token 预算仅够 1 次请求时，第 1 次被 400 拒绝后绝不绕过上限发出第 2 次 HTTP 请求！
+  // 子场景1：费用预算仅够 1 次请求预留时，第 1 次被 400 拒绝后绝不绕过上限发出第 2 次 HTTP 请求！
   const estPayloadTokens = Math.max(1, Math.ceil(Buffer.byteLength(JSON.stringify(payload), 'utf8') / 4));
+  const oneReqCostLimit = Number((((estPayloadTokens * 1.2 * 3.75) + (64 * 15)) / 1_000_000 + 0.0002).toFixed(6));
   const ledgerCap1 = new TaskBudgetLedger({ prefixStore: new PromptCacheDiagnosticsStore() });
   ledgerCap1.ensureTask(
-    { logicalTaskId: 'strict-cap-1', modelId: 'strict-model', phase: 'main' },
-    { maxTotalInputTokens: estPayloadTokens + 10, maxUncachedInputTokens: estPayloadTokens + 10 },
+    { logicalTaskId: 'strict-cap-1', modelId: 'claude-sonnet-4-5', phase: 'main' },
+    { maxCostUsd: oneReqCostLimit },
   );
   const leaseCap1 = relay.issue({
     connectionId: 'strict-cap1', revision: 'r1', protocol: 'anthropic-messages', upstreamProtocol: 'openai-chat-completions',
-    baseUrl: `http://127.0.0.1:${strictPort}/v1`, apiKey: 'sk-test', authMode: 'bearer', modelId: 'strict-model',
+    baseUrl: `http://127.0.0.1:${strictPort}/v1`, apiKey: 'sk-test', authMode: 'bearer', modelId: 'claude-sonnet-4-5',
     budgetLedger: ledgerCap1,
-    budgetContext: { logicalTaskId: 'strict-cap-1', modelId: 'strict-model', phase: 'main' },
+    budgetContext: { logicalTaskId: 'strict-cap-1', modelId: 'claude-sonnet-4-5', phase: 'main' },
   });
   const resCap1 = await fetch(leaseCap1.baseUrl + '/v1/messages', {
     method: 'POST',
     headers: { 'x-api-key': leaseCap1.token, 'content-type': 'application/json' },
     body: JSON.stringify(payload),
   });
-  assert.equal(resCap1.status, 429, '上限 1 次时第 2 次兼容重试必须被预算硬拦截');
+  assert.equal(resCap1.status, 429, '费用上限仅够 1 次时第 2 次兼容重试必须被预算硬拦截');
   assert.equal(resCap1.headers.get('x-creaone-relay-failure'), 'task_budget_exhausted');
-  assert.equal(seenRequests.length, 1, '绝不能在上限 1 次时向严格上游发出第 2 次 HTTP 请求');
+  assert.equal(seenRequests.length, 1, '绝不能在费用上限仅够 1 次时向严格上游发出第 2 次 HTTP 请求');
   assert.equal(ledgerCap1.snapshot('strict-cap-1').used.generationRequests, 1);
 
-  // 子场景2：请求上限 = 2 时，第 2 次兼容重试成功，且所有 system 指令均保持 role=system（绝不降权成 user）
+  // 子场景2：预算充足时，第 2 次兼容重试成功，且所有 system 指令均保持 role=system（绝不降权成 user）
   seenRequests.length = 0;
   const prefixStore2 = new PromptCacheDiagnosticsStore();
   const ledgerCap2 = new TaskBudgetLedger({ prefixStore: prefixStore2 });
   ledgerCap2.ensureTask(
-    { logicalTaskId: 'strict-cap-2', modelId: 'strict-model', phase: 'main' },
-    { maxGenerationRequests: 2, maxTotalInputTokens: 100_000, maxUncachedInputTokens: 100_000 },
+    { logicalTaskId: 'strict-cap-2', modelId: 'claude-sonnet-4-5', phase: 'main' },
+    { maxCostUsd: 1.0 },
   );
   const leaseCap2 = relay.issue({
     connectionId: 'strict-cap2', revision: 'r1', protocol: 'anthropic-messages', upstreamProtocol: 'openai-chat-completions',
-    baseUrl: `http://127.0.0.1:${strictPort}/v1`, apiKey: 'sk-test', authMode: 'bearer', modelId: 'strict-model',
+    baseUrl: `http://127.0.0.1:${strictPort}/v1`, apiKey: 'sk-test', authMode: 'bearer', modelId: 'claude-sonnet-4-5',
     budgetLedger: ledgerCap2,
     prefixDiagnostics: prefixStore2,
-    budgetContext: { logicalTaskId: 'strict-cap-2', modelId: 'strict-model', phase: 'main' },
+    budgetContext: { logicalTaskId: 'strict-cap-2', modelId: 'claude-sonnet-4-5', phase: 'main' },
   });
   const resCap2 = await fetch(leaseCap2.baseUrl + '/v1/messages', {
     method: 'POST',
@@ -975,9 +989,9 @@ test('第四轮P1-4回归：切冷缓存新模型禁止沿用旧 100% 缓存率�
   const id = 'p1-4-cold-switch';
   ledger.ensureTask(
     { logicalTaskId: id, kind: 'chat_standard', modelId: 'claude-sonnet-4-5', connectionIdentity: 'conn-warm' },
-    { maxGenerationRequests: 10, maxTotalInputTokens: 100_000, maxUncachedInputTokens: 500 },
+    { maxCostUsd: 0.005 },
   );
-  // 旧模型缓存 100%（10,000 输入 / 10,000 缓存读 / 0 未命中）
+  // 旧模型缓存 100%（10,000 输入 / 10,000 缓存读 / 0 未命中 => 约 $0.0033，剩余约 $0.0017）
   const rWarm = ledger.reserveRequest(
     { logicalTaskId: id, modelId: 'claude-sonnet-4-5', connectionIdentity: 'conn-warm', phase: 'main' },
     { requestId: 'warm-1', estimatedInputTokens: 400, maxOutputTokens: 100 },
@@ -988,23 +1002,22 @@ test('第四轮P1-4回归：切冷缓存新模型禁止沿用旧 100% 缓存率�
     cacheReported: true, outcome: 'complete',
   });
   assert.equal(ledger.snapshot(id).used.uncachedInputTokens, 0);
-  assert.equal(ledger.snapshot(id).remaining.uncachedInputTokens, 500);
 
-  // 切换到冷缓存新模型：剩余未命中仅 500，1000 Token 请求必须在发送前被硬拦截！
+  // 切换到冷缓存新模型 claude-opus-4：剩余费用仅 ~$0.0017，1000 Token 冷缓存请求必须在发送前被硬拦截！
   assert.throws(
     () => ledger.reserveRequest(
       { logicalTaskId: id, modelId: 'claude-opus-4', connectionIdentity: 'conn-cold', phase: 'followup' },
       { requestId: 'cold-1', estimatedInputTokens: 1000, maxOutputTokens: 100 },
     ),
     BudgetExhaustedError,
-    '切换模型后绝不能借用旧模型 100% 缓存命中率放行超额未命中请求',
+    '切换模型后绝不能借用旧模型 100% 缓存命中率放行超额费用请求',
   );
 
   // 输出成本上限纳入发送前硬校验：claude-opus-4 输出 $75/M，max_tokens=10000 => 预估输出 $0.75 > $0.01
   const outLedger = new TaskBudgetLedger();
   outLedger.ensureTask(
     { logicalTaskId: 'p1-4-max-out', kind: 'chat_standard', modelId: 'claude-opus-4' },
-    { maxGenerationRequests: 10, maxTotalInputTokens: 100_000, maxUncachedInputTokens: 100_000, maxCostUsd: 0.01 },
+    { maxCostUsd: 0.01 },
   );
   assert.throws(
     () => outLedger.reserveRequest(
@@ -1019,7 +1032,6 @@ test('第四轮P1-4回归：切冷缓存新模型禁止沿用旧 100% 缓存率�
   const estLedger = new TaskBudgetLedger();
   estLedger.ensureTask(
     { logicalTaskId: 'p1-4-est', kind: 'chat_standard', modelId: 'claude-sonnet-4-5' },
-    { maxGenerationRequests: 10, maxTotalInputTokens: 100_000, maxUncachedInputTokens: 100_000 },
   );
   estLedger.reserveRequest(
     { logicalTaskId: 'p1-4-est', modelId: 'claude-sonnet-4-5', phase: 'main' },
@@ -1280,7 +1292,7 @@ test('第五轮P1-3回归：缓存写入溢价纳入费用硬上限发送前拦�
   // Sonnet 4：普通输入 $3/M，缓存写入 $3.75/M；设置硬上限 $3.10
   ledger.ensureTask(
     { logicalTaskId: id, kind: 'chat_standard', modelId: 'claude-sonnet-4-5' },
-    { maxGenerationRequests: 10, maxTotalInputTokens: 5_000_000, maxUncachedInputTokens: 5_000_000, maxCostUsd: 3.10 },
+    { maxCostUsd: 3.10 },
   );
 
   // 即使声称精确输入 1,000,000 Token，也必须按缓存写入溢价 $3.75/M 预留并在发送前拦截（$3.75 > $3.10）
@@ -1297,7 +1309,7 @@ test('第五轮P1-3回归：缓存写入溢价纳入费用硬上限发送前拦�
   const estLedger = new TaskBudgetLedger();
   estLedger.ensureTask(
     { logicalTaskId: 'r5-est-factor', kind: 'chat_standard', modelId: 'claude-sonnet-4-5' },
-    { maxGenerationRequests: 10, maxTotalInputTokens: 5_000_000, maxUncachedInputTokens: 5_000_000, maxCostUsd: 3.10 },
+    { maxCostUsd: 3.10 },
   );
   assert.throws(
     () => estLedger.reserveRequest(
@@ -1312,7 +1324,7 @@ test('第五轮P1-3回归：缓存写入溢价纳入费用硬上限发送前拦�
   const honestyLedger = new TaskBudgetLedger();
   honestyLedger.ensureTask(
     { logicalTaskId: 'r5-honest-guard', kind: 'chat_standard', modelId: 'claude-sonnet-4-5' },
-    { maxGenerationRequests: 10, maxTotalInputTokens: 5_000_000, maxUncachedInputTokens: 5_000_000, maxCostUsd: 10.0 },
+    { maxCostUsd: 10.0 },
   );
   const res = honestyLedger.reserveRequest(
     { logicalTaskId: 'r5-honest-guard', modelId: 'claude-sonnet-4-5', phase: 'main' },
@@ -1380,9 +1392,10 @@ test('第五轮P1-4回归：伪造同会话前缀但不存在的 logicalTaskId �
   const anchor = dbPause.loadSessionActiveLogicalTask(sessionId);
   assert.ok(anchor?.logicalTaskId);
   const rec = dbPause.loadTaskBudgetLedger(anchor.logicalTaskId);
+  rec.limits.maxCostUsd = 0.001;
   rec.status = 'paused';
-  rec.pauseDimension = 'total_input_tokens';
-  rec.pauseReason = '已达到累计输入 Token 硬上限';
+  rec.pauseDimension = 'cost_usd';
+  rec.pauseReason = '已达到用户设置的费用预算上限';
   rec.revision += 1;
   dbPause.saveTaskBudgetLedger(rec);
   dbPause.saveSessionActiveLogicalTask({ ...anchor, state: 'paused', updatedAt: new Date().toISOString() });
@@ -1664,7 +1677,6 @@ test('第六轮P2回归：参考单价算出的费用诚实标注为 costStatus=
   const refLedger = new TaskBudgetLedger();
   refLedger.ensureTask(
     { logicalTaskId: 'r6-p2-ref', kind: 'chat_standard', modelId: 'claude-sonnet-4-5' },
-    { maxGenerationRequests: 10, maxTotalInputTokens: 1_000_000, maxUncachedInputTokens: 1_000_000 },
   );
   const rRef = refLedger.reserveRequest(
     { logicalTaskId: 'r6-p2-ref', modelId: 'claude-sonnet-4-5', phase: 'main' },
@@ -1692,7 +1704,6 @@ test('第六轮P2回归：参考单价算出的费用诚实标注为 costStatus=
   });
   exactLedger.ensureTask(
     { logicalTaskId: 'r6-p2-exact', kind: 'chat_standard', modelId: 'verified-model' },
-    { maxGenerationRequests: 10, maxTotalInputTokens: 1_000_000, maxUncachedInputTokens: 1_000_000 },
   );
   const rExact = exactLedger.reserveRequest(
     { logicalTaskId: 'r6-p2-exact', modelId: 'verified-model', phase: 'main' },

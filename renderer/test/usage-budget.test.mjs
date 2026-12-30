@@ -8,5 +8,5 @@ test('前端文案准确显示预算暂停状态与原因', () => {
     tone: 'halted',
     isActive: false,
   });
-  assert.match(resolveWorkflowHaltReasonLabel('budget_exhausted'), /预算保护上限.*增加预算/u);
+  assert.match(resolveWorkflowHaltReasonLabel('budget_exhausted'), /费用预算上限.*追加或清除费用预算/u);
 });

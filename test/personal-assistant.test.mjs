@@ -269,7 +269,6 @@ test('P1-2 多授权项目严格隔离、撤销全链路重检、预算门禁、
     const boundTopic = svc.createTopic('CreaOne 专题', null);
     svc.updateProfile({
       authorizedWorkspaceIds: ['ws-a', 'ws-b'],
-      dailyTokenBudget: 1000,
       proactiveDailyCap: 1,
     });
 
@@ -656,8 +655,7 @@ test('P1-3 真实预算事件流汇总、记忆整理记账、重启保持、门
   assistant = new PersonalAssistantService({ store, now });
   const topic = assistant.ensureHomeTopic();
   assistant.updateProfile({
-    dailyTokenBudget: 1000,
-    dailyCallBudget: 3,
+    dailyCostBudgetUsd: 0.5,
     proactiveDailyCap: 1,
     memoryUpkeepDailyCap: 1,
     proactiveEnabled: true,
@@ -722,13 +720,21 @@ test('P1-3 真实预算事件流汇总、记忆整理记账、重启保持、门
   await assistant.tickWatches();
   assert.equal(assistant.canRunProactive('watch').allowed, false, '达 proactiveDailyCap 后必须拦截');
 
-  // 模拟重启：累计用量与门禁严格保持。
+  // 模拟用户主动配置的每日费用预算超限（已彻底移除 Token / 调用次数硬上限）
+  assistant.repository.recordUsageTurn({
+    sessionId: topic.sessionId,
+    turnId: 'a-cost-over-1',
+    usage: { costUsd: 0.6 },
+  }, now());
+
+  // 模拟重启：累计用量与费用门禁严格保持。
   await assistant.close();
   store.close();
   store = new Store(home);
   assistant = new PersonalAssistantService({ store, now });
   assert.equal(assistant.getUsage().totalTokens, 700);
-  assert.equal(assistant.getUsage().calls, 3);
+  // 对话 1 + 记忆整理 1 + 守望 1 + 费用超限记录 1 = 4
+  assert.equal(assistant.getUsage().calls, 4);
   assert.equal(assistant.getUsage().exceeded, true);
   assert.throws(() => assistant.createProjectTaskDirect({
     workspaceId: ws.id, title: '超预算任务', idempotencyKey: 'over-budget-1',
@@ -3250,10 +3256,10 @@ test('F01：助手任务转派保留 assistant 来源、隔离工作树与原话
   });
   assert.equal(queues.get(busySession.id).items.length, 1);
 
-  // 转派前预算上限拦截：必须在 beginReassign 之前拒绝，原排队项完好保留。
+  // 转派前用户费用预算上限拦截：必须在 beginReassign 之前拒绝，原排队项完好保留。
   const queuedTask = pc.repository.task(created.taskId);
-  assistant.updateProfile({ dailyCallBudget: 1, budgetExceededAction: 'block_new' });
-  assistant.repository.recordUsageTurn({ sessionId: homeTopic.sessionId, turnId: 'f01-budget-1', usage: { calls: 1 } });
+  assistant.updateProfile({ dailyCostBudgetUsd: 1, budgetExceededAction: 'block_new' });
+  assistant.repository.recordUsageTurn({ sessionId: homeTopic.sessionId, turnId: 'f01-budget-1', usage: { calls: 1, costUsd: 1.2 } });
   await assert.rejects(
     () => pc.reassignTask(queuedTask.id, {
       expectedRevision: queuedTask.revision, requestId: 'f01-reassign-budget',
@@ -3263,8 +3269,8 @@ test('F01：助手任务转派保留 assistant 来源、隔离工作树与原话
   );
   assert.equal(queues.get(busySession.id).items.length, 1);
 
-  // 恢复预算并解除忙碌，转派到独立新执行。
-  assistant.updateProfile({ dailyCallBudget: null });
+  // 清除费用预算并解除忙碌，转派到独立新执行。
+  assistant.updateProfile({ dailyCostBudgetUsd: null });
   active.delete(busySession.id);
   await pc.reassignTask(queuedTask.id, {
     expectedRevision: queuedTask.revision, requestId: 'f01-reassign-ok',

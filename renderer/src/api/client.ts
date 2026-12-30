@@ -941,10 +941,7 @@ class CreaOneApiClient {
   public increaseTaskBudget(
     logicalTaskId: string,
     delta: {
-      addedRequests?: number;
-      addedInputTokens?: number;
-      addedUncachedInputTokens?: number;
-      addedCostUsd?: number;
+      addedCostUsd: number;
       reason?: string;
     },
   ) {
@@ -957,8 +954,6 @@ class CreaOneApiClient {
   public updateTaskBudgetLimits(
     logicalTaskId: string,
     patch: {
-      maxTotalInputTokens?: number | null;
-      maxUncachedInputTokens?: number | null;
       maxCostUsd?: number | null;
       reason?: string;
     },

@@ -382,10 +382,22 @@ test("usagePanel 纯函数：紧凑格式化与口径边界（未上报 vs 真�
   assert.equal(vm.summary.cost.primaryText, "未知");
   assert.equal(vm.summary.cost.isUnknown, true);
   assert.match(vm.summary.cost.tooltip, /暂无可用单价/u);
-  assert.equal(vm.budgetBars.length, 2, "已取消固定请求次数上限，不再渲染请求次数进度条");
-  assert.ok(vm.budgetBars.every(bar => bar.dimension !== "requests"));
-  assert.equal(vm.budgetBars[0].status, "normal");
-  assert.ok(vm.riskNotices.some(n => n.lead === "单价未知" && n.text.includes("原生直连")));
+  assert.equal(vm.budgetBars.length, 0, "已彻底移除 Token 与请求次数进度条，未设费用预算时不展示任何进度条");
+  assert.equal(vm.limitsConfigured, false);
+  assert.equal(vm.controlModeBadge?.text, "仅统计");
+
+  // 验证显式设置费用预算时仅渲染 cost_usd 进度条
+  const costBudgetRow = structuredClone(multi);
+  costBudgetRow.budget.limitsConfigured = true;
+  costBudgetRow.budget.limits.maxCostUsd = 10;
+  costBudgetRow.budget.used.costStatus = "exact";
+  costBudgetRow.budget.used.knownCostUsd = 2;
+  costBudgetRow.budget.remaining.costUsd = 8;
+  const costBudgetVm = buildUsagePanelViewModel(costBudgetRow, { elapsedMs: 382_000 });
+  assert.equal(costBudgetVm.budgetBars.length, 1);
+  assert.equal(costBudgetVm.budgetBars[0].dimension, "cost_usd");
+  assert.equal(costBudgetVm.budgetBars[0].status, "normal");
+  assert.ok(costBudgetVm.riskNotices.some(n => n.text.includes("原生直连")));
 
   // 验证真实 0% 缓存命中与未上报缓存严格区分
   const zeroCacheRow = structuredClone(multi);
@@ -461,18 +473,20 @@ test("真实 UsageBadge 组件：累计与本轮分离、默认收起、暂停�
       return {
         ...row.budget,
         status: "ok",
+        limitsConfigured: true,
         pauseDimension: undefined,
         pauseReason: undefined,
         limits: {
           maxGenerationRequests: null,
-          maxTotalInputTokens: row.budget.limits.maxTotalInputTokens + delta.addedInputTokens,
-          maxUncachedInputTokens: row.budget.limits.maxUncachedInputTokens + delta.addedUncachedInputTokens,
+          maxTotalInputTokens: null,
+          maxUncachedInputTokens: null,
+          maxCostUsd: (row.budget.limits.maxCostUsd ?? 2) + delta.addedCostUsd,
         },
         remaining: {
           generationRequests: null,
-          totalInputTokens: 6_000_000,
-          uncachedInputTokens: 1_500_000,
-          costUsd: null,
+          totalInputTokens: null,
+          uncachedInputTokens: null,
+          costUsd: delta.addedCostUsd,
         },
         updatedAt: "2026-12-30T03:00:00.000Z",
       };
@@ -541,21 +555,24 @@ test("真实 UsageBadge 组件：累计与本轮分离、默认收起、暂停�
   assert.ok(feedback?.props.className.includes("is-error"));
   assert.match(textContent(feedback), /导出失败/u);
 
-  // 切换到预算暂停态并点击「增加预算并准备继续」 -> 立即刷新恢复
+  // 切换到费用预算暂停态并点击「追加费用预算并准备继续」 -> 立即刷新恢复
   const pausedRow = structuredClone(row);
   pausedRow.budget.status = "paused";
-  pausedRow.budget.pauseDimension = "total_input_tokens";
-  pausedRow.budget.pauseReason = "已达到累计输入 Token 硬上限";
-  pausedRow.budget.remaining.totalInputTokens = 0;
-  pausedRow.budget.used.totalInputTokens = 12_000_000;
+  pausedRow.budget.limitsConfigured = true;
+  pausedRow.budget.limits.maxCostUsd = 2;
+  pausedRow.budget.used.knownCostUsd = 2.1;
+  pausedRow.budget.used.costStatus = "exact";
+  pausedRow.budget.pauseDimension = "cost_usd";
+  pausedRow.budget.pauseReason = "已达到用户设置的费用预算上限";
+  pausedRow.budget.remaining.costUsd = 0;
   globalThis.__usageBadgeContexts.set(UsageContext.id, new Map([[row.turnId, pausedRow]]));
   hooks.rerender({ turnId: row.turnId });
   await flushMicrotasks();
 
   tree = expand(hooks.tree);
-  assert.match(textContent(tree), /已达到累计输入 Token 硬上限/u);
-  const incBtn = findAll(tree, n => n.type === "button" && textContent(n).includes("增加预算并准备继续"))[0];
-  assert.ok(incBtn, "暂停态必须展示增加预算按钮");
+  assert.match(textContent(tree), /已达到用户设置的费用预算上限/u);
+  const incBtn = findAll(tree, n => n.type === "button" && textContent(n).includes("追加费用预算并准备继续"))[0];
+  assert.ok(incBtn, "费用预算暂停态必须展示追加费用预算按钮");
   incBtn.props.onClick();
   await flushMicrotasks();
 
@@ -563,11 +580,14 @@ test("真实 UsageBadge 组件：累计与本轮分离、默认收起、暂停�
   assert.equal(patchedSnapshots.length, 1, "应通知 UsageActionsContext 更新预算快照");
   const incCall = apiCalls.find(c => c.method === "increaseTaskBudget");
   assert.ok(incCall);
-  assert.equal("addedRequests" in incCall.delta, false, "增加预算不再发送 addedRequests");
-  assert.equal(findAll(tree, n => n.type === "button" && textContent(n).includes("增加预算并准备继续")).length, 0, "恢复后应隐藏暂停按钮");
+  assert.equal("addedRequests" in incCall.delta, false, "追加预算不再发送 addedRequests");
+  assert.equal("addedInputTokens" in incCall.delta, false, "追加预算不再发送 addedInputTokens");
+  assert.equal("addedUncachedInputTokens" in incCall.delta, false, "追加预算不再发送 addedUncachedInputTokens");
+  assert.equal(incCall.delta.addedCostUsd, 5, "追加预算仅发送正数 addedCostUsd");
+  assert.equal(findAll(tree, n => n.type === "button" && textContent(n).includes("追加费用预算并准备继续")).length, 0, "恢复后应隐藏暂停按钮");
   feedback = findAll(tree, n => String(n.props?.className ?? "").includes("usage-feedback"))[0];
   assert.ok(feedback?.props.className.includes("is-success"));
-  assert.match(textContent(feedback), /已增加预算额度/u);
+  assert.match(textContent(feedback), /已追加费用预算额度/u);
 });
 
 test("usage.css 静态规范校验：dialog[open]、单一滚动区、窄窗容器查询与减少动态效果", () => {
