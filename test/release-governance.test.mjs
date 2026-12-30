@@ -1129,6 +1129,7 @@ test('CI 影响分析：纯文档最小检查、已知模块裁剪、未知或�
   assert.equal(router.platform, true);
   assert.deepEqual(router.platformTests, [
     'test/autonomous-collaboration-runtime.test.mjs',
+    'test/context-delivery-efficiency.test.mjs',
     'test/personal-assistant-recovery.test.mjs',
     'test/personal-assistant.test.mjs',
     'test/project-control.test.mjs',

@@ -846,7 +846,12 @@ test('外部 Master 派单、等待、采纳及回滚使用真实 HTTP 契约', 
       }
       try {
         callbacks.bind('thread');
-        assert.match(request.systemAppend, /Word\/Excel\/PDF/u);
+        assert.match(request.systemAppend, /通过 creaone-orchestrator/u);
+        assert.match(request.systemAppend, /dispatch_task \/ wait_tasks/u);
+        assert.match(request.systemAppend, /CreaOne 宿主工具遵守当前会话审批权限/u);
+        assert.match(request.systemAppend, /任务明确匹配时用 load_skill/u);
+        assert.doesNotMatch(request.systemAppend, /Word\/Excel\/PDF/u,
+          '普通委派任务不应注入与任务无关的办公工具清单');
         const { url, headers } = request.mcpServers['creaone-orchestrator'];
         const call = async (name, args) => {
           const response = await fetch(url, { method: 'POST',

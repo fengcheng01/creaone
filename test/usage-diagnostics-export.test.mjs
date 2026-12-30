@@ -122,12 +122,12 @@ test('P2-6c：HTTP 路由 /task-budgets/:id/increase 与 /diagnostics 端到端�
     headers: { Authorization: `Bearer ${runtime.config.token}` },
   });
   assert.equal(missing.status, 404);
-  const badInc = await fetch(`${runtime.config.baseUrl}/task-budgets/non-existent/increase`, {
+  const missingInc = await fetch(`${runtime.config.baseUrl}/task-budgets/non-existent/increase`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${runtime.config.token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ addedRequests: 10 }),
+    body: JSON.stringify({ addedCostUsd: 1 }),
   });
-  assert.equal(badInc.status, 404);
+  assert.equal(missingInc.status, 404);
 });
 
 test('阶段缓存计数器持久化、补报不漂移、冻结汇率透传与预算暂停恢复一致', () => {
@@ -156,7 +156,7 @@ test('阶段缓存计数器持久化、补报不漂移、冻结汇率透传与�
     const ledger1 = makeLedger();
     ledger1.ensureTask(
       { logicalTaskId, kind: 'chat', sessionId, turnId: 't1', phase: 'main', modelId: 'model-a' },
-      { maxGenerationRequests: 4, maxTotalInputTokens: 500_000, maxUncachedInputTokens: 300_000 },
+      { maxCostUsd: 1.5 },
     );
 
     // 请求 1（主对话）：已上报缓存 100,000 输入 / 80,000 命中（80%），冻结汇率 7.0
@@ -260,11 +260,14 @@ test('阶段缓存计数器持久化、补报不漂移、冻结汇率透传与�
     const [usageRowAfter] = tracker.list(sessionId);
     assert.equal(usageRowAfter.budget.used.costSummary.convertedEstimate.rateBasis, 'historical_snapshot');
     assert.equal(usageRowAfter.budget.used.costSummary.convertedEstimate.total, 12.2);
-    assert.equal(ledger2.snapshot(logicalTaskId).status, 'paused');
-    const resumed = ledger2.increaseBudget(logicalTaskId, { addedInputTokens: 200_000, reason: '测试恢复' });
+    const paused = ledger2.snapshot(logicalTaskId);
+    assert.equal(paused.status, 'paused');
+    assert.equal(paused.pauseDimension, 'cost_usd');
+    assert.equal(paused.limits.maxTotalInputTokens, null, '任务级 Token 硬上限已永久移除，暂停只来自用户费用预算');
+    const resumed = ledger2.increaseBudget(logicalTaskId, { addedCostUsd: 1, reason: '测试恢复' });
     assert.equal(resumed.status, 'ok');
-    assert.equal(resumed.limits.maxTotalInputTokens, 700_000);
-    assert.equal(resumed.remaining.totalInputTokens, 150_000);
+    assert.equal(resumed.limits.maxCostUsd, 2.5);
+    assert.equal(resumed.remaining.costUsd, 0.9);
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

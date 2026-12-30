@@ -543,7 +543,10 @@ test('Claude Code、Codex、ACP 与 Pi 经会话路由收到同一 Skill 正文�
         models: [{ id: 'fake', label: 'Fake', contextWindow: 128_000 }] };
     },
     async run(request, callbacks) {
-      captured.push({ id, prompt: turnPrompt(request), append: request.systemAppend ?? '', input: request.input.content });
+      captured.push({
+        id, prompt: turnPrompt(request), append: request.systemAppend ?? '', input: request.input.content,
+        externalSessionId: request.externalSessionId, handoffPrefix: request.handoffPrefix ?? '',
+      });
       callbacks.bind(id + '-thread');
       callbacks.delivered?.();
       callbacks.emit('text_delta', { delta: '已完成' });
@@ -579,13 +582,20 @@ test('Claude Code、Codex、ACP 与 Pi 经会话路由收到同一 Skill 正文�
     assert.doesNotMatch(second.prompt, new RegExp(SKILL_MARKER, 'u'));
     assert.doesNotMatch(second.prompt, new RegExp(RULE_MARKER, 'u'));
   }
-  // 渐进式加载：普通外部会话请求不自动注入正文，仅包含稳定轻量目录提示。
+  // 渐进式加载：首次外部请求包含稳定轻量目录；切回已持有目录的原生线程时不重复注入正文或目录。
+  const firstOpenCode = captured.find(item => item.id === 'opencode' && item.input === '显式选择技能-opencode');
+  assert.match(firstOpenCode.append, /技能目录/u);
+  assert.match(firstOpenCode.append, /UI 设计与精修/u);
   const auto = await api('/sessions/' + session.id + '/messages', 'POST', {
     harnessId: 'opencode', content: '优化这个弹窗的间距和视觉层次',
   });
   await waitTurn(session.id, auto.turnId);
-  assert.doesNotMatch(captured.at(-1).prompt, new RegExp(RULE_MARKER, 'u'));
-  assert.match(captured.at(-1).prompt, /UI 设计与精修/u);
+  const autoRequest = captured.at(-1);
+  assert.equal(autoRequest.id, 'opencode');
+  assert.equal(autoRequest.externalSessionId, 'opencode-thread');
+  assert.match(autoRequest.handoffPrefix, /引擎交接/u);
+  assert.equal(autoRequest.append, '', '切回已持有稳定目录的原生线程时不得重复注入未变化块');
+  assert.doesNotMatch(autoRequest.prompt, new RegExp(RULE_MARKER, 'u'));
 
   await api('/extensions/skills/' + uiSkill.id, 'PATCH', { enabled: false });
   const disabledExternal = '禁用技能后的外部发送';
