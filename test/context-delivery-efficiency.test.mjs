@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { MockLanguageModelV3 } from 'ai/test';
 import { createKeychain } from '../electron/keychain.ts';
-import { ContextDeliveryTracker } from '../src/runtime/context-delivery.ts';
+import { ContextDeliveryTracker, contextBlockDigest } from '../src/runtime/context-delivery.ts';
 import { ClaudeCodeAdapter } from '../src/runtime/harnesses/claude-code-adapter.ts';
 import { CodexAdapter } from '../src/runtime/harnesses/codex-adapter.ts';
 import { SessionTitleService } from '../src/runtime/session-title.ts';
@@ -161,14 +161,84 @@ test('P0-1：ContextDeliveryTracker 原生压缩按需恢复、权限模式隔�
   assert.equal(planRoute.rebuilt, true);
   assert.equal(planRoute.invalidateReason, 'route_changed');
 
-  // 运行时动态追加块（模拟 ACP/Pi 握手挂载 MCP 后）：planAdditionalBlocks 同样去重
+  // 运行时动态追加块（模拟 ACP/Pi 握手挂载 MCP 后）：planAdditionalBlocks 同样去重。
+  // 合并计划以本轮当前计划为基底；生成后若已有更新提交，晚到的旧计划会被丢弃而不是回写。
   const extra = [{ key: 'desktop_guidance', content: '桌面规则：按最小权限授权。' }];
-  const addFirst = tracker.planAdditionalBlocks(plan2, extra);
+  const plan3 = tracker.planDelivery({ ...baseScope, nativeCompactionEpoch: epoch1 }, blocks);
+  const addFirst = tracker.planAdditionalBlocks(plan3, extra);
   assert.equal(addFirst.toDeliver.length, 1);
   tracker.commitDelivery(addFirst.mergedPlan, 'ext-s1');
-  const plan3 = tracker.planDelivery({ ...baseScope, nativeCompactionEpoch: epoch1 }, blocks);
-  const addSecond = tracker.planAdditionalBlocks(plan3, extra);
+  const addSecond = tracker.planAdditionalBlocks(
+    tracker.planDelivery({ ...baseScope, nativeCompactionEpoch: epoch1 }, blocks), extra);
   assert.equal(addSecond.toDeliver.length, 0, '已提交的动态追加块在续发时不得重复注入');
+});
+
+test('P0-2b：投递确认以计划生成时的代次为准，晚到旧计划不覆盖新绑定与块哈希', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'creaone-ctx-epoch-'));
+  const store = new Store(dir);
+  const tracker = new ContextDeliveryTracker(store);
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, harnessId: 'claude-code' }).id;
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const scope = {
+    scopeKey: `chat:${sessionId}:claude-code`, sessionId, harnessId: 'claude-code', externalSessionId: 'ext-s1',
+    requireExternalSessionMatch: true, routeId: 'native:m', permissionCap: '', permissionMode: 'standard', cwd: dir, compactionCursor: 0,
+  };
+  const scene = content => ({ key: 'scene', content, reinjectAfterNativeCompaction: true });
+  const memory = { key: 'memory', content: '记忆：严格模式。' };
+  const blocks = [scene('场景：编码助手。'), memory];
+  const record = (key = scope.scopeKey) => store.loadContextDeliveryRecord(key);
+  tracker.commitDelivery(tracker.planDelivery(scope, blocks), 'ext-s1');
+
+  // 1) 续发计划 → 原生压缩通知 → 确认旧计划：已确认代次停留在计划看到的代次，下次计划必须重投恢复块
+  const inflight = tracker.planDelivery(scope, blocks);
+  assert.equal(inflight.toDeliver.length, 0);
+  tracker.recordNativeCompaction(scope.scopeKey);
+  tracker.commitDelivery(inflight, 'ext-s1');
+  assert.equal(record().nativeCompactionEpoch, 1, '持久化最新代次随通知推进');
+  assert.equal(record().deliveredCompactionEpoch, 0, '旧计划的确认不得把已确认代次推到通知之后');
+  const afterLate = tracker.planDelivery(scope, blocks);
+  assert.equal(afterLate.invalidateReason, 'native_compacted');
+  assert.deepEqual(afterLate.toDeliver.map(b => b.key), ['scene'], '必要恢复块不能因晚到确认而丢失');
+  tracker.commitDelivery(afterLate, 'ext-s1');
+  assert.equal(record().deliveredCompactionEpoch, 1);
+
+  // 2) 重投计划确认前再收到一次通知：最新代次保留，已确认代次只推进到该计划实际覆盖的代次
+  const beforeSecond = tracker.planDelivery(scope, blocks);
+  tracker.recordNativeCompaction(scope.scopeKey);
+  tracker.commitDelivery(beforeSecond, 'ext-s1');
+  assert.deepEqual([record().nativeCompactionEpoch, record().deliveredCompactionEpoch], [2, 1]);
+  assert.deepEqual(tracker.planDelivery(scope, blocks).toDeliver.map(b => b.key), ['scene']);
+
+  // 3) 旧线程的晚到计划不得覆盖新线程的绑定与哈希
+  const staleForOldThread = tracker.planDelivery(scope, blocks);
+  const newThread = { ...scope, externalSessionId: 'ext-s2' };
+  const newBlocks = [scene('场景：新的要求。'), memory];
+  assert.equal(tracker.planDelivery(newThread, newBlocks).invalidateReason, 'external_session_changed');
+  tracker.commitDelivery(tracker.planDelivery(newThread, newBlocks), 'ext-s2');
+  tracker.commitDelivery(staleForOldThread, 'ext-s1');
+  assert.equal(record().externalSessionId, 'ext-s2', '旧线程计划的确认不得改回旧绑定');
+  assert.equal(record().blocks.scene, contextBlockDigest('场景：新的要求。'));
+  assert.equal(tracker.planDelivery(newThread, newBlocks).toDeliver.length, 0);
+
+  // 4) 旧哈希的晚到计划不得覆盖已更新的块哈希，避免下次无谓重投
+  const staleHashPlan = tracker.planDelivery(newThread, blocks);
+  assert.deepEqual(staleHashPlan.toDeliver.map(b => b.key), ['scene']);
+  const newest = [scene('场景：更新二。'), memory];
+  tracker.commitDelivery(tracker.planDelivery(newThread, newest), 'ext-s2');
+  tracker.commitDelivery(staleHashPlan, 'ext-s2');
+  assert.equal(record().blocks.scene, contextBlockDigest('场景：更新二。'), '旧哈希不得回写');
+  assert.equal(tracker.planDelivery(newThread, newest).toDeliver.length, 0, '不得因旧哈希回写而重复投递');
+
+  // 5) 首次投递确认前就收到通知（记录仅由通知播种）：最新代次不回退，差距保留到下次计划
+  const freshScope = { ...scope, scopeKey: `chat:${sessionId}:codex`, harnessId: 'codex', externalSessionId: 'ext-c1', routeId: 'native:c' };
+  const firstPlan = tracker.planDelivery(freshScope, blocks);
+  tracker.recordNativeCompaction(freshScope.scopeKey, freshScope);
+  tracker.commitDelivery(firstPlan, 'ext-c1');
+  assert.deepEqual([record(freshScope.scopeKey).nativeCompactionEpoch, record(freshScope.scopeKey).deliveredCompactionEpoch], [1, 0]);
+  assert.equal(tracker.planDelivery(freshScope, blocks).invalidateReason, 'native_compacted');
 });
 
 test('P0-2：真实 SessionRouter 续发（含 delta_handoff）、取消恢复、原生压缩、Skill 变化与脱敏诊断全流程', async t => {

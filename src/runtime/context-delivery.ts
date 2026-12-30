@@ -100,6 +100,10 @@ export interface ContextDeliveryPersistence {
 
 export interface ContextDeliveryPlan {
   scope: ContextDeliveryScope;
+  /** 计划生成时实际看到的原生压缩代次（记录与作用域取大）；提交只能把已确认代次推进到这里。 */
+  plannedNativeCompactionEpoch: number;
+  /** 计划生成时的记录版本（仅内存，不落库）；提交时据此丢弃生成后已被更新提交改写的旧计划。 */
+  plannedRecord?: DeliveryRecordVersion;
   /** 本次需要真正投递的上下文块（首次、环境失效、原生压缩按需恢复或哈希变化）。 */
   toDeliver: ContextBlock[];
   /** 因未变化且原上下文仍有效而跳过的上下文块键名。 */
@@ -118,6 +122,31 @@ export interface ContextDeliveryPlan {
 /** 计算文本块的稳定 SHA-256 短指纹（前 16 位十六进制）。 */
 export function contextBlockDigest(content: string): string {
   return createHash('sha256').update(content).digest('hex').slice(0, 16);
+}
+
+/** 记录中会被一次提交改写的部分。原生压缩代次与更新时间只由通知推进，不参与新旧计划比较。 */
+type DeliveryRecordVersion = Pick<PersistedContextDeliveryRecord,
+  'externalSessionId' | 'routeId' | 'permissionCap' | 'permissionMode' | 'cwd' | 'compactionCursor' | 'deliveredCompactionEpoch' | 'blocks'>;
+
+function recordVersion(record: PersistedContextDeliveryRecord): DeliveryRecordVersion {
+  return {
+    externalSessionId: record.externalSessionId,
+    routeId: record.routeId,
+    permissionCap: record.permissionCap,
+    permissionMode: record.permissionMode ?? '',
+    cwd: record.cwd,
+    compactionCursor: record.compactionCursor,
+    deliveredCompactionEpoch: record.deliveredCompactionEpoch ?? 0,
+    blocks: { ...record.blocks },
+  };
+}
+
+function sameRecordVersion(a: DeliveryRecordVersion, b: DeliveryRecordVersion): boolean {
+  return a.externalSessionId === b.externalSessionId && a.routeId === b.routeId && a.permissionCap === b.permissionCap
+    && a.permissionMode === b.permissionMode && a.cwd === b.cwd && a.compactionCursor === b.compactionCursor
+    && a.deliveredCompactionEpoch === b.deliveredCompactionEpoch
+    && Object.keys(a.blocks).length === Object.keys(b.blocks).length
+    && Object.keys(a.blocks).every(key => a.blocks[key] === b.blocks[key]);
 }
 
 function roundRatio(value: number): number {
@@ -299,6 +328,8 @@ export class ContextDeliveryTracker {
 
     return {
       scope,
+      plannedNativeCompactionEpoch: Math.max(existing?.nativeCompactionEpoch ?? 0, scope.nativeCompactionEpoch ?? 0),
+      ...(existing ? { plannedRecord: recordVersion(existing) } : {}),
       toDeliver,
       skippedKeys,
       savedBytes,
@@ -413,16 +444,27 @@ export class ContextDeliveryTracker {
   /**
    * 仅在引擎确认接收本轮输入后提交已送达哈希记录；
    * 以本次活跃候选块全集为准（不再无限保留已消失块的旧哈希，避免动态块移除再恢复时漏投）。
+   * - 晚到的旧计划（生成后已有更新提交改写了绑定、块哈希或已确认代次）直接丢弃，由当前状态重新计划；
+   * - 持久化最新代次只增不减；已确认代次只能推进到本次投递确实覆盖的代次，即计划生成时实际看到的代次，
+   *   通知晚于计划到达时保留差距，下次计划据此重投必要恢复块。
    */
   commitDelivery(plan: ContextDeliveryPlan, actualExternalSessionId?: string) {
-    const existing = plan.rebuilt ? undefined : this.load(plan.scope.scopeKey);
+    const current = this.load(plan.scope.scopeKey);
+    // 仅由原生压缩通知播种、从未提交过的记录不构成冲突。
+    const uncommitted = !Object.keys(current?.blocks ?? {}).length && (current?.deliveredCompactionEpoch ?? 0) === 0;
+    if (current && !(plan.plannedRecord
+      ? sameRecordVersion(recordVersion(current), plan.plannedRecord)
+      : uncommitted)) {
+      return;
+    }
+    const existing = plan.rebuilt ? undefined : current;
     const resolvedExt = actualExternalSessionId ?? plan.scope.externalSessionId ?? (plan.rebuilt ? '' : existing?.externalSessionId) ?? '';
     // 要求原生会话匹配的作用域若未能取得真实原生会话 ID，严禁写入空会话 ID 记录污染后续新建 Worker。
     if (plan.scope.requireExternalSessionMatch && !resolvedExt) {
       this.invalidateScope(plan.scope.scopeKey);
       return;
     }
-    const nextEpoch = Math.max(plan.scope.nativeCompactionEpoch ?? 0, existing?.nativeCompactionEpoch ?? 0);
+    const nextEpoch = Math.max(current?.nativeCompactionEpoch ?? 0, plan.plannedNativeCompactionEpoch);
     const record: PersistedContextDeliveryRecord = {
       scopeKey: plan.scope.scopeKey,
       sessionId: plan.scope.sessionId,
@@ -434,7 +476,7 @@ export class ContextDeliveryTracker {
       cwd: plan.scope.cwd ?? '',
       compactionCursor: plan.scope.compactionCursor ?? 0,
       nativeCompactionEpoch: nextEpoch,
-      deliveredCompactionEpoch: nextEpoch,
+      deliveredCompactionEpoch: Math.max(current?.deliveredCompactionEpoch ?? 0, plan.plannedNativeCompactionEpoch),
       blocks: { ...plan.pendingHashes },
       updatedAt: new Date().toISOString(),
     };
