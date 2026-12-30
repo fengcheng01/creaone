@@ -1,5 +1,5 @@
 import type { AgentTaskRecord, HandoffMode, HistoryEvent, Session } from '../../shared/contract.ts';
-import { redactSensitiveText } from '../../shared/redaction.ts';
+import { redactSensitiveStructuredText } from '../../shared/redaction.ts';
 import type { SessionHarnessBinding } from '../../storage/db.ts';
 import { estimateTokens } from '../../../common/token-estimate.ts';
 import { clipContextText } from '../context-text.ts';
@@ -60,7 +60,7 @@ const byteLength = (value: string) => Buffer.byteLength(value);
 
 function eventTime(value: unknown) {
   const raw = string(value).replace(/\s+/gu, ' ').trim();
-  return raw ? clipContextText(redactSensitiveText(raw), 40, false) : '时间未知';
+  return raw ? clipContextText(redactSensitiveStructuredText(raw), 40, false) : '时间未知';
 }
 
 type SentenceOccurrence = { sentenceIndex: number; text: string; start: number; end: number };
@@ -138,7 +138,7 @@ function visibleSentenceRefs(content: string, remainingRefs: readonly string[], 
 }
 
 function sanitizeInline(value: string, maxBytes: number, keepTail = true) {
-  return clipContextText(redactSensitiveText(value.replace(/\s+/gu, ' ').trim()), maxBytes, keepTail);
+  return clipContextText(redactSensitiveStructuredText(value.replace(/\s+/gu, ' ').trim()), maxBytes, keepTail);
 }
 
 function optionalBoolean(value: unknown): boolean | undefined {
@@ -355,7 +355,7 @@ function selectUserExcerpts(
     if (!source) continue;
     const content = string(event.payload.content);
     if (!content.trim()) continue;
-    const sentences = splitSentences(redactSensitiveText(content));
+    const sentences = splitSentences(redactSensitiveStructuredText(content));
     for (let sentenceIndex = sentences.length - 1; sentenceIndex >= 0 && selected.length < limit; sentenceIndex--) {
       const text = sentences[sentenceIndex];
       if (!predicate(text)) continue;
@@ -376,7 +376,8 @@ function collectUserContext(events: readonly HistoryEvent[], delta: boolean) {
   const originalEvent = delta
     ? undefined
     : ordered.find(event => event.type === 'user_message' && string(event.payload.content).trim());
-  const originalContent = originalEvent ? redactSensitiveText(string(originalEvent.payload.content)).trim() : '';
+  const originalContent = originalEvent
+    ? redactSensitiveStructuredText(string(originalEvent.payload.content)).trim() : '';
   const hidden = new Set(constraints.map(item => sentenceRef(item.event.seq, item.sentenceIndex)));
   if (originalEvent) for (const ref of sentenceRefs(originalEvent.seq, originalContent)) hidden.add(ref);
   const decisions = selectUserExcerpts(
@@ -407,7 +408,7 @@ function selectLaterUserExcerpts(
     if (!source) continue;
     const content = string(event.payload.content);
     if (!content.trim()) continue;
-    const sentences = splitSentences(redactSensitiveText(content));
+    const sentences = splitSentences(redactSensitiveStructuredText(content));
     for (let sentenceIndex = sentences.length - 1; sentenceIndex >= 0 && selected.length < limit; sentenceIndex--) {
       const text = sentences[sentenceIndex];
       const ref = sentenceRef(event.seq, sentenceIndex);
@@ -518,7 +519,7 @@ function collectChangedFiles(events: readonly HistoryEvent[]) {
   const files: string[] = [];
   const seen = new Set<string>();
   const add = (value: unknown) => {
-    const path = redactSensitiveText(string(value).replace(/\s+/gu, ' ')).trim();
+    const path = redactSensitiveStructuredText(string(value).replace(/\s+/gu, ' ')).trim();
     if (!path || seen.has(path) || files.length >= maxChangedFiles) return;
     seen.add(path);
     files.push(path);
@@ -695,7 +696,9 @@ function renderExecutionLayer(
   }
 
   if (gitStatus !== undefined && remaining > 0) {
-    const git = clipContextText(redactSensitiveText('\n当前 Git 变更：\n' + (gitStatus || '无')), remaining, true);
+    const git = clipContextText(
+      redactSensitiveStructuredText('\n当前 Git 变更：\n' + (gitStatus || '无')), remaining, true,
+    );
     if (git) sections.push(git);
   }
   return header + sections.join('');
@@ -726,7 +729,7 @@ function latestAssistantTodoLines(events: readonly HistoryEvent[]) {
     if (event.type !== 'assistant_message' || !string(event.payload.content).trim()) continue;
     if (!latest || event.seq > latest.seq) latest = event;
   }
-  const content = latest ? redactSensitiveText(string(latest.payload.content)) : '';
+  const content = latest ? redactSensitiveStructuredText(string(latest.payload.content)) : '';
   if (!content) return [];
   const lines: string[] = [];
   const seen = new Set<string>();
@@ -833,7 +836,7 @@ function attachmentSummary(events: HistoryEvent[], relevant = events) {
   const entries = new Map<string, AttachmentEntry>();
   let total = 0;
   const add = (kind: AttachmentEntry['kind'], rawName: string, rawMime: string, sourceRound: number) => {
-    const name = attachmentName(redactSensitiveText(rawName));
+    const name = attachmentName(redactSensitiveStructuredText(rawName));
     if (!name) return;
     const mime = attachmentMime(rawMime);
     const key = sourceRound + '\0' + kind + '\0' + name + '\0' + mime;
@@ -949,7 +952,7 @@ export class HandoffBuilder {
     );
     const append = (section: string, allocated: number) => {
       if (!section || allocated <= 0) return false;
-      const safe = clipContextText(redactSensitiveText(section), allocated, true);
+      const safe = clipContextText(redactSensitiveStructuredText(section), allocated, true);
       if (!safe) return false;
       sections.push(safe);
       remaining -= byteLength(safe);
@@ -960,7 +963,7 @@ export class HandoffBuilder {
       const allocated = layerBudget(share, cap);
       if (allocated <= 0) return '';
       // 必须先对完整字段脱敏再裁剪，避免长凭据被截断后绕过敏感字段识别。
-      const clipped = clipContextText(redactSensitiveText(value), allocated, true);
+      const clipped = clipContextText(redactSensitiveStructuredText(value), allocated, true);
       if (clipped) remaining -= byteLength(clipped);
       return clipped;
     };
@@ -991,7 +994,7 @@ export class HandoffBuilder {
       '\n\n近期用户原话（优先于助手回复保留；较新发言优先）：',
     );
     const recentUserSection = recentUserBudget > 0
-      ? clipContextText(redactSensitiveText(recentUserLayer.text), recentUserBudget, true)
+      ? clipContextText(redactSensitiveStructuredText(recentUserLayer.text), recentUserBudget, true)
       : '';
     if (recentUserSection) {
       remaining -= byteLength(recentUserSection);
@@ -1043,7 +1046,7 @@ export class HandoffBuilder {
       const roleLabel = event.type === 'assistant_message'
         ? (explicitWorkflow || legacyWorkflow ? '编排报告' : '助手') : '用户';
       const label = '\n' + roleLabel + ' #' + event.seq + '：';
-      const safeContent = redactSensitiveText(string(event.payload.content)).trim();
+      const safeContent = redactSensitiveStructuredText(string(event.payload.content)).trim();
       const userEvent = event.type === 'user_message' || event.type === 'turn_instruction';
       const content = userEvent
         ? prepareUserSentenceContent(safeContent, event.seq, writtenUserRefs).content
@@ -1071,7 +1074,7 @@ export class HandoffBuilder {
     }
     for (const event of allMessages) {
       if (event.type !== 'user_message' && event.type !== 'turn_instruction') continue;
-      const refs = sentenceRefs(event.seq, redactSensitiveText(string(event.payload.content)));
+      const refs = sentenceRefs(event.seq, redactSensitiveStructuredText(string(event.payload.content)));
       if (refs.length && refs.every(ref => writtenUserRefs.has(ref))) included.add(event.seq);
     }
     const omitted = allMessages

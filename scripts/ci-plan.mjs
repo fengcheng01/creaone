@@ -130,7 +130,7 @@ const rules = [
   {
     // 取消恢复与返工恢复的依赖（投递确认、会话路由）：无指纹的静态选路也进入稳定性，
     // 有指纹时由依赖闭包精确到 context-delivery-recovery、workflow-rework-recovery 等目标；测试仍由各自原规则选择。
-    pattern: /^src\/runtime\/(?:context-delivery|harnesses\/session-router)\.ts$/u,
+    pattern: /^src\/runtime\/(?:context-delivery|task-state-recovery|harnesses\/session-router)\.ts$/u,
     tests: () => [],
     platform: true,
     stabilityFallback: true,
@@ -286,7 +286,7 @@ const rules = [
     platform: true,
   },
   {
-    pattern: /^src\/runtime\/(?:execution-policy|progress-guard|task-budget|prompt-cache-diagnostics|task-context|context-delivery|compaction-policy)\./u,
+    pattern: /^src\/runtime\/(?:execution-policy|progress-guard|task-budget|prompt-cache-diagnostics|task-context|task-state-recovery|context-delivery|compaction-policy)\./u,
     tests: () => [
       'test/agent-efficiency.test.mjs',
       'test/agent-loop-errors.test.mjs',

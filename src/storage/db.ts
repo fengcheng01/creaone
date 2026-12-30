@@ -54,6 +54,49 @@ import { migrate } from './schema.ts';
 import { normalizeExplicitReasoningLevels } from '../shared/reasoning-capabilities.ts';
 
 const interruptedWorkflow = WORKFLOW_INTERRUPTED_MESSAGE;
+const conversationOutputWarning = /^\s*(?:warn(?:ing)?\b|\[warn(?:ing)?\]|⚠)/iu;
+const conversationOutputZeroFailure = /\b(?:0|zero|no)\s+(?:errors?|failures?|failed(?:\s+(?:tests?|cases?))?|exceptions?)\b|(?<!\d)0\s*(?:个|项)?\s*(?:错误|失败|异常)|(?:零|无|没有)\s*(?:个|项)?\s*(?:错误|失败|异常)/giu;
+const conversationOutputDetailedFailure = /\b[A-Z][A-Za-z0-9_]*(?:Error|Exception)\b|\bpanicked\b|\bpanic\s*:|\berror(?:\s*\[[A-Z]+\d+\])?\s*:|\berror\s+(?:TS|CS)\d+\b|\b(?:npm\s+ERR!|ERR_[A-Z0-9_]+)\b|\b(?:ENOENT|EACCES|EPERM|ETIMEDOUT|ECONNREFUSED|ECONNRESET|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|EADDRINUSE|EADDRNOTAVAIL|ENOSPC|ENOMEM|EMFILE|ENFILE|EBUSY|EAGAIN|EINVAL|EISDIR|ENOTDIR|EEXIST|EROFS|EPIPE|EIO|EBADF|EFAULT|ENOTEMPTY|ENAMETOOLONG|ELOOP)\b(?=\s*:)/u;
+const conversationOutputStrongFailure = /(?:^\s*---\s*FAIL\b|^\s*FAIL(?:ED)?\b|\bnot ok\s+\d+\b)/u;
+const conversationOutputGenericFailure = /(?:(?:^|\b)(?:error|errors|failed|failing|failure|exception|panic|assert(?:ion)?(?:error)?|timeout|timed out|not ok)\b|[✖✗]|错误|失败|异常|超时)/iu;
+
+/** 只为失败工具结果提取有界诊断；超长输出仅扫描首尾完整行，避免把边界残片当作原文外送。 */
+function conversationFailureEvidence(head: string | null, tail: string | null) {
+  if (head === null) return { line: '', score: 0 };
+  const headLines = head.split(/\r?\n/u);
+  const lines = tail === null
+    ? headLines
+    : [...headLines.slice(0, -1), ...tail.split(/\r?\n/u).slice(1)];
+  let firstRaw = '';
+  let bestLine = '';
+  let bestScore = 0;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) continue;
+    const remaining = line.replace(conversationOutputZeroFailure, '');
+    const detailed = conversationOutputDetailedFailure.exec(remaining);
+    const strong = detailed ? null : conversationOutputStrongFailure.exec(remaining);
+    const generic = detailed || strong ? null : conversationOutputGenericFailure.exec(remaining);
+    if (conversationOutputWarning.test(line) && !detailed && !strong) continue;
+    if (remaining !== line && !detailed && !strong && !generic) continue;
+    if (!firstRaw) firstRaw = line;
+    const score = detailed ? 4 : strong ? 3 : generic ? 2 : 0;
+    if (score > bestScore) {
+      bestLine = line;
+      bestScore = score;
+    }
+  }
+  if (!bestLine && !firstRaw) return { line: '', score: 0 };
+  // 先在完整行上脱敏，再截取诊断窗口，避免窗口边界切开环境密钥后漏过匹配。
+  const safeLine = redactSensitiveText(bestLine || firstRaw);
+  const detailed = conversationOutputDetailedFailure.exec(safeLine);
+  const strong = detailed ? null : conversationOutputStrongFailure.exec(safeLine);
+  const generic = detailed || strong ? null : conversationOutputGenericFailure.exec(safeLine);
+  const score = detailed ? 4 : strong ? 3 : generic ? 2 : 0;
+  const match = detailed ?? strong ?? generic;
+  const index = Math.max(0, (match?.index ?? 0) - 120);
+  return { line: safeLine.slice(index, index + 400), score: bestScore ? score : 0 };
+}
 
 // 已有新轮次时，延迟补写的旧错误只用于回放和任务历史。
 const currentTurnState = `type IN ('turn_started','turn_completed','turn_error')
@@ -3656,9 +3699,11 @@ export class Store extends DatabaseConnection {
     this.session(sessionId);
     type Row = {
       id: string; seq: number; role: Role; type: HistoryEvent['type']; createdAt: string; content: string | null; turnId: string | null;
+      replyToMessageId: string | null;
       sourceKind: string | null; workflowRunId: string | null; runRevision: number | null;
       imported: number | null; importSourceJson: string | null;
       attachmentsJson: string | null; attachedFilesJson: string | null; filePath: string | null; filesJson: string | null;
+      snapshotId: string | null; checkpointId: string | null;
       toolName: string | null; callId: string | null; argsJson: string | null;
       argsCommand: string | null; argsCmd: string | null; argsCommandOrPath: string | null; argsItemCommand: string | null;
       finishReason: string | null; stepLimitReached: number | null;
@@ -3672,6 +3717,9 @@ export class Store extends DatabaseConnection {
       summary: string | null; outputExitCode: number | null; outputExitCodeSnake: number | null;
       outputStatus: string | null; outputTimedOut: number | null; outputSummary: string | null;
       outputAggregatedOutput: string | null;
+      outputErrorMessage: string | null;
+      outputStdoutHead: string | null; outputStdoutTail: string | null;
+      outputStderrHead: string | null; outputStderrTail: string | null;
       resultCommand: string | null; resultCommandOrPath: string | null;
       outputCommand: string | null; outputCommandPreview: string | null; outputCmd: string | null;
       mergedFilesJson: string | null;
@@ -3683,6 +3731,8 @@ export class Store extends DatabaseConnection {
         CASE WHEN type IN ('user_message','turn_instruction','assistant_message')
           THEN json_extract(payload_json,'$.content') END AS content,
         json_extract(payload_json,'$.turnId') AS turnId,
+        CASE WHEN type='user_message' AND json_type(payload_json,'$.replyTo.messageId')='text'
+          THEN json_extract(payload_json,'$.replyTo.messageId') END AS replyToMessageId,
         CASE WHEN type='assistant_message' THEN json_extract(payload_json,'$.sourceKind') END AS sourceKind,
         CASE WHEN type='assistant_message' THEN json_extract(payload_json,'$.workflowRunId') END AS workflowRunId,
         CASE WHEN type='assistant_message' THEN json_extract(payload_json,'$.runRevision') END AS runRevision,
@@ -3695,6 +3745,10 @@ export class Store extends DatabaseConnection {
           )) FROM json_each(payload_json,'$.attachments')
         ) END AS attachmentsJson,
         CASE WHEN type='user_message' THEN json_extract(payload_json,'$.attachedFiles') END AS attachedFilesJson,
+        CASE WHEN type='snapshot_created' AND json_type(payload_json,'$.snapshot.id')='text'
+          THEN json_extract(payload_json,'$.snapshot.id') END AS snapshotId,
+        CASE WHEN type='checkpoint_created' AND json_type(payload_json,'$.checkpoint.id')='text'
+          THEN json_extract(payload_json,'$.checkpoint.id') END AS checkpointId,
         json_extract(payload_json,'$.snapshot.filePath') AS filePath,
         CASE WHEN type='checkpoint_created' THEN (
           SELECT json_group_array(json_object('filePath', json_extract(file.value,'$.filePath')))
@@ -3772,6 +3826,32 @@ export class Store extends DatabaseConnection {
           THEN json_extract(payload_json,'$.output.summary') END AS outputSummary,
         CASE WHEN type='tool_result' AND json_type(payload_json,'$.output.aggregatedOutput')='text'
           THEN json_extract(payload_json,'$.output.aggregatedOutput') END AS outputAggregatedOutput,
+        CASE WHEN type='tool_result' AND json_type(payload_json,'$.output.errorMessage')='text'
+          THEN json_extract(payload_json,'$.output.errorMessage') END AS outputErrorMessage,
+        CASE WHEN type='tool_result' AND json_type(payload_json,'$.output.stdout')='text'
+          AND (json_extract(payload_json,'$.ok')=0 OR json_extract(payload_json,'$.output.timedOut')=1
+            OR coalesce(json_extract(payload_json,'$.output.exitCode'),json_extract(payload_json,'$.output.exit_code'),0)<>0)
+          THEN CASE WHEN length(json_extract(payload_json,'$.output.stdout'))<=65536
+            THEN json_extract(payload_json,'$.output.stdout')
+            ELSE substr(json_extract(payload_json,'$.output.stdout'),1,49152) END
+        END AS outputStdoutHead,
+        CASE WHEN type='tool_result' AND json_type(payload_json,'$.output.stdout')='text'
+          AND (json_extract(payload_json,'$.ok')=0 OR json_extract(payload_json,'$.output.timedOut')=1
+            OR coalesce(json_extract(payload_json,'$.output.exitCode'),json_extract(payload_json,'$.output.exit_code'),0)<>0)
+          AND length(json_extract(payload_json,'$.output.stdout'))>65536
+          THEN substr(json_extract(payload_json,'$.output.stdout'),-16384) END AS outputStdoutTail,
+        CASE WHEN type='tool_result' AND json_type(payload_json,'$.output.stderr')='text'
+          AND (json_extract(payload_json,'$.ok')=0 OR json_extract(payload_json,'$.output.timedOut')=1
+            OR coalesce(json_extract(payload_json,'$.output.exitCode'),json_extract(payload_json,'$.output.exit_code'),0)<>0)
+          THEN CASE WHEN length(json_extract(payload_json,'$.output.stderr'))<=65536
+            THEN json_extract(payload_json,'$.output.stderr')
+            ELSE substr(json_extract(payload_json,'$.output.stderr'),1,49152) END
+        END AS outputStderrHead,
+        CASE WHEN type='tool_result' AND json_type(payload_json,'$.output.stderr')='text'
+          AND (json_extract(payload_json,'$.ok')=0 OR json_extract(payload_json,'$.output.timedOut')=1
+            OR coalesce(json_extract(payload_json,'$.output.exitCode'),json_extract(payload_json,'$.output.exit_code'),0)<>0)
+          AND length(json_extract(payload_json,'$.output.stderr'))>65536
+          THEN substr(json_extract(payload_json,'$.output.stderr'),-16384) END AS outputStderrTail,
         CASE WHEN type='tool_result' THEN (
           CASE json_type(payload_json,'$.command')
             WHEN 'text' THEN json_extract(payload_json,'$.command')
@@ -3877,6 +3957,7 @@ export class Store extends DatabaseConnection {
       if (row.type === 'user_message') {
         payload = {
           content: row.content ?? '', ...(row.turnId && { turnId: row.turnId }),
+          ...(row.replyToMessageId && { replyToMessageId: row.replyToMessageId }),
           attachments: parsed(row.attachmentsJson), attachedFiles: parsed(row.attachedFilesJson),
           ...(row.userHarnessId !== null && { harnessId: safeField(row.userHarnessId, 128) }),
           ...(row.userModelId !== null && { modelId: safeField(row.userModelId, 256) }),
@@ -3894,9 +3975,21 @@ export class Store extends DatabaseConnection {
           ...imported,
         };
       } else if (row.type === 'snapshot_created') {
-        payload = { snapshot: { filePath: row.filePath ?? '' } };
+        payload = {
+          ...(row.turnId && { turnId: row.turnId }),
+          snapshot: {
+            ...(row.snapshotId && { id: row.snapshotId }),
+            filePath: row.filePath ?? '',
+          },
+        };
       } else if (row.type === 'checkpoint_created') {
-        payload = { checkpoint: { files: parsed(row.filesJson) } };
+        payload = {
+          ...(row.turnId && { turnId: row.turnId }),
+          checkpoint: {
+            ...(row.checkpointId && { id: row.checkpointId }),
+            files: parsed(row.filesJson),
+          },
+        };
       } else if (row.type === 'tool_call') {
         const args = objectValue(row.argsJson);
         const command = safeField(preferredCommand(
@@ -3913,6 +4006,17 @@ export class Store extends DatabaseConnection {
       } else if (row.type === 'tool_result') {
         const command = safeField(row.resultCommand, 512);
         const commandOrPath = safeField(row.resultCommandOrPath, 512);
+        let derivedErrorMessage = '';
+        if (row.outputErrorMessage === null) {
+          const stdout = conversationFailureEvidence(row.outputStdoutHead, row.outputStdoutTail);
+          const stderr = conversationFailureEvidence(row.outputStderrHead, row.outputStderrTail);
+          const bestStdio = stderr.score > stdout.score || (stderr.score === stdout.score && !stdout.line && stderr.line)
+            ? stderr : stdout;
+          const aggregated = conversationFailureEvidence(row.outputAggregatedOutput, null);
+          if (bestStdio.line && (!row.outputAggregatedOutput?.trim() || bestStdio.score > aggregated.score)) {
+            derivedErrorMessage = bestStdio.line;
+          }
+        }
         const output = {
           ...(numberValue(row.outputExitCode) !== undefined && { exitCode: numberValue(row.outputExitCode) }),
           ...(numberValue(row.outputExitCodeSnake) !== undefined && { exit_code: numberValue(row.outputExitCodeSnake) }),
@@ -3920,6 +4024,9 @@ export class Store extends DatabaseConnection {
           ...(booleanValue(row.outputTimedOut) !== undefined && { timedOut: booleanValue(row.outputTimedOut) }),
           ...(row.outputSummary !== null && { summary: safeField(row.outputSummary, 2000) }),
           ...(row.outputAggregatedOutput !== null && { aggregatedOutput: safeField(row.outputAggregatedOutput, 2000) }),
+          ...(row.outputErrorMessage !== null
+            ? { errorMessage: safeField(row.outputErrorMessage, 2000) }
+            : derivedErrorMessage ? { errorMessage: safeField(derivedErrorMessage, 2000) } : {}),
           ...(row.outputCommand !== null && { command: safeField(row.outputCommand, 512) }),
           ...(row.outputCommandPreview !== null && { commandPreview: safeField(row.outputCommandPreview, 512) }),
           ...(row.outputCmd !== null && { cmd: safeField(row.outputCmd, 512) }),

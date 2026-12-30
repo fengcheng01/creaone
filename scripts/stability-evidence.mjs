@@ -33,7 +33,7 @@ const windowsTargets = [
   {
     id: 'context-delivery-recovery',
     file: 'test/context-delivery-efficiency.test.mjs',
-    pattern: 'ContextDeliveryTracker 原生压缩按需恢复|真实 SessionRouter 续发|投递确认以计划生成时的代次为准|任务状态补缺开启后|真实 SessionRouter 全场景边界回归',
+    pattern: 'ContextDeliveryTracker 原生压缩按需恢复|真实 SessionRouter 续发|投递确认以计划生成时的代次为准|任务状态补缺开启后|任务状态补缺按业务目标隔离|任务状态补缺只按完整原文判断|任务状态恢复拒绝未锚定|用户撤回关闭旧业务段|迟到 turn_instruction|任务状态补缺只按当前有效目标|任务状态补缺在中文标点|任务状态补缺按完整业务段|任务状态补缺隔离工作流|任务状态补缺使用高精度|任务状态补缺保留完整多行|会话事件投影保留快照与检查点|真实 Store 投影保留失败|取消英文报告并改做中文日报后|只读 Claude Code 单 Agent 不提示不可用的历史回查|只读 Codex 与 Pi 保留实际可用的编排 MCP|真实 SessionRouter 全场景边界回归',
   },
   {
     id: 'workflow-rework-recovery',
@@ -71,7 +71,7 @@ const macTargets = [
   {
     id: 'context-delivery-recovery',
     file: 'test/context-delivery-efficiency.test.mjs',
-    pattern: 'ContextDeliveryTracker 原生压缩按需恢复|真实 SessionRouter 续发|投递确认以计划生成时的代次为准|任务状态补缺开启后|真实 SessionRouter 全场景边界回归',
+    pattern: 'ContextDeliveryTracker 原生压缩按需恢复|真实 SessionRouter 续发|投递确认以计划生成时的代次为准|任务状态补缺开启后|任务状态补缺按业务目标隔离|任务状态补缺只按完整原文判断|任务状态恢复拒绝未锚定|用户撤回关闭旧业务段|迟到 turn_instruction|任务状态补缺只按当前有效目标|任务状态补缺在中文标点|任务状态补缺按完整业务段|任务状态补缺隔离工作流|任务状态补缺使用高精度|任务状态补缺保留完整多行|会话事件投影保留快照与检查点|真实 Store 投影保留失败|取消英文报告并改做中文日报后|只读 Claude Code 单 Agent 不提示不可用的历史回查|只读 Codex 与 Pi 保留实际可用的编排 MCP|真实 SessionRouter 全场景边界回归',
   },
   {
     id: 'workflow-rework-recovery',

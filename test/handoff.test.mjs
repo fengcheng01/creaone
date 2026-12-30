@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { HandoffBuilder, handoffMaxBytes, resumeFitsContextWindow } from '../src/runtime/harnesses/handoff.ts';
 import { NativeAdapter } from '../src/runtime/harnesses/native-adapter.ts';
+import { buildTaskStateBlocks } from '../src/runtime/task-state-recovery.ts';
+import { redactSensitiveText } from '../src/shared/redaction.ts';
 
 test('内置轮次中止或失败仍同步已经接收的用户消息', async () => {
   for (const type of ['turn_completed', 'turn_error']) {
@@ -176,6 +178,127 @@ test('目标引擎拿不到历史回查工具时，交接只说明历史有省�
   const withoutTool = handoff.build(session, undefined, events, undefined, undefined, false);
   assert.match(withoutTool.prefix, /历史有省略：更早的对话未包含在本次交接中。$/u);
   assert.doesNotMatch(withoutTool.prefix, /read_session_history/u);
+});
+
+test('交接与任务补缺一致地保留业务约束并隐藏嵌套凭据，不重复注入已送达目标', () => {
+  for (const goal of [
+    'ERROR: token=abc-123 保留旧接口并跑回归',
+    'alpha beta: token=abc-123 保留旧接口并跑回归',
+    'ERROR: token=abc-123，保留旧接口并跑回归',
+  ]) {
+    const events = [
+      { seq: 1, sessionId: 's', type: 'user_message', payload: { turnId: 'old', content: goal },
+        createdAt: '2026-12-30T00:00:00.000Z' },
+      { seq: 2, sessionId: 's', type: 'turn_completed', payload: { turnId: 'old', finishReason: 'stop' },
+        createdAt: '2026-12-30T00:00:01.000Z' },
+    ];
+    const handoff = new HandoffBuilder();
+    const full = handoff.build({ summaryText: null, compactedBeforeSeq: 0 }, undefined, events);
+    assert.doesNotMatch(full.prefix ?? '', /abc-123/u, '嵌套在普通文本中的敏感值也必须隐藏');
+    assert.match(full.prefix ?? '', /保留旧接口并跑回归/u, '脱敏不得连同业务约束一起删除');
+    assert.deepEqual(buildTaskStateBlocks({
+      events, sessionId: 's', startTurnId: 'old', currentTurnId: 'now',
+      currentContent: '继续处理', visible: [full.prefix ?? '', '继续处理'],
+    }), [], '真实交接中已经完整脱敏并包含的目标不应被再次补投');
+  }
+});
+
+test('交接遇到中文标点时不吞掉敏感赋值后的业务约束', () => {
+  for (const goal of [
+    '部署 release：token=abc-123；保留旧接口并跑回归',
+    '修复导出错误：token=abc-123，不要截断业务数据',
+    'ERROR: token=abc-123。继续核对失败退出码',
+  ]) {
+    const events = [
+      { seq: 1, sessionId: 's', type: 'user_message', payload: { turnId: 'old', content: goal },
+        createdAt: '2026-12-30T00:00:00.000Z' },
+      { seq: 2, sessionId: 's', type: 'turn_completed', payload: { turnId: 'old', finishReason: 'stop' },
+        createdAt: '2026-12-30T00:00:01.000Z' },
+    ];
+    const prefix = new HandoffBuilder().build({ summaryText: null, compactedBeforeSeq: 0 }, undefined, events).prefix ?? '';
+    assert.doesNotMatch(prefix, /abc-123/u);
+    assert.match(prefix, /(?:保留旧接口并跑回归|不要截断业务数据|继续核对失败退出码)/u);
+  }
+});
+
+test('脱敏不二次消费已有占位符，并保持输出幂等', () => {
+  for (const value of [
+    'token=[已隐藏]；保留旧接口并跑回归',
+    'Authorization: Bearer [已隐藏]，保留旧接口',
+    'password="[已隐藏]" 保留旧接口',
+    'Bearer [已隐藏] 保留旧接口',
+    '{"token":"[已隐藏]","ok":true}',
+  ]) {
+    assert.equal(redactSensitiveText(value), value);
+    assert.equal(redactSensitiveText(redactSensitiveText(value)), value);
+  }
+  for (const [input, expected] of [
+    ['Authorization: Bearer abc:def，保留旧接口', '[已隐藏]，保留旧接口'],
+    ['password=)abc:def，保留旧接口', '[已隐藏]，保留旧接口'],
+    ['prefix sk-proj-abc:def 保留旧接口', 'prefix [已隐藏] 保留旧接口'],
+  ]) {
+    const once = redactSensitiveText(input);
+    assert.equal(once, expected);
+    assert.equal(redactSensitiveText(once), once);
+  }
+});
+
+test('脱敏覆盖 Bearer、Authorization、sk-* 与字段值的内部冒号', () => {
+  for (const [input, expected] of [
+    ['Authorization: Bearer abc:def，保留旧接口', '[已隐藏]，保留旧接口'],
+    ['Authorization: Basic abc:def 保留旧接口', '[已隐藏] 保留旧接口'],
+    ['prefix Bearer abc:def:ghi, keep suffix', 'prefix Bearer [已隐藏], keep suffix'],
+    ['OPENAI_API_KEY=sk-proj-abc:def；保留旧接口', '[已隐藏]；保留旧接口'],
+    ['prefix sk-abc:def 保留旧接口', 'prefix [已隐藏] 保留旧接口'],
+    ['password=abc:def:ghi，保留旧接口', '[已隐藏]，保留旧接口'],
+    ['token=abc：def；保留旧接口', '[已隐藏]；保留旧接口'],
+    ['token=abc：保留旧接口', '[已隐藏]：保留旧接口'],
+  ]) {
+    assert.equal(redactSensitiveText(input), expected);
+  }
+});
+
+test('脱敏保守处理边界标点开头的值，同时保留后续业务约束', () => {
+  for (const [input, expected] of [
+    ['password=)abc123，保留旧接口', '[已隐藏]，保留旧接口'],
+    ['password=]abc123 保留旧接口', '[已隐藏] 保留旧接口'],
+    ['password=；abc123；保留旧接口', '[已隐藏]；保留旧接口'],
+    ['password=）abc123）保留旧接口', '[已隐藏]）保留旧接口'],
+    ['password=(abc123)，保留旧接口', '[已隐藏]，保留旧接口'],
+    ['password=[abc123] 保留旧接口', '[已隐藏] 保留旧接口'],
+    ['password=“abc123” 保留旧接口', '[已隐藏] 保留旧接口'],
+    ['password=‘abc123’ 保留旧接口', '[已隐藏] 保留旧接口'],
+    ['token=abc123；保留旧接口并跑回归', '[已隐藏]；保留旧接口并跑回归'],
+    ['token=abc123）保留旧接口', '[已隐藏]）保留旧接口'],
+  ]) {
+    assert.equal(redactSensitiveText(input), expected);
+  }
+  assert.equal(redactSensitiveText('status=ready；保留旧接口'), 'status=ready；保留旧接口');
+  assert.equal(redactSensitiveText('docs: 保留旧接口'), 'docs: 保留旧接口');
+});
+
+test('交接统一采用内部冒号和边界标点脱敏，不制造多余占位符括号', () => {
+  const goals = [
+    'Authorization: Bearer header:secret，保留旧接口并跑回归',
+    '部署凭据 password=)body-secret，保留业务数据',
+    '摘要令牌 sk-proj-abc:def；继续核对失败退出码',
+    '人工占位 token=[已隐藏]；保留既有约束',
+  ];
+  const events = goals.map((content, index) => ({
+    id: 'u' + index, sessionId: 's', seq: index + 1, type: 'user_message',
+    payload: { turnId: 'old', content }, createdAt: `2026-12-30T00:00:0${index}Z`,
+  })).concat([{
+    id: 'done', sessionId: 's', seq: goals.length + 1, type: 'turn_completed',
+    payload: { turnId: 'old', finishReason: 'stop' }, createdAt: '2026-12-30T00:00:05Z',
+  }]);
+  const prefix = new HandoffBuilder().build({ summaryText: null, compactedBeforeSeq: 0 }, undefined, events).prefix ?? '';
+  assert.doesNotMatch(prefix, /header:secret|body-secret|sk-proj-abc|abc:def/u);
+  assert.match(prefix, /保留旧接口并跑回归/u);
+  assert.match(prefix, /保留业务数据/u);
+  assert.match(prefix, /继续核对失败退出码/u);
+  assert.match(prefix, /人工占位 token=\[已隐藏\]/u);
+  assert.match(prefix, /保留既有约束/u);
+  assert.doesNotMatch(prefix, /\[已隐藏\]\]/u);
 });
 
 test('按目标模型窗口收紧交接预算，未知窗口保留默认上限，空间不足时跳过历史', () => {

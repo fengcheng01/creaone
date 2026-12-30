@@ -1839,3 +1839,179 @@ test('Codex 会话常驻设置经 API 持久化，并在运行时重启后恢复
   assert.equal(removed.code, 0, removed.message);
   assert.deepEqual(calls.at(-1), { sessionId, keepAlive: false });
 });
+
+const waitForRouterTurn = async (api, sessionId, turnId) => {
+  for (let attempt = 0; attempt < 150; attempt++) {
+    const events = (await api(`/sessions/${sessionId}/events`)).data;
+    const terminal = events.find(event => event.payload.turnId === turnId &&
+      ['turn_completed', 'turn_error'].includes(event.type));
+    if (terminal) return terminal;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.fail('轮次未结束');
+};
+
+const makeDelayedMcpAdapter = ({ id, name = id, kind = 'cli', probeCanInjectMcp, onRun }) => {
+  const capabilities = {
+    canBeMaster: true, canBeWorker: true, canInjectMcp: false, supportsResume: true,
+    supportsApprovals: true, supportsStreaming: true, supportsOfficeAndBrowser: false,
+  };
+  return {
+    id, name, kind, capabilities,
+    async probe() {
+      return {
+        id, name, available: true, authenticated: true, nativeAuthenticated: true,
+        defaultModel: 'mock-model',
+        models: [{ id: 'mock-model', name: 'Mock Model', isDefault: true }],
+        capabilities: { ...capabilities, canInjectMcp: probeCanInjectMcp },
+      };
+    },
+    resolveExecutable() { return process.execPath; },
+    run(request, callbacks) { return onRun(request, callbacks); },
+  };
+};
+
+test('Pi 与 ACP 延迟确认无 MCP 时仍投递单 Agent 指引与原生子代理边界', { timeout: 30_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-router-delayed-no-mcp-'));
+  const seen = new Map();
+  const adapters = [
+    ['pi', 'cli'],
+    ['opencode', 'acp'],
+  ].map(([id, kind]) => makeDelayedMcpAdapter({
+    id, kind, probeCanInjectMcp: false,
+    onRun(request, callbacks) {
+      seen.set(id, {
+        systemAppend: request.systemAppend ?? '',
+        hasEnableMcp: typeof request.enableMcp === 'function',
+        mcpServers: Object.keys(request.mcpServers ?? {}),
+      });
+      callbacks.bind(id + '-thread');
+      callbacks.delivered?.();
+      callbacks.emit('text_delta', { delta: '单 Agent 已完成' });
+    },
+  }));
+  const runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: adapters });
+  t.after(async () => {
+    await runtime.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const { baseUrl, token } = runtime.config;
+  const api = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
+    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10_000),
+  })).json();
+
+  for (const adapter of adapters) {
+    const configured = await api(`/harnesses/${adapter.id}/config`, 'PATCH', {
+      executablePath: process.execPath,
+    });
+    assert.equal(configured.code, 0, configured.message);
+    const { data: session } = await api('/sessions', 'POST', {
+      workspaceId: PERSONAL_WORKSPACE_ID, harnessId: adapter.id,
+    });
+    const accepted = await api(`/sessions/${session.id}/messages`, 'POST', {
+      harnessId: adapter.id, collaborationMode: 'single', content: '只解释，不派单',
+    });
+    assert.equal(accepted.code, 0, accepted.message);
+    assert.equal((await waitForRouterTurn(api, session.id, accepted.data.turnId)).type, 'turn_completed');
+    const result = seen.get(adapter.id);
+    assert.match(result.systemAppend, /单 Agent 模式：用户已选择单 Agent/u, adapter.id);
+    assert.match(result.systemAppend, /原生子代理能力/u, adapter.id);
+    assert.doesNotMatch(result.systemAppend,
+      /creaone-orchestrator|dispatch_task|read_session_history|CreaOne 宿主工具遵守|用户设置的多 Agent 编排规则/u,
+      `${adapter.id} 不得宣告未挂载的 MCP 能力`);
+    assert.deepEqual(result.mcpServers, [], adapter.id);
+    assert.equal(result.hasEnableMcp, adapter.kind === 'acp',
+      `${adapter.id} 仅 ACP 保留握手时的延迟启用回调`);
+  }
+});
+
+test('Pi 与 ACP 延迟挂载 MCP 后 resume_fallback 恢复追加块，下一次续接不重复投递', { timeout: 40_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-router-delayed-fallback-'));
+  const seen = new Map();
+  const fallbackPending = new Map();
+  const adapters = [
+    ['pi', 'cli'],
+    ['opencode', 'acp'],
+  ].map(([id, kind]) => makeDelayedMcpAdapter({
+    id, kind, probeCanInjectMcp: true,
+    onRun(request, callbacks) {
+      const offered = kind === 'acp'
+        ? request.enableMcp?.()
+        : request.mcpServers;
+      const incoming = request.externalSessionId ?? '';
+      const fallback = Boolean(incoming && fallbackPending.get(id));
+      if (fallback) {
+        fallbackPending.set(id, false);
+        callbacks.resumeFallback?.();
+      }
+      const bound = fallback ? `${id}-thread-new` : (incoming || `${id}-thread-old`);
+      const result = {
+        mcpServers: Object.keys(offered ?? {}),
+        incoming,
+        bound,
+        fallback,
+        systemAppend: request.systemAppend ?? '',
+      };
+      callbacks.bind(bound);
+      callbacks.delivered?.();
+      const values = seen.get(id) ?? [];
+      values.push(result);
+      seen.set(id, values);
+      callbacks.emit('text_delta', { delta: `${id}-${values.length}` });
+    },
+  })).map(adapter => {
+    adapter.resumeFallbackHandoff = true;
+    fallbackPending.set(adapter.id, true);
+    return adapter;
+  });
+  const runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: adapters });
+  t.after(async () => {
+    await runtime.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const { baseUrl, token } = runtime.config;
+  const api = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
+    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10_000),
+  })).json();
+
+  for (const adapter of adapters) {
+    const configured = await api(`/harnesses/${adapter.id}/config`, 'PATCH', {
+      executablePath: process.execPath,
+    });
+    assert.equal(configured.code, 0, configured.message);
+    const { data: session } = await api('/sessions', 'POST', {
+      workspaceId: PERSONAL_WORKSPACE_ID, harnessId: adapter.id,
+    });
+    for (const content of ['建立线程', '回退新线程', '继续复用新线程']) {
+      const accepted = await api(`/sessions/${session.id}/messages`, 'POST', {
+        harnessId: adapter.id, collaborationMode: 'single', content,
+      });
+      assert.equal(accepted.code, 0, accepted.message);
+      assert.equal((await waitForRouterTurn(api, session.id, accepted.data.turnId)).type, 'turn_completed');
+    }
+
+    const runs = seen.get(adapter.id);
+    assert.equal(runs.length, 3, adapter.id);
+    assert.ok(runs.every(run => run.mcpServers.includes('creaone-orchestrator')), adapter.id);
+    assert.match(runs[0].systemAppend, /单 Agent 模式：用户已选择单 Agent/u, adapter.id);
+    assert.match(runs[0].systemAppend, /原生子代理能力/u, adapter.id);
+    assert.match(runs[0].systemAppend, /read_session_history/u, adapter.id);
+    assert.match(runs[0].systemAppend, /CreaOne 宿主工具遵守/u, adapter.id);
+    assert.equal(runs[1].fallback, true, adapter.id);
+    assert.equal(runs[1].incoming.endsWith('-thread-old'), true, adapter.id);
+    assert.equal(runs[1].bound.endsWith('-thread-new'), true, adapter.id);
+    assert.match(runs[1].systemAppend, /单 Agent 模式：用户已选择单 Agent/u, adapter.id);
+    assert.match(runs[1].systemAppend, /原生子代理能力/u, adapter.id);
+    assert.match(runs[1].systemAppend, /read_session_history/u, adapter.id);
+    assert.match(runs[1].systemAppend, /CreaOne 宿主工具遵守/u, adapter.id);
+    assert.equal(runs[1].systemAppend.split('原生子代理能力').length - 1, 1, adapter.id);
+    assert.equal(runs[1].systemAppend.split('read_session_history').length - 1, 1, adapter.id);
+    assert.equal(runs[2].fallback, false, adapter.id);
+    assert.equal(runs[2].incoming, runs[1].bound, adapter.id);
+    assert.doesNotMatch(runs[2].systemAppend,
+      /单 Agent 模式：用户已选择单 Agent|原生子代理能力|read_session_history|CreaOne 宿主工具遵守/u,
+      `${adapter.id} 回退当轮已送达的块不得在下一轮重复投递`);
+  }
+});

@@ -1148,7 +1148,8 @@ test('CI 影响分析：纯文档最小检查、已知模块裁剪、未知或�
   assert.equal(assistantRecoveryTests.stability, true);
   assert.ok(assistantRecoveryTests.tests.includes('test/personal-assistant-recovery.test.mjs'));
   // 恢复专项：改动投递确认/会话路由依赖或两份恢复测试本身，都会触发平台测试与稳定性；文档与无关模块不触发。
-  for (const path of ['src/runtime/context-delivery.ts', 'src/runtime/harnesses/session-router.ts',
+  for (const path of ['src/runtime/context-delivery.ts', 'src/runtime/task-state-recovery.ts',
+    'src/runtime/harnesses/session-router.ts',
     'test/context-delivery-efficiency.test.mjs', 'test/workflow-pipeline-recovery.test.mjs']) {
     const recovery = planCi([path]);
     assert.equal(recovery.platform, true, path);
@@ -1156,6 +1157,8 @@ test('CI 影响分析：纯文档最小检查、已知模块裁剪、未知或�
     assert.ok(recovery.stabilityTargets.some(target => target.id === 'context-delivery-recovery'), path);
     assert.ok(recovery.stabilityTargets.some(target => target.id === 'workflow-rework-recovery'), path);
   }
+  assert.ok(planCi(['src/runtime/task-state-recovery.ts']).platformTests
+    .includes('test/context-delivery-efficiency.test.mjs'));
   assert.ok(planCi(['test/workflow-pipeline-recovery.test.mjs']).tests.includes('test/workflow-pipeline-recovery.test.mjs'));
   assert.ok(planCi(['test/context-delivery-efficiency.test.mjs']).tests.includes('test/context-delivery-efficiency.test.mjs'));
   assert.equal(planCi(['docs/RELEASE-PROCESS.md']).stability, false);
