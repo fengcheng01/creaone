@@ -144,6 +144,8 @@ app.whenReady().then(async () => {
         await new Promise(r => setTimeout(r, 60));
         const res = await win.webContents.executeJavaScript(\`(() => {
           document.documentElement.dataset.theme = \${JSON.stringify(theme)};
+          const oldPop = document.getElementById('verifyPlusPopover');
+          if (oldPop) oldPop.remove();
           const box = document.getElementById('box').getBoundingClientRect();
           const toolsRow = document.getElementById('toolsRow').getBoundingClientRect();
           const actions = document.getElementById('actions').getBoundingClientRect();
@@ -177,6 +179,33 @@ app.whenReady().then(async () => {
             }
           };
           for (const id of ['btnPlus', 'btnPerm', 'btnSend', 'btnCost', 'btnDesktop', 'btnFind', 'btnCtx']) checkClickable(id);
+
+          // 验证「+」Portal 浮层菜单（挂载 document.body、position: fixed）在所有视口×主题×缩放下零裁切且菜单项真实可命中。
+          const plusBtn = document.getElementById('btnPlus').getBoundingClientRect();
+          const pop = document.createElement('div');
+          pop.id = 'verifyPlusPopover';
+          pop.className = 'composer-plus-popover';
+          pop.setAttribute('role', 'menu');
+          pop.innerHTML = '<button type="button" role="menuitem" class="composer-plus-item" id="verifyPlusItem1"><span class="composer-plus-item-l">添加文件或截图</span></button><button type="button" role="menuitem" class="composer-plus-item" id="verifyPlusItem2"><span class="composer-plus-item-l">开启协同编排</span></button>';
+          pop.style.left = Math.max(10, Math.min(plusBtn.left, window.innerWidth - 288)) + 'px';
+          pop.style.top = Math.max(10, plusBtn.top - 10 - 96) + 'px';
+          pop.style.maxHeight = Math.max(120, plusBtn.top - 20) + 'px';
+          document.body.appendChild(pop);
+          const popRect = pop.getBoundingClientRect();
+          const item1 = document.getElementById('verifyPlusItem1');
+          const item1Rect = item1.getBoundingClientRect();
+          const toolsRowStyle = getComputedStyle(document.getElementById('toolsRow'));
+          if (toolsRowStyle.overflow === 'hidden') problems.push('toolsRow 仍存在 overflow: hidden 会裁切子浮层');
+          if (getComputedStyle(pop).position !== 'fixed') problems.push('composer-plus-popover 未使用 position: fixed');
+          if (popRect.top < -1 || popRect.left < -1 || popRect.right > window.innerWidth + 1 || popRect.bottom > window.innerHeight + 1) {
+            problems.push('composer-plus-popover 超出视口边界');
+          }
+          const hitItem1 = document.elementFromPoint(item1Rect.left + item1Rect.width / 2, item1Rect.top + item1Rect.height / 2);
+          if (!hitItem1 || (!item1.contains(hitItem1) && hitItem1 !== item1)) {
+            problems.push('composer-plus-popover 菜单项被裁切或不可点击');
+          }
+          pop.remove();
+
           return { problems, boxH: Math.round(box.height), tbarH: Math.round(tbar.height), toolsH: Math.round(toolsRow.height) };
         })()\`);
         checks.push({ theme, zoom, w, h, ...res });

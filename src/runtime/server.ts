@@ -83,7 +83,6 @@ import { MagpieStatusMonitor } from './magpie.ts';
 import { IdeaIntegration } from '../integrations/idea/integration.ts';
 import { Models } from './models.ts';
 import { ModelsDevCatalog } from './models-dev-catalog.ts';
-import { attachConvertedCostEstimate } from '../../common/model-pricing.ts';
 import { ExchangeRateService } from './exchange-rate-service.ts';
 import { OrchestratorEngine, summarizeToolAction } from './orchestrator.ts';
 import { OrchestratorMcpServer } from './orchestrator-mcp.ts';
@@ -344,31 +343,23 @@ export async function startRuntime({
     const latest = store.latestEventTurnId(sessionId);
     return latest && latest.trim() ? latest.trim() : undefined;
   };
-  /** 统一从 TaskBudgetLedger 为 stats 注入会话累计与本轮费用（不改写原对象，无本轮数据时显式清除残留），并附带当前全局显示币种换算参考。 */
+  /** 统一从 TaskBudgetLedger 为 stats 注入会话累计与本轮费用（按每笔请求冻结汇率快照换算，不改写原对象，无本轮数据时显式清除残留）。 */
   const attachSessionCostStats = (sessionId: string, stats: SessionStats, explicitTurnId?: string): SessionStats => {
     const turnId = resolveSessionCostTurnId(sessionId, explicitTurnId);
-    const costs = taskBudgetLedger.sessionCostSummary(sessionId, turnId);
     const costConfig = store.costDisplayConfig();
     const rateStatus = exchangeRates.getStatus(costConfig);
-    const withConversion = (summary: typeof costs.sessionCostSummary) => {
-      if (!summary || !hasCostSummaryEntries(summary)) return summary;
-      const currencies = Object.keys(summary.byCurrency);
-      if (!currencies.length) return summary;
-      // 仅当存在与目标显示币种不同的币种，且有可用汇率时附带换算参考值。
-      const needsConversion = currencies.some(c => c !== costConfig.displayCurrency);
-      if (!needsConversion || rateStatus.rates.length === 0) return summary;
-      return attachConvertedCostEstimate(summary, costConfig.displayCurrency, rateStatus.rates, {
-        rateBasis: 'current_reference',
-      });
-    };
+    const costs = taskBudgetLedger.sessionCostSummary(sessionId, turnId, {
+      targetCurrency: costConfig.displayCurrency,
+      fallbackRates: rateStatus.rates,
+    });
     const next: SessionStats = { ...stats };
     if (hasCostSummaryEntries(costs.sessionCostSummary)) {
-      next.sessionCostSummary = withConversion(costs.sessionCostSummary);
+      next.sessionCostSummary = costs.sessionCostSummary;
     } else {
       delete next.sessionCostSummary;
     }
     if (turnId && hasCostSummaryEntries(costs.turnCostSummary)) {
-      next.turnCostSummary = withConversion(costs.turnCostSummary);
+      next.turnCostSummary = costs.turnCostSummary;
     } else {
       delete next.turnCostSummary;
     }
@@ -1734,7 +1725,12 @@ export async function startRuntime({
 
     if (resource === 'task-budgets' && id && count === 2 && method === 'GET') {
       const logicalTaskId = decodeURIComponent(id);
-      const snapshot = taskBudgetLedger.snapshot(logicalTaskId);
+      const costConfig = store.costDisplayConfig();
+      const rateStatus = exchangeRates.getStatus(costConfig);
+      const snapshot = taskBudgetLedger.snapshot(logicalTaskId, {
+        targetCurrency: costConfig.displayCurrency,
+        fallbackRates: rateStatus.rates,
+      });
       if (!snapshot) throw new ApiError(40401, '未找到对应的任务预算账本');
       send(res, snapshot);
       return;

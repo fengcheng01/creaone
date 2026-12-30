@@ -2939,6 +2939,7 @@ html[data-theme="dark"] .trace-step .badge.cap-skill {
 .composer-tools-row .composer-model-wrap {
   min-width: 0;
   flex: 0 1 auto;
+  overflow: hidden;
 }
 
 .composer-tools .btn {
@@ -13553,17 +13554,16 @@ html[data-reduced-motion="on"] {
   border: 1.5px solid var(--bg-elevated);
 }
 .composer-plus-popover {
-  position: absolute;
-  bottom: calc(100% + 10px);
-  left: 0;
+  position: fixed;
   width: 278px;
-  max-width: calc(100vw - 40px);
+  max-width: calc(100vw - 24px);
   padding: 7px;
   border-radius: 13px;
   border: 1px solid var(--border-strong);
   background: var(--bg-elevated);
   box-shadow: var(--shadow-lg);
-  z-index: 55;
+  z-index: 10020;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 2px;

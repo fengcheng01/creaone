@@ -1028,6 +1028,14 @@ export const ChatStage: React.FC = () => {
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const plusPopoverWrapRef = useRef<HTMLDivElement | null>(null);
+  const plusPopoverRef = useRef<HTMLDivElement | null>(null);
+  const [plusPopoverPos, setPlusPopoverPos] = useState<TooltipPosition>({
+    left: 12,
+    top: 12,
+    maxHeight: 360,
+    placement: "top",
+    hidden: true,
+  });
   const permPopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const modelPopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const moreMenuWrapRef = useRef<HTMLDivElement | null>(null);
@@ -1304,7 +1312,11 @@ export const ChatStage: React.FC = () => {
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
       const target = e.target as Node;
-      if (plusPopoverWrapRef.current && !plusPopoverWrapRef.current.contains(target)) {
+      if (
+        plusPopoverWrapRef.current &&
+        !plusPopoverWrapRef.current.contains(target) &&
+        !plusPopoverRef.current?.contains(target)
+      ) {
         setPlusPopoverOpen(false);
       }
       if (permPopoverWrapRef.current && !permPopoverWrapRef.current.contains(target)) {
@@ -2743,6 +2755,79 @@ export const ChatStage: React.FC = () => {
     );
   }, []);
 
+  const updatePlusPopoverPos = useCallback(() => {
+    const anchor = plusPopoverWrapRef.current;
+    if (!anchor) return;
+    const anchorRect = anchor.getBoundingClientRect();
+    const pop = plusPopoverRef.current;
+    const tooltipSize = pop
+      ? {
+          width: Math.ceil(pop.offsetWidth || pop.getBoundingClientRect().width || 278),
+          height: Math.ceil(pop.offsetHeight || pop.getBoundingClientRect().height || 240),
+        }
+      : { width: 278, height: 240 };
+    const viewport = {
+      width: window.visualViewport?.width ?? window.innerWidth,
+      height: window.visualViewport?.height ?? window.innerHeight,
+    };
+    const next = computeFloatingTooltipPosition({
+      triggerRect: {
+        left: anchorRect.left,
+        top: anchorRect.top,
+        right: anchorRect.right,
+        bottom: anchorRect.bottom,
+        width: anchorRect.width,
+        height: anchorRect.height,
+      },
+      tooltipSize,
+      viewport,
+      obstacleRects: [],
+      gap: 10,
+      margin: 10,
+      preferredPlacement: "top",
+    });
+    setPlusPopoverPos(prev =>
+      prev.left === next.left && prev.top === next.top && prev.maxHeight === next.maxHeight && prev.placement === next.placement && prev.hidden === next.hidden
+        ? prev
+        : next,
+    );
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!plusPopoverOpen) return;
+    updatePlusPopoverPos();
+  }, [plusPopoverOpen, pendingToolGroups.length, orchestrateBarOpen, attachments.length, updatePlusPopoverPos]);
+
+  useEffect(() => {
+    if (!plusPopoverOpen) return;
+    const onResize = () => updatePlusPopoverPos();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setPlusPopoverOpen(false);
+        plusPopoverWrapRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
+      }
+    };
+    window.addEventListener("resize", onResize);
+    window.addEventListener("scroll", onResize, true);
+    window.visualViewport?.addEventListener("resize", onResize);
+    window.visualViewport?.addEventListener("scroll", onResize);
+    document.addEventListener("keydown", onKeyDown);
+    let observer: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(onResize);
+      if (plusPopoverWrapRef.current) observer.observe(plusPopoverWrapRef.current);
+      if (plusPopoverRef.current) observer.observe(plusPopoverRef.current);
+    }
+    return () => {
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("scroll", onResize, true);
+      window.visualViewport?.removeEventListener("resize", onResize);
+      window.visualViewport?.removeEventListener("scroll", onResize);
+      document.removeEventListener("keydown", onKeyDown);
+      observer?.disconnect();
+    };
+  }, [plusPopoverOpen, updatePlusPopoverPos]);
+
   useLayoutEffect(() => {
     if (!desktopPopoverOpen) return;
     updateDesktopPopoverPos();
@@ -3892,16 +3977,24 @@ export const ChatStage: React.FC = () => {
                   )}
                 </button>
 
-                {plusPopoverOpen && (
+                {plusPopoverOpen && typeof document !== "undefined" && createPortal(
                   <div
+                    ref={plusPopoverRef}
                     className="composer-plus-popover"
+                    data-placement={plusPopoverPos.placement}
                     role="menu"
+                    style={{
+                      left: `${plusPopoverPos.left}px`,
+                      top: `${plusPopoverPos.top}px`,
+                      maxHeight: `${plusPopoverPos.maxHeight}px`,
+                      visibility: plusPopoverPos.hidden ? "hidden" : "visible",
+                    }}
                     onClick={(e) => e.stopPropagation()}
                     onKeyDown={(e) => {
                       if (e.key === "Escape") {
                         e.stopPropagation();
                         setPlusPopoverOpen(false);
-                        textareaRef.current?.focus();
+                        plusPopoverWrapRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
                       }
                     }}
                   >
@@ -3969,7 +4062,8 @@ export const ChatStage: React.FC = () => {
                       )}
                     </div>
                     <ToolGroupOptionsList disabled={isStreaming} />
-                  </div>
+                  </div>,
+                  document.body,
                 )}
               </div>
 

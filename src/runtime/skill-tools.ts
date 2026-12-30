@@ -138,13 +138,21 @@ export function createLoadSkillToolSpec(deps: LoadSkillDeps) {
     async run(input: LoadSkillInput): Promise<LoadSkillToolResult> {
       deps.signal?.throwIfAborted();
       const extensions = deps.store.extensions();
+      const readyPlugins = new Set(
+        extensions.plugins
+          .filter(plugin => plugin.status === 'ready')
+          .map(plugin => plugin.id),
+      );
       const enabledPlugins = new Set(
         extensions.plugins
           .filter(plugin => plugin.enabled && plugin.status === 'ready')
           .map(plugin => plugin.id),
       );
+      // 仅允许当前仍存在且状态为 ready 的本轮显式按需工具组并入；运行中被关闭/卸载的常规插件立即拒绝。
       if (deps.extraEnabledPluginIds) {
-        for (const id of deps.extraEnabledPluginIds) enabledPlugins.add(id);
+        for (const id of deps.extraEnabledPluginIds) {
+          if (readyPlugins.has(id)) enabledPlugins.add(id);
+        }
       }
 
       const found = findTargetSkill(extensions.skills, input.skill);

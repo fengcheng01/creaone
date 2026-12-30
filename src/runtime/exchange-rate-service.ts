@@ -159,10 +159,12 @@ export class ExchangeRateService {
       }
     })();
 
-    this.inFlight = run.finally(() => {
-      if (this.inFlight === run) this.inFlight = null;
+    // 先保存最终 Promise 引用，确保无论是成功还是失败都能精确清理 inFlight，支持后续强制刷新与重试。
+    const task: Promise<void> = run.finally(() => {
+      if (this.inFlight === task) this.inFlight = null;
     });
-    return this.inFlight;
+    this.inFlight = task;
+    return task;
   }
 
   /** 按当前用户配置解析生效汇率状态（手动覆盖 > 有效缓存 > 宽限期过期缓存 > 不可用）。 */

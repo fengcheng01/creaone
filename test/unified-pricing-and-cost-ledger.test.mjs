@@ -7,8 +7,11 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import {
   attachConvertedCostEstimate,
+  buildBidirectionalUsdCnyRates,
+  computeHistoricalConvertedEstimate,
   computeNormalizedRequestCost,
   resolveModelPricing,
 } from '../common/model-pricing.ts';
@@ -716,4 +719,134 @@ test('无 provider usage 但有流式正文时：来源标为 estimated、绝不
   } finally {
     inspectStore.close();
   }
+});
+
+test('P1-2 独立复现：历史汇率快照冻结展示，不随现时汇率变动改写历史金额', t => {
+  const { store } = withStore(t);
+  let currentUsdToCny = 7;
+  const ledger = new TaskBudgetLedger({
+    persistence: store,
+    unifiedPricingResolver: () => ({
+      currency: 'USD',
+      billingMode: 'payg',
+      inputPerMillion: 1_000_000,
+      outputPerMillion: 0,
+      source: 'provider_quote',
+      verified: true,
+    }),
+    exchangeRateProvider: () => buildBidirectionalUsdCnyRates(currentUsdToCny, {
+      updatedAt: '2026-12-30T00:00:00Z',
+      effectiveDate: '2026-12-30',
+      source: 'manual',
+    }),
+  });
+  const ctx = {
+    logicalTaskId: 'task-fx-snapshot',
+    kind: 'chat_standard',
+    sessionId: 'sess-fx-snapshot',
+    turnId: 'turn-1',
+    phase: 'main',
+    harnessId: 'creaone-native',
+    modelSource: 'creaone',
+    providerId: 'p1',
+    providerName: 'P1',
+    modelId: 'm1',
+    controlMode: 'enforced_pre_request',
+  };
+
+  // 第 1 笔：$1 在汇率 7 时结算并冻结快照
+  const r1 = ledger.reserveRequest(ctx, { requestId: 'req-snap-1', estimatedInputTokens: 1, maxOutputTokens: 10 });
+  r1.settle({ requestId: 'req-snap-1', source: 'provider', inputTokens: 1, outputTokens: 0, cacheReported: false, outcome: 'complete' });
+
+  // 把现时汇率调为 8，验证 sessionCostSummary 与 snapshot 均坚持 ¥7（historical_snapshot）
+  currentUsdToCny = 8;
+  const ratesAt8 = buildBidirectionalUsdCnyRates(8, {
+    updatedAt: '2026-12-31T00:00:00Z',
+    effectiveDate: '2026-12-31',
+    source: 'live',
+  });
+  const summaryAfter = ledger.sessionCostSummary('sess-fx-snapshot', 'turn-1', {
+    targetCurrency: 'CNY',
+    fallbackRates: ratesAt8,
+  });
+  assert.equal(summaryAfter.sessionCostSummary.convertedEstimate?.total, 7, '历史 $1 必须按冻结汇率 7 显示 ¥7');
+  assert.equal(summaryAfter.sessionCostSummary.convertedEstimate?.rateBasis, 'historical_snapshot');
+  assert.equal(summaryAfter.turnCostSummary.convertedEstimate?.total, 7);
+  const snap = ledger.snapshot('task-fx-snapshot', { targetCurrency: 'CNY', fallbackRates: ratesAt8 });
+  assert.equal(snap?.used.costSummary?.convertedEstimate?.total, 7);
+  assert.equal(snap?.used.costSummary?.convertedEstimate?.rateBasis, 'historical_snapshot');
+
+  // 验证混合口径（有快照 $1@7 + 无快照 $1@现时8 = ¥15，标 mixed）与纯无快照（¥8，标 current_reference）
+  const mixed = computeHistoricalConvertedEstimate([
+    {
+      currency: 'USD', total: 1, inputCost: 1, outputCost: 0, cacheReadCost: 0, cacheWriteCost: 0,
+      status: 'exact', billingMode: 'payg', source: 'provider_quote', verified: true,
+      exchangeRatesSnapshot: buildBidirectionalUsdCnyRates(7, { updatedAt: '2026-12-30T00:00:00Z', source: 'manual' }),
+    },
+    {
+      currency: 'USD', total: 1, inputCost: 1, outputCost: 0, cacheReadCost: 0, cacheWriteCost: 0,
+      status: 'exact', billingMode: 'payg', source: 'provider_quote', verified: true,
+    },
+  ], 'CNY', ratesAt8);
+  assert.equal(mixed?.total, 15);
+  assert.equal(mixed?.rateBasis, 'mixed');
+
+  const legacyOnly = computeHistoricalConvertedEstimate([
+    {
+      currency: 'USD', total: 1, inputCost: 1, outputCost: 0, cacheReadCost: 0, cacheWriteCost: 0,
+      status: 'estimated', billingMode: 'payg', source: 'official', verified: false,
+    },
+  ], 'CNY', ratesAt8);
+  assert.equal(legacyOnly?.total, 8);
+  assert.equal(legacyOnly?.rateBasis, 'current_reference');
+});
+
+test('P1-6 / P2-1 / P2-2 独立复现：已派发后中止保留请求与未知费用，幂等计轮与 Worker load_skill 契约', t => {
+  const { store } = withStore(t);
+  const ledger = new TaskBudgetLedger({
+    persistence: store,
+    unifiedPricingResolver: () => ({
+      currency: 'USD',
+      billingMode: 'payg',
+      inputPerMillion: 10,
+      outputPerMillion: 20,
+      source: 'provider_quote',
+      verified: true,
+    }),
+  });
+  const ctx = {
+    logicalTaskId: 'task-abort-unknown',
+    kind: 'chat_standard',
+    sessionId: 'sess-abort-unknown',
+    turnId: 'turn-abort',
+    phase: 'main',
+    harnessId: 'creaone-native',
+    modelSource: 'creaone',
+    providerId: 'p1',
+    providerName: 'P1',
+    modelId: 'm1',
+    controlMode: 'enforced_pre_request',
+  };
+
+  // 已派发后未收到 usage 即被用户停止：调用 settle({ outcome: 'cancelled' }) 保留请求次数与未知费用状态
+  const r = ledger.reserveRequest(ctx, { requestId: 'req-dispatched-abort', estimatedInputTokens: 100, maxOutputTokens: 100 });
+  r.settle({
+    requestId: 'req-dispatched-abort',
+    source: 'provider',
+    cacheReported: false,
+    outcome: 'cancelled',
+  });
+  const snap = ledger.snapshot('task-abort-unknown');
+  assert.equal(snap?.used.generationRequests, 1, '已派发后中止的请求必须计入请求次数');
+  assert.equal(snap?.used.costSummary?.unknownRequests, 1, '无 usage 的已派发中止请求必须保留未知费用状态');
+
+  // 源码级契约核对：避免回归到未区分派发状态的直接 cancel、全量 extraEnabledPluginIds、Worker manual_only 或重复计轮
+  const agentLoopSrc = readFileSync(new URL('../src/runtime/agent-loop.ts', import.meta.url), 'utf8');
+  assert.match(agentLoopSrc, /let requestDispatched = false;/u);
+  assert.match(agentLoopSrc, /stepSignal\.throwIfAborted\(\);\s*requestDispatched = true;/u);
+  assert.match(agentLoopSrc, /if \(!requestDispatched\) \{\s*budgetReservation\?\.cancel\(\);/u);
+  assert.match(agentLoopSrc, /const countRoundOnce = \(\) => \{/u);
+  assert.match(agentLoopSrc, /turn\.extraEnabledPluginIds = extraToolGroupPluginIds;/u);
+  assert.doesNotMatch(agentLoopSrc, /request\.permissionCap, request\.botId, undefined, undefined, undefined, 'manual_only'/u);
+  assert.doesNotMatch(agentLoopSrc, /if \(!worker\) \{\s*const loadSkillSpec = createLoadSkillToolSpec/u);
 });

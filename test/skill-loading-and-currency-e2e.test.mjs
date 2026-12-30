@@ -166,3 +166,87 @@ test('ExchangeRateService：缓存、过期宽限、超期不可用、手动覆�
   }, 'CNY', rates);
   assert.equal(mixed.convertedEstimate?.total, 1); // 0.1 * 7.2 + 0.28 = 1.00，定点缩放零浮点误差
 });
+
+test('P1-1 独立复现：ExchangeRateService 连续强制刷新与失败后重试均正确清理 inFlight', async t => {
+  const home = tempDir(t, 'creaone-fx-refresh-');
+  const queue = [
+    () => new Response(JSON.stringify({ base: 'USD', date: '2026-12-30', rates: { CNY: 7.1 } }), { status: 200 }),
+    () => new Response(JSON.stringify({ base: 'USD', date: '2026-12-30', rates: { CNY: 7.3 } }), { status: 200 }),
+    () => { throw new Error('network down'); },
+    () => new Response(JSON.stringify({ base: 'USD', date: '2026-12-30', rates: { CNY: 7.4 } }), { status: 200 }),
+  ];
+  let calls = 0;
+  const service = new ExchangeRateService({
+    homeDir: home,
+    url: 'https://fx.test/latest',
+    fetchImpl: async () => {
+      const fn = queue[calls++];
+      return fn();
+    },
+  });
+  const cfg = { displayCurrency: 'CNY', exchangeRateMode: 'auto', manualUsdToCnyRate: null };
+
+  await service.refresh(true);
+  assert.equal(calls, 1);
+  assert.equal(service.getStatus(cfg).rates.find(r => r.from === 'USD' && r.to === 'CNY')?.rate, 7.1);
+
+  await service.refresh(true);
+  assert.equal(calls, 2, '第二次强制刷新必须真正发出新的请求');
+  assert.equal(service.getStatus(cfg).rates.find(r => r.from === 'USD' && r.to === 'CNY')?.rate, 7.3);
+
+  await service.refresh(true);
+  assert.equal(calls, 3);
+  assert.ok(service.getStatus(cfg).lastError, '失败后应记录错误信息');
+
+  await service.refresh(true);
+  assert.equal(calls, 4, '失败后强制重试必须能发出新请求并恢复');
+  assert.equal(service.getStatus(cfg).rates.find(r => r.from === 'USD' && r.to === 'CNY')?.rate, 7.4);
+  assert.equal(service.getStatus(cfg).lastError, null);
+});
+
+test('P2-1 独立复现：运行中关闭常规插件拒绝 load_skill，且非 ready 的 extraEnabledPluginIds 也被拦截', async t => {
+  const root = tempDir(t, 'creaone-live-skill-');
+  const installPath = join(root, 'SKILL.md');
+  writeFileSync(installPath, '# Live Skill\n正文', 'utf8');
+  let regularEnabled = true;
+  let extraStatus = 'ready';
+  const fakeStore = {
+    extensions: () => ({
+      plugins: [
+        { id: 'regular-plugin', name: 'Regular', version: '1.0.0', description: '', source: 'builtin', enabled: regularEnabled, status: 'ready' },
+        { id: 'extra-plugin', name: 'Extra', version: '1.0.0', description: '', source: 'builtin', enabled: false, status: extraStatus },
+      ],
+      skills: [
+        {
+          id: 'regular-skill', pluginId: 'regular-plugin', source: 'builtin', scene: 'coding',
+          name: '常规技能', description: '常规技能', installPath,
+          contentMd: '# Live Skill\n正文', enabled: true, always: false,
+        },
+        {
+          id: 'extra-skill', pluginId: 'extra-plugin', source: 'builtin', scene: 'coding',
+          name: '按需工具组技能', description: '按需工具组技能', installPath,
+          contentMd: '# Extra Skill\n正文', enabled: true, always: false,
+        },
+      ],
+    }),
+  };
+
+  // extraEnabledPluginIds 仅包含显式按需工具组 extra-plugin，不包含常规插件 regular-plugin。
+  const spec = createLoadSkillToolSpec({
+    store: fakeStore,
+    projectRoot: root,
+    extraEnabledPluginIds: new Set(['extra-plugin']),
+    loadedFingerprints: new Map(),
+    loadedSkills: [],
+  });
+
+  // 常规插件运行中关闭后立即拒绝
+  regularEnabled = false;
+  assert.equal((await spec.run({ skill: 'regular-skill' })).reason, 'plugin-disabled');
+
+  // 显式按需工具组在 ready 状态允许加载，但一旦变为 error/非 ready 立即拒绝
+  extraStatus = 'error';
+  assert.equal((await spec.run({ skill: 'extra-skill' })).reason, 'plugin-disabled');
+  extraStatus = 'ready';
+  assert.equal((await spec.run({ skill: 'extra-skill' })).ok, true);
+});

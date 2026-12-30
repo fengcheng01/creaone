@@ -290,7 +290,23 @@ export function resolveConvertedDisplayTotal(
     const scaled = buckets.reduce((sum, b) => sum + Math.round(b.total * 100_000_000), 0);
     return { currency: target, total: scaled / 100_000_000, converted: false, unconvertedCurrencies: [], ratesUsed: [] };
   }
-  // 优先使用调用方实时上下文里的汇率（保证用户切换全局币种/手动汇率即时生效）；否则回退后端已附带的同目标币种换算。
+  // 优先保留后端按每笔请求冻结汇率快照聚合的结果（historical_snapshot / mixed），严禁被现时汇率改写历史金额。
+  if (
+    summary.convertedEstimate &&
+    normalizeCurrency(summary.convertedEstimate.currency) === target &&
+    (summary.convertedEstimate.rateBasis === "historical_snapshot" ||
+      summary.convertedEstimate.rateBasis === "mixed")
+  ) {
+    return {
+      currency: target,
+      total: summary.convertedEstimate.total,
+      converted: summary.convertedEstimate.ratesUsed.length > 0,
+      unconvertedCurrencies: summary.convertedEstimate.unconvertedCurrencies ?? [],
+      ratesUsed: summary.convertedEstimate.ratesUsed,
+      rateBasis: summary.convertedEstimate.rateBasis,
+    };
+  }
+  // 仅当无匹配目标币种的历史快照聚合结果时（如纯无快照旧记录或刚切换显示币种），才使用当前参考汇率换算预览。
   if (active.rates.length > 0) {
     let scaledTotal = 0;
     const ratesUsed: ExchangeRateRef[] = [];

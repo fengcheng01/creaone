@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
+import { collapseStaleDesktopObservations } from '../src/runtime/agent-loop.ts';
 import { OrchestratorMcpServer } from '../src/runtime/orchestrator-mcp.ts';
 import { SessionHostTools } from '../src/runtime/session-host-tools.ts';
 import { startRuntime } from '../src/runtime/server.ts';
@@ -652,3 +653,25 @@ test('内置与外部 Agent 统一契约与遥测：execution.computerUse 一致
     const observeCalls = events.filter(event => event.type === 'tool_call' && event.data.toolName === 'desktop_observe');
     assert.equal(observeCalls.length, 1, '缺系统权限第 1 次应立即收敛停止，不反复重试');
   });
+
+test('P1-4 独立复现：collapseStaleDesktopObservations 仅折叠过期控件树，完整保留多页 desktop_read 业务数据', () => {
+  const page1 = { page: 1, rows: Array.from({ length: 80 }, (_, i) => ({ id: i, text: `第1页数据行-${i}` })) };
+  const page2 = { page: 2, rows: Array.from({ length: 80 }, (_, i) => ({ id: i + 80, text: `第2页数据行-${i}` })) };
+  const page3 = { page: 3, rows: Array.from({ length: 80 }, (_, i) => ({ id: i + 160, text: `第3页数据行-${i}` })) };
+  assert.ok(JSON.stringify(page1).length > 2000);
+  const messages = [
+    { role: 'tool', content: [{ type: 'tool-result', toolCallId: 'o1', toolName: 'desktop_observe', output: { type: 'json', value: { observationId: 'obs1', elements: [{ elementId: 'e1' }] } } }] },
+    { role: 'tool', content: [{ type: 'tool-result', toolCallId: 'r1', toolName: 'desktop_read', output: { type: 'json', value: page1 } }] },
+    { role: 'tool', content: [{ type: 'tool-result', toolCallId: 'o2', toolName: 'desktop_observe', output: { type: 'json', value: { observationId: 'obs2', elements: [{ elementId: 'e2' }] } } }] },
+    { role: 'tool', content: [{ type: 'tool-result', toolCallId: 'r2', toolName: 'desktop_read', output: { type: 'json', value: page2 } }] },
+    { role: 'tool', content: [{ type: 'tool-result', toolCallId: 'o3', toolName: 'desktop_observe', output: { type: 'json', value: { observationId: 'obs3', elements: [{ elementId: 'e3' }] } } }] },
+    { role: 'tool', content: [{ type: 'tool-result', toolCallId: 'r3', toolName: 'desktop_read', output: { type: 'json', value: page3 } }] },
+  ];
+  collapseStaleDesktopObservations(messages);
+  assert.deepEqual(messages[0].content[0].output.value.elements, [], '较早 desktop_observe 控件数组应折叠');
+  assert.deepEqual(messages[2].content[0].output.value.elements, [], '次早 desktop_observe 控件数组应折叠');
+  assert.deepEqual(messages[4].content[0].output.value.elements, [{ elementId: 'e3' }], '最新 desktop_observe 应完整保留');
+  assert.deepEqual(messages[1].content[0].output.value, page1, '第 1 页 desktop_read 必须完整保留');
+  assert.deepEqual(messages[3].content[0].output.value, page2, '第 2 页 desktop_read 必须完整保留');
+  assert.deepEqual(messages[5].content[0].output.value, page3, '第 3 页 desktop_read 必须完整保留');
+});

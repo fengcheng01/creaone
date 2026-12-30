@@ -1034,3 +1034,85 @@ export function attachConvertedCostEstimate(
     },
   };
 }
+
+/**
+ * 基于每笔请求结算时冻结的 exchangeRatesSnapshot 逐笔换算并聚合为目标显示币种估算值。
+ * - 同币种请求直接定点累加，绝不重复换算；
+ * - 异币种请求优先采用其冻结快照汇率（historical_snapshot），仅无快照时回退到 fallbackRates（current_reference）；
+ * - 两者同时出现标记为 mixed；缺失任何可用汇率的币种列入 unconvertedCurrencies，绝不伪造金额。
+ * - 若集合中不存在与目标币种不同的已定额请求，则返回 undefined。
+ */
+export function computeHistoricalConvertedEstimate(
+  breakdowns: ReadonlyArray<RequestCostBreakdown>,
+  targetCurrency: string,
+  fallbackRates?: readonly ExchangeRateRef[],
+): MultiCurrencyCostSummary['convertedEstimate'] | undefined {
+  const target = normalizeCurrencyCode(targetCurrency, 'USD');
+  let scaledTotal = 0;
+  let sawForeignCurrency = false;
+  let usedSnapshot = false;
+  let usedFallback = false;
+  const ratesUsed: ExchangeRateRef[] = [];
+  const rateKeys = new Set<string>();
+  const unconverted = new Set<string>();
+
+  const pushRate = (rate: ExchangeRateRef) => {
+    const key = `${normalizeCurrencyCode(rate.from)}->${normalizeCurrencyCode(rate.to)}:${rate.rate}:${rate.effectiveDate ?? ''}:${rate.source}`;
+    if (!rateKeys.has(key)) {
+      rateKeys.add(key);
+      ratesUsed.push(rate);
+    }
+  };
+
+  for (const b of breakdowns) {
+    if (b.total === null || !Number.isFinite(b.total)) continue;
+    const srcCurrency = normalizeCurrencyCode(b.currency, 'USD');
+    if (srcCurrency === target) {
+      scaledTotal += Math.round(b.total * 100_000_000);
+      continue;
+    }
+    sawForeignCurrency = true;
+    const snapRate = b.exchangeRatesSnapshot?.find(r =>
+      normalizeCurrencyCode(r.from) === srcCurrency &&
+      normalizeCurrencyCode(r.to) === target &&
+      Number.isFinite(r.rate) && r.rate > 0,
+    );
+    if (snapRate) {
+      scaledTotal += Math.round(b.total * snapRate.rate * 100_000_000);
+      usedSnapshot = true;
+      pushRate(snapRate);
+      continue;
+    }
+    const fbRate = fallbackRates?.find(r =>
+      normalizeCurrencyCode(r.from) === srcCurrency &&
+      normalizeCurrencyCode(r.to) === target &&
+      Number.isFinite(r.rate) && r.rate > 0,
+    );
+    if (fbRate) {
+      scaledTotal += Math.round(b.total * fbRate.rate * 100_000_000);
+      usedFallback = true;
+      pushRate(fbRate);
+    } else {
+      unconverted.add(srcCurrency);
+    }
+  }
+
+  if (!sawForeignCurrency) return undefined;
+  if (ratesUsed.length === 0 && unconverted.size === 0) return undefined;
+  const rateBasis: 'historical_snapshot' | 'current_reference' | 'mixed' | undefined =
+    usedSnapshot && usedFallback
+      ? 'mixed'
+      : usedSnapshot
+        ? 'historical_snapshot'
+        : usedFallback
+          ? 'current_reference'
+          : undefined;
+  return {
+    currency: target,
+    total: roundCostAmount(scaledTotal / 100_000_000),
+    estimated: true,
+    ratesUsed,
+    ...(unconverted.size > 0 ? { unconvertedCurrencies: [...unconverted] } : {}),
+    ...(rateBasis ? { rateBasis } : {}),
+  };
+}

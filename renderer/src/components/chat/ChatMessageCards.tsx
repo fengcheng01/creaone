@@ -420,7 +420,13 @@ export const SessionStatsReadout = memo(function SessionStatsReadout({
                 {resolvedDisplay.ratesUsed
                   .map(r => `${r.from}→${r.to} = ${r.rate} · ${formatExchangeRateSourceLabel(r.source)}${r.effectiveDate ? ` · ${r.effectiveDate}` : ""}${r.stale ? "（过期缓存）" : ""}`)
                   .join("；")}
-                {resolvedDisplay.rateBasis === "current_reference" ? " · 当前换算参考" : ""}）
+                {resolvedDisplay.rateBasis === "historical_snapshot"
+                  ? " · 历史冻结快照"
+                  : resolvedDisplay.rateBasis === "mixed"
+                    ? " · 含历史快照与当前参考"
+                    : resolvedDisplay.rateBasis === "current_reference"
+                      ? " · 当前换算参考"
+                      : ""}）
               </div>
             )}
             {resolvedDisplay && resolvedDisplay.unconvertedCurrencies.length > 0 && (

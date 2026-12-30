@@ -16,6 +16,7 @@ import { ApiError } from '../shared/errors.ts';
 import { redactSensitiveText } from '../shared/redaction.ts';
 import {
   addBreakdownToCostSummary,
+  computeHistoricalConvertedEstimate,
   computeNormalizedRequestCost,
   emptyMultiCurrencyCostSummary,
   mergeMultiCurrencyCostSummaries,
@@ -869,9 +870,15 @@ export class TaskBudgetLedger {
 
   /**
    * 基于单一账本汇总指定会话的累计费用与当前轮次费用（严格按币种分桶，绝不跨币种相加）。
+   * 若传入 conversion，则按每笔已结算请求冻结的 exchangeRatesSnapshot 逐笔换算并聚合为目标显示币种估算值；
+   * 无快照的旧历史数据才回退 fallbackRates 并标注 current_reference，混合则标注 mixed。
    * 若当前轮次尚无已结算请求则返回空汇总，绝不把上一轮当成本轮。
    */
-  sessionCostSummary(sessionId: string, activeTurnId?: string): {
+  sessionCostSummary(
+    sessionId: string,
+    activeTurnId?: string,
+    conversion?: { targetCurrency: string; fallbackRates?: readonly ExchangeRateRef[] },
+  ): {
     sessionCostSummary: MultiCurrencyCostSummary;
     turnCostSummary: MultiCurrencyCostSummary;
   } {
@@ -885,12 +892,17 @@ export class TaskBudgetLedger {
 
     let sessionSummary = emptyMultiCurrencyCostSummary();
     let turnSummary = emptyMultiCurrencyCostSummary();
+    const sessionBreakdowns: RequestCostBreakdown[] = [];
+    const turnBreakdowns: RequestCostBreakdown[] = [];
     for (const rec of recordsById.values()) {
       if (rec.costSummary) {
         sessionSummary = mergeMultiCurrencyCostSummaries(sessionSummary, rec.costSummary);
+        for (const s of Object.values(rec.settledRequests ?? {})) {
+          if (s.costBreakdown) sessionBreakdowns.push(s.costBreakdown);
+        }
       } else if (rec.knownCostRequests > 0 && rec.knownCostSumUsd > 0) {
-        // 旧记录未含多币种快照时，标记为估算下界 USD（兼容升级前的历史账本）
-        addBreakdownToCostSummary(sessionSummary, {
+        // 旧记录未含多币种快照时，标记为估算下界 USD（不含历史汇率快照，换算时仅作当前参考）
+        const legacyBreakdown: RequestCostBreakdown = {
           currency: 'USD',
           total: Math.round(rec.knownCostSumUsd * 1_000_000) / 1_000_000,
           inputCost: 0,
@@ -901,22 +913,46 @@ export class TaskBudgetLedger {
           billingMode: 'payg',
           source: 'official',
           verified: false,
-        }, 1);
+        };
+        addBreakdownToCostSummary(sessionSummary, legacyBreakdown, 1);
+        sessionBreakdowns.push(legacyBreakdown);
       }
       if (activeTurnId) {
         for (const s of Object.values(rec.settledRequests ?? {})) {
           if (s.turnId !== activeTurnId) continue;
           if (s.costBreakdown) {
             addBreakdownToCostSummary(turnSummary, s.costBreakdown, 1);
+            turnBreakdowns.push(s.costBreakdown);
           }
         }
+      }
+    }
+    if (conversion?.targetCurrency) {
+      const sessionConverted = computeHistoricalConvertedEstimate(
+        sessionBreakdowns,
+        conversion.targetCurrency,
+        conversion.fallbackRates,
+      );
+      if (sessionConverted) {
+        sessionSummary = { ...sessionSummary, convertedEstimate: sessionConverted };
+      }
+      const turnConverted = computeHistoricalConvertedEstimate(
+        turnBreakdowns,
+        conversion.targetCurrency,
+        conversion.fallbackRates,
+      );
+      if (turnConverted) {
+        turnSummary = { ...turnSummary, convertedEstimate: turnConverted };
       }
     }
     return { sessionCostSummary: sessionSummary, turnCostSummary: turnSummary };
   }
 
-  /** 构建对外只读的预算状态快照。 */
-  snapshot(logicalTaskId: string): TaskBudgetSnapshot | undefined {
+  /** 构建对外只读的预算状态快照（可选按每笔请求冻结汇率快照附带目标显示币种换算估算）。 */
+  snapshot(
+    logicalTaskId: string,
+    conversion?: { targetCurrency: string; fallbackRates?: readonly ExchangeRateRef[] },
+  ): TaskBudgetSnapshot | undefined {
     const record = this.loadRecord(logicalTaskId);
     if (!record) return undefined;
     const { knownCostUsd, costStatus } = this.costStatusOf(record);
@@ -965,7 +1001,23 @@ export class TaskBudgetLedger {
         outputTokens: record.outputTokens,
         knownCostUsd,
         costStatus,
-        ...(record.costSummary ? { costSummary: structuredClone(record.costSummary) } : {}),
+        ...(record.costSummary ? {
+          costSummary: (() => {
+            const cloned = structuredClone(record.costSummary);
+            if (conversion?.targetCurrency) {
+              const breakdowns = Object.values(record.settledRequests ?? {})
+                .map(s => s.costBreakdown)
+                .filter((b): b is RequestCostBreakdown => Boolean(b));
+              const converted = computeHistoricalConvertedEstimate(
+                breakdowns,
+                conversion.targetCurrency,
+                conversion.fallbackRates,
+              );
+              if (converted) cloned.convertedEstimate = converted;
+            }
+            return cloned;
+          })(),
+        } : {}),
         usageCompleteness: this.usageCompletenessOf(record),
         ...(guarded.estimatedFallbackInputTokens > 0 ? { estimatedTokensIncluded: guarded.estimatedFallbackInputTokens } : {}),
         ...(inFlight.staleInFlight > 0 ? { unreconciledInFlightRequests: inFlight.staleInFlight } : {}),

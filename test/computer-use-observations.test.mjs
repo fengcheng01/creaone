@@ -9,6 +9,7 @@ import { parseDiscoveredModelMetadata, resolveModelVisionSupport } from '../comm
 import {
   ElementIdAllocator, buildObservation, computeDelta, findElements, pathKey,
 } from '../src/integrations/computer-use/observations.ts';
+import { compactDesktopResult } from '../src/tools/desktop-tools.ts';
 
 const target = { appName: 'Notes', title: '文稿', appId: 'com.example.notes', pid: 1, nativeWindowId: 'w1', windowEpoch: 1 };
 const element = (path, role, extra = {}) => ({
@@ -342,4 +343,46 @@ test('模型视觉能力自动判断：遵循 运行时实测 > /models 声明 >
   assert.equal(resolveModelVisionSupport({ modelId: 'auto/gpt-4o', provider: { name: 'Magpie 本地路由' } }).support, 'unknown');
   assert.equal(resolveModelVisionSupport({ modelId: 'unknown-internal-model-v1' }).support, 'unknown');
   assert.equal(COMPUTER_USE_LIMITS.batchSteps, 8);
+});
+
+test('P1-5 独立复现：compactDesktopResult 对 delta.changed 必须完整保留 enabled、offscreen、actions 等状态变化', () => {
+  const change = {
+    elementId: 'e1',
+    enabled: true,
+    offscreen: false,
+    actions: [],
+    box: { x: 1.4, y: 2.6, width: 30.2, height: 10.8 },
+  };
+  const compactSmall = compactDesktopResult('desktop_observe', {
+    observationId: 'obs-2',
+    elements: [{ elementId: 'e1', role: 'button', enabled: true, offscreen: false, actions: [] }],
+    delta: {
+      added: [{ elementId: 'e2', role: 'button', enabled: true, offscreen: false, actions: [] }],
+      changed: [change],
+    },
+  });
+  assert.deepEqual(compactSmall.delta.changed, [
+    {
+      elementId: 'e1',
+      enabled: true,
+      offscreen: false,
+      actions: [],
+      box: { x: 1, y: 3, width: 30, height: 11 },
+    },
+  ], 'delta.changed 不得删除 enabled: true / offscreen: false / actions: []');
+  assert.equal(compactSmall.delta.added[0].enabled, undefined, 'delta.added 仍按默认值精简');
+  assert.equal(compactSmall.delta.added[0].offscreen, undefined);
+
+  // elements > 30 分支同样保留 delta 且不误裁剪 delta.changed
+  const manyElements = Array.from({ length: 35 }, (_, idx) => ({
+    elementId: `e${idx + 1}`, role: 'button', name: `按钮${idx + 1}`, actions: ['press'],
+  }));
+  const compactLarge = compactDesktopResult('desktop_observe', {
+    observationId: 'obs-3',
+    elements: manyElements,
+    delta: { changed: [change] },
+  });
+  assert.deepEqual(compactLarge.delta.changed[0].enabled, true);
+  assert.deepEqual(compactLarge.delta.changed[0].offscreen, false);
+  assert.deepEqual(compactLarge.delta.changed[0].actions, []);
 });

@@ -317,13 +317,17 @@ export function compactDesktopResult(toolName: ComputerUseToolName, result: unkn
   if (!result || typeof result !== 'object') return result;
   if (toolName !== 'desktop_observe' && toolName !== 'desktop_act' && toolName !== 'desktop_wait') return result;
   const record = result as Record<string, unknown>;
-  const slimElement = (el: Record<string, unknown>) => {
+  const roundBox = (el: Record<string, unknown>) => {
     const next: Record<string, unknown> = { ...el };
     const box = next.box as { x: number; y: number; width: number; height: number } | undefined;
     if (box) {
       next.box = { x: Math.round(box.x), y: Math.round(box.y), width: Math.round(box.width), height: Math.round(box.height) };
     }
-    // 移除默认值冗余字段以显著降低 Token 体积（保留 false / 非空动作 / 敏感控件空动作与敏感标记）。
+    return next;
+  };
+  const slimElement = (el: Record<string, unknown>) => {
+    const next = roundBox(el);
+    // 仅对完整快照与新增节点移除默认值冗余字段（保留 false / 非空动作 / 敏感控件空动作与敏感标记）。
     if (next.enabled === true) delete next.enabled;
     if (next.offscreen === false) delete next.offscreen;
     if (Array.isArray(next.actions) && next.actions.length === 0 && next.role !== 'secure_text_field' && next.redacted !== 'secure_value') {
@@ -331,6 +335,13 @@ export function compactDesktopResult(toolName: ComputerUseToolName, result: unkn
     }
     return next;
   };
+  // 增量变更 delta.changed 必须完整保留 enabled: true、offscreen: false、actions: [] 等恢复/清空信号，仅对坐标取整。
+  const slimDeltaChanged = (el: Record<string, unknown>) => roundBox(el);
+  const slimDelta = (delta: { added?: Array<Record<string, unknown>>; changed?: Array<Record<string, unknown>> }) => ({
+    ...delta,
+    ...(delta.added ? { added: delta.added.map(slimElement) } : {}),
+    ...(delta.changed ? { changed: delta.changed.map(slimDeltaChanged) } : {}),
+  });
   const slimObservation = (obs: unknown) => {
     if (!obs || typeof obs !== 'object') return obs;
     const o = obs as {
@@ -345,20 +356,16 @@ export function compactDesktopResult(toolName: ComputerUseToolName, result: unkn
         const hasValue = typeof el.value === 'string' && el.value.trim().length > 0;
         return actions.length > 0 || hasName || hasValue || el.redacted !== undefined;
       });
-      return { ...o, elements: filtered.map(slimElement) };
+      return {
+        ...o,
+        elements: filtered.map(slimElement),
+        ...(o.delta ? { delta: slimDelta(o.delta) } : {}),
+      };
     }
     return {
       ...o,
       ...(elements ? { elements: elements.map(slimElement) } : {}),
-      ...(o.delta
-        ? {
-            delta: {
-              ...o.delta,
-              ...(o.delta.added ? { added: o.delta.added.map(slimElement) } : {}),
-              ...(o.delta.changed ? { changed: o.delta.changed.map(slimElement) } : {}),
-            },
-          }
-        : {}),
+      ...(o.delta ? { delta: slimDelta(o.delta) } : {}),
     };
   };
   if (toolName === 'desktop_observe') return slimObservation(record);
