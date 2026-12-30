@@ -5,9 +5,8 @@ import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createKeychain } from '../electron/keychain.ts';
-import { matchesSkillIntent, resolveSkillPrompt, UI_DESIGN_PLUGIN_ID } from '../src/runtime/skill-prompt.ts';
+import { matchesSkillIntent, resolveSkillPrompt, skillHandles, UI_DESIGN_PLUGIN_ID } from '../src/runtime/skill-prompt.ts';
 import { createLoadSkillToolSpec, SkillOutputBudget } from '../src/runtime/skill-tools.ts';
-import { skillHandles } from '../src/runtime/skill-prompt.ts';
 import { turnPrompt } from '../src/runtime/harnesses/types.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { Store } from '../src/storage/db.ts';
@@ -805,10 +804,33 @@ test('外部会话仅在 MCP 真正挂载后引导加载，显式重选送达，
         models: [{ id: 'fake', label: 'Fake', contextWindow: 128000 }] };
     },
     async run(request, callbacks) {
-      if (request.input.content === '握手确认可用') request.enableMcp?.();
+      const fallback = request.input.content === '续接失败';
+      const servers = (request.input.content === '握手确认可用' || fallback) && request.enableMcp?.();
+      if (fallback) callbacks.resumeFallback();
       seen.push(turnPrompt(request));
-      callbacks.bind(id + '-resume');
+      callbacks.bind(id + (fallback ? '-new' : '-resume'));
       callbacks.delivered();
+      if (servers) {
+        const server = servers['creaone-orchestrator'];
+        let seq = 0;
+        const load = async args => {
+          const response = await fetch(server.url, {
+            method: 'POST', signal: AbortSignal.timeout(5000),
+            headers: { ...server.headers, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+            body: JSON.stringify({ jsonrpc: '2.0', id: ++seq, method: 'tools/call',
+              params: { name: 'load_skill', arguments: args } }),
+          });
+          assert.equal(response.status, 200);
+          const { result } = await response.json();
+          return result.structuredContent.result;
+        };
+        const matches = await load({ query: 'UI 设计' });
+        const handle = matches.candidates.find(item => item.name.includes('UI 设计与精修')).id;
+        const first = await load({ skill: handle });
+        if (fallback) assert.equal(first.alreadyLoaded, true);
+        else assert.match(first.content, /不得改变业务逻辑/u);
+        assert.equal((await load({ skill: handle })).alreadyLoaded, true);
+      }
       callbacks.emit('text_delta', { delta: '完成' });
     },
   });
@@ -822,13 +844,15 @@ test('外部会话仅在 MCP 真正挂载后引导加载，显式重选送达，
     const run = async (content, skillIds = []) => {
       const turn = await api(base + '/messages', 'POST', { harnessId: adapter.id, content, skillIds });
       await waitTurn(session.id, turn.turnId);
-      const event = (await api(base + '/events')).find(e => e.type === 'skills_loaded' && e.payload.turnId === turn.turnId);
-      return event?.payload.skills.find(s => s.id === ui.id)?.status;
+      const events = (await api(base + '/events')).filter(e => e.type === 'skills_loaded' && e.payload.turnId === turn.turnId);
+      const notices = events.flatMap(event => event.payload.skills.filter(item => item.id === ui.id));
+      assert.equal(notices.length, 1);
+      return notices[0].status;
     };
     assert.equal(await run('无 MCP', [ui.id]), 'delivered');
     assert.doesNotMatch(seen.at(-1), /load_skill/u);
     if (adapter.id !== 'opencode') continue;
-    await run('握手确认可用');
+    assert.equal(await run('握手确认可用'), 'invoked');
     assert.match(seen.at(-1), /load_skill/u);
     assert.equal(await run('重新选择', [ui.id]), 'delivered');
     assert.match(seen.at(-1), /不得改变业务逻辑/u);
@@ -836,6 +860,8 @@ test('外部会话仅在 MCP 真正挂载后引导加载，显式重选送达，
     await api('/extensions/skills/' + ui.id, 'PATCH', { always: true });
     assert.equal(await run('继续使用常驻技能'), 'reused');
     assert.doesNotMatch(seen.at(-1), /不得改变业务逻辑/u);
+    assert.equal(await run('续接失败'), 'delivered');
+    assert.match(seen.at(-1), /不得改变业务逻辑/u);
     await api('/extensions/skills/' + ui.id, 'PATCH', { always: false });
   }
 });
