@@ -191,21 +191,33 @@ function resolveCostDisplay(params: {
     }
     const { primary, qualifier } = splitCostText(raw);
     const rateBasis = summary?.convertedEstimate?.rateBasis;
+    const hasConvertedEstimate = Boolean(summary?.convertedEstimate && summary.convertedEstimate.ratesUsed.length > 0);
     const rateHint = rateBasis === "historical_snapshot"
       ? " · 按历史冻结汇率快照换算"
       : rateBasis === "mixed"
-        ? " · 含历史冻结汇率与现时参考汇率"
+        ? " · 含现时参考汇率换算（旧记录部分缺少历史汇率快照）"
         : rateBasis === "current_reference"
-          ? " · 按当前参考汇率换算预览"
+          ? " · 按当前参考汇率换算预览（非历史冻结汇率）"
           : "";
+    const needsReferenceTag = hasConvertedEstimate
+      && (rateBasis === "current_reference" || rateBasis === "mixed")
+      && !raw.includes("参考汇率");
+    const displayRaw = needsReferenceTag
+      ? (qualifier
+        ? `${primary}（${qualifier} · ${rateBasis === "mixed" ? "含参考汇率" : "参考汇率"}）`
+        : `${primary}（${rateBasis === "mixed" ? "含参考汇率" : "参考汇率"}）`)
+      : raw;
+    const displayQualifier = needsReferenceTag
+      ? (qualifier ? `${qualifier} · ${rateBasis === "mixed" ? "含参考汇率" : "参考汇率"}` : (rateBasis === "mixed" ? "含参考汇率" : "参考汇率"))
+      : qualifier;
     return {
       label,
-      rawText: raw,
+      rawText: displayRaw,
       primaryText: primary,
-      qualifier,
+      qualifier: displayQualifier,
       isUnknown: false,
       tone: "normal",
-      tooltip: `${raw}${rateHint}`,
+      tooltip: `${displayRaw}${rateHint}`,
     };
   }
   if (status === "unknown" || knownCostUsd === null || knownCostUsd === undefined) {
@@ -715,7 +727,7 @@ export function buildUsagePanelViewModel(
       cost,
       durationCompact,
       durationVerbose,
-      durationLabel: stopping ? "已冻结耗时" : "执行耗时",
+      durationLabel: stopping ? "本轮已冻结耗时" : "本轮执行耗时",
       agentExecutions,
       usageIncomplete: budget ? budget.used.usageCompleteness !== "complete" : row.partialCalls > 0,
     },

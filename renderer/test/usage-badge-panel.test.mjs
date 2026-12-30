@@ -420,6 +420,18 @@ test("usagePanel 纯函数：紧凑格式化与口径边界（未上报 vs 真�
   });
   assert.equal(cnyVm.summary.cost.primaryText, "≈¥7.00");
   assert.match(cnyVm.summary.cost.tooltip, /历史冻结汇率/u);
+
+  // 验证参考汇率（current_reference / mixed）明确提示非纯历史冻结
+  const refRow = structuredClone(usdRow);
+  refRow.budget.used.costSummary.convertedEstimate.rateBasis = "current_reference";
+  refRow.budget.used.costSummary.convertedEstimate.total = 8;
+  const refVm = buildUsagePanelViewModel(refRow, {
+    elapsedMs: 10_000,
+    costDisplay: { displayCurrency: "CNY", rates: [{ from: "USD", to: "CNY", rate: 8, updatedAt: "2026-12-31T00:00:00Z", source: "live" }] },
+  });
+  assert.match(refVm.summary.cost.rawText, /参考汇率/u);
+  assert.match(refVm.summary.cost.tooltip, /非历史冻结汇率/u);
+  assert.equal(refVm.summary.durationLabel, "本轮执行耗时");
   setGlobalCostDisplayContext({ displayCurrency: "USD", rates: [] });
 });
 
@@ -494,6 +506,7 @@ test("真实 UsageBadge 组件：累计与本轮分离、默认收起、暂停�
   assert.match(cumText, /97\.5%/u, "累计区显示缓存命中率 97.5%");
   assert.match(cumText, /部分/u, "部分可观测缓存带明确标注");
   assert.match(cumText, /未知/u, "未知费用显示未知");
+  assert.match(cumText, /本轮耗时/u, "累计区耗时明确标为本轮耗时");
   assert.doesNotMatch(cumText, /\$0/u, "绝不显示虚假 $0");
   assert.doesNotMatch(cumText, /623,432/u, "累计区不得混入本轮总 Token");
 

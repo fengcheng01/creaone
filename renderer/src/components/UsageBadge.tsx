@@ -291,8 +291,8 @@ export function UsageBadge({ turnId, stopping: stopRequested = false }: { turnId
                     输出 <b>{vm.summary.outputTokens.toLocaleString()}</b>
                   </span>
                   <span className="usage-dot" aria-hidden="true" />
-                  <span title={`${vm.summary.durationLabel}：${vm.summary.durationVerbose}`}>
-                    {stopping ? "冻结" : "耗时"} <b>{vm.summary.durationCompact}</b>
+                  <span title={`${vm.summary.durationLabel}：${vm.summary.durationVerbose}（并行任务共享时钟只计一次）`}>
+                    {stopping ? "本轮已冻结" : "本轮耗时"} <b>{vm.summary.durationCompact}</b>
                   </span>
                   {vm.summary.agentExecutions !== null && (
                     <>

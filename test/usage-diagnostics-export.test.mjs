@@ -266,3 +266,262 @@ test('阶段缓存计数器持久化、补报不漂移、冻结汇率透传与�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('P1-1a：513 笔同阶段超窗淘汰后阶段人民币费用保留历史冻结汇率并在补报时差额校正', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'creaone-p1-1a-'));
+  const store = new Store(dir);
+  const rate7 = { from: 'USD', to: 'CNY', rate: 7.0, updatedAt: '2026-12-30T00:00:00Z', source: 'manual' };
+  const rate8 = { from: 'USD', to: 'CNY', rate: 8.0, updatedAt: '2026-12-31T00:00:00Z', source: 'live' };
+  let activeRates = [rate7];
+  const makeLedger = () => new TaskBudgetLedger({
+    persistence: store,
+    unifiedPricingResolver: () => ({
+      currency: 'USD',
+      billingMode: 'payg',
+      inputPerMillion: 1000, // 1000 tok = $1.00
+      outputPerMillion: 0,
+      cacheReadPerMillion: 0,
+      source: 'provider_quote',
+      verified: true,
+    }),
+    exchangeRateProvider: () => activeRates,
+  });
+
+  try {
+    const logicalTaskId = 'chat:p1-1a-513';
+    const ledger1 = makeLedger();
+    ledger1.ensureTask(
+      { logicalTaskId, kind: 'chat', sessionId: 's-p1-1a', turnId: 't1', phase: 'main', modelId: 'model-x' },
+      { maxGenerationRequests: 1000, maxTotalInputTokens: 10_000_000, maxUncachedInputTokens: 10_000_000 },
+    );
+    // 同一阶段连续结算 513 笔各 $1（冻结汇率 7.0），第 1 笔用可校正来源 cli，确保超窗淘汰后仍支持补报校正
+    for (let i = 1; i <= 513; i++) {
+      const r = ledger1.reserveRequest(
+        { logicalTaskId, sessionId: 's-p1-1a', turnId: 't1', phase: 'main', modelId: 'model-x' },
+        { requestId: `r-${i}` },
+      );
+      r.settle({
+        source: i === 1 ? 'cli' : 'relay',
+        inputTokens: 1000,
+        uncachedInputTokens: 1000,
+        cacheReadInputTokens: 0,
+        outputTokens: 0,
+        cacheReported: true,
+        outcome: 'complete',
+      });
+    }
+
+    // 切换现时汇率到 8.0 并模拟进程重启重建账本
+    activeRates = [rate8];
+    const ledger2 = makeLedger();
+    const conv = { targetCurrency: 'CNY', fallbackRates: activeRates };
+    const snap = ledger2.snapshot(logicalTaskId, conv);
+    const [phase] = ledger2.breakdowns(logicalTaskId, conv);
+    assert.equal(snap.used.costSummary.convertedEstimate.rateBasis, 'historical_snapshot');
+    assert.equal(snap.used.costSummary.convertedEstimate.total, 3591, '顶部 513 * $1 * 7 = ¥3,591');
+    assert.equal(phase.costSummary.convertedEstimate.rateBasis, 'historical_snapshot');
+    assert.equal(phase.costSummary.convertedEstimate.total, 3591, '阶段不得丢失历史汇率退化为 ¥4,104');
+
+    // 对已淘汰的第 1 笔发起更权威来源 relay 补报（$1 -> $2），验证阶段与顶部同步差额校正为 ¥3,598
+    ledger2.recordObservedUsage(
+      { logicalTaskId, sessionId: 's-p1-1a', turnId: 't1', phase: 'main', modelId: 'model-x' },
+      {
+        requestId: 'r-1',
+        source: 'relay',
+        inputTokens: 2000,
+        uncachedInputTokens: 2000,
+        cacheReadInputTokens: 0,
+        outputTokens: 0,
+        cacheReported: true,
+      },
+    );
+    const snapAfter = ledger2.snapshot(logicalTaskId, conv);
+    const [phaseAfter] = ledger2.breakdowns(logicalTaskId, conv);
+    assert.equal(snapAfter.used.costSummary.convertedEstimate.rateBasis, 'historical_snapshot');
+    assert.equal(snapAfter.used.costSummary.convertedEstimate.total, 3598);
+    assert.equal(phaseAfter.costSummary.convertedEstimate.rateBasis, 'historical_snapshot');
+    assert.equal(phaseAfter.costSummary.convertedEstimate.total, 3598);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-1b：旧账本多阶段均超窗且缺阶段级汇率归档时明确标为参考换算，绝不伪称 historical_snapshot', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'creaone-p1-1b-'));
+  const store = new Store(dir);
+  const rate7 = { from: 'USD', to: 'CNY', rate: 7.0, updatedAt: '2026-12-30T00:00:00Z', source: 'manual' };
+  const rate8 = { from: 'USD', to: 'CNY', rate: 8.0, updatedAt: '2026-12-31T00:00:00Z', source: 'live' };
+  let activeRates = [rate7];
+  const makeLedger = () => new TaskBudgetLedger({
+    persistence: store,
+    unifiedPricingResolver: () => ({
+      currency: 'USD',
+      billingMode: 'payg',
+      inputPerMillion: 1000,
+      outputPerMillion: 0,
+      cacheReadPerMillion: 0,
+      source: 'provider_quote',
+      verified: true,
+    }),
+    exchangeRateProvider: () => activeRates,
+  });
+
+  try {
+    const logicalTaskId = 'chat:p1-1b-legacy';
+    const ledger1 = makeLedger();
+    ledger1.ensureTask(
+      { logicalTaskId, kind: 'chat', sessionId: 's-p1-1b', turnId: 't1', phase: 'main', modelId: 'model-x' },
+      { maxGenerationRequests: 1000, maxTotalInputTokens: 10_000_000, maxUncachedInputTokens: 10_000_000 },
+    );
+    for (let i = 1; i <= 514; i++) {
+      const phase = i <= 2 ? 'main' : 'followup';
+      const r = ledger1.reserveRequest(
+        { logicalTaskId, sessionId: 's-p1-1b', turnId: 't1', phase, modelId: 'model-x' },
+        { requestId: `lb-${i}` },
+      );
+      r.settle({
+        source: 'relay',
+        inputTokens: 1000,
+        uncachedInputTokens: 1000,
+        cacheReadInputTokens: 0,
+        outputTokens: 0,
+        cacheReported: true,
+        outcome: 'complete',
+      });
+    }
+
+    // 模拟旧账本：删除阶段级冻结汇率归档账本，仅保留 archivedBreakdownCostSummaries
+    const raw = store.loadTaskBudgetLedger(logicalTaskId);
+    delete raw.archivedBreakdownConversionLedgers;
+    raw.archivedBreakdownCostSummaries['followup||1||model-x'] = structuredClone(raw.archivedBreakdownCostSummaries['main||1||model-x']);
+    store.saveTaskBudgetLedger(raw);
+
+    activeRates = [rate8];
+    const ledger2 = makeLedger();
+    const conv = { targetCurrency: 'CNY', fallbackRates: activeRates };
+    const mainPhase = ledger2.breakdowns(logicalTaskId, conv).find(item => item.phase === 'main');
+    assert.ok(mainPhase?.costSummary?.convertedEstimate);
+    assert.notEqual(
+      mainPhase.costSummary.convertedEstimate.rateBasis,
+      'historical_snapshot',
+      '旧账本多阶段缺失阶段级冻结汇率归档时严禁伪称 historical_snapshot',
+    );
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1-2：旧账本升级并续发时阶段缓存分母纳入历史归档，绝不跳到 100%', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'creaone-p1-2-'));
+  const store = new Store(dir);
+  const makeLedger = () => new TaskBudgetLedger({ persistence: store });
+
+  try {
+    // 场景 A：单阶段超 512 笔淘汰，累计真实缓存率 80%（含已淘汰请求），升级后删除 breakdownCacheCounters 再续发
+    const taskA = 'chat:p1-2-a';
+    const l1 = makeLedger();
+    l1.ensureTask(
+      { logicalTaskId: taskA, kind: 'chat', sessionId: 's-p1-2a', turnId: 't1', phase: 'main', modelId: 'model-c' },
+      { maxGenerationRequests: 1000, maxTotalInputTokens: 100_000_000, maxUncachedInputTokens: 100_000_000 },
+    );
+    for (let i = 1; i <= 513; i++) {
+      const r = l1.reserveRequest(
+        { logicalTaskId: taskA, sessionId: 's-p1-2a', turnId: 't1', phase: 'main', modelId: 'model-c' },
+        { requestId: `a-${i}` },
+      );
+      r.settle({
+        source: 'relay',
+        inputTokens: 1000,
+        cacheReadInputTokens: 800,
+        uncachedInputTokens: 200,
+        outputTokens: 10,
+        cacheReported: true,
+        outcome: 'complete',
+      });
+    }
+    const rawA = store.loadTaskBudgetLedger(taskA);
+    delete rawA.breakdownCacheCounters;
+    for (const item of Object.values(rawA.breakdowns)) {
+      delete item.cacheCoverage;
+      delete item.reportedInputTokens;
+    }
+    store.saveTaskBudgetLedger(rawA);
+
+    const l2 = makeLedger();
+    const rA = l2.reserveRequest(
+      { logicalTaskId: taskA, sessionId: 's-p1-2a', turnId: 't1', phase: 'main', modelId: 'model-c' },
+      { requestId: 'a-514' },
+    );
+    rA.settle({
+      source: 'relay',
+      inputTokens: 1000,
+      cacheReadInputTokens: 800,
+      uncachedInputTokens: 200,
+      outputTokens: 10,
+      cacheReported: true,
+      outcome: 'complete',
+    });
+    const phaseA = l2.breakdowns(taskA).find(item => item.phase === 'main');
+    assert.equal(phaseA.cacheHitRate, 80, '升级并续发后阶段缓存率应保持 80%');
+    assert.equal(phaseA.reportedInputTokens, 514_000);
+    assert.equal(phaseA.cacheCoverage, 'complete');
+
+    // 场景 B：多阶段同时存在已淘汰历史且混合上报/未上报，升级后删除 breakdownCacheCounters 再续发 -> 诚实保持 partial，绝不伪造 complete 或跳到 100%
+    const taskB = 'chat:p1-2-b';
+    const l3 = makeLedger();
+    l3.ensureTask(
+      { logicalTaskId: taskB, kind: 'chat', sessionId: 's-p1-2b', turnId: 't1', phase: 'main', modelId: 'model-c' },
+      { maxGenerationRequests: 1000, maxTotalInputTokens: 100_000_000, maxUncachedInputTokens: 100_000_000 },
+    );
+    for (let i = 1; i <= 520; i++) {
+      const phase = i <= 4 ? (i <= 2 ? 'main' : 'followup') : 'main';
+      const cacheReported = i !== 3; // 第 3 笔（followup 已淘汰）未上报缓存
+      const r = l3.reserveRequest(
+        { logicalTaskId: taskB, sessionId: 's-p1-2b', turnId: 't1', phase, modelId: 'model-c' },
+        { requestId: `b-${i}` },
+      );
+      r.settle({
+        source: 'relay',
+        inputTokens: 1000,
+        cacheReadInputTokens: cacheReported ? 800 : undefined,
+        uncachedInputTokens: cacheReported ? 200 : 1000,
+        outputTokens: 10,
+        cacheReported,
+        outcome: 'complete',
+      });
+    }
+    const rawB = store.loadTaskBudgetLedger(taskB);
+    delete rawB.breakdownCacheCounters;
+    for (const item of Object.values(rawB.breakdowns)) {
+      delete item.cacheCoverage;
+      delete item.reportedInputTokens;
+    }
+    store.saveTaskBudgetLedger(rawB);
+
+    const l4 = makeLedger();
+    const rB = l4.reserveRequest(
+      { logicalTaskId: taskB, sessionId: 's-p1-2b', turnId: 't1', phase: 'main', modelId: 'model-c' },
+      { requestId: 'b-521' },
+    );
+    rB.settle({
+      source: 'relay',
+      inputTokens: 1000,
+      cacheReadInputTokens: 800,
+      uncachedInputTokens: 200,
+      outputTokens: 10,
+      cacheReported: true,
+      outcome: 'complete',
+    });
+    const phaseBMain = l4.breakdowns(taskB).find(item => item.phase === 'main');
+    const phaseBFollowup = l4.breakdowns(taskB).find(item => item.phase === 'followup');
+    assert.ok(phaseBMain.cacheHitRate !== null && phaseBMain.cacheHitRate < 100, '多阶段淘汰升级后不得跳到 100%');
+    assert.equal(phaseBMain.cacheCoverage, 'partial', '无法唯一还原历史时必须保持 partial，绝不伪造 complete');
+    assert.equal(phaseBFollowup.cacheCoverage, 'unknown', 'followup 历史均已淘汰且无活跃样本时必须诚实显示 unknown');
+    assert.equal(phaseBFollowup.cacheHitRate, null);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

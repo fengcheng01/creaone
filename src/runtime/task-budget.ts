@@ -332,6 +332,8 @@ export interface PersistedTaskBudgetRecord {
   archivedTurnCostSummaries?: Record<string, MultiCurrencyCostSummary>;
   /** 已淘汰历史请求的冻结汇率换算归档账本（记录级）。 */
   archivedConversionLedger?: ArchivedConversionLedger;
+  /** 已淘汰历史请求的冻结汇率换算归档账本（按 breakdownKey 分桶）。 */
+  archivedBreakdownConversionLedgers?: Record<string, ArchivedConversionLedger>;
   /** 已淘汰历史请求的冻结汇率换算归档账本（按 turnId 分桶）。 */
   archivedTurnConversionLedgers?: Record<string, ArchivedConversionLedger>;
   /** 已淘汰但仍需幂等去重的历史请求 ID 与来源（轻量映射，防止淘汰后重放重复结算）。 */
@@ -361,6 +363,10 @@ export interface PersistedTaskBudgetRecord {
     reportedInputTokens: number;
     reportedCacheRequests: number;
     unreportedCacheRequests: number;
+    /** 旧账本升级时若多阶段同时存在已淘汰历史请求且无法从全账本守恒唯一还原，则标记为不完整，永不伪造 complete。 */
+    legacyIncomplete?: boolean;
+    /** 仅在 legacyIncomplete=true 时使用：与 reportedInputTokens 同口径的可确证缓存读 Token。 */
+    trackedCacheReadTokens?: number;
   }>;
   breakdowns: Record<string, TaskBudgetBreakdownItem>;
   increaseHistory: TaskBudgetSnapshot['increaseHistory'];
@@ -561,6 +567,7 @@ export class TaskBudgetLedger {
     normalized.estimatedFallbackInputTokens ??= 0;
     normalized.estimatedFallbackUncachedTokens ??= 0;
     normalized.estimatedFallbackCostUsd ??= 0;
+    this.initializeLegacyBreakdownCacheCounters(normalized);
     return normalized;
   }
 
@@ -922,6 +929,11 @@ export class TaskBudgetLedger {
         addBreakdownToCostSummary(bArchived, evicted.costBreakdown, 1);
         record.archivedBreakdownCostSummaries[evicted.breakdownKey] = bArchived;
 
+        record.archivedBreakdownConversionLedgers ??= {};
+        const bLedger = record.archivedBreakdownConversionLedgers[evicted.breakdownKey] ?? {};
+        addBreakdownToArchivedConversionLedger(bLedger, evicted.costBreakdown);
+        record.archivedBreakdownConversionLedgers[evicted.breakdownKey] = bLedger;
+
         record.archivedConversionLedger ??= {};
         addBreakdownToArchivedConversionLedger(record.archivedConversionLedger, evicted.costBreakdown);
 
@@ -1185,17 +1197,52 @@ export class TaskBudgetLedger {
     const record = this.loadRecord(logicalTaskId);
     if (!record) return [];
     const settledList = conversion?.targetCurrency ? Object.values(record.settledRequests ?? {}) : [];
+    const archivedBreakdownKeys = Object.keys(record.archivedBreakdownCostSummaries ?? {});
     return Object.values(record.breakdowns).map(item => {
       const cloned: TaskBudgetBreakdownItem = { ...item };
       if (conversion?.targetCurrency && item.costSummary) {
         const costSummary = structuredClone(item.costSummary);
-        // 若该阶段存在已淘汰的归档汇总但缺少阶段级冻结汇率账本，保留原币种交由前端按统一规则处理，绝不伪造历史汇率。
-        if (!record.archivedBreakdownCostSummaries?.[item.key]) {
-          const itemBreakdowns = settledList
-            .filter(s => s.breakdownKey === item.key && s.costBreakdown)
-            .map(s => s.costBreakdown!);
+        const itemBreakdowns = settledList
+          .filter(s => s.breakdownKey === item.key && s.costBreakdown)
+          .map(s => s.costBreakdown!);
+        const archivedSummary = record.archivedBreakdownCostSummaries?.[item.key];
+        const archivedLedger = record.archivedBreakdownConversionLedgers?.[item.key];
+        if (!archivedSummary || archivedLedger) {
+          // 无已淘汰归档，或已持久化阶段级冻结汇率归档账本：严格按冻结汇率快照聚合。
           const converted = computeHistoricalConvertedEstimate(
             itemBreakdowns,
+            conversion.targetCurrency,
+            conversion.fallbackRates,
+            archivedLedger ? [archivedLedger] : undefined,
+          );
+          if (converted) costSummary.convertedEstimate = converted;
+        } else if (archivedBreakdownKeys.length === 1 && record.archivedConversionLedger) {
+          // 旧账本单归档阶段特例：记录级归档账本 100% 等价于该唯一归档阶段，可精确还原历史冻结汇率。
+          const converted = computeHistoricalConvertedEstimate(
+            itemBreakdowns,
+            conversion.targetCurrency,
+            conversion.fallbackRates,
+            [record.archivedConversionLedger],
+          );
+          if (converted) costSummary.convertedEstimate = converted;
+        } else {
+          // 旧账本多归档阶段缺少阶段级历史汇率依据：仅作现时参考换算（mixed / current_reference），绝不伪称 historical_snapshot。
+          const legacyArchivedBreakdowns: RequestCostBreakdown[] = Object.values(archivedSummary.byCurrency)
+            .filter(bucket => bucket.total > 0)
+            .map(bucket => ({
+              currency: bucket.currency,
+              total: bucket.total,
+              inputCost: bucket.inputCost,
+              outputCost: bucket.outputCost,
+              cacheReadCost: bucket.cacheReadCost,
+              cacheWriteCost: bucket.cacheWriteCost,
+              status: bucket.incomplete ? 'partial' : (bucket.hasEstimated ? 'estimated' : 'exact'),
+              billingMode: 'payg',
+              source: bucket.sources[0] ?? 'official',
+              verified: false,
+            }));
+          const converted = computeHistoricalConvertedEstimate(
+            [...legacyArchivedBreakdowns, ...itemBreakdowns],
             conversion.targetCurrency,
             conversion.fallbackRates,
           );
@@ -1208,40 +1255,183 @@ export class TaskBudgetLedger {
   }
 
   /**
-   * 获取或兼容初始化某阶段的持久化缓存计数器：
-   * - 优先读取 record.breakdownCacheCounters[key]；
-   * - 旧账本缺失时优先从活跃 settledRequests 及已应用终态残差聚合；
-   * - 若历史明细均已超窗淘汰但原 item 已有 cacheHitRate，则以 item 的 reportedInputTokens / inputTokens 回退保护。
+   * 在旧账本加载稳态时一次性兼容初始化缺失的阶段缓存计数器：
+   * 1. 活跃窗口完整覆盖（无淘汰遗漏）-> 精确统计；
+   * 2. 全账本 100% 上报或 100% 未上报 -> 数学确证；
+   * 3. 恰有唯一 1 个缺失阶段且全账本守恒方程自洽 -> 从顶层汇总精确还原（含已淘汰历史）；
+   * 4. 多阶段同时存在淘汰遗漏且混合上报/未上报 -> 标记 legacyIncomplete，仅使用同口径可确证分子分母并保留 partial/unknown，绝不伪造完整计数或跳到 100%。
+   */
+  private initializeLegacyBreakdownCacheCounters(record: PersistedTaskBudgetRecord): void {
+    const breakdownEntries = Object.entries(record.breakdowns ?? {});
+    if (!breakdownEntries.length) return;
+    record.breakdownCacheCounters ??= {};
+    const missingKeys = breakdownEntries
+      .map(([key]) => key)
+      .filter(key => !record.breakdownCacheCounters![key]);
+    if (!missingKeys.length) return;
+
+    type ActiveStats = {
+      count: number;
+      input: number;
+      cacheRead: number;
+      reportedIn: number;
+      reportedRead: number;
+      reportedReqs: number;
+      unreportedReqs: number;
+      reconIn: number;
+      reconRead: number;
+      reconReportedIn: number;
+      reconReportedRead: number;
+    };
+    const statsByKey = new Map<string, ActiveStats>();
+    const getStats = (key: string): ActiveStats => {
+      let s = statsByKey.get(key);
+      if (!s) {
+        s = {
+          count: 0, input: 0, cacheRead: 0,
+          reportedIn: 0, reportedRead: 0, reportedReqs: 0, unreportedReqs: 0,
+          reconIn: 0, reconRead: 0, reconReportedIn: 0, reconReportedRead: 0,
+        };
+        statsByKey.set(key, s);
+      }
+      return s;
+    };
+
+    for (const s of Object.values(record.settledRequests ?? {})) {
+      const st = getStats(s.breakdownKey);
+      st.count += 1;
+      st.input += s.inputTokens;
+      st.cacheRead += s.cacheReadTokens;
+      if (s.inputTokens <= 0) continue;
+      if (s.cacheReported) {
+        st.reportedReqs += 1;
+        st.reportedIn += s.inputTokens;
+        st.reportedRead += s.cacheReadTokens;
+      } else {
+        st.unreportedReqs += 1;
+      }
+    }
+    for (const recon of Object.values(record.reconciledTurns ?? {})) {
+      if (!recon.deltaBreakdownKey) continue;
+      const st = getStats(recon.deltaBreakdownKey);
+      const dIn = recon.appliedDeltaIn ?? 0;
+      const dRead = recon.appliedDeltaRead ?? 0;
+      st.reconIn += dIn;
+      st.reconRead += dRead;
+      if (recon.cacheReported && dIn > 0) {
+        st.reconReportedIn += dIn;
+        st.reconReportedRead += dRead;
+      }
+    }
+
+    const ledgerAllReported = record.requests > 0
+      && record.unreportedCacheRequests === 0
+      && record.reportedInputTokens === record.totalInputTokens
+      && record.reportedCacheRequests === record.requests;
+    const ledgerAllUnreported = record.reportedCacheRequests === 0
+      && record.reportedInputTokens === 0;
+
+    const unresolved: string[] = [];
+    for (const key of missingKeys) {
+      const item = record.breakdowns[key];
+      const st = getStats(key);
+      const fullyCovered = st.count === item.generationRequests
+        && st.input + st.reconIn === item.inputTokens
+        && st.cacheRead + st.reconRead === item.cacheReadTokens;
+      if (fullyCovered) {
+        record.breakdownCacheCounters[key] = {
+          reportedInputTokens: st.reportedIn + st.reconReportedIn,
+          reportedCacheRequests: st.reportedReqs,
+          unreportedCacheRequests: st.unreportedReqs,
+        };
+      } else if (ledgerAllReported) {
+        record.breakdownCacheCounters[key] = {
+          reportedInputTokens: item.inputTokens,
+          reportedCacheRequests: item.generationRequests,
+          unreportedCacheRequests: 0,
+        };
+      } else if (ledgerAllUnreported) {
+        record.breakdownCacheCounters[key] = {
+          reportedInputTokens: 0,
+          reportedCacheRequests: 0,
+          unreportedCacheRequests: item.generationRequests,
+        };
+      } else {
+        unresolved.push(key);
+      }
+    }
+
+    // 尝试用全账本守恒方程唯一还原仅存的 1 个缺失阶段。
+    if (unresolved.length === 1) {
+      const targetKey = unresolved[0];
+      const item = record.breakdowns[targetKey];
+      const st = getStats(targetKey);
+      const sumAllInput = breakdownEntries.reduce((sum, [, b]) => sum + b.inputTokens, 0);
+      const sumAllReqs = breakdownEntries.reduce((sum, [, b]) => sum + b.generationRequests, 0);
+      let sumOtherReportedIn = 0;
+      let sumOtherReportedReqs = 0;
+      let sumOtherUnreportedReqs = 0;
+      let othersExact = true;
+      for (const [key] of breakdownEntries) {
+        if (key === targetKey) continue;
+        const c = record.breakdownCacheCounters[key];
+        if (!c || c.legacyIncomplete) {
+          othersExact = false;
+          break;
+        }
+        sumOtherReportedIn += c.reportedInputTokens;
+        sumOtherReportedReqs += c.reportedCacheRequests;
+        sumOtherUnreportedReqs += c.unreportedCacheRequests;
+      }
+      if (othersExact && sumAllInput === record.totalInputTokens && sumAllReqs === record.requests) {
+        const remReportedIn = record.reportedInputTokens - sumOtherReportedIn;
+        const remReportedReqs = record.reportedCacheRequests - sumOtherReportedReqs;
+        const remUnreportedReqs = record.unreportedCacheRequests - sumOtherUnreportedReqs;
+        if (
+          remReportedIn >= st.reportedIn + st.reconReportedIn
+          && remReportedIn <= item.inputTokens
+          && remReportedReqs >= st.reportedReqs
+          && remUnreportedReqs >= st.unreportedReqs
+          && remReportedReqs + remUnreportedReqs <= item.generationRequests
+          && item.cacheReadTokens <= remReportedIn
+        ) {
+          record.breakdownCacheCounters[targetKey] = {
+            reportedInputTokens: remReportedIn,
+            reportedCacheRequests: remReportedReqs,
+            unreportedCacheRequests: remUnreportedReqs,
+          };
+          unresolved.length = 0;
+        }
+      }
+    }
+
+    // 多阶段同时淘汰且混合上报/未上报：诚实标记不完整，分子分母仅取窗口内同口径可确证值。
+    for (const key of unresolved) {
+      const st = getStats(key);
+      record.breakdownCacheCounters[key] = {
+        reportedInputTokens: st.reportedIn + st.reconReportedIn,
+        reportedCacheRequests: st.reportedReqs,
+        unreportedCacheRequests: st.unreportedReqs,
+        legacyIncomplete: true,
+        trackedCacheReadTokens: st.reportedRead + st.reconReportedRead,
+      };
+    }
+
+    for (const key of missingKeys) {
+      this.refreshBreakdownCacheMetrics(record, key);
+    }
+  }
+
+  /**
+   * 获取或新建空阶段的持久化缓存计数器（已有旧阶段已在 normalizeLoadedRecord 一次性兼容初始化）。
    */
   private ensureBreakdownCacheCounter(record: PersistedTaskBudgetRecord, breakdownKey: string) {
     record.breakdownCacheCounters ??= {};
     let counter = record.breakdownCacheCounters[breakdownKey];
-    if (counter) return counter;
-    counter = { reportedInputTokens: 0, reportedCacheRequests: 0, unreportedCacheRequests: 0 };
-    let matchedSettled = 0;
-    for (const s of Object.values(record.settledRequests ?? {})) {
-      if (s.breakdownKey !== breakdownKey) continue;
-      matchedSettled += 1;
-      if (s.inputTokens <= 0) continue;
-      if (s.cacheReported) {
-        counter.reportedCacheRequests += 1;
-        counter.reportedInputTokens += s.inputTokens;
-      } else {
-        counter.unreportedCacheRequests += 1;
-      }
+    if (!counter) {
+      counter = { reportedInputTokens: 0, reportedCacheRequests: 0, unreportedCacheRequests: 0 };
+      record.breakdownCacheCounters[breakdownKey] = counter;
     }
-    for (const recon of Object.values(record.reconciledTurns ?? {})) {
-      if (recon.deltaBreakdownKey === breakdownKey && recon.cacheReported && (recon.appliedDeltaIn ?? 0) > 0) {
-        counter.reportedInputTokens += recon.appliedDeltaIn ?? 0;
-      }
-    }
-    const item = record.breakdowns[breakdownKey];
-    if (matchedSettled === 0 && item && item.cacheHitRate !== null && item.inputTokens > 0) {
-      counter.reportedInputTokens = item.reportedInputTokens ?? item.inputTokens;
-      counter.reportedCacheRequests = Math.max(1, item.generationRequests);
-      counter.unreportedCacheRequests = 0;
-    }
-    record.breakdownCacheCounters[breakdownKey] = counter;
     return counter;
   }
 
@@ -1251,6 +1441,16 @@ export class TaskBudgetLedger {
     if (!item) return;
     const counter = this.ensureBreakdownCacheCounter(record, breakdownKey);
     item.reportedInputTokens = counter.reportedInputTokens;
+    if (counter.legacyIncomplete) {
+      // 旧账本多阶段已淘汰缺失历史依据：永不伪造 complete，分子分母严格同口径避免跳到 100%。
+      item.cacheCoverage = counter.reportedCacheRequests <= 0 ? 'unknown' : 'partial';
+      item.cacheHitRate = computeWeightedHitRate(
+        counter.trackedCacheReadTokens ?? 0,
+        counter.reportedInputTokens,
+        counter.reportedCacheRequests,
+      );
+      return;
+    }
     item.cacheCoverage = counter.reportedCacheRequests <= 0
       ? 'unknown'
       : counter.unreportedCacheRequests <= 0
@@ -1692,6 +1892,9 @@ export class TaskBudgetLedger {
         if (syn.cacheReported) {
           bCounter.reportedCacheRequests = Math.max(0, bCounter.reportedCacheRequests - 1);
           bCounter.reportedInputTokens = Math.max(0, bCounter.reportedInputTokens - syn.inputTokens);
+          if (bCounter.legacyIncomplete) {
+            bCounter.trackedCacheReadTokens = Math.max(0, (bCounter.trackedCacheReadTokens ?? 0) - syn.cacheReadTokens);
+          }
         } else {
           bCounter.unreportedCacheRequests = Math.max(0, bCounter.unreportedCacheRequests - 1);
         }
@@ -1740,6 +1943,9 @@ export class TaskBudgetLedger {
         : undefined;
       if (bCounter) {
         bCounter.reportedInputTokens = Math.max(0, bCounter.reportedInputTokens - dIn);
+        if (bCounter.legacyIncomplete && dRead > 0) {
+          bCounter.trackedCacheReadTokens = Math.max(0, (bCounter.trackedCacheReadTokens ?? 0) - dRead);
+        }
       }
       const item = record.breakdowns[recon.deltaBreakdownKey];
       item.inputTokens = Math.max(0, item.inputTokens - dIn);
@@ -1800,6 +2006,9 @@ export class TaskBudgetLedger {
       : undefined;
     if (bCounter) {
       bCounter.reportedInputTokens += deltaIn;
+      if (bCounter.legacyIncomplete && deltaRead > 0) {
+        bCounter.trackedCacheReadTokens = Math.max(0, (bCounter.trackedCacheReadTokens ?? 0) + deltaRead);
+      }
     }
     item.inputTokens += deltaIn;
     item.uncachedInputTokens += deltaUncached;
@@ -2091,8 +2300,16 @@ export class TaskBudgetLedger {
         if (prevInputTokens > 0) {
           bCounter.unreportedCacheRequests = Math.max(0, bCounter.unreportedCacheRequests - 1);
         }
+        if (bCounter.legacyIncomplete) {
+          bCounter.trackedCacheReadTokens = Math.max(0, (bCounter.trackedCacheReadTokens ?? 0) + newRead);
+        }
       } else if (wasCacheReported && deltaInput !== 0) {
         bCounter.reportedInputTokens = Math.max(0, bCounter.reportedInputTokens + deltaInput);
+        if (bCounter.legacyIncomplete && deltaRead !== 0) {
+          bCounter.trackedCacheReadTokens = Math.max(0, (bCounter.trackedCacheReadTokens ?? 0) + deltaRead);
+        }
+      } else if (wasCacheReported && bCounter.legacyIncomplete && deltaRead !== 0) {
+        bCounter.trackedCacheReadTokens = Math.max(0, (bCounter.trackedCacheReadTokens ?? 0) + deltaRead);
       } else if (!wasCacheReported && !usage.cacheReported && prevInputTokens === 0 && newInput > 0) {
         bCounter.unreportedCacheRequests += 1;
       }
@@ -2159,6 +2376,14 @@ export class TaskBudgetLedger {
           if (record.archivedBreakdownCostSummaries?.[targetBreakdownKey]) {
             addBreakdownToCostSummary(record.archivedBreakdownCostSummaries[targetBreakdownKey], oldBreakdown, -1);
           }
+          if (record.archivedBreakdownConversionLedgers?.[targetBreakdownKey]) {
+            addBreakdownToArchivedConversionLedger(
+              record.archivedBreakdownConversionLedgers[targetBreakdownKey],
+              oldBreakdown,
+              undefined,
+              -1,
+            );
+          }
           if (record.archivedConversionLedger) {
             addBreakdownToArchivedConversionLedger(record.archivedConversionLedger, oldBreakdown, undefined, -1);
           }
@@ -2178,6 +2403,11 @@ export class TaskBudgetLedger {
         const bArchived = record.archivedBreakdownCostSummaries[targetBreakdownKey] ?? emptyMultiCurrencyCostSummary();
         addBreakdownToCostSummary(bArchived, finalBreakdown, 1);
         record.archivedBreakdownCostSummaries[targetBreakdownKey] = bArchived;
+
+        record.archivedBreakdownConversionLedgers ??= {};
+        const bLedger = record.archivedBreakdownConversionLedgers[targetBreakdownKey] ?? {};
+        addBreakdownToArchivedConversionLedger(bLedger, finalBreakdown);
+        record.archivedBreakdownConversionLedgers[targetBreakdownKey] = bLedger;
 
         record.archivedConversionLedger ??= {};
         addBreakdownToArchivedConversionLedger(record.archivedConversionLedger, finalBreakdown);
@@ -2295,6 +2525,9 @@ export class TaskBudgetLedger {
         if (usage.cacheReported) {
           bCounter.reportedCacheRequests += 1;
           bCounter.reportedInputTokens += input;
+          if (bCounter.legacyIncomplete) {
+            bCounter.trackedCacheReadTokens = Math.max(0, (bCounter.trackedCacheReadTokens ?? 0) + (read ?? 0));
+          }
         } else {
           bCounter.unreportedCacheRequests += 1;
         }
