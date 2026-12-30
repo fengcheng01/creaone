@@ -675,6 +675,8 @@ const schema = /* sql */ `
     daily_call_budget INTEGER,
     daily_duration_ms_budget INTEGER,
     daily_cost_budget_usd REAL,
+    user_configured_cost_budget INTEGER NOT NULL DEFAULT 0,
+    user_configured_duration_budget INTEGER NOT NULL DEFAULT 0,
     budget_exceeded_action TEXT NOT NULL DEFAULT 'pause_proactive' CHECK(budget_exceeded_action IN ('block_new','pause_proactive')),
     proactive_daily_cap INTEGER NOT NULL DEFAULT 24 CHECK(proactive_daily_cap >= 0),
     memory_upkeep_daily_cap INTEGER NOT NULL DEFAULT 2 CHECK(memory_upkeep_daily_cap >= 0),
@@ -1294,10 +1296,12 @@ export function migrate(db: DatabaseSync): void {
       });
     }
     db.exec(schema);
-    // 已有库若缺自动记忆整理调度列或草案指纹列则按需补齐。
+    // 已有库若缺自动记忆整理调度列、用户预算显式标记列或草案指纹列则按需补齐。
     addMissingColumns(db, 'assistant_profile', {
       last_memory_upkeep_at: 'TEXT',
       next_memory_upkeep_at: 'TEXT',
+      user_configured_cost_budget: 'INTEGER NOT NULL DEFAULT 0',
+      user_configured_duration_budget: 'INTEGER NOT NULL DEFAULT 0',
     });
     addMissingColumns(db, 'assistant_action_drafts', {
       request_fingerprint: 'TEXT',
@@ -1318,15 +1322,26 @@ export function migrate(db: DatabaseSync): void {
       'pause_proactive',24,2,
       1,0,0,1,?,?)`).run(cutoverNow, cutoverNow);
     const assistantBudgetCleanupMigration = db.prepare(
-      "SELECT 1 AS migrated FROM app_settings WHERE key='assistant-remove-token-call-budget-v1'",
+      "SELECT 1 AS migrated FROM app_settings WHERE key='assistant-remove-legacy-default-budget-v2'",
     ).get();
     if (!assistantBudgetCleanupMigration) {
-      // 彻底移除 Bot 默认及历史 Token / 调用次数硬上限；对从未被用户改过的默认行一并清除默认成本与时长上限。
+      // 彻底移除 Bot 默认及历史 Token / 调用次数硬上限；
+      // 历史默认 $2 成本与 1 小时时长上限不再以 revision=1 判断：
+      // 先为明确异于历史默认值的配置补标用户显式标记，再清除无用户配置依据的旧默认值。
       db.exec(`UPDATE assistant_profile SET daily_token_budget=NULL, daily_call_budget=NULL;`);
       db.exec(`UPDATE assistant_profile
-        SET daily_cost_budget_usd=NULL, daily_duration_ms_budget=NULL
-        WHERE id='default' AND revision=1 AND daily_cost_budget_usd=2.0;`);
-      db.prepare("INSERT OR REPLACE INTO app_settings(key, value_json) VALUES ('assistant-remove-token-call-budget-v1', '1')").run();
+        SET user_configured_cost_budget=1
+        WHERE id='default' AND daily_cost_budget_usd IS NOT NULL AND daily_cost_budget_usd != 2.0;`);
+      db.exec(`UPDATE assistant_profile
+        SET user_configured_duration_budget=1
+        WHERE id='default' AND daily_duration_ms_budget IS NOT NULL AND daily_duration_ms_budget != 3600000;`);
+      db.exec(`UPDATE assistant_profile
+        SET daily_cost_budget_usd=NULL
+        WHERE id='default' AND user_configured_cost_budget=0 AND daily_cost_budget_usd=2.0;`);
+      db.exec(`UPDATE assistant_profile
+        SET daily_duration_ms_budget=NULL
+        WHERE id='default' AND user_configured_duration_budget=0 AND daily_duration_ms_budget=3600000;`);
+      db.prepare("INSERT OR REPLACE INTO app_settings(key, value_json) VALUES ('assistant-remove-legacy-default-budget-v2', '1'), ('assistant-remove-token-call-budget-v1', '1')").run();
     }
     const assistantDefaultNameMigration = db.prepare(
       "SELECT 1 AS migrated FROM app_settings WHERE key='assistant-default-name-v1'",

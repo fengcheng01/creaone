@@ -19,6 +19,7 @@ import {
 } from '../src/tools/desktop-tools.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { Store } from '../src/storage/db.ts';
+import { PersonalAssistantRepository } from '../src/storage/personal-assistant-repository.ts';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 
@@ -622,6 +623,116 @@ test('P1-A：默认无硬上限（超 1200 万输入 / 250 万未命中不误停
   const cleared = reloaded.configureBudget('chat:legacy-user-cost', { maxCostUsd: null });
   assert.equal(cleared.status, 'ok');
   assert.equal(cleared.limitsConfigured, false);
+});
+
+test('P1-B：旧 Bot 仅改名(revision>1)升级清除历史默认 $2/1小时额度，保留用户显式设置的费用与时长预算', t => {
+  const dirs = [];
+  const makeDir = prefix => {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    dirs.push(dir);
+    return dir;
+  };
+  t.after(() => {
+    for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+  });
+
+  // 场景 1：旧 Bot 仅改名（revision=3），且已跑过 v1 标记（模拟从 2955721 升级）
+  const dir1 = makeDir('creaone-bot-rename-');
+  let store1 = new Store(dir1);
+  store1.run(
+    `UPDATE assistant_profile SET
+       name='研发小助手', revision=3,
+       daily_token_budget=200000, daily_call_budget=120,
+       daily_duration_ms_budget=3600000, daily_cost_budget_usd=2.0,
+       user_configured_cost_budget=0, user_configured_duration_budget=0
+     WHERE id='default'`,
+  );
+  store1.run("DELETE FROM app_settings WHERE key='assistant-remove-legacy-default-budget-v2'");
+  store1.run("INSERT OR REPLACE INTO app_settings(key, value_json) VALUES ('assistant-remove-token-call-budget-v1', '1')");
+  store1.close();
+
+  store1 = new Store(dir1);
+  const repo1 = new PersonalAssistantRepository(store1);
+  const p1 = repo1.getProfile();
+  assert.equal(p1.name, '研发小助手', '用户改名必须保留');
+  assert.equal(p1.dailyTokenBudget, null);
+  assert.equal(p1.dailyCallBudget, null);
+  assert.equal(p1.dailyDurationMsBudget, null, 'revision>1 的历史默认 1 小时限制也必须清除');
+  assert.equal(p1.dailyCostBudgetUsd, null, 'revision>1 的历史默认 $2 限制也必须清除');
+  const home1 = repo1.ensureHomeTopic();
+  repo1.recordUsageTurn({
+    sessionId: home1.sessionId,
+    turnId: 'bot-rename-usage-1',
+    usage: { costUsd: 5.0, durationMs: 7_200_000 },
+  });
+  assert.equal(repo1.getDailyUsageSummary().exceeded, false, '清除历史默认额度后 $5/2小时不应触发阻断');
+  store1.close();
+
+  // 场景 2：旧 Bot 改名且用户曾显式设置非默认费用预算（$5.5）
+  const dir2 = makeDir('creaone-bot-custom-cost-');
+  let store2 = new Store(dir2);
+  store2.run(
+    `UPDATE assistant_profile SET
+       name='财务助手', revision=4,
+       daily_token_budget=200000, daily_call_budget=120,
+       daily_duration_ms_budget=3600000, daily_cost_budget_usd=5.5,
+       user_configured_cost_budget=0, user_configured_duration_budget=0
+     WHERE id='default'`,
+  );
+  store2.run("DELETE FROM app_settings WHERE key='assistant-remove-legacy-default-budget-v2'");
+  store2.close();
+
+  store2 = new Store(dir2);
+  const repo2 = new PersonalAssistantRepository(store2);
+  const p2 = repo2.getProfile();
+  assert.equal(p2.dailyTokenBudget, null);
+  assert.equal(p2.dailyCallBudget, null);
+  assert.equal(p2.dailyDurationMsBudget, null);
+  assert.equal(p2.dailyCostBudgetUsd, 5.5, '用户显式设置的非默认费用预算必须保留');
+  const home2 = repo2.ensureHomeTopic();
+  repo2.recordUsageTurn({
+    sessionId: home2.sessionId,
+    turnId: 'bot-cost-usage-1',
+    usage: { costUsd: 6.0 },
+  });
+  assert.equal(repo2.getDailyUsageSummary().exceeded, true, '超过用户设置的 $5.5 仍必须触发预算判定');
+  store2.close();
+
+  // 场景 3：旧 Bot 改名且用户曾显式设置非默认时长预算（1800000）与费用预算（$1.5）
+  const dir3 = makeDir('creaone-bot-custom-both-');
+  let store3 = new Store(dir3);
+  store3.run(
+    `UPDATE assistant_profile SET
+       name='值班助手', revision=5,
+       daily_token_budget=200000, daily_call_budget=120,
+       daily_duration_ms_budget=1800000, daily_cost_budget_usd=1.5,
+       user_configured_cost_budget=0, user_configured_duration_budget=0
+     WHERE id='default'`,
+  );
+  store3.run("DELETE FROM app_settings WHERE key='assistant-remove-legacy-default-budget-v2'");
+  store3.close();
+
+  store3 = new Store(dir3);
+  const repo3 = new PersonalAssistantRepository(store3);
+  const p3 = repo3.getProfile();
+  assert.equal(p3.dailyDurationMsBudget, 1_800_000, '用户显式设置的非默认时长预算必须保留');
+  assert.equal(p3.dailyCostBudgetUsd, 1.5, '用户显式设置的非默认费用预算必须保留');
+  store3.close();
+
+  // 场景 4：升级后用户主动配置恰好等于历史默认值的 dailyCostBudgetUsd=2.0，重跑迁移也必须保留
+  const dir4 = makeDir('creaone-bot-explicit-two-');
+  let store4 = new Store(dir4);
+  const repo4Init = new PersonalAssistantRepository(store4);
+  repo4Init.updateProfile({ dailyCostBudgetUsd: 2.0 });
+  const flagRow = store4.get('SELECT user_configured_cost_budget AS flag FROM assistant_profile WHERE id=?', 'default');
+  assert.equal(flagRow?.flag, 1, '用户主动设置 $2.0 时必须标记 user_configured_cost_budget=1');
+  store4.run("DELETE FROM app_settings WHERE key='assistant-remove-legacy-default-budget-v2'");
+  store4.close();
+
+  store4 = new Store(dir4);
+  const repo4 = new PersonalAssistantRepository(store4);
+  assert.equal(repo4.getProfile().dailyCostBudgetUsd, 2.0, '用户显式设置的 $2.0 在重跑迁移后仍必须保留');
+  store4.close();
 });
 
 test('P0-6：真实 SessionRouter 全场景边界回归（Skill变化、权限模式切换、切模型、网络中断未知结果与显式预算暂停恢复）', async t => {

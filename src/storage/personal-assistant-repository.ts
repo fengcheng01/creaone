@@ -710,6 +710,8 @@ type ProfileRow = {
   dailyCallBudget: number | null;
   dailyDurationMsBudget: number | null;
   dailyCostBudgetUsd: number | null;
+  userConfiguredCostBudget: number;
+  userConfiguredDurationBudget: number;
   budgetExceededAction: 'block_new' | 'pause_proactive';
   proactiveDailyCap: number;
   memoryUpkeepDailyCap: number;
@@ -947,6 +949,8 @@ const PROFILE_SELECT = `SELECT
   authorized_workspace_ids_json AS authorizedWorkspaceIdsJson, timezone,
   daily_token_budget AS dailyTokenBudget, daily_call_budget AS dailyCallBudget,
   daily_duration_ms_budget AS dailyDurationMsBudget, daily_cost_budget_usd AS dailyCostBudgetUsd,
+  user_configured_cost_budget AS userConfiguredCostBudget,
+  user_configured_duration_budget AS userConfiguredDurationBudget,
   budget_exceeded_action AS budgetExceededAction,
   proactive_daily_cap AS proactiveDailyCap, memory_upkeep_daily_cap AS memoryUpkeepDailyCap,
   ambient_memory_enabled AS ambientMemoryEnabled, proactive_enabled AS proactiveEnabled,
@@ -1018,7 +1022,7 @@ export class PersonalAssistantRepository {
         ambient_memory_enabled, proactive_enabled, memory_upkeep_enabled, revision, created_at, updated_at
       ) VALUES ('default','我的 Bot','','自然、简洁、主动跟进重要事项','creaone-native','','','default',
         'auto','standard','[]','Asia/Shanghai',
-        200000,120,3600000,2.0,'pause_proactive',24,2,1,0,0,1,?,?)`,
+        NULL,NULL,NULL,NULL,'pause_proactive',24,2,1,0,0,1,?,?)`,
       now, now,
     );
     return this.store.get<ProfileRow>(PROFILE_SELECT)!;
@@ -1046,7 +1050,8 @@ export class PersonalAssistantRepository {
   } {
     const input = assistantProfilePatchSchema.parse(raw);
     return this.store.transaction(() => {
-      const current = mapProfile(this.ensureProfileRow());
+      const currentRow = this.ensureProfileRow();
+      const current = mapProfile(currentRow);
       if (input.expectedRevision !== undefined && current.revision !== input.expectedRevision) {
         throw new ApiError(40901, '助手配置已变更，请刷新后重试');
       }
@@ -1073,6 +1078,12 @@ export class PersonalAssistantRepository {
         : current.nextMemoryUpkeepAt
           ? current.nextMemoryUpkeepAt
           : new Date(nowDate.getTime() + Math.max(1_000, upkeepIntervalMs)).toISOString();
+      const nextUserConfiguredCostBudget = input.dailyCostBudgetUsd !== undefined
+        ? (input.dailyCostBudgetUsd !== null ? 1 : 0)
+        : (currentRow.userConfiguredCostBudget ? 1 : 0);
+      const nextUserConfiguredDurationBudget = input.dailyDurationMsBudget !== undefined
+        ? (input.dailyDurationMsBudget !== null ? 1 : 0)
+        : (currentRow.userConfiguredDurationBudget ? 1 : 0);
       const now = nowDate.toISOString();
       this.store.run(
         `UPDATE assistant_profile SET
@@ -1080,6 +1091,7 @@ export class PersonalAssistantRepository {
           default_harness_id=?, default_provider_id=?, default_model_id=?, default_model_source=?, default_reasoning=?,
           permission_cap=?, authorized_workspace_ids_json=?, timezone=?,
           daily_token_budget=?, daily_call_budget=?, daily_duration_ms_budget=?, daily_cost_budget_usd=?,
+          user_configured_cost_budget=?, user_configured_duration_budget=?,
           budget_exceeded_action=?, proactive_daily_cap=?, memory_upkeep_daily_cap=?,
           ambient_memory_enabled=?, proactive_enabled=?, memory_upkeep_enabled=?,
           next_memory_upkeep_at=?,
@@ -1100,6 +1112,8 @@ export class PersonalAssistantRepository {
         null, // 已彻底移除 Bot 每日调用次数硬上限
         input.dailyDurationMsBudget !== undefined ? input.dailyDurationMsBudget : current.dailyDurationMsBudget,
         input.dailyCostBudgetUsd !== undefined ? input.dailyCostBudgetUsd : current.dailyCostBudgetUsd,
+        nextUserConfiguredCostBudget,
+        nextUserConfiguredDurationBudget,
         input.budgetExceededAction ?? current.budgetExceededAction,
         input.proactiveDailyCap ?? current.proactiveDailyCap,
         input.memoryUpkeepDailyCap ?? current.memoryUpkeepDailyCap,
