@@ -783,7 +783,17 @@ export async function startRuntime({
       personalAssistant?.notifyTopicRuntimeChanged(data.sessionId);
     }
   };
-  const taskUsage = new TaskUsageTracker({ store, writer, publish: publishAll, budgetLedger: taskBudgetLedger });
+  const taskUsage = new TaskUsageTracker({
+    store,
+    writer,
+    publish: publishAll,
+    budgetLedger: taskBudgetLedger,
+    resolveCostConversion: () => {
+      const costConfig = store.costDisplayConfig();
+      const rateStatus = exchangeRates.getStatus(costConfig);
+      return { targetCurrency: costConfig.displayCurrency, fallbackRates: rateStatus.rates };
+    },
+  });
   const assistantTools = new AssistantToolController(() => personalAssistant);
   const loop = new AgentLoop(store, snapshots, models, publishTurn, mcp, browser, projectActionExecutor, gate, attachments, taskUsage,
     (id, turnId) => queues.takeInstruction(id, turnId), writer, desktop, undefined, assistantTools, taskBudgetLedger, promptCacheDiagnostics, contextDelivery);

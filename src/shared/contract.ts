@@ -3134,6 +3134,10 @@ export interface TaskBudgetBreakdownItem {
   cacheCreationTokens: number;
   outputTokens: number;
   cacheHitRate: number | null;
+  /** 该阶段上游实报缓存覆盖度：complete / partial / unknown。 */
+  cacheCoverage?: UsageCacheCoverage;
+  /** 该阶段实际已上报缓存字段的输入 Token（加权缓存命中率分母）。 */
+  reportedInputTokens?: number;
   knownCostUsd: number | null;
   costStatus: TaskCostStatus;
   /** 按币种分桶的费用汇总（不直接跨币种相加）。 */

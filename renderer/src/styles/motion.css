@@ -295,13 +295,15 @@ html[data-theme="dark"] .titlebar .titlebar-view-switcher.has-indicator .titleba
 }
 
 .settings-dialog[open]::backdrop,
-.confirm-dialog[open]::backdrop {
+.confirm-dialog[open]::backdrop,
+.usage-dialog[open]::backdrop {
   animation: crea-backdrop-enter 180ms var(--ease-standard) both;
 }
 
 .settings-dialog .modal-shell,
 .dialog-card,
-.confirm-dialog[open] {
+.confirm-dialog[open],
+.usage-dialog[open] {
   animation: crea-dialog-enter 200ms var(--ease-standard) both;
 }
 
@@ -393,6 +395,8 @@ html[data-reduced-motion="on"] :is(
   .settings-dialog .modal-shell,
   .dialog-card,
   .confirm-dialog[open],
+  .usage-dialog[open],
+  .usage-dialog[open]::backdrop,
   .turn-status-swap
 ) {
   animation: none !important;

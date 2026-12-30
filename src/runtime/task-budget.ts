@@ -356,6 +356,12 @@ export interface PersistedTaskBudgetRecord {
   usageUnknownRequests: number;
   reportedCacheRequests: number;
   unreportedCacheRequests: number;
+  /** 按阶段持久化的缓存统计计数器，保证跨重启、补报、合成回滚与终态对账后加权缓存命中率不漂移。 */
+  breakdownCacheCounters?: Record<string, {
+    reportedInputTokens: number;
+    reportedCacheRequests: number;
+    unreportedCacheRequests: number;
+  }>;
   breakdowns: Record<string, TaskBudgetBreakdownItem>;
   increaseHistory: TaskBudgetSnapshot['increaseHistory'];
   recentRequests: PersistedBudgetRequestRecord[];
@@ -503,7 +509,6 @@ export class TaskBudgetLedger {
   private readonly records = new Map<string, PersistedTaskBudgetRecord>();
   private readonly reservations = new Map<string, ActiveReservation>();
   private readonly sessionAnchors = new Map<string, SessionLogicalTaskAnchor>();
-  private readonly breakdownCacheStats = new Map<string, { reportedInputTokens: number; reportedCacheRequests: number }>();
   private readonly persistence?: TaskBudgetPersistence;
   private readonly defaultLimitOverride?: (kind: TaskBudgetKind, modelId?: string) => Partial<TaskBudgetLimit> | undefined;
   private readonly pricingResolver?: (modelId?: string) => ModelPricing | undefined;
@@ -612,6 +617,7 @@ export class TaskBudgetLedger {
         usageUnknownRequests: 0,
         reportedCacheRequests: 0,
         unreportedCacheRequests: 0,
+        breakdownCacheCounters: {},
         breakdowns: {},
         increaseHistory: [],
         recentRequests: [],
@@ -1171,11 +1177,90 @@ export class TaskBudgetLedger {
     };
   }
 
-  /** 返回按阶段/尝试分组的用量明细。 */
-  breakdowns(logicalTaskId: string): TaskBudgetBreakdownItem[] {
+  /** 返回按阶段/尝试分组的用量明细（可选附带按请求冻结汇率快照聚合的目标币种估算值）。 */
+  breakdowns(
+    logicalTaskId: string,
+    conversion?: { targetCurrency: string; fallbackRates?: readonly ExchangeRateRef[] },
+  ): TaskBudgetBreakdownItem[] {
     const record = this.loadRecord(logicalTaskId);
     if (!record) return [];
-    return Object.values(record.breakdowns).map(item => ({ ...item }));
+    const settledList = conversion?.targetCurrency ? Object.values(record.settledRequests ?? {}) : [];
+    return Object.values(record.breakdowns).map(item => {
+      const cloned: TaskBudgetBreakdownItem = { ...item };
+      if (conversion?.targetCurrency && item.costSummary) {
+        const costSummary = structuredClone(item.costSummary);
+        // 若该阶段存在已淘汰的归档汇总但缺少阶段级冻结汇率账本，保留原币种交由前端按统一规则处理，绝不伪造历史汇率。
+        if (!record.archivedBreakdownCostSummaries?.[item.key]) {
+          const itemBreakdowns = settledList
+            .filter(s => s.breakdownKey === item.key && s.costBreakdown)
+            .map(s => s.costBreakdown!);
+          const converted = computeHistoricalConvertedEstimate(
+            itemBreakdowns,
+            conversion.targetCurrency,
+            conversion.fallbackRates,
+          );
+          if (converted) costSummary.convertedEstimate = converted;
+        }
+        cloned.costSummary = costSummary;
+      }
+      return cloned;
+    });
+  }
+
+  /**
+   * 获取或兼容初始化某阶段的持久化缓存计数器：
+   * - 优先读取 record.breakdownCacheCounters[key]；
+   * - 旧账本缺失时优先从活跃 settledRequests 及已应用终态残差聚合；
+   * - 若历史明细均已超窗淘汰但原 item 已有 cacheHitRate，则以 item 的 reportedInputTokens / inputTokens 回退保护。
+   */
+  private ensureBreakdownCacheCounter(record: PersistedTaskBudgetRecord, breakdownKey: string) {
+    record.breakdownCacheCounters ??= {};
+    let counter = record.breakdownCacheCounters[breakdownKey];
+    if (counter) return counter;
+    counter = { reportedInputTokens: 0, reportedCacheRequests: 0, unreportedCacheRequests: 0 };
+    let matchedSettled = 0;
+    for (const s of Object.values(record.settledRequests ?? {})) {
+      if (s.breakdownKey !== breakdownKey) continue;
+      matchedSettled += 1;
+      if (s.inputTokens <= 0) continue;
+      if (s.cacheReported) {
+        counter.reportedCacheRequests += 1;
+        counter.reportedInputTokens += s.inputTokens;
+      } else {
+        counter.unreportedCacheRequests += 1;
+      }
+    }
+    for (const recon of Object.values(record.reconciledTurns ?? {})) {
+      if (recon.deltaBreakdownKey === breakdownKey && recon.cacheReported && (recon.appliedDeltaIn ?? 0) > 0) {
+        counter.reportedInputTokens += recon.appliedDeltaIn ?? 0;
+      }
+    }
+    const item = record.breakdowns[breakdownKey];
+    if (matchedSettled === 0 && item && item.cacheHitRate !== null && item.inputTokens > 0) {
+      counter.reportedInputTokens = item.reportedInputTokens ?? item.inputTokens;
+      counter.reportedCacheRequests = Math.max(1, item.generationRequests);
+      counter.unreportedCacheRequests = 0;
+    }
+    record.breakdownCacheCounters[breakdownKey] = counter;
+    return counter;
+  }
+
+  /** 按持久化缓存计数器统一刷新阶段明细的 reportedInputTokens、cacheCoverage 与加权 cacheHitRate。 */
+  private refreshBreakdownCacheMetrics(record: PersistedTaskBudgetRecord, breakdownKey: string): void {
+    const item = record.breakdowns[breakdownKey];
+    if (!item) return;
+    const counter = this.ensureBreakdownCacheCounter(record, breakdownKey);
+    item.reportedInputTokens = counter.reportedInputTokens;
+    item.cacheCoverage = counter.reportedCacheRequests <= 0
+      ? 'unknown'
+      : counter.unreportedCacheRequests <= 0
+        ? 'complete'
+        : 'partial';
+    item.cacheHitRate = computeWeightedHitRate(
+      item.cacheReadTokens,
+      counter.reportedInputTokens,
+      counter.reportedCacheRequests,
+    );
   }
 
   /** 判断某逻辑任务当前是否已处于预算暂停态（用于派单/续跑前置拦截）。 */
@@ -1602,6 +1687,15 @@ export class TaskBudgetLedger {
     }
     const item = record.breakdowns[syn.breakdownKey];
     if (item) {
+      if (syn.inputTokens > 0) {
+        const bCounter = this.ensureBreakdownCacheCounter(record, syn.breakdownKey);
+        if (syn.cacheReported) {
+          bCounter.reportedCacheRequests = Math.max(0, bCounter.reportedCacheRequests - 1);
+          bCounter.reportedInputTokens = Math.max(0, bCounter.reportedInputTokens - syn.inputTokens);
+        } else {
+          bCounter.unreportedCacheRequests = Math.max(0, bCounter.unreportedCacheRequests - 1);
+        }
+      }
       item.generationRequests = Math.max(0, item.generationRequests - 1);
       item.inputTokens = Math.max(0, item.inputTokens - syn.inputTokens);
       item.uncachedInputTokens = Math.max(0, item.uncachedInputTokens - syn.uncachedInputTokens);
@@ -1612,6 +1706,7 @@ export class TaskBudgetLedger {
         const nextCost = Math.max(0, Math.round((item.knownCostUsd - syn.costUsd) * 1_000_000) / 1_000_000);
         item.knownCostUsd = item.generationRequests === 0 && nextCost === 0 ? null : nextCost;
       }
+      this.refreshBreakdownCacheMetrics(record, syn.breakdownKey);
     }
     delete record.settledRequests![syntheticId];
     this.recomputeCostSummaries(record);
@@ -1640,6 +1735,12 @@ export class TaskBudgetLedger {
       record.knownCostSumUsd = Math.max(0, record.knownCostSumUsd - dCost);
     }
     if (recon.deltaBreakdownKey && record.breakdowns[recon.deltaBreakdownKey]) {
+      const bCounter = recon.cacheReported && dIn > 0
+        ? this.ensureBreakdownCacheCounter(record, recon.deltaBreakdownKey)
+        : undefined;
+      if (bCounter) {
+        bCounter.reportedInputTokens = Math.max(0, bCounter.reportedInputTokens - dIn);
+      }
       const item = record.breakdowns[recon.deltaBreakdownKey];
       item.inputTokens = Math.max(0, item.inputTokens - dIn);
       item.uncachedInputTokens = Math.max(0, item.uncachedInputTokens - dUncached);
@@ -1649,6 +1750,7 @@ export class TaskBudgetLedger {
       if (dCost > 0 && item.knownCostUsd !== null) {
         item.knownCostUsd = Math.max(0, Math.round((item.knownCostUsd - dCost) * 1_000_000) / 1_000_000);
       }
+      if (bCounter) this.refreshBreakdownCacheMetrics(record, recon.deltaBreakdownKey);
     }
     recon.appliedDeltaIn = 0;
     recon.appliedDeltaUncached = 0;
@@ -1693,11 +1795,18 @@ export class TaskBudgetLedger {
       record.reportedInputTokens += deltaIn;
     }
     const item = this.ensureBreakdown(record, ctx);
+    const bCounter = recon.cacheReported && deltaIn > 0
+      ? this.ensureBreakdownCacheCounter(record, item.key)
+      : undefined;
+    if (bCounter) {
+      bCounter.reportedInputTokens += deltaIn;
+    }
     item.inputTokens += deltaIn;
     item.uncachedInputTokens += deltaUncached;
     item.cacheReadTokens += deltaRead;
     item.cacheCreationTokens += deltaCreation;
     item.outputTokens += deltaOut;
+    if (bCounter) this.refreshBreakdownCacheMetrics(record, item.key);
     const deltaPricing = this.resolvePricingInfo(ctx.modelId);
     if (deltaPricing && !deltaPricing.verified) record.unverifiedPricingSeen = true;
     const deltaCost = computeKnownRequestCostUsd(deltaPricing?.pricing, {
@@ -1956,6 +2065,10 @@ export class TaskBudgetLedger {
         prior.hasUsage = true;
       }
 
+      const wasCacheReported = prior.cacheReported;
+      const prevInputTokens = prior.inputTokens;
+      const bCounter = this.ensureBreakdownCacheCounter(record, targetItem.key);
+
       record.totalInputTokens = Math.max(0, record.totalInputTokens + deltaInput);
       record.uncachedInputTokens = Math.max(0, record.uncachedInputTokens + deltaUncached);
       record.cacheReadTokens = Math.max(0, record.cacheReadTokens + deltaRead);
@@ -1970,6 +2083,18 @@ export class TaskBudgetLedger {
         prior.cacheReported = true;
       } else if (prior.cacheReported && deltaInput !== 0) {
         record.reportedInputTokens = Math.max(0, record.reportedInputTokens + deltaInput);
+      }
+
+      if (usage.cacheReported && !wasCacheReported && newInput > 0) {
+        bCounter.reportedCacheRequests += 1;
+        bCounter.reportedInputTokens += newInput;
+        if (prevInputTokens > 0) {
+          bCounter.unreportedCacheRequests = Math.max(0, bCounter.unreportedCacheRequests - 1);
+        }
+      } else if (wasCacheReported && deltaInput !== 0) {
+        bCounter.reportedInputTokens = Math.max(0, bCounter.reportedInputTokens + deltaInput);
+      } else if (!wasCacheReported && !usage.cacheReported && prevInputTokens === 0 && newInput > 0) {
+        bCounter.unreportedCacheRequests += 1;
       }
 
       if (gainedCostKnown) {
@@ -1994,9 +2119,7 @@ export class TaskBudgetLedger {
           targetItem.costStatus = settledCostStatus;
         }
       }
-      if (prior.cacheReported && targetItem.inputTokens > 0) {
-        targetItem.cacheHitRate = Math.min(100, Math.round((targetItem.cacheReadTokens / targetItem.inputTokens) * 1000) / 10);
-      }
+      this.refreshBreakdownCacheMetrics(record, targetItem.key);
       if (gainedUsage) {
         targetItem.usageCompleteness = record.usageUnknownRequests === 0 ? 'complete' : 'partial';
       }
@@ -2167,13 +2290,15 @@ export class TaskBudgetLedger {
       } else if (item.knownCostUsd !== null) {
         item.costStatus = 'partial';
       }
-      if (usage.cacheReported && input !== undefined) {
-        const statKey = `${record.logicalTaskId}::${item.key}`;
-        const stat = this.breakdownCacheStats.get(statKey) ?? { reportedInputTokens: 0, reportedCacheRequests: 0 };
-        stat.reportedInputTokens += input;
-        stat.reportedCacheRequests += 1;
-        this.breakdownCacheStats.set(statKey, stat);
-        item.cacheHitRate = computeWeightedHitRate(item.cacheReadTokens, stat.reportedInputTokens, stat.reportedCacheRequests);
+      if (input !== undefined && (input > 0 || usage.cacheReported)) {
+        const bCounter = this.ensureBreakdownCacheCounter(record, item.key);
+        if (usage.cacheReported) {
+          bCounter.reportedCacheRequests += 1;
+          bCounter.reportedInputTokens += input;
+        } else {
+          bCounter.unreportedCacheRequests += 1;
+        }
+        this.refreshBreakdownCacheMetrics(record, item.key);
       }
       if (hasUsage) {
         item.usageCompleteness = item.usageCompleteness === 'partial' ? 'partial' : 'complete';

@@ -7,6 +7,7 @@ import { createKeychain } from '../electron/keychain.ts';
 import { PromptCacheDiagnosticsStore } from '../src/runtime/prompt-cache-diagnostics.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { TaskBudgetLedger } from '../src/runtime/task-budget.ts';
+import { TaskUsageTracker } from '../src/runtime/task-usage.ts';
 import { Store } from '../src/storage/db.ts';
 
 test('P2-6：阶段明细、Agent/API 次数分离、加权缓存、零值与未上报区分、Relay+CLI 防重复累计', () => {
@@ -123,4 +124,145 @@ test('P2-6c：HTTP 路由 /task-budgets/:id/increase 与 /diagnostics 端到端�
     body: JSON.stringify({ addedRequests: 10 }),
   });
   assert.equal(badInc.status, 404);
+});
+
+test('阶段缓存计数器持久化、补报不漂移、冻结汇率透传与预算暂停恢复一致', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'creaone-usage-consistency-'));
+  const store = new Store(dir);
+  const frozenRate = { from: 'USD', to: 'CNY', rate: 7.0, updatedAt: '2026-12-30T00:00:00Z', source: 'manual' };
+  const liveRate = { from: 'USD', to: 'CNY', rate: 8.0, updatedAt: '2026-12-31T00:00:00Z', source: 'live' };
+  let activeRates = [frozenRate];
+  const makeLedger = () => new TaskBudgetLedger({
+    persistence: store,
+    unifiedPricingResolver: () => ({
+      currency: 'USD',
+      billingMode: 'payg',
+      inputPerMillion: 10,
+      outputPerMillion: 0,
+      cacheReadPerMillion: 0,
+      source: 'provider_quote',
+      verified: true,
+    }),
+    exchangeRateProvider: () => activeRates,
+  });
+
+  try {
+    const logicalTaskId = 'chat:consistency-1';
+    const sessionId = store.createSession({ workspaceId: store.workspaces()[0].id, title: '口径一致性验证' }).id;
+    const ledger1 = makeLedger();
+    ledger1.ensureTask(
+      { logicalTaskId, kind: 'chat', sessionId, turnId: 't1', phase: 'main', modelId: 'model-a' },
+      { maxGenerationRequests: 4, maxTotalInputTokens: 500_000, maxUncachedInputTokens: 300_000 },
+    );
+
+    // 请求 1（主对话）：已上报缓存 100,000 输入 / 80,000 命中（80%），冻结汇率 7.0
+    const r1 = ledger1.reserveRequest(
+      { logicalTaskId, sessionId, turnId: 't1', phase: 'main', modelId: 'model-a' },
+      { requestId: 'c-req-1' },
+    );
+    r1.settle({
+      source: 'relay',
+      inputTokens: 100_000,
+      cacheReadInputTokens: 80_000,
+      uncachedInputTokens: 20_000,
+      outputTokens: 500,
+      cacheReported: true,
+      outcome: 'complete',
+    });
+
+    // 请求 2（同一主对话阶段）：未上报缓存 50,000 输入，不得拉低该阶段加权命中率分母
+    const r2 = ledger1.reserveRequest(
+      { logicalTaskId, sessionId, turnId: 't1', phase: 'main', modelId: 'model-a' },
+      { requestId: 'c-req-2' },
+    );
+    r2.settle({
+      source: 'cli',
+      inputTokens: 50_000,
+      outputTokens: 200,
+      cacheReported: false,
+      outcome: 'complete',
+    });
+
+    // 切换现时汇率到 8.0 并模拟进程重启重建账本
+    activeRates = [liveRate];
+    const ledger2 = makeLedger();
+    const beforeFollowup = ledger2.breakdowns(logicalTaskId).find(item => item.phase === 'main');
+    assert.ok(beforeFollowup);
+    assert.equal(beforeFollowup.cacheCoverage, 'partial');
+    assert.equal(beforeFollowup.reportedInputTokens, 100_000);
+    assert.equal(beforeFollowup.cacheHitRate, 80);
+
+    // 同 requestId 补报请求 2 的真实缓存（10,000 命中）-> 阶段与顶层必须同步收敛到 90,000 / 150,000 = 60%
+    ledger2.recordObservedUsage(
+      { logicalTaskId, sessionId, turnId: 't1', phase: 'main', modelId: 'model-a' },
+      {
+        requestId: 'c-req-2',
+        source: 'relay',
+        inputTokens: 50_000,
+        cacheReadInputTokens: 10_000,
+        uncachedInputTokens: 40_000,
+        outputTokens: 200,
+        cacheReported: true,
+      },
+    );
+
+    const snap = ledger2.snapshot(logicalTaskId, { targetCurrency: 'CNY', fallbackRates: activeRates });
+    const mainBreakdown = ledger2.breakdowns(logicalTaskId, { targetCurrency: 'CNY', fallbackRates: activeRates })
+      .find(item => item.phase === 'main');
+    const diag = ledger2.exportDiagnostics(logicalTaskId);
+    assert.equal(snap.used.cacheCoverage, 'complete');
+    assert.equal(snap.used.reportedInputTokens, 150_000);
+    assert.equal(snap.used.cacheHitRate, 60);
+    assert.equal(mainBreakdown.cacheCoverage, 'complete');
+    assert.equal(mainBreakdown.reportedInputTokens, 150_000);
+    assert.equal(mainBreakdown.cacheHitRate, 60);
+    assert.equal(diag.budget.used.totalInputTokens, snap.used.totalInputTokens);
+    assert.equal(diag.breakdowns[0].cacheHitRate, 60);
+
+    // 验证 TaskUsageTracker 透传冻结汇率快照：请求 1 与请求 2 首次结算均在汇率 7.0 时发生，补报后仍冻结为 7.0（(0.2 + 0.4) * 7 = 4.2）
+    const tracker = new TaskUsageTracker({
+      store,
+      publish() {},
+      budgetLedger: ledger2,
+      resolveCostConversion: () => ({ targetCurrency: 'CNY', fallbackRates: activeRates }),
+    });
+    tracker.bindLogicalTask({ sessionId, turnId: 't1' }, logicalTaskId);
+    store.saveTaskUsage({
+      sessionId, turnId: 't1', calls: 1, inputTokens: 50_000, outputTokens: 200, partialCalls: 0,
+      sources: { external: { calls: 1, inputTokens: 50_000, outputTokens: 200, partialCalls: 0 } },
+      elapsedMs: 1200, running: false, waiting: false, tokenLimit: 0, timeLimitMs: 0, tokenIncrement: 0, timeIncrementMs: 0, revision: 1,
+    });
+    const [usageRow] = tracker.list(sessionId);
+    assert.equal(usageRow.budget.used.totalInputTokens, 150_000, '账本累计应与本轮 50,000 分离');
+    assert.equal(usageRow.inputTokens, 50_000, '本轮输入保持原值');
+    assert.equal(usageRow.budget.used.costSummary.convertedEstimate.currency, 'CNY');
+    assert.equal(usageRow.budget.used.costSummary.convertedEstimate.rateBasis, 'historical_snapshot');
+    assert.equal(usageRow.budget.used.costSummary.convertedEstimate.total, 4.2, '补报不得把首次冻结汇率 7.0 改写成现时汇率 8.0');
+
+    // 新增在汇率 8.0 时发生的请求 3（100,000 未命中 -> $1.00 * 8 = ¥8.00），验证多笔冻结汇率严格叠加为 4.2 + 8.0 = 12.2
+    const r3 = ledger2.reserveRequest(
+      { logicalTaskId, sessionId, turnId: 't2', phase: 'followup', modelId: 'model-a' },
+      { requestId: 'c-req-3' },
+    );
+    r3.settle({
+      source: 'relay',
+      inputTokens: 400_000,
+      cacheReadInputTokens: 300_000,
+      uncachedInputTokens: 100_000,
+      outputTokens: 300,
+      cacheReported: true,
+      outcome: 'complete',
+    });
+    const [usageRowAfter] = tracker.list(sessionId);
+    assert.equal(usageRowAfter.budget.used.costSummary.convertedEstimate.rateBasis, 'historical_snapshot');
+    assert.equal(usageRowAfter.budget.used.costSummary.convertedEstimate.total, 12.2);
+    assert.equal(ledger2.snapshot(logicalTaskId).status, 'paused');
+    const resumed = ledger2.increaseBudget(logicalTaskId, { addedInputTokens: 200_000, reason: '测试恢复' });
+    assert.equal(resumed.status, 'ok');
+    assert.equal(resumed.limits.maxTotalInputTokens, 700_000);
+    assert.equal(resumed.remaining.totalInputTokens, 150_000);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

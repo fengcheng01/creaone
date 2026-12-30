@@ -1,5 +1,5 @@
 import type { LanguageModelUsage } from 'ai';
-import type { Publish, TaskUsage, UsageSource, UsageTotals } from '../shared/contract.ts';
+import type { ExchangeRateRef, Publish, TaskUsage, UsageSource, UsageTotals } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { DatabaseWriter } from '../storage/database-writer.ts';
 import type { Store } from '../storage/db.ts';
@@ -18,6 +18,8 @@ type Options = {
   writer?: DatabaseWriter;
   /** 可选统一逻辑任务预算账本：提供后自动把真实请求数、加权缓存、预算状态与阶段明细合入 TaskUsage 快照。 */
   budgetLedger?: TaskBudgetLedger;
+  /** 可选目标显示币种与当前有效汇率提供器（供账本按每笔请求冻结汇率快照聚合换算值）。 */
+  resolveCostConversion?: () => { targetCurrency: string; fallbackRates?: readonly ExchangeRateRef[] } | undefined;
 };
 
 function empty(): UsageTotals {
@@ -64,9 +66,10 @@ export class TaskUsageTracker {
     const ledger = this.options.budgetLedger;
     const logicalTaskId = usage.logicalTaskId ?? this.logicalTaskIds.get(this.key(usage));
     if (!ledger || !logicalTaskId) return usage;
-    const budget = ledger.snapshot(logicalTaskId);
+    const conversion = this.options.resolveCostConversion?.();
+    const budget = ledger.snapshot(logicalTaskId, conversion);
     if (!budget) return { ...usage, logicalTaskId };
-    const breakdowns = ledger.breakdowns(logicalTaskId);
+    const breakdowns = ledger.breakdowns(logicalTaskId, conversion);
     const cacheRead = budget.used.cacheReadTokens;
     // 直接沿用账本基于已上报缓存字段计算的加权命中率，绝不把未上报当成 0%。
     const cacheHitRate = budget.used.cacheHitRate;
@@ -222,8 +225,9 @@ export class TaskUsageTracker {
   private persistStopping(state: Active) {
     const { usage } = state;
     usage.revision++;
-    const snapshot = structuredClone(usage);
+    let snapshot = structuredClone(usage);
     try {
+      snapshot = this.enrichWithBudget(snapshot);
       this.commitSnapshot(snapshot, true);
     } catch {
       // 停止动作优先于遥测。内存已冻结耗时；数据库或事件通道恢复后再由后续写入校正，

@@ -1,37 +1,31 @@
 import { useContext, useEffect, useRef, useState } from "react";
-import { Download, Gauge, PlusCircle, X } from "lucide-react";
-import type { TaskBudgetBreakdownItem, TaskUsage, UsageSource } from "../types/contract";
+import {
+  AlertCircle,
+  AlertTriangle,
+  Check,
+  ChevronRight,
+  Download,
+  Gauge,
+  Info,
+  PlusCircle,
+  X,
+} from "lucide-react";
+import type { TaskBudgetSnapshot, TaskUsage } from "../types/contract";
 import { apiClient } from "../api/client";
-import { UsageContext } from "../stores/usage";
+import { UsageActionsContext, UsageContext } from "../stores/usage";
 import {
   formatDisplayAmount,
-  formatMultiCurrencyCostSummary,
-  hasCostSummaryData,
   type CostDisplayContext,
 } from "../utils/costFormat";
+import {
+  buildUsagePanelViewModel,
+} from "../utils/usagePanel";
 import { useCostDisplay } from "../hooks/useCostDisplay";
 import "../styles/usage.css";
 
-const labels: Record<UsageSource, string> = {
-  main: "主对话", subagent: "只读子代理", worker: "协同与编排", compaction: "自动压缩", external: "外部引擎"
-};
-
-const phaseLabels: Record<TaskBudgetBreakdownItem["phase"], string> = {
-  planning: "规划",
-  implementing: "实现",
-  fixing: "返工",
-  reviewing: "审测",
-  followup: "续发",
-  compaction: "上下文压缩",
-  failed_attempt: "失败尝试",
-  main: "主对话",
-  other: "其他",
-};
-
-function duration(ms: number) {
-  const sec = Math.floor(ms / 1000);
-  if (ms < 1000) return "<1 秒";
-  return sec < 60 ? sec + " 秒" : Math.floor(sec / 60) + " 分 " + sec % 60 + " 秒";
+interface ActionFeedback {
+  tone: "success" | "error";
+  text: string;
 }
 
 /** 格式化加权缓存命中率：严格区分真实 0%、部分可观测和未上报。 */
@@ -65,23 +59,35 @@ export function formatKnownCost(
 
 export function UsageBadge({ turnId, stopping: stopRequested = false }: { turnId: string; stopping?: boolean }) {
   const row = useContext(UsageContext).get(turnId);
+  const { patchBudgetSnapshot, refreshSessionUsage } = useContext(UsageActionsContext);
   const costDisplay = useCostDisplay();
   const dialog = useRef<HTMLDialogElement>(null);
   const [open, setOpen] = useState(false);
-  const [actionMessage, setActionMessage] = useState<string | null>(null);
+  const [actionFeedback, setActionFeedback] = useState<ActionFeedback | null>(null);
+  const [localBudgetOverride, setLocalBudgetOverride] = useState<TaskBudgetSnapshot | null>(null);
   const [busy, setBusy] = useState(false);
+
   useEffect(() => {
     if (open) dialog.current?.showModal();
   }, [open]);
+
+  const logicalTaskId = row?.logicalTaskId;
+  useEffect(() => {
+    setLocalBudgetOverride(null);
+    setActionFeedback(null);
+  }, [logicalTaskId]);
+
   const [now, setNow] = useState(Date.now);
   const [stopElapsed, setStopElapsed] = useState<number | null>(null);
   const stopping = Boolean(row?.stopping || stopRequested);
-  const live = row?.running && !row.waiting && !stopping;
+  const live = Boolean(row?.running && !row.waiting && !stopping);
+
   useEffect(() => {
     if (!live) return;
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [live]);
+
   useEffect(() => {
     if (!row) return;
     if (!stopping) {
@@ -92,41 +98,72 @@ export function UsageBadge({ turnId, stopping: stopRequested = false }: { turnId
       setStopElapsed(current => current ?? row.elapsedMs + Math.max(0, Date.now() - row.receivedAt));
     }
   }, [row, row?.elapsedMs, row?.receivedAt, row?.stopping, stopping]);
+
   if (!row) return null;
-  const total = row.inputTokens + row.outputTokens;
+
   const elapsed = row.stopping
     ? row.elapsedMs
     : stopping || stopElapsed !== null
       ? stopElapsed ?? row.elapsedMs
       : row.elapsedMs + (live ? Math.max(0, now - row.receivedAt) : 0);
-  const budget = row.budget;
-  const isPaused = budget?.status === "paused";
-  const tokens = stopping
-    ? "正在停止"
-    : isPaused
-      ? "预算已暂停"
-      : total
-        ? total.toLocaleString() + " tok"
-        : row.running
-          ? "统计中"
-          : row.partialCalls
-            ? "用量未上报"
-            : "0 tok";
+
+  const vm = buildUsagePanelViewModel(row, {
+    elapsedMs: elapsed,
+    stopping,
+    costDisplay,
+    budgetOverride: localBudgetOverride,
+  });
 
   const handleIncreaseBudget = async () => {
     if (!row.logicalTaskId || busy) return;
     setBusy(true);
-    setActionMessage(null);
+    setActionFeedback(null);
     try {
-      await apiClient.increaseTaskBudget(row.logicalTaskId, {
+      const updated = await apiClient.increaseTaskBudget(row.logicalTaskId, {
         addedRequests: 40,
         addedInputTokens: 6_000_000,
         addedUncachedInputTokens: 1_500_000,
         reason: "用户在用量面板手动增加预算",
       });
-      setActionMessage("已增加预算额度，请点击「继续」从检查点恢复执行。");
+      setLocalBudgetOverride(updated);
+      patchBudgetSnapshot(row.logicalTaskId, updated);
+      void refreshSessionUsage(row.sessionId);
+      if (updated.status === "paused") {
+        setActionFeedback({
+          tone: "error",
+          text: updated.pauseReason ?? "已增加预算，但仍超出上限，请继续追加对应额度。",
+        });
+      } else {
+        setActionFeedback({
+          tone: "success",
+          text: "已增加预算额度，请点击「继续」从检查点恢复执行。",
+        });
+      }
     } catch (error) {
-      setActionMessage(error instanceof Error ? error.message : "增加预算失败");
+      setActionFeedback({
+        tone: "error",
+        text: error instanceof Error ? error.message : "增加预算失败",
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStartNewTask = async () => {
+    if (!row.logicalTaskId || busy) return;
+    setBusy(true);
+    setActionFeedback(null);
+    try {
+      await apiClient.startNewSessionTask(row.sessionId);
+      setActionFeedback({
+        tone: "success",
+        text: "新任务边界已建立，下条消息使用独立预算账本（当前账本保留存档）。",
+      });
+    } catch (error) {
+      setActionFeedback({
+        tone: "error",
+        text: error instanceof Error ? error.message : "开启新任务失败",
+      });
     } finally {
       setBusy(false);
     }
@@ -135,7 +172,7 @@ export function UsageBadge({ turnId, stopping: stopRequested = false }: { turnId
   const handleExportDiagnostics = async () => {
     if (!row.logicalTaskId || busy) return;
     setBusy(true);
-    setActionMessage(null);
+    setActionFeedback(null);
     try {
       const report = await apiClient.exportTaskBudgetDiagnostics(row.logicalTaskId);
       const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json;charset=utf-8" });
@@ -147,124 +184,338 @@ export function UsageBadge({ turnId, stopping: stopRequested = false }: { turnId
       link.click();
       link.remove();
       URL.revokeObjectURL(url);
-      setActionMessage("已导出脱敏诊断报告。");
+      setActionFeedback({
+        tone: "success",
+        text: "脱敏诊断报告已导出。",
+      });
     } catch (error) {
-      setActionMessage(error instanceof Error ? error.message : "导出诊断失败");
+      setActionFeedback({
+        tone: "error",
+        text: error instanceof Error ? error.message : "导出诊断失败",
+      });
     } finally {
       setBusy(false);
     }
   };
 
+  const badgeClass = vm.badge.tone === "paused"
+    ? "usage-badge is-paused"
+    : vm.badge.tone === "warning"
+      ? "usage-badge is-warning"
+      : "usage-badge";
+
   return (
     <>
-      <button type="button" className="usage-badge" title="查看本任务的用量与预算"
-        aria-haspopup="dialog" onClick={() => setOpen(true)}>
-        <Gauge size={13} /> {tokens} · {duration(elapsed)}
+      <button
+        type="button"
+        className={badgeClass}
+        title={vm.badge.tooltip}
+        aria-haspopup="dialog"
+        onClick={() => setOpen(true)}
+      >
+        <Gauge size={13} aria-hidden="true" />
+        <span>{vm.badge.text} · {vm.badge.durationText}</span>
       </button>
-      {open && <dialog onClose={() => setOpen(false)} className="usage-dialog" ref={dialog} aria-label="任务用量"
-        onClick={e => { if (e.target === dialog.current) dialog.current.close(); }}>
-        <div>
-          <header>
-            <h2>任务用量与预算</h2>
-            <button className="icon-btn" type="button" aria-label="关闭用量" onClick={() => dialog.current?.close()}><X size={16} /></button>
-          </header>
-          <div className="usage-metrics">
-            <div>已记录 Token<strong>{total.toLocaleString()}</strong></div>
-            <div>未命中输入<strong>{(budget?.used.uncachedInputTokens ?? row.uncachedInputTokens ?? 0).toLocaleString()}</strong></div>
-            <div>加权缓存命中率<strong>{formatCacheHitRate(row)}</strong></div>
-            <div>{formatCostLabel(row)}<strong>{hasCostSummaryData(budget?.used.costSummary ?? row.costSummary) ? formatMultiCurrencyCostSummary(budget?.used.costSummary ?? row.costSummary, costDisplay) : formatKnownCost(row, costDisplay)}</strong></div>
-            <div>{stopping ? "已冻结执行耗时" : "执行耗时"}<strong>{duration(elapsed)}</strong></div>
-          </div>
-          {budget && (
-            <div className="usage-note" data-testid="usage-budget-summary">
-              <div>
-                Agent 执行次数：<strong>{budget.used.agentExecutions}</strong> 次 · 真实 API 生成请求：<strong>{budget.used.generationRequests}</strong> / {budget.limits.maxGenerationRequests} 次
-                （剩余 {budget.remaining.generationRequests} 次）
+
+      {open && (
+        <dialog
+          onClose={() => setOpen(false)}
+          className="usage-dialog"
+          ref={dialog}
+          aria-label="任务用量与预算"
+          onClick={e => { if (e.target === dialog.current) dialog.current.close(); }}
+        >
+          <div className="usage-dialog-shell">
+            <header className="usage-head">
+              <div className="usage-head-text">
+                <h2>任务用量与预算</h2>
+                <p className="usage-subtitle">{vm.subtitle}</p>
               </div>
-              <div>
-                控制模式：{budget.controlMode === "enforced_pre_request" ? "逐请求发送前硬保护" : "流式事后预警（原生直连）"}
-                {budget.hardCostGuaranteed
-                  ? ""
-                  : budget.used.costStatus === "unknown"
-                    ? "（单价未知，不保证硬费用上限）"
-                    : "（参考估算保护，非账单级硬费用保证）"}
-                {" · "}输入剩余 {budget.remaining.totalInputTokens.toLocaleString()} tok
-                {" · "}未命中剩余 {budget.remaining.uncachedInputTokens.toLocaleString()} tok
-              </div>
-              {budget.pauseReason && <div>暂停原因：{budget.pauseReason}</div>}
-              <div className="usage-meta-note">
-                缓存说明：命中率仅统计上游真实上报字段；导出诊断可查看每轮会话连续性（延续/恢复/压缩/回退）与前缀失效归因。
-              </div>
-            </div>
-          )}
-          <table>
-            <thead><tr><th>来源</th><th>调用</th><th>输入</th><th>输出</th></tr></thead>
-            <tbody>{(Object.keys(labels) as UsageSource[]).map(key => {
-              const part = row.sources[key];
-              if (!part) return null;
-              return <tr key={key}>
-                <td>{labels[key]}</td><td>{part.calls}</td>
-                <td>{part.partialCalls === part.calls && !part.inputTokens ? "—" : part.inputTokens.toLocaleString()}</td>
-                <td>{part.partialCalls === part.calls && !part.outputTokens ? "—" : part.outputTokens.toLocaleString()}</td>
-              </tr>;
-            })}</tbody>
-          </table>
-          {row.breakdowns && row.breakdowns.length > 0 && (
-            <>
-              <h3>阶段与尝试明细</h3>
-              <table>
-                <thead><tr><th>阶段</th><th>模型</th><th>Agent/API</th><th>输入</th><th>未命中</th><th>缓存率</th><th>费用</th></tr></thead>
-                <tbody>{row.breakdowns.map(item => (
-                  <tr key={item.key}>
-                    <td>{phaseLabels[item.phase] ?? item.phase}{item.attempt && item.attempt > 1 ? ` #${item.attempt}` : ""}</td>
-                    <td>{item.modelId || "—"}</td>
-                    <td>{item.agentExecutions} / {item.generationRequests}</td>
-                    <td>{item.inputTokens.toLocaleString()}</td>
-                    <td>{item.uncachedInputTokens.toLocaleString()}</td>
-                    <td>{item.cacheHitRate === null ? "未上报" : `${item.cacheHitRate.toFixed(1)}%`}</td>
-                    <td>{hasCostSummaryData(item.costSummary)
-                      ? formatMultiCurrencyCostSummary(item.costSummary, costDisplay)
-                      : (item.knownCostUsd !== null ? formatDisplayAmount(item.knownCostUsd, "USD", costDisplay) : "未知")}</td>
-                  </tr>
-                ))}</tbody>
-              </table>
-            </>
-          )}
-          {row.logicalTaskId && (
-            <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
-              {isPaused && (
-                <button type="button" className="btn-secondary" disabled={busy} onClick={() => void handleIncreaseBudget()}>
-                  <PlusCircle size={14} /> 增加预算并准备继续
-                </button>
-              )}
               <button
+                className="icon-btn usage-close-btn"
                 type="button"
-                className="btn-secondary"
-                disabled={busy}
-                onClick={() => void (async () => {
-                  setBusy(true);
-                  try {
-                    await apiClient.startNewSessionTask(row.sessionId);
-                    setActionMessage("已开启新任务边界，下一条消息将建立独立预算账本（当前账本保留存档）。");
-                  } catch (error) {
-                    setActionMessage(error instanceof Error ? error.message : "开启新任务失败");
-                  } finally {
-                    setBusy(false);
-                  }
-                })()}
+                aria-label="关闭用量"
+                onClick={() => dialog.current?.close()}
               >
-                <PlusCircle size={14} /> 开启新任务
+                <X size={16} aria-hidden="true" />
               </button>
-              <button type="button" className="btn-secondary" disabled={busy} onClick={() => void handleExportDiagnostics()}>
-                <Download size={14} /> 导出脱敏诊断
-              </button>
+            </header>
+
+            <div className="usage-scroll">
+              <section className="usage-section" data-testid="usage-cumulative-summary">
+                <div className="usage-metrics">
+                  <div className="usage-metric">
+                    <span className="usage-label">{vm.scope === "task_ledger" ? "累计输入 Token" : "本轮输入 Token"}</span>
+                    <strong className="usage-num" title={vm.summary.inputTooltip}>
+                      {vm.summary.inputParts.num}
+                      {vm.summary.inputParts.unit && <small>{vm.summary.inputParts.unit}</small>}
+                    </strong>
+                  </div>
+
+                  <div className="usage-metric">
+                    <span className="usage-label">
+                      缓存命中率
+                      {vm.summary.cache.partial && <span className="usage-inline-tag">部分</span>}
+                    </span>
+                    <strong
+                      className={`usage-num usage-cache-${vm.summary.cache.tone}`}
+                      title={vm.summary.cache.tooltip}
+                    >
+                      {vm.summary.cache.num}
+                      {vm.summary.cache.unit && <small>{vm.summary.cache.unit}</small>}
+                    </strong>
+                  </div>
+
+                  <div className="usage-metric">
+                    <span className="usage-label">{vm.summary.cost.label}</span>
+                    <strong
+                      className={`usage-num usage-cost${vm.summary.cost.isUnknown ? " is-unknown" : ""}`}
+                      title={vm.summary.cost.tooltip}
+                    >
+                      {vm.summary.cost.primaryText}
+                    </strong>
+                    {vm.summary.cost.qualifier && (
+                      <span className="usage-metric-sub" title={vm.summary.cost.tooltip}>
+                        {vm.summary.cost.qualifier}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="usage-minor">
+                  <span title={vm.summary.uncachedTooltip}>
+                    未命中 <b>{vm.summary.uncachedText}</b>
+                  </span>
+                  <span className="usage-dot" aria-hidden="true" />
+                  <span title={`输出 ${vm.summary.outputTokens.toLocaleString()} tok · 合计 ${vm.summary.totalTokens.toLocaleString()} tok`}>
+                    输出 <b>{vm.summary.outputTokens.toLocaleString()}</b>
+                  </span>
+                  <span className="usage-dot" aria-hidden="true" />
+                  <span title={`${vm.summary.durationLabel}：${vm.summary.durationVerbose}`}>
+                    {stopping ? "冻结" : "耗时"} <b>{vm.summary.durationCompact}</b>
+                  </span>
+                  {vm.summary.agentExecutions !== null && (
+                    <>
+                      <span className="usage-dot" aria-hidden="true" />
+                      <span>Agent <b>{vm.summary.agentExecutions} 次</b></span>
+                    </>
+                  )}
+                </div>
+              </section>
+
+              {vm.budgetBars.length > 0 && (
+                <section className="usage-section" data-testid="usage-budget-summary">
+                  <div className="usage-section-title">
+                    <h3>预算使用</h3>
+                    {vm.controlModeBadge && (
+                      <span
+                        className={`usage-mode-badge is-${vm.controlModeBadge.tone}`}
+                        title={vm.controlModeBadge.tooltip}
+                      >
+                        {vm.controlModeBadge.text}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="usage-budget-list">
+                    {vm.budgetBars.map(bar => (
+                      <div key={bar.dimension} className={`usage-budget-row is-${bar.status}`} data-budget-dimension={bar.dimension}>
+                        <span className="usage-budget-name">{bar.label}</span>
+                        <span className="usage-budget-value" title={bar.tooltip}>
+                          <b>{bar.usedText}</b> / {bar.limitText} · 剩 {bar.remainingText}
+                        </span>
+                        <div
+                          className="usage-track"
+                          role="progressbar"
+                          aria-label={bar.label}
+                          aria-valuemin={0}
+                          aria-valuemax={bar.ariaValueMax}
+                          aria-valuenow={bar.ariaValueNow}
+                        >
+                          <div
+                            className={`usage-fill is-${bar.fillTone}`}
+                            style={{ width: `${bar.percent.toFixed(2)}%` }}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {vm.riskNotices.length > 0 && (
+                    <div className="usage-risk-list">
+                      {vm.riskNotices.map(notice => (
+                        <div key={notice.key} className={`usage-risk-note is-${notice.severity}`} role={notice.severity === "danger" ? "alert" : undefined}>
+                          {notice.severity === "danger"
+                            ? <AlertTriangle size={13} className="usage-risk-icon" aria-hidden="true" />
+                            : <Info size={13} className="usage-risk-icon" aria-hidden="true" />}
+                          <span>
+                            {notice.lead && <strong>{notice.lead}，</strong>}
+                            {notice.text}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              )}
+
+              {vm.phases.length > 0 && (
+                <details className="usage-details" data-testid="usage-phases-details">
+                  <summary>
+                    <ChevronRight size={14} className="usage-chev" aria-hidden="true" />
+                    <span>阶段与尝试明细</span>
+                    <span className="usage-summary-end">{vm.phases.length} 个阶段</span>
+                  </summary>
+                  <div className="usage-details-body">
+                    {vm.phases.map(phase => (
+                      <div key={phase.key} className="usage-phase-item">
+                        <div className="usage-phase-top">
+                          <span className="usage-phase-title">{phase.phaseTitle}</span>
+                          <span className="usage-phase-model" title={phase.modelTitle}>{phase.modelDisplay}</span>
+                        </div>
+                        <div className="usage-phase-grid">
+                          <div className="usage-phase-cell">
+                            <span className="usage-cell-label">Agent / API</span>
+                            <b>{phase.agentApi}</b>
+                          </div>
+                          <div className="usage-phase-cell">
+                            <span className="usage-cell-label">输入</span>
+                            <b title={phase.inputTitle}>{phase.inputCompact}</b>
+                          </div>
+                          <div className="usage-phase-cell">
+                            <span className="usage-cell-label">未命中</span>
+                            <b title={phase.uncachedTitle}>{phase.uncachedCompact}</b>
+                          </div>
+                          <div className="usage-phase-cell">
+                            <span className="usage-cell-label">缓存率</span>
+                            <b className={`usage-cache-${phase.cacheTone}`} title={phase.cacheTooltip}>
+                              {phase.cacheDisplay}
+                              {phase.cachePartial && <span className="usage-inline-tag">部分</span>}
+                            </b>
+                          </div>
+                        </div>
+                        <div className="usage-phase-foot">
+                          <span className={phase.costIsUnknown ? "is-muted" : undefined} title={phase.costTooltip}>
+                            费用：{phase.costText}
+                          </span>
+                          <span title={phase.outputTitle}>输出：{phase.outputCompact}</span>
+                          {phase.incomplete && <span className="usage-inline-tag is-warn">部分统计</span>}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              )}
+
+              <details className="usage-details" data-testid="usage-turn-details">
+                <summary>
+                  <ChevronRight size={14} className="usage-chev" aria-hidden="true" />
+                  <span>本轮用量与来源</span>
+                  <span className="usage-summary-end">{vm.currentTurn.summaryEnd}</span>
+                </summary>
+                <div className="usage-details-body">
+                  <p className="usage-meta-note usage-scope-hint">{vm.currentTurn.scopeHint}</p>
+                  <div className="usage-diag-grid">
+                    <span>本轮已记录 Token</span>
+                    <b>{vm.currentTurn.totalTokens.toLocaleString()}</b>
+                    <span>本轮输入 / 输出</span>
+                    <b>{vm.currentTurn.inputTokens.toLocaleString()} / {vm.currentTurn.outputTokens.toLocaleString()}</b>
+                    <span>本轮调用次数</span>
+                    <b>{vm.currentTurn.calls}</b>
+                    {vm.controlModeLabel && (
+                      <>
+                        <span>控制模式</span>
+                        <b>{vm.controlModeLabel}</b>
+                      </>
+                    )}
+                  </div>
+
+                  {vm.currentTurn.sources.length > 0 && (
+                    <div className="usage-source-list" aria-label="本轮来源明细">
+                      <div className="usage-source-head">
+                        <span>来源</span>
+                        <span>调用</span>
+                        <span>输入</span>
+                        <span>输出</span>
+                      </div>
+                      {vm.currentTurn.sources.map(src => (
+                        <div key={src.key} className="usage-source-row">
+                          <span className="usage-source-name">
+                            {src.label}
+                            {src.partial && <span className="usage-inline-tag">部分</span>}
+                          </span>
+                          <span>{src.calls}</span>
+                          <span>{src.inputText}</span>
+                          <span>{src.outputText}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <p className="usage-meta-note">
+                    缓存率仅统计上游真实上报字段；同一任务的返工与续发计入累计账本，并行耗时只计一次。诊断导出包含会话连续性及前缀失效归因，不含 API Key、鉴权头或源码正文。
+                  </p>
+                </div>
+              </details>
             </div>
-          )}
-          {actionMessage && <p className="usage-note">{actionMessage}</p>}
-          {row.partialCalls > 0 && <p className="usage-note">{row.partialCalls} 次调用正在执行或缺少完整用量，合计仅含已报告的 Token。</p>}
-          <p>同一任务的返工与续发计入累计账本，并行耗时只计一次。导出诊断不包含 API Key、鉴权头或源码正文。</p>
-        </div>
-      </dialog>}
+
+            <footer className="usage-foot">
+              {row.logicalTaskId && (
+                <div className="usage-actions">
+                  {vm.isPaused && (
+                    <button
+                      type="button"
+                      className="usage-btn is-primary"
+                      disabled={busy}
+                      onClick={() => void handleIncreaseBudget()}
+                    >
+                      <PlusCircle size={14} aria-hidden="true" />
+                      <span>增加预算并准备继续</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="usage-btn"
+                    disabled={busy}
+                    onClick={() => void handleStartNewTask()}
+                  >
+                    <PlusCircle size={14} aria-hidden="true" />
+                    <span>开启新任务</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="usage-btn is-secondary"
+                    disabled={busy}
+                    onClick={() => void handleExportDiagnostics()}
+                  >
+                    <Download size={14} aria-hidden="true" />
+                    <span>导出脱敏诊断</span>
+                  </button>
+                </div>
+              )}
+
+              {actionFeedback && (
+                <div
+                  className={`usage-feedback is-${actionFeedback.tone}`}
+                  role={actionFeedback.tone === "error" ? "alert" : "status"}
+                  aria-live="polite"
+                >
+                  {actionFeedback.tone === "success"
+                    ? <Check size={13} aria-hidden="true" />
+                    : <AlertCircle size={13} aria-hidden="true" />}
+                  <span>{actionFeedback.text}</span>
+                </div>
+              )}
+
+              {row.partialCalls > 0 && (
+                <p className="usage-meta-note usage-partial-note">
+                  本轮有 {row.partialCalls} 次调用正在执行或缺少完整用量，合计仅含已上报 Token。
+                </p>
+              )}
+            </footer>
+          </div>
+        </dialog>
+      )}
     </>
   );
 }
