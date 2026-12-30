@@ -1331,24 +1331,197 @@ test('任务状态补缺保留运行中阶段、排队工作与真实首错，�
   ];
   const stage = {
     phase: 'implementing', role: 'backend', round: 1, harnessId: 'claude-code', modelId: 'mock',
-    summary: '正在实现支付重试',
+    summary: '',
   };
   const workflow = {
     sessionId: 's', turnId: 'start', status: 'implementing', currentPhase: 'implementing', round: 2, reviews: [],
     stages: [
       { ...stage, id: 'stage-running', status: 'running' },
-      { ...stage, id: 'stage-queued', phase: 'reviewing', role: 'reviewer', status: 'queued', summary: '等待审测' },
+      { ...stage, id: 'stage-queued', phase: 'reviewing', role: 'reviewer', status: 'queued' },
       { ...stage, id: 'stage-done', status: 'completed', summary: '已经完成' },
       { ...stage, id: 'stage-stale', status: 'running', summary: '旧尝试不应恢复', invalidatedAt: '2026-12-30T01:00:00Z' },
     ],
   };
   const items = collectTaskState({ events, sessionId: 's', startTurnId: 'start', workflow });
   assert.ok(items.open.includes('工作流当前阶段 implementing（第 2 轮）'));
-  assert.ok(items.open.some(item => /阶段进行中 implementing\/backend.*stage-running.*正在实现支付重试/u.test(item)));
-  assert.ok(items.open.some(item => /阶段排队中 reviewing\/reviewer.*stage-queued.*等待审测/u.test(item)));
+  assert.ok(items.open.some(item => /阶段进行中 implementing\/backend.*stage-running.*状态待核对/u.test(item)));
+  assert.ok(items.open.some(item => /阶段排队中 reviewing\/reviewer.*stage-queued.*状态待核对/u.test(item)));
   assert.doesNotMatch(items.open.join('\n'), /已经完成|旧尝试不应恢复/u);
   assert.deepEqual(items.evidence, [
     '失败：run_shell：退出码 1：AssertionError: expected 2 [已隐藏]',
     '最近检查点 事件 #3',
   ]);
+});
+
+test('任务状态补缺保留终态失败 Worker 的最新有效失败阶段', () => {
+  const base = {
+    phase: 'implementing', role: 'backend', round: 2, harnessId: 'codex', modelId: 'mock',
+  };
+  const workflow = {
+    sessionId: 's', turnId: 'start', status: 'halted', currentPhase: 'halted', round: 2, planVersion: 2,
+    reviews: [], errorMessage: '运行已停止',
+    stages: [
+      { ...base, id: 'stage-old-failed', round: 1, status: 'failed', summary: '旧尝试失败' },
+      { ...base, id: 'stage-failed', status: 'failed', summary: 'TypeError: cannot read retry state' },
+      { ...base, id: 'stage-completed', role: 'frontend', status: 'completed', summary: '已经完成' },
+      { ...base, id: 'stage-cancelled', role: 'reviewer', status: 'cancelled', summary: '已取消' },
+      { ...base, id: 'stage-stale', status: 'failed', summary: '作废失败', invalidatedAt: '2026-12-30T01:00:00Z' },
+    ],
+  };
+  const items = collectTaskState({ sessionId: 's', startTurnId: 'start', events: [], workflow });
+  assert.deepEqual(items.open, [
+    '阶段失败 implementing/backend 第 2 轮（stage-failed）：TypeError: cannot read retry state',
+  ]);
+  assert.doesNotMatch(items.open.join('\n'), /旧尝试失败|已经完成|已取消|作废失败/u);
+
+  const rerun = collectTaskState({
+    sessionId: 's', startTurnId: 'start', events: [],
+    workflow: {
+      ...workflow,
+      stages: [
+        { ...base, id: 'stage-old-failed', round: 1, status: 'failed', summary: '旧尝试失败' },
+        {
+          ...base, id: 'stage-retry-completed', phase: 'fixing', status: 'completed',
+          summary: '重跑成功', finishedAt: '2026-12-30T00:10:00Z',
+        },
+      ],
+      reviews: [{
+        round: 2, planVersion: 2, passed: false, finishedAt: '2026-12-30T00:11:00Z',
+        issues: [{ severity: 'major', id: 'review-1', summary: '仍需修复审测问题' }],
+      }],
+    },
+  });
+  assert.deepEqual(rerun.open, ['审测待核对 review-1 仍需修复审测问题'],
+    '同一角色成功重跑后只保留当前审测问题，不恢复已经解决的旧失败');
+});
+
+test('终态失败阶段按节点归并，保留并行失败、取消重跑前失败及同角色不同审测节点', () => {
+  const base = {
+    phase: 'implementing', role: 'backend', round: 2, harnessId: 'codex', modelId: 'mock',
+  };
+  const collect = (stages, nodes = []) => collectTaskState({
+    sessionId: 's', startTurnId: 'start', events: [],
+    workflow: {
+      sessionId: 's', turnId: 'start', status: 'halted', currentPhase: 'halted', round: 2, reviews: [],
+      graphSnapshot: nodes.length ? { nodes } : undefined, stages,
+    },
+  }).open;
+
+  assert.deepEqual(collect([
+    { ...base, id: 'frontend-failed', role: 'frontend', status: 'failed', summary: '前端编译失败' },
+    { ...base, id: 'backend-failed', status: 'failed', summary: '后端测试失败' },
+    { ...base, id: 'backend-retry-cancelled', status: 'cancelled', summary: '重跑已取消' },
+  ]), [
+    '阶段失败 implementing/frontend 第 2 轮（frontend-failed）：前端编译失败',
+    '阶段失败 implementing/backend 第 2 轮（backend-failed）：后端测试失败',
+  ], '并行角色失败都保留，取消重跑不抹掉此前未决失败');
+
+  const review = {
+    ...base, phase: 'reviewing', role: 'reviewer', round: 1,
+  };
+  const reviewNodes = [
+    { id: 'check-api', role: 'custom' },
+    { id: 'check-ui', role: 'custom' },
+  ];
+  assert.deepEqual(collect([
+    { ...review, id: 'review-api', nodeId: 'check-api', status: 'failed', summary: 'API 审测失败' },
+    { ...review, id: 'review-ui', nodeId: 'check-ui', status: 'failed', summary: 'UI 审测失败' },
+  ], reviewNodes), [
+    '阶段失败 reviewing/reviewer 第 1 轮（review-api，节点 check-api）：API 审测失败',
+    '阶段失败 reviewing/reviewer 第 1 轮（review-ui，节点 check-ui）：UI 审测失败',
+  ], '同角色不同 nodeId 不得互相覆盖');
+
+  assert.deepEqual(collect([
+    { ...review, id: 'review-api', nodeId: 'check-api', status: 'failed', summary: 'API 审测失败' },
+    { ...review, id: 'review-ui', nodeId: 'check-ui', status: 'completed', summary: 'UI 审测通过' },
+  ], reviewNodes), [
+    '阶段失败 reviewing/reviewer 第 1 轮（review-api，节点 check-api）：API 审测失败',
+  ], '一个审测节点完成不代表另一个节点恢复');
+  assert.deepEqual(collect([
+    { ...review, id: 'review-api', nodeId: 'check-api', status: 'failed', summary: 'API 审测失败' },
+    { ...review, id: 'review-api-retry', nodeId: 'check-api', status: 'completed', summary: 'API 重测通过' },
+  ], reviewNodes), [], '同一节点后续完成后不再恢复旧失败');
+  assert.deepEqual(collect([
+    { ...base, id: 'backend-legacy-failed', status: 'failed', summary: '旧版失败' },
+    {
+      ...base, id: 'backend-retry-completed', nodeId: 'backend-node', status: 'completed',
+      summary: '重跑成功',
+    },
+  ], [{ id: 'backend-node', role: 'backend' }]), [],
+  '缺 nodeId 的旧标准阶段与带标准节点 ID 的成功重跑属于同一执行单元');
+});
+
+test('任务状态补缺按诊断强度从 stdout 与 stderr 取证，并优先保留原始输出', () => {
+  const evidence = output => collectTaskState({
+    sessionId: 's',
+    events: [
+      { sessionId: 's', seq: 1, type: 'user_message', payload: { turnId: 't', content: '运行测试' } },
+      {
+        sessionId: 's', seq: 2, type: 'tool_result',
+        payload: { turnId: 't', toolName: 'run_shell', ok: false, output },
+      },
+    ],
+  }).evidence[0];
+  assert.match(evidence({
+    exitCode: 1, timedOut: false,
+    stdout: '=== RUN TestRetry\n--- FAIL: TestRetry (0.00s)\n',
+    stderr: '',
+  }), /--- FAIL: TestRetry/u, '识别只在 stdout 输出的 Go 失败');
+  assert.match(evidence({
+    exitCode: 1, timedOut: false,
+    stdout: 'Traceback (most recent call last):\n  File "retry.py", line 8\nValueError: invalid literal\n',
+    stderr: '',
+  }), /ValueError: invalid literal/u, '识别只在 stdout 输出的 Python 异常');
+  const typescript = evidence({
+    exitCode: 1, timedOut: false,
+    stdout: 'src/retry.ts(12,5): error TS2322: Type number is not assignable to string',
+    stderr: 'warning: error listener fallback is disabled',
+  });
+  assert.match(typescript, /error TS2322/u, '结构化编译错误优先于 warning');
+  assert.doesNotMatch(typescript, /warning/u);
+  assert.match(evidence({
+    exitCode: 1, timedOut: false,
+    stdout: 'Compiling retry\nthen linking',
+    stderr: '',
+    summary: '命令执行失败或超时',
+  }), /Compiling retry/u, '缺少诊断行时先保留首条原始输出');
+  const zeroSummary = evidence({
+    exitCode: 1, timedOut: false,
+    stdout: 'Found 0 errors, 0 warnings',
+    stderr: 'ENOENT: no such file or directory, open missing.json',
+  });
+  assert.match(zeroSummary, /ENOENT: no such file or directory/u);
+  assert.doesNotMatch(zeroSummary, /Found 0 errors/u, '零错误统计不能被当成失败证据');
+  assert.match(evidence({
+    exitCode: 1, timedOut: false,
+    stdout: 'Compiling retry',
+    stderr: '',
+    errorMessage: '没有找到可用的终端程序',
+  }), /没有找到可用的终端程序/u, '无结构化诊断时优先保留显式错误信息');
+  const zeroWithExplicit = evidence({
+    exitCode: 1, timedOut: false,
+    stdout: 'Found 0 errors, 0 warnings',
+    stderr: '',
+    errorMessage: '没有找到可用的终端程序',
+  });
+  assert.match(zeroWithExplicit, /没有找到可用的终端程序/u);
+  assert.doesNotMatch(zeroWithExplicit, /Found 0 errors/u);
+  const zeroOnly = evidence({
+    exitCode: 1, timedOut: false,
+    stdout: 'Found 0 errors, 0 warnings',
+    stderr: '等待终端结果',
+  });
+  assert.match(zeroOnly, /等待终端结果/u, '零错误统计不得抢占首条原始输出回退');
+  assert.match(evidence({
+    exitCode: 1, timedOut: false,
+    stdout: '共 10 个错误',
+    stderr: 'warning: retry delayed',
+  }), /共 10 个错误/u, '中文非零错误数量不能被当成零错误过滤');
+  const configKey = evidence({
+    exitCode: 1, timedOut: false,
+    stdout: 'Compilation failed',
+    stderr: 'ENABLE_CACHE: false',
+  });
+  assert.match(configKey, /Compilation failed/u);
+  assert.doesNotMatch(configKey, /ENABLE_CACHE/u, '全大写配置键不是 OS 错误码');
 });

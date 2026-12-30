@@ -539,6 +539,11 @@ test('摘要逐字核对同前缀纠正，长消息尾部不丢，已覆盖最�
   const merged = supplementSummaryText('概要', [{ ...messages[0], instruction: true, content: instruction }]);
   assert.ok(merged.includes(instruction));
   assert.equal(supplementSummaryText(merged, [{ ...messages[0], instruction: true, content: instruction }]), merged);
+  const multiline = '请修复重复扣款\n' + '不要改变公开接口，保持现有调用方式'.repeat(12) + '\n最后不要推送';
+  const multilineSummary = '摘要如下：\n' + multiline + '\n其余略。';
+  assert.equal(supplementSummaryText(multilineSummary, [{
+    role: 'user', instruction: true, content: multiline, turnId: 't', seq: 1,
+  }]), multilineSummary, '摘要保留原换行时也不得重复追加同一条长要求');
   const longMessage = uncompressedMessages([{
     sessionId: 's', seq: 1, type: 'user_message', payload: { turnId: 't', content: instruction },
   }], 0);

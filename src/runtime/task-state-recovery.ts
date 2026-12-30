@@ -46,17 +46,74 @@ function clip(text: unknown, max = ITEM_CHARS): string {
   return line.length > max ? line.slice(0, max) + '…' : line;
 }
 
-function firstLine(text: unknown): string {
-  return typeof text === 'string' ? (text.split(/\r?\n/u).find(item => item.trim()) ?? '') : '';
+function firstMeaningfulLine(text: unknown): string {
+  return boundedLines(text).find(line => !isZeroFailureOnly(line)) ?? '';
 }
 
-const failureLine = /(?:^|\b)(?:error|failed|failure|exception|panic|assert(?:ion)?(?:error)?|timeout|timed out|not ok)\b|[✖✗]|错误|失败|异常|超时/iu;
+const warningLine = /^\s*(?:warn(?:ing)?\b|\[warn(?:ing)?\]|⚠)/iu;
+const strongFailureLine = /(?:^\s*---\s*FAIL\b|^\s*FAIL(?:ED)?\b|\bnot ok\s+\d+\b|\b[A-Z][A-Za-z0-9_]*(?:Error|Exception)\b|\bpanicked\b|\bpanic\s*:|\berror(?:\s*\[[A-Z]+\d+\])?\s*:|\berror\s+(?:TS|CS)\d+\b|\b(?:npm\s+ERR!|ERR_[A-Z0-9_]+)\b)/u;
+const osErrorLine = /\b(?:ENOENT|EACCES|EPERM|ETIMEDOUT|ECONNREFUSED|ECONNRESET|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|EADDRINUSE|EADDRNOTAVAIL|ENOSPC|ENOMEM|EMFILE|ENFILE|EBUSY|EAGAIN|EINVAL|EISDIR|ENOTDIR|EEXIST|EROFS|EPIPE|EIO|EBADF|EFAULT|ENOTEMPTY|ENAMETOOLONG|ELOOP)\b(?=\s*:)/u;
+const genericFailureLine = /(?:^|\b)(?:error|errors|failed|failing|failure|exception|panic|assert(?:ion)?(?:error)?|timeout|timed out|not ok)\b|[✖✗]|错误|失败|异常|超时/iu;
+const zeroFailurePhrase = /\b(?:0|zero|no)\s+(?:errors?|failures?|failed(?:\s+(?:tests?|cases?))?|exceptions?)\b|(?<!\d)0\s*(?:个|项)?\s*(?:错误|失败|异常)|(?:零|无|没有)\s*(?:个|项)?\s*(?:错误|失败|异常)/giu;
+const SCAN_PREFIX_CHARS = 49_152;
+const SCAN_SUFFIX_CHARS = 16_384;
+const MAX_SCANNED_LINE_CHARS = 1_024;
 
-/** 控制日志可能很长；只扫描前后有界片段，优先给出能定位问题的第一行。 */
-function firstProblemLine(text: unknown): string {
-  if (typeof text !== 'string' || !text) return '';
-  const sample = text.length > 65_536 ? `${text.slice(0, 49_152)}\n${text.slice(-16_384)}` : text;
-  return sample.split(/\r?\n/u).find(line => failureLine.test(line))?.trim() ?? '';
+function boundedLines(text: unknown): string[] {
+  if (typeof text !== 'string' || !text) return [];
+  const parts = text.length > SCAN_PREFIX_CHARS + SCAN_SUFFIX_CHARS
+    ? [text.slice(0, SCAN_PREFIX_CHARS), text.slice(-SCAN_SUFFIX_CHARS)]
+    : [text];
+  return parts.flatMap(part => part.split(/\r?\n/u))
+    .map(line => line.trim().slice(0, MAX_SCANNED_LINE_CHARS))
+    .filter(Boolean);
+}
+
+function withoutZeroFailurePhrases(line: string): string {
+  return line.replace(zeroFailurePhrase, '');
+}
+
+function isZeroFailureOnly(line: string): boolean {
+  const remaining = withoutZeroFailurePhrases(line);
+  return remaining !== line && !strongFailureLine.test(remaining) && !osErrorLine.test(remaining) &&
+    !genericFailureLine.test(remaining);
+}
+
+/**
+ * 1 = warning，2 = 普通失败语义词，3 = 编译器/测试框架/运行时结构化诊断。
+ * warning 即使含 error 字样也不能压过真实的编译或测试错误。
+ */
+function diagnosticScore(line: string): number {
+  if (warningLine.test(line)) return 1;
+  if (strongFailureLine.test(line) || osErrorLine.test(line)) return 3;
+  if (genericFailureLine.test(withoutZeroFailurePhrases(line))) return 2;
+  return 0;
+}
+
+/**
+ * stdout/stderr 没有统一时间戳，不能默认 stderr 更权威。先按诊断强度比较两边，
+ * 再退回首条非空原始输出，最后才使用工具生成的通用摘要。
+ */
+function failureDetailLine(output: Record<string, unknown> | undefined, payload: HistoryEvent['payload']): string {
+  const rawOutputs = [output?.aggregatedOutput, output?.stdout, output?.stderr];
+  const explicitErrors = [output?.errorMessage, payload.errorMessage];
+  let best: { line: string; score: number } | undefined;
+  let firstRaw = '';
+  let firstExplicit = '';
+  for (const source of [...rawOutputs, ...explicitErrors]) {
+    for (const line of boundedLines(source)) {
+      if (isZeroFailureOnly(line)) continue;
+      if (rawOutputs.includes(source) && !firstRaw) firstRaw = line;
+      if (explicitErrors.includes(source) && !firstExplicit) firstExplicit = line;
+      const score = diagnosticScore(line);
+      if (score > 0 && (!best || score > best.score)) best = { line, score };
+    }
+  }
+  if (best?.score === 3) return best.line;
+  if (firstExplicit) return firstExplicit;
+  if (best) return best.line;
+  if (firstRaw) return firstRaw;
+  return firstMeaningfulLine(output?.summary) || firstMeaningfulLine(payload.summary);
 }
 
 /** 从来源白名单提取任务状态条目；返回值为空表示目标端没有需要补的缺项。 */
@@ -98,10 +155,7 @@ export function collectTaskState(input: TaskStateInput): TaskStateItems {
         const code = output?.exitCode ?? output?.exit_code;
         const exit = typeof code === 'number' && Number.isSafeInteger(code) ? code : undefined;
         if (payload.ok === false || output?.timedOut === true || (exit !== undefined && exit !== 0)) {
-          const detail = clip(firstLine(output?.errorMessage) || firstLine(payload.errorMessage) ||
-            firstProblemLine(output?.stderr) || firstProblemLine(output?.stdout) ||
-            firstProblemLine(output?.aggregatedOutput) || firstLine(output?.stderr) ||
-            firstLine(output?.summary) || firstLine(output?.aggregatedOutput) || firstLine(payload.summary), 160);
+          const detail = clip(failureDetailLine(output, payload), 160);
           const status = [exit !== undefined ? '退出码 ' + exit : '', output?.timedOut === true ? '超时' : ''].filter(Boolean);
           if (detail && covered(detail) && status.every(covered)) break;
           const item = [clip(payload.toolName, 60), ...status, detail].filter(Boolean).join('：');
@@ -145,6 +199,31 @@ export function collectTaskState(input: TaskStateInput): TaskStateItems {
         const summary = clip(stage.summary, 120) || '状态待核对';
         const item = '阶段' + state + ' ' + stage.phase + '/' + stage.role + ' 第 ' + stage.round +
           ' 轮（' + clip(stage.id, 60) + '）：' + summary;
+        if (!covered(item)) open.push(item);
+      }
+    } else if (run.status === 'failed' || run.status === 'halted') {
+      // 专项审测等 custom 节点共享 role，以节点身份区分；标准角色节点与缺 nodeId 的旧记录统一按角色归并。
+      // cancelled/queued/running 不覆盖既有未决失败，只有同节点后续完成才算解决。
+      const nodeRoles = new Map((run.graphSnapshot?.nodes ?? []).map(node => [node.id, node.role]));
+      const latestTerminal = new Map<string, { stage: WorkflowRun['stages'][number]; index: number }>();
+      run.stages.forEach((stage, index) => {
+        if (stage.invalidatedAt || (stage.status !== 'completed' && stage.status !== 'failed')) return;
+        const unit = stage.nodeId && nodeRoles.get(stage.nodeId) === 'custom'
+          ? 'node:' + stage.nodeId : 'role:' + stage.role;
+        latestTerminal.set(unit, { stage, index });
+      });
+      const failedStages = [...latestTerminal.values()]
+        .filter(({ stage }) => stage.status === 'failed')
+        .sort((left, right) => left.index - right.index)
+        .map(({ stage }) => stage);
+      for (const failedStage of failedStages) {
+        const summary = clip(failedStage.summary, 160) || clip(run.errorMessage, 160) || '未记录失败摘要';
+        const location = [
+          clip(failedStage.id, 60),
+          ...(failedStage.nodeId ? ['节点 ' + clip(failedStage.nodeId, 60)] : []),
+        ].filter(Boolean).join('，');
+        const item = '阶段失败 ' + failedStage.phase + '/' + failedStage.role + ' 第 ' + failedStage.round +
+          ' 轮（' + location + '）：' + summary;
         if (!covered(item)) open.push(item);
       }
     }
