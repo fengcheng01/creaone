@@ -850,3 +850,129 @@ test('P1-6 / P2-1 / P2-2 独立复现：已派发后中止保留请求与未知�
   assert.doesNotMatch(agentLoopSrc, /request\.permissionCap, request\.botId, undefined, undefined, undefined, 'manual_only'/u);
   assert.doesNotMatch(agentLoopSrc, /if \(!worker\) \{\s*const loadSkillSpec = createLoadSkillToolSpec/u);
 });
+
+test('P1 独立复现：超过 512 笔结算明细淘汰后，原币种、冻结汇率换算、阶段/轮次汇总与重复结算去重全部守恒', t => {
+  const { home, store } = withStore(t);
+  let currentUsdToCny = 7;
+  let provideRates = true;
+  const makeLedger = (persistence) => new TaskBudgetLedger({
+    persistence,
+    defaultLimitOverride: () => ({
+      maxGenerationRequests: 2000,
+      maxTotalInputTokens: 1_000_000,
+      maxUncachedInputTokens: 1_000_000,
+      maxCostUsd: 2000,
+    }),
+    unifiedPricingResolver: () => ({
+      currency: 'USD',
+      billingMode: 'payg',
+      inputPerMillion: 1_000_000,
+      outputPerMillion: 0,
+      source: 'provider_quote',
+      verified: true,
+    }),
+    exchangeRateProvider: () => provideRates
+      ? buildBidirectionalUsdCnyRates(currentUsdToCny, {
+          updatedAt: '2026-12-30T00:00:00Z',
+          effectiveDate: '2026-12-30',
+          source: 'manual',
+        })
+      : [],
+  });
+
+  const ledger = makeLedger(store);
+  const baseCtx = {
+    logicalTaskId: 'task-evict-513',
+    kind: 'chat_standard',
+    sessionId: 'sess-evict-513',
+    turnId: 'turn-long',
+    harnessId: 'creaone-native',
+    modelSource: 'creaone',
+    providerId: 'p1',
+    providerName: 'P1',
+    modelId: 'm1',
+    controlMode: 'enforced_pre_request',
+  };
+
+  // 第 1 笔走 planning 阶段（稍后将成为最早被淘汰的旧阶段请求），第 2~512 笔走 main 阶段，全部 $1、冻结汇率 7
+  for (let i = 1; i <= 512; i++) {
+    const reqCtx = { ...baseCtx, phase: i === 1 ? 'planning' : 'main' };
+    const r = ledger.reserveRequest(reqCtx, { requestId: `req-${i}`, estimatedInputTokens: 1, maxOutputTokens: 1 });
+    r.settle({ requestId: `req-${i}`, source: 'provider', inputTokens: 1, outputTokens: 0, cacheReported: false, outcome: 'complete' });
+  }
+
+  const ratesAt8 = buildBidirectionalUsdCnyRates(8, {
+    updatedAt: '2026-12-31T00:00:00Z',
+    effectiveDate: '2026-12-31',
+    source: 'live',
+  });
+  const at512 = ledger.sessionCostSummary('sess-evict-513', 'turn-long', { targetCurrency: 'CNY', fallbackRates: ratesAt8 });
+  assert.equal(at512.sessionCostSummary.byCurrency.USD?.total, 512);
+  assert.equal(at512.sessionCostSummary.convertedEstimate?.total, 3584);
+  assert.equal(at512.sessionCostSummary.convertedEstimate?.rateBasis, 'historical_snapshot');
+
+  // 第 513 笔：现时汇率调整为 8，触发淘汰第 1 笔（planning 阶段 $1@7）出有限 settledRequests 窗口
+  currentUsdToCny = 8;
+  const r513 = ledger.reserveRequest({ ...baseCtx, phase: 'main' }, { requestId: 'req-513', estimatedInputTokens: 1, maxOutputTokens: 1 });
+  r513.settle({ requestId: 'req-513', source: 'provider', inputTokens: 1, outputTokens: 0, cacheReported: false, outcome: 'complete' });
+
+  const persistedAfter513 = store.loadTaskBudgetLedger('task-evict-513');
+  assert.equal(Object.keys(persistedAfter513?.settledRequests ?? {}).length, 512, '活跃明细窗口必须保持 512 不膨胀');
+  assert.equal(persistedAfter513?.settledRequests?.['req-1'], undefined, '第 1 笔应已从活跃窗口淘汰');
+
+  const snap513 = ledger.snapshot('task-evict-513', { targetCurrency: 'CNY', fallbackRates: ratesAt8 });
+  assert.equal(snap513?.used.generationRequests, 513);
+  assert.equal(snap513?.used.knownCostUsd, 513);
+  assert.equal(snap513?.used.costSummary?.byCurrency.USD?.total, 513, '展示原币种费用必须完整等于 513');
+  assert.equal(snap513?.used.costSummary?.convertedEstimate?.total, 3592, '512*7 + 1*8 = 3592，被淘汰的第 1 笔保持 ¥7 不被挤掉或改写');
+  assert.equal(snap513?.used.costSummary?.convertedEstimate?.rateBasis, 'historical_snapshot');
+
+  const session513 = ledger.sessionCostSummary('sess-evict-513', 'turn-long', { targetCurrency: 'CNY', fallbackRates: ratesAt8 });
+  assert.equal(session513.sessionCostSummary.byCurrency.USD?.total, 513);
+  assert.equal(session513.sessionCostSummary.convertedEstimate?.total, 3592);
+  assert.equal(session513.turnCostSummary.byCurrency.USD?.total, 513, '同轮次超 512 笔累计同样不得少计');
+  assert.equal(session513.turnCostSummary.convertedEstimate?.total, 3592);
+
+  // 阶段级汇总：被完全淘汰出活跃窗口的 planning 阶段仍保留 $1，main 阶段为 $512
+  const bds = ledger.breakdowns('task-evict-513');
+  const planning = bds.find(b => b.phase === 'planning');
+  const main = bds.find(b => b.phase === 'main');
+  assert.equal(planning?.costSummary?.byCurrency.USD?.total, 1, '已全部淘汰的 planning 阶段费用不得归零');
+  assert.equal(main?.costSummary?.byCurrency.USD?.total, 512);
+
+  // 重复结算校验：内存态与重启重新加载后，重放已淘汰的 req-1 必须被幂等拦截
+  const replayMem = ledger.reserveRequest({ ...baseCtx, phase: 'planning' }, { requestId: 'req-1', estimatedInputTokens: 1, maxOutputTokens: 1 });
+  replayMem.settle({ requestId: 'req-1', source: 'provider', inputTokens: 1, outputTokens: 0, cacheReported: false, outcome: 'complete' });
+  assert.equal(ledger.snapshot('task-evict-513')?.used.generationRequests, 513, '内存态重放已淘汰 req-1 不得双计');
+  assert.equal(ledger.snapshot('task-evict-513')?.used.costSummary?.byCurrency.USD?.total, 513);
+
+  const reopenedStore = new Store(home);
+  try {
+    const reloadedLedger = makeLedger(reopenedStore);
+    const replayDisk = reloadedLedger.reserveRequest({ ...baseCtx, phase: 'planning' }, { requestId: 'req-1', estimatedInputTokens: 1, maxOutputTokens: 1 });
+    replayDisk.settle({ requestId: 'req-1', source: 'provider', inputTokens: 1, outputTokens: 0, cacheReported: false, outcome: 'complete' });
+    const afterReload = reloadedLedger.snapshot('task-evict-513', { targetCurrency: 'CNY', fallbackRates: ratesAt8 });
+    assert.equal(afterReload?.used.generationRequests, 513, '重启后重放已淘汰 req-1 不得双计');
+    assert.equal(afterReload?.used.costSummary?.byCurrency.USD?.total, 513);
+    assert.equal(afterReload?.used.costSummary?.convertedEstimate?.total, 3592);
+  } finally {
+    reopenedStore.close();
+  }
+
+  // 验证无快照记录被淘汰后标注为 mixed 并走 fallbackRates
+  const mixedLedger = makeLedger(store);
+  const mixedCtx = { ...baseCtx, logicalTaskId: 'task-evict-mixed', sessionId: 'sess-evict-mixed', turnId: 'turn-mixed', phase: 'main' };
+  provideRates = false;
+  const rm1 = mixedLedger.reserveRequest(mixedCtx, { requestId: 'm-1', estimatedInputTokens: 1, maxOutputTokens: 1 });
+  rm1.settle({ requestId: 'm-1', source: 'provider', inputTokens: 1, outputTokens: 0, cacheReported: false, outcome: 'complete' });
+  provideRates = true;
+  currentUsdToCny = 7;
+  for (let i = 2; i <= 513; i++) {
+    const r = mixedLedger.reserveRequest(mixedCtx, { requestId: `m-${i}`, estimatedInputTokens: 1, maxOutputTokens: 1 });
+    r.settle({ requestId: `m-${i}`, source: 'provider', inputTokens: 1, outputTokens: 0, cacheReported: false, outcome: 'complete' });
+  }
+  const mixedSnap = mixedLedger.snapshot('task-evict-mixed', { targetCurrency: 'CNY', fallbackRates: ratesAt8 });
+  assert.equal(mixedSnap?.used.costSummary?.byCurrency.USD?.total, 513);
+  assert.equal(mixedSnap?.used.costSummary?.convertedEstimate?.total, 512 * 7 + 1 * 8);
+  assert.equal(mixedSnap?.used.costSummary?.convertedEstimate?.rateBasis, 'mixed');
+});

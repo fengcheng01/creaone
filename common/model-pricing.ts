@@ -1035,8 +1035,88 @@ export function attachConvertedCostEstimate(
   };
 }
 
+/** 已归档历史请求的按目标显示币种冻结汇率聚合桶（与有限明细窗口解耦，O(1) 体积）。 */
+export interface ArchivedConversionBucket {
+  /** 按结算时冻结汇率换算后的目标币种累加总额（定点 1e8 缩放防浮点累计误差）。 */
+  snapshotConvertedTotal: number;
+  /** 参与冻结快照换算的去重汇率列表（上限保留 32 条代表汇率，防极端长任务膨胀）。 */
+  snapshotRatesUsed: ExchangeRateRef[];
+  /** 结算时缺少目标币种冻结快照的原币种累加总额（展示时走 fallbackRates 并标 current_reference/mixed）。 */
+  fallbackSourceTotals: Record<string, number>;
+  /** 原币种本身就是目标币种的已归档累加总额（绝不重复换算）。 */
+  nativeTargetTotal: number;
+  /** 是否存在与目标币种不同的已归档有金额请求。 */
+  sawForeignCurrency: boolean;
+}
+
+export type ArchivedConversionLedger = Record<string, ArchivedConversionBucket>;
+
+const MAX_ARCHIVED_SNAPSHOT_RATES = 32;
+
+function exchangeRateKey(rate: ExchangeRateRef): string {
+  return `${normalizeCurrencyCode(rate.from)}->${normalizeCurrencyCode(rate.to)}:${rate.rate}:${rate.effectiveDate ?? ''}:${rate.source}`;
+}
+
+/**
+ * 将一条被淘汰出有限明细窗口的历史请求并入冻结汇率归档账本（原地更新并返回）。
+ * - 原币种等于目标币种时累加到 nativeTargetTotal，绝不重复换算；
+ * - 异币种有冻结快照时立即按冻结汇率定点累加到 snapshotConvertedTotal，后续现时汇率变化永不改写；
+ * - 异币种无冻结快照时累加原币种到 fallbackSourceTotals，展示时再按 fallbackRates 换算并标注 mixed/current_reference。
+ */
+export function addBreakdownToArchivedConversionLedger(
+  ledger: ArchivedConversionLedger,
+  breakdown: RequestCostBreakdown,
+  defaultTargetCurrencies: readonly string[] = ['USD', 'CNY'],
+): ArchivedConversionLedger {
+  if (breakdown.total === null || !Number.isFinite(breakdown.total)) return ledger;
+  const srcCurrency = normalizeCurrencyCode(breakdown.currency, 'USD');
+  const targets = new Set<string>(defaultTargetCurrencies.map(c => normalizeCurrencyCode(c, 'USD')));
+  for (const r of breakdown.exchangeRatesSnapshot ?? []) {
+    targets.add(normalizeCurrencyCode(r.to, 'USD'));
+  }
+
+  for (const target of targets) {
+    let bucket = ledger[target];
+    if (!bucket) {
+      bucket = {
+        snapshotConvertedTotal: 0,
+        snapshotRatesUsed: [],
+        fallbackSourceTotals: {},
+        nativeTargetTotal: 0,
+        sawForeignCurrency: false,
+      };
+      ledger[target] = bucket;
+    }
+    if (srcCurrency === target) {
+      const scaled = Math.round(bucket.nativeTargetTotal * 100_000_000) + Math.round(breakdown.total * 100_000_000);
+      bucket.nativeTargetTotal = roundCostAmount(scaled / 100_000_000);
+      continue;
+    }
+    bucket.sawForeignCurrency = true;
+    const snapRate = breakdown.exchangeRatesSnapshot?.find(r =>
+      normalizeCurrencyCode(r.from) === srcCurrency &&
+      normalizeCurrencyCode(r.to) === target &&
+      Number.isFinite(r.rate) && r.rate > 0,
+    );
+    if (snapRate) {
+      const scaled = Math.round(bucket.snapshotConvertedTotal * 100_000_000) + Math.round(breakdown.total * snapRate.rate * 100_000_000);
+      bucket.snapshotConvertedTotal = roundCostAmount(scaled / 100_000_000);
+      const key = exchangeRateKey(snapRate);
+      if (bucket.snapshotRatesUsed.length < MAX_ARCHIVED_SNAPSHOT_RATES && !bucket.snapshotRatesUsed.some(r => exchangeRateKey(r) === key)) {
+        bucket.snapshotRatesUsed.push({ ...snapRate });
+      }
+    } else {
+      const prev = bucket.fallbackSourceTotals[srcCurrency] ?? 0;
+      const scaled = Math.round(prev * 100_000_000) + Math.round(breakdown.total * 100_000_000);
+      bucket.fallbackSourceTotals[srcCurrency] = roundCostAmount(scaled / 100_000_000);
+    }
+  }
+  return ledger;
+}
+
 /**
  * 基于每笔请求结算时冻结的 exchangeRatesSnapshot 逐笔换算并聚合为目标显示币种估算值。
+ * - 先合并已归档历史请求（archivedLedgers），再叠加仍在有限明细窗口内的请求（breakdowns）；
  * - 同币种请求直接定点累加，绝不重复换算；
  * - 异币种请求优先采用其冻结快照汇率（historical_snapshot），仅无快照时回退到 fallbackRates（current_reference）；
  * - 两者同时出现标记为 mixed；缺失任何可用汇率的币种列入 unconvertedCurrencies，绝不伪造金额。
@@ -1046,6 +1126,7 @@ export function computeHistoricalConvertedEstimate(
   breakdowns: ReadonlyArray<RequestCostBreakdown>,
   targetCurrency: string,
   fallbackRates?: readonly ExchangeRateRef[],
+  archivedLedgers?: ReadonlyArray<ArchivedConversionLedger | undefined>,
 ): MultiCurrencyCostSummary['convertedEstimate'] | undefined {
   const target = normalizeCurrencyCode(targetCurrency, 'USD');
   let scaledTotal = 0;
@@ -1057,12 +1138,42 @@ export function computeHistoricalConvertedEstimate(
   const unconverted = new Set<string>();
 
   const pushRate = (rate: ExchangeRateRef) => {
-    const key = `${normalizeCurrencyCode(rate.from)}->${normalizeCurrencyCode(rate.to)}:${rate.rate}:${rate.effectiveDate ?? ''}:${rate.source}`;
+    const key = exchangeRateKey(rate);
     if (!rateKeys.has(key)) {
       rateKeys.add(key);
       ratesUsed.push(rate);
     }
   };
+
+  for (const ledger of archivedLedgers ?? []) {
+    const bucket = ledger?.[target];
+    if (!bucket) continue;
+    if (bucket.nativeTargetTotal > 0) {
+      scaledTotal += Math.round(bucket.nativeTargetTotal * 100_000_000);
+    }
+    if (bucket.sawForeignCurrency) sawForeignCurrency = true;
+    if (bucket.snapshotRatesUsed.length > 0 || bucket.snapshotConvertedTotal > 0) {
+      scaledTotal += Math.round(bucket.snapshotConvertedTotal * 100_000_000);
+      usedSnapshot = true;
+      for (const r of bucket.snapshotRatesUsed) pushRate(r);
+    }
+    for (const [rawSrc, amount] of Object.entries(bucket.fallbackSourceTotals)) {
+      if (!Number.isFinite(amount) || amount <= 0) continue;
+      const srcCurrency = normalizeCurrencyCode(rawSrc, 'USD');
+      const fbRate = fallbackRates?.find(r =>
+        normalizeCurrencyCode(r.from) === srcCurrency &&
+        normalizeCurrencyCode(r.to) === target &&
+        Number.isFinite(r.rate) && r.rate > 0,
+      );
+      if (fbRate) {
+        scaledTotal += Math.round(amount * fbRate.rate * 100_000_000);
+        usedFallback = true;
+        pushRate(fbRate);
+      } else {
+        unconverted.add(srcCurrency);
+      }
+    }
+  }
 
   for (const b of breakdowns) {
     if (b.total === null || !Number.isFinite(b.total)) continue;

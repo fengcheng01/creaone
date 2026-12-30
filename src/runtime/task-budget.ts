@@ -15,11 +15,13 @@ import { VERSION } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import { redactSensitiveText } from '../shared/redaction.ts';
 import {
+  addBreakdownToArchivedConversionLedger,
   addBreakdownToCostSummary,
   computeHistoricalConvertedEstimate,
   computeNormalizedRequestCost,
   emptyMultiCurrencyCostSummary,
   mergeMultiCurrencyCostSummaries,
+  type ArchivedConversionLedger,
   type ExchangeRateRef,
   type ModelPricingRecord,
   type MultiCurrencyCostSummary,
@@ -320,8 +322,28 @@ export interface PersistedTaskBudgetRecord {
   estimatedOutputBoundSeen?: boolean;
   /** 按实际模型路由记录真实缓存统计（禁止跨模型/跨路由复用旧命中率）。 */
   routeCacheStats?: Record<string, { reportedRequests: number; reportedInputTokens: number; cacheReadTokens: number }>;
-  /** 按币种分桶的权威费用汇总（严格由冻结快照聚合，不直接跨币种相加）。 */
+  /** 按币种分桶的权威费用汇总（严格由归档汇总 + 活跃冻结快照聚合，不直接跨币种相加）。 */
   costSummary?: MultiCurrencyCostSummary;
+  /** 已从有限 settledRequests 窗口淘汰的历史请求原币种累计汇总（永久保留，绝不因明细淘汰少计）。 */
+  archivedCostSummary?: MultiCurrencyCostSummary;
+  /** 已淘汰历史请求的阶段级原币种累计汇总（按 breakdownKey 分桶）。 */
+  archivedBreakdownCostSummaries?: Record<string, MultiCurrencyCostSummary>;
+  /** 已淘汰历史请求的轮次级原币种累计汇总（按 turnId 分桶）。 */
+  archivedTurnCostSummaries?: Record<string, MultiCurrencyCostSummary>;
+  /** 已淘汰历史请求的冻结汇率换算归档账本（记录级）。 */
+  archivedConversionLedger?: ArchivedConversionLedger;
+  /** 已淘汰历史请求的冻结汇率换算归档账本（按 turnId 分桶）。 */
+  archivedTurnConversionLedgers?: Record<string, ArchivedConversionLedger>;
+  /** 已淘汰但仍需幂等去重的历史请求 ID 与来源（轻量映射，防止淘汰后重放重复结算）。 */
+  archivedSettledRequestIds?: Record<string, PersistedSettledRequestState['source']>;
+  /** 已淘汰非合成请求的按 turnKey 累计 Token（保证 applyReconciledDelta 跨淘汰守恒）。 */
+  archivedTurnKeyTotals?: Record<string, {
+    inputTokens: number;
+    uncachedInputTokens: number;
+    cacheReadTokens: number;
+    cacheCreationTokens: number;
+    outputTokens: number;
+  }>;
   knownCostSumUsd: number;
   knownCostRequests: number;
   unknownCostRequests: number;
@@ -842,12 +864,83 @@ export class TaskBudgetLedger {
   }
 
   /**
-   * 从已结算请求的冻结快照严格重算记录级与阶段级多币种费用汇总。
-   * 数学上保证总账恒等于请求明细之和，且后续目录更新/改价绝不改变历史金额。
+   * 淘汰超出 MAX_SETTLED_REQUESTS 窗口的最早明细，并完整归档其原币种金额、阶段汇总、轮次汇总、
+   * 冻结汇率换算结果、turnKey 累计 Token 与幂等去重 ID，确保有限窗口绝不造成历史少计或重复入账。
+   */
+  private evictOverflowSettledRequests(record: PersistedTaskBudgetRecord): void {
+    const settled = record.settledRequests;
+    if (!settled) return;
+    const keys = Object.keys(settled);
+    if (keys.length <= MAX_SETTLED_REQUESTS) return;
+    const evictCount = keys.length - MAX_SETTLED_REQUESTS;
+    for (let i = 0; i < evictCount; i++) {
+      const evictedId = keys[i];
+      const evicted = settled[evictedId];
+      if (!evicted) continue;
+
+      record.archivedSettledRequestIds ??= {};
+      record.archivedSettledRequestIds[evictedId] = evicted.source;
+
+      if (evicted.costBreakdown) {
+        record.archivedCostSummary ??= emptyMultiCurrencyCostSummary();
+        addBreakdownToCostSummary(record.archivedCostSummary, evicted.costBreakdown, 1);
+
+        record.archivedBreakdownCostSummaries ??= {};
+        const bArchived = record.archivedBreakdownCostSummaries[evicted.breakdownKey] ?? emptyMultiCurrencyCostSummary();
+        addBreakdownToCostSummary(bArchived, evicted.costBreakdown, 1);
+        record.archivedBreakdownCostSummaries[evicted.breakdownKey] = bArchived;
+
+        record.archivedConversionLedger ??= {};
+        addBreakdownToArchivedConversionLedger(record.archivedConversionLedger, evicted.costBreakdown);
+
+        if (evicted.turnId) {
+          record.archivedTurnCostSummaries ??= {};
+          const tArchived = record.archivedTurnCostSummaries[evicted.turnId] ?? emptyMultiCurrencyCostSummary();
+          addBreakdownToCostSummary(tArchived, evicted.costBreakdown, 1);
+          record.archivedTurnCostSummaries[evicted.turnId] = tArchived;
+
+          record.archivedTurnConversionLedgers ??= {};
+          const tLedger = record.archivedTurnConversionLedgers[evicted.turnId] ?? {};
+          addBreakdownToArchivedConversionLedger(tLedger, evicted.costBreakdown);
+          record.archivedTurnConversionLedgers[evicted.turnId] = tLedger;
+        }
+      }
+
+      if (!evicted.isSynthetic && evicted.turnKey) {
+        record.archivedTurnKeyTotals ??= {};
+        const prev = record.archivedTurnKeyTotals[evicted.turnKey] ?? {
+          inputTokens: 0,
+          uncachedInputTokens: 0,
+          cacheReadTokens: 0,
+          cacheCreationTokens: 0,
+          outputTokens: 0,
+        };
+        prev.inputTokens += evicted.inputTokens;
+        prev.uncachedInputTokens += evicted.uncachedInputTokens;
+        prev.cacheReadTokens += evicted.cacheReadTokens;
+        prev.cacheCreationTokens += evicted.cacheCreationTokens;
+        prev.outputTokens += evicted.outputTokens;
+        record.archivedTurnKeyTotals[evicted.turnKey] = prev;
+      }
+
+      delete settled[evictedId];
+    }
+  }
+
+  /**
+   * 从已归档历史汇总 + 当前活跃已结算请求的冻结快照严格重算记录级与阶段级多币种费用汇总。
+   * 数学上保证总账恒等于全部历史请求之和（含已淘汰出 512 窗口的请求），且改价绝不改变历史金额。
    */
   private recomputeCostSummaries(record: PersistedTaskBudgetRecord): void {
-    const totalSummary = emptyMultiCurrencyCostSummary();
+    const totalSummary = record.archivedCostSummary
+      ? structuredClone(record.archivedCostSummary)
+      : emptyMultiCurrencyCostSummary();
     const byBreakdown = new Map<string, MultiCurrencyCostSummary>();
+    if (record.archivedBreakdownCostSummaries) {
+      for (const [key, summary] of Object.entries(record.archivedBreakdownCostSummaries)) {
+        byBreakdown.set(key, structuredClone(summary));
+      }
+    }
     const settledList = Object.values(record.settledRequests ?? {});
     for (const s of settledList) {
       if (!s.costBreakdown) continue;
@@ -859,8 +952,8 @@ export class TaskBudgetLedger {
       }
       addBreakdownToCostSummary(bSummary, s.costBreakdown, 1);
     }
-    // 兼容无冻结快照的旧历史账本（不伪造扣费，仅在有明细时回写）
-    if (settledList.some(s => s.costBreakdown)) {
+    // 兼容无冻结快照且无归档汇总的旧历史账本（不伪造扣费，仅在有明细或归档时回写）
+    if (record.archivedCostSummary || settledList.some(s => s.costBreakdown)) {
       record.costSummary = totalSummary;
       for (const [key, item] of Object.entries(record.breakdowns)) {
         item.costSummary = byBreakdown.get(key) ?? emptyMultiCurrencyCostSummary();
@@ -894,7 +987,10 @@ export class TaskBudgetLedger {
     let turnSummary = emptyMultiCurrencyCostSummary();
     const sessionBreakdowns: RequestCostBreakdown[] = [];
     const turnBreakdowns: RequestCostBreakdown[] = [];
+    const sessionArchivedLedgers: Array<ArchivedConversionLedger | undefined> = [];
+    const turnArchivedLedgers: Array<ArchivedConversionLedger | undefined> = [];
     for (const rec of recordsById.values()) {
+      if (rec.archivedConversionLedger) sessionArchivedLedgers.push(rec.archivedConversionLedger);
       if (rec.costSummary) {
         sessionSummary = mergeMultiCurrencyCostSummaries(sessionSummary, rec.costSummary);
         for (const s of Object.values(rec.settledRequests ?? {})) {
@@ -918,6 +1014,13 @@ export class TaskBudgetLedger {
         sessionBreakdowns.push(legacyBreakdown);
       }
       if (activeTurnId) {
+        const archivedTurn = rec.archivedTurnCostSummaries?.[activeTurnId];
+        if (archivedTurn) {
+          turnSummary = mergeMultiCurrencyCostSummaries(turnSummary, archivedTurn);
+        }
+        if (rec.archivedTurnConversionLedgers?.[activeTurnId]) {
+          turnArchivedLedgers.push(rec.archivedTurnConversionLedgers[activeTurnId]);
+        }
         for (const s of Object.values(rec.settledRequests ?? {})) {
           if (s.turnId !== activeTurnId) continue;
           if (s.costBreakdown) {
@@ -932,6 +1035,7 @@ export class TaskBudgetLedger {
         sessionBreakdowns,
         conversion.targetCurrency,
         conversion.fallbackRates,
+        sessionArchivedLedgers,
       );
       if (sessionConverted) {
         sessionSummary = { ...sessionSummary, convertedEstimate: sessionConverted };
@@ -940,6 +1044,7 @@ export class TaskBudgetLedger {
         turnBreakdowns,
         conversion.targetCurrency,
         conversion.fallbackRates,
+        turnArchivedLedgers,
       );
       if (turnConverted) {
         turnSummary = { ...turnSummary, convertedEstimate: turnConverted };
@@ -1012,6 +1117,7 @@ export class TaskBudgetLedger {
                 breakdowns,
                 conversion.targetCurrency,
                 conversion.fallbackRates,
+                [record.archivedConversionLedger],
               );
               if (converted) cloned.convertedEstimate = converted;
             }
@@ -1531,11 +1637,12 @@ export class TaskBudgetLedger {
   private applyReconciledDelta(record: PersistedTaskBudgetRecord, ctx: TaskBudgetContext, turnKey: string): boolean {
     const recon = record.reconciledTurns?.[turnKey];
     if (!recon) return false;
-    let summedIn = 0;
-    let summedUncached = 0;
-    let summedRead = 0;
-    let summedCreation = 0;
-    let summedOut = 0;
+    const archivedTurnTotals = record.archivedTurnKeyTotals?.[turnKey];
+    let summedIn = archivedTurnTotals?.inputTokens ?? 0;
+    let summedUncached = archivedTurnTotals?.uncachedInputTokens ?? 0;
+    let summedRead = archivedTurnTotals?.cacheReadTokens ?? 0;
+    let summedCreation = archivedTurnTotals?.cacheCreationTokens ?? 0;
+    let summedOut = archivedTurnTotals?.outputTokens ?? 0;
     for (const s of Object.values(record.settledRequests ?? {})) {
       if (s.turnKey !== turnKey || s.isSynthetic) continue;
       summedIn += s.inputTokens;
@@ -1618,6 +1725,26 @@ export class TaskBudgetLedger {
     }
 
     const existing = record.settledRequests[requestId];
+
+    // 已被淘汰出有限窗口的历史请求仍须幂等去重，防止重放造成重复计费或双计请求次数。
+    if (!existing && record.archivedSettledRequestIds && Object.hasOwn(record.archivedSettledRequestIds, requestId)) {
+      this.pushRecentRequest(record, {
+        requestId,
+        at: new Date().toISOString(),
+        phase: reservation.context.phase,
+        stageId: reservation.context.stageId,
+        harnessId: reservation.context.harnessId,
+        modelSource: reservation.context.modelSource,
+        providerName: reservation.context.providerName,
+        modelId: reservation.context.modelId,
+        source: usage.source,
+        cacheReported: Boolean(usage.cacheReported),
+        outcome: usage.outcome ?? 'complete',
+        duplicateSuppressed: true,
+      });
+      this.persist(record);
+      return;
+    }
 
     // 同一请求已被高权威 Relay 计量时，抑制 Adapter/CLI 重复累计。
     if (existing && existing.source === 'relay' && usage.source !== 'relay') {
@@ -1957,7 +2084,7 @@ export class TaskBudgetLedger {
         updatedAt: new Date().toISOString(),
       };
       record.settledRequests[requestId] = settledState;
-      pruneMapObject(record.settledRequests, MAX_SETTLED_REQUESTS);
+      this.evictOverflowSettledRequests(record);
       this.recomputeCostSummaries(record);
 
       // 按实际路由隔离记录真实缓存统计
