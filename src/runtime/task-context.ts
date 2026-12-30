@@ -1,3 +1,4 @@
+import type { WorkflowValidationEvidence } from '../../common/workflow-delivery.ts';
 import type { HarnessId, WorkflowReviewIssue, WorkflowStageRecord, WorkflowValidationResult } from '../shared/contract.ts';
 
 /**
@@ -96,11 +97,35 @@ export function formatReviewFocusContext(input: {
   return parts.join('\n\n');
 }
 
-/** 为返工阶段构造最小问题上下文：仅携带未解决的 blocker/major 问题与本轮关联文件。 */
+/** 验证记录按动作只保留最新一条（执行时间相同或无法解析时保持原顺序），用于整理探索性命令线索。 */
+function latestValidationPerAction(results: readonly WorkflowValidationResult[], exclude: ReadonlySet<string>): WorkflowValidationResult[] {
+  const latest = new Map<string, WorkflowValidationResult>();
+  for (const vr of results) {
+    if (exclude.has(vr.actionId)) continue;
+    const prev = latest.get(vr.actionId);
+    if (!prev) {
+      latest.set(vr.actionId, vr);
+      continue;
+    }
+    const prevAt = Date.parse(prev.executedAt);
+    const at = Date.parse(vr.executedAt);
+    if (!Number.isFinite(prevAt) || (Number.isFinite(at) && at >= prevAt)) latest.set(vr.actionId, vr);
+  }
+  return [...latest.values()];
+}
+
+/**
+ * 为返工阶段构造最小问题上下文：仅携带未解决的 blocker/major 问题、本轮关联文件，
+ * 以及每个验证动作的最新有效结论。必需验证只有 workflowValidationEvidence 判定为 passed 的才提示复用，
+ * 与交付门禁同源；后续失败、全部跳过、旧版本、范围不足都列为不可复用。其他探索性命令只作线索，不代替正式验收。
+ */
 export function formatReworkMinimalContext(input: {
   issues: readonly WorkflowReviewIssue[];
   changedFiles: readonly string[];
-  reusableValidations?: readonly WorkflowValidationResult[];
+  /** 必需验证按当前候选与审测时点归并后的最新结论（workflowValidationEvidence）。 */
+  validationEvidence?: readonly WorkflowValidationEvidence[];
+  /** 全部历史验证记录；不属于必需验证的动作只保留最新一条作为线索。 */
+  validationResults?: readonly WorkflowValidationResult[];
 }): string {
   const open = input.issues.filter(issue => issue.severity !== 'minor');
   const sections: string[] = [];
@@ -116,11 +141,26 @@ export function formatReworkMinimalContext(input: {
   if (input.changedFiles.length) {
     sections.push('本轮关联改动文件：\n' + input.changedFiles.slice(0, 30).map(file => `- \`${file}\``).join('\n'));
   }
-  const passed = (input.reusableValidations ?? []).filter(vr => vr.status === 'passed');
-  if (passed.length) {
+  const evidence = input.validationEvidence ?? [];
+  const reusable = evidence.filter(item => item.state === 'passed');
+  if (reusable.length) {
     sections.push(
-      '已通过且未受本次问题影响的验证记录（若修改未触及对应模块可优先复用）：\n' +
-      passed.map(vr => `- ${vr.actionId}: ${vr.summary.slice(0, 120)}`).join('\n'),
+      '已通过且未受本次问题影响的必需验证（若修改未触及对应模块可优先复用）：\n' +
+      reusable.map(item => `- ${item.actionId}: ${item.summary.slice(0, 120)}`).join('\n'),
+    );
+  }
+  const unusable = evidence.filter(item => item.state !== 'passed');
+  if (unusable.length) {
+    sections.push(
+      '以下必需验证当前不可复用，修复后需重新运行并通过：\n' +
+      unusable.map(item => `- ${item.actionId}: ${item.summary.slice(0, 120)}`).join('\n'),
+    );
+  }
+  const clues = latestValidationPerAction(input.validationResults ?? [], new Set(evidence.map(item => item.actionId)));
+  if (clues.length) {
+    sections.push(
+      '其他验证线索（非验收依据，以修复后重新运行为准）：\n' +
+      clues.slice(0, 8).map(vr => `- ${vr.actionId}: ${vr.status}（${vr.summary.slice(0, 80)}）`).join('\n'),
     );
   }
   return sections.join('\n\n');

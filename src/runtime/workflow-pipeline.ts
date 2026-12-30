@@ -25,7 +25,7 @@ import {
   type Implementer as ImplementationRole,
 } from '../../common/workflow-routing.ts';
 import { workflowRunAuditMarkdown } from '../../common/workflow-diagnosis.ts';
-import { workflowRoleEvidence, workflowValidationBlockers } from '../../common/workflow-delivery.ts';
+import { workflowRoleEvidence, workflowValidationBlockers, workflowValidationEvidence } from '../../common/workflow-delivery.ts';
 import { workflowRecoveryHistoryMarkdown, workflowRecoveryPlan } from '../../common/workflow-recovery.ts';
 import { validateWorkflowGraph, workflowControlNode, workflowRoleNode } from '../shared/workflow-graph.ts';
 import type { Store, WorkflowRunPatch } from '../storage/db.ts';
@@ -2868,7 +2868,9 @@ export class WorkflowPipelineEngine {
         ? '\n\n' + (formatReworkMinimalContext({
             issues: assigned,
             changedFiles: changedWorkspaceFiles(run, this.store.workspace(run.workspaceId).rootPath),
-            reusableValidations: run.stages.flatMap(s => s.validationResults ?? []),
+            // 与交付门禁同源：必需验证只认当前候选、当前审测前的最新结论，历史通过项不再逐条列出。
+            validationEvidence: workflowValidationEvidence(run),
+            validationResults: run.stages.flatMap(s => s.validationResults ?? []),
           }) || ('本轮分配给你的问题：\n' + JSON.stringify(assigned).slice(0, 10_000)))
         : '';
       const base = scope + '，遵守规格和接口契约。**必须使用文件写入/编辑工具真正修改工作区文件并落盘**，不要只回复计划或分析；若确实无需改动，请说明可核对的依据。' +

@@ -9,8 +9,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
-import { workflowDeliveryEvidence } from '../common/workflow-delivery.ts';
+import { workflowDeliveryEvidence, workflowValidationEvidence } from '../common/workflow-delivery.ts';
 import { startRuntime } from '../src/runtime/server.ts';
+import { formatReworkMinimalContext } from '../src/runtime/task-context.ts';
 import { WorkflowPipelineEngine } from '../src/runtime/workflow-pipeline.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { ApiError } from '../src/shared/errors.ts';
@@ -841,4 +842,68 @@ test('专项失败时原地重试后停止，拒绝提权、绕过、空提示�
   assert.match(run.errorMessage, /文档检查/u);
   assert.equal(run.reviews.length, 0);
   assert.deepEqual(run.stages.map(s => s.nodeId), ['check-0', 'check-0']);
+});
+
+test('返工上下文的验证结论与交付门禁同源：同动作以最新结论为准，失败、全跳过、过期、范围不足都不提示可复用', () => {
+  const at = minute => `2026-12-19T00:${String(minute).padStart(2, '0')}:00.000Z`;
+  const passed = {
+    actionId: 'npm_test', status: 'passed', summary: '项目验证通过', executedAt: at(1), recordedAt: at(1),
+    testedContentDigest: 'a'.repeat(64), finalContentDigest: 'a'.repeat(64), contentScope: 'worktree',
+  };
+  const reviewRound = { round: 1, passed: false, summary: '', issues: [], finishedAt: at(9) };
+  // 与 workflow-pipeline 返工入口相同的接线：必需验证取 workflowValidationEvidence，其余记录作为线索。
+  const reworkContext = (validationResults, review = reviewRound) => {
+    const run = {
+      planApproval: { validationActions: ['npm_test'] },
+      stages: [{ id: 's1', phase: 'implementing', status: 'completed', round: 1, validationResults }],
+      reviews: review ? [review] : [],
+    };
+    const evidence = workflowValidationEvidence(run);
+    return {
+      state: evidence[0].state,
+      text: formatReworkMinimalContext({ issues: [], changedFiles: [], validationEvidence: evidence, validationResults }),
+    };
+  };
+
+  // 同一动作依次通过、通过、失败：只认最新失败，不再列出两条旧通过记录。
+  const failedLatest = reworkContext([
+    passed,
+    { ...passed, executedAt: at(2), recordedAt: at(2) },
+    { ...passed, status: 'failed', summary: 'AssertionError: expected 1 to equal 2', exitCode: 1, executedAt: at(3), recordedAt: at(3) },
+  ]);
+  assert.equal(failedLatest.state, 'failed');
+  assert.match(failedLatest.text, /不可复用[\s\S]*npm_test: 失败：AssertionError: expected 1 to equal 2/u);
+  assert.doesNotMatch(failedLatest.text, /可优先复用|其他验证线索/u);
+  // 测试全部跳过：退出码为 0 也不算通过。
+  const skipped = reworkContext([{ ...passed, testStats: { run: 3, failures: 0, errors: 0, skipped: 3 } }]);
+  assert.equal(skipped.state, 'failed');
+  assert.match(skipped.text, /不可复用[\s\S]*npm_test: 测试全部被跳过/u);
+  assert.doesNotMatch(skipped.text, /可优先复用/u);
+  // 只核对合并文件、审测时内容已变化：通过也不能复用。
+  assert.equal(reworkContext([{ ...passed, contentScope: 'changed-files' }]).state, 'insufficient-scope');
+  const expired = reworkContext([{ ...passed, contentScope: 'workspace' }], {
+    ...reviewRound,
+    workspaceFingerprint: { digest: 'b'.repeat(64), files: 3, bytes: 9 },
+    workspaceVerification: { status: 'consistent', scope: 'workspace', files: 3, bytes: 9 },
+  });
+  assert.equal(expired.state, 'expired');
+  assert.match(expired.text, /不可复用[\s\S]*npm_test: 验证通过后工作区内容又发生变化，验证已过期/u);
+  assert.doesNotMatch(expired.text, /可优先复用/u);
+
+  // 仍然有效的通过才提示复用；不属于必需验证的探索性命令只作线索，并有多次结果时只保留最新一条。
+  const valid = reworkContext([
+    passed,
+    { actionId: 'compile', status: 'failed', summary: '旧错误', executedAt: at(2), recordedAt: at(2) },
+    { actionId: 'compile', status: 'passed', summary: '编译通过', executedAt: at(4), recordedAt: at(4) },
+  ]);
+  assert.equal(valid.state, 'passed');
+  assert.match(valid.text, /可优先复用[\s\S]*- npm_test: 项目验证通过/u);
+  assert.match(valid.text, /其他验证线索（非验收依据，以修复后重新运行为准）：\n- compile: passed（编译通过）/u);
+  assert.doesNotMatch(valid.text, /旧错误/u);
+  // 没有配置必需验证时，全部记录都只是线索，不提示可复用。
+  const clueOnly = formatReworkMinimalContext({
+    issues: [], changedFiles: [], validationResults: [passed, { actionId: 'compile', status: 'failed', summary: 'tsc 报错', executedAt: at(2), recordedAt: at(2) }],
+  });
+  assert.doesNotMatch(clueOnly, /可优先复用/u);
+  assert.match(clueOnly, /其他验证线索[\s\S]*- npm_test: passed（项目验证通过）\n- compile: failed（tsc 报错）/u);
 });

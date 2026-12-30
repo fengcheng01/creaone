@@ -74,12 +74,13 @@ test('验收5：中等规模编程任务上下文与前缀修复前后实测对�
   const reworkCtx = formatReworkMinimalContext({
     issues,
     changedFiles: ['src/runtime/payments.ts', 'src/runtime/ledger.ts'],
-    reusableValidations: [{ actionId: 'npm_test', status: 'passed', summary: 'orders.test passed', exitCode: 0, executedAt: '2026-12-29T00:00:00Z', recordedAt: '2026-12-29T00:00:00Z' }],
+    validationEvidence: [{ actionId: 'npm_test', label: '测试（npm run test）', state: 'passed', status: 'passed', summary: 'orders.test passed', exitCode: 0, runs: 1 }],
+    validationResults: [{ actionId: 'npm_test', status: 'passed', summary: 'orders.test passed', exitCode: 0, executedAt: '2026-12-29T00:00:00Z', recordedAt: '2026-12-29T00:00:00Z' }],
   });
   assert.match(reworkCtx, /settlePayment 缺少并发锁/u);
   assert.match(reworkCtx, /账本未记录退款流水/u);
   assert.doesNotMatch(reworkCtx, /注释排版可微调/u, 'minor 问题不应混入返工最小上下文');
-  assert.match(reworkCtx, /npm_test:.*passed/u, '应提示复用未受影响的已通过验证证据');
+  assert.match(reworkCtx, /可优先复用[\s\S]*npm_test: orders\.test passed/u, '应提示复用未受影响的已通过验证证据');
 
   const afterReq1 = anthropicToChatCompletionRequest({
     model: 'mimo-v2.6-flash',
