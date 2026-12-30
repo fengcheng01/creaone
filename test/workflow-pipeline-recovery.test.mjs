@@ -11,7 +11,7 @@ import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
 import { workflowDeliveryEvidence, workflowValidationEvidence } from '../common/workflow-delivery.ts';
 import { startRuntime } from '../src/runtime/server.ts';
-import { formatReworkMinimalContext } from '../src/runtime/task-context.ts';
+import { formatReworkMinimalContext, recordVisibleFragments, resolveIncrementalDelivery } from '../src/runtime/task-context.ts';
 import { WorkflowPipelineEngine } from '../src/runtime/workflow-pipeline.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { ApiError } from '../src/shared/errors.ts';
@@ -906,4 +906,31 @@ test('返工上下文的验证结论与交付门禁同源：同动作以最新�
   });
   assert.doesNotMatch(clueOnly, /可优先复用/u);
   assert.match(clueOnly, /其他验证线索[\s\S]*- npm_test: passed（项目验证通过）\n- compile: failed（tsc 报错）/u);
+});
+
+test('返工增量按块分别决定是否重发：需求未变不推断规划与角色补充未变，裁剪后的块只按可见片段确认', () => {
+  const roleInstructions = '范围与验收条件。\n\n角色补充要求：必须保持接口兼容';
+  // 需求与附件已确认送达，规划与角色要求有变化：角色补充要求必须完整发送，不能因需求未变被丢弃。
+  const changed = resolveIncrementalDelivery({ canReuseDelivered: true, skippedKeys: ['requirement', 'attachments'], roleInstructions });
+  assert.deepEqual([changed.requirementSkipped, changed.attachmentsSkipped], [true, true]);
+  assert.equal(changed.roleInstructions,
+    '[增量返工] 沿用原实现会话（以下未变化内容已在本线程中，不再重复注入：原始需求、附件清单与摘录）\n\n' + roleInstructions);
+  // 三个块都已确认且未变化：只发一行说明，不再整段重发规划文档。
+  const allSkipped = resolveIncrementalDelivery({ canReuseDelivered: true, skippedKeys: ['requirement', 'plan_context', 'attachments'], roleInstructions });
+  assert.equal(allSkipped.roleInstructions,
+    '[增量返工] 沿用原实现会话（以下未变化内容已在本线程中，不再重复注入：原始需求、规划与角色要求（含角色补充要求）、附件清单与摘录）');
+  assert.ok(!allSkipped.roleInstructions.includes('范围与验收条件'));
+  // 新建 Worker 或原线程失效：不跳过任何块，完整发送且不带增量说明。
+  const fresh = resolveIncrementalDelivery({ canReuseDelivered: false, skippedKeys: ['requirement', 'plan_context'], roleInstructions });
+  assert.deepEqual([fresh.requirementSkipped, fresh.attachmentsSkipped, fresh.roleInstructions], [false, false, roleInstructions]);
+
+  // 投递确认只反映实际可见片段：角色要求被派单上限裁剪时按裁剪后文本记哈希，未裁剪的块保持原哈希。
+  const plan = { pendingHashes: { requirement: 'r', plan_context: 'full-role', attachments: 'full-attach' } };
+  const digest = text => 'digest:' + text;
+  const unclipped = { roleClipped: false, roleText: '', excerptsClipped: false, attachmentsText: '' };
+  assert.equal(recordVisibleFragments(plan, unclipped, digest), plan, '未裁剪时原样返回');
+  const clipped = recordVisibleFragments(plan, { ...unclipped, roleClipped: true, roleText: '角色要求（片段）' }, digest);
+  assert.deepEqual(clipped.pendingHashes, { requirement: 'r', plan_context: 'digest:角色要求（片段）', attachments: 'full-attach' });
+  assert.notEqual(clipped.pendingHashes.plan_context, digest(roleInstructions), '下一轮按完整内容比较不会命中，未看全的块仍会重发');
+  assert.deepEqual(plan.pendingHashes, { requirement: 'r', plan_context: 'full-role', attachments: 'full-attach' }, '不改动原计划');
 });

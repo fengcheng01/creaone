@@ -47,8 +47,8 @@ import type { WorkerValidationGrant } from './worker-approval.ts';
 import { ModelRouteChangedError } from './shared-model-router.ts';
 import type { SharedModelRouter } from './shared-model-router.ts';
 import { BudgetExhaustedError, type TaskBudgetLedger } from './task-budget.ts';
-import { canReuseNativeSession, formatReworkMinimalContext } from './task-context.ts';
-import type { ContextDeliveryTracker } from './context-delivery.ts';
+import { canReuseNativeSession, formatReworkMinimalContext, recordVisibleFragments, resolveIncrementalDelivery } from './task-context.ts';
+import { contextBlockDigest, type ContextDeliveryTracker } from './context-delivery.ts';
 import type { PromptCacheDiagnosticsStore } from './prompt-cache-diagnostics.ts';
 import {
   captureGitWorkspaceFingerprint, captureWorkspaceFingerprint, digestRegularFile, type WorkspaceFingerprintCapture,
@@ -304,7 +304,16 @@ function composeStagePrompt(input: {
   const roleBudget = Math.max(0, afterManifest - (excerpts ? excerpts.length + 2 : 0));
   const role = clipPromptSection(roleFull, roleBudget);
   const attachments = [manifest, excerpts].filter(Boolean).join('\n\n');
-  return [header, requirement, role, attachments, footer].filter(Boolean).join('\n\n');
+  return {
+    prompt: [header, requirement, role, attachments, footer].filter(Boolean).join('\n\n'),
+    // 角色要求或附件摘录被裁剪时，线程实际看到的只是片段，投递确认须按片段记录。
+    visible: {
+      roleClipped: role !== roleFull,
+      roleText: role,
+      excerptsClipped: excerpts !== input.attachments.excerpts,
+      attachmentsText: attachments,
+    },
+  };
 }
 
 async function fingerprintWorkspaceFile(rootPath: string | null, filePath: string): Promise<WorkflowFileFingerprint | null> {
@@ -2549,7 +2558,6 @@ export class WorkflowPipelineEngine {
         }
       }
       const deliveryScopeKey = `worker:${run.id}:${workerRole}`;
-      let effectiveInstructions = roleInstructions;
       let workerDeliveryPlan: ReturnType<ContextDeliveryTracker['planDelivery']> | undefined;
       const workerDeliveryScope = isWritableWorker && this.options.contextDelivery
         ? {
@@ -2590,23 +2598,22 @@ export class WorkflowPipelineEngine {
             ...(attachmentsContext.excerpts ? ['【附件摘录】\n' + attachmentsContext.excerpts] : []),
           ].join('\n\n')
         : undefined;
-      if (canReuseDelivered && workerDeliveryPlan!.skippedKeys.includes('requirement')) {
-        effectiveInstructions = [
-          `[增量返工] 沿用原实现会话（未重复注入未变化的原始需求与规划文档，已跳过 ${workerDeliveryPlan!.skippedKeys.length} 块）`,
-          instructions,
-        ].filter(Boolean).join('\n\n');
-      }
-      const taskPrompt = composeStagePrompt({
+      // 需求、规划与角色要求（含角色补充）、附件分别按各自的投递确认决定是否重发，不以需求未变推断其余。
+      const incremental = resolveIncrementalDelivery({
+        canReuseDelivered, skippedKeys: workerDeliveryPlan?.skippedKeys ?? [], roleInstructions,
+      });
+      const composed = composeStagePrompt({
         tag: '[' + phase + '/' + workerRole + '/' + run.round + ']',
-        requirement: canReuseDelivered && workerDeliveryPlan!.skippedKeys.includes('requirement')
-          ? '（延续原实现会话中的任务需求）'
-          : run.prompt,
-        roleInstructions: effectiveInstructions,
-        attachments: canReuseDelivered && workerDeliveryPlan!.skippedKeys.includes('attachments')
-          ? { manifest: '', excerpts: '' }
-          : attachmentsContext,
+        requirement: incremental.requirementSkipped ? '（延续原实现会话中的任务需求）' : run.prompt,
+        roleInstructions: incremental.roleInstructions,
+        attachments: incremental.attachmentsSkipped ? { manifest: '', excerpts: '' } : attachmentsContext,
         footer: '编排文档与审测报告通过回复提交，禁止在工作区创建 .orchestrator/ 或保存流水线产物。',
       });
+      const taskPrompt = composed.prompt;
+      if (workerDeliveryPlan) {
+        // 只确认线程实际看到的片段：被派单上限裁剪的块按可见文本记哈希，下一轮仍会重发。
+        workerDeliveryPlan = recordVisibleFragments(workerDeliveryPlan, composed.visible, contextBlockDigest);
+      }
       this.options.prefixDiagnostics?.recordContinuity({
         at: now(),
         logicalTaskId: `workflow:${run.id}`,

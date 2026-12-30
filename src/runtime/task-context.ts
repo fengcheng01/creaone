@@ -255,3 +255,44 @@ export function compactToolOutput(raw: string, maxChars = 6_000): { text: string
     collapsedLines,
   };
 }
+
+const incrementalBlockLabels: Record<string, string> = {
+  requirement: '原始需求',
+  plan_context: '规划与角色要求（含角色补充要求）',
+  attachments: '附件清单与摘录',
+};
+
+/**
+ * 返工沿用原实现会话时，决定各部分是否重发。需求、规划与角色要求、附件分别按各自的投递确认判断，互不推断：
+ * 需求未变不能说明规划或角色补充未变；只有本线程已确认收到完全相同文本的块才跳过，其余完整发送。
+ */
+export function resolveIncrementalDelivery(input: {
+  canReuseDelivered: boolean;
+  skippedKeys: readonly string[];
+  roleInstructions: string;
+}): { requirementSkipped: boolean; attachmentsSkipped: boolean; roleInstructions: string } {
+  const skipped = new Set(input.canReuseDelivered ? input.skippedKeys : []);
+  const skippedLabels = [...skipped].map(key => incrementalBlockLabels[key] ?? key);
+  const note = skippedLabels.length
+    ? `[增量返工] 沿用原实现会话（以下未变化内容已在本线程中，不再重复注入：${skippedLabels.join('、')}）`
+    : '';
+  return {
+    requirementSkipped: skipped.has('requirement'),
+    attachmentsSkipped: skipped.has('attachments'),
+    roleInstructions: [note, skipped.has('plan_context') ? '' : input.roleInstructions].filter(Boolean).join('\n\n'),
+  };
+}
+
+/**
+ * 投递确认只反映实际可见片段：角色要求或附件摘录被派单上限裁剪时，对应块按裁剪后的可见文本记录哈希，
+ * 下一轮不会把线程没有看全的内容当成已知而跳过。未被裁剪的块保持按完整内容计算的哈希。
+ */
+export function recordVisibleFragments<T extends { pendingHashes: Record<string, string> }>(plan: T, visible: {
+  roleClipped: boolean; roleText: string; excerptsClipped: boolean; attachmentsText: string;
+}, digest: (content: string) => string): T {
+  if (!visible.roleClipped && !visible.excerptsClipped) return plan;
+  const pendingHashes = { ...plan.pendingHashes };
+  if (visible.roleClipped && Object.hasOwn(pendingHashes, 'plan_context')) pendingHashes.plan_context = digest(visible.roleText);
+  if (visible.excerptsClipped && Object.hasOwn(pendingHashes, 'attachments')) pendingHashes.attachments = digest(visible.attachmentsText);
+  return { ...plan, pendingHashes };
+}
