@@ -514,6 +514,7 @@ pub(crate) fn execute_drive_action(ctx: &mut Ctx, win: &Win, action: &Map<String
         if scan.rects.iter().any(|r| screen_x >= r.left && screen_x < r.right && screen_y >= r.top && screen_y < r.bottom) {
             return Ok(drive_refused("sensitive_target"));
         }
+        crate::check_cancelled()?;
         if !ensure_foreground(win) {
             return Ok(drive_refused("window_changed"));
         }
@@ -523,10 +524,12 @@ pub(crate) fn execute_drive_action(ctx: &mut Ctx, win: &Win, action: &Map<String
         if DRIVE_ABORTED.load(Ordering::SeqCst) {
             return Ok(drive_refused("user_took_over"));
         }
+        crate::check_cancelled()?;
         enter_drive_window();
         if send_mouse_abs(screen_x, screen_y, MOUSEEVENTF_MOVE) == 0 {
             return Ok(drive_refused("not_operable"));
         }
+        if crate::cancelled() { return Ok(json!({ "state": "unknown" })); }
         HELD_LEFT_BUTTON.store(true, Ordering::SeqCst);
         if send_mouse_button(MOUSEEVENTF_LEFTDOWN) == 0 {
             HELD_LEFT_BUTTON.store(false, Ordering::SeqCst);
@@ -543,6 +546,7 @@ pub(crate) fn execute_drive_action(ctx: &mut Ctx, win: &Win, action: &Map<String
     let Some((mods, main_vk)) = parse_key_spec(key) else {
         return Ok(drive_refused("unsupported_action"));
     };
+    crate::check_cancelled()?;
     if !ensure_foreground(win) {
         return Ok(drive_refused("window_changed"));
     }
@@ -552,8 +556,10 @@ pub(crate) fn execute_drive_action(ctx: &mut Ctx, win: &Win, action: &Map<String
     if DRIVE_ABORTED.load(Ordering::SeqCst) {
         return Ok(drive_refused("user_took_over"));
     }
+    crate::check_cancelled()?;
     enter_drive_window();
     for &mod_vk in &mods {
+        if crate::cancelled() { return Ok(json!({ "state": "unknown" })); }
         if let Ok(mut guard) = held_keys().lock() {
             guard.push(mod_vk);
         }
@@ -561,6 +567,7 @@ pub(crate) fn execute_drive_action(ctx: &mut Ctx, win: &Win, action: &Map<String
             return Ok(drive_refused("not_operable"));
         }
     }
+    if crate::cancelled() { return Ok(json!({ "state": "unknown" })); }
     if let Ok(mut guard) = held_keys().lock() {
         guard.push(main_vk);
     }

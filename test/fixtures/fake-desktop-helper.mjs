@@ -27,11 +27,21 @@ if (has('stderr-no-newline')) {
   process.stderr.write('A'.repeat(2048));
 }
 
+const cancelled = [];
+const waiting = [];
 const reader = createInterface({ input: process.stdin });
 reader.on('line', line => {
   let message;
   try { message = JSON.parse(line); } catch { return; }
   const { id, method, params } = message;
+  if (has('track-cancel')) {
+    if (method === 'session/cancel' && id === undefined) cancelled.push(params.requestId);
+    if (method === 'window/read') waiting.push(id);
+    if (method === 'window/verify') {
+      send({ jsonrpc: '2.0', id, result: { waiting, cancelled } });
+      return;
+    }
+  }
   if (method === undefined || id === undefined) return;
   if (flag('crash-on') === method) process.exit(2);
   if (flag('hang-on') === method) return;

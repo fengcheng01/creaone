@@ -88,7 +88,7 @@ interface ReadSnapshot {
   text?: string;
   /** null 表示 helper 无法确认正文是否全部暴露。 */
   textTotalChars?: number | null;
-  textByteTruncated?: boolean;
+  textTruncation?: DesktopReadResult['truncatedReason'];
   redactions: DesktopRedaction[];
   dataVersion: string | null;
   capturedAt: string;
@@ -112,6 +112,7 @@ interface SessionContext {
   /** 本轮已由用户停止或急停的轮次 ID，阻止同一轮次继续重启桌面操作。 */
   stoppedTurnIds: Set<string>;
   allocator: ElementIdAllocator;
+  baseFilter?: string;
   base?: { built: BuiltObservation; observation: DesktopObservation };
   latest?: { built: BuiltObservation; observation: DesktopObservation };
   revision: number;
@@ -121,6 +122,7 @@ interface SessionContext {
   error: string | null;
   handoff?: Handoff;
   approvalAbort: AbortController;
+  operationAbort: AbortController;
   /** 正在等待审批卡的轮次，确保 stop/settleTurn 能同步中断而不误杀其他轮次。 */
   pendingApprovalTurnId?: string;
   /** 已经交给应用或结果未知的动作指纹；同一动作在显式重试前不再发出。 */
@@ -173,6 +175,11 @@ function actionFingerprint(element: BuiltElement | undefined, step: DesktopActio
     step.kind === 'set_value' ? step.value : step.kind === 'select' ? step.option : step.kind === 'press' ? step.key
       : step.kind === 'click_point' ? step.point : step.kind === 'scroll' ? step.scroll : null,
   ]);
+}
+
+function observationFilter(input: Pick<ObserveDesktopInput, 'interactiveOnly' | 'query' | 'roles' | 'includeValues'>): string {
+  return JSON.stringify([input.interactiveOnly === true, input.query?.trim().toLowerCase() ?? '',
+    [...(input.roles ?? [])].sort(), input.includeValues === true]);
 }
 
 function encodeCursor(snapshotId: string, offset: number): string {
@@ -546,7 +553,7 @@ export class DesktopControlManager {
     if (!context) {
       context = {
         sessionId: id, queue: Promise.resolve(), stoppedTurnIds: new Set(), allocator: new ElementIdAllocator(), revision: 0, phase: 'idle',
-        blocking: 'not_bound', missingPermission: null, error: null, approvalAbort: new AbortController(), unreplayed: new Map(), reads: new Map(),
+        blocking: 'not_bound', missingPermission: null, error: null, approvalAbort: new AbortController(), operationAbort: new AbortController(), unreplayed: new Map(), reads: new Map(),
         actions: 0, lastIncludeValues: false, notifiedMissingPermissions: new Map(), turnFailureCounts: new Map(),
         semanticInsufficientObserved: false,
       };
@@ -838,18 +845,24 @@ export class DesktopControlManager {
     context.approvalAbort.abort();
     context.approvalAbort = new AbortController();
     context.pendingApprovalTurnId = undefined;
-    const notifier = this.bridge as { notify?: (method: string, params?: unknown) => boolean } | undefined;
-    if (typeof notifier?.notify === 'function' && this.helperRunning) {
-      notifier.notify('session/cancel', { sessionId });
-    }
+    context.operationAbort.abort(desktopError('cancelled'));
+    context.operationAbort = new AbortController();
+    context.handoff?.finish('cancel');
+  }
+
+  /** 在入队时捕获会话信号。驱动根据每个在途 RPC 的 ID 取消，禁止跨会话广播。 */
+  private runScoped<T>(scope: DesktopScope, operation: (scope: DesktopScope, context: SessionContext) => Promise<T>) {
+    const context = this.guard(scope);
+    const signal = AbortSignal.any([scope.signal, context.operationAbort.signal]);
+    return this.run(scope.sessionId, async current => {
+      signal.throwIfAborted();
+      return operation({ ...scope, signal }, current);
+    });
   }
 
   /** 同步中断当前会话的待审批、待交接、截图帧与派发：不等待 context.queue，避免停止死锁。 */
   private interruptSession(context: SessionContext): void {
-    context.approvalAbort.abort();
-    context.approvalAbort = new AbortController();
-    context.pendingApprovalTurnId = undefined;
-    context.handoff?.finish('cancel');
+    this.abortSession(context.sessionId);
     this.frames.releaseSession(context.sessionId);
     if (this.lock.ownedBy(context.sessionId, context.binding?.turnId ?? '')) {
       this.lock.beginStop();
@@ -1634,8 +1647,7 @@ export class DesktopControlManager {
   async listTargets(scope: DesktopScope, input: { appId?: string; query?: string } = {}): Promise<DesktopTargetListing> {
     const clocks: Partial<Clocks> = {};
     return this.measured('semantic', clocks, async () => {
-      this.guard(scope);
-      return this.run(scope.sessionId, async () => {
+      return this.runScoped(scope, async scope => {
         const info = await this.ensureDriver(scope.signal);
         const rpcInput = input.appId ? { appId: input.appId } : {};
         const result = wireTargetListResultSchema.parse(
@@ -1725,8 +1737,7 @@ export class DesktopControlManager {
   async observe(scope: DesktopScope, input: ObserveDesktopInput): Promise<DesktopObservation> {
     const clocks: Partial<Clocks> = {};
     return this.measured(input.mode === 'delta' ? 'delta' : 'semantic', clocks, async () => {
-      this.guard(scope);
-      return this.run(scope.sessionId, async context => {
+      return this.runScoped(scope, async (scope, context) => {
         const binding = await this.bind(scope, context, {
           windowBindingId: input.windowBindingId, targetRef: input.targetRef, requested: input.scope, needs: [],
           toolName: 'desktop_observe', signal: scope.signal,
@@ -1739,7 +1750,8 @@ export class DesktopControlManager {
         this.assertReady(scope, context);
         this.setPhase(context, 'observing', null);
         const base = context.base;
-        const baseOk = Boolean(base && (input.baseObservationId === undefined || input.baseObservationId === base.observation.observationId) &&
+        const filter = observationFilter(input);
+        const baseOk = Boolean(base && context.baseFilter === filter && (input.baseObservationId === undefined || input.baseObservationId === base.observation.observationId) &&
           base.observation.driverGeneration === info.driverGeneration && base.observation.grantEpoch === binding.grantEpoch);
         const captured = performance.now();
         let next: { built: BuiltObservation; observation: DesktopObservation };
@@ -1763,39 +1775,46 @@ export class DesktopControlManager {
         };
         context.latest = { built: next.built, observation: enriched };
         context.base = context.latest;
+        context.baseFilter = filter;
         const interactiveOnly = input.interactiveOnly === true;
         const queryLower = input.query?.trim().toLowerCase();
         const roleSet = input.roles?.length ? new Set(input.roles) : undefined;
-        const filterElements = (elements: DesktopElementInfo[]) => elements.filter(el => {
+        const matches = (el: DesktopElementInfo) => {
           if (interactiveOnly && el.actions.length === 0) return false;
           if (roleSet && !roleSet.has(el.role)) return false;
           if (queryLower && !(el.name ?? '').toLowerCase().includes(queryLower) && !el.role.toLowerCase().includes(queryLower)) {
             return false;
           }
           return true;
-        });
+        };
         if (input.mode !== 'delta') {
           return (interactiveOnly || queryLower || roleSet)
-            ? { ...enriched, elements: filterElements(enriched.elements) }
+            ? { ...enriched, elements: enriched.elements.filter(matches) }
             : enriched;
         }
         // 基准不匹配、过期、截断或变化无法可靠追踪：返回完整观察并明确告知 fullRequired。
         if (!baseOk) {
           return (interactiveOnly || queryLower || roleSet)
-            ? { ...enriched, elements: filterElements(enriched.elements), fullRequired: true }
+            ? { ...enriched, elements: enriched.elements.filter(matches), fullRequired: true }
             : { ...enriched, fullRequired: true };
         }
-        const { delta, unreliable } = computeDelta(base!.built, next.built);
+        // 比较调用方实际看过的投影。控件进出筛选范围应产生 added/removed。
+        const project = (built: BuiltObservation) => {
+          if (!interactiveOnly && !queryLower && !roleSet) return built;
+          const order = built.order.filter(key => matches(built.elements.get(key)!.info));
+          return { ...built, order, elements: new Map(order.map(key => [key, built.elements.get(key)!])) };
+        };
+        const { delta, unreliable } = computeDelta(project(base!.built), project(next.built));
         if (unreliable || delta.unreliable) {
           return (interactiveOnly || queryLower || roleSet)
-            ? { ...enriched, elements: filterElements(enriched.elements), fullRequired: true }
+            ? { ...enriched, elements: enriched.elements.filter(matches), fullRequired: true }
             : { ...enriched, fullRequired: true };
         }
         return {
           ...enriched, elements: [], mode: 'delta',
           delta: {
             baseObservationId: base!.observation.observationId, baseRevision: base!.observation.revision,
-            added: (interactiveOnly || queryLower || roleSet) ? filterElements(delta.added) : delta.added,
+            added: delta.added,
             removed: delta.removed,
             changed: delta.changed,
             unreliable: false,
@@ -1814,8 +1833,7 @@ export class DesktopControlManager {
 
   find(scope: DesktopScope, input: FindDesktopInput): Promise<DesktopFindResult> {
     return this.measured('semantic', {}, async () => {
-      this.guard(scope);
-      return this.run(scope.sessionId, async context => {
+      return this.runScoped(scope, async (scope, context) => {
         const binding = this.assertReady(scope, context);
         if (input.windowBindingId !== undefined && binding.windowBindingId !== input.windowBindingId) {
           throw desktopError('not_bound');
@@ -1957,14 +1975,14 @@ export class DesktopControlManager {
     // 正文总量由 helper 给出；收集子文本而无法确认时为 null，这时只能声明未知。
     // 若触发 UTF-8 字节预算截断，明确标记 partial 与 byte_budget。
     const total = snapshot.textTotalChars === undefined ? characters.length : snapshot.textTotalChars;
-    const byteTruncated = snapshot.textByteTruncated === true;
-    const complete = !byteTruncated && total !== null && total <= characters.length;
-    const unknown = !byteTruncated && total === null;
+    const truncated = snapshot.textTruncation;
+    const complete = !truncated && total !== null && total <= characters.length;
+    const unknown = !truncated && total === null;
     const base: DesktopReadResult = {
       sourceType: 'semantic', snapshotId: snapshot.id, capturedAt: snapshot.capturedAt, dataVersion: snapshot.dataVersion,
       mode: 'text', headers: null, rows: [], rowsRead: 0, rowsTotal: 0, visibleRange: null, expectedTotal: null,
       endReached: null, completeness: complete ? 'complete' : unknown ? 'unknown' : 'partial',
-      ...(complete || unknown ? {} : { truncatedReason: 'byte_budget' }), pagesRead: 1, offset, rowsReturned: 0,
+      ...(complete || unknown ? {} : { truncatedReason: truncated ?? 'byte_budget' }), pagesRead: 1, offset, rowsReturned: 0,
       text: page, textTotalChars: total,
       nextCursor: offset + maxChars < characters.length ? encodeCursor(snapshot.id, offset + maxChars) : null,
       deduped: false, ambiguousIdentity: false, redactions: [...snapshot.redactions],
@@ -1995,8 +2013,7 @@ export class DesktopControlManager {
   async read(scope: DesktopScope, input: ReadDesktopInput): Promise<DesktopReadResult> {
     const clocks: Partial<Clocks> = {};
     return this.measured('read', clocks, async () => {
-      this.guard(scope);
-      return this.run(scope.sessionId, async context => {
+      return this.runScoped(scope, async (scope, context) => {
         const binding = await this.bind(scope, context, {
           windowBindingId: input.windowBindingId, targetRef: input.targetRef, requested: input.scope, needs: [],
           toolName: 'desktop_read', signal: scope.signal,
@@ -2065,8 +2082,9 @@ export class DesktopControlManager {
           if (input.mode === 'text') {
             const clipped = truncateUtf8(page.text ?? '', COMPUTER_USE_LIMITS.read.maxBytes);
             snapshot.text = clipped.text;
-            snapshot.textByteTruncated = clipped.truncated || page.truncatedReason === 'byte_limit' || page.completeness === 'partial';
-            snapshot.textTotalChars = page.textTotalChars === undefined ? (page.text ?? '').length : page.textTotalChars;
+            snapshot.textTruncation = clipped.truncated || page.truncatedReason === 'byte_limit'
+              ? 'byte_budget' : page.truncatedReason ?? (page.completeness === 'partial' ? 'capability' : undefined);
+            snapshot.textTotalChars = page.completeness === 'unknown' ? null : page.textTotalChars ?? null;
             this.rememberSnapshot(context, snapshot);
             return this.textResult(snapshot, input, 0);
           }
@@ -2450,6 +2468,7 @@ export class DesktopControlManager {
     const next = await this.observeWindow(binding, info, context, includeValues, scope.signal);
     context.latest = next;
     context.base = next;
+    context.baseFilter = observationFilter({ includeValues });
     const evidence = result.element && !result.element.secure
       ? toInfo(result.element, context.allocator.assign(pathKey(result.element.path)), undefined, false)
       : undefined;
@@ -2466,8 +2485,7 @@ export class DesktopControlManager {
     const steps = input.steps ?? (input.action ? [input.action] : []);
     const category: TelemetryCategory = this.contexts.get(scope.sessionId)?.binding?.mode === 'drive' ? 'drive' : 'semantic';
     return this.measured(category, clocks, async () => {
-      this.guard(scope);
-      return this.run(scope.sessionId, async context => {
+      return this.runScoped(scope, async (scope, context) => {
         const binding = this.assertReady(scope, context);
         if (input.windowBindingId !== binding.windowBindingId) throw desktopError('not_bound');
         if (!bindingCovers(binding, 'act')) {
@@ -2656,6 +2674,7 @@ export class DesktopControlManager {
               const next = await this.observeWindow(binding, info, context, includeValues, scope.signal);
               context.latest = next;
               context.base = next;
+              context.baseFilter = observationFilter({ includeValues });
               observation = next.observation;
             } catch {
               // 动作已经发出（例如点击关闭按钮）：刷新观察失败时保留真实回执，绝不伪装成未派发。
@@ -2707,8 +2726,7 @@ export class DesktopControlManager {
   async wait(scope: DesktopScope, input: WaitDesktopInput): Promise<DesktopWaitResult> {
     const clocks: Partial<Clocks> = {};
     return this.measured('semantic', clocks, async () => {
-      this.guard(scope);
-      return this.run(scope.sessionId, async context => {
+      return this.runScoped(scope, async (scope, context) => {
         const binding = this.assertReady(scope, context);
         if (input.windowBindingId !== undefined && binding.windowBindingId !== input.windowBindingId) {
           throw desktopError('not_bound');
@@ -2734,9 +2752,8 @@ export class DesktopControlManager {
   // ---------- 人工交接 ----------
 
   async requestHandoff(scope: DesktopScope, input: { windowBindingId: string; reason: string }): Promise<DesktopPublicState> {
-    this.guard(scope);
     // 登记交接在会话队列里完成，等待交还不占队列：取消、停止与用户操作仍能及时进入。
-    const pending = await this.run(scope.sessionId, async context => {
+    const pending = await this.runScoped(scope, async (scope, context) => {
       const binding = this.assertReady(scope, context);
       if (binding.windowBindingId !== input.windowBindingId) throw desktopError('not_bound');
       if (context.handoff) return context.handoff;
@@ -2880,8 +2897,7 @@ export class DesktopControlManager {
   async screenshot(scope: DesktopScope, input: ScreenshotDesktopInput): Promise<DesktopScreenshotResult> {
     const clocks: Partial<Clocks> = {};
     return this.measured('visual', clocks, async () => {
-      this.guard(scope);
-      return this.run(scope.sessionId, async context => {
+      return this.runScoped(scope, async (scope, context) => {
         const binding = await this.bind(scope, context, {
           windowBindingId: input.windowBindingId, needs: ['vision'], toolName: 'desktop_screenshot', signal: scope.signal,
         });
@@ -2991,8 +3007,7 @@ export class DesktopControlManager {
   async locate(scope: DesktopScope, input: LocateDesktopInput): Promise<DesktopLocateResult> {
     const clocks: Partial<Clocks> = {};
     return this.measured('visual', clocks, async () => {
-      this.guard(scope);
-      return this.run(scope.sessionId, async context => {
+      return this.runScoped(scope, async (scope, context) => {
         const binding = this.assertReady(scope, context);
         if (binding.windowBindingId !== input.windowBindingId) throw desktopError('not_bound');
         if (!this.vision || !this.visionResolver) throw desktopError('vision_unavailable');

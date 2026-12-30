@@ -2893,3 +2893,74 @@ test('高后果关键词精准匹配：导航到「公开测试页」不误触�
     'impactful',
   );
 });
+
+test('中止会话会立即中止在途调用、拦住已排队操作，新轮可继续执行', { timeout: 10000 }, async t => {
+  const rig = await createDesktopRig(t);
+  const scope = userScope(rig.session.id);
+  const original = rig.bridge.request.bind(rig.bridge);
+  const started = Promise.withResolvers();
+  let count = 0;
+  rig.bridge.request = (method, params, options) => {
+    if (method !== 'targets/list') return original(method, params, options);
+    count++;
+    return new Promise((_, reject) => {
+      options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+      started.resolve();
+    });
+  };
+  const running = rig.manager.listTargets(scope);
+  await started.promise;
+  const queued = rig.manager.listTargets(scope);
+  const done = Promise.allSettled([running, queued]);
+  rig.manager.abortSession(scope.sessionId);
+  for (const entry of await done) assert.equal(code(entry.reason), 'cancelled');
+  assert.equal(count, 1);
+  rig.bridge.request = original;
+  assert.ok((await rig.manager.listTargets(userScope(scope.sessionId))).targets.length);
+});
+
+test('正文分页保留 helper 的未知总量与节点/深度截断原因，尾页也不宣称完整', async t => {
+  const rig = await createDesktopRig(t);
+  const scope = userScope(rig.session.id);
+  const { windowBindingId } = await rig.bind(scope, ['read']);
+  const original = rig.bridge.request.bind(rig.bridge);
+  for (const reason of ['node_limit', 'depth_limit', 'byte_limit', null]) {
+    rig.bridge.request = async (method, params, options) => method === 'window/read' ? {
+      capturedAt: new Date().toISOString(), dataVersion: null, headers: null, rows: [], visibleRange: null,
+      text: 'a'.repeat(32768), textTotalChars: null, expectedTotal: null, endReached: null, pageKey: null,
+      completeness: reason ? 'partial' : 'unknown', truncatedReason: reason, redactions: [],
+    } : original(method, params, options);
+    const first = await rig.manager.read(scope, { windowBindingId, mode: 'text' });
+    const tail = await rig.manager.read(scope, { windowBindingId, mode: 'text', snapshotId: first.snapshotId, offset: 32760 });
+    for (const page of [first, tail]) {
+      assert.equal(page.completeness, reason ? 'partial' : 'unknown');
+      assert.equal(page.textTotalChars, null);
+      assert.equal(page.truncatedReason, reason === 'byte_limit' ? 'byte_budget' : reason ?? undefined);
+    }
+    assert.equal(tail.nextCursor, null);
+  }
+});
+
+test('增量观察按上次实际返回的筛选结果比较，切换筛选条件返回完整基准', async t => {
+  const rig = await createDesktopRig(t);
+  const scope = userScope(rig.session.id);
+  const { windowBindingId } = await rig.bind(scope, ['read']);
+  const elements = rig.sim.apps[0].windows[0].elements;
+  for (let i = 0; i < 8; i++) {
+    elements.push({ path: [100 + i], role: 'button', name: '备选' + i, enabled: true, actions: ['click'] });
+  }
+  const input = { windowBindingId, mode: 'delta', query: '备选' };
+  const base = await rig.manager.observe(scope, input);
+  assert.equal(base.fullRequired, true);
+  assert.equal(base.elements.length, 8);
+  elements.at(-1).name = '其他';
+  const removed = await rig.manager.observe(scope, input);
+  assert.deepEqual(removed.delta.removed, [base.elements.at(-1).elementId]);
+  assert.deepEqual(removed.delta.changed, []);
+  elements.at(-1).name = '备选新';
+  const added = await rig.manager.observe(scope, input);
+  assert.deepEqual(added.delta.added.map(item => item.name), ['备选新']);
+  const changed = await rig.manager.observe(scope, { ...input, query: '备选新' });
+  assert.equal(changed.fullRequired, true);
+  assert.equal(changed.elements.length, 1);
+});

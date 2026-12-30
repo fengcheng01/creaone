@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { NativeHelperDriver } from '../src/integrations/computer-use/native-helper-driver.ts';
@@ -120,3 +121,27 @@ test('并发 start() 共享同一次握手，且 RPC 错误摘要与超长无换
   assert.ok(logs.some(line => line.includes('rpc error code=4001')), 'RPC 错误应脱敏记录到诊断日志');
   assert.ok(logs.every(line => line.length <= 240), '超长无换行 stderr 也必须受长度上限保护');
 });
+
+test('协作取消按实际 RPC ID 发送，仅取消目标请求，超时也通知 helper', async t => {
+  const { instance } = driver(t, ['--track-cancel', '--hang-on', 'window/read']);
+  await instance.start();
+  const controllers = [new AbortController(), new AbortController()];
+  const pending = controllers.map(({ signal }) => assert.rejects(
+    instance.request('window/read', {}, { signal }), error => error.desktopCode === 'cancelled' && error.written));
+  controllers[1].abort();
+  const first = await instance.request('window/verify', {});
+  assert.equal(first.waiting.length, 2);
+  assert.deepEqual(first.cancelled, [first.waiting[1]]);
+  controllers[0].abort();
+  await Promise.all(pending);
+  await assert.rejects(instance.request('window/read', {}, { timeoutMs: 50 }), error => error.desktopCode === 'timeout');
+  const last = await instance.request('window/verify', {});
+  assert.deepEqual(last.cancelled, [last.waiting[1], last.waiting[0], last.waiting[2]]);
+});
+
+if (process.platform === 'win32') {
+  test('Windows 原生 helper 的请求取消、正文读取、角色判断与输入守卫', () => {
+    const manifest = fileURLToPath(new URL('../native/desktop-helper/windows/Cargo.toml', import.meta.url));
+    execFileSync('cargo', ['test', '--locked', '--manifest-path', manifest], { stdio: 'inherit', timeout: 180000 });
+  });
+}

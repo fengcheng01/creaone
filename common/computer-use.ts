@@ -275,12 +275,17 @@ export interface DesktopTargetListing {
 
 export type DesktopCompleteness = 'complete' | 'partial' | 'unknown';
 
+/** 增量中的 null 清除旧字段；布尔默认值恢复时明确传 false。 */
+export type DesktopElementChange = Pick<DesktopElementInfo, 'elementId'> & {
+  [K in Exclude<keyof DesktopElementInfo, 'elementId'>]?: DesktopElementInfo[K] | null;
+};
+
 export interface DesktopObservationDelta {
   baseObservationId: string;
   baseRevision: number;
   added: DesktopElementInfo[];
   removed: string[];
-  changed: Array<Pick<DesktopElementInfo, 'elementId'> & Partial<DesktopElementInfo>>;
+  changed: DesktopElementChange[];
   /** 差量不可靠时为 true，并附带一份完整观察代替。 */
   unreliable: boolean;
 }

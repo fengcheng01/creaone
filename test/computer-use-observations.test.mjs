@@ -386,3 +386,22 @@ test('P1-5 独立复现：compactDesktopResult 对 delta.changed 必须完整保
   assert.deepEqual(compactLarge.delta.changed[0].offscreen, false);
   assert.deepEqual(compactLarge.delta.changed[0].actions, []);
 });
+
+test('截断快照经构建、差量、压缩后仍能恢复可见并清除旧字段，采样范围改变时回退', () => {
+  const allocator = new ElementIdAllocator();
+  const options = { completeness: 'partial', truncatedReason: 'node_limit' };
+  const stable = [1, 2, 3].map(i => element([i], 'button', { name: 'b' + i }));
+  const before = observe([element([0], 'checkbox', {
+    name: '旧名', value: '旧值', offscreen: true, checked: 'checked', enabled: false,
+    box: { x: 0, y: 0, width: 20, height: 20 },
+  }), ...stable], allocator, options);
+  const after = observe([element([0], 'checkbox', { actions: [], offscreen: false }), ...stable], allocator, options);
+  const { delta, unreliable } = computeDelta(before.built, after.built);
+  assert.equal(unreliable, false);
+  const sent = JSON.parse(JSON.stringify(compactDesktopResult('desktop_observe', { elements: [], delta })));
+  assert.deepEqual(sent.delta.changed, [{
+    elementId: 'e1', name: null, value: null, checked: null, offscreen: false, enabled: true, actions: [], box: null,
+  }]);
+  const moved = observe([element([5], 'checkbox'), ...stable], allocator, options);
+  assert.equal(computeDelta(after.built, moved.built).unreliable, true);
+});

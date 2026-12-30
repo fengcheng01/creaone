@@ -272,6 +272,7 @@ fn children_strict(
     let mut result = Vec::new();
     let mut cursor = walk_step_strict(unsafe { walker.GetFirstChildElement(element) })?;
     while let Some(child) = cursor {
+        if crate::cancelled() { return Err(()); }
         if result.len() >= limit {
             break;
         }
@@ -303,6 +304,7 @@ pub(crate) fn collect_secure_rects(ctx: &mut Ctx, win: &Win) -> Result<SecureSca
     }
     let mut cursor = 0usize;
     while cursor < queue.len() && cursor < max_nodes {
+        crate::check_cancelled()?;
         let (element, depth) = queue[cursor].clone();
         cursor += 1;
         let is_password = match unsafe { element.CurrentIsPassword() } {

@@ -210,18 +210,17 @@ export function buildObservation(input: BuildObservationInput): { built: BuiltOb
   return { built, observation };
 }
 
-const comparedFields = ['role', 'name', 'value', 'enabled', 'checked', 'actions', 'redacted', 'offscreen'] as const;
+const comparedFields = ['role', 'name', 'value', 'enabled', 'checked', 'actions', 'redacted', 'offscreen', 'truncated', 'box', 'parentId'] as const;
 
-function changedFields(before: DesktopElementInfo, after: DesktopElementInfo): Partial<DesktopElementInfo> | null {
+function changedFields(before: DesktopElementInfo, after: DesktopElementInfo): Omit<DesktopObservationDelta['changed'][number], 'elementId'> | null {
   const changed: Record<string, unknown> = {};
   for (const field of comparedFields) {
     const left = before[field];
     const right = after[field];
     if (JSON.stringify(left) === JSON.stringify(right)) continue;
-    if (right === undefined) continue;
-    changed[field] = right;
+    changed[field] = right ?? (field === 'offscreen' || field === 'truncated' ? false : null);
   }
-  return Object.keys(changed).length ? changed as Partial<DesktopElementInfo> : null;
+  return Object.keys(changed).length ? changed : null;
 }
 
 /** 差量超过这个比例时不把差量当完整快照，改为返回完整观察。 */
@@ -234,7 +233,7 @@ export interface DeltaResult {
 
 /**
  * 比较两次观察：返回新增、移除与状态变化。
- * 对 Chromium/Edge 等复杂窗口（常规命中 node_limit/depth_limit 为 partial），只要两次观察的截断原因一致
+ * 对 Chromium/Edge 等复杂窗口（常规命中 node_limit/depth_limit 为 partial），仅在截断原因、可见路径及标识一致
  * 且变化比例未超阈值，仍返回可靠增量 delta，避免反复推回整棵控件树；其他截断或前后不一致仍回退 full。
  */
 export function computeDelta(base: BuiltObservation, next: BuiltObservation): DeltaResult {
@@ -242,11 +241,14 @@ export function computeDelta(base: BuiltObservation, next: BuiltObservation): De
     base.completeness === 'partial' &&
     next.completeness === 'partial' &&
     base.truncatedReason === next.truncatedReason &&
+    base.order.length > 0 && base.order.length === next.order.length &&
+    base.order.every((key, index) => key === next.order[index] &&
+      base.elements.get(key)?.wire.identifier === next.elements.get(key)?.wire.identifier) &&
     (base.truncatedReason === 'node_limit' || base.truncatedReason === 'depth_limit');
   const hardTruncated = !consistentLimitTruncation && (base.completeness !== 'complete' || next.completeness !== 'complete');
   const added: DesktopElementInfo[] = [];
   const removed: string[] = [];
-  const changed: Array<Pick<DesktopElementInfo, 'elementId'> & Partial<DesktopElementInfo>> = [];
+  const changed: DesktopObservationDelta['changed'] = [];
   for (const key of next.order) {
     const element = next.elements.get(key)!;
     const previous = base.elements.get(key);

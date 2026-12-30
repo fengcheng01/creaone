@@ -214,13 +214,14 @@ export class NativeHelperDriver {
         this.pending.delete(id);
         run();
       };
-      const onAbort = () => {
+      const cancel = (reason: 'cancelled' | 'timeout') => {
         if (entry.written && method !== DESKTOP_RPC_METHODS.stop) {
           this.notify('session/cancel', { requestId: id });
         }
-        finish(() => reject(marked(desktopError('cancelled'), true)));
+        finish(() => reject(marked(desktopError(reason), entry.written)));
       };
-      const timer = setTimeout(() => finish(() => reject(marked(desktopError('timeout'), true))), timeoutMs);
+      const onAbort = () => cancel('cancelled');
+      const timer = setTimeout(() => cancel('timeout'), timeoutMs);
       const entry: Pending = { id, method, written: false, resolve, reject, timer, onAbort, signal };
       this.pending.set(id, entry);
       signal?.addEventListener('abort', onAbort, { once: true });

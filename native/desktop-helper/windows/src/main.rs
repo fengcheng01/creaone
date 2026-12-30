@@ -10,12 +10,14 @@
 
 mod capture;
 mod drive;
+mod request_state;
+use request_state::{cancelled, Requests};
 
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -43,59 +45,50 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW,
 };
 
-/// 当前是否收到协作取消通知（由独立 stdin 读取线程在收到 session/cancel 或 session/stop 时置位）。
-static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
+fn check_cancelled() -> Result<(), RpcError> {
+    if cancelled() { Err(err(NOT_DISPATCHED, "cancelled")) } else { Ok(()) }
+}
 
 const TEXT_ELEMENT: i32 = 50020;
 
 /// 在文档子树内轻量收集可见文本（跳过密码框），供 Edge/Chromium 文档控件 TextPattern 不可用或为空时回退。
-fn collect_document_text(walker: &IUIAutomationTreeWalker, root: &IUIAutomationElement, max_nodes: usize, max_bytes: usize) -> (String, bool) {
-    let mut parts: Vec<String> = Vec::new();
-    let mut total_bytes = 0usize;
-    let mut truncated = false;
-    let mut queue: Vec<(IUIAutomationElement, usize)> = children(walker, root, 64)
-        .into_iter()
-        .map(|el| (el, 1))
-        .collect();
-    let mut cursor = 0usize;
-    while cursor < queue.len() && cursor < max_nodes {
-        if CANCEL_REQUESTED.load(Ordering::Acquire) {
-            truncated = true;
-            break;
-        }
+fn collect_document_text(walker: &IUIAutomationTreeWalker, root: &IUIAutomationElement, max_nodes: usize, max_bytes: usize) -> (String, Option<&'static str>) {
+    let mut parts = Vec::new();
+    let mut bytes = 0;
+    let mut reason = None;
+    let mut queue = vec![(root.clone(), 0usize)];
+    let mut cursor = 0;
+    while cursor < queue.len() && !cancelled() {
         let (el, depth) = queue[cursor].clone();
         cursor += 1;
-        let secure = unsafe { el.CurrentIsPassword() }.map(|v| v.as_bool()).unwrap_or(false);
-        if secure {
-            continue;
-        }
-        let ctrl = control_of(&el);
-        if ctrl == TEXT_ELEMENT || ctrl == BUTTON || ctrl == 50005 {
-            if let Ok(name) = unsafe { el.CurrentName() } {
-                let text = name.to_string();
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    let add_len = trimmed.len() + if parts.is_empty() { 0 } else { 1 };
-                    if total_bytes + add_len > max_bytes {
-                        truncated = true;
-                        break;
+        if depth > 0 {
+            if unsafe { el.CurrentIsPassword() }.map(|v| v.as_bool()).unwrap_or(true) {
+                continue;
+            }
+            if matches!(control_of(&el), TEXT_ELEMENT | BUTTON | 50005) {
+                if let Ok(name) = unsafe { el.CurrentName() } {
+                    let text = name.to_string();
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        bytes += trimmed.len() + usize::from(!parts.is_empty());
+                        if bytes > max_bytes {
+                            reason = Some("byte_limit");
+                            break;
+                        }
+                        parts.push(trimmed.to_string());
                     }
-                    total_bytes += add_len;
-                    parts.push(trimmed.to_string());
                 }
             }
         }
-        if depth < 24 && queue.len() < max_nodes {
-            let room = max_nodes.saturating_sub(queue.len());
-            for child in children(walker, &el, room.min(64)) {
-                queue.push((child, depth + 1));
-            }
+        // 多探一个节点，区分正好读满与还有子节点未读。根节点不占用正文预算。
+        let room = if depth >= 24 { 0 } else { (max_nodes + 1 - queue.len()).min(64) };
+        let children = children(walker, &el, room + 1);
+        if children.len() > room {
+            reason.get_or_insert(if depth >= 24 { "depth_limit" } else { "node_limit" });
         }
+        queue.extend(children.into_iter().take(room).map(|child| (child, depth + 1)));
     }
-    if cursor < queue.len() {
-        truncated = true;
-    }
-    (parts.join("\n"), truncated)
+    (parts.join("\n"), reason)
 }
 
 const HELPER_VERSION: &str = "0.1.0";
@@ -480,10 +473,11 @@ fn next_sibling(walker: &IUIAutomationTreeWalker, element: &IUIAutomationElement
 
 /// 按控件视图列出直接子控件，最多 limit 个。
 fn children(walker: &IUIAutomationTreeWalker, element: &IUIAutomationElement, limit: usize) -> Vec<IUIAutomationElement> {
+    if limit == 0 || cancelled() { return Vec::new(); }
     let mut result = Vec::new();
     let mut cursor = first_child(walker, element);
     while let Some(child) = cursor {
-        if result.len() >= limit {
+        if result.len() >= limit || cancelled() {
             break;
         }
         cursor = next_sibling(walker, &child);
@@ -496,8 +490,10 @@ fn children(walker: &IUIAutomationTreeWalker, element: &IUIAutomationElement, li
 fn navigate(walker: &IUIAutomationTreeWalker, root: &IUIAutomationElement, path: &[u32]) -> Option<IUIAutomationElement> {
     let mut current = root.clone();
     for index in path {
+        if cancelled() { return None; }
         let mut cursor = first_child(walker, &current);
         for _ in 0..*index {
+            if cancelled() { return None; }
             cursor = cursor.and_then(|sibling| next_sibling(walker, &sibling));
         }
         current = cursor?;
@@ -520,7 +516,7 @@ fn find(
         path.push(index as u32);
     }
     let mut cursor = 0;
-    while cursor < queue.len() && cursor < max_nodes {
+    while cursor < queue.len() && cursor < max_nodes && !cancelled() {
         let (element, path) = queue[cursor].clone();
         cursor += 1;
         if visit(&element, &path) {
@@ -599,7 +595,6 @@ struct Desc {
     scrollable: bool,
     focusable: bool,
     writable: bool,
-    text: bool,
 }
 
 fn value_pattern(element: &IUIAutomationElement) -> Option<IUIAutomationValuePattern> {
@@ -646,11 +641,20 @@ fn pick_static_label_value(name: &str, display_text: Option<&str>) -> Option<Str
     Some(text.to_string())
 }
 
+fn element_role(element: &IUIAutomationElement, secure: bool) -> &'static str {
+    resolve_role(control_of(element), secure, || {
+        unsafe { element.CurrentClassName() }.map(|value| value.to_string()).unwrap_or_default()
+    })
+}
+
+fn resolve_role(control: i32, secure: bool, class: impl FnOnce() -> String) -> &'static str {
+    if control == 50032 { map_role(control, secure, &class()) } else { map_role(control, secure, "") }
+}
+
 fn describe(element: &IUIAutomationElement) -> Desc {
     let flag = |read: windows::core::Result<windows::core::BOOL>| read.map(|value| value.as_bool());
     let secure = flag(unsafe { element.CurrentIsPassword() }).unwrap_or(false);
-    let class = unsafe { element.CurrentClassName() }.map(|value| value.to_string()).unwrap_or_default();
-    let role = map_role(control_of(element), secure, &class);
+    let role = element_role(element, secure);
     let name = unsafe { element.CurrentName() }.map(|value| value.to_string()).unwrap_or_default();
     // 密码框的值在源头就不读取；静态标签回退 GetWindowTextW 读取 WinForms Label.Text 等动态文本。
     let value = if secure {
@@ -687,7 +691,6 @@ fn describe(element: &IUIAutomationElement) -> Desc {
         writable: value_pattern(element).is_some_and(|pattern| {
             flag(unsafe { pattern.CurrentIsReadOnly() }).map(|read_only| !read_only).unwrap_or(false)
         }),
-        text: unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }.is_ok(),
     }
 }
 
@@ -892,7 +895,7 @@ fn observe(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
                 truncated.get_or_insert("depth_limit");
                 continue;
             }
-            if started.elapsed() > OBSERVE_BUDGET || CANCEL_REQUESTED.load(Ordering::Acquire) {
+            if started.elapsed() > OBSERVE_BUDGET || cancelled() {
                 truncated.get_or_insert("capability");
                 break;
             }
@@ -1104,6 +1107,16 @@ fn is_list_chrome_control(control_type: i32) -> bool {
     matches!(control_type, HEADER | HEADER_ITEM | SCROLL_BAR)
 }
 
+fn write_text(object: &mut Map<String, Value>, full: &str, known_total: bool, limit: Option<&str>) {
+    let (clipped, byte_partial) = clip_utf8(full, TEXT_BYTE_LIMIT);
+    let reason = if byte_partial { Some("byte_limit") } else { limit };
+    let completeness = if reason.is_some() { "partial" } else if known_total { "complete" } else { "unknown" };
+    object.insert("text".into(), json!(clipped));
+    object.insert("textTotalChars".into(), json!(known_total.then(|| full.chars().count())));
+    object.insert("completeness".into(), json!(completeness));
+    object.insert("truncatedReason".into(), json!(reason));
+}
+
 fn read(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
     let identity = params.get("window").and_then(Value::as_object).ok_or_else(|| err(INVALID_REQUEST, "missing_window"))?;
     let win = resolve(identity)?;
@@ -1219,6 +1232,7 @@ fn read(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
                         for r in 0..take_rows {
                             let mut vals = Vec::with_capacity(cc);
                             for c in 0..cc {
+                                check_cancelled()?;
                                 match unsafe { grid.GetItem(r as i32, c as i32) } {
                                     Ok(cell) if !cell.as_raw().is_null() => {
                                         let cell_wf = winforms_table || is_winforms(&cell);
@@ -1273,6 +1287,7 @@ fn read(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
                 rows = items
                     .iter()
                     .take(max_rows)
+                    .take_while(|_| !cancelled())
                     .map(|row| row_json(item_texts(walker, row, winforms_table, &mut redactions)))
                     .collect();
             }
@@ -1310,6 +1325,7 @@ fn read(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
                     return;
                 }
                 for child in children(walker, element, max_rows.saturating_add(1)) {
+                    if cancelled() { return; }
                     if rows.len() >= max_rows {
                         *limit_hit = true;
                         return;
@@ -1344,47 +1360,48 @@ fn read(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
             let container_ctrl = control_of(&container);
             // 优先 TextPattern（限制单次读取字符上限防超大网页卡死）；
             // 对 DOCUMENT（网页文档）绝不回落 ValuePattern（Edge 中其值为 URL 而非正文！），改为子树文本收集。
-            let (full, subtree_partial) = match unsafe { container.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) } {
+            let mut known_total = true;
+            let (full, limit) = match unsafe { container.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) } {
                 Ok(pattern) => {
                     let range = unsafe { pattern.DocumentRange() }.map_err(com)?;
-                    let txt = unsafe { range.GetText(32_768) }.map_err(com)?.to_string();
+                    // 每个 UTF-16 单元至少占一个 UTF-8 字节。探测预算外一位，避免把前缀误报为全文。
+                    let raw = unsafe { range.GetText((TEXT_BYTE_LIMIT + 1) as i32) }.map_err(com)?;
+                    known_total = raw.len() <= TEXT_BYTE_LIMIT;
+                    let txt = raw.to_string();
                     if container_ctrl == DOCUMENT && txt.trim().is_empty() {
+                        known_total = false;
                         collect_document_text(walker, &container, 800, TEXT_BYTE_LIMIT)
                     } else {
-                        (txt, false)
+                        (txt, None)
                     }
                 }
                 Err(_) if container_ctrl == DOCUMENT => {
+                    known_total = false;
                     collect_document_text(walker, &container, 800, TEXT_BYTE_LIMIT)
                 }
                 Err(_) => match value_pattern(&container) {
-                    Some(pattern) => (unsafe { pattern.CurrentValue() }.map_err(com)?.to_string(), false),
+                    Some(pattern) => (unsafe { pattern.CurrentValue() }.map_err(com)?.to_string(), None),
                     None => {
                         let role = map_role(container_ctrl, false, "");
                         if role == "static_text" || role == "text" {
                             let txt = control_display_text(&container)
                                 .or_else(|| unsafe { container.CurrentName() }.ok().map(|v| v.to_string()))
                                 .unwrap_or_default();
-                            (txt, false)
+                            (txt, None)
                         } else {
                             return Err(err(UNSUPPORTED, "no_pattern"));
                         }
                     }
                 },
             };
-            let total = full.chars().count();
-            let (clipped, byte_partial) = clip_utf8(&full, TEXT_BYTE_LIMIT);
-            let partial = byte_partial || subtree_partial;
+            check_cancelled()?;
             object.insert("headers".into(), Value::Null);
             object.insert("rows".into(), json!([]));
             object.insert("visibleRange".into(), Value::Null);
             object.insert("expectedTotal".into(), Value::Null);
             object.insert("endReached".into(), Value::Null);
             object.insert("pageKey".into(), Value::Null);
-            object.insert("text".into(), json!(clipped));
-            object.insert("textTotalChars".into(), json!(total));
-            object.insert("completeness".into(), json!(if partial { "partial" } else { "complete" }));
-            object.insert("truncatedReason".into(), if partial { json!("byte_limit") } else { Value::Null });
+            write_text(&mut object, &full, known_total, limit);
         }
     }
     object.insert("redactions".into(), json!(redactions));
@@ -1404,12 +1421,13 @@ fn return_key_lparam(scancode: u32, key_up: bool) -> isize {
     value as i32 as isize
 }
 
-fn post_return_key(target: &IUIAutomationElement, fallback_hwnd: HWND) {
+fn post_return_key(target: &IUIAutomationElement, fallback_hwnd: HWND) -> bool {
     let hwnd = unsafe { target.CurrentNativeWindowHandle() }
         .ok()
         .filter(|h| !h.is_invalid() && h.0 as isize != 0 && unsafe { IsWindow(Some(*h)).as_bool() })
         .unwrap_or(fallback_hwnd);
     let scancode = unsafe { MapVirtualKeyW(VK_RETURN.0 as u32, MAPVK_VK_TO_VSC) };
+    if cancelled() { return false; }
     let down_lparam = LPARAM(return_key_lparam(scancode, false));
     let up_lparam = LPARAM(return_key_lparam(scancode, true));
     unsafe {
@@ -1417,6 +1435,7 @@ fn post_return_key(target: &IUIAutomationElement, fallback_hwnd: HWND) {
         let _ = PostMessageW(Some(hwnd), WM_CHAR, WPARAM(0x0D), down_lparam);
         let _ = PostMessageW(Some(hwnd), WM_KEYUP, WPARAM(VK_RETURN.0 as usize), up_lparam);
     }
+    true
 }
 
 fn act(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
@@ -1474,16 +1493,18 @@ fn act(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
     match kind {
         "click" | "toggle" => {
             let before = describe(&target).checked.map(str::to_string);
-            let invoked = unsafe { target.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
-                .ok()
-                .map(|pattern| unsafe { pattern.Invoke() });
+            let pattern = unsafe { target.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }.ok();
+            check_cancelled()?;
+            let invoked = pattern.map(|pattern| unsafe { pattern.Invoke() });
             match invoked {
                 Some(result) => result.map_err(com)?,
                 None => {
                     // 没有点击动作的条目（列表项、标签页）改为选中，开关类控件切换状态。
                     if let Ok(selection) = unsafe { target.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) } {
+                        check_cancelled()?;
                         unsafe { selection.Select() }.map_err(com)?;
                     } else if let Ok(toggle) = unsafe { target.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) } {
+                        check_cancelled()?;
                         unsafe { toggle.Toggle() }.map_err(com)?;
                     } else {
                         return Ok(not_dispatched(Some("unsupported_action")));
@@ -1500,14 +1521,18 @@ fn act(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
             let pattern = value_pattern(&target).ok_or_else(|| err(UNSUPPORTED, "value_unavailable"))?;
             // 浏览器地址栏在部分版本需先聚焦再写入值，随后用完整扫描码消息提交；全流程保持后台语义，不注入全局真实键鼠。
             if submit {
+                check_cancelled()?;
                 let _ = unsafe { target.SetFocus() };
             }
             // 通过 COM UIA ValuePattern 直接写入 UTF-16 字符串，天然绕过中文输入法（IME）组合态拦截。
+            check_cancelled()?;
             unsafe { pattern.SetValue(&BSTR::from(value)) }.map_err(com)?;
             let read_back = unsafe { pattern.CurrentValue() }.map(|value| value.to_string()).unwrap_or_default();
             if submit {
+                // 值已写入，若提交被取消，不能把整个操作报告为未派发或已验证。
+                if cancelled() { return Ok(receipt("unknown")); }
                 let _ = unsafe { target.SetFocus() };
-                post_return_key(&target, win.hwnd);
+                if !post_return_key(&target, win.hwnd) { return Ok(receipt("unknown")); }
                 std::thread::sleep(Duration::from_millis(120));
             }
             Ok(receipt(if read_back == value { "verified" } else { "dispatched" }))
@@ -1521,15 +1546,18 @@ fn act(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
             });
             if let Some((item, _)) = item {
                 let selection = unsafe { item.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) }.map_err(com)?;
+                check_cancelled()?;
                 unsafe { selection.Select() }.map_err(com)?;
                 return Ok(receipt("dispatched"));
             }
             let pattern = value_pattern(&target).ok_or_else(|| err(UNSUPPORTED, "option_not_found"))?;
+            check_cancelled()?;
             unsafe { pattern.SetValue(&BSTR::from(option)) }.map_err(com)?;
             let read_back = unsafe { pattern.CurrentValue() }.map(|value| value.to_string()).unwrap_or_default();
             Ok(receipt(if read_back == option { "verified" } else { "dispatched" }))
         }
         "focus" => {
+            check_cancelled()?;
             unsafe { target.SetFocus() }.map_err(com)?;
             let focused = unsafe { target.CurrentHasKeyboardFocus() }.map(|value| value.as_bool()).unwrap_or(false);
             Ok(receipt(if focused { "verified" } else { "dispatched" }))
@@ -1538,6 +1566,7 @@ fn act(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
             // 把目标控件滚动到可见范围；不改变它的内容，也不触发点击。
             let item = unsafe { target.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId) }
                 .map_err(|_| err(UNSUPPORTED, "scroll_unavailable"))?;
+            check_cancelled()?;
             unsafe { item.ScrollIntoView() }.map_err(com)?;
             Ok(receipt("dispatched"))
         }
@@ -1599,7 +1628,7 @@ fn wait(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
     let wanted_contains = selector.and_then(|s| str_of(s, "nameContains")).map(str::to_string);
     let started = Instant::now();
     loop {
-        if CANCEL_REQUESTED.load(Ordering::Acquire) {
+        if cancelled() {
             return Err(err(NOT_DISPATCHED, "cancelled"));
         }
         let found = if let Some(path) = &path {
@@ -1607,12 +1636,12 @@ fn wait(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
         } else if selector.is_some() {
             // 先按轻量角色与名称预筛选，避免对每个节点无差别调用 13 次 COM IPC。
             find(walker, &root, 20, 2000, |element, _| {
-                if CANCEL_REQUESTED.load(Ordering::Acquire) {
+                if cancelled() {
                     return false;
                 }
                 if let Some(ref role) = wanted_role {
                     let secure = unsafe { element.CurrentIsPassword() }.map(|v| v.as_bool()).unwrap_or(false);
-                    if map_role(control_of(element), secure, "") != role.as_str() {
+                    if element_role(element, secure) != role.as_str() {
                         return false;
                     }
                 }
@@ -1634,6 +1663,7 @@ fn wait(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
         } else {
             None
         };
+        check_cancelled()?;
         if gone {
             if found.is_none() {
                 return Ok(json!({ "matched": true, "elapsedMs": elapsed_ms(started) }));
@@ -1725,6 +1755,7 @@ fn scroll(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
     }
     let offscreen_flags: Vec<bool> = items
         .iter()
+        .take_while(|_| !cancelled())
         .map(|item| unsafe { item.CurrentIsOffscreen() }.map(|value| value.as_bool()).unwrap_or(false))
         .collect();
     let Some(target) = pick_scroll_target(&offscreen_flags, forward) else {
@@ -1740,6 +1771,7 @@ fn scroll(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
     };
     let item = unsafe { items[target].GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId) }
         .map_err(|_| err(UNSUPPORTED, "scroll_unavailable"))?;
+    check_cancelled()?;
     unsafe { item.ScrollIntoView() }.map_err(com)?;
     // 滚动后可能实体化出新的屏幕外条目，是否到末尾只采信滚动条此刻的明确结论。
     Ok(json!({ "state": "dispatched", "reason": null, "pageKey": format!("item:{target}"), "endReached": scroll_verdict(walker, &items[target]) }))
@@ -1812,7 +1844,9 @@ fn main() {
         }
     });
     let mut ctx = Ctx { automation: None, walker: None, idle_exit_ms, last_message_ms };
-    // 将 stdin 读取移至独立线程，收到 session/cancel 通知或 session/stop 时立即置位 CANCEL_REQUESTED 协作中断长耗时操作。
+    // 在入队之前登记 ID，取消既适用于当前 RPC，也适用于尚未出队的 RPC。
+    let requests = Arc::new(Requests::default());
+    let reader_requests = Arc::clone(&requests);
     let (tx, rx) = mpsc::channel::<(Value, String, Value)>();
     let reader_last = Arc::clone(&ctx.last_message_ms);
     std::thread::spawn(move || {
@@ -1834,24 +1868,30 @@ fn main() {
             let method = message.get("method").and_then(Value::as_str).unwrap_or("").to_string();
             let Some(id) = message.get("id").cloned() else {
                 if method == "session/cancel" {
-                    CANCEL_REQUESTED.store(true, Ordering::Release);
+                    if let Some(id) = message.pointer("/params/requestId") {
+                        reader_requests.cancel(&id.to_string());
+                    }
                 }
                 continue;
             };
-            if method == "session/stop" {
-                CANCEL_REQUESTED.store(true, Ordering::Release);
-            }
+            let stopping = method == "session/stop";
+            if stopping { reader_requests.cancel_all(); }
+            reader_requests.register(id.to_string());
             let params = message.get("params").cloned().unwrap_or(Value::Null);
-            if tx.send((id, method, params)).is_err() {
-                break;
+            if tx.send((id, method, params)).is_err() || stopping {
+                return;
             }
         }
+        reader_requests.cancel_all();
     });
     while let Ok((id, method, params)) = rx.recv() {
-        if method != "session/stop" {
-            CANCEL_REQUESTED.store(false, Ordering::Release);
-        }
-        match handle(&mut ctx, &method, &params) {
+        let result = requests.dispatch(&id.to_string(), || {
+            let result = handle(&mut ctx, &method, &params);
+            // 已经派发的动作不可因随后取消而误报为未执行。
+            if method != "window/act" && method != "window/scroll" { check_cancelled()?; }
+            result
+        }).unwrap_or_else(|| Err(err(NOT_DISPATCHED, "cancelled")));
+        match result {
             Ok(result) => send(&json!({ "jsonrpc": "2.0", "id": id, "result": result })),
             Err(RpcError(code, message)) => send(&json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })),
         }
@@ -1865,6 +1905,35 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_read_preserves_tail_and_reports_incomplete_sources() {
+        let mut result = Map::new();
+        let long = format!("{}尾部", "a".repeat(80_000));
+        write_text(&mut result, &long, true, None);
+        assert_eq!(result["textTotalChars"], 80_002);
+        assert_eq!(result["text"], long);
+        assert_eq!(result["completeness"], "complete");
+        write_text(&mut result, &"a".repeat(TEXT_BYTE_LIMIT + 1), false, None);
+        assert_eq!(result["completeness"], "partial");
+        assert_eq!(result["truncatedReason"], "byte_limit");
+        assert!(result["textTotalChars"].is_null());
+        write_text(&mut result, "网页", false, None);
+        assert_eq!(result["completeness"], "unknown");
+        for reason in ["node_limit", "depth_limit", "byte_limit"] {
+            write_text(&mut result, "网页", false, Some(reason));
+            assert_eq!(result["truncatedReason"], reason);
+            assert_eq!(result["completeness"], "partial");
+            assert!(result["textTotalChars"].is_null());
+        }
+    }
+
+    #[test]
+    fn dialog_selector_uses_window_class() {
+        assert_eq!(resolve_role(50032, false, || "#32770".into()), "dialog");
+        assert_eq!(resolve_role(50032, false, || "Other".into()), "window");
+        assert_eq!(resolve_role(50000, false, || panic!("unexpected class lookup")), "button");
+    }
 
     #[test]
     fn normalize_cell_value_handles_winforms_null_placeholder() {
