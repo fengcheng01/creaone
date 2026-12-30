@@ -244,7 +244,8 @@ export const DEFAULT_AGENT_CONFIG: AgentRuntimeConfig = {
   defaultPermissionMode: "standard",
   defaultHarnessId: "",
   backgroundSummaryEnabled: false,
-  fastshAccelerationEnabled: true
+  fastshAccelerationEnabled: true,
+  taskStateRecoveryEnabled: false
 };
 
 /** 默认全局唤起快捷键，与运行时契约保持一致 */

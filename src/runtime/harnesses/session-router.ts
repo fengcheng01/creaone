@@ -36,6 +36,7 @@ import { assessShellCommand } from '../../tools/shell-tool.ts';
 import type { PermissionGate } from '../permission-gate.ts';
 import type { PromptCacheDiagnosticsStore } from '../prompt-cache-diagnostics.ts';
 import type { ContextBlock, ContextDeliveryPlan, ContextDeliveryScope, ContextDeliveryTracker } from '../context-delivery.ts';
+import { buildTaskStateBlocks, TASK_STATE_MAX_BYTES } from '../task-state-recovery.ts';
 import type { TaskBudgetContext, TaskBudgetLedger } from '../task-budget.ts';
 import { decideWorkerApproval } from '../worker-approval.ts';
 import type { AttachmentStore } from '../attachments.ts';
@@ -1160,13 +1161,21 @@ export class SessionRouter {
       Boolean(adapter.capabilities?.canInjectMcp))
       : { text: undefined, blocks: [] as ContextBlock[], unavailable: [], loaded: [], timing: { skillMatchMs: 0, memoryQueryMs: 0 } };
     const planningSystem = externalPrompt.text ?? '';
+    // 任务状态补缺（默认关闭）：开关开启且该线程已发生过原生压缩时，为交接末尾的缺项预留字节，
+    // 让交接与缺项共享同一窗口预算，避免预算耗尽后再尾拼。关闭时不预留、不生成，路径与原来一致。
+    const taskStateRecovery = external && Boolean(this.contextDelivery)
+      && this.store.agentConfig().taskStateRecoveryEnabled === true;
+    const taskStateReserve = taskStateRecovery
+      && (this.contextDelivery?.getNativeCompactionEpoch(`chat:${id}:${target}`) ?? 0) > 0
+      ? 'x'.repeat(TASK_STATE_MAX_BYTES) : '';
+    const handoffExtraContext = [selectedContext, taskStateReserve].filter(Boolean).join('\n\n');
     const fullHandoffBytes = external ? handoffMaxBytes({
-      contextWindow, systemText: planningSystem, currentInput: effectiveContent, extraContext: selectedContext,
+      contextWindow, systemText: planningSystem, currentInput: effectiveContent, extraContext: handoffExtraContext,
     }) : 0;
     const deltaHandoffBytes = external && plannedMode === 'delta_handoff'
       ? handoffMaxBytes({
         contextWindow, systemText: planningSystem, currentInput: effectiveContent,
-        extraContext: selectedContext,
+        extraContext: handoffExtraContext,
         retainedContextTokens: targetStats?.lastContextTokens ?? 0,
       })
       : fullHandoffBytes;
@@ -1179,7 +1188,7 @@ export class SessionRouter {
       const resumeFits = plannedMode === 'resume' && modelChanged
         ? resumeFitsContextWindow({
           contextWindow, systemText: planningSystem, currentInput: effectiveContent,
-          extraContext: selectedContext, retainedContextTokens: targetStats?.lastContextTokens,
+          extraContext: handoffExtraContext, retainedContextTokens: targetStats?.lastContextTokens,
         })
         : undefined;
       if ((plannedMode === 'delta_handoff' && deltaHandoffBytes === 0) || resumeFits === false) {
@@ -1560,8 +1569,11 @@ export class SessionRouter {
           _nativeSessionReuse?: ContextDeliveryDiagnosticSummary['nativeSessionReuse'];
           _nativeCompactionCount?: number;
           _deliveryReinjectReason?: string;
+          /** 原生压缩后补到交接末尾的任务缺项；只记录实际发出的文本。 */
+          _taskStateRecoveryText?: string;
         };
         let pendingDeliveryPlan: ContextDeliveryPlan | undefined;
+        let taskStateRecoveryText: string | undefined;
         let deliveryScope: ContextDeliveryScope | undefined;
         const deliveryRouteId = this.deliveryRouteIdentity(target, providerId, modelId);
         const reusingNativeSession = (actualMode === 'resume' || actualMode === 'delta_handoff') && Boolean(request.externalSessionId);
@@ -1592,6 +1604,20 @@ export class SessionRouter {
           };
           const plan = this.contextDelivery.planDelivery(deliveryScope, externalPrompt.blocks);
           pendingDeliveryPlan = plan;
+          // 原生压缩后按来源白名单把任务缺项补到交接末尾：只在开关开启且确为原生压缩失效时生成，
+          // 首次建连、权限或目录变化导致的重建不补投。哈希并入本次计划，只确认实际发出的部分。
+          if (taskStateRecovery && plan.invalidateReason === 'native_compacted') {
+            const taskBlocks = buildTaskStateBlocks({
+              events: this.store.conversationEvents(id),
+              compactedBeforeSeq: session.compactedBeforeSeq ?? 0,
+              currentTurnId: turnId,
+            });
+            if (taskBlocks.length) {
+              const { toDeliver, mergedPlan } = this.contextDelivery.planAdditionalBlocks(plan, taskBlocks);
+              pendingDeliveryPlan = mergedPlan;
+              taskStateRecoveryText = toDeliver.map(item => item.content).join('\n\n') || undefined;
+            }
+          }
           if (reusingNativeSession && !plan.rebuilt) {
             request.systemAppend = plan.toDeliver.map(item => item.content).join('\n\n') || undefined;
           } else {
@@ -1608,6 +1634,7 @@ export class SessionRouter {
         metaRequest._resumeFallbackTriggered = false;
         metaRequest._nativeSessionReuse = nativeSessionReuse;
         metaRequest._nativeCompactionCount = nativeCompactionEpoch;
+        metaRequest._taskStateRecoveryText = taskStateRecoveryText;
         const creaoneModelRequests = this.store.countUtilityUsageBySession(id).total;
         const deliverySummary = buildContextDeliverySummary({
           plan: pendingDeliveryPlan,
@@ -2271,8 +2298,11 @@ export class SessionRouter {
           _resumeFallbackTriggered?: boolean;
           _nativeSessionReuse?: ContextDeliveryDiagnosticSummary['nativeSessionReuse'];
           _deliveryReinjectReason?: string;
+          _taskStateRecoveryText?: string;
         };
         metaRequest._resumeFallbackTriggered = true;
+        // 回退新线程走完整交接，其中已含目标与证据；不尾拼按旧线程计划的缺项。
+        metaRequest._taskStateRecoveryText = undefined;
         metaRequest._nativeSessionReuse = 'fallback_new';
         metaRequest._deliveryReinjectReason = 'resume_fallback';
         deferredCommitPlan = undefined;
@@ -2417,6 +2447,11 @@ export class SessionRouter {
         meter.contextAssembly(performance.now() - contextAssemblyStartedAt);
       }
       signal.throwIfAborted();
+      // 任务缺项只在原生压缩后追加到交接末尾一次，当前正文仍保持最后。
+      const taskStateMeta = request as HarnessTurnRequest & { _taskStateRecoveryText?: string };
+      if (taskStateMeta._taskStateRecoveryText) {
+        request.handoffPrefix = [request.handoffPrefix, taskStateMeta._taskStateRecoveryText].filter(Boolean).join('\n\n');
+      }
       const mcp = this.orchestratorMcp;
       const browserRoute = this.browserRoutes.resolveAndUpdate(sessionId, {
         userText: request.input.content,

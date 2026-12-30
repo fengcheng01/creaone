@@ -702,6 +702,8 @@ const agentConfigFields = {
   defaultHarnessId: defaultHarnessIdSchema,
   backgroundSummaryEnabled: z.boolean(),
   fastshAccelerationEnabled: z.boolean(),
+  /** 外部引擎原生压缩后，按来源白名单把任务缺项补到交接末尾；默认关闭，按新计划生效。 */
+  taskStateRecoveryEnabled: z.boolean(),
 };
 // 保留普通对象读取，旧版本写入的预算与步数字段会被忽略，不再影响执行。
 export const agentConfigSchema = z.object({
@@ -710,6 +712,7 @@ export const agentConfigSchema = z.object({
   defaultHarnessId: defaultHarnessIdSchema.default(''),
   backgroundSummaryEnabled: z.boolean().default(false),
   fastshAccelerationEnabled: z.boolean().default(true),
+  taskStateRecoveryEnabled: z.boolean().default(false),
 });
 export const agentConfigPatchSchema = z.strictObject(agentConfigFields).partial()
   .refine(config => Object.values(config).some(value => value !== undefined), '至少提供一项配置');
@@ -718,6 +721,7 @@ export const DEFAULT_AGENT_CONFIG: Readonly<AgentRuntimeConfig> = {
   defaultHarnessId: '',
   backgroundSummaryEnabled: false,
   fastshAccelerationEnabled: true,
+  taskStateRecoveryEnabled: false,
 };
 export const emptyBodySchema = z.object({}).strict();
 export const projectActionIdSchema = z.enum(['compile', 'test_class', 'npm_ci', 'npm_build', 'npm_test']);

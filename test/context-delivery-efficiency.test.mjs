@@ -6,6 +6,7 @@ import test from 'node:test';
 import { MockLanguageModelV3 } from 'ai/test';
 import { createKeychain } from '../electron/keychain.ts';
 import { ContextDeliveryTracker, contextBlockDigest } from '../src/runtime/context-delivery.ts';
+import { TASK_STATE_MAX_BYTES, buildTaskStateBlocks, collectTaskState } from '../src/runtime/task-state-recovery.ts';
 import { ClaudeCodeAdapter } from '../src/runtime/harnesses/claude-code-adapter.ts';
 import { CodexAdapter } from '../src/runtime/harnesses/codex-adapter.ts';
 import { SessionTitleService } from '../src/runtime/session-title.ts';
@@ -241,6 +242,45 @@ test('P0-2b：投递确认以计划生成时的代次为准，晚到旧计划不
   assert.equal(tracker.planDelivery(freshScope, blocks).invalidateReason, 'native_compacted');
 });
 
+test('P0-2b：任务状态补缺只从来源白名单提取，按字节上限保留最新条目且不产 alwaysDeliver 块', () => {
+  const seq = (type, payload) => ({ id: 'e-' + type, sessionId: 's', seq: 0, role: 'user', type, payload, createdAt: '2026-12-30T00:00:00.000Z' });
+  const events = [
+    seq('user_message', { turnId: 't1', content: '修复订单重复扣款，不改公开接口' }),
+    seq('assistant_message', { turnId: 't1', content: '正在检查' }),
+    seq('tool_result', { turnId: 't1', callId: 'c1', toolName: 'read_file', ok: true, summary: '读取成功 500 行\n第二行' }),
+    seq('tool_result', { turnId: 't1', callId: 'c2', toolName: 'npm_test', ok: false, summary: 'AssertionError expected 1 to equal 2\n    at orders.test:42' }),
+    seq('snapshot_created', { turnId: 't1', snapshot: { id: 'snap-77', filePath: '/x', isNew: true, additions: 1, deletions: 0 } }),
+    seq('turn_instruction', { turnId: 't2', content: '补一条并发回归测试 sk-test-SECRET-NEVER-LEAK' }),
+    seq('user_message', { turnId: 't3', content: '这是当前轮输入，不应作为缺项重复' }),
+  ].map((event, index) => ({ ...event, seq: index + 1 }));
+
+  const items = collectTaskState({ events, currentTurnId: 't3' });
+  assert.equal(items.goal.length, 2, '只取用户消息与轮中引导，当前轮输入与助手过渡语不进入');
+  assert.equal(items.goal[0], '用户要求：修复订单重复扣款，不改公开接口');
+  assert.match(items.goal[1], /^用户要求：补一条并发回归测试 /u);
+  assert.doesNotMatch(items.goal[1], /sk-test-SECRET/u, '补缺文本必须脱敏');
+  assert.deepEqual(items.evidence, ['失败：npm_test：AssertionError expected 1 to equal 2', '最近快照 snap-77'],
+    '只保留失败结果首行与快照引用，成功输出与堆栈不进入');
+
+  const blocks = buildTaskStateBlocks({ events, currentTurnId: 't3' });
+  assert.deepEqual(blocks.map(block => block.key), ['task_goal', 'task_evidence']);
+  assert.ok(blocks.every(block => block.reinjectAfterNativeCompaction === true && block.alwaysDeliver === undefined));
+  assert.match(blocks[0].content, /当前任务目标与最新纠正[\s\S]*修复订单重复扣款/u);
+  assert.doesNotMatch(blocks[0].content, /当前轮输入/u);
+
+  // 内置摘要已覆盖的历史不再补入；没有可补项时不产出块。
+  assert.deepEqual(buildTaskStateBlocks({ events, compactedBeforeSeq: 6, currentTurnId: 't3' }), []);
+  // 超过上限时保留最新的条目，总字节数不超过 TASK_STATE_MAX_BYTES。
+  const long = Array.from({ length: 6 }, (_, index) => ({
+    ...seq('user_message', { turnId: 'old' + index, content: `第${index}项要求：` + '约束'.repeat(120) }), seq: index + 1,
+  }));
+  const budgeted = buildTaskStateBlocks({ events: long, currentTurnId: 'now' })[0];
+  assert.ok(budgeted, '有缺项时应产出目标块');
+  assert.ok(Buffer.byteLength(budgeted.content, 'utf8') <= TASK_STATE_MAX_BYTES);
+  assert.match(budgeted.content, /第5项要求/u, '优先保留最新条目');
+  assert.doesNotMatch(budgeted.content, /第0项要求|第1项要求/u, '装不下的旧条目不得尾拼');
+});
+
 test('P0-2：真实 SessionRouter 续发（含 delta_handoff）、取消恢复、原生压缩、Skill 变化与脱敏诊断全流程', async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-ctx-router-'));
   const initDb = new Store(home);
@@ -381,6 +421,69 @@ test('P0-2：真实 SessionRouter 续发（含 delta_handoff）、取消恢复�
   assert.equal(typeof sessionTurns[5].contextDelivery.creaoneModelRequests, 'number');
   const diagJson = JSON.stringify(sessionTurns);
   assert.equal(diagJson.includes('帮我修复 TypeScript'), false, '诊断报告不得包含用户正文');
+});
+
+test('P0-2b：任务状态补缺开启后只在原生压缩后的交接末尾追加一次，不进系统块，正常续发不补', { timeout: 30_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-ctx-taskstate-'));
+  const initDb = new Store(home);
+  initDb.saveHarnessConfig('claude-code', { executablePath: process.execPath });
+  initDb.patchAgentConfig({ taskStateRecoveryEnabled: true });
+  initDb.close();
+
+  const seen = [];
+  let triggerNativeCompact = false;
+  const adapter = makeFakeClaudeAdapter(async (request, callbacks) => {
+    seen.push({ systemAppend: request.systemAppend ?? '', handoffPrefix: request.handoffPrefix ?? '', prompt: request.input.content });
+    callbacks.delivered?.();
+    callbacks.bind(request.externalSessionId || 'native-claude-sess-001');
+    if (triggerNativeCompact) {
+      triggerNativeCompact = false;
+      callbacks.nativeCompacted?.({ trigger: 'auto', preTokens: 168000 });
+    }
+    callbacks.emit('text_delta', { delta: `turn-${seen.length}-ok` });
+  });
+  const runtime = await startRuntime({ home, host: createKeychain(), externalHarnesses: [adapter] });
+  t.after(async () => {
+    await runtime.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const api = async (path, method = 'GET', body) => (await fetch(`${runtime.config.baseUrl}${path}`, {
+    method,
+    headers: { Authorization: `Bearer ${runtime.config.token}`, 'Content-Type': 'application/json' },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  })).json();
+  const session = (await api('/sessions', 'POST', { workspaceId: PERSONAL_WORKSPACE_ID, harnessId: 'claude-code' })).data;
+  const base = `/sessions/${session.id}`;
+  const waitTurn = () => waitUntil(async () => {
+    const events = (await api(`${base}/events`)).data;
+    return events.filter(e => e.type === 'turn_started').length === events.filter(e => e.type === 'turn_completed' || e.type === 'turn_error').length;
+  });
+  const send = async content => {
+    await api(`${base}/messages`, 'POST', { content, harnessId: 'claude-code', modelId: 'claude-sonnet-4-5' });
+    await waitTurn();
+  };
+  const marker = /当前任务目标与最新纠正/u;
+
+  await send('修复订单重复扣款，不改公开接口');
+  await send('再补一条并发回归测试');
+  // 没有恢复信号：首次建连与正常续发都不补任务块。
+  assert.doesNotMatch(seen[0].handoffPrefix + seen[1].handoffPrefix, marker);
+
+  triggerNativeCompact = true;
+  await send('继续处理并触发原生压缩');
+  assert.doesNotMatch(seen[2].handoffPrefix, marker, '压缩通知之前的计划不补投');
+  await send('压缩后续发');
+  const recovered = seen[3];
+  assert.match(recovered.handoffPrefix, marker, '原生压缩后应在交接末尾补入任务缺项');
+  assert.equal(recovered.handoffPrefix.split('当前任务目标与最新纠正').length - 1, 1, '缺项只出现一次');
+  assert.match(recovered.handoffPrefix, /修复订单重复扣款/u);
+  assert.match(recovered.handoffPrefix, /再补一条并发回归测试/u);
+  assert.doesNotMatch(recovered.handoffPrefix, /压缩后续发/u, '当前正文总会送达，不作为缺项重复');
+  assert.doesNotMatch(recovered.systemAppend, marker, '任务缺项不得进入系统块');
+
+  // 缺项哈希已随本次计划确认：之后的正常续发不再补投。
+  await send('再次续发');
+  assert.doesNotMatch(seen[4].handoffPrefix, marker);
 });
 
 test('P0-3：Claude Code 与 Codex 适配器被动感知原生压缩事件', async () => {
