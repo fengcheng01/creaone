@@ -58,6 +58,7 @@ function harnessProbeSummaryKey(info: HarnessInfo): string {
     info.available,
     info.authenticated,
     info.nativeAuthenticated ?? null,
+    info.probeStatus ?? null,
     info.version ?? null,
     info.defaultModel ?? '',
     info.executablePath ?? null,
@@ -72,6 +73,7 @@ function harnessProbeSummaryKey(info: HarnessInfo): string {
   ]);
 }
 
+const PROBE_CACHE_SCHEMA = 2;
 const defaultRefreshAfterMs = 10 * 60_000;
 const defaultMaxProbeConcurrency = 3;
 const defaultFsTimeoutMs = 1_500;
@@ -201,7 +203,7 @@ export class HarnessRegistry {
     const sharedConfig = config as { sharedConnectionId?: string; sharedModelId?: string };
     const sharedReady = Boolean(sharedConfig.sharedConnectionId && sharedConfig.sharedModelId &&
       this.options.sharedModelReady?.(id, config));
-    return JSON.stringify([VERSION, process.platform, id, stableValue(config), sharedReady]);
+    return JSON.stringify([PROBE_CACHE_SCHEMA, VERSION, process.platform, id, stableValue(config), sharedReady]);
   }
 
   private get fsTimeoutMs() {
@@ -260,7 +262,7 @@ export class HarnessRegistry {
     const sharedReady = Boolean(sharedConfig.sharedConnectionId && sharedConfig.sharedModelId &&
       this.options.sharedModelReady?.(id, config));
     return JSON.stringify([
-      VERSION, process.platform, id, stableValue(config), executables, stamps, nativeConfig, sharedReady,
+      PROBE_CACHE_SCHEMA, VERSION, process.platform, id, stableValue(config), executables, stamps, nativeConfig, sharedReady,
     ]);
   }
 
@@ -280,7 +282,7 @@ export class HarnessRegistry {
       this.options.sharedModelReady?.(id, config));
     // 把完整候选顺序与磁盘状态纳入指纹，首个入口损坏时新增的可用安装路径也会触发复检。
     return JSON.stringify([
-      VERSION, process.platform, id, stableValue(config), executables, stamps, nativeConfig, sharedReady,
+      PROBE_CACHE_SCHEMA, VERSION, process.platform, id, stableValue(config), executables, stamps, nativeConfig, sharedReady,
     ]);
   }
 
@@ -308,13 +310,24 @@ export class HarnessRegistry {
     }
   }
 
-  /** 零同步磁盘 I/O 读取缓存，供窗口恢复和 list() 秒回。 */
+  /** 零同步磁盘 I/O 读取缓存，供窗口恢复和 list() 秒回；拒绝被旧逻辑污染或已标记启动失败的记录。 */
   private persistedFast(id: HarnessId, config = this.configFor(id)): { info: HarnessInfo; fingerprint: string } | undefined {
     try {
       const record = this.options.probeCache?.get(id);
       if (!record || record.info?.id !== id) return;
-      if (id !== NATIVE_HARNESS && (config as { sharedConnectionId?: string }).sharedConnectionId &&
-          record.info.nativeAuthenticated === undefined) return;
+      if (id !== NATIVE_HARNESS) {
+        // 丢弃旧版 schema 写入的 JSON 数组缓存（避免历史 sharedReady 误标就绪记录继续冒充当前状态）。
+        if (record.fingerprint.startsWith('[') && !record.fingerprint.startsWith(`[${PROBE_CACHE_SCHEMA},`)) return;
+        if ((config as { sharedConnectionId?: string }).sharedConnectionId &&
+            record.info.nativeAuthenticated === undefined) return;
+        if (record.info.available && record.info.executablePath && cachedCliLaunchFailure(record.info.executablePath)) {
+          return;
+        }
+        if (record.info.available && record.info.probeStatus &&
+            ['not_installed', 'path_invalid', 'launch_failed', 'handshake_failed'].includes(record.info.probeStatus)) {
+          return;
+        }
+      }
       if (record.configFingerprint && record.configFingerprint !== this.configFingerprint(id, config)) return;
       this.restoreContextWindowsFromRecord(id, record);
       return { info: this.withKnownContextWindows(id, record.info), fingerprint: record.fingerprint };
@@ -492,6 +505,57 @@ export class HarnessRegistry {
     });
   }
 
+  /**
+   * 异步解析可执行入口并返回探测状态；当引擎已找到但启动失败、握手失败或路径失效时，
+   * 抛出包含真实诊断原因的 ApiError，绝不统一误报「未找到可用的引擎程序」。
+   */
+  async resolveLaunchTargetAsync(
+    id: HarnessId,
+    config?: HarnessRuntimeConfig,
+    options: AgentCliEnvironmentOptions = {},
+    signal?: AbortSignal,
+  ): Promise<{ executablePath: string; info?: HarnessInfo }> {
+    signal?.throwIfAborted();
+    const effective = config ?? this.configFor(id);
+    if (id === 'pi') {
+      const resolved = await this.resolveExecutableAsync(id, effective, options, signal);
+      if (!resolved) {
+        const manual = effective?.executablePath?.trim();
+        throw new ApiError(40001, manual ? `配置的 Pi 路径不存在或不可执行：${manual}` : '未找到可用的引擎程序，请检查引擎设置');
+      }
+      return { executablePath: resolved };
+    }
+    const manual = effective?.executablePath?.trim();
+    if (manual) {
+      const manualResolved = this.resolveExecutable(id, effective, options);
+      if (!manualResolved) {
+        throw new ApiError(40001, `配置的引擎路径不存在或不可执行：${manual}`);
+      }
+    }
+    const fingerprint = this.cacheFingerprint(id, effective);
+    const inMemory = this.verifiedExecutables.get(id);
+    const cachedInfo = this.cachedInfo(id);
+    const verifiedPath = inMemory?.fingerprint === fingerprint
+      ? inMemory.path
+      : cachedInfo?.available && cachedInfo.executablePath &&
+          this.options.probeCache?.get(id)?.fingerprint === fingerprint
+        ? cachedInfo.executablePath
+        : null;
+    if (verifiedPath && !isExcludedPath(verifiedPath, options.excludedRoots) && !cachedCliLaunchFailure(verifiedPath)) {
+      return { executablePath: verifiedPath, info: cachedInfo };
+    }
+    const probed = await this.probe(id, true);
+    signal?.throwIfAborted();
+    if (!probed.available) {
+      throw new ApiError(40001, probed.reason || '引擎启动或握手失败，请检查引擎设置');
+    }
+    const verified = this.resolveExecutable(id, effective, options) ?? probed.executablePath;
+    if (!verified) {
+      throw new ApiError(40001, probed.reason || '未找到可用的引擎程序，请检查引擎设置');
+    }
+    return { executablePath: verified, info: probed };
+  }
+
   /** 用户显式重新检测：先强制刷新 macOS 的 npm 前缀，再绕过探测缓存。 */
   refreshProbe(id: HarnessId): Promise<HarnessInfo> {
     const forgetCurrentCandidates = () => {
@@ -546,11 +610,21 @@ export class HarnessRegistry {
         const sharedConfig = config as { sharedConnectionId?: string; sharedModelId?: string };
         const sharedReady = Boolean(sharedConfig.sharedConnectionId && sharedConfig.sharedModelId &&
           this.options.sharedModelReady?.(id, config));
+        // 共享模型仅能替代原生账号登录态，绝不能覆盖未安装、路径失效、启动失败、ACP 握手失败或审批绕过。
+        const canApplySharedReady = Boolean(
+          info.available &&
+          !info.capabilities?.writesBypassApproval &&
+          sharedReady,
+        );
         const nativeAuthenticated = info.nativeAuthenticated ?? info.authenticated;
         const resolved = {
           ...info, kind: info.kind ?? adapter.kind ?? 'builtin' as const,
           nativeAuthenticated,
-          ...(sharedReady ? { authenticated: true, reason: null } : {}),
+          ...(canApplySharedReady ? {
+            authenticated: true,
+            reason: null,
+            probeStatus: 'ready' as const,
+          } : {}),
           ...(sharedConfig.sharedConnectionId ? {
             sharedConnectionId: sharedConfig.sharedConnectionId,
             sharedModelId: sharedConfig.sharedModelId ?? '',

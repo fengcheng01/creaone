@@ -450,6 +450,7 @@ export interface WorkbenchContextValue extends ReturnType<typeof useAppearance> 
   // 模型、Magpie 路由、MCP、插件/Skill、团队配置包、两级记忆
   models: ModelProvider[];
   agentModelConnections: PublicAgentModelConnection[];
+  refreshAgentModelConnections?: () => Promise<PublicAgentModelConnection[] | null>;
   discoveredContextWindows: Record<string, number>;
   modelContextWindows: Record<string, ModelContextWindowItem>;
   modelContextWindowsLoaded: boolean;

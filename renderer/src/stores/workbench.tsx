@@ -1231,7 +1231,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     ]);
     if (modelRequest.current !== request) return;
     if (modelList) setModels(modelList);
-    if (connections) {
+    if (Array.isArray(connections)) {
       setAgentModelConnections(connections);
       setAgentModelConnectionsLoaded(true);
     }
@@ -7070,12 +7070,25 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [pushToast, refreshModelContextWindows]
   );
 
+  const refreshAgentModelConnections = useCallback(async () => {
+    const connections = await apiClient.listAgentModelConnections().catch(() => null);
+    if (Array.isArray(connections)) {
+      setAgentModelConnections(connections);
+      setAgentModelConnectionsLoaded(true);
+      return connections;
+    }
+    return null;
+  }, []);
+
   const reloadModels = useCallback(async () => {
-    try {
-      const modelList = await apiClient.listModels();
-      setModels(modelList);
-    } catch {
-      // 刷新失败保持既有列表
+    const [modelList, connections] = await Promise.all([
+      apiClient.listModels().catch(() => null),
+      apiClient.listAgentModelConnections().catch(() => null),
+    ]);
+    if (modelList) setModels(modelList);
+    if (Array.isArray(connections)) {
+      setAgentModelConnections(connections);
+      setAgentModelConnectionsLoaded(true);
     }
   }, []);
 
@@ -8511,6 +8524,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     models,
     agentModelConnections,
+    refreshAgentModelConnections,
     discoveredContextWindows,
     modelContextWindows,
     modelContextWindowsLoaded,

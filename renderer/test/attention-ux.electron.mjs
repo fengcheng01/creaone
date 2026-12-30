@@ -146,7 +146,7 @@ const mockPreload = `
       if (!sub) return ok(sessions.find(s => s.id === sid) || sessions[0]);
     }
     if (path.startsWith("/models")) return ok([]);
-    if (path === "/agent-model-connections") return ok({ connections: [], items: [] });
+    if (path === "/agent-model-connections") return ok([]);
     if (path === "/orchestration/graphs") return ok({ graphs: [], items: [] });
     if (path === "/app/currency/config") return ok({
       config: { displayCurrency: "USD", exchangeRateMode: "auto", manualUsdToCnyRate: null },

@@ -13,7 +13,9 @@ import { cliCandidateEntries } from '../../platform/process.ts';
 import type { HarnessInfo } from '../../shared/contract.ts';
 import { within } from '../../platform/paths.ts';
 
-export type HarnessInstallChannel = 'npm' | 'brew' | 'winget' | 'native' | 'unknown';
+export type HarnessInstallChannel = 'npm' | 'bun' | 'brew' | 'winget' | 'native' | 'unknown';
+
+export const OMP_PACKAGE_NAME = '@oh-my-pi/pi-coding-agent';
 
 export interface HarnessInstallationInfo {
   channel: HarnessInstallChannel;
@@ -132,6 +134,89 @@ export function inspectHarnessInstallation(
   const rawNormalized = normalizeSlash(path);
   const binName = h.command || (h.id === 'claude-code' ? 'claude' : h.id);
   const conflictPaths = findConflictingExecutables(binName, path, env);
+
+  // 0. Oh My Pi（omp）专用渠道识别：严格区分 bun / npm / brew / winget / standalone，不把 standalone 改成 npm。
+  if (h.id === 'omp') {
+    const lowerReal = normalized.toLowerCase();
+    const lowerRaw = rawNormalized.toLowerCase();
+    if (/\/\.bun\//iu.test(lowerReal) || /\/\.bun\//iu.test(lowerRaw)) {
+      return {
+        channel: 'bun',
+        command: `bun update -g ${OMP_PACKAGE_NAME}`,
+        executablePath: path,
+        realPath,
+        conflictPaths,
+      };
+    }
+    const ompNpmInferred = inferNpmPrefixFromPackagePath(realPath, OMP_PACKAGE_NAME, platform)
+      ?? inferNpmPrefixFromPackagePath(path, OMP_PACKAGE_NAME, platform);
+    if (ompNpmInferred) {
+      return {
+        channel: 'npm',
+        command: `npm install -g ${OMP_PACKAGE_NAME}@latest`,
+        executablePath: path,
+        realPath,
+        npmPrefix: ompNpmInferred.prefix,
+        npmPackageDir: ompNpmInferred.packageDir,
+        conflictPaths,
+      };
+    }
+    if (platform === 'win32' && /\.cmd$/iu.test(path)) {
+      const possiblePkgDir = join(dirname(path), 'node_modules', ...OMP_PACKAGE_NAME.split('/'));
+      if (existsSync(join(possiblePkgDir, 'package.json'))) {
+        return {
+          channel: 'npm',
+          command: `npm install -g ${OMP_PACKAGE_NAME}@latest`,
+          executablePath: path,
+          realPath,
+          npmPrefix: dirname(path),
+          npmPackageDir: possiblePkgDir,
+          conflictPaths,
+        };
+      }
+    }
+    if (/\/(?:Cellar|Caskroom)\/omp\//iu.test(normalized)) {
+      const formulaType = normalized.includes('/Caskroom/') ? 'cask' : 'formula';
+      return {
+        channel: 'brew',
+        command: `brew upgrade --${formulaType} omp`,
+        url: `https://formulae.brew.sh/api/${formulaType}/omp.json`,
+        formula: 'omp',
+        formulaType,
+        executablePath: path,
+        realPath,
+        conflictPaths,
+      };
+    }
+    if (platform === 'win32' && (/\/Microsoft\/WinGet\/(?:Packages|Links)\//iu.test(normalized) ||
+        /\/Microsoft\/WinGet\/(?:Packages|Links)\//iu.test(rawNormalized))) {
+      return {
+        channel: 'winget',
+        command: 'winget upgrade --id can1357.oh-my-pi --exact',
+        executablePath: path,
+        realPath,
+        conflictPaths,
+      };
+    }
+    if (/\/(?:nix\/store|snap|scoop)\//iu.test(normalized) || /\/(?:nix\/store|snap|scoop)\//iu.test(rawNormalized)) {
+      return {
+        channel: 'unknown',
+        command: null,
+        executablePath: path,
+        realPath,
+        conflictPaths,
+        guidance: '检测到第三方包管理器安装的 Oh My Pi，请通过原安装渠道更新',
+      };
+    }
+    // 官方 standalone 二进制（如 Windows %LOCALAPPDATA%\omp\omp.exe、macOS/Linux ~/.local/bin/omp）。
+    return {
+      channel: 'native',
+      command: 'omp update',
+      executablePath: path,
+      realPath,
+      conflictPaths,
+    };
+  }
 
   // 1. npm 全局安装（优先核对真实路径，再核对 Windows .cmd shim）
   if (packageName) {

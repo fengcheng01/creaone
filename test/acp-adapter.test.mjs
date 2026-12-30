@@ -1045,7 +1045,8 @@ test('OMP 探测区分受限参数、绕过审批与未登录；握手失败时�
   const failed = await ompAdapter(t, OMP_ACP_ARGS, ['--no-initialize'])
     .probe({ executablePath: process.execPath }, AbortSignal.timeout(20000));
   assert.equal(failed.available, false);
-  assert.equal(failed.reason, ompMessages.handshakeFailed);
+  assert.equal(failed.probeStatus, 'handshake_failed');
+  assert.ok(failed.reason.startsWith(ompMessages.handshakeFailed), failed.reason);
 
   const missing = await new AcpAdapter({ id: 'acp-omp-missing', name: 'Oh My Pi (ACP)',
     command: join(tmpdir(), 'creaone-missing-dir', 'omp'), args: [...OMP_ACP_ARGS], presetId: 'omp' })
@@ -1248,7 +1249,9 @@ test('低版本 OMP 握手失败时提示升级，不去掉受限参数', { time
     args: [...OMP_ACP_ARGS, '--omp-acp-unsupported'], presetId: 'omp' });
   const info = await adapter.probe({ executablePath: wrapper }, AbortSignal.timeout(25000));
   assert.equal(info.available, false);
-  assert.equal(info.reason, ompUpgradeMessage('18.20.3'));
+  assert.equal(info.probeStatus, 'handshake_failed');
+  assert.match(info.reason, /已找到 omp\/18\.20\.3，但受限 ACP 握手失败/u);
+  assert.match(info.reason, /omp\/19\.3\.0/u);
   assert.match(info.reason, /请升级 OMP/u);
   assert.match(info.reason, /不会去掉受限参数/u);
   // 受限参数原样保留。
@@ -1267,7 +1270,8 @@ test('OMP 作为内置引擎入口：未安装也保留卡片，状态、受限�
   assert.equal(list[0].kind, 'acp');
   assert.equal(list[0].presetId, 'omp');
   assert.equal(list[0].available, false);
-  assert.equal(list[0].reason, ompMessages.notInstalled);
+  assert.equal(list[0].probeStatus, 'path_invalid');
+  assert.equal(list[0].reason, ompMessages.pathInvalid(join(home, 'no-omp')));
   assert.deepEqual(list[0].args, [...OMP_ACP_ARGS]);
   assert.equal(list[0].capabilities.supportsWriteWorker, false);
 });

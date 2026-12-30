@@ -1,4 +1,8 @@
-import { accessSync, constants, cpSync, existsSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { createHash, verify as cryptoVerify } from 'node:crypto';
+import {
+  accessSync, chmodSync, constants, copyFileSync, cpSync, existsSync, mkdirSync, realpathSync, renameSync, rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { agentCliEnvironment, cliCandidateEntries, resolveCliExecutable, runProcess } from '../../platform/process.ts';
@@ -10,9 +14,10 @@ import { classifyCliLaunchFailure, cliLaunchFailureDescription, forgetCliLaunchF
 import { cliVersion } from './cli-version.ts';
 import { agentPackage } from './install.ts';
 import {
-  inspectHarnessInstallation, materializeOfficialClaudeNativeBinary, verifyExecutableBinary,
+  OMP_PACKAGE_NAME, inspectHarnessInstallation, materializeOfficialClaudeNativeBinary, verifyExecutableBinary,
   type HarnessInstallChannel,
 } from './install-channel.ts';
+import { ompVersionFromOutput } from './omp-acp.ts';
 
 /** 从版本串中提取数字核心版本（剔除 v 前缀与预发布后缀） */
 export function coreVersion(raw?: string | null): string | null {
@@ -65,8 +70,59 @@ function registryUrl(packageName: string): string {
   return 'https://registry.npmjs.org/' + encoded;
 }
 
+/** Stencil 官方发布清单公钥（与 omp.sh/install 保持一致），用于验签 standalone 回退下载包。 */
+const OMP_STENCIL_BUILD_URL = 'https://build.stencil.so';
+const OMP_GITHUB_RELEASES_LATEST_URL = 'https://api.github.com/repos/can1357/oh-my-pi/releases/latest';
+const OMP_STENCIL_PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----
+MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA2TicY6aI2WCeyXRkWzQi
+GpiMU4R7kFR0bF2oj1zlZaG8zlftHHxmlAuJix+AUsalrkBKrJhmsjI3nr1c9aWb
+vVhDJsiSh7z9u3BEoiGjgqFOp9XwkcCjKeG8MkkoMlWXLEsAk0XqeI3U+7j1CU+0
+nKabtTHUM1yF/gh2MAOW1p/4Gi1JH+GaB+RR6u0WfxRDxvdNNlgeZ6GW/xGDn/9N
+eEzFcf6ZH40E4NYrlxDsQrxJvX3Q6pwA47MH1k0cbzOMWp5JK/UC6wDDPtZoCgkS
+KM3+qMdfOJS5J0CoALTRm4caW5iecqPB/CA+aTY+MM9iRGvcWbWndcUZnMr9Ux+1
+K94E5/tVkTnCsPUwaYHEpB2tsXjfqLldV4XTeEzI1RXt0xf7cgdmDOyvze49ub6Q
+DpC9u9oPwOa+sAeydeYpBuFPC9PL53xMtmrsfYCTo0OgJJaDdNxM1tLPf4BPxGoQ
+c6riTAkyoC9llu8ohDNiAp5oZsvM+cAk/3QK/ZsLUD97AgMBAAE=
+-----END PUBLIC KEY-----`;
+
+export function ompStencilTarget(
+  platform: NodeJS.Platform = process.platform,
+  arch: NodeJS.Architecture = process.arch,
+): string | null {
+  const os = platform === 'win32' ? 'windows' : platform === 'darwin' ? 'macos' : platform === 'linux' ? 'linux' : null;
+  const cpu = arch === 'x64' ? 'x86_64' : arch === 'arm64' ? 'arm64' : null;
+  return os && cpu ? `${os}-${cpu}` : null;
+}
+
+export function ompExpectedBinaryName(
+  platform: NodeJS.Platform = process.platform,
+  arch: NodeJS.Architecture = process.arch,
+): string | null {
+  if (arch !== 'x64' && arch !== 'arm64') return null;
+  if (platform === 'darwin') return `omp-darwin-${arch}`;
+  if (platform === 'win32') return `omp-windows-${arch}.exe`;
+  if (platform === 'linux') return `omp-linux-${arch}`;
+  return null;
+}
+
+export function ompVersionSources(
+  channel: HarnessInstallChannel,
+  platform: NodeJS.Platform = process.platform,
+  arch: NodeJS.Architecture = process.arch,
+): string[] {
+  if (channel === 'npm' || channel === 'bun') {
+    return [registryUrl(OMP_PACKAGE_NAME) + '/latest'];
+  }
+  const target = ompStencilTarget(platform, arch);
+  const stencilUrl = target ? `${OMP_STENCIL_BUILD_URL}/api/products/omp/latest/${target}?channel=stable` : null;
+  if (channel === 'native') {
+    return [stencilUrl, OMP_GITHUB_RELEASES_LATEST_URL].filter((u): u is string => Boolean(u));
+  }
+  return [OMP_GITHUB_RELEASES_LATEST_URL, stencilUrl].filter((u): u is string => Boolean(u));
+}
+
 export interface HarnessUpgradePlan {
-  method: 'npm' | 'brew' | 'winget' | 'native';
+  method: 'npm' | 'bun' | 'brew' | 'winget' | 'native';
   command: string;
   url?: string;
   formula?: string;
@@ -88,6 +144,13 @@ export function detectHarnessUpgradePlan(
       command: inspected.command,
       ...(inspected.npmPrefix ? { npmPrefix: inspected.npmPrefix } : {}),
       ...(inspected.npmPackageDir ? { npmPackageDir: inspected.npmPackageDir } : {}),
+      ...(inspected.conflictPaths.length ? { conflictPaths: inspected.conflictPaths } : {}),
+    };
+  }
+  if (inspected.channel === 'bun') {
+    return {
+      method: 'bun',
+      command: inspected.command,
       ...(inspected.conflictPaths.length ? { conflictPaths: inspected.conflictPaths } : {}),
     };
   }
@@ -143,6 +206,9 @@ function sameUpgradeChannel(
     }
     return npmPackagePath(original, packageName) !== null &&
       npmPackagePath(original, packageName) === npmPackagePath(verified, packageName);
+  }
+  if (plan.method === 'bun') {
+    return original.toLowerCase().includes('/.bun/') && verified.toLowerCase().includes('/.bun/');
   }
   if (plan.method === 'brew') {
     const root = plan.formulaType === 'cask' ? '/Caskroom/' : '/Cellar/';
@@ -201,9 +267,188 @@ async function fetchLatestVersion(url: string, signal: AbortSignal) {
     headers: { Accept: 'application/json' },
   });
   if (!response.ok) return null;
-  const body = await response.json() as { version?: unknown; versions?: { stable?: unknown }; 'dist-tags'?: { latest?: unknown } };
-  const latest = body?.version ?? body?.versions?.stable ?? body?.['dist-tags']?.latest;
+  const body = await response.json() as {
+    version?: unknown;
+    versions?: { stable?: unknown };
+    'dist-tags'?: { latest?: unknown };
+    build?: { version?: unknown; channel?: unknown };
+    tag_name?: unknown;
+    draft?: unknown;
+    prerelease?: unknown;
+  };
+  let latest: unknown = body?.version ?? body?.versions?.stable ?? body?.['dist-tags']?.latest;
+  if (latest === undefined && body?.build && typeof body.build === 'object') {
+    if (body.build.channel !== undefined && body.build.channel !== 'stable') return null;
+    latest = body.build.version;
+  }
+  if (latest === undefined && typeof body?.tag_name === 'string') {
+    if (body.draft === true || body.prerelease === true) return null;
+    latest = body.tag_name.trim().replace(/^v/iu, '');
+  }
   return typeof latest === 'string' && cliVersion(latest) === latest ? latest : null;
+}
+
+async function fetchLatestFromSources(urls: readonly string[], signal: AbortSignal): Promise<string | null> {
+  for (const url of urls) {
+    signal.throwIfAborted();
+    try {
+      const version = await fetchLatestVersion(url, signal);
+      if (version) return version;
+    } catch {
+      signal.throwIfAborted();
+    }
+  }
+  return null;
+}
+
+/** 解析并校验 OMP 官方签名清单中的目标 SHA256（RSA-SHA256，防中间人与篡改）。 */
+export function verifyOmpBuildManifest(params: {
+  manifestText: string;
+  signatureBytes: Buffer;
+  expectedVersion: string;
+  target: string;
+  expectedBinary: string;
+  requiredChannel?: string;
+  publicKeyPem?: string;
+}): string | null {
+  const message = Buffer.concat([
+    Buffer.from('stencil.build-manifest.v1\n', 'utf8'),
+    Buffer.from(params.manifestText, 'utf8'),
+  ]);
+  const validSig = cryptoVerify(
+    'RSA-SHA256',
+    message,
+    params.publicKeyPem ?? OMP_STENCIL_PUBLIC_KEY,
+    params.signatureBytes,
+  );
+  if (!validSig) return null;
+  let product = '';
+  let version = '';
+  let channel = '';
+  let matchedSha = '';
+  const seen = new Set<string>();
+  for (const line of params.manifestText.split(/\r?\n/u)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const parts = trimmed.split(' ');
+    const key = parts[0];
+    if (key === 'product' || key === 'version' || key === 'channel' || key === 'source') {
+      if (seen.has(key)) return null;
+      seen.add(key);
+    }
+    if (key === 'product') product = parts[1] ?? '';
+    else if (key === 'version') version = parts[1] ?? '';
+    else if (key === 'channel') channel = parts[1] ?? '';
+    else if (key === 'file' && parts.length === 5 && parts[3] === params.target && parts[4] === params.expectedBinary) {
+      if (matchedSha) return null;
+      matchedSha = parts[1] ?? '';
+    }
+  }
+  if (product !== 'omp' || version !== params.expectedVersion) return null;
+  if (params.requiredChannel && channel !== params.requiredChannel) return null;
+  return /^[0-9a-f]{64}$/u.test(matchedSha) ? matchedSha : null;
+}
+
+/**
+ * 通过官方 Stencil 发布服务下载并验签替换单个 OMP standalone 可执行文件（不制造第二份入口，不触碰 ~/.omp）。
+ * 仅在 `omp update` 不可用/失败/版本未前进时作为原渠道安全回退。
+ */
+async function downloadAndReplaceOmpBinary(
+  targetPath: string,
+  signal: AbortSignal,
+  options: {
+    platform?: NodeJS.Platform;
+    arch?: NodeJS.Architecture;
+    buildBaseUrl?: string;
+    publicKeyPem?: string;
+  } = {},
+): Promise<{ version: string; replaced: boolean }> {
+  const platform = options.platform ?? process.platform;
+  const arch = options.arch ?? process.arch;
+  const target = ompStencilTarget(platform, arch);
+  const expectedBinary = ompExpectedBinaryName(platform, arch);
+  if (!target || !expectedBinary) {
+    throw new ApiError(40001, `当前平台（${platform}/${arch}）暂不支持自动下载 OMP 官方二进制`);
+  }
+  const baseUrl = (options.buildBaseUrl ?? OMP_STENCIL_BUILD_URL).replace(/\/+$/u, '');
+  const metaRes = await fetch(`${baseUrl}/api/products/omp/latest/${target}?channel=stable`, {
+    signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+    headers: { Accept: 'application/json' },
+  });
+  if (!metaRes.ok) {
+    throw new ApiError(50001, `查询 OMP 官方稳定版失败（HTTP ${metaRes.status}）`);
+  }
+  const meta = await metaRes.json() as {
+    build?: { version?: unknown; channel?: unknown };
+    file?: { name?: unknown; download?: unknown };
+  };
+  const version = typeof meta?.build?.version === 'string' ? meta.build.version.trim() : '';
+  const fileName = typeof meta?.file?.name === 'string' ? meta.file.name.trim() : '';
+  const downloadUrl = typeof meta?.file?.download === 'string' ? meta.file.download.trim() : '';
+  if (!version || cliVersion(version) !== version || meta?.build?.channel !== 'stable' ||
+      fileName !== expectedBinary || !/^https?:\/\//iu.test(downloadUrl)) {
+    throw new ApiError(50001, 'OMP 官方发布元数据校验未通过，已中止替换');
+  }
+  const manifestBase = `${baseUrl}/web/omp/${version}`;
+  const [manifestRes, sigRes] = await Promise.all([
+    fetch(`${manifestBase}/omp-build-manifest.txt`, { signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]) }),
+    fetch(`${manifestBase}/omp-build-manifest.txt.sig`, { signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]) }),
+  ]);
+  if (!manifestRes.ok || !sigRes.ok) {
+    throw new ApiError(50001, '获取 OMP 官方发布签名清单失败，已中止替换');
+  }
+  const manifestText = await manifestRes.text();
+  const signatureBytes = Buffer.from(await sigRes.arrayBuffer());
+  if (Buffer.byteLength(manifestText, 'utf8') > 65_536 || signatureBytes.length > 1024) {
+    throw new ApiError(50001, 'OMP 官方签名清单体积异常，已中止替换');
+  }
+  const expectedSha = verifyOmpBuildManifest({
+    manifestText,
+    signatureBytes,
+    expectedVersion: version,
+    target,
+    expectedBinary,
+    requiredChannel: 'stable',
+    publicKeyPem: options.publicKeyPem,
+  });
+  if (!expectedSha) {
+    throw new ApiError(50001, 'OMP 官方发布清单签名校验失败，拒绝安装未验证二进制');
+  }
+  const binRes = await fetch(downloadUrl, { signal: AbortSignal.any([signal, AbortSignal.timeout(4 * 60_000)]) });
+  if (!binRes.ok) {
+    throw new ApiError(50001, `下载 OMP 官方二进制失败（HTTP ${binRes.status}）`);
+  }
+  const binaryBytes = Buffer.from(await binRes.arrayBuffer());
+  const actualSha = createHash('sha256').update(binaryBytes).digest('hex');
+  if (actualSha !== expectedSha) {
+    throw new ApiError(50001, `OMP 二进制 SHA256 校验失败（预期 ${expectedSha.slice(0, 12)}…，实际 ${actualSha.slice(0, 12)}…）`);
+  }
+  const dir = dirname(targetPath);
+  const tempPath = join(dir, `.omp.creaone-dl-${process.pid}-${Date.now()}.tmp`);
+  const swapBackupPath = join(dir, `.omp.creaone-swap-${process.pid}-${Date.now()}.bak`);
+  let movedOriginal = false;
+  try {
+    writeFileSync(tempPath, binaryBytes);
+    if (platform !== 'win32') chmodSync(tempPath, 0o755);
+    const check = verifyExecutableBinary(tempPath, { platform, arch });
+    if (!check.valid) {
+      throw new ApiError(50001, `下载的 OMP 二进制格式校验失败：${check.reason || check.format}`);
+    }
+    if (platform === 'win32' && existsSync(targetPath)) {
+      renameSync(targetPath, swapBackupPath);
+      movedOriginal = true;
+    }
+    renameSync(tempPath, targetPath);
+    if (movedOriginal) rmSync(swapBackupPath, { force: true });
+    return { version, replaced: true };
+  } catch (error) {
+    if (movedOriginal && !existsSync(targetPath) && existsSync(swapBackupPath)) {
+      try { renameSync(swapBackupPath, targetPath); } catch { /* 外层另有完整备份恢复 */ }
+    }
+    rmSync(tempPath, { force: true });
+    rmSync(swapBackupPath, { force: true });
+    throw error;
+  }
 }
 
 function formatTargetedNpmCommand(packageName: string, targetPrefix?: string | null): string {
@@ -227,12 +472,15 @@ export async function checkHarnessUpdates(harnesses: HarnessInfo[], signal: Abor
   const results: Promise<HarnessUpgradeInfo>[] = [];
   for (const h of harnesses) {
     const id = h.presetId || h.id;
-    const packageName = agentPackage(id);
-    if (!packageName && id !== 'antigravity' && id !== 'zcode') continue;
-    const currentVersion = cliVersion(h.version);
-    const inspected = inspectHarnessInstallation(h, packageName);
-    const plan = detectHarnessUpgradePlan(h, packageName);
+    const isOmp = id === 'omp';
+    const inspected = inspectHarnessInstallation(h, isOmp ? OMP_PACKAGE_NAME : agentPackage(id));
     const channel: HarnessInstallChannel = inspected?.channel ?? 'unknown';
+    const packageName = isOmp
+      ? (channel === 'npm' || channel === 'bun' ? OMP_PACKAGE_NAME : null)
+      : agentPackage(id);
+    if (!packageName && !isOmp && id !== 'antigravity' && id !== 'zcode') continue;
+    const currentVersion = isOmp ? (ompVersionFromOutput(h.version ?? '') ?? cliVersion(h.version)) : cliVersion(h.version);
+    const plan = detectHarnessUpgradePlan(h, packageName);
     const conflictPaths = inspected?.conflictPaths ?? [];
     const displayCommand = plan?.method === 'npm' && packageName && plan.npmPrefix && conflictPaths.length > 0
       ? formatTargetedNpmCommand(packageName, plan.npmPrefix)
@@ -250,12 +498,15 @@ export async function checkHarnessUpdates(harnesses: HarnessInfo[], signal: Abor
       if (!missing && id !== 'zcode' && h.executablePath && plan) {
         const binaryCheck = verifyExecutableBinary(h.executablePath, { packageName });
         if (!binaryCheck.valid) {
-          const url = plan.url ?? releaseUrl(packageName);
-          if (!sources.has(url)) sources.set(url, fetchLatestVersion(url, signal).catch(() => null));
+          const candidateUrls = isOmp
+            ? ompVersionSources(channel)
+            : [plan.url ?? releaseUrl(packageName)];
+          const cacheKey = candidateUrls.join('|');
+          if (!sources.has(cacheKey)) sources.set(cacheKey, fetchLatestFromSources(candidateUrls, signal).catch(() => null));
           const repairCommand = plan.method === 'npm' && packageName && plan.npmPrefix
             ? formatTargetedNpmCommand(packageName, plan.npmPrefix)
             : plan.command;
-          results.push(sources.get(url)!.then((latestVersion): HarnessUpgradeInfo => {
+          results.push(sources.get(cacheKey)!.then((latestVersion): HarnessUpgradeInfo => {
             signal.throwIfAborted();
             return {
               ...base,
@@ -276,9 +527,12 @@ export async function checkHarnessUpdates(harnesses: HarnessInfo[], signal: Abor
           : missing ? '未安装' : '无法读取 Agent 版本，请检查可执行路径' }));
       continue;
     }
-    const url = plan?.url ?? releaseUrl(packageName);
-    if (!sources.has(url)) sources.set(url, fetchLatestVersion(url, signal).catch(() => null));
-    results.push(sources.get(url)!.then((latestVersion): HarnessUpgradeInfo => {
+    const candidateUrls = isOmp
+      ? (plan?.url ? [plan.url, ...ompVersionSources(channel)] : ompVersionSources(channel))
+      : [plan?.url ?? releaseUrl(packageName)];
+    const cacheKey = candidateUrls.join('|');
+    if (!sources.has(cacheKey)) sources.set(cacheKey, fetchLatestFromSources(candidateUrls, signal).catch(() => null));
+    results.push(sources.get(cacheKey)!.then((latestVersion): HarnessUpgradeInfo => {
       signal.throwIfAborted();
       const hasUpdate = !!latestVersion && compareVersions(latestVersion, currentVersion) > 0;
       const status = !latestVersion ? 'unknown' : hasUpdate ? 'update-available' : 'latest';
@@ -476,8 +730,48 @@ export async function upgradeHarness(
   let npmRoot: string | null = null;
   let useExplicitPrefix = false;
   let backup: NpmBackupSnapshot | null = null;
+  let nativeBinaryBackup: { backupRoot: string; backupPath: string; targetPath: string } | null = null;
   let postinstallRan = false;
+  const isOmpNative = (h.presetId || h.id) === 'omp' && plan.method === 'native';
   const existingHealthy = !isRepair && verifyExecutableBinary(h.executablePath, { packageName: info.packageName }).valid;
+
+  const restoreNativeBinaryBackup = () => {
+    const snapshot = nativeBinaryBackup;
+    if (!snapshot) return { rolledBack: false, verified: false };
+    try {
+      if (process.platform === 'win32' && existsSync(snapshot.targetPath)) {
+        const brokenSwap = join(
+          dirname(snapshot.targetPath),
+          `.omp.creaone-rollback-${Date.now()}.tmp`,
+        );
+        try { renameSync(snapshot.targetPath, brokenSwap); rmSync(brokenSwap, { force: true }); } catch { /* 忽略 */ }
+      }
+      copyFileSync(snapshot.backupPath, snapshot.targetPath);
+      if (process.platform !== 'win32') chmodSync(snapshot.targetPath, 0o755);
+      rmSync(snapshot.backupRoot, { recursive: true, force: true });
+      nativeBinaryBackup = null;
+      return { rolledBack: true, verified: true };
+    } catch {
+      return { rolledBack: false, verified: false, retainedBackupPath: snapshot.backupRoot };
+    }
+  };
+
+  if (isOmpNative) {
+    try {
+      const backupRoot = join(dirname(h.executablePath), `.creaone-omp-backup-${process.pid}-${Date.now()}`);
+      mkdirSync(backupRoot, { recursive: true, mode: 0o700 });
+      const backupPath = join(backupRoot, 'omp.bak');
+      copyFileSync(h.executablePath, backupPath);
+      if (!existsSync(backupPath)) throw new Error('backup missing');
+      nativeBinaryBackup = { backupRoot, backupPath, targetPath: h.executablePath };
+    } catch {
+      if (existingHealthy) {
+        const message = '升级前备份原 OMP 二进制失败，已中止更新以避免破坏现有安装';
+        recordDiag({ succeeded: false, failureStage: 'backup_failed', errorSummary: message });
+        throw new ApiError(50001, message);
+      }
+    }
+  }
 
   if (plan.method === 'npm') {
     const prefix = await runProcess(executable, ['prefix', '-g'], homedir(), signal, 10_000,
@@ -536,26 +830,40 @@ export async function upgradeHarness(
 
   let failureStage = 'execute_upgrade';
   try {
-    let result;
+    const cliEnv = isOmpNative
+      ? { ...agentCliEnvironment(process.env), PI_INSTALL_DIR: dirname(h.executablePath) }
+      : agentCliEnvironment(process.env);
+    let result: Awaited<ReturnType<typeof runProcess>> | null = null;
+    let launchError: unknown = null;
     try {
       result = await runProcess(executable, execArgs, homedir(), signal, 5 * 60_000,
-        agentCliEnvironment(process.env), { outputPolicy: 'head_tail' });
+        cliEnv, { outputPolicy: 'head_tail' });
     } catch (error) {
       if (signal.aborted) {
         failureStage = 'cancelled';
         throw error;
       }
-      const failure = classifyCliLaunchFailure({ error }) ?? {
-        kind: 'unknown' as const, detail: error instanceof Error ? error.message : String(error),
-      };
-      throw new ApiError(50001, '升级失败：' + cliLaunchFailureDescription(failure));
+      launchError = error;
     }
-    const output = (result.combinedOutput || result.stdout || result.stderr).trim().slice(-800);
+    let output = result ? (result.combinedOutput || result.stdout || result.stderr).trim().slice(-800) : '';
+    let usedOfficialBinaryFallback = false;
     if (signal.aborted) {
       failureStage = 'cancelled';
       throw signal.reason ?? new Error('升级已取消');
     }
-    if (result.timedOut || result.exitCode !== 0) {
+    // OMP standalone：若自带 `omp update` 失败或未推进版本，则走官方签名校验二进制原地替换。
+    const nativeCmdFailed = !result || result.timedOut || result.exitCode !== 0 || Boolean(launchError);
+    if (isOmpNative && nativeCmdFailed) {
+      failureStage = 'omp_official_binary_fallback';
+      const fallback = await downloadAndReplaceOmpBinary(h.executablePath, signal);
+      usedOfficialBinaryFallback = fallback.replaced;
+      output = `${output}\n已通过官方签名校验通道替换 OMP 二进制（v${fallback.version}）`.trim().slice(-800);
+    } else if (launchError) {
+      const failure = classifyCliLaunchFailure({ error: launchError }) ?? {
+        kind: 'unknown' as const, detail: launchError instanceof Error ? launchError.message : String(launchError),
+      };
+      throw new ApiError(50001, '升级失败：' + cliLaunchFailureDescription(failure));
+    } else if (result && (result.timedOut || result.exitCode !== 0)) {
       failureStage = result.timedOut ? 'upgrade_timeout' : 'upgrade_exit_nonzero';
       const failure = result.timedOut ? null : classifyCliLaunchFailure(result);
       const message = result.timedOut
@@ -630,14 +938,36 @@ export async function upgradeHarness(
       throw new ApiError(50001, '升级后二进制校验失败：' + (binaryCheck.reason || '可执行文件格式无效'));
     }
 
+    let version = isOmpNative
+      ? (ompVersionFromOutput(harness.version ?? '') ?? cliVersion(harness.version))
+      : cliVersion(harness.version);
+    if (isOmpNative && !usedOfficialBinaryFallback && (!version || (info.latestVersion && compareVersions(version, info.latestVersion) < 0))) {
+      failureStage = 'omp_official_binary_fallback';
+      const fallback = await downloadAndReplaceOmpBinary(h.executablePath, signal);
+      usedOfficialBinaryFallback = fallback.replaced;
+      output = `${output}\n已通过官方签名校验通道替换 OMP 二进制（v${fallback.version}）`.trim().slice(-800);
+      forgetCliLaunchFailure(h.executablePath);
+      harness = await reprobe();
+      const fallbackSameChannel = Boolean(harness.executablePath) &&
+        sameUpgradeChannel(h.executablePath, harness.executablePath!, plan, info.packageName, npmRoot);
+      if (harness.available !== false && !fallbackSameChannel) {
+        failureStage = 'channel_mismatch';
+        throw new ApiError(50001, '升级后运行了另一份安装入口，无法确认原渠道升级成功');
+      }
+      const fallbackBinaryCheck = verifyExecutableBinary(harness.executablePath || h.executablePath, { packageName: info.packageName });
+      if (!fallbackBinaryCheck.valid) {
+        failureStage = 'binary_verify';
+        throw new ApiError(50001, '升级后二进制校验失败：' + (fallbackBinaryCheck.reason || '可执行文件格式无效'));
+      }
+      version = ompVersionFromOutput(harness.version ?? '') ?? cliVersion(harness.version);
+    }
+
     if (harness.available === false) {
       failureStage = 'availability_verify';
       throw new ApiError(50001, '升级后启动检查失败（原渠道）：' +
         (harness.reason || '升级后的入口无法启动') +
         (healthyFallback ? `。${fallbackNote}` : ''));
     }
-
-    const version = cliVersion(harness.version);
     if (!version || (info.latestVersion && compareVersions(version, info.latestVersion) < 0)) {
       failureStage = 'version_verify';
       throw new ApiError(50001,
@@ -648,6 +978,10 @@ export async function upgradeHarness(
     }
 
     cleanupNpmBackup(backup);
+    if (nativeBinaryBackup) {
+      try { rmSync(nativeBinaryBackup.backupRoot, { recursive: true, force: true }); } catch { /* 忽略 */ }
+      nativeBinaryBackup = null;
+    }
     recordDiag({
       succeeded: true,
       actualVersion: version,
@@ -673,7 +1007,9 @@ export async function upgradeHarness(
     };
   } catch (error) {
     // P1-4：无论取消、超时、非零退出还是校验失败，统一执行回滚并复核旧版本可执行性后才清理备份。
-    const rollback = await rollbackAndVerifyBackup(backup, h.executablePath, info.packageName, existingHealthy);
+    const rollback = nativeBinaryBackup
+      ? restoreNativeBinaryBackup()
+      : await rollbackAndVerifyBackup(backup, h.executablePath, info.packageName, existingHealthy);
     const suffix = formatRollbackSuffix(rollback);
     const baseMessage = error instanceof ApiError
       ? error.message

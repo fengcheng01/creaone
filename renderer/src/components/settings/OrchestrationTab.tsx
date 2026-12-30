@@ -63,6 +63,7 @@ export const OrchestrationTab: React.FC = () => {
   const {
     harnesses,
     models,
+    agentModelConnections: contextConnections = [],
     orchestrationPresets,
     orchestrationProfile,
     refreshOrchestrationConfig,
@@ -83,7 +84,8 @@ export const OrchestrationTab: React.FC = () => {
     reviewer: false
   });
   const [saving, setSaving] = useState(false);
-  const [agentModelConnections, setAgentModelConnections] = useState<PublicAgentModelConnection[]>([]);
+  const [liveConnections, setLiveConnections] = useState<PublicAgentModelConnection[] | null>(null);
+  const agentModelConnections = liveConnections ?? contextConnections;
 
   /** 打开 Tab 时拉取最新预设、编排配置与引擎探测结果 */
   useEffect(() => {
@@ -91,8 +93,10 @@ export const OrchestrationTab: React.FC = () => {
   }, [refreshOrchestrationConfig]);
 
   useEffect(() => {
-    void apiClient.listAgentModelConnections().then(setAgentModelConnections).catch(() => {});
-  }, []);
+    void apiClient.listAgentModelConnections().then((list) => {
+      if (Array.isArray(list)) setLiveConnections(list);
+    }).catch(() => {});
+  }, [models]);
 
   // 上一次与服务端同步的配置：用来判断当前草稿是否已被用户改动。
   const syncedProfileRef = useRef(orchestrationProfile);

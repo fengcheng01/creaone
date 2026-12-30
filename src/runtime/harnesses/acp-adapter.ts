@@ -9,7 +9,7 @@ import {
 } from '../../platform/process.ts';
 import { VERSION } from '../../shared/contract.ts';
 import type {
-  AcpHarnessPreset, HarnessInfo, HarnessModelOption, HarnessRuntimeConfig, UpdateHarnessConfigInput,
+  AcpHarnessPreset, HarnessInfo, HarnessModelOption, HarnessProbeStatus, HarnessRuntimeConfig, UpdateHarnessConfigInput,
 } from '../../shared/contract.ts';
 import { ApiError, providerErrorKind } from '../../shared/errors.ts';
 import { assessShellCommand } from '../../tools/shell-tool.ts';
@@ -740,6 +740,7 @@ export class AcpAdapter implements HarnessAdapter {
             ...await this.probeExecutable(config, null, signal),
             executablePath,
             version: null,
+            probeStatus: 'launch_failed' as HarnessProbeStatus,
             reason: cliLaunchFailureReason(cached, '已找到 ACP 引擎程序但无法启动'),
           }
         : await this.probeExecutable(config, executablePath, signal);
@@ -766,18 +767,27 @@ export class AcpAdapter implements HarnessAdapter {
     let signedOut: string | null = null;
     let mimoUnverified = false;
     let verifiedQoderVersion: string | null | undefined;
-    let reason: string | null = this.omp ? ompMessages.notInstalled : '未找到 ACP 引擎程序，请检查命令和路径';
+    let probeStatus: HarnessProbeStatus = configuredPath.trim() ? 'path_invalid' : 'not_installed';
+    let reason: string | null = configuredPath.trim()
+      ? this.omp
+        ? ompMessages.pathInvalid(configuredPath.trim())
+        : `配置的引擎路径不存在或不可执行：${configuredPath.trim()}`
+      : this.omp
+        ? ompMessages.notInstalled
+        : '未找到 ACP 引擎程序，请检查命令和路径';
     // OMP 探测到的 omp/<版本>，供低版本升级提示与版本字段使用。
     let ompEntryVersion: string | null = null;
     if (executablePath) {
       let canConnect = true;
       // OMP：先用 --version 核对入口身份与版本。安装目录里的 pi 别名必须确认是 omp/<版本> 才继续
-      // 启动受限 ACP；不是 omp 的入口不做握手。核对失败不尝试其它入口，也不去掉限制参数。
+      // 启动受限 ACP；不是 omp 的入口不做握手。非零退出或超时一律视为启动失败并阻断握手；
+      // 拿到有效 omp/<版本> 后一律真实执行受限 ACP 握手，不单凭版本号预判旧版本不可用。
       if (this.omp) {
         const aliased = /(?:^|[/\\])pi(?:\.(?:exe|cmd|bat))?$/iu.test(executablePath);
         const cached = cachedCliLaunchFailure(executablePath);
         if (cached) {
           canConnect = false;
+          probeStatus = 'launch_failed';
           reason = cliLaunchFailureReason(cached, '已找到 ACP 引擎程序但无法启动');
         } else try {
           const probe = await runProcess(executablePath, ['--version'], homedir(), signal, 3500,
@@ -787,12 +797,25 @@ export class AcpAdapter implements HarnessAdapter {
           if (launchFailure && launchFailure.kind !== 'unknown') {
             rememberCliLaunchFailure(executablePath, launchFailure);
             canConnect = false;
-            reason = cliLaunchFailureReason(launchFailure, '已找到 ACP 引擎程序但无法启动');
+            probeStatus = 'launch_failed';
+            reason = cliLaunchFailureReason(launchFailure, '已找到 OMP 程序但无法启动');
+          } else if (probe.timedOut || probe.exitCode !== 0) {
+            const failure = launchFailure ?? {
+              kind: 'unknown' as const,
+              detail: stderrDiagnostic(raw, 200),
+              exitCode: probe.exitCode,
+              signal: probe.signal,
+            };
+            rememberCliLaunchFailure(executablePath, failure);
+            canConnect = false;
+            probeStatus = 'launch_failed';
+            reason = cliLaunchFailureReason(failure, '已找到 OMP 程序但无法启动');
           } else {
-            if (probe.exitCode === 0) forgetCliLaunchFailure(executablePath);
-            ompEntryVersion = probe.exitCode === 0 ? ompVersionFromOutput(raw) : null;
+            forgetCliLaunchFailure(executablePath);
+            ompEntryVersion = ompVersionFromOutput(raw);
             if (aliased && !ompEntryVersion) {
               canConnect = false;
+              probeStatus = 'path_invalid';
               reason = raw ? ompMessages.wrongEntry : ompMessages.startupFailed;
             }
           }
@@ -803,7 +826,8 @@ export class AcpAdapter implements HarnessAdapter {
           };
           rememberCliLaunchFailure(executablePath, failure);
           canConnect = false;
-          reason = cliLaunchFailureReason(failure, '已找到 ACP 引擎程序但无法启动');
+          probeStatus = 'launch_failed';
+          reason = cliLaunchFailureReason(failure, '已找到 OMP 程序但无法启动');
         }
       }
       // Qoder 必须先确认已安装的真实 CLI 能运行；--version 通过后再单独判断 ACP 握手和登录态。
@@ -812,6 +836,7 @@ export class AcpAdapter implements HarnessAdapter {
         verifiedQoderVersion = versionProbe.version;
         if (!verifiedQoderVersion) {
           canConnect = false;
+          probeStatus = 'launch_failed';
           reason = versionProbe.failure && versionProbe.failure.kind !== 'unknown'
             ? cliLaunchFailureReason(versionProbe.failure, `${this.name} 已找到可执行文件但无法启动`)
             : `${this.name} 已找到可执行文件，但 --version 检查失败；请检查安装是否完整，或重新一键安装`;
@@ -858,6 +883,7 @@ export class AcpAdapter implements HarnessAdapter {
             sessionError = error;
           }
           if (!authenticated) {
+            probeStatus = 'auth_or_model_failed';
             if (signedOut) {
               reason = signedOut;
             } else if (qoderPreset) {
@@ -869,6 +895,8 @@ export class AcpAdapter implements HarnessAdapter {
             } else {
               reason = 'ACP 引擎无法创建会话，请检查登录状态与引擎设置';
             }
+          } else {
+            probeStatus = 'ready';
           }
         } catch (error) {
           signal.throwIfAborted();
@@ -879,16 +907,21 @@ export class AcpAdapter implements HarnessAdapter {
             : null;
           if (launchFailure && launchFailure.kind !== 'unknown') {
             rememberCliLaunchFailure(executablePath, launchFailure);
+            probeStatus = 'launch_failed';
             reason = cliLaunchFailureReason(launchFailure, '已找到 ACP 引擎程序但无法启动');
           } else if (error instanceof ApiError && /无法启动/u.test(error.message)) {
+            probeStatus = 'launch_failed';
             reason = error.message;
           } else if (qoderPreset) {
+            probeStatus = 'handshake_failed';
             reason = `${this.name} 已安装，但 ACP 握手失败：${sanitizeProbeError(error)}`;
           } else {
+            probeStatus = 'handshake_failed';
+            const detail = stderrDiagnostic(sanitizeProbeError(error), 200);
             reason = this.omp
               ? ompEntryVersion && ompVersionOlderThan(ompEntryVersion)
-                ? ompUpgradeMessage(ompEntryVersion)
-                : ompMessages.handshakeFailed
+                ? ompUpgradeMessage(ompEntryVersion, detail)
+                : `${ompMessages.handshakeFailed}${detail ? `（详情：${detail}）` : ''}`
               : 'ACP 引擎握手失败，请检查命令、参数和协议版本' +
               (this.config.presetId === 'zcode'
                 ? '；ZCode 需先安装官方 ZCode CLI 并登录（凭证位于 ~/.zcode/v2/config.json），或设置环境变量 ZCODE_BIN 指向其入口'
@@ -914,12 +947,15 @@ export class AcpAdapter implements HarnessAdapter {
       : executablePath && result && (knownPreset || placeholderVersion)
         ? await this.cliVersion(executablePath, signal) : reportedVersion;
     // 已连接但写入不受审批约束：如实说明原因，不把这种配置标为通过。
-    if (reason === null && result?.capabilities.writesBypassApproval) reason = ompMessages.bypassesApproval;
+    if (reason === null && result?.capabilities.writesBypassApproval) {
+      reason = ompMessages.bypassesApproval;
+      probeStatus = 'bypasses_approval';
+    }
     return {
       id: this.id, name: this.name, kind: this.kind, command: this.config.command, args: this.config.args,
       presetId: this.config.presetId, envKeys: this.config.envKeys ?? [],
       executablePath, configuredPath, defaultModel, models: modelOptions(discoveredModels, defaultModel || currentModel),
-      available: Boolean(result), authenticated, reason, version,
+      available: Boolean(result), authenticated, probeStatus, reason, version,
       // 探测未完成握手时返回适配器自身的能力：OMP 的写入约束在构造时就已确定，不因未安装而丢失。
       capabilities: result?.capabilities ?? this.capabilities,
       checkedAt: new Date().toISOString(),

@@ -38,7 +38,7 @@ test('HarnessRegistry.list() 命中缓存时零同步 I/O 秒回，后台限并�
       };
       cache.set(id, {
         fingerprint: `stale-fp-${id}`,
-        configFingerprint: JSON.stringify([VERSION, process.platform, id, { command: id }, false]),
+        configFingerprint: JSON.stringify([2, VERSION, process.platform, id, { command: id }, false]),
         info,
       });
       return {
@@ -132,12 +132,12 @@ test('HarnessRegistry.onProbed 仅在后台复检摘要实质变化时触发，�
 
     cache.set('unchanged-agent', {
       fingerprint: 'stale-1',
-      configFingerprint: JSON.stringify([VERSION, process.platform, 'unchanged-agent', { command: 'unchanged-agent' }, false]),
+      configFingerprint: JSON.stringify([2, VERSION, process.platform, 'unchanged-agent', { command: 'unchanged-agent' }, false]),
       info: makeInfo('unchanged-agent', '1.0.0'),
     });
     cache.set('changed-agent', {
       fingerprint: 'stale-2',
-      configFingerprint: JSON.stringify([VERSION, process.platform, 'changed-agent', { command: 'changed-agent' }, false]),
+      configFingerprint: JSON.stringify([2, VERSION, process.platform, 'changed-agent', { command: 'changed-agent' }, false]),
       info: makeInfo('changed-agent', '1.0.0'),
     });
 

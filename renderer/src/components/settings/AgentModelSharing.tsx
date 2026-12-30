@@ -12,6 +12,7 @@ import {
 } from "../../../../common/opencode-version.ts";
 import { ModelCheckPanel } from "./ModelCheckPanel";
 import { VisionCheckPanel } from "./VisionCheckPanel";
+import { ProviderBrandIcon } from "../icons/ModelBrandIcon";
 import {
   connectionCheckTarget, modelCheckKey, modelCheckPhaseLabels, modelCheckSummary,
   recordModelCheck, recordVisionCheck, visionCheckStatusView
@@ -84,7 +85,7 @@ export const AgentModelSharing: React.FC<AgentModelSharingProps> = ({
   hidden = false,
   state,
 }) => {
-  const { models, harnesses, updateHarnessConfig, pushToast, openSettings } = useWorkbench();
+  const { models, harnesses, updateHarnessConfig, pushToast, openSettings, refreshAgentModelConnections } = useWorkbench();
   const [editingId, setEditingId] = useState("");
   const [providerId, setProviderId] = useState("");
   const [name, setName] = useState("");
@@ -101,15 +102,22 @@ export const AgentModelSharing: React.FC<AgentModelSharingProps> = ({
     bindingBaselineRef,
   } = activeState;
 
+  const modelsFingerprint = useMemo(
+    () => JSON.stringify(models.map(item => [item.id, item.apiType, item.baseUrl, item.hasApiKey, item.models, item.hiddenModels ?? []])),
+    [models]
+  );
+
   const load = async () => {
     try {
-      setConnections(await apiClient.listAgentModelConnections());
+      const next = await apiClient.listAgentModelConnections();
+      setConnections(next);
+      void refreshAgentModelConnections?.();
     } catch (error) {
       pushToast(error instanceof Error ? error.message : "无法读取 Agent 模型连接", "error");
     }
   };
 
-  useEffect(() => { void load(); }, [refreshToken]);
+  useEffect(() => { void load(); }, [refreshToken, modelsFingerprint]);
   // 供应商或连接的配置变了（地址、协议、模型列表、被删除）：旧结果不再对应当前配置，清掉。
   const configFingerprint = JSON.stringify([
     refreshToken,
@@ -357,14 +365,33 @@ export const AgentModelSharing: React.FC<AgentModelSharingProps> = ({
                     {selection.connectionId && !selected && (
                       <Select.Option value={selection.connectionId} disabled>已失效的连接 · {selection.connectionId}</Select.Option>
                     )}
-                    {options.map(item => (
-                      <Select.Option key={item.id} value={item.id} disabled={openCodeVersionBlocked}>
-                        {item.automatic
-                          ? `${item.providerName} · ${item.upstreamProtocol && item.upstreamProtocol !== item.protocol ? "自动转换" : "直连"}`
-                          : `${item.name} · ${item.providerName}`}
-                      </Select.Option>
-                    ))}
+                    {options.map(item => {
+                      const isMagpie = item.providerId === "magpie-router" || /magpie|127\.0\.0\.1:3425|localhost:3425/iu.test(`${item.id} ${item.name} ${item.baseUrl}`);
+                      return (
+                        <Select.Option key={item.id} value={item.id} disabled={openCodeVersionBlocked}>
+                          {item.automatic
+                            ? isMagpie
+                              ? `${item.providerName} · 本地路由直连（免 API Key）`
+                              : `${item.providerName} · ${item.upstreamProtocol && item.upstreamProtocol !== item.protocol ? "自动转换" : "直连"}`
+                            : `${item.name} · ${item.providerName}`}
+                        </Select.Option>
+                      );
+                    })}
                   </Select>
+                  {selected && (
+                    <span className="agent-model-source-icon" style={{ display: "inline-flex", alignItems: "center", gap: 4, marginTop: 4, fontSize: "var(--ui-font-xs)", color: "var(--text-muted)" }}>
+                      <ProviderBrandIcon
+                        provider={{
+                          id: selected.providerId || selected.id,
+                          name: `${selected.name} ${selected.providerName}`,
+                          baseUrl: selected.baseUrl,
+                          isMagpie: selected.providerId === "magpie-router",
+                        }}
+                        size={13}
+                      />
+                      <span>{selected.providerId === "magpie-router" ? "Magpie 本地路由（不覆盖原生配置）" : selected.providerName}</span>
+                    </span>
+                  )}
                 </label>
                 {selection.connectionId && (
                   <label>
@@ -376,7 +403,9 @@ export const AgentModelSharing: React.FC<AgentModelSharingProps> = ({
                       onChange={event => setBindings(prev => ({ ...prev, [id]: { ...selection, modelId: event.target.value } }))}
                     >
                       <Select.Option value="">{selected ? "选择模型" : "先选择模型来源"}</Select.Option>
-                      {selected?.models.map(model => <Select.Option key={model} value={model}>{model}</Select.Option>)}
+                      {selected?.models
+                        .filter(model => model === selection.modelId || !(selected.hiddenModels ?? []).includes(model))
+                        .map(model => <Select.Option key={model} value={model}>{model}</Select.Option>)}
                     </Select>
                   </label>
                 )}

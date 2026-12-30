@@ -15,6 +15,7 @@ import { ChevronDown, ChevronLeft, Search } from "lucide-react";
 import type {
   HarnessId,
   HarnessInfo,
+  MagpieModelItem,
   PublicAgentModelConnection,
   ReasoningLevel,
   SettingsTabType,
@@ -115,6 +116,7 @@ export interface ComposerModelPopoverProps {
   isStreaming: boolean;
   switchingHarness: boolean;
   showMagpie: boolean;
+  magpieModels?: MagpieModelItem[];
   sessionHandoffMap: Map<HarnessId, string>;
   selectEngineAndModel: (params: {
     targetHarnessId: HarnessId;
@@ -161,6 +163,7 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
   isStreaming,
   switchingHarness,
   showMagpie,
+  magpieModels,
   sessionHandoffMap,
   selectEngineAndModel,
   setSelectedModelKey,
@@ -243,21 +246,29 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
   const measureEngines = useCallback(() => {
     const bar = enginesBarRef.current;
     if (!bar) return;
-    const labelWidth = engineLabelRef.current?.offsetWidth ?? 0;
+    const readWidth = (el: HTMLElement | null): number => {
+      if (!el) return 0;
+      const rectWidth = el.getBoundingClientRect?.().width ?? 0;
+      return Math.ceil(rectWidth > 0 ? rectWidth : el.offsetWidth ?? 0);
+    };
+    const barRectWidth = bar.getBoundingClientRect?.().width ?? 0;
+    const barWidth = barRectWidth > 0 ? barRectWidth : bar.clientWidth;
+    const labelWidth = readWidth(engineLabelRef.current);
     const widths: Record<string, number> = {};
     for (const h of allHarnesses) {
-      const width = engineMeasureRefs.current[h.id]?.offsetWidth ?? 0;
+      const width = readWidth(engineMeasureRefs.current[h.id]);
       if (width > 0) widths[h.id] = width;
     }
-    const moreWidth = moreMeasureRef.current?.offsetWidth ?? 0;
+    const moreWidth = readWidth(moreMeasureRef.current);
+    const availableWidth = Math.floor(Math.max(0, barWidth - labelWidth - 6));
     setEngineMetrics((prev) => {
       const same =
-        prev.availableWidth === Math.max(0, bar.clientWidth - labelWidth - 6) &&
+        prev.availableWidth === availableWidth &&
         prev.moreWidth === moreWidth &&
         allHarnesses.every((h) => (prev.widths[h.id] ?? 0) === (widths[h.id] ?? 0));
       if (same) return prev;
       return {
-        availableWidth: Math.max(0, bar.clientWidth - labelWidth - 6),
+        availableWidth,
         widths,
         moreWidth,
       };
@@ -271,10 +282,12 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
     const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measureEngines) : null;
     if (enginesBarRef.current) observer?.observe(enginesBarRef.current);
     window.addEventListener("resize", measureEngines);
+    window.visualViewport?.addEventListener("resize", measureEngines);
     return () => {
       window.cancelAnimationFrame(raf);
       observer?.disconnect();
       window.removeEventListener("resize", measureEngines);
+      window.visualViewport?.removeEventListener("resize", measureEngines);
     };
   }, [open, measureEngines]);
 
@@ -316,8 +329,18 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
     [setBrowsingHarnessId]
   );
 
-  const closeOverflowMenu = useCallback((restoreFocus: boolean) => {
+  const closeOverflowMenu = useCallback((restoreFocus: boolean, focusEngineId?: HarnessId) => {
     setOverflowOpen(false);
+    if (focusEngineId) {
+      window.requestAnimationFrame(() => {
+        const pill = enginesBarRef.current?.querySelector<HTMLElement>(
+          `[data-engine-pill-id="${focusEngineId}"]`
+        );
+        if (pill) pill.focus();
+        else moreTriggerRef.current?.focus();
+      });
+      return;
+    }
     if (restoreFocus) {
       window.requestAnimationFrame(() => moreTriggerRef.current?.focus());
     }
@@ -438,7 +461,7 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
       const target = overflowHarnesses[Math.max(0, Math.min(overflowIndex, length - 1))];
       if (target) {
         selectBrowsingEngine(target.id);
-        closeOverflowMenu(true);
+        closeOverflowMenu(false, target.id);
       }
     } else if (event.key === "Tab") {
       closeOverflowMenu(true);
@@ -491,24 +514,53 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
     };
   }, [open, updatePosition]);
 
-  // 打开时定位到当前选中模型所在分组，并聚焦搜索框
+  // 打开时定位到当前选中模型所在分组并聚焦搜索框；在弹窗内切换浏览引擎时不抢夺当前焦点。
+  const prevOpenRef = useRef(false);
+  const magpieModelMap = useMemo(
+    () => new Map((magpieModels ?? []).map((item) => [item.id, item])),
+    [magpieModels]
+  );
+  const isMagpieConnection = useCallback((conn: PublicAgentModelConnection): boolean => {
+    if (conn.providerId === "magpie-router") return true;
+    const text = `${conn.id} ${conn.name} ${conn.providerName} ${conn.baseUrl}`.toLowerCase();
+    return text.includes("magpie") || text.includes("127.0.0.1:3425") || text.includes("localhost:3425");
+  }, []);
   useEffect(() => {
+    const justOpened = open && !prevOpenRef.current;
+    prevOpenRef.current = open;
     if (!open) return;
     if (browsingHarnessId === "creaone-native") {
       setSelectedGroupKey(selectedModelMeta ? `prov:${selectedModelMeta.providerId}` : "recent");
-    } else if (selectedHarnessModelSource === "creaone" && selectedHarnessProviderId) {
+    } else if (
+      activeHarness === browsingHarnessId &&
+      selectedHarnessModelSource === "creaone" &&
+      selectedHarnessProviderId
+    ) {
       setSelectedGroupKey(`shared:${selectedHarnessProviderId}`);
+    } else if (!browsingHarnessInfo.authenticated && browsingSharedConnections.length > 0) {
+      // 未原生登录但已接入 CreaOne 共享连接（如 Magpie）时，默认直接定位到首个共享连接分组。
+      setSelectedGroupKey(`shared:${browsingSharedConnections[0].connection.id}`);
     } else {
       setSelectedGroupKey(`native:${browsingHarnessId}`);
     }
     setNarrowStep("groups");
     setKbIndex(0);
     setHoveredDetail("");
+    if (!justOpened) return;
     const timer = window.setTimeout(() => {
       searchInputRef.current?.focus();
     }, 20);
     return () => window.clearTimeout(timer);
-  }, [open, browsingHarnessId, selectedModelMeta, selectedHarnessModelSource, selectedHarnessProviderId]);
+  }, [
+    open,
+    activeHarness,
+    browsingHarnessId,
+    browsingHarnessInfo.authenticated,
+    browsingSharedConnections,
+    selectedModelMeta,
+    selectedHarnessModelSource,
+    selectedHarnessProviderId,
+  ]);
 
   // 构建左侧分组与右侧模型（严格使用复合 ID，绝不合并同名模型）
   const groups = useMemo<PopoverGroup[]>(() => {
@@ -676,32 +728,31 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
     });
 
     for (const { connection, models: connectionModels } of browsingSharedConnections) {
-      const connLabel = connection.automatic ? connection.providerName : connection.name;
-      const provBrand = resolveProviderBrand({
-        id: connection.id,
-        name: `${connection.name} ${connection.providerName}`,
+      const hiddenSet = new Set(connection.hiddenModels ?? []);
+      const visibleModelIds = connectionModels.filter((modelId) => {
+        const isSelected =
+          activeHarness === browsingHarnessId &&
+          selectedHarnessModelSource === "creaone" &&
+          selectedHarnessProviderId === connection.id &&
+          selectedHarnessModelId === modelId;
+        return isSelected || !hiddenSet.has(modelId);
       });
+      if (visibleModelIds.length === 0) continue;
+      const isMagpie = isMagpieConnection(connection);
+      const connLabel = connection.automatic ? connection.providerName : connection.name;
+      const provBrandInput = {
+        id: connection.providerId || connection.id,
+        name: `${connection.name} ${connection.providerName}`,
+        baseUrl: connection.baseUrl,
+        isMagpie,
+      };
+      const provBrand = resolveProviderBrand(provBrandInput);
       externalGroups.push({
         key: `shared:${connection.id}`,
-        section: "CreaOne 模型连接",
+        section: isMagpie ? "本地路由连接" : "CreaOne 模型连接",
         label: connLabel,
-        icon: (
-          <ProviderBrandIcon
-            provider={{ id: connection.id, name: `${connection.name} ${connection.providerName}` }}
-            size={14}
-          />
-        ),
-        items: connectionModels
-          .filter((modelId) => {
-            const hiddenSet = new Set(connection.hiddenModels ?? []);
-            const isSelected =
-              activeHarness === browsingHarnessId &&
-              selectedHarnessModelSource === "creaone" &&
-              selectedHarnessProviderId === connection.id &&
-              selectedHarnessModelId === modelId;
-            return isSelected || !hiddenSet.has(modelId);
-          })
-          .map((modelId): PopoverModelItem => {
+        icon: <ProviderBrandIcon provider={provBrandInput} size={14} />,
+        items: visibleModelIds.map((modelId): PopoverModelItem => {
           const active =
             activeHarness === browsingHarnessId &&
             selectedHarnessModelSource === "creaone" &&
@@ -711,13 +762,20 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
             connection.upstreamProtocol && connection.upstreamProtocol !== connection.protocol
               ? "协议自动转换"
               : "直连";
+          const magpieItem = isMagpie ? magpieModelMap.get(modelId) : undefined;
+          const isRoutingGroup = Boolean(
+            isMagpie && (magpieItem?.isRoutingGroup || modelId.startsWith("group/") || modelId.startsWith("auto/"))
+          );
+          const displayLabel = magpieItem?.displayName || modelId;
           return {
             key: `shared:${connection.id}:${modelId}`,
-            label: modelId,
+            label: displayLabel,
             modelId,
             brand: resolveModelBrand(modelId, provBrand),
             tooltip: [
-              `CreaOne 共享连接：${connLabel}（${connection.providerName} · ${bridgeNote}）`,
+              isMagpie
+                ? `Magpie 本地路由：${connLabel}${isRoutingGroup ? " · 路由组" : ""}（保留原生配置，免 API Key）`
+                : `CreaOne 共享连接：${connLabel}（${connection.providerName} · ${bridgeNote}）`,
               formatSpecTooltipLine(connection.providerId, modelId),
             ].filter(Boolean).join("\n"),
             selected: active,
@@ -757,6 +815,9 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
     browsingSharedConnections,
     browsingOpenCodeSharedVersionBlocked,
     setSelectedHarnessModelId,
+    isMagpieConnection,
+    magpieModelMap,
+    formatSpecTooltipLine,
   ]);
 
   const query = modelSearchQuery.trim().toLowerCase();
@@ -834,7 +895,13 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
   if (!presence.mounted) return null;
 
   let lastSection = "";
-  const isEngineReady = browsingHarnessInfo.available && browsingHarnessInfo.authenticated;
+  const hasBrowsingSharedModels =
+    browsingHarnessId !== "creaone-native" &&
+    groups.some((grp) => grp.key.startsWith("shared:") && grp.items.length > 0);
+  const canBrowseModels =
+    browsingHarnessInfo.available &&
+    browsingHarnessInfo.capabilities?.writesBypassApproval !== true &&
+    (browsingHarnessInfo.authenticated || hasBrowsingSharedModels);
   const handoffMode = sessionHandoffMap.get(browsingHarnessId) ?? "none";
 
   return (
@@ -842,6 +909,7 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
       {createPortal(
     <div
       className={`slim-mp-popover${isNarrow ? " is-narrow" : ""}${isCentered ? " is-centered" : ""}${isCompactHeight ? " is-compact-height" : ""}`}
+      data-composer-model-popover="true"
       data-narrow-step={narrowStep}
       data-centered={isCentered ? "true" : "false"}
       data-placement={placement}
@@ -863,6 +931,7 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
               <button
                 key={h.id}
                 type="button"
+                data-engine-pill-id={h.id}
                 className={`slim-mp-engine-pill${isBrowsing ? " active" : ""}`}
                 aria-pressed={isBrowsing}
                 onClick={() => {
@@ -942,7 +1011,7 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
       </div>
 
       {/* 主体：左分组 + 右单行模型列表 */}
-      {!isEngineReady ? (
+      {!canBrowseModels ? (
         <div className="model-popover-empty" style={{ flex: 1, justifyContent: "center" }}>
           <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-secondary)", lineHeight: 1.6 }}>
             {browsingHarnessInfo.reason || `尚未检测到可用的 ${browsingHarnessMeta.shortLabel}，请前往设置安装并完成认证。`}
@@ -1025,6 +1094,14 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
             {browsingOpenCodeSharedVersionBlocked && browsingOpenCodeSharedVersionError && (
               <div className="slim-mp-notice">{browsingOpenCodeSharedVersionError}</div>
             )}
+            {browsingHarnessId !== "creaone-native" &&
+              browsingHarnessInfo.available &&
+              !browsingHarnessInfo.authenticated &&
+              hasBrowsingSharedModels && (
+                <div className="slim-mp-notice">
+                  尚未登录 {browsingHarnessMeta.shortLabel} 原生账号，可直接使用下方 CreaOne 共享连接 / Magpie 模型（不覆盖原生配置）。
+                </div>
+              )}
 
             <div className="slim-mp-models" ref={modelsListRef} role="listbox" aria-label="模型列表">
               {visibleItems.length === 0 ? (
@@ -1121,9 +1198,11 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
           <div
             ref={engineMenuRef}
             className="slim-mp-engine-menu"
+            data-composer-model-popover="true"
             role="menu"
             aria-label="更多执行引擎"
             style={overflowStyle}
+            onClick={(e) => e.stopPropagation()}
             onKeyDown={handleEngineMenuKeyDown}
           >
             {overflowHarnesses.map((h, idx) => {
@@ -1136,12 +1215,14 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
                   role="menuitemradio"
                   aria-checked={isBrowsing}
                   data-engine-menu-idx={idx}
+                  data-engine-menu-id={h.id}
                   className={`slim-mp-engine-menu-item${isBrowsing ? " active" : ""}`}
                   title={enginePillTitle(h)}
                   onMouseEnter={() => setOverflowIndex(idx)}
-                  onClick={() => {
+                  onClick={(e) => {
+                    e.stopPropagation();
                     selectBrowsingEngine(h.id);
-                    closeOverflowMenu(true);
+                    closeOverflowMenu(false, h.id);
                   }}
                 >
                   <span className={`harness-dot ${dotCls}`} />

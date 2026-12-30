@@ -153,8 +153,10 @@ export async function commitEngineModelSelection(input: {
   switchSessionHarness: () => Promise<boolean>;
   applyLocalModel: () => void;
   onCommitted?: () => void;
+  /** 已有会话内同引擎切换模型/连接/默认来源时，经后端原子接口持久化。 */
+  persistSameEngine?: boolean;
 }): Promise<boolean> {
-  if (input.targetHarnessId === input.currentHarnessId) {
+  if (input.targetHarnessId === input.currentHarnessId && !(input.persistSameEngine && input.originSessionId)) {
     input.applyLocalModel();
     input.onCommitted?.();
     return true;

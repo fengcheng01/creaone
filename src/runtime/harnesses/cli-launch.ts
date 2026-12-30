@@ -97,7 +97,8 @@ const securityPattern =
 const permissionPattern =
   /\b(?:EACCES|EPERM)\b|permission denied|operation not permitted|not executable|access denied|权限不足|没有(?:执行)?权限|无权限/iu;
 const environmentPattern =
-  /\b(?:ENOENT|ENOEXEC)\b|bad interpreter|no such file or directory|exec format error|cannot execute binary file|bad cpu type|incompatible architecture|dyld:|library not loaded|shared librar(?:y|ies)|command not found|env: [^\r\n]*not found|cannot find module|requires node|node(?:\.js)? [^\r\n]*not found/iu;
+  /\b(?:ENOENT|ENOEXEC|ERR_DLOPEN_FAILED|NODE_MODULE_VERSION)\b|bad interpreter|no such file or directory|exec format error|cannot execute binary file|bad cpu type|incompatible architecture|dyld:|library not loaded|shared librar(?:y|ies)|command not found|env: [^\r\n]*not found|cannot find module|requires node|node(?:\.js)? [^\r\n]*not found|native binding|failed to load native|dll not found|0xc0000135|0xc000007b|vcruntime\d*|ucrtbase|libstdc\+\+|was compiled against a different|\bnapi\b/iu;
+const windowsNativeExitCodes = new Set([3221225781, -1073741515, 3221225595, -1073741701]);
 
 function diagnosticText(input: CliLaunchObservation) {
   const error = input.error && typeof input.error === 'object'
@@ -144,7 +145,8 @@ export function classifyCliLaunchFailure(
     return { kind: 'permission', detail, exitCode: input.exitCode, signal: input.signal };
   }
   if (environmentPattern.test(text) || ['ENOENT', 'ENOEXEC', 'ENOTDIR'].includes(code) ||
-      input.signal === 'SIGILL' || input.exitCode === 127 || input.exitCode === 126) {
+      input.signal === 'SIGILL' || input.exitCode === 127 || input.exitCode === 126 ||
+      (typeof input.exitCode === 'number' && windowsNativeExitCodes.has(input.exitCode))) {
     return { kind: 'environment', detail, exitCode: input.exitCode, signal: input.signal };
   }
   return {
@@ -162,7 +164,7 @@ export function cliLaunchFailureDescription(failure: CliLaunchFailure) {
     return `当前账户或文件权限不足。请检查可执行权限及所在目录的访问授权${detail}`;
   }
   if (failure.kind === 'environment') {
-    return `运行环境不完整，可能是脚本解释器、依赖库缺失或程序架构不兼容。请按该 Agent 的官方要求修复运行环境${detail}`;
+    return `运行环境或原生依赖加载失败（如脚本解释器、动态链接库/DLL 缺失、原生绑定不兼容或程序架构不匹配，通常属于环境问题）。请按该 Agent 的官方要求修复运行环境${detail}`;
   }
   if (failure.kind === 'timeout') {
     return `启动检查超时。可能是首次启动、正在下载组件、机器繁忙或程序卡住，请稍后重试${detail}`;

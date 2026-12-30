@@ -868,6 +868,17 @@ export interface HarnessModelOption {
   supportedReasoningLevels?: ExplicitReasoningLevel[];
 }
 
+export type HarnessProbeStatus =
+  | 'ready'
+  | 'not_installed'
+  | 'path_invalid'
+  | 'launch_failed'
+  | 'handshake_failed'
+  | 'auth_or_model_failed'
+  | 'bypasses_approval';
+
+export type HarnessInstallChannel = 'npm' | 'bun' | 'brew' | 'winget' | 'native' | 'unknown';
+
 export interface HarnessInfo {
   id: HarnessId;
   name: string;
@@ -875,6 +886,8 @@ export interface HarnessInfo {
   authenticated: boolean;
   /** 引擎自身的原生认证结果，不包含共享模型连接带来的“已就绪”覆盖。 */
   nativeAuthenticated?: boolean;
+  /** 结构化探测状态，严格区分未安装、路径失效、启动失败、握手失败、未登录与审批绕过。 */
+  probeStatus?: HarnessProbeStatus;
   version: string | null;
   executablePath: string | null;
   configuredPath: string;
@@ -994,7 +1007,7 @@ export interface HarnessUpdateDiagnosticRecord {
   recordedAt: string;
   harnessId: HarnessId;
   action: 'install' | 'upgrade';
-  channel: 'npm' | 'brew' | 'winget' | 'native' | 'unknown';
+  channel: HarnessInstallChannel;
   detectedPath?: string;
   realPath?: string;
   npmPrefix?: string;
@@ -1035,7 +1048,7 @@ export interface HarnessUpgradeInfo {
   canUpgrade: boolean;
   note?: string;
   /** 识别到的实际安装渠道。 */
-  channel?: 'npm' | 'brew' | 'winget' | 'native' | 'unknown';
+  channel?: HarnessInstallChannel;
   /** 检测到的多份冲突安装入口（去重后的不同实体）。 */
   conflictPaths?: string[];
   /** true 表示当前入口因占位文件或损坏二进制无法运行，需按原渠道修复而非普通升级。 */

@@ -631,6 +631,13 @@ export class SessionRouter {
       modelId = selection.modelId;
       providerId = selection.providerId;
       modelSource = selection.source;
+      if (modelSource === 'creaone' && providerId && this.sharedModels && !this.sharedModels.canUse(input.harnessId, providerId, modelId)) {
+        throw new ApiError(40901, '当前 CreaOne 模型连接已失效、所选模型不可用或与引擎协议不兼容，已保留原配置');
+      }
+      const cachedTarget = typeof this.registry.cachedInfo === 'function' ? this.registry.cachedInfo(input.harnessId) : undefined;
+      if (cachedTarget?.capabilities?.writesBypassApproval) {
+        throw new ApiError(40301, cachedTarget.reason || '该引擎当前启动参数绕过审批约束，已保留原配置');
+      }
     }
     const history = this.store.conversationEvents(id);
     const routeId = this.harnessRouteIdentity(input.harnessId, providerId, modelId);
@@ -1658,14 +1665,20 @@ export class SessionRouter {
           task = Promise.resolve().then(async () => {
             try {
               if (needsAsyncExecutable) {
-                const resolvePromise = typeof this.registry.resolveExecutableAsync === 'function'
-                  ? this.registry.resolveExecutableAsync(target, config, execOptions, controller.signal)
-                  : target === 'pi'
-                    ? resolveVerifiedPiExecutable(config, execOptions, controller.signal)
-                    : resolveHarnessExecutableAsync(target, config, execOptions);
+                const useLaunchTarget = target !== 'pi' && typeof this.registry.resolveLaunchTargetAsync === 'function';
+                const resolvePromise = useLaunchTarget
+                  ? this.registry.resolveLaunchTargetAsync(target, config, execOptions, controller.signal).then(res => res.executablePath)
+                  : typeof this.registry.resolveExecutableAsync === 'function'
+                    ? this.registry.resolveExecutableAsync(target, config, execOptions, controller.signal)
+                    : target === 'pi'
+                      ? resolveVerifiedPiExecutable(config, execOptions, controller.signal)
+                      : resolveHarnessExecutableAsync(target, config, execOptions);
                 const resolved = await raceWithAbort(resolvePromise, controller.signal);
                 controller.signal.throwIfAborted();
-                if (!resolved) throw new ApiError(40001, '未找到可用的引擎程序，请检查引擎设置');
+                if (!resolved) {
+                  const cached = typeof this.registry.cachedInfo === 'function' ? this.registry.cachedInfo(target) : undefined;
+                  throw new ApiError(40001, cached?.reason || '未找到可用的引擎程序，请检查引擎设置');
+                }
                 executablePath = resolved;
                 request.executablePath = resolved;
               }

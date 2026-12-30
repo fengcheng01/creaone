@@ -41,16 +41,34 @@ const INSTALLABLE_HARNESS_IDS = new Set(["claude-code", "codex", "pi", "deepseek
 type HarnessDetailSection = "model" | "launch" | "diagnostics";
 type HarnessStatusFilter = "all" | "ready" | "issue" | "missing" | "unauthenticated";
 
+function normalizeHarnessVer(raw?: string | null): string | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/^(?:omp\/|v)/iu, '');
+  return cleaned || null;
+}
+
 function harnessStatus(h: HarnessInfo) {
-  const bypassesApproval = h.available && h.authenticated && h.capabilities.writesBypassApproval === true;
+  const bypassesApproval = h.probeStatus === "bypasses_approval" ||
+    (h.available && h.authenticated && h.capabilities.writesBypassApproval === true);
+  if (h.probeStatus === "path_invalid") {
+    return { tone: "offline" as const, label: "路径失效", bypassesApproval: false };
+  }
+  if (h.probeStatus === "launch_failed") {
+    return { tone: "offline" as const, label: "启动失败", bypassesApproval: false };
+  }
+  if (h.probeStatus === "handshake_failed") {
+    return { tone: "offline" as const, label: "ACP 握手失败", bypassesApproval: false };
+  }
+  if (h.probeStatus === "not_installed") {
+    return { tone: "offline" as const, label: h.id === "zcode" && h.version ? "未安装桥接" : "未安装", bypassesApproval: false };
+  }
   const tone = !h.available ? "offline" : h.authenticated && !bypassesApproval ? "ready" : "unauth";
   const label = !h.available
     ? h.executablePath ? "连接异常" : h.id === "zcode" && h.version ? "未安装桥接" : "未安装"
-    : bypassesApproval
-      ? "写入未受审批约束"
-      : h.authenticated
-        ? "已就绪"
-        : "未认证";
+    : bypassesApproval ? "写入未受审批约束"
+      : h.probeStatus === "auth_or_model_failed" || !h.authenticated
+        ? "未登录/未配置模型"
+        : "已就绪";
   return { tone, label, bypassesApproval };
 }
 
@@ -506,10 +524,12 @@ export const HarnessesTab: React.FC = () => {
 
   const selectedHarness = harnesses.find(item => item.id === selectedHarnessId) ?? null;
   const selectedStatus = selectedHarness ? harnessStatus(selectedHarness) : null;
-  const selectedUpdate = selectedHarness
-    ? (harnessUpdates[selectedHarness.id]?.currentVersion === selectedHarness.version
-        ? harnessUpdates[selectedHarness.id] : undefined)
-    : undefined;
+  const matchUpdateForHarness = (h: HarnessInfo) => {
+    const info = harnessUpdates[h.id];
+    if (!info) return undefined;
+    return normalizeHarnessVer(info.currentVersion) === normalizeHarnessVer(h.version) ? info : undefined;
+  };
+  const selectedUpdate = selectedHarness ? matchUpdateForHarness(selectedHarness) : undefined;
   const selectedDraft = selectedHarness
     ? drafts[selectedHarness.id] ?? {
         name: selectedHarness.name ?? "",
@@ -813,8 +833,7 @@ export const HarnessesTab: React.FC = () => {
             {filteredHarnesses.map(item => {
               const status = harnessStatus(item);
               const current = activeHarness === item.id;
-              const update = harnessUpdates[item.id]?.currentVersion === item.version
-                ? harnessUpdates[item.id] : undefined;
+              const update = matchUpdateForHarness(item);
               const selected = selectedHarnessId === item.id;
               return (
                 <button
@@ -863,9 +882,14 @@ export const HarnessesTab: React.FC = () => {
                     </div>
                     <div className="harness-detail-version">
                       <code>{selectedHarness.id === "creaone-native" ? "CreaOne 内置 AgentLoop" :
-                        selectedHarness.version ? `v${selectedHarness.version.replace(/^v/iu, "")}` : "版本未知"}</code>
-                      {selectedUpdate?.hasUpdate && <strong>→ {selectedUpdate.latestVersion}</strong>}
+                        selectedHarness.version ? `v${selectedHarness.version.replace(/^(?:omp\/|v)/iu, "")}` : "版本未知"}</code>
+                      {selectedUpdate?.hasUpdate && <strong>→ v{String(selectedUpdate.latestVersion ?? "").replace(/^v/iu, "")}</strong>}
                       {selectedUpdate?.status === "latest" && <span>已是最新</span>}
+                      {selectedUpdate?.status === "unknown" && (
+                        <span className="harness-version-unknown" title={selectedUpdate.note || "未能获取远端最新版本"}>
+                          远端版本未知
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>

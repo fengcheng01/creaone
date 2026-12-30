@@ -28,7 +28,6 @@ import {
   type HarnessId,
   type OrchestrationPreflightResult,
   type PendingApprovalRecord,
-  type PublicAgentModelConnection,
   type SceneConfig,
   type SessionHandoffOption,
   type StartWorkflowInput,
@@ -362,6 +361,8 @@ export const ChatStage: React.FC = () => {
     supportedReasoningLevels,
     setReasoningLevel,
     harnesses,
+    agentModelConnections,
+    refreshAgentModelConnections,
     activeHarness,
     activeHarnessInfo,
     switchingHarness,
@@ -635,7 +636,6 @@ export const ChatStage: React.FC = () => {
   const moreMenuPresence = useAnimatedPresence(moreMenuOpen, 115);
   const [stoppingAndSending, setStoppingAndSending] = useState(false);
   const [modelSearchQuery, setModelSearchQuery] = useState("");
-  const [agentModelConnections, setAgentModelConnections] = useState<PublicAgentModelConnection[]>([]);
 
   useEffect(() => {
     if (!modelPopoverOpen) return;
@@ -644,8 +644,8 @@ export const ChatStage: React.FC = () => {
 
   useEffect(() => {
     if (!modelPopoverOpen || browsingHarnessId === "creaone-native") return;
-    void apiClient.listAgentModelConnections().then(setAgentModelConnections).catch(() => {});
-  }, [modelPopoverOpen, browsingHarnessId]);
+    void refreshAgentModelConnections?.();
+  }, [modelPopoverOpen, browsingHarnessId, refreshAgentModelConnections]);
   const [slashSubView, setSlashSubView] = useState<"skill" | null>(null);
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [slashManualOpen, setSlashManualOpen] = useState(false);
@@ -1330,7 +1330,7 @@ export const ChatStage: React.FC = () => {
       if (
         modelPopoverWrapRef.current &&
         !modelPopoverWrapRef.current.contains(target) &&
-        !(target instanceof Element && target.closest(".slim-mp-popover"))
+        !(target instanceof Element && target.closest('[data-composer-model-popover="true"], .slim-mp-popover, .slim-mp-engine-menu'))
       ) {
         setModelPopoverOpen(false);
       }
@@ -1731,7 +1731,7 @@ export const ChatStage: React.FC = () => {
     textareaRef.current?.focus();
   };
 
-  /** 原子提交引擎与模型选择：跨引擎切换失败或异步切走会话时绝不覆盖本地模型 */
+  /** 原子提交引擎与模型选择：跨引擎及已有会话同引擎切换均经后端持久化，失败保留旧配置且不覆盖本地状态 */
   const selectEngineAndModel = (input: {
     targetHarnessId: HarnessId;
     modelId?: string;
@@ -1739,16 +1739,19 @@ export const ChatStage: React.FC = () => {
     applyLocalModel: () => void;
   }) => {
     const originSessionId = activeSessionIdRef.current;
-    setModelPopoverOpen(false);
     void commitEngineModelSelection({
       targetHarnessId: input.targetHarnessId,
       currentHarnessId: activeHarness,
       originSessionId,
       getActiveSessionId: () => activeSessionIdRef.current,
+      persistSameEngine: Boolean(originSessionId),
       switchSessionHarness: () => switchSessionHarness(input.targetHarnessId, input.modelId, input.options),
-      applyLocalModel: input.applyLocalModel
+      applyLocalModel: input.applyLocalModel,
+      onCommitted: () => {
+        setModelPopoverOpen(false);
+        textareaRef.current?.focus();
+      }
     });
-    textareaRef.current?.focus();
   };
 
   const handleInputChange = (nextValue: string) => {
@@ -4163,8 +4166,10 @@ export const ChatStage: React.FC = () => {
                   {activeHarness !== "creaone-native" ? (() => {
                     const fallbackBrand = selectedSharedConnection
                       ? resolveProviderBrand({
-                          id: selectedSharedConnection.id,
+                          id: selectedSharedConnection.providerId || selectedSharedConnection.id,
                           name: `${selectedSharedConnection.name} ${selectedSharedConnection.providerName}`,
+                          baseUrl: selectedSharedConnection.baseUrl,
+                          isMagpie: selectedSharedConnection.providerId === "magpie-router",
                         })
                       : resolveEngineBrand(activeHarness);
                     const iconBrand = resolveModelBrand(selectedHarnessModelId, fallbackBrand);
@@ -4234,6 +4239,7 @@ export const ChatStage: React.FC = () => {
                   isStreaming={isStreaming}
                   switchingHarness={switchingHarness}
                   showMagpie={showMagpie}
+                  magpieModels={magpieStatus?.models}
                   sessionHandoffMap={sessionHandoffMap}
                   selectEngineAndModel={selectEngineAndModel}
                   setSelectedModelKey={setSelectedModelKey}

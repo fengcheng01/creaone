@@ -23,6 +23,8 @@ export type OmpLaunchPolicy = 'gated' | 'bypasses_approval';
 
 export const ompMessages = {
   notInstalled: '未找到 omp。请先安装 Oh My Pi，或在设置中填写 omp 可执行文件的绝对路径（终端执行 command -v omp 查看）',
+  pathInvalid: (configuredPath: string) =>
+    `配置的 OMP 路径不存在或不可执行：${configuredPath}。请修正路径或留空以自动检测`,
   wrongEntry: '该入口的 --version 不是 omp/<版本>，不能确认是 Oh My Pi。请填写 omp 可执行文件的绝对路径后重新检测',
   piEntryIsOmp: '当前路径是 Oh My Pi，请切换至 Oh My Pi (ACP)，或选择官方 Pi 路径',
   startupFailed: '已找到 omp，但无法启动，请检查安装是否完整',
@@ -108,9 +110,10 @@ export function ompVersionOlderThan(version: string, floor = ompValidatedAcpVers
   return false;
 }
 
-/** 低版本握手失败时的升级提示：带实测版本与验收基线，明说不会去掉受限参数。 */
-export function ompUpgradeMessage(version: string) {
-  return `已找到 omp/${version}，但受限 ACP 握手失败。受限参数在 omp/${ompValidatedAcpVersion} 验收，更低版本未验收；` +
+/** 低版本握手失败时的升级提示：带实测版本、验收基线与脱敏失败详情，明说不会去掉受限参数。 */
+export function ompUpgradeMessage(version: string, detail?: string) {
+  const suffix = detail ? `（握手详情：${detail}）` : '';
+  return `已找到 omp/${version}，但受限 ACP 握手失败${suffix}。受限参数在 omp/${ompValidatedAcpVersion} 验收，更低版本未验收；` +
     '请升级 OMP 后重新检测，不会去掉受限参数换取握手成功';
 }
 
