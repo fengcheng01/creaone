@@ -6,6 +6,8 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createKeychain } from '../electron/keychain.ts';
 import { matchesSkillIntent, resolveSkillPrompt, UI_DESIGN_PLUGIN_ID } from '../src/runtime/skill-prompt.ts';
+import { createLoadSkillToolSpec, SkillOutputBudget } from '../src/runtime/skill-tools.ts';
+import { skillHandles } from '../src/runtime/skill-prompt.ts';
 import { turnPrompt } from '../src/runtime/harnesses/types.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { Store } from '../src/storage/db.ts';
@@ -661,4 +663,179 @@ test('通用 Skill 经真实会话默认按需加载，仅明确点名或显式�
   const resident = await api('/sessions/' + session.id + '/messages', 'POST', { content: '常驻后的普通问候' });
   await waitTurn(session.id, resident.turnId);
   assert.match(systemFor('常驻后的普通问候'), new RegExp(bodyMarker, 'u'));
+});
+
+test('短标识稳定可逆，预算外目录可按名称或简介翻页，禁用、异场景和越界技能不进入检索结果', async () => {
+  const skills = Array.from({ length: 12 }, (_, index) => skill({
+    id: 'plugin-' + 'x'.repeat(130) + index, name: '技能' + index, description: '目录关键词', contentMd: '正文' + index,
+  }));
+  const original = skillHandles(skills);
+  assert.deepEqual(original, skillHandles([...skills].reverse()));
+  const collision = original.get(skills[0].id);
+  skills.push(skill({ id: collision, enabled: false, name: '目录关键词' }),
+    skill({ id: 'other', scene: 'office', name: '目录关键词' }),
+    skill({ id: 'project', source: 'project', name: '目录关键词', installPath: '/outside/SKILL.md' }));
+  const handles = skillHandles(skills);
+  assert.notEqual(handles.get(skills[0].id), collision);
+  const input = { skills, projectRoot: null, scene: 'coding', enabledPluginIds: new Set(), userText: '', catalogBudgetChars: 55 };
+  const prompt = resolveSkillPrompt(input);
+  assert.ok(prompt.catalogIds.length > 0 && prompt.catalogIds.length < 12);
+  assert.ok(prompt.catalogPrompt.includes(handles.get(prompt.catalogIds[0])));
+  assert.doesNotMatch(prompt.catalogPrompt, /plugin-xxx/u);
+  assert.match(prompt.catalogPrompt, /query/u);
+  const loaded = [];
+  const spec = createLoadSkillToolSpec({ store: { extensions: () => ({ plugins: [], skills }) },
+    scene: input.scene, projectRoot: null, loadedFingerprints: new Map(), loadedSkills: [], onSkillLoaded: n => loaded.push(n) });
+  const first = await spec.run({ query: '目录关键词' });
+  const last = await spec.run({ query: '目录关键词', offset: first.nextOffset });
+  assert.equal(first.nextOffset, 8);
+  assert.equal(last.nextOffset, undefined);
+  assert.equal(new Set([...first.candidates, ...last.candidates].map(item => item.id)).size, 12);
+  assert.equal(loaded.length, 0);
+  const target = skills.find(s => handles.get(s.id) === last.candidates[0].id);
+  assert.ok(!prompt.catalogIds.includes(target.id));
+  const body = await spec.run({ skill: last.candidates[0].id });
+  assert.equal(body.content, target.contentMd);
+  assert.equal(loaded[0].id, target.id);
+  assert.equal((await spec.run({ skill: target.id })).alreadyLoaded, true);
+});
+
+test('大技能按当前上下文分段，共享并发预算，读完才发布一次事件；参考文件续读不破坏 UTF-8', async t => {
+  const dir = tempDir(t, 'creaone-skill-pages-');
+  const text = '中'.repeat(31999) + '🦊' + '长文'.repeat(34000);
+  const example = skill({ id: 'big', contentMd: text, installPath: join(dir, 'SKILL.md') });
+  const reference = 'abc' + '中文内容🦊'.repeat(5000);
+  writeFileSync(join(dir, 'ref.md'), reference);
+  const budget = new SkillOutputBudget();
+  const notices = [];
+  const spec = createLoadSkillToolSpec({ store: { extensions: () => ({ plugins: [], skills: [example] }) },
+    projectRoot: null, loadedFingerprints: new Map(), loadedSkills: [], budget, onSkillLoaded: n => notices.push(n) });
+  budget.reset(400);
+  assert.equal((await spec.run({ skill: 'big' })).reason, 'budget');
+  budget.reset(1500);
+  const [small, blocked] = await Promise.all([spec.run({ skill: 'big' }), spec.run({ skill: 'big' })]);
+  assert.ok(small.truncated && small.content.length < 1500);
+  assert.equal(blocked.ok, false);
+  assert.equal(notices.length, 0);
+  budget.reset(100000);
+  assert.equal((await spec.run({ skill: 'big', offset: small.nextOffset + 1 })).reason, 'invalid');
+  example.contentMd += '新版';
+  assert.equal((await spec.run({ skill: 'big', offset: small.nextOffset })).reason, 'invalid');
+  assert.equal(notices.length, 0);
+  example.contentMd = text;
+  let body = '';
+  for (let count = 0; count < 6; count++) {
+    budget.reset(100000);
+    const page = await spec.run({ skill: 'big', offset: body.length });
+    assert.ok(page.content.length <= 32000);
+    assert.doesNotMatch(page.content, /[\uD800-\uDFFF]/u);
+    body += page.content;
+    if (!page.truncated) break;
+    assert.equal(page.nextOffset, body.length);
+    assert.equal(notices.length, 0);
+  }
+  assert.equal(body, text);
+  assert.equal(notices.length, 1);
+  let ref = '';
+  for (let count = 0; count < 5; count++) {
+    budget.reset(100000);
+    const page = await spec.run({ skill: 'big', referencePath: 'ref.md', offset: Buffer.byteLength(ref) });
+    assert.ok(Buffer.byteLength(page.content) <= 32768);
+    ref += page.content;
+    if (!page.truncated) break;
+    assert.equal(page.nextOffset, Buffer.byteLength(ref));
+  }
+  assert.equal(ref, reference);
+  assert.equal(notices.length, 1);
+});
+
+test('手动与原生技能模式保留显式正文和参考目录，不指引调用未挂载工具', () => {
+  const item = skill({ pluginId: 'sample', installPath: '/demo/SKILL.md' });
+  for (const loadingMode of ['native_only', 'manual_only', 'deferred']) {
+    const prompt = resolveSkillPrompt({
+      skills: [item, skill({ id: 'other' })], scene: 'coding', userText: '', projectRoot: null,
+      enabledPluginIds: new Set(['sample']), explicitSkillIds: [item.id], loadingMode,
+    });
+    assert.match(prompt.prompt, /只读参考目录/u);
+    assert.match(prompt.prompt, /技能正文/u);
+    assert.doesNotMatch(prompt.prompt, /load_skill|referencePath/u);
+  }
+});
+
+test('内置模型通过目录短标识按需加载，重复调用复用正文，读取参考文件不再发事件', { timeout: 30000 }, async t => {
+  const results = [];
+  let handle;
+  const fake = await startFakeModel({ respond({ write, body, task, toolCount }) {
+    if (task !== '重构网页按钮的外观') return false;
+    const system = body.messages.find(msg => msg.role === 'system').content;
+    handle ??= /- \[([^\]]+)\] UI 设计与精修/u.exec(system)?.[1];
+    results.push(body.messages.filter(m => m.role === 'tool').at(-1)?.content);
+    if (toolCount < 3) {
+      write({ tool_calls: [{ index: 0, id: 'load-' + toolCount, type: 'function', function: {
+        name: 'load_skill', arguments: JSON.stringify({ skill: handle,
+          ...(toolCount === 2 ? { referencePath: 'references/visual-verification.md' } : {}) }),
+      } }] });
+      write({}, 'tool_calls');
+    } else write({ content: '完成' }, 'stop');
+    return true;
+  } });
+  after(t, () => fake.close());
+  const { api, waitTurn } = await startApi(t);
+  await api('/models', 'POST', { name: '模拟', apiType: 'openai-compatible', baseUrl: fake.baseUrl,
+    apiKey: 'magpie', models: ['group/test'], isDefault: true });
+  const session = await api('/sessions', 'POST', { workspaceId: 'personal', scene: 'coding' });
+  const base = '/sessions/' + session.id;
+  const turn = await api(base + '/messages', 'POST', { content: '重构网页按钮的外观' });
+  await waitTurn(session.id, turn.turnId);
+  assert.match(handle, /^s-[a-f0-9]{12}$/u);
+  assert.match(JSON.parse(results[1]).content, /不得改变业务逻辑/u);
+  assert.equal(JSON.parse(results[2]).alreadyLoaded, true);
+  assert.equal(JSON.parse(results[3]).referencePath, 'references/visual-verification.md');
+  const notices = (await api(base + '/events')).filter(e => e.type === 'skills_loaded');
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].payload.skills[0].status, 'invoked');
+});
+
+test('外部会话仅在 MCP 真正挂载后引导加载，显式重选送达，常驻复用如实记录', { timeout: 40000 }, async t => {
+  const seen = [];
+  const fake = (id, kind) => ({
+    id, kind, name: id, capabilities: { canBeMaster: true, canInjectMcp: false, supportsResume: true, supportsApprovals: true },
+    async probe() {
+      return { id, name: id, defaultModel: 'fake', capabilities: this.capabilities,
+        models: [{ id: 'fake', label: 'Fake', contextWindow: 128000 }] };
+    },
+    async run(request, callbacks) {
+      if (request.input.content === '握手确认可用') request.enableMcp?.();
+      seen.push(turnPrompt(request));
+      callbacks.bind(id + '-resume');
+      callbacks.delivered();
+      callbacks.emit('text_delta', { delta: '完成' });
+    },
+  });
+  const adapters = [fake('opencode', 'acp'), fake('pi', 'cli')];
+  const { api, waitTurn } = await startApi(t, { externalHarnesses: adapters });
+  const ui = (await api('/extensions')).skills.find(item => item.pluginId === UI_DESIGN_PLUGIN_ID);
+  for (const adapter of adapters) {
+    await api('/harnesses/' + adapter.id + '/config', 'PATCH', { executablePath: process.execPath, defaultModel: 'fake' });
+    const session = await api('/sessions', 'POST', { workspaceId: 'personal', scene: 'coding' });
+    const base = '/sessions/' + session.id;
+    const run = async (content, skillIds = []) => {
+      const turn = await api(base + '/messages', 'POST', { harnessId: adapter.id, content, skillIds });
+      await waitTurn(session.id, turn.turnId);
+      const event = (await api(base + '/events')).find(e => e.type === 'skills_loaded' && e.payload.turnId === turn.turnId);
+      return event?.payload.skills.find(s => s.id === ui.id)?.status;
+    };
+    assert.equal(await run('无 MCP', [ui.id]), 'delivered');
+    assert.doesNotMatch(seen.at(-1), /load_skill/u);
+    if (adapter.id !== 'opencode') continue;
+    await run('握手确认可用');
+    assert.match(seen.at(-1), /load_skill/u);
+    assert.equal(await run('重新选择', [ui.id]), 'delivered');
+    assert.match(seen.at(-1), /不得改变业务逻辑/u);
+    assert.doesNotMatch(seen.at(-1), /load_skill/u);
+    await api('/extensions/skills/' + ui.id, 'PATCH', { always: true });
+    assert.equal(await run('继续使用常驻技能'), 'reused');
+    assert.doesNotMatch(seen.at(-1), /不得改变业务逻辑/u);
+    await api('/extensions/skills/' + ui.id, 'PATCH', { always: false });
+  }
 });

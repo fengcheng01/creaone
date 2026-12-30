@@ -12,7 +12,7 @@ import type { ToolMcpMeta } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import { dispatchTaskSchema, taskIdSchema, waitTasksSchema } from './orchestrator.ts';
 import type { OrchestratorContext, OrchestratorEngine } from './orchestrator.ts';
-import type { SessionHostTools } from './session-host-tools.ts';
+import type { HostSkillContext, SessionHostTools } from './session-host-tools.ts';
 import { sessionHistoryDescription, sessionHistorySchema } from './session-history.ts';
 
 export const ORCHESTRATOR_MCP_NAME = 'creaone-orchestrator';
@@ -70,7 +70,7 @@ export function sessionOrchestrationTools(engine: Services, context: Orchestrato
 }
 
 type Ticket = {
-  context: Readonly<OrchestratorContext>;
+  context: Readonly<OrchestratorContext & HostSkillContext>;
   controller: AbortController;
   timer: NodeJS.Timeout;
   expiresAt: number;
@@ -108,7 +108,9 @@ export class OrchestratorMcpServer {
     return 'http://127.0.0.1:' + address.port + '/mcp';
   }
 
-  issueSessionToken(context: OrchestratorContext) {
+  get hasHostTools() { return Boolean(this.hostTools); }
+
+  issueSessionToken(context: OrchestratorContext & HostSkillContext) {
     if (context.depth !== 0 || this.lifetime.signal.aborted || context.signal?.aborted || !this.isActive(context)) {
       throw new ApiError(40301, '仅当前活跃的 Master 轮次可申请编排 MCP 令牌');
     }

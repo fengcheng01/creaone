@@ -85,8 +85,9 @@ const ORCHESTRATOR_INTERNAL_TOOLS = new Set([
 ]);
 const STATUS_RANK: Record<LoadedSkillStatus, number> = {
   prepared: 1,
-  delivered: 2,
-  invoked: 3
+  reused: 2,
+  delivered: 3,
+  invoked: 4
 };
 
 function nonEmptyString(value: unknown): string | undefined {
@@ -616,6 +617,7 @@ export function describeSkillCapabilityOrigin(skill: SkillCapabilitySummary): st
   if (skill.trigger === "on_demand") {
     return "CreaOne 模型按需加载 · 已调用";
   }
+  if (skill.status === "reused") return "CreaOne · 复用当前会话已加载的技能正文";
   const statusText = skill.status === "invoked"
     ? "已调用"
     : skill.status === "prepared" ? "已准备正文，待送达" : "已送达本轮请求";

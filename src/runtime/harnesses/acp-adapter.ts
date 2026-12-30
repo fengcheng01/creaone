@@ -1464,7 +1464,7 @@ export class AcpAdapter implements HarnessAdapter {
       try {
         const handoffPrefix = !resumed && externalSessionId ? request.resumeFallbackPrefix ?? request.handoffPrefix : request.handoffPrefix;
         const sendPrompt = () => connection.request('session/prompt',
-          { sessionId, prompt: [{ type: 'text', text: turnPrompt({ ...request, handoffPrefix }) }] },
+          { sessionId, prompt: [{ type: 'text', text: turnPrompt({ ...request, hostSkillGuidance: localMcp ? request.hostSkillGuidance : undefined, handoffPrefix }) }] },
           promptSignal.signal, 0, true);
         let accepted: unknown;
         try {

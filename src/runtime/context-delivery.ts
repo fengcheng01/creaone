@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 
 /** 单个可按指纹做增量去重投递的上下文块（绝不持久化原文正文，仅存 SHA-256 短哈希）。 */
 export interface ContextBlock {
+  /** 本轮用户明确指定的指令，即使内容未变也要送达。 */
+  alwaysDeliver?: boolean;
   key: string;
   content: string;
 }
@@ -124,7 +126,7 @@ export class ContextDeliveryTracker {
     for (const block of blocks) {
       const digest = contextBlockDigest(block.content);
       pendingHashes[block.key] = digest;
-      if (!rebuilt && prevHashes[block.key] === digest) {
+      if (!block.alwaysDeliver && !rebuilt && prevHashes[block.key] === digest) {
         skippedKeys.push(block.key);
         savedBytes += Buffer.byteLength(block.content, 'utf8');
       } else {

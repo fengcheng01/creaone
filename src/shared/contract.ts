@@ -4377,13 +4377,13 @@ export interface SkillUnavailableNotice {
 }
 
 export type LoadedSkillTrigger = 'explicit' | 'always' | 'matched' | 'on_demand';
-export type LoadedSkillStatus = 'prepared' | 'delivered' | 'invoked';
+export type LoadedSkillStatus = 'prepared' | 'reused' | 'delivered' | 'invoked';
 
 export interface LoadedSkillNotice {
   id: string;
   name: string;
   trigger: LoadedSkillTrigger;
-  /** 技能在本轮中的真实状态：prepared=已准备正文，delivered=已随请求送达引擎/模型，invoked=被工具显式调用。 */
+  /** 技能在本轮中的真实状态：prepared=已准备正文，reused=复用同线程已送达正文，delivered=已随请求送达引擎/模型，invoked=被工具显式调用。 */
   status?: LoadedSkillStatus;
   /** 技能按需加载时的模型说明原因。 */
   reason?: string;

@@ -63,7 +63,7 @@ import type { HarnessTurnCallbacks, HarnessTurnRequest, HarnessUsage } from './h
 import { buildAssistantIdentityContext, buildAssistantMemoryContext, buildMemoryContext } from './memory-context.ts';
 import { reasoningProviderOptions, resolveDefaultMaxOutputTokens } from './models.ts';
 import { resolveSkillPrompt } from './skill-prompt.ts';
-import { createLoadSkillToolSpec, LOAD_SKILL_TOOL_NAME } from './skill-tools.ts';
+import { createLoadSkillToolSpec, LOAD_SKILL_TOOL_NAME, SkillOutputBudget } from './skill-tools.ts';
 import type { LoadedSkillNotice, Skill } from '../shared/contract.ts';
 import { resolveToolGroups } from './tool-groups.ts';
 import type { Models, ModelRequestSlotKind } from './models.ts';
@@ -188,6 +188,7 @@ interface Turn {
   /** 本轮/会话上下文已加载技能指纹映射与对象（用于去重与多技能协同）。 */
   loadedSkillFingerprints?: Map<string, string>;
   loadedSkills?: Skill[];
+  skillBudget?: SkillOutputBudget;
   extraEnabledPluginIds?: Set<string>;
   onSkillLoaded?: (notice: LoadedSkillNotice) => void;
   /** 本轮无进展循环/失败收敛守卫与只读缓存。 */
@@ -662,6 +663,7 @@ export class AgentLoop {
       botId: request.botId,
       loadedSkillFingerprints: new Map<string, string>(),
       loadedSkills: [],
+      skillBudget: new SkillOutputBudget(),
       extraEnabledPluginIds: new Set<string>(),
     };
     executionSignal.throwIfAborted();
@@ -713,10 +715,20 @@ export class AgentLoop {
             controlMode: 'enforced_pre_request',
           };
       turn.budgetContext = workerBudgetContext;
+      const workerSkills = resolveSkillPrompt({
+        skills, enabledPluginIds: enabled, scene: session.scene, projectRoot: root, userText: request.input.content,
+      });
+      for (const item of workerSkills.included) {
+        if (item.fingerprint) turn.loadedSkillFingerprints!.set(item.id, item.fingerprint);
+        const skill = skills.find(s => s.id === item.id);
+        if (skill) turn.loadedSkills!.push(skill);
+      }
       const workerSystem = [this.systemPrompt(session, root, skills, enabled, [], request.depth,
-        worker.mode !== 'workspace_write', request.input.content, undefined, undefined,
+        worker.mode !== 'workspace_write', request.input.content, workerSkills.prompt, undefined,
         request.permissionCap, request.botId, undefined, undefined, undefined, 'tool'), request.systemAppend]
         .filter(Boolean).join('\n\n');
+      const workerWindow = this.models.contextWindow?.(selection) ?? session.stats.contextWindow;
+      const workerFixedTokens = estimateTokens(workerSystem) + toolDefinitionCost(tools);
       let workerStepSeq = 0;
       let activeWorkerReservation: TaskBudgetReservation | undefined;
       try {
@@ -727,6 +739,7 @@ export class AgentLoop {
         }
         const result = streamText({
           prepareStep: async ({ messages: stepMessages }) => {
+            if (workerWindow > 0) turn.skillBudget?.reset(workerWindow * 0.8 - workerFixedTokens - estimateTokens(JSON.stringify(stepMessages)));
             // 每个模型步骤单独排队；工具执行、审批等待和下一步之间不占用供应商并发名额。
             if (activeWorkerReservation) {
               activeWorkerReservation.settle({
@@ -1193,6 +1206,7 @@ export class AgentLoop {
       }
       turn.loadedSkillFingerprints = loadedSkillFingerprints;
       turn.loadedSkills = loadedSkills;
+      turn.skillBudget = new SkillOutputBudget();
       turn.extraEnabledPluginIds = extraToolGroupPluginIds;
       turn.onSkillLoaded = notice => {
         const loaded = { ...scope, skills: [notice] };
@@ -1264,6 +1278,7 @@ export class AgentLoop {
       const promptText = buildPromptText(modelContent, textBlocks, imageAttachments);
       let history: ReturnType<typeof uncompressedMessages> = fullHistory;
       const contextWindow = stats.contextWindow;
+      let skillInputCapacity = contextWindow;
       if (contextWindow > 0) {
         const budgetMode = windowResolution?.budgetMode ?? 'total';
         const maxInputTokens = windowResolution?.maxInputTokens
@@ -1282,6 +1297,7 @@ export class AgentLoop {
         const toolBudget = inputCapacity - systemCost - currentCost - handoffCost - summaryCost;
         tools = fitToolsToBudget(tools, toolBudget);
         const toolCost = toolDefinitionCost(tools);
+        skillInputCapacity = inputCapacity - toolCost;
         const mandatoryCost = systemCost + currentCost + handoffCost + toolCost + summaryCost;
         if (mandatoryCost > inputCapacity) {
           throw new ApiError(40901, `目标模型输入预算不足：系统提示、核心工具定义、摘要与本轮输入预计占用 ${mandatoryCost} tokens，输入上限为 ${inputCapacity}。请缩短本轮消息、附件、减少同时启用的插件或切换更大窗口模型`);
@@ -1364,7 +1380,7 @@ export class AgentLoop {
             collapseStaleDesktopObservations(messages);
           }
           // 多步工具循环中动态监控上下文占用，接近窗口上限时裁剪较早的大工具输出，避免中途 context_overflow。
-          if (step > 0 && contextWindow > 0) {
+          if (contextWindow > 0) {
             const estimateMessageTokens = () => messages.reduce((sum, msg) => {
               const raw = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content);
               return sum + estimateTokens(raw ?? '');
@@ -1374,7 +1390,8 @@ export class AgentLoop {
                 ? contextWindow
                 : Math.min(contextWindow, windowResolution?.maxInputTokens ?? contextWindow)
             ) * 0.92);
-            if (estimateMessageTokens() > threshold) {
+            let usedTokens = estimateMessageTokens();
+            if (step > 0 && usedTokens > threshold) {
               for (let i = 1; i < messages.length - 4; i++) {
                 const msg = messages[i];
                 if (msg.role !== 'tool' || !Array.isArray(msg.content)) continue;
@@ -1386,9 +1403,16 @@ export class AgentLoop {
                       shrunk = true;
                       // 若裁剪了按需加载的 load_skill 正文，同时清除对应指纹以便模型后续按需重新拉取。
                       if (part.toolName === LOAD_SKILL_TOOL_NAME) {
-                        const out = part.output as { value?: { id?: string }; id?: string };
-                        const skillId = out.value?.id ?? out.id;
-                        if (skillId) turn.loadedSkillFingerprints?.delete(skillId);
+                        const out = part.output as { value?: { id?: string; fingerprint?: string; referencePath?: string } };
+                        const skillId = out.value?.id;
+                        if (skillId && out.value?.fingerprint && !out.value.referencePath) {
+                          turn.skillBudget?.forget(skillId);
+                          if (turn.loadedSkillFingerprints?.get(skillId) === out.value.fingerprint) {
+                            turn.loadedSkillFingerprints.delete(skillId);
+                            const index = turn.loadedSkills?.findIndex(skill => skill.id === skillId) ?? -1;
+                            if (index >= 0) turn.loadedSkills?.splice(index, 1);
+                          }
+                        }
                         return { ...part, output: { type: 'text' as const, value: `[较早通过 load_skill 加载的技能 ${skillId ?? ''} 正文已按上下文预算裁剪；如需继续遵循其规范请重新调用 load_skill]` } };
                       }
                       return { ...part, output: { type: 'text' as const, value: '[较早的工具输出已按上下文预算裁剪；如需完整结果可重新读取]' } };
@@ -1398,10 +1422,12 @@ export class AgentLoop {
                 });
                 if (shrunk) {
                   messages[i] = { ...msg, content: nextContent };
-                  if (estimateMessageTokens() <= threshold) break;
+                  usedTokens = estimateMessageTokens();
+                  if (usedTokens <= threshold) break;
                 }
               }
             }
+            turn.skillBudget?.reset(Math.min(threshold, skillInputCapacity) - usedTokens);
           }
           executedCallIds.clear();
           const stepStartMs = performance.now();
@@ -2660,6 +2686,8 @@ export class AgentLoop {
       const loadSkillSpec = createLoadSkillToolSpec({
         store: this.store,
         projectRoot: root,
+        scene: session.scene,
+        budget: turn.skillBudget,
         extraEnabledPluginIds: turn.extraEnabledPluginIds,
         loadedFingerprints: turn.loadedSkillFingerprints ?? new Map<string, string>(),
         loadedSkills: turn.loadedSkills ?? [],

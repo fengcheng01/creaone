@@ -58,7 +58,7 @@ function toolExecution(value: unknown): ToolExecutionTrace | undefined {
 }
 
 const loadedSkillTriggers = new Set(["explicit", "always", "matched", "on_demand"]);
-const loadedSkillStatuses = new Set(["prepared", "delivered", "invoked"]);
+const loadedSkillStatuses = new Set(["prepared", "reused", "delivered", "invoked"]);
 const validMcpSources = new Set(["native", "bridge", "external", "computer_use", "work_browser"]);
 
 type LoadedSkillNotice = StreamEvents["skills_loaded"]["skills"][number];

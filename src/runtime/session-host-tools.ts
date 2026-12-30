@@ -14,7 +14,7 @@ import type { Snapshots } from '../storage/snapshots.ts';
 import { browserToolSpecs } from '../tools/browser-tools.ts';
 import { operationFingerprint } from './autonomous-collaboration.ts';
 import { resolveToolGroups } from './tool-groups.ts';
-import { createLoadSkillToolSpec, LOAD_SKILL_TOOL_NAME } from './skill-tools.ts';
+import { createLoadSkillToolSpec, LOAD_SKILL_TOOL_NAME, type SkillOutputBudget } from './skill-tools.ts';
 import type { LoadedSkillNotice, Skill } from '../shared/contract.ts';
 import type { BrowserToolSpec } from '../tools/browser-tools.ts';
 import {
@@ -37,7 +37,13 @@ import {
 
 import type { OperationDenials } from './worker-approval.ts';
 import type { PermissionGate } from './permission-gate.ts';
-type HostToolContext = Pick<OrchestratorContext, 'sessionId' | 'turnId' | 'masterHarness' | 'depth' | 'toolGroups' | 'permissionCap' | 'botId' | 'browserRoute'> & {
+export interface HostSkillContext {
+  skillBudget?: SkillOutputBudget;
+  preparedSkills?: readonly LoadedSkillNotice[];
+  skillScene?: string;
+}
+
+type HostToolContext = HostSkillContext & Pick<OrchestratorContext, 'sessionId' | 'turnId' | 'masterHarness' | 'depth' | 'toolGroups' | 'permissionCap' | 'botId' | 'browserRoute'> & {
   signal: AbortSignal;
 };
 
@@ -630,17 +636,25 @@ export class SessionHostTools {
         tools.push(this.desktopTool(name, specs[name], context));
       }
     }
-    if (context.depth === 0) {
+    if (context.depth === 0 && !readOnly) {
       const skillCtxKey = `${context.sessionId}:${context.turnId}`;
       let skillCtx = this.loadedSkillContext.get(skillCtxKey);
       if (!skillCtx) {
         skillCtx = { fingerprints: new Map(), skills: [] };
+        const skills = this.store.extensions().skills;
+        for (const item of context.preparedSkills ?? []) {
+          if (item.fingerprint) skillCtx.fingerprints.set(item.id, item.fingerprint);
+          const active = skills.find(skill => skill.id === item.id);
+          if (active) skillCtx.skills.push(active);
+        }
         this.loadedSkillContext.set(skillCtxKey, skillCtx);
       }
       const loadSkillSpec = createLoadSkillToolSpec({
         store: this.store,
         projectRoot: root,
-        extraEnabledPluginIds: plugins,
+        extraEnabledPluginIds: new Set(context.toolGroups),
+        scene: context.skillScene ?? session.scene,
+        budget: context.skillBudget,
         loadedFingerprints: skillCtx.fingerprints,
         loadedSkills: skillCtx.skills,
         onSkillLoaded: notice => this.onSkillLoaded?.(context.sessionId, context.turnId, notice),

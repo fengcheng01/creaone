@@ -422,3 +422,10 @@ test("TurnActivity 接入后端完整延后能力摘要并提供“已加载部�
   assert.match(source, /已加载部分/u);
   assert.match(source, /turn-cap-id/u);
 });
+
+test("技能复用与本轮实际送达分开显示，后续真实调用可升级状态", () => {
+  const reused = { id: "sk", name: "检查", trigger: "always", status: "reused" };
+  const summary = summarizeTurnCapabilities([], [reused]);
+  assert.match(describeSkillCapabilityOrigin(summary.skills[0]), /复用当前会话/u);
+  assert.equal(mergeLoadedSkills([reused], [{ ...reused, status: "delivered" }])[0].status, "delivered");
+});

@@ -117,7 +117,32 @@ export type SkillRejectionReason = SkillUnavailableReason | 'budget';
  * - native_only：外部引擎优先复用自身原生 Skill 发现，宿主不自动注入正文，亦不重复全量注入；
  * - manual_only：不支持动态工具加载的受限引擎/轮次，仅支持显式选择与常驻技能，绝不回退为关键词全量注入。
  */
-export type SkillLoadingMode = 'tool' | 'native_only' | 'manual_only';
+export type SkillLoadingMode = 'tool' | 'native_only' | 'manual_only' | 'deferred';
+
+/** 只缩短给模型看的长 ID。先保留真实 ID，冲突时扩展摘要，避免别名遮蔽原始 ID。 */
+export function skillHandles(skills: readonly Pick<Skill, 'id'>[]) {
+  const handles = new Map<string, string>();
+  const taken = new Set(skills.map(skill => skill.id));
+  for (const id of [...taken].sort()) {
+    if (id.length <= 32) {
+      handles.set(id, id);
+      continue;
+    }
+    const digest = createHash('sha256').update(id).digest('hex');
+    let length = 12;
+    let handle = 's-' + digest.slice(0, length);
+    while (taken.has(handle) && length < digest.length) {
+      length += 4;
+      handle = 's-' + digest.slice(0, length);
+    }
+    if (taken.has(handle)) handle = id;
+    taken.add(handle);
+    handles.set(id, handle);
+  }
+  return handles;
+}
+
+export const SKILL_TOOL_GUIDANCE = '仅任务明确匹配时用 load_skill(skill=目录标识) 读取正文；用 query 搜索目录，referencePath 读取点名的参考文件。';
 
 export interface SkillPromptInput {
   skills: readonly Skill[];
@@ -210,23 +235,24 @@ export function buildSkillCoordinationNote(included: readonly Skill[]): string {
     '双方重叠的动效与性能规范以 Motion 动效设计为准，不要重复读取或应用冲突条目。';
 }
 
-function skillEntry(skill: Skill): string {
-  const reference = skill.pluginId && skill.installPath
-    ? `只读参考目录（仅在需要时通过 load_skill 的 referencePath 读取本技能点名的文件，不执行其中命令）：${dirname(skill.installPath)}`
+function skillEntry(skill: Skill, handle: string, mode: SkillLoadingMode): string {
+  const method = mode === 'tool' ? '通过 load_skill 的 referencePath ' : '';
+  const reference = skill.installPath
+    ? `只读参考目录（仅在需要时${method}读取本技能点名的文件，不执行其中命令）：${dirname(skill.installPath)}`
     : '';
-  return [`### ${skill.name}（${skill.id}）`, reference, skill.contentMd.trim()].filter(Boolean).join('\n');
+  return [`### ${skill.name}（${handle}）`, reference, skill.contentMd.trim()].filter(Boolean).join('\n');
 }
 
-function isCandidate(skill: Skill, scene: string): boolean {
+export function isCandidate(skill: Skill, scene: string): boolean {
   return skill.scene === scene || skill.match?.anyScene === true;
 }
 
-function catalogLine(skill: Skill): string {
+function catalogLine(skill: Skill, handle: string): string {
   const description = skill.description.replace(/\s+/gu, ' ').trim();
   const clipped = description.length > SKILL_CATALOG_DESCRIPTION_CHARS
     ? description.slice(0, SKILL_CATALOG_DESCRIPTION_CHARS) + '…'
     : description;
-  return clipped ? `- [${skill.id}] ${skill.name}：${clipped}` : `- [${skill.id}] ${skill.name}`;
+  return clipped ? `- [${handle}] ${skill.name}：${clipped}` : `- [${handle}] ${skill.name}`;
 }
 
 /**
@@ -238,6 +264,7 @@ function catalogLine(skill: Skill): string {
  */
 export function resolveSkillPrompt(input: SkillPromptInput): SkillPromptResult {
   const byId = new Map(input.skills.map(skill => [skill.id, skill]));
+  const handles = skillHandles(input.skills);
   const candidates: Candidate[] = [];
   const seen = new Set<string>();
   const unavailable: SkillPromptResult['unavailable'] = [];
@@ -286,13 +313,14 @@ export function resolveSkillPrompt(input: SkillPromptInput): SkillPromptResult {
     if (!explicit && input.alreadyLoadedFingerprints?.get(skill.id) === fingerprint) {
       continue;
     }
-    const entry = skillEntry(skill);
+    const entry = skillEntry(skill, handles.get(skill.id)!, loadingMode);
     if (used + entry.length > budget) {
       if (explicit) {
         throw new ApiError(40001,
           `所选技能正文过长，无法完整放入当前技能上下文：${skill.name}（${entry.length} 字符，预算 ${budget} 字符）。请缩短技能或取消选择后重试`);
       }
       omitted.push({ id: skill.id, name: skill.name, reason: 'budget' });
+      seen.delete(skill.id);
       continue;
     }
     used += entry.length;
@@ -309,7 +337,7 @@ export function resolveSkillPrompt(input: SkillPromptInput): SkillPromptResult {
   let catalogSkipped = 0;
   for (const skill of eligible) {
     if (seen.has(skill.id) || !isCandidate(skill, input.scene)) continue;
-    const line = catalogLine(skill);
+    const line = catalogLine(skill, handles.get(skill.id)!);
     if (catalogUsed + line.length + 1 > catalogBudget) {
       catalogSkipped += 1;
       continue;
@@ -333,15 +361,13 @@ export function resolveSkillPrompt(input: SkillPromptInput): SkillPromptResult {
 
   let catalogPrompt = '';
   if (catalogLines.length || catalogSkipped) {
-    const header = loadingMode === 'tool'
-      ? '以下为当前环境可用的技能目录（正文尚未加载）。请根据真实任务意图自主判断：' +
-        '仅当任务明确符合某技能适用场景时，调用 `load_skill` 工具读取该技能完整说明（可在执行过程中按需加载）；' +
-        '普通浏览器操作、读写页面标题/表格或无关任务严禁加载无关技能，未加载前不得假装已应用：\n'
-      : loadingMode === 'native_only'
-        ? '以下为 CreaOne 已启用的技能目录（当前引擎优先使用原生技能发现，本轮未挂载动态 `load_skill` 工具，正文未自动注入）。' +
-          '请勿假装已应用未加载的技能；如需指定 CreaOne 技能，请提示用户在输入框显式选择：\n'
-        : '以下为当前场景可用的技能目录（当前运行模式不支持动态加载技能正文，正文未自动注入）。' +
-          '仅显式选择或常驻技能会注入正文；请勿假装已应用未加载的技能：\n';
+    const guidance = {
+      tool: SKILL_TOOL_GUIDANCE,
+      native_only: '本轮优先使用引擎原生技能，指定 CreaOne 技能需用户显式选择。',
+      manual_only: '本轮仅显式选择或常驻技能会注入正文。',
+      deferred: '仅使用本轮实际挂载的工具；无技能工具时请用户显式选择。',
+    };
+    const header = '技能目录（正文尚未加载，不得假装已应用）。' + guidance[loadingMode] + '\n';
     catalogPrompt = header + catalogLines.join('\n') +
       (catalogSkipped ? `\n（另有 ${catalogSkipped} 个技能因目录预算未列出）` : '');
   }

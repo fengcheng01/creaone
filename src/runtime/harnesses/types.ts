@@ -153,6 +153,8 @@ export interface HarnessTurnRequest {
   /** 原会话续接失败时必须能携带交接上下文；若预算不足则拒绝静默新建空会话。 */
   fallbackRequiresHandoff?: boolean;
   systemAppend?: string;
+  /** 工具实际挂载后才参与本轮提示，不写入可跨轮复用的目录指纹。 */
+  hostSkillGuidance?: string;
   depth?: number;
   mcpServers?: Record<string, { type: 'http'; url: string; headers?: Record<string, string> }>;
   enableMcp?: () => HarnessTurnRequest['mcpServers'];
@@ -245,7 +247,7 @@ export const externalCapabilities: HarnessCapabilities = {
 };
 
 export function turnPrompt(request: HarnessTurnRequest) {
-  return [request.systemAppend, request.handoffPrefix, request.input.content].filter(Boolean).join('\n\n');
+  return [request.systemAppend, request.hostSkillGuidance, request.handoffPrefix, request.input.content].filter(Boolean).join('\n\n');
 }
 
 export function object(value: unknown): Record<string, unknown> {

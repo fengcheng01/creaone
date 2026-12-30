@@ -359,6 +359,7 @@ export class PiAdapter implements HarnessAdapter {
         shared = (await client.listTools(undefined, options)).tools;
       }
       const names = new Set(shared.map(tool => tool.name));
+      if (!names.has('load_skill')) request.hostSkillGuidance = undefined;
       const extension = join(directory, 'approval.mjs');
       writeFileSync(extension, approvalExtension(shared), { mode: 0o600 });
       const allowed = request.worker?.mode === 'read_only' ? reads : [...tools, ...names];

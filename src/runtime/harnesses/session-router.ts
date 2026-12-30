@@ -41,7 +41,9 @@ import type { AttachmentStore } from '../attachments.ts';
 import { defaultAttachmentPrompt, normalizeAttachments, pathAttachment } from '../attachment-prompt.ts';
 import { buildAssistantIdentityContext, buildAssistantMemoryContext, buildMemoryContext } from '../memory-context.ts';
 import { PersonalAssistantRepository } from '../../storage/personal-assistant-repository.ts';
-import { resolveSkillPrompt } from '../skill-prompt.ts';
+import { resolveSkillPrompt, SKILL_TOOL_GUIDANCE, type SkillLoadingMode } from '../skill-prompt.ts';
+import { SkillOutputBudget } from '../skill-tools.ts';
+import { estimateTokens } from '../../../common/token-estimate.ts';
 import { resolveToolGroups } from '../tool-groups.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { operationFingerprint, pathKey, planAutonomousTurn, treePathKey } from '../autonomous-collaboration.ts';
@@ -1079,17 +1081,11 @@ export class SessionRouter {
     const contextWindow = targetModel?.tokens;
     const targetStats = session.activeHarness === target ? session.stats : session.stats.otherContexts?.[target];
     const planningSession: Session = input.scene ? { ...session, scene: input.scene } : session;
-    const canInjectHostSkillTool = Boolean(
-      this.orchestratorMcp &&
-      !execution?.disableOrchestration &&
-      permissionCap !== 'read_only' &&
-      adapter.capabilities?.canBeMaster &&
-      (adapter.capabilities?.canInjectMcp || adapter.kind === 'acp' || adapter.id === 'pi'),
-    );
+    // ACP 握手与 Pi 探测发生在组装目录之后。目录不承诺工具可用，按本轮最终挂载结果追加指引。
     const usesNativeSkills = (target === 'claude-code' && !providerId) || target === 'codex';
-    const skillLoadingMode: 'tool' | 'native_only' | 'manual_only' = canInjectHostSkillTool
-      ? 'tool'
-      : usesNativeSkills ? 'native_only' : 'manual_only';
+    const skillLoadingMode: SkillLoadingMode = this.orchestratorMcp?.hasHostTools &&
+      !execution?.disableOrchestration && permissionCap !== 'read_only' && adapter.capabilities?.canBeMaster
+      ? 'deferred' : usesNativeSkills ? 'native_only' : 'manual_only';
     const externalPrompt = external ? this.externalSystemPrompt(planningSession, rootPath, attachedPaths,
       !execution?.disableOrchestration && adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp), 0, autonomy,
       input.skillIds ?? [], effectiveContent, turnId, effectiveBotId, permissionCap, execution?.systemAppendExtra, skillLoadingMode)
@@ -1379,6 +1375,9 @@ export class SessionRouter {
         startedAt: executionStartedAt, systemTiming: externalPrompt.timing,
         skillUnavailable: externalPrompt.unavailable,
         skillsLoaded: externalPrompt.loaded,
+        skillWindow: contextWindow,
+        skillScene: planningSession.scene,
+        hasSkills: externalPrompt.blocks.some(block => block.key === 'skill_catalog' || block.key === 'skill_active'),
         contextBlocks: externalPrompt.blocks,
         ...(contextFallback ? {
           contextFallback: {
@@ -1794,7 +1793,7 @@ export class SessionRouter {
   private externalSystemPrompt(session: Session, root: string | null, attached: string[], orchestrated: boolean, depth = 0,
     autonomy?: AutonomousTurnPlan, skillIds: string[] = [], userText = '', turnId?: string, _unusedBotId?: string,
     permissionCap?: 'read_only', extraSystemAppend?: string,
-    skillLoadingMode: 'tool' | 'native_only' | 'manual_only' = 'tool'):
+    skillLoadingMode: SkillLoadingMode = 'manual_only'):
     {
       text: string | undefined;
       blocks: ContextBlock[];
@@ -1855,7 +1854,7 @@ export class SessionRouter {
       { key: 'memory', content: memoryContext || '' },
       { key: 'extra_system', content: extraSystemAppend || '' },
       { key: 'skill_catalog', content: skillPrompt.catalogPrompt || '' },
-      { key: 'skill_active', content: skillPrompt.activePrompt || '' },
+      { key: 'skill_active', content: skillPrompt.activePrompt || '', alwaysDeliver: skillIds.length > 0 },
       { key: 'attached_files', content: attachedText },
       { key: 'orchestration_guidance', content: orchText },
       { key: 'fastsh_guidance', content: fastshText },
@@ -1896,6 +1895,9 @@ export class SessionRouter {
       autonomyPrompt: string;
       skillUnavailable: SkillUnavailableNotice[];
       skillsLoaded: LoadedSkillNotice[];
+      skillWindow?: number;
+      skillScene: string;
+      hasSkills: boolean;
       contextBlocks?: ContextBlock[];
     }) {
     const sessionId = session.id;
@@ -1917,6 +1919,11 @@ export class SessionRouter {
     let delivered = false;
     let deliveredExternalId = '';
     let deferredCommitPlan: ContextDeliveryPlan | undefined;
+    const skillBudget = new SkillOutputBudget();
+    let skillWindow = options.skillWindow ?? session.stats.contextWindow;
+    const updateSkillCapacity = (used: number) => {
+      if (skillWindow > 0) skillBudget.reset(Math.floor(skillWindow * 0.8) - used);
+    };
     let sourceEvidence: HarnessTurnSourceEvidence | undefined;
     let fallbackNotice = options.contextFallback;
     let fallbackEmitted = false;
@@ -2092,6 +2099,8 @@ export class SessionRouter {
         if (started.modelId && snapshot.contextWindow !== undefined) {
           this.registry.rememberContextWindow(adapter.id, started.modelId, snapshot.contextWindow);
         }
+        if (snapshot.contextWindow) skillWindow = snapshot.contextWindow;
+        if (snapshot.contextTokens !== undefined) updateSkillCapacity(snapshot.contextTokens);
         meter.report(snapshot);
         publishMetrics(true);
       },
@@ -2132,7 +2141,9 @@ export class SessionRouter {
             metaRequest._deliveryBlocks,
           );
         }
-        meter.begin(turnPrompt({ ...request, handoffPrefix: request.resumeFallbackPrefix ?? request.handoffPrefix }), 0);
+        const fallbackPrompt = turnPrompt({ ...request, handoffPrefix: request.resumeFallbackPrefix ?? request.handoffPrefix });
+        updateSkillCapacity(estimateTokens(fallbackPrompt));
+        meter.begin(fallbackPrompt, 0);
         fallbackNotice ??= {
           reason: 'resume_failed',
           message: '引擎未能续接原线程，已新开线程并发送交接上下文。',
@@ -2176,9 +2187,10 @@ export class SessionRouter {
         }
         // 确认请求真正送达外部引擎后，才把已准备的 Skill 正文标记为已送达并落库发布。
         if (options.skillsLoaded.length) {
+          const status = plan?.skippedKeys.includes('skill_active') ? 'reused' as const : 'delivered' as const;
           const loaded = {
             ...scope,
-            skills: options.skillsLoaded.map(skill => ({ ...skill, status: 'delivered' as const })),
+            skills: options.skillsLoaded.map(skill => ({ ...skill, status })),
           };
           const loadedEventId = this.appendEvent(sessionId, 'system', 'skills_loaded', loaded);
           this.publish('skills_loaded', loaded, undefined, loadedEventId);
@@ -2256,7 +2268,12 @@ export class SessionRouter {
       if (request.depth === 0 && !request.disableOrchestration && adapter.capabilities?.canBeMaster && mcp) {
         const { autonomy, autonomyPrompt: guidance } = options;
         const enableMcp = () => {
+          if (options.hasSkills && mcp.hasHostTools && request.permissionCap !== 'read_only') {
+            request.hostSkillGuidance = SKILL_TOOL_GUIDANCE;
+            updateSkillCapacity(estimateTokens(turnPrompt(request)) + (request.externalSessionId ? session.stats.lastContextTokens ?? 0 : 0));
+          }
           token = mcp.issueSessionToken({
+            skillBudget, preparedSkills: options.skillsLoaded, skillScene: options.skillScene,
             ...scope, masterHarness: adapter.id, depth: 0, signal,
             autonomousSnapshot: autonomy.snapshot, collaborationMode: autonomy.mode,
             browserRoute,
