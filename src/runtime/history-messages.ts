@@ -41,7 +41,7 @@ export function uncompressedMessages(events: HistoryEvent[], compactedBeforeSeq:
         content += '\n\n' + manifest.join('\n');
       }
     }
-    return [{ role, content, ...(type === 'turn_instruction' ? { instruction: true as const } : {}), turnId: typeof payload.turnId === 'string' ? payload.turnId : event.id, seq }];
+    return [{ role, content, ...(role === 'user' ? { instruction: true as const } : {}), turnId: typeof payload.turnId === 'string' ? payload.turnId : event.id, seq }];
   });
 }
 
@@ -84,10 +84,10 @@ export function buildSummarySupplement(
 export function supplementSummaryText(summaryText: string, history: readonly UncompressedMessage[]): string {
   // 最新明确纠正可能位于长指令中间，不能用首尾摘录替代。能否完整容纳由提交前的窗口检查决定。
   const latest = history.findLast(message => message.role === 'user');
-  const instruction = latest?.instruction ? redactSensitiveText(latest.content).trim() : '';
-  if (instruction && !summaryText.includes(instruction)) {
+  const instruction = latest?.instruction
+    ? redactSensitiveText(latest.content).trim().replace(/\s+/gu, ' ') : '';
+  if (instruction.length > 200 && !summaryText.includes(instruction))
     summaryText += '\n\n本轮追加要求（序号 ' + latest?.seq + '）：' + instruction;
-  }
   const supplement = buildSummarySupplement(summaryText, history);
   if (!supplement) return summaryText;
   return `${summaryText}\n\n${supplement}`;

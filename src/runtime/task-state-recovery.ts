@@ -1,5 +1,5 @@
 import { workflowReviewEvidence } from '../../common/workflow-delivery.ts';
-import type { HistoryEvent, WorkflowRun, PendingApprovalRecord } from '../shared/contract.ts';
+import { activeWorkflowStatuses, type HistoryEvent, type WorkflowRun, type PendingApprovalRecord } from '../shared/contract.ts';
 import { redactSensitiveText } from '../shared/redaction.ts';
 import type { ContextBlock } from './context-delivery.ts';
 
@@ -50,6 +50,15 @@ function firstLine(text: unknown): string {
   return typeof text === 'string' ? (text.split(/\r?\n/u).find(item => item.trim()) ?? '') : '';
 }
 
+const failureLine = /(?:^|\b)(?:error|failed|failure|exception|panic|assert(?:ion)?(?:error)?|timeout|timed out|not ok)\b|[✖✗]|错误|失败|异常|超时/iu;
+
+/** 控制日志可能很长；只扫描前后有界片段，优先给出能定位问题的第一行。 */
+function firstProblemLine(text: unknown): string {
+  if (typeof text !== 'string' || !text) return '';
+  const sample = text.length > 65_536 ? `${text.slice(0, 49_152)}\n${text.slice(-16_384)}` : text;
+  return sample.split(/\r?\n/u).find(line => failureLine.test(line))?.trim() ?? '';
+}
+
 /** 从来源白名单提取任务状态条目；返回值为空表示目标端没有需要补的缺项。 */
 export function collectTaskState(input: TaskStateInput): TaskStateItems {
   const cursor = input.compactedBeforeSeq ?? 0;
@@ -89,8 +98,10 @@ export function collectTaskState(input: TaskStateInput): TaskStateItems {
         const code = output?.exitCode ?? output?.exit_code;
         const exit = typeof code === 'number' && Number.isSafeInteger(code) ? code : undefined;
         if (payload.ok === false || output?.timedOut === true || (exit !== undefined && exit !== 0)) {
-          const detail = clip(firstLine(payload.summary) || firstLine(payload.errorMessage) ||
-            firstLine(output?.summary) || firstLine(output?.aggregatedOutput), 160);
+          const detail = clip(firstLine(output?.errorMessage) || firstLine(payload.errorMessage) ||
+            firstProblemLine(output?.stderr) || firstProblemLine(output?.stdout) ||
+            firstProblemLine(output?.aggregatedOutput) || firstLine(output?.stderr) ||
+            firstLine(output?.summary) || firstLine(output?.aggregatedOutput) || firstLine(payload.summary), 160);
           const status = [exit !== undefined ? '退出码 ' + exit : '', output?.timedOut === true ? '超时' : ''].filter(Boolean);
           if (detail && covered(detail) && status.every(covered)) break;
           const item = [clip(payload.toolName, 60), ...status, detail].filter(Boolean).join('：');
@@ -101,28 +112,47 @@ export function collectTaskState(input: TaskStateInput): TaskStateItems {
       case 'checkpoint_created':
       case 'snapshot_created': {
         const snapshot = payload.snapshot as { id?: unknown } | undefined;
+        const checkpoint = payload.checkpoint as { id?: unknown } | undefined;
         // 快照存在不证明验证通过，只带引用。
-        const ref = typeof snapshot?.id === 'string' ? snapshot.id : '事件 #' + event.seq;
+        const sourceId = event.type === 'checkpoint_created' ? checkpoint?.id : snapshot?.id;
+        const ref = typeof sourceId === 'string' ? sourceId : '事件 #' + event.seq;
         snapshotRef = covered(ref) ? '' : (event.type === 'snapshot_created' ? '最近快照 ' : '最近检查点 ') + ref;
         break;
       }
       default:
     }
   }
-  // 只取权限门当前仍在等待的记录。审批 ID 只作定位，历史记录绝不授予新权限。
+  const run = input.workflow;
+  if (run && run.sessionId === input.sessionId && run.turnId === input.startTurnId &&
+      !['cancelled', 'completed'].includes(run.status)) {
+    if (workflowReviewEvidence(run).state === 'failed') {
+      const review = run.reviews.at(-1);
+      for (const issue of review?.issues ?? []) {
+        if (issue.severity !== 'minor' && !covered(issue.summary)) {
+          open.push('审测待核对 ' + clip(issue.id, 50) + ' ' + clip(issue.summary, 160));
+        }
+      }
+    }
+    if (activeWorkflowStatuses.some(status => status === run.status)) {
+      const current = '工作流当前阶段 ' + clip(run.currentPhase, 80) + '（第 ' + run.round + ' 轮）';
+      if (!covered(current)) open.push(current);
+      const activeStages = [
+        ...run.stages.filter(stage => !stage.invalidatedAt && stage.status === 'running').slice(-2),
+        ...run.stages.filter(stage => !stage.invalidatedAt && stage.status === 'queued').slice(-1),
+      ];
+      for (const stage of activeStages) {
+        const state = stage.status === 'running' ? '进行中' : '排队中';
+        const summary = clip(stage.summary, 120) || '状态待核对';
+        const item = '阶段' + state + ' ' + stage.phase + '/' + stage.role + ' 第 ' + stage.round +
+          ' 轮（' + clip(stage.id, 60) + '）：' + summary;
+        if (!covered(item)) open.push(item);
+      }
+    }
+  }
+  // 只取权限门当前仍在等待的记录，并放在最后以保留容量优先。审批 ID 只作定位，历史记录绝不授予新权限。
   for (const pending of input.pending ?? []) {
     if (pending.sessionId === input.sessionId && turns.has(pending.turnId) && !covered(pending.approvalId)) {
       open.push('待审批 ' + pending.approvalId + '（尚未授权）');
-    }
-  }
-  const run = input.workflow;
-  if (run && run.sessionId === input.sessionId && run.turnId === input.startTurnId &&
-      !['cancelled', 'completed'].includes(run.status) && workflowReviewEvidence(run).state === 'failed') {
-    const review = run.reviews.at(-1);
-    for (const issue of review?.issues ?? []) {
-      if (issue.severity !== 'minor' && !covered(issue.summary)) {
-        open.push('审测待核对 ' + clip(issue.id, 50) + ' ' + clip(issue.summary, 160));
-      }
     }
   }
   const evidence = failed.slice(-EVIDENCE_LIMIT).map(item => '失败：' + item);

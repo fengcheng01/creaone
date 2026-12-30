@@ -7,7 +7,7 @@ import test from 'node:test';
 import { MockLanguageModelV3, simulateReadableStream } from 'ai/test';
 import { AgentLoop } from '../src/runtime/agent-loop.ts';
 import { resolveDefaultMaxOutputTokens } from '../src/runtime/models.ts';
-import { COMPACTION_SYSTEM_PROMPT, SUMMARY_SUPPLEMENT_HEADER, buildSummarySupplement, estimateCompactionInputTokens, shouldCompactHistory, summaryInputFits, supplementSummaryText } from '../src/runtime/history-messages.ts';
+import { COMPACTION_SYSTEM_PROMPT, SUMMARY_SUPPLEMENT_HEADER, buildSummarySupplement, estimateCompactionInputTokens, shouldCompactHistory, summaryInputFits, supplementSummaryText, uncompressedMessages } from '../src/runtime/history-messages.ts';
 import { TaskBudgetLedger } from '../src/runtime/task-budget.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { Store } from '../src/storage/db.ts';
@@ -539,6 +539,11 @@ test('摘要逐字核对同前缀纠正，长消息尾部不丢，已覆盖最�
   const merged = supplementSummaryText('概要', [{ ...messages[0], instruction: true, content: instruction }]);
   assert.ok(merged.includes(instruction));
   assert.equal(supplementSummaryText(merged, [{ ...messages[0], instruction: true, content: instruction }]), merged);
+  const longMessage = uncompressedMessages([{
+    sessionId: 's', seq: 1, type: 'user_message', payload: { turnId: 't', content: instruction },
+  }], 0);
+  assert.ok(supplementSummaryText('概要', longMessage).includes('中间的限制不可丢失'),
+    '普通用户消息里的中间限制同样不能因首尾摘录而丢失');
 });
 
 test('摘要补缺后无法缩短历史时，前台与缓存命中均保留原游标继续本轮，不二次付费', async t => {
@@ -590,12 +595,14 @@ test('内置压缩试验只看真实可回收历史，上一轮临时工具结�
     if (previous === undefined) delete process.env.CREAONE_COMPACTION_PRESSURE;
     else process.env.CREAONE_COMPACTION_PRESSURE = previous;
   });
-  for (const scenario of ['temporary', 'long', 'fallback']) {
+  for (const scenario of ['temporary', 'long', 'fallback', 'missing']) {
     const long = scenario !== 'temporary';
     const model = new MockLanguageModelV3({ doGenerate: [summaryResponse('已归档')], doStream: [textResponseWithPrompt(110000)] });
     const { agent, store, session } = setup(t, model, {
-      enabled: scenario !== 'fallback',
-      resolution: { tokens: 128000, source: scenario === 'fallback' ? 'fallback' : 'user', budgetMode: 'total' },
+      enabled: scenario === 'long',
+      resolution: scenario === 'missing' ? undefined : {
+        tokens: 128000, source: scenario === 'fallback' ? 'fallback' : 'user', budgetMode: 'total',
+      },
     });
     seedHistory(store, session);
     if (long) store.append(session.id, 'assistant', 'assistant_message', { turnId: 'more', content: '可回收'.repeat(31000) });

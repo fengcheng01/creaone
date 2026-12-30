@@ -1282,7 +1282,7 @@ test('任务状态补缺限定任务起点、当前审批与退出码，按实�
     ['user_message', 'old', { content: '旧任务要求' }],
     ['user_message', 'start', { content: '当前任务要求' }],
     ['tool_result', 'start', { toolName: 'run_shell', ok: true, output: { exitCode: 2, timedOut: true, summary: '构建失败' } }],
-    ['checkpoint_created', 'start', { checkpoint: { files: [{ filePath: '/private/path' }] } }],
+    ['checkpoint_created', 'start', { checkpoint: { id: 'checkpoint-123', files: [{ filePath: '/private/path' }] } }],
     ['user_message', 'current', { content: '本轮正文' }],
   ].map(([type, turnId, payload], index) => ({ sessionId: 's', seq: index + 1, type, payload: { ...payload, turnId } }));
   const input = { events, sessionId: 's', startTurnId: 'start', currentTurnId: 'current', pending: [
@@ -1306,10 +1306,46 @@ test('任务状态补缺限定任务起点、当前审批与退出码，按实�
   assert.deepEqual(blocks.map(block => block.key), ['task_goal', 'task_open', 'task_evidence']);
   assert.match(text(blocks), /pending-a.*尚未授权/u);
   assert.match(text(blocks), /退出码 2.*超时.*构建失败/u);
-  assert.match(text(blocks), /检查点 事件 #4/u);
+  assert.match(text(blocks), /检查点 checkpoint-123/u);
   assert.doesNotMatch(text(blocks), /本轮正文|旧任务|pending-b|pending-c|private/u);
   assert.deepEqual(buildTaskStateBlocks({ ...input, maxBytes: 1 }), []);
   assert.deepEqual(buildTaskStateBlocks({ ...input, visible: [text(blocks)] }), []);
   assert.deepEqual(buildTaskStateBlocks({ ...input, pending: [] }).map(block => block.key), ['task_goal', 'task_evidence']);
   assert.ok(Buffer.byteLength(text(buildTaskStateBlocks({ ...input, maxBytes: 220 }))) <= 220);
+});
+
+test('任务状态补缺保留运行中阶段、排队工作与真实首错，忽略已作废阶段', () => {
+  const events = [
+    { sessionId: 's', seq: 1, type: 'user_message', payload: { turnId: 'start', content: '完成任务' } },
+    {
+      sessionId: 's', seq: 2, type: 'tool_result',
+      payload: {
+        turnId: 'start', toolName: 'run_shell', ok: false, summary: '命令执行失败或超时',
+        output: { exitCode: 1, timedOut: false, stdout: 'ok 1\n# fail 1\n', stderr: '\nAssertionError: expected 2\n    at retry.test.mjs:7' },
+      },
+    },
+    { sessionId: 's', seq: 3, type: 'checkpoint_created', payload: { turnId: 'start', checkpoint: { files: [] } } },
+  ];
+  const stage = {
+    phase: 'implementing', role: 'backend', round: 1, harnessId: 'claude-code', modelId: 'mock',
+    summary: '正在实现支付重试',
+  };
+  const workflow = {
+    sessionId: 's', turnId: 'start', status: 'implementing', currentPhase: 'implementing', round: 2, reviews: [],
+    stages: [
+      { ...stage, id: 'stage-running', status: 'running' },
+      { ...stage, id: 'stage-queued', phase: 'reviewing', role: 'reviewer', status: 'queued', summary: '等待审测' },
+      { ...stage, id: 'stage-done', status: 'completed', summary: '已经完成' },
+      { ...stage, id: 'stage-stale', status: 'running', summary: '旧尝试不应恢复', invalidatedAt: '2026-12-30T01:00:00Z' },
+    ],
+  };
+  const items = collectTaskState({ events, sessionId: 's', startTurnId: 'start', workflow });
+  assert.ok(items.open.includes('工作流当前阶段 implementing（第 2 轮）'));
+  assert.ok(items.open.some(item => /阶段进行中 implementing\/backend.*stage-running.*正在实现支付重试/u.test(item)));
+  assert.ok(items.open.some(item => /阶段排队中 reviewing\/reviewer.*stage-queued.*等待审测/u.test(item)));
+  assert.doesNotMatch(items.open.join('\n'), /已经完成|旧尝试不应恢复/u);
+  assert.deepEqual(items.evidence, [
+    '失败：run_shell：退出码 1：AssertionError: expected 2',
+    '最近检查点 事件 #3',
+  ]);
 });

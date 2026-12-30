@@ -1192,7 +1192,7 @@ export class AgentLoop {
       const retainedHistory = uncompressedMessages(past, cursor);
       const inputLimit = stats.contextInputLimit ?? stats.contextWindow;
       // 规格未知时的临时窗口不应提前触发付费摘要，仍沿用原策略。
-      const knownWindow = windowResolution?.source !== 'fallback' && stats.contextWindow > 0;
+      const knownWindow = Boolean(windowResolution && windowResolution.source !== 'fallback' && stats.contextWindow > 0);
       const pressure = process.env.CREAONE_COMPACTION_PRESSURE === '1' && knownWindow;
       const deferSummary = pressure || this.store.agentConfig().taskStateRecoveryEnabled;
       const legacyPressure = inputLimit > 0 && session.stats.lastContextTokens / inputLimit >= 0.75;
