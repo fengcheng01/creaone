@@ -315,7 +315,7 @@ v1.3.9 的验证 run `51525972621` 三次 attempt：
   - 推送 `d3bbe0d` 时不再产生 `CreaOne Release Candidate` 的 0-job failure 记录，实证 8 处 workflow 语法错误已全部消除。
   - `plan` 按既有 `toolchainInputs` 规则（`scripts/stability-fingerprint.mjs` 将 `.github/workflows/*.yml` 列入全部稳定性目标的工具链输入）判定 `full: true` 与 10 个稳定性目标闭包；Linux `quick` 通过（3m57s，job `160156682301`），macOS `platform` 排队约 7s 后分配机器并通过全量+稳定性闭包（9m20s，job `160156682351`），Windows `platform` 通过全量+稳定性闭包（12m07s，job `160156682340`），三端一次全绿。
 
-## 9. 恢复专项稳定性目标（feat/agent-task-efficiency，基线 c6af491f）
+## 9. 恢复专项稳定性目标（feat/agent-task-efficiency，测量基线 c6af491f；分支已变基到 c6ce3cf5，仅多一个不改闭包的 personal-assistant 测试修复）
 
 ### 9.1 基线覆盖缺口（源码核实）
 
