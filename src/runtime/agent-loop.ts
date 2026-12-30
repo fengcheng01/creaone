@@ -86,7 +86,7 @@ import { removePathWhenReleased } from '../platform/process.ts';
 import { formatOrchestrationPrompt } from './workflow-pipeline.ts';
 import { sliceWorkflowAttachmentText, WorkflowAttachmentTextCache } from './workflow-attachment-cache.ts';
 import { filterCurrentWorkflowReports } from './workflow-report-history.ts';
-import { COMPACTION_SYSTEM_PROMPT, estimateCompactionInputTokens, summaryPrefix, uncompressedMessages } from './history-messages.ts';
+import { COMPACTION_SYSTEM_PROMPT, estimateCompactionInputTokens, summaryPrefix, supplementSummaryText, uncompressedMessages } from './history-messages.ts';
 import { BackgroundSummarizer } from './background-summary.ts';
 import { estimateTokens } from '../../common/token-estimate.ts';
 import { decideWorkerApproval, dynamicProbeGuidance } from './worker-approval.ts';
@@ -962,15 +962,19 @@ export class AgentLoop {
   private async applyCompaction(session: Session, summaryText: string, compactedBeforeSeq: number,
     history: ReturnType<typeof uncompressedMessages>, autoTurnId?: string): Promise<CompactSessionResult> {
     const sessionId = session.id;
-    const stats = { ...session.stats, lastContextTokens: estimateTokens(summaryText) };
-    const event = { sessionId, summaryText, compactedBeforeSeq, stats, ...(autoTurnId ? { auto: true } : {}) };
+    // 开关开启时，把摘要未逐字带到的最近用户要求按事件确定性补回，随摘要和游标同事务提交（前后台摘要共用此入口）。
+    // 只补确实缺的原话，不拒用摘要；开关关闭时与原行为一致。
+    const supplementedText = this.store.agentConfig().taskStateRecoveryEnabled === true
+      ? supplementSummaryText(summaryText, history) : summaryText;
+    const stats = { ...session.stats, lastContextTokens: estimateTokens(supplementedText) };
+    const event = { sessionId, summaryText: supplementedText, compactedBeforeSeq, stats, ...(autoTurnId ? { auto: true } : {}) };
     let eventId: string;
     if (this.writer) {
       eventId = randomUUID();
       await this.writer.run({
         type: 'saveSessionCompaction',
         sessionId,
-        summaryText,
+        summaryText: supplementedText,
         compactedBeforeSeq,
         stats,
         eventPayload: event,
@@ -979,7 +983,7 @@ export class AgentLoop {
       });
     } else {
       eventId = this.store.transaction(() => {
-        this.store.saveSessionCompaction(sessionId, summaryText, compactedBeforeSeq, stats);
+        this.store.saveSessionCompaction(sessionId, supplementedText, compactedBeforeSeq, stats);
         return this.store.append(sessionId, 'system', 'session_compacted', event);
       });
     }

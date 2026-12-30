@@ -38,3 +38,45 @@ export function uncompressedMessages(events: HistoryEvent[], compactedBeforeSeq:
     return [{ role, content, turnId: typeof payload.turnId === 'string' ? payload.turnId : event.id, seq }];
   });
 }
+
+/** 补缺文本的字节上限、条目上限与逐字核对片段长度：只补摘要确实没带到的最近几条用户要求。 */
+export const SUMMARY_SUPPLEMENT_MAX_BYTES = 1_200;
+const SUMMARY_SUPPLEMENT_LIMIT = 3;
+const SUMMARY_PROBE_CHARS = 12;
+export const SUMMARY_SUPPLEMENT_HEADER = '摘要未逐字带到的最近用户要求（原话摘录，以原要求为准）：';
+
+/**
+ * 摘要未逐字带到的最近用户要求，按原序号补回。只做确定性的逐字核对（取每条要求的开头片段在摘要中查找），
+ * 不做推断：摘要已逐字包含的要求不重复；未提停止条件、等待对象等内容不补，也绝不据此拒用摘要。
+ * 前后台摘要共用，结果随摘要与游标同事务提交。
+ */
+export function buildSummarySupplement(
+  summaryText: string,
+  history: readonly UncompressedMessage[],
+  { maxBytes = SUMMARY_SUPPLEMENT_MAX_BYTES, limit = SUMMARY_SUPPLEMENT_LIMIT }: { maxBytes?: number; limit?: number } = {},
+): string {
+  const normalizedSummary = summaryText.replace(/\s+/gu, ' ');
+  const items: string[] = [];
+  for (const message of [...history].reverse()) {
+    if (message.role !== 'user') continue;
+    const content = message.content.trim();
+    if (!content) continue;
+    // 摘要已逐字带到的要求不再补入。
+    if (normalizedSummary.includes(content.replace(/\s+/gu, ' ').slice(0, SUMMARY_PROBE_CHARS))) continue;
+    items.unshift(`用户要求（序号 ${message.seq}）：${content.length > 200 ? content.slice(0, 200) + '…' : content}`);
+    if (items.length >= limit) break;
+  }
+  // 从最早的一条开始丢弃，直到总字节不超过上限；一条都装不下则不补。
+  const render = (kept: readonly string[]) => kept.length ? `${SUMMARY_SUPPLEMENT_HEADER}\n${kept.map(item => `- ${item}`).join('\n')}` : '';
+  while (items.length && Buffer.byteLength(render(items), 'utf8') > maxBytes) items.shift();
+  return render(items);
+}
+
+/** 补缺后的摘要；补入后不再短于被归档的历史时保持原摘要，保证压缩确实缩短上下文。 */
+export function supplementSummaryText(summaryText: string, history: readonly UncompressedMessage[]): string {
+  const supplement = buildSummarySupplement(summaryText, history);
+  if (!supplement) return summaryText;
+  const merged = `${summaryText}\n\n${supplement}`;
+  const archivedTokens = history.reduce((sum, message) => sum + estimateTokens(message.content), 0);
+  return estimateTokens(merged) < archivedTokens ? merged : summaryText;
+}

@@ -7,7 +7,7 @@ import test from 'node:test';
 import { MockLanguageModelV3, simulateReadableStream } from 'ai/test';
 import { AgentLoop } from '../src/runtime/agent-loop.ts';
 import { resolveDefaultMaxOutputTokens } from '../src/runtime/models.ts';
-import { COMPACTION_SYSTEM_PROMPT, estimateCompactionInputTokens } from '../src/runtime/history-messages.ts';
+import { COMPACTION_SYSTEM_PROMPT, SUMMARY_SUPPLEMENT_HEADER, buildSummarySupplement, estimateCompactionInputTokens, supplementSummaryText } from '../src/runtime/history-messages.ts';
 import { TaskBudgetLedger } from '../src/runtime/task-budget.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { Store } from '../src/storage/db.ts';
@@ -42,11 +42,12 @@ function summaryResponse(text = '预生成摘要') {
   };
 }
 
-function setup(t, model, { enabled = false, resolution, acquireRequestSlot, budgetLedger = false } = {}) {
+function setup(t, model, { enabled = false, resolution, acquireRequestSlot, budgetLedger = false, taskStateRecovery = false } = {}) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-bg-summary-')));
   const store = new Store(home);
   const session = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: '后台摘要测试', permissionMode: 'standard' });
   if (enabled) store.patchAgentConfig({ backgroundSummaryEnabled: true });
+  if (taskStateRecovery) store.patchAgentConfig({ taskStateRecoveryEnabled: true });
   const events = [];
   const emitter = new EventEmitter();
   let utilitySelection;
@@ -98,6 +99,76 @@ function seedChineseHistory(store, session) {
       { turnId: 'zh' + index, content: '请保留用户约束并验证结果'.repeat(250) });
   }
 }
+
+/** 四条足够长的历史，首条用户消息带有摘要不会逐字复述的明确约束。 */
+const SUMMARY_INSTRUCTION = '不要改动公开接口，并补并发回归测试。' + '其余实现细节由你决定，保持现有调用方式不变。'.repeat(8);
+function seedInstructionHistory(store, session) {
+  store.append(session.id, 'user', 'user_message', { turnId: 'i0', content: SUMMARY_INSTRUCTION });
+  store.append(session.id, 'assistant', 'assistant_message', { turnId: 'i0', content: '好的，我先梳理现有结算调用链。'.repeat(30) });
+  store.append(session.id, 'user', 'user_message', { turnId: 'i1', content: '继续排查支付模块' });
+  store.append(session.id, 'assistant', 'assistant_message', { turnId: 'i1', content: '已定位到重复扣款发生在结算分支。'.repeat(30) });
+}
+
+test('摘要补缺默认关闭：开启后只补摘要未逐字带到的最近用户要求，前后台共用入口且不拒用摘要', { timeout: 15_000 }, async t => {
+  // 纯函数：逐字核对、最新优先、字节上限，以及“补入后不得长于被归档历史”的守卫。
+  const history = [
+    { role: 'user', content: '修复订单重复扣款，并且不要改动公开接口', turnId: 'a', seq: 1 },
+    { role: 'assistant', content: '我先看一下支付模块。', turnId: 'a', seq: 2 },
+    { role: 'user', content: '再补一条并发回归测试', turnId: 'b', seq: 3 },
+    { role: 'user', content: '测试文件放在 test/orders/', turnId: 'c', seq: 5 },
+  ];
+  const quoted = buildSummarySupplement('待办与约束：修复订单重复扣款，并且不要改动公开接口；其余略。', history);
+  assert.doesNotMatch(quoted, /修复订单重复扣款/u, '摘要已逐字带到的要求不重复');
+  assert.match(quoted, new RegExp(`^${SUMMARY_SUPPLEMENT_HEADER}\\n`), '补缺文本带固定标题');
+  assert.match(quoted, /- 用户要求（序号 3）：再补一条并发回归测试\n- 用户要求（序号 5）：测试文件放在 test\/orders\//u, '每条一行带项目符号，按原序号从旧到新列出');
+  assert.equal(buildSummarySupplement('摘要', [{ role: 'assistant', content: '只有助手过渡语', turnId: 'a', seq: 1 }]), '', '没有用户要求时不补');
+  const capHistory = [
+    { role: 'user', content: '很'.repeat(60), turnId: 'a', seq: 1 },
+    { role: 'user', content: '短要求', turnId: 'b', seq: 2 },
+  ];
+  const cap = Buffer.byteLength(SUMMARY_SUPPLEMENT_HEADER + '\n- 用户要求（序号 2）：短要求', 'utf8') + 8;
+  const capped = buildSummarySupplement('摘要', capHistory, { maxBytes: cap });
+  assert.match(capped, /序号 2）：短要求/u, '装不下时从最早的一条开始丢');
+  assert.doesNotMatch(capped, /很{10}/u);
+  assert.ok(Buffer.byteLength(capped, 'utf8') <= cap);
+  assert.equal(supplementSummaryText('一段很长的摘要'.repeat(50), [{ role: 'user', content: '短要求', turnId: 'a', seq: 1 }]),
+    '一段很长的摘要'.repeat(50), '补入后不短于被归档的历史则不补');
+
+  // 前台路径：开关关闭保持原行为；开启后补缺并随游标同事务提交，摘要本身不被拒用。
+  const runFront = async taskStateRecovery => {
+    const model = new MockLanguageModelV3({ doGenerate: [summaryResponse('压缩摘要：已完成支付模块排查。')], doStream: [textResponse()] });
+    const fixture = setup(t, model, { taskStateRecovery });
+    seedInstructionHistory(fixture.store, fixture.session);
+    setHighContext(fixture.store, fixture.session);
+    const done = once(fixture.emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+    fixture.agent.start(fixture.session.id, { content: '继续' });
+    const [terminal] = await done;
+    assert.equal(terminal.type, 'turn_completed');
+    return fixture;
+  };
+  const off = await runFront(false);
+  assert.equal(off.store.session(off.session.id).summaryText, '压缩摘要：已完成支付模块排查。', '默认关闭时不改写摘要');
+  assert.ok(off.store.session(off.session.id).compactedBeforeSeq > 0);
+  const on = await runFront(true);
+  const supplemented = on.store.session(on.session.id).summaryText;
+  assert.match(supplemented, /^压缩摘要：已完成支付模块排查。\n\n摘要未逐字带到的最近用户要求/u);
+  assert.ok(supplemented.includes('不要改动公开接口，并补并发回归测试。'), '摘要漏掉的明确约束按原话补回');
+  assert.ok(on.store.session(on.session.id).compactedBeforeSeq > 0, '补缺不拒用摘要，游标照常推进');
+  assert.ok(on.events.some(event => event.type === 'session_compacted' && event.data.summaryText === supplemented), '事件与落库一致');
+
+  // 后台命中路径共用同一入口：预生成摘要漏掉的要求同样补回，且不额外调用摘要模型。
+  const model = new MockLanguageModelV3({ doGenerate: [summaryResponse('预生成摘要：排查完成。')], doStream: [textResponse()] });
+  const cached = setup(t, model, { enabled: true, taskStateRecovery: true });
+  seedInstructionHistory(cached.store, cached.session);
+  setHighContext(cached.store, cached.session);
+  await cached.agent.backgroundSummaries.runNow(cached.session.id, cached.models.select());
+  const done = once(cached.emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  cached.agent.start(cached.session.id, { content: '继续' });
+  await done;
+  assert.equal(model.doGenerateCalls.length, 1, '复用预生成摘要，不额外调用模型');
+  assert.match(cached.store.session(cached.session.id).summaryText,
+    /预生成摘要：排查完成。\n\n摘要未逐字带到的最近用户要求[\s\S]*不要改动公开接口，并补并发回归测试。/u);
+});
 
 test('前后台摘要预留统一按 estimateTokens 计量：中文载荷不再低估近四倍，两处口径一致且结算后无悬挂预留', { timeout: 15_000 }, async t => {
   const usagelessSummary = text => ({
