@@ -590,17 +590,21 @@ test('内置压缩试验只看真实可回收历史，上一轮临时工具结�
     if (previous === undefined) delete process.env.CREAONE_COMPACTION_PRESSURE;
     else process.env.CREAONE_COMPACTION_PRESSURE = previous;
   });
-  for (const long of [false, true]) {
+  for (const scenario of ['temporary', 'long', 'fallback']) {
+    const long = scenario !== 'temporary';
     const model = new MockLanguageModelV3({ doGenerate: [summaryResponse('已归档')], doStream: [textResponseWithPrompt(110000)] });
-    const { agent, store, session } = setup(t, model, { enabled: true });
+    const { agent, store, session } = setup(t, model, {
+      enabled: scenario !== 'fallback',
+      resolution: { tokens: 128000, source: scenario === 'fallback' ? 'fallback' : 'user', budgetMode: 'total' },
+    });
     seedHistory(store, session);
     if (long) store.append(session.id, 'assistant', 'assistant_message', { turnId: 'more', content: '可回收'.repeat(31000) });
     else setHighContext(store, session);
     agent.start(session.id, { content: '继续' });
     await agent.waitForTurn(session.id);
     await agent.backgroundSummaries.whenIdle();
-    assert.equal(model.doGenerateCalls.length, long ? 1 : 0);
+    assert.equal(model.doGenerateCalls.length, scenario === 'long' ? 1 : 0);
     assert.equal(model.doStreamCalls.length, 1);
-    assert.equal(Boolean(store.session(session.id).compactedBeforeSeq), long);
+    assert.equal(Boolean(store.session(session.id).compactedBeforeSeq), scenario === 'long');
   }
 });

@@ -978,8 +978,12 @@ export class AgentLoop {
       status('failed', { detail: '模型未能生成会话摘要' });
       throw new ApiError(50001, '模型未能生成会话摘要，请重试');
     }
-    return await this.applyCompaction(session, summaryText, compactedBeforeSeq, history, autoTurnId,
-      summaryBudget ?? this.models.resolveContextWindow?.(selection)?.effectiveInputLimit);
+    // 自动路径已按本轮实际装配给出剩余空间。手动压缩没有下一轮输入，只能校验已知模型上限。
+    if (!autoTurnId && (this.store.agentConfig().taskStateRecoveryEnabled || process.env.CREAONE_COMPACTION_PRESSURE === '1')) {
+      const target = this.models.resolveContextWindow?.(selection);
+      if (target && target.source !== 'fallback') summaryBudget = target.effectiveInputLimit ?? target.tokens;
+    }
+    return await this.applyCompaction(session, summaryText, compactedBeforeSeq, history, autoTurnId, summaryBudget);
   }
 
   /** 把一份已经得到的摘要落库并广播；同步压缩与后台预生成都走这里，保证产物一致。 */
@@ -988,7 +992,7 @@ export class AgentLoop {
     const sessionId = session.id;
     const recover = this.store.agentConfig().taskStateRecoveryEnabled === true;
     const supplementedText = recover ? supplementSummaryText(summaryText, history) : summaryText;
-    if (recover || process.env.CREAONE_COMPACTION_PRESSURE === '1') {
+    if (recover || summaryBudget !== undefined) {
       const previous = session.compactedBeforeSeq && session.summaryText ? estimateTokens(summaryPrefix + session.summaryText) : 0;
       const archived = history.reduce((sum, message) => sum + estimateTokens(message.content), previous);
       const cost = estimateTokens(summaryPrefix + supplementedText);
@@ -1187,7 +1191,9 @@ export class AgentLoop {
       let summary = cursor > 0 && session.summaryText ? redactSensitiveText(session.summaryText) : null;
       const retainedHistory = uncompressedMessages(past, cursor);
       const inputLimit = stats.contextInputLimit ?? stats.contextWindow;
-      const pressure = process.env.CREAONE_COMPACTION_PRESSURE === '1';
+      // 规格未知时的临时窗口不应提前触发付费摘要，仍沿用原策略。
+      const knownWindow = windowResolution?.source !== 'fallback' && stats.contextWindow > 0;
+      const pressure = process.env.CREAONE_COMPACTION_PRESSURE === '1' && knownWindow;
       const deferSummary = pressure || this.store.agentConfig().taskStateRecoveryEnabled;
       const legacyPressure = inputLimit > 0 && session.stats.lastContextTokens / inputLimit >= 0.75;
       const compactHistory = async (budget?: number) => {
@@ -1322,7 +1328,7 @@ export class AgentLoop {
         const { capacity } = inputWindow(windowSpec);
         const fixed = estimateTokens(baseSystem + summaryNote) + measuredTools + estimateTokens(promptText)
           + imageAttachments.length * 1024 + estimateTokens(handoffPrefix ?? '');
-        const available = capacity === undefined ? undefined : capacity - fixed;
+        const available = !knownWindow || capacity === undefined ? undefined : capacity - fixed;
         const recoverable = retainedHistory.reduce((sum, msg) => sum + estimateTokens(msg.content),
           summary ? estimateTokens(summaryPrefix + summary) : 0);
         if (pressure ? shouldCompactHistory(capacity, fixed, recoverable) : available === undefined || available > 0) {
