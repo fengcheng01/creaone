@@ -513,7 +513,10 @@ test('候选汇总从两个平台的真实验收记录冻结不可变报告，�
   for (const name of ['stability-win32-x64.json', 'stability-darwin-arm64.json']) {
     assert.ok(existsSync(join(output, 'evidence', 'stability', name)));
   }
-  assert.equal(report.stabilityReports.every(item => item.results.length === 50), true);
+  // 每个平台的结果数 = 该平台稳定性目标数 × 连续 10 次；目标清单增减时自动跟随。
+  for (const item of report.stabilityReports) {
+    assert.equal(item.results.length, stabilityTargets(item.platform).length * 10);
+  }
   for (const stability of value.stabilityFixtures) {
     for (const iteration of stability.iterations) {
       assert.ok(existsSync(join(output, 'evidence', 'stability', iteration.result.reportFile)));
@@ -608,7 +611,7 @@ test('稳定性门禁逐目标要求 10 次唯一且一致的执行记录', asyn
   await assert.rejects(verifyCandidateBundle({
     directory: truncated.assets, version: VERSION, sha: SHA, runId: RUN_ID,
     repository: REPOSITORY, publicKeyPem: truncated.publicKeyPem,
-  }), /稳定性结果应为 50 次/u);
+  }), new RegExp(`稳定性结果应为 ${stabilityTargets('win32').length * 10} 次`, 'u'));
 
   const duplicated = await candidateFixture(t);
   const duplicatedReport = duplicated.report.stabilityReports
@@ -1144,6 +1147,19 @@ test('CI 影响分析：纯文档最小检查、已知模块裁剪、未知或�
   assert.equal(assistantRecoveryTests.platform, true);
   assert.equal(assistantRecoveryTests.stability, true);
   assert.ok(assistantRecoveryTests.tests.includes('test/personal-assistant-recovery.test.mjs'));
+  // 恢复专项：改动投递确认/会话路由依赖或两份恢复测试本身，都会触发平台测试与稳定性；文档与无关模块不触发。
+  for (const path of ['src/runtime/context-delivery.ts', 'src/runtime/harnesses/session-router.ts',
+    'test/context-delivery-efficiency.test.mjs', 'test/workflow-pipeline-recovery.test.mjs']) {
+    const recovery = planCi([path]);
+    assert.equal(recovery.platform, true, path);
+    assert.equal(recovery.stability, true, path);
+    assert.ok(recovery.stabilityTargets.some(target => target.id === 'context-delivery-recovery'), path);
+    assert.ok(recovery.stabilityTargets.some(target => target.id === 'workflow-rework-recovery'), path);
+  }
+  assert.ok(planCi(['test/workflow-pipeline-recovery.test.mjs']).tests.includes('test/workflow-pipeline-recovery.test.mjs'));
+  assert.ok(planCi(['test/context-delivery-efficiency.test.mjs']).tests.includes('test/context-delivery-efficiency.test.mjs'));
+  assert.equal(planCi(['docs/RELEASE-PROCESS.md']).stability, false);
+  assert.equal(planCi(['src/runtime/progress-guard.ts']).stability, false);
   assert.equal(planCi(['test/release-governance.test.mjs']).platform, true);
   assert.equal(planCi(['docs/example.js']).full, true);
   assert.equal(planCi(['src/storage/database-writer.ts']).stability, true);

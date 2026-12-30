@@ -24,8 +24,10 @@
 
 稳定性指纹 scopeVersion 3 以每个目标测试文件和 `--test-name-pattern` 为根，递归解析本地 `import`、`export ... from`、动态 `import()`、`require()`、`new URL(..., import.meta.url)`、静态相对路径与 Worker 入口，只纳入该目标真实依赖闭包；`test/fixtures/**` 与 `native/**` 作为真实测试/原生输入参与判定。无法静态界定的动态本地文件引用（例如 `new URL('../' + variable, import.meta.url)`）会保守纳入全部非文档文件，而不是跳过。目标是稳定 ID，而不是容易错配的元组：
 
-- Windows x64：`windows-stability`、`acp-adapter`、`pi-adapter`、`database-writer`、`workflow-queue`。
-- macOS ARM64：`package-cancel-cleanup`、`acp-adapter`、`pi-adapter`、`database-writer`、`workflow-queue`。
+- Windows x64：`windows-stability`、`acp-adapter`、`pi-adapter`、`database-writer`、`workflow-queue`、`context-delivery-recovery`、`workflow-rework-recovery`。
+- macOS ARM64：`package-cancel-cleanup`、`acp-adapter`、`pi-adapter`、`database-writer`、`workflow-queue`、`context-delivery-recovery`、`workflow-rework-recovery`。
+
+`context-delivery-recovery` 与 `workflow-rework-recovery` 覆盖取消恢复与返工恢复：投递确认的代次竞态、续接回退、返工续接失败与返工证据有效性。两份恢复测试文件本身、`src/runtime/context-delivery.ts` 与 `src/runtime/harnesses/session-router.ts` 在无指纹的静态选路下也进入稳定性；取得指纹后按依赖闭包精确到目标。
 
 每个目标指纹绑定目标 ID、测试文件、测试模式、平台、架构和依赖文件的 git blob/规范摘要。公共依赖、`package.json`、`package-lock.json`、renderer 依赖、TypeScript/打包/Vite 配置、发布兼容性配置、CI 工作流及稳定性运行/收集脚本参与全部目标判定。`package.json` 只规范化排除顶层 `version`；根锁文件还只排除顶层和 `packages[""]` 的 `version`，依赖、锁定包版本、脚本和原生模块仍参与；`src/shared/contract.ts` 只规范化 `VERSION` 字面量，其余契约变更正常失效。纯 UI、CSS、文案和设计文档不在运行稳定性目标的闭包内。
 
@@ -49,6 +51,7 @@
 | 消息/编排队列、自主编排 | 依赖闭包命中的 ACP、Pi、工作流队列等目标 |
 | ACP/Pi 停止、取消与进程生命周期 | 真实引用这些模块的目标；生命周期公共模块可扩大到一个平台的全部目标 |
 | 打包取消/超时 | `package-cancel-cleanup` 及其真实依赖目标 |
+| 取消恢复、投递确认与返工恢复 | 依赖闭包命中的 `context-delivery-recovery`、`workflow-rework-recovery`；会话路由同时被 `database-writer` 闭包引用 |
 | 依赖、锁文件、公共工具链、工作流或稳定性脚本 | 全部目标；规范化后确无变化时除外 |
 | 未知路径、高风险文件未命中任何闭包 | 全部正式目标，必要时再加完整平台测试 |
 | 夜间 `schedule` / `nightly-stability` | Windows x64 与 macOS ARM64 全目标各十轮 |

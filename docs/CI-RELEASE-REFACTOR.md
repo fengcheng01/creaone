@@ -314,3 +314,23 @@ v1.3.9 的验证 run `51525972621` 三次 attempt：
 - **普通 CI 记录（提交 `d3bbe0d`，run `51804962392`，`conclusion: success`，无失败自动重试）**：
   - 推送 `d3bbe0d` 时不再产生 `CreaOne Release Candidate` 的 0-job failure 记录，实证 8 处 workflow 语法错误已全部消除。
   - `plan` 按既有 `toolchainInputs` 规则（`scripts/stability-fingerprint.mjs` 将 `.github/workflows/*.yml` 列入全部稳定性目标的工具链输入）判定 `full: true` 与 10 个稳定性目标闭包；Linux `quick` 通过（3m57s，job `160156682301`），macOS `platform` 排队约 7s 后分配机器并通过全量+稳定性闭包（9m20s，job `160156682351`），Windows `platform` 通过全量+稳定性闭包（12m07s，job `160156682340`），三端一次全绿。
+
+## 9. 恢复专项稳定性目标（feat/agent-task-efficiency，基线 c6af491f）
+
+### 9.1 基线覆盖缺口（源码核实）
+
+- 目标清单每平台 5 项：共有 `acp-adapter`、`pi-adapter`、`database-writer`、`workflow-queue`，Windows 另有 `windows-stability`，macOS 另有 `package-cancel-cleanup`。两份恢复专项测试 `test/context-delivery-efficiency.test.mjs` 与 `test/workflow-pipeline-recovery.test.mjs` 未直接成为任何目标，也不在 `platformSuite` 中。
+- `planCi` 对 `src/runtime/context-delivery.ts`、`src/runtime/harnesses/session-router.ts` 在无指纹静态选路下为 `platform: true, stability: false`；直接修改上述两份测试文件时为 `platform: false`（仅 Linux 运行）。
+- 在 `c6af491f` 用 `computeStabilityTargetFingerprints` 核实：两份测试的依赖闭包均包含 `context-delivery.ts`、`session-router.ts`、`workflow-pipeline.ts`。但依赖变化只能使已定义目标的证据失效，不能使未定义目标的用例被执行。
+
+### 9.2 本次改动
+
+- `scripts/stability-evidence.mjs`：两平台各新增 `context-delivery-recovery`（4 个用例：Tracker 原生压缩恢复、真实 SessionRouter 续发与取消恢复、投递代次确认竞态、全场景边界回归）与 `workflow-rework-recovery`（6 个用例：返工后重新确认、返工中断恢复、恢复前工作区变化、自动重审触发返工、恢复后重审期间再改文件、返工证据与门禁同源）。目标总数 10 → 14（每平台 7）。
+- `scripts/ci-plan.mjs`：两份测试文件加入平台专项与 `stabilityFallback`；新增规则使 `context-delivery.ts`、`session-router.ts` 在静态选路下进入稳定性（不新增测试选择，`platformTests` 不变）。有指纹时仍按闭包精确到目标。
+- 治理回归：`release-governance` / `release-evidence` 中写死的 10 / 50 改为按目标清单推导；指纹夹具补齐两份测试文件，并新增“投递确认或返工依赖变化只使对应恢复目标双平台失效”的断言；选路回归覆盖有无指纹、仅改专项测试、只改恢复依赖、普通文档与无关模块。
+- 本地实测（Node v24.14.0，macOS）：`context-delivery-recovery` 子集 4 个用例 4.25 s，`workflow-rework-recovery` 子集 6 个用例 5.02 s；真实闭包文件数分别为 271 与 292（双平台一致）。治理回归 47 项通过。
+
+### 9.3 尚未取得的证据
+
+- 两个新目标在真实 Windows x64 与 macOS 15 ARM64 CI 上各连续 10 次成功的记录**尚未产生**：本分支未推送，未触发平台作业。合入前须按 `docs/RELEASE-PROCESS.md` 取得，并在真实 run 中核对匹配到的用例、每轮结果、平台与来源 SHA。
+- 发布证据集合由 10 个目标/平台对变为 14 个；新目标首次产生 CI 证据前，发布验证会要求补跑，不得以旧目标证据替代。

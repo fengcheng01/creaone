@@ -30,6 +30,16 @@ const windowsTargets = [
     file: 'test/workflow-queue.test.mjs',
     pattern: '队列预检失败|运行时重启后保留编排队列|第一项运行中断|编排在启动返回前结束|编排创建运行记录',
   },
+  {
+    id: 'context-delivery-recovery',
+    file: 'test/context-delivery-efficiency.test.mjs',
+    pattern: 'ContextDeliveryTracker 原生压缩按需恢复|真实 SessionRouter 续发|投递确认以计划生成时的代次为准|真实 SessionRouter 全场景边界回归',
+  },
+  {
+    id: 'workflow-rework-recovery',
+    file: 'test/workflow-pipeline-recovery.test.mjs',
+    pattern: '后端返工后在本轮重新确认前端|返工中断恢复保留有效失败审测|审测通过后恢复前修改工作区|自动重审稳定的结论仍按真实问题触发返工|恢复后的重审期间再次修改文件|返工上下文的验证结论与交付门禁同源',
+  },
 ];
 
 const macTargets = [
@@ -57,6 +67,16 @@ const macTargets = [
     id: 'workflow-queue',
     file: 'test/workflow-queue.test.mjs',
     pattern: '队列预检失败|运行时重启后保留编排队列|第一项运行中断|编排在启动返回前结束|编排创建运行记录',
+  },
+  {
+    id: 'context-delivery-recovery',
+    file: 'test/context-delivery-efficiency.test.mjs',
+    pattern: 'ContextDeliveryTracker 原生压缩按需恢复|真实 SessionRouter 续发|投递确认以计划生成时的代次为准|真实 SessionRouter 全场景边界回归',
+  },
+  {
+    id: 'workflow-rework-recovery',
+    file: 'test/workflow-pipeline-recovery.test.mjs',
+    pattern: '后端返工后在本轮重新确认前端|返工中断恢复保留有效失败审测|审测通过后恢复前修改工作区|自动重审稳定的结论仍按真实问题触发返工|恢复后的重审期间再次修改文件|返工上下文的验证结论与交付门禁同源',
   },
 ];
 

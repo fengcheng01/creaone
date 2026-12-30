@@ -7,7 +7,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { planCi } from '../scripts/ci-plan.mjs';
+import { allStabilityTargets, planCi } from '../scripts/ci-plan.mjs';
 import { collectStabilityEvidence } from '../scripts/collect-stability-evidence.mjs';
 import {
   createEvidenceManifest,
@@ -156,6 +156,8 @@ function fingerprintRepository() {
     'test/database-writer.test.mjs': '../src/database.ts',
     'test/workflow-queue.test.mjs': '../src/queue.ts',
     'test/package-cancel-cleanup.test.mjs': '../src/packager.ts',
+    'test/context-delivery-efficiency.test.mjs': '../src/runtime/context-delivery.ts',
+    'test/workflow-pipeline-recovery.test.mjs': '../src/runtime/workflow-pipeline.ts',
   };
   for (const file of Object.keys(imports)) {
     const extra = file === 'test/acp-adapter.test.mjs'
@@ -308,6 +310,28 @@ test('稳定性指纹按真实依赖闭包计算：UI/版本不失效，依赖�
     assert.ok(fixturePlan.platformTests.includes('test/acp-adapter.test.mjs'));
     assert.ok(fixturePlan.platformTests.includes('test/pi-adapter.test.mjs'));
 
+    // 恢复专项：投递确认或返工依赖变化只使对应恢复目标的双平台证据失效，CI 计划与指纹判定一致。
+    write(fixture.root, 'src/runtime/context-delivery.ts', 'export const value = 2;\n');
+    const deliveryChange = fixture.commit('delivery recovery dependency change');
+    assert.deepEqual(changedFingerprintIds(fixtureChange, deliveryChange), [
+      'darwin/context-delivery-recovery', 'win32/context-delivery-recovery',
+    ]);
+    const deliveryPlan = planCi(['src/runtime/context-delivery.ts'], {
+      baseFingerprints: fixtureChange, headFingerprints: deliveryChange,
+    });
+    assert.deepEqual(deliveryPlan.stabilityTargets.map(item => `${item.platform}/${item.id}`).sort(),
+      ['darwin/context-delivery-recovery', 'win32/context-delivery-recovery']);
+    write(fixture.root, 'src/runtime/workflow-pipeline.ts', 'export const value = 2;\n');
+    const reworkChange = fixture.commit('rework recovery dependency change');
+    assert.deepEqual(changedFingerprintIds(deliveryChange, reworkChange), [
+      'darwin/workflow-rework-recovery', 'win32/workflow-rework-recovery',
+    ]);
+    const reworkTestPlan = planCi(['test/workflow-pipeline-recovery.test.mjs'], {
+      baseFingerprints: deliveryChange, headFingerprints: reworkChange,
+    });
+    assert.deepEqual(reworkTestPlan.stabilityTargets.map(item => `${item.platform}/${item.id}`).sort(),
+      ['darwin/workflow-rework-recovery', 'win32/workflow-rework-recovery']);
+
     write(fixture.root, 'package-lock.json', JSON.stringify({
       version: '1.0.1',
       lockfileVersion: 3,
@@ -317,7 +341,8 @@ test('稳定性指纹按真实依赖闭包计算：UI/版本不失效，依赖�
       },
     }, null, 2));
     const dependencyChange = fixture.commit('locked dependency change');
-    assert.equal(changedFingerprintIds(databaseChange, dependencyChange).length, 10);
+    assert.equal(changedFingerprintIds(databaseChange, dependencyChange).length,
+      stabilityTargets('win32').length + stabilityTargets('darwin').length);
 
     write(fixture.root, 'src/dynamic.ts',
       "export const target = new URL('./' + process.env.DYNAMIC_FILE, import.meta.url);\n");
@@ -381,7 +406,7 @@ test('CI 风险计划只运行受影响目标；公共依赖、未知与无法�
     headFingerprints: changeAllTargets(baseline, 'package-lock.json'),
   });
   assert.equal(dependency.full, true);
-  assert.equal(dependency.stabilityTargets.length, 10);
+  assert.equal(dependency.stabilityTargets.length, allStabilityTargets().length);
 
   const versionOnly = planCi(['package.json'], {
     baseFingerprints: baseline,
@@ -402,13 +427,13 @@ test('CI 风险计划只运行受影响目标；公共依赖、未知与无法�
     headFingerprints: changeAllTargets(baseline, 'src/unclassified/runtime.ts'),
   });
   assert.equal(unknown.full, true);
-  assert.equal(unknown.stabilityTargets.length, 10);
+  assert.equal(unknown.stabilityTargets.length, allStabilityTargets().length);
 
   const parserMiss = planCi(['src/storage/database-writer.ts'], {
     baseFingerprints: baseline,
     headFingerprints: structuredClone(baseline),
   });
-  assert.equal(parserMiss.stabilityTargets.length, 10,
+  assert.equal(parserMiss.stabilityTargets.length, allStabilityTargets().length,
     '高风险文件未落入任何依赖闭包时必须回退到全部稳定性目标');
 
   for (const path of [
@@ -417,11 +442,11 @@ test('CI 风险计划只运行受影响目标；公共依赖、未知与无法�
     'src/runtime/harnesses/omp-acp.ts',
     'src/runtime/harnesses/jsonrpc-stdio.ts',
   ]) {
-    assert.equal(planCi([path]).stabilityTargets.length, 10,
+    assert.equal(planCi([path]).stabilityTargets.length, allStabilityTargets().length,
       `无法取得指纹时 ACP/Pi 变更必须回退全部稳定性目标：${path}`);
   }
   assert.equal(
-    planCi(['test/package-cancel-cleanup.test.mjs']).stabilityTargets.length, 10,
+    planCi(['test/package-cancel-cleanup.test.mjs']).stabilityTargets.length, allStabilityTargets().length,
     '无法取得指纹时打包取消测试变更必须回退全部稳定性目标',
   );
 });
@@ -963,7 +988,7 @@ test('候选稳定性集合必须逐目标完整、唯一且每项十轮通过',
     loadIteration: name => documents.get(name),
   });
   assert.equal(loaded.targets, stabilityTargets('win32').length);
-  assert.equal(loaded.records, 50);
+  assert.equal(loaded.records, stabilityTargets('win32').length * 10);
   await assert.rejects(() => verifyStabilityEvidenceSet({
     reports: reports.slice(0, -1),
     platform: 'win32',

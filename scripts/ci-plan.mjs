@@ -117,13 +117,21 @@ const rules = [
     platforms: ['darwin'],
   },
   {
-    pattern: /^test\/(?:acp-adapter|pi-adapter|package-cancel-cleanup|window-appearance|system-fonts|database-writer|write-recovery|workflow-queue|browser-host-lifecycle|message-queue|packaging-update|autonomous-collaboration-runtime|autonomous-orchestrator|task-reminders|project-control|personal-assistant(?:-recovery)?|session-router|release-governance|release-rehearsal|acceptance-timeout|fastsh-acceleration|ui-design-skill|motion-animation-skill|mcp|mcp-sharing|personal-access-mcp|orchestrator-mcp|idea-integration|idea-routes|idea-builtin-migration|harness-install|harness-updates|omp-status-and-updates|omp-magpie-integration|background-update-scheduler|computer-use-(?:observations|read|driver|manager|assets|runtime|packaging|vision))\.test\.mjs$/u,
+    pattern: /^test\/(?:acp-adapter|pi-adapter|package-cancel-cleanup|window-appearance|system-fonts|database-writer|write-recovery|workflow-queue|browser-host-lifecycle|message-queue|packaging-update|autonomous-collaboration-runtime|autonomous-orchestrator|task-reminders|project-control|personal-assistant(?:-recovery)?|session-router|context-delivery-efficiency|workflow-pipeline-recovery|release-governance|release-rehearsal|acceptance-timeout|fastsh-acceleration|ui-design-skill|motion-animation-skill|mcp|mcp-sharing|personal-access-mcp|orchestrator-mcp|idea-integration|idea-routes|idea-builtin-migration|harness-install|harness-updates|omp-status-and-updates|omp-magpie-integration|background-update-scheduler|computer-use-(?:observations|read|driver|manager|assets|runtime|packaging|vision))\.test\.mjs$/u,
     tests: path => [path],
     platform: true,
   },
   {
-    pattern: /^test\/(?:acp-adapter|pi-adapter|database-writer|write-recovery|package-cancel-cleanup|packaging-update|workflow-queue|browser-host-lifecycle|message-queue|autonomous-collaboration-runtime|autonomous-orchestrator|project-control|personal-assistant(?:-recovery)?)\.test\.mjs$/u,
+    pattern: /^test\/(?:acp-adapter|pi-adapter|database-writer|write-recovery|package-cancel-cleanup|packaging-update|workflow-queue|browser-host-lifecycle|message-queue|autonomous-collaboration-runtime|autonomous-orchestrator|project-control|personal-assistant(?:-recovery)?|context-delivery-efficiency|workflow-pipeline-recovery)\.test\.mjs$/u,
     tests: path => [path],
+    platform: true,
+    stabilityFallback: true,
+  },
+  {
+    // 取消恢复与返工恢复的依赖（投递确认、会话路由）：无指纹的静态选路也进入稳定性，
+    // 有指纹时由依赖闭包精确到 context-delivery-recovery、workflow-rework-recovery 等目标；测试仍由各自原规则选择。
+    pattern: /^src\/runtime\/(?:context-delivery|harnesses\/session-router)\.ts$/u,
+    tests: () => [],
     platform: true,
     stabilityFallback: true,
   },
