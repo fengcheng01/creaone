@@ -12,7 +12,7 @@ import test from 'node:test';
 import { parse } from 'yaml';
 import { canonicalUpdateManifestPayload } from '../common/update-signature.ts';
 import { buildCandidateReport } from '../scripts/build-candidate-report.mjs';
-import { planCi } from '../scripts/ci-plan.mjs';
+import { allStabilityTargets, planCi } from '../scripts/ci-plan.mjs';
 import { selectReusableStabilityTargets } from '../scripts/evidence-ledger.mjs';
 import { finalizeValidationEvidence } from '../scripts/finalize-validation-evidence.mjs';
 import { assetNames, createManifest } from '../scripts/release-manifest.mjs';
@@ -24,15 +24,17 @@ import { isGovernanceRecoveryPath, verifyGovernanceRecovery } from '../scripts/r
 import { verifyReleaseAttempts } from '../scripts/release-timing.mjs';
 import {
   buildEvidencePlan, extractValidationTargetCandidates, findStagedCandidate, gateEnvironment,
-  releaseGates, stageReusedTargetEvidence,
+  releaseGates, stabilityReuseBlockedTargets, stageReusedTargetEvidence,
 } from '../scripts/resolve-release-evidence.mjs';
 import { classifyRunFailure } from '../scripts/run-failure.mjs';
+import { stabilityTargetIds } from '../scripts/stability-evidence.mjs';
 import { computeReleaseFingerprints } from '../scripts/stability-fingerprint.mjs';
 import { verifyValidationManifest } from '../scripts/verify-release-validation.mjs';
 import { verifyValidationBundle } from '../scripts/verify-validation-bundle.mjs';
 import {
   evaluateWorkflowExpression, parseWorkflowExpression, verifyWorkflowFileExpressions,
 } from '../scripts/verify-workflow-expressions.mjs';
+import { upgradeEvidencePlan, upgradeValidationBundle } from './fixtures/release-history-upgrade.mjs';
 
 const FIXTURES = fileURLToPath(new URL('./fixtures/release-history/', import.meta.url));
 const REPO = 'fengcheng01/creaone';
@@ -41,11 +43,16 @@ const SHA_RUN1 = '5b47fc52af35cbb11f4a68efb58033f72d475b7c';
 const SHA_RUN2 = '32addda16f365f75b56aa70d1835c701010daa93';
 const SHA_RUN3 = 'aea05951003a8bb474ec43a07b36e32b567afa79';
 const NOW = new Date('2026-12-25T11:00:00Z');
+// 历史产物来自只有 10 个稳定性目标的年代；新增目标后原样必须被拒绝，正向路径在补齐后的包上验证。
+const HISTORICAL_TARGET_COUNT = 10;
+const MISSING_TARGET_REASON = /稳定性门禁目标集合不完整：(?:mac|win)Stability/u;
 
-function historicalFingerprints(sha) {
+/** 历史修订上计算现行目标指纹：修订对象不在本地时先拉取；修订缺少目标的测试文件时如实抛错。 */
+function fingerprintsAtRevision(sha) {
   try {
     return computeReleaseFingerprints({ revision: sha });
-  } catch {
+  } catch (error) {
+    if (/稳定性目标测试文件不存在/u.test(error.message)) throw error;
     execFileSync('git', ['fetch', '--no-tags', '--depth=1', 'origin', sha], {
       stdio: ['ignore', 'pipe', 'pipe'], timeout: 60_000,
     });
@@ -84,6 +91,30 @@ function readValidation(runId, t) {
     dir,
     manifest: JSON.parse(readFileSync(join(dir, 'validation-manifest.json'), 'utf8')),
   };
+}
+
+/** 真实历史包原样校验必须被拒绝：门禁要求现行全部稳定性目标，历史包缺少新增目标。 */
+function assertHistoricalBundleRejected(val, { runId, sha }) {
+  return assert.rejects(verifyValidationBundle({
+    directory: val.dir, version: VERSION, sha, repository: REPO, runId, now: NOW,
+  }), MISSING_TARGET_REASON);
+}
+
+/** 补齐到现行目标集合的历史包：历史目标原样保留，新增目标由同平台同作业的兄弟目标克隆。 */
+function readUpgradedValidation(runId, t) {
+  const val = readValidation(runId, t);
+  const { manifest, added } = upgradeValidationBundle(val.dir);
+  assert.equal(added.length, allStabilityTargets().length - HISTORICAL_TARGET_COUNT);
+  for (const gate of manifest.gates.filter(item => item.suite === 'stability')) {
+    assert.deepEqual(gate.targets.map(target => target.id).sort(),
+      allStabilityTargets().filter(target => target.platform === gate.platform).map(target => target.id).sort());
+  }
+  return { ...val, manifest, added };
+}
+
+/** 补齐后的包自带的现行目标指纹集合；发布修订与来源闭包一致时全部目标可复用。 */
+function bundleFingerprints(manifest) {
+  return { full: manifest.fingerprints.full, stability: manifest.fingerprints.stability };
 }
 
 async function stageCandidateFromRealReports(t, { validationDir, version = VERSION, sha, productSha, governanceSha, runId = 51765949488, extraTransform }) {
@@ -127,6 +158,16 @@ test('P0 真实历史回归：第二轮真实候选报告与验证包全链路�
   const val3 = readValidation(51771900590, t);
   const val1 = readValidation(51756304416, t);
 
+  // 真实历史包只有 10 个稳定性目标：按现行门禁原样必须被拒绝，不得直接用于发布复用
+  assert.equal(val2.manifest.gates.find(gate => gate.id === 'winStability').targets.length, HISTORICAL_TARGET_COUNT / 2);
+  await assertHistoricalBundleRejected(val2, { runId: 51765932581, sha: SHA_RUN2 });
+  await assertHistoricalBundleRejected(val3, { runId: 51771900590, sha: SHA_RUN3 });
+
+  // 补齐到现行目标集合后，同一批真实报告 + 克隆的新增目标必须通过完整交叉校验
+  for (const val of [val2, val3]) {
+    const { added } = upgradeValidationBundle(val.dir);
+    assert.equal(added.length, allStabilityTargets().length - HISTORICAL_TARGET_COUNT);
+  }
   await verifyValidationBundle({
     directory: val2.dir, version: VERSION, sha: SHA_RUN2, repository: REPO,
     runId: 51765932581, now: NOW,
@@ -169,7 +210,7 @@ test('P0 真实历史回归：第二轮真实候选报告与验证包全链路�
     directory: fixture.reportDir, version: VERSION, sha: SHA_RUN2, runId: 51765949488,
     repository: REPO, publicKeyPem: fixture.publicKeyPem, now: new Date(),
   });
-  assert.equal(result.report.stabilityReports.length, 10);
+  assert.equal(result.report.stabilityReports.length, allStabilityTargets().length);
 });
 
 const tCleanupRoots = new Set();
@@ -221,15 +262,25 @@ test('P0 finalize 自检前移：全复用（51756304416）、混合复用（517
     const val = readValidation(item.runId, t);
     const planDir = unpack(t, `plan-${item.runId}.tar.gz`);
     const plan = JSON.parse(readFileSync(join(planDir, 'evidence-plan.json'), 'utf8'));
-    const newRoot = stageFreshTargetsFromBundle(val.dir, val.manifest, plan);
-    const output = join(tempDir(t), `out-${item.runId}`);
-    const result = await finalizeValidationEvidence({
-      plan, newRoot, reusedRoot: join(planDir, 'reusable-evidence'),
+    const reusedRoot = join(planDir, 'reusable-evidence');
+    const finalize = (newRoot, evidencePlan, output) => finalizeValidationEvidence({
+      plan: evidencePlan, newRoot, reusedRoot,
       output, attemptAudit: { ok: true, violations: [] },
       version: VERSION, sha: item.sha, repository: REPO,
       runId: item.runId, runAttempt: 1, jobsForRun,
       now: new Date('2026-12-25T10:50:00Z'),
     });
+    // 历史计划早于新增目标：原样 finalize 必须在生成可上传清单前拒绝
+    await assert.rejects(
+      finalize(stageFreshTargetsFromBundle(val.dir, val.manifest, plan), plan, join(tempDir(t), `out-raw-${item.runId}`)),
+      /证据计划缺少稳定性目标：(?:mac|win)Stability\/(?:context-delivery-recovery|workflow-rework-recovery)/u,
+    );
+    // 补齐后的包与计划：历史目标按原计划复用或新跑；新增目标跟随同门禁的兄弟目标，复用则克隆其暂存证据
+    const { manifest } = upgradeValidationBundle(val.dir);
+    upgradeEvidencePlan(plan, manifest, { reusedRoot });
+    const newRoot = stageFreshTargetsFromBundle(val.dir, manifest, plan);
+    const output = join(tempDir(t), `out-${item.runId}`);
+    const result = await finalize(newRoot, plan, output);
     await verifyValidationBundle({
       directory: output, version: VERSION, sha: item.sha, repository: REPO,
       runId: item.runId, jobsForRun, now: new Date('2026-12-25T10:50:00Z'),
@@ -253,7 +304,7 @@ test('P0 finalize 自检前移：全复用（51756304416）、混合复用（517
     if (item.label === '混合复用') {
       mixedOut = { dir: val.dir, manifest: result };
       mixedPlan = { plan, planDir };
-      mixedReusedRoot = join(planDir, 'reusable-evidence');
+      mixedReusedRoot = reusedRoot;
     }
   }
 
@@ -287,6 +338,8 @@ test('P0 内容级校验负向矩阵：缺文件、错 Job ID、目标缺失、�
   const val1 = readValidation(51756304416, t);
   const val2 = readValidation(51765932581, t);
   const jobsForRun = loadJobsMap(t);
+  await assertHistoricalBundleRejected(val2, { runId: 51765932581, sha: SHA_RUN2 });
+  val2.manifest = upgradeValidationBundle(val2.dir).manifest;
   const baseOpts = {
     directory: val2.dir, version: VERSION, sha: SHA_RUN2, repository: REPO,
     runId: 51765932581, now: NOW,
@@ -385,7 +438,7 @@ test('P0 内容级校验负向矩阵：缺文件、错 Job ID、目标缺失、�
   }, /未在原始来源清单登记|重复|挪用|数量不一致/u);
 });
 
-test('P1 跨 SHA 从正式 Release Validation 精确复用：32addda→aea0595 十个目标全部可复用，保留原始身份与有效期', t => {
+test('P1 跨 SHA 从正式 Release Validation 精确复用：32addda→aea0595 补齐后的现行目标全部可复用，保留原始身份与有效期', t => {
   return (async () => {
     const jobsDir = unpack(t, 'source-jobs.tar.gz');
     const jobsMap = new Map();
@@ -395,13 +448,26 @@ test('P1 跨 SHA 从正式 Release Validation 精确复用：32addda→aea0595 �
     }
     const jobsForRun = (r, a) => jobsMap.get(`${Number(r)}/${Number(a)}`) || [];
 
+    // 历史修订上不存在新增目标的测试文件：现行目标指纹无法在历史修订上计算，跨 SHA 复用必须被拒绝
+    assert.throws(() => fingerprintsAtRevision(SHA_RUN3), /稳定性目标测试文件不存在/u);
+
     const valDir = unpack(t, 'validation-51765932581.tar.gz');
-    const bundleManifest = JSON.parse(readFileSync(join(valDir, 'validation-manifest.json'), 'utf8'));
+    const bundleManifest = upgradeValidationBundle(valDir).manifest;
     const bundleArtifact = {
       id: 17841074883,
       name: `creaone-validation-${VERSION}-${SHA_RUN2}`,
     };
-    const fingerprints = historicalFingerprints(SHA_RUN3);
+    // 正向路径：补齐后的包自带现行目标指纹，发布修订与来源闭包一致时全部复用
+    const fingerprints = bundleFingerprints(bundleManifest);
+    // 生产侧 fail-safe：来源修订算不出指纹时，该平台全部目标都不可复用
+    for (const platform of ['win32', 'darwin']) {
+      assert.deepEqual(stabilityReuseBlockedTargets({
+        sourceSha: SHA_RUN2, releaseSha: SHA_RUN3, platform,
+        changedPathsForRevisions: () => [],
+        fingerprintsForRevision: fingerprintsAtRevision,
+        releaseFingerprints: fingerprints.stability,
+      }), stabilityTargetIds(platform));
+    }
     const candidatesByGate = {};
     for (const gate of releaseGates) {
       candidatesByGate[gate.id] = gate.suite === 'stability'
@@ -512,8 +578,11 @@ test('P1 跨 SHA 从正式 Release Validation 精确复用：32addda→aea0595 �
 
 test('P1 跨验证包单目标提取 → stageReusedTargetEvidence → finalize 完整闭环（原始来源身份保留）', async t => {
   const jobsForRun = loadJobsMap(t);
-  const val2 = readValidation(51765932581, t);
-  const fingerprints = historicalFingerprints(SHA_RUN3);
+  const val2 = readUpgradedValidation(51765932581, t);
+  // 全量门禁沿用 aea0595 那次计划的选择记录，全量指纹必须与那份计划一致；稳定性指纹取补齐后的包
+  const historicalPlan = JSON.parse(readFileSync(
+    join(unpack(t, 'plan-51771900590.tar.gz'), 'evidence-plan.json'), 'utf8'));
+  const fingerprints = { full: historicalPlan.fingerprints.full, stability: bundleFingerprints(val2.manifest).stability };
   const bundleArtifact = { id: 17841074883, name: `creaone-validation-${VERSION}-${SHA_RUN2}` };
   const candidatesByGate = { linuxFull: [], winFull: [], macFull: [] };
   for (const gate of releaseGates.filter(g => g.suite === 'stability')) {
@@ -545,8 +614,7 @@ test('P1 跨验证包单目标提取 → stageReusedTargetEvidence → finalize 
   }
   // 三个 full 门禁在 val3 中已通过，作为 fresh/reused 输入（full 复用自有 SHA 证据）
   const val3 = readValidation(51771900590, t);
-  const fullPlan = JSON.parse(readFileSync(
-    join(unpack(t, 'plan-51771900590.tar.gz'), 'evidence-plan.json'), 'utf8')).gates;
+  const fullPlan = historicalPlan.gates;
   for (const id of ['linuxFull', 'winFull', 'macFull']) {
     plan.gates[id].action = fullPlan[id].action;
     plan.gates[id].selection = fullPlan[id].selection;
@@ -565,7 +633,7 @@ test('P1 跨验证包单目标提取 → stageReusedTargetEvidence → finalize 
     runId: 99999999, jobsForRun, now: new Date('2026-12-25T10:55:00Z'),
   });
   const winTargets = finalManifest.gates.find(g => g.id === 'winStability').targets;
-  assert.equal(winTargets.length, 5);
+  assert.equal(winTargets.length, allStabilityTargets().filter(target => target.platform === 'win32').length);
   for (const target of winTargets) {
     assert.ok(target.sourceSha === SHA_RUN2 || Number(target.runId) === 51759526830);
     assert.ok([51765932581, 51759526830].includes(Number(target.runId)));
@@ -584,22 +652,28 @@ test('P1 风险映射与 ci-plan：activity-workspace-routes 精确映射、治�
   assert.ok(routes.tests.includes('test/task-history.test.mjs'));
   assert.equal(routes.stability, false);
 
-  // 有真实闭包指纹时，发布 workflow / 治理脚本变更不改变稳定性目标指纹 -> 0 目标重跑
-  const before = historicalFingerprints(SHA_RUN2);
-  const after = historicalFingerprints(SHA_RUN3);
-  const govPlan = planCi([
+  // 治理脚本不在任何稳定性目标的闭包内：只改这些文件时全量指纹变化、目标指纹不变 -> 0 目标重跑
+  const governance = [
     'scripts/build-candidate-report.mjs',
     'scripts/release-gate.mjs',
     'scripts/verify-release-validation.mjs',
     'test/release-governance.test.mjs',
-  ], { baseFingerprints: before, headFingerprints: after });
+  ];
+  const before = computeReleaseFingerprints();
+  const closureFiles = new Set(Object.values(before.stability).flatMap(group =>
+    Object.values(group).flatMap(fingerprint => fingerprint.files.map(file => file.path))));
+  for (const file of governance) {
+    assert.equal(closureFiles.has(file), false, `${file} 不应进入稳定性目标闭包`);
+  }
+  const after = { ...before, full: { ...before.full, value: 'f'.repeat(64) } };
+  const govPlan = planCi(governance, { baseFingerprints: before, headFingerprints: after });
   assert.equal(govPlan.full, true);
   assert.deepEqual(govPlan.stabilityTargets, []);
 
   // 未知源码文件仍走保守全量与全部稳定性目标
   const unknown = planCi(['src/new-unmapped-area/service.ts']);
   assert.equal(unknown.full, true);
-  assert.equal(unknown.stabilityTargets.length, 10);
+  assert.equal(unknown.stabilityTargets.length, allStabilityTargets().length);
 });
 
 test('P1 Runner 未分配与真实测试失败分离：同 run 有限退避续跑失败作业，真实失败保留不自动重试', async () => {
@@ -766,7 +840,7 @@ test('P1 自动续跑与治理恢复状态机：同 SHA 已有成功候选则复
 });
 
 test('P1 候选 run/bundle 的来源身份：治理恢复不冒充新 SHA，错误 SHA/来源仓库仍拒绝', async t => {
-  const val2 = readValidation(51765932581, t);
+  const val2 = readUpgradedValidation(51765932581, t);
   const fixture = await stageCandidateFromRealReports(t, {
     validationDir: val2.dir, sha: SHA_RUN3, productSha: SHA_RUN2, governanceSha: SHA_RUN3,
     runId: 51800000001,
@@ -874,10 +948,10 @@ console.log('{}');
   }
 });
 
-test('审查闭环 2：真实验证包 51765932581 选出的 10 个跨 SHA 目标全部经 findStagedCandidate 找到并成功暂存', t => {
-  const val2 = readValidation(51765932581, t);
+test('审查闭环 2：真实验证包 51765932581 补齐后选出的全部跨 SHA 目标均经 findStagedCandidate 找到并成功暂存', t => {
+  const val2 = readUpgradedValidation(51765932581, t);
   const jobsForRun = loadJobsMap(t);
-  const fingerprints = historicalFingerprints(SHA_RUN3);
+  const fingerprints = bundleFingerprints(val2.manifest);
   const bundleArtifact = { id: 17841074883, name: `creaone-validation-${VERSION}-${SHA_RUN2}` };
   const candidatesByGate = { linuxFull: [], winFull: [], macFull: [] };
   for (const gate of releaseGates.filter(g => g.suite === 'stability')) {
@@ -910,7 +984,7 @@ test('审查闭环 2：真实验证包 51765932581 选出的 10 个跨 SHA 目�
       stagedCount += 1;
     }
   }
-  assert.equal(stagedCount, 10);
+  assert.equal(stagedCount, allStabilityTargets().length);
 });
 
 test('审查闭环 3 与 P2：validation-preflight 在 set -u 下执行真实 Bash 脚本；可复用 Mac 时不申请 macos-15 Runner', async t => {
