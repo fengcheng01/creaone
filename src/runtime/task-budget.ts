@@ -336,6 +336,11 @@ export interface PersistedTaskBudgetRecord {
   archivedTurnConversionLedgers?: Record<string, ArchivedConversionLedger>;
   /** 已淘汰但仍需幂等去重的历史请求 ID 与来源（轻量映射，防止淘汰后重放重复结算）。 */
   archivedSettledRequestIds?: Record<string, PersistedSettledRequestState['source']>;
+  /**
+   * 已淘汰出 512 窗口但仍可能收到真实补报或更权威覆盖的历史请求可校正基线（含旧 Token、费用、冻结快照与阶段/轮次归属）。
+   * 已达最高权威（relay）且完整已知的请求不再保留基线，仅保留 archivedSettledRequestIds 永久幂等拦截。
+   */
+  archivedCorrectableRequests?: Record<string, PersistedSettledRequestState>;
   /** 已淘汰非合成请求的按 turnKey 累计 Token（保证 applyReconciledDelta 跨淘汰守恒）。 */
   archivedTurnKeyTotals?: Record<string, {
     inputTokens: number;
@@ -401,6 +406,21 @@ export interface TaskBudgetReservation {
 const MAX_RECENT_REQUESTS = 200;
 const MAX_SETTLED_REQUESTS = 512;
 const MAX_RECONCILED_TURNS = 128;
+/** 结算来源权威度排序：数值越大越权威，低权威重复上报绝不覆盖高权威结果。 */
+const SOURCE_AUTHORITY: Record<PersistedSettledRequestState['source'], number> = {
+  estimated: 0,
+  cli: 1,
+  adapter: 2,
+  provider: 3,
+  relay: 4,
+};
+
+/** 判断已淘汰历史请求是否仍需保留可校正基线（未达最高权威终态或含未知/估算/部分字段）。 */
+function isCorrectableSettledRequest(state: PersistedSettledRequestState): boolean {
+  if (!state.hasUsage || !state.costKnown || state.usageEstimated === true) return true;
+  if (state.costBreakdown?.status === 'unknown' || state.costBreakdown?.status === 'partial') return true;
+  return SOURCE_AUTHORITY[state.source] < SOURCE_AUTHORITY.relay;
+}
 const DEFAULT_CONSERVATIVE_OUTPUT_RESERVE = 1024;
 /** 字节近似估算（bytes/4）面对中文、JSON 与工具 schema 易低估，发送前按 1.2x 上浮预留。 */
 const INPUT_ESTIMATE_SAFETY_FACTOR = 1.2;
@@ -880,6 +900,12 @@ export class TaskBudgetLedger {
 
       record.archivedSettledRequestIds ??= {};
       record.archivedSettledRequestIds[evictedId] = evicted.source;
+      if (isCorrectableSettledRequest(evicted)) {
+        record.archivedCorrectableRequests ??= {};
+        record.archivedCorrectableRequests[evictedId] = structuredClone(evicted);
+      } else if (record.archivedCorrectableRequests) {
+        delete record.archivedCorrectableRequests[evictedId];
+      }
 
       if (evicted.costBreakdown) {
         record.archivedCostSummary ??= emptyMultiCurrencyCostSummary();
@@ -1725,9 +1751,14 @@ export class TaskBudgetLedger {
     }
 
     const existing = record.settledRequests[requestId];
+    const archivedBaseline = !existing ? record.archivedCorrectableRequests?.[requestId] : undefined;
+    const archivedOnlySource = !existing && !archivedBaseline && record.archivedSettledRequestIds && Object.hasOwn(record.archivedSettledRequestIds, requestId)
+      ? record.archivedSettledRequestIds[requestId]
+      : undefined;
+    const prior = existing ?? archivedBaseline;
 
-    // 已被淘汰出有限窗口的历史请求仍须幂等去重，防止重放造成重复计费或双计请求次数。
-    if (!existing && record.archivedSettledRequestIds && Object.hasOwn(record.archivedSettledRequestIds, requestId)) {
+    // 1. 已完整归档且不可再校正的历史请求：永久幂等拦截，杜绝重复计费或双计请求次数。
+    if (archivedOnlySource !== undefined) {
       this.pushRecentRequest(record, {
         requestId,
         at: new Date().toISOString(),
@@ -1746,8 +1777,8 @@ export class TaskBudgetLedger {
       return;
     }
 
-    // 同一请求已被高权威 Relay 计量时，抑制 Adapter/CLI 重复累计。
-    if (existing && existing.source === 'relay' && usage.source !== 'relay') {
+    // 2. 低权威来源重复上报：禁止覆盖更高权威（如 relay/provider）的已有结算。
+    if (prior && SOURCE_AUTHORITY[usage.source] < SOURCE_AUTHORITY[prior.source]) {
       this.pushRecentRequest(record, {
         requestId,
         at: new Date().toISOString(),
@@ -1773,6 +1804,7 @@ export class TaskBudgetLedger {
       (input !== undefined ? Math.max(0, input - (read ?? 0) - (creation ?? 0)) : undefined);
     const output = finiteNonNegative(usage.outputTokens);
     const isEstimatedUsage = usage.source === 'estimated' || usage.usageEstimated === true;
+    const isAuthorityUpgrade = Boolean(prior && SOURCE_AUTHORITY[usage.source] > SOURCE_AUTHORITY[prior.source]);
     // 无供应商实报 usage 的纯本地估算结果不计入“已实报”，以完整保留保守预算守卫下界。
     const hasUsage = (input !== undefined || output !== undefined) && !isEstimatedUsage;
 
@@ -1794,12 +1826,12 @@ export class TaskBudgetLedger {
     const effectiveModelId = reportedActualModel || reservation.context.modelId || recoveredInFlight?.modelId;
 
     // 冻结优先级：
-    // 1. 同一 requestId 已结算记录中已冻结的快照（含显式 null 未知）；
+    // 1. 同一 requestId 已结算/已归档基线中已冻结的快照（含显式 null 未知）；
     // 2. 请求启动时预留冻结的快照（仅动态路由 auto/*、group/* 在启动未知且首次报出明确 actualModelId 时允许按实际模型解析一次）；
     // 3. 既无已结算也无在途预留（无预留观察/合成对账）时，按当前上下文解析并冻结。
     let frozenPricingRecord: ModelPricingRecord | null | undefined;
-    if (existing && existing.pricingSnapshot !== undefined) {
-      frozenPricingRecord = existing.pricingSnapshot;
+    if (prior && prior.pricingSnapshot !== undefined) {
+      frozenPricingRecord = prior.pricingSnapshot;
     } else if (inFlightFrozenSnapshot !== undefined) {
       if (
         inFlightFrozenSnapshot === null &&
@@ -1832,17 +1864,17 @@ export class TaskBudgetLedger {
       }
     }
     const rawCostBreakdown: RequestCostBreakdown = computeNormalizedRequestCost(frozenPricingRecord ?? undefined, {
-      inputTokens: input ?? existing?.inputTokens,
-      uncachedInputTokens: uncached ?? existing?.uncachedInputTokens,
-      cacheReadInputTokens: read ?? (existing?.cacheReported ? existing.cacheReadTokens : undefined),
-      cacheCreationInputTokens: creation ?? (existing?.cacheCreationReported ? existing.cacheCreationTokens : undefined),
-      outputTokens: output ?? existing?.outputTokens,
-      cacheReported: Boolean(usage.cacheReported || existing?.cacheReported),
-      cacheCreationReported: Boolean(usage.cacheCreationReported || existing?.cacheCreationReported),
+      inputTokens: isAuthorityUpgrade ? (input ?? prior?.inputTokens) : (input ?? prior?.inputTokens),
+      uncachedInputTokens: isAuthorityUpgrade ? uncached : (uncached ?? prior?.uncachedInputTokens),
+      cacheReadInputTokens: isAuthorityUpgrade ? read : (read ?? (prior?.cacheReported ? prior.cacheReadTokens : undefined)),
+      cacheCreationInputTokens: isAuthorityUpgrade ? creation : (creation ?? (prior?.cacheCreationReported ? prior.cacheCreationTokens : undefined)),
+      outputTokens: isAuthorityUpgrade ? (output ?? prior?.outputTokens) : (output ?? prior?.outputTokens),
+      cacheReported: isAuthorityUpgrade ? Boolean(usage.cacheReported) : Boolean(usage.cacheReported || prior?.cacheReported),
+      cacheCreationReported: isAuthorityUpgrade ? Boolean(usage.cacheCreationReported) : Boolean(usage.cacheCreationReported || prior?.cacheCreationReported),
       usageEstimated: isEstimatedUsage,
     });
-    // 结算时冻结汇率快照（仅作为历史换算依据，不覆盖已冻结的历史快照，也不修改原始币种金额）。
-    const frozenRates = existing?.costBreakdown?.exchangeRatesSnapshot
+    // 结算时冻结汇率快照（优先沿用已冻结的历史快照，绝不被现时汇率覆盖，也不修改原始币种金额）。
+    const frozenRates = prior?.costBreakdown?.exchangeRatesSnapshot
       ?? this.exchangeRateProvider?.()?.map(r => ({ ...r }));
     const costBreakdown: RequestCostBreakdown = frozenRates?.length
       ? { ...rawCostBreakdown, exchangeRatesSnapshot: frozenRates }
@@ -1860,24 +1892,37 @@ export class TaskBudgetLedger {
     const effectivePhase = usage.outcome === 'error' ? 'failed_attempt' : (reservation.context.phase ?? 'main');
     const item = this.ensureBreakdown(record, { ...reservation.context, phase: effectivePhase });
 
-    if (existing && existing.source === usage.source) {
-      // 同来源流式快照更新：不增加请求次数，仅合并正向差值，杜绝重复计次与漏计后续增量。
-      const newInput = input ?? existing.inputTokens;
-      const newRead = read ?? existing.cacheReadTokens;
-      const newCreation = creation ?? existing.cacheCreationTokens;
-      const newUncached = uncached ?? existing.uncachedInputTokens;
-      const newOutput = output ?? existing.outputTokens;
-      const newCost = cost ?? existing.costUsd;
+    if (prior) {
+      // 同源补报或更权威来源覆盖（支持窗口内明细与已归档基线）：不增加请求次数，按差额精准校正。
+      const newInput = isAuthorityUpgrade ? (input ?? prior.inputTokens) : Math.max(prior.inputTokens, input ?? prior.inputTokens);
+      const newRead = isAuthorityUpgrade
+        ? (usage.cacheReported ? (read ?? 0) : 0)
+        : Math.max(prior.cacheReadTokens, read ?? prior.cacheReadTokens);
+      const newCreation = isAuthorityUpgrade
+        ? (usage.cacheCreationReported ? (creation ?? 0) : 0)
+        : Math.max(prior.cacheCreationTokens, creation ?? prior.cacheCreationTokens);
+      const newUncached = isAuthorityUpgrade
+        ? (uncached ?? Math.max(0, newInput - newRead - newCreation))
+        : Math.max(prior.uncachedInputTokens, uncached ?? prior.uncachedInputTokens);
+      const newOutput = isAuthorityUpgrade ? (output ?? prior.outputTokens) : Math.max(prior.outputTokens, output ?? prior.outputTokens);
+      const newCost = isAuthorityUpgrade ? (cost ?? prior.costUsd) : Math.max(prior.costUsd, cost ?? prior.costUsd);
 
-      const deltaInput = Math.max(0, newInput - existing.inputTokens);
-      const deltaRead = Math.max(0, newRead - existing.cacheReadTokens);
-      const deltaCreation = Math.max(0, newCreation - existing.cacheCreationTokens);
-      const deltaUncached = Math.max(0, newUncached - existing.uncachedInputTokens);
-      const deltaOutput = Math.max(0, newOutput - existing.outputTokens);
-      const deltaCost = Math.max(0, newCost - existing.costUsd);
-      const hasDelta = deltaInput > 0 || deltaRead > 0 || deltaCreation > 0 || deltaUncached > 0 || deltaOutput > 0 || deltaCost > 0;
+      const deltaInput = newInput - prior.inputTokens;
+      const deltaRead = newRead - prior.cacheReadTokens;
+      const deltaCreation = newCreation - prior.cacheCreationTokens;
+      const deltaUncached = newUncached - prior.uncachedInputTokens;
+      const deltaOutput = newOutput - prior.outputTokens;
+      const deltaCost = newCost - prior.costUsd;
+      const gainedUsage = !prior.hasUsage && hasUsage;
+      const gainedCostKnown = !prior.costKnown && cost !== undefined;
+      const gainedCacheReported = !prior.cacheReported && Boolean(usage.cacheReported);
+      const breakdownStatusChanged = prior.costBreakdown?.status !== costBreakdown.status;
+      const hasMeaningfulChange = isAuthorityUpgrade ||
+        deltaInput !== 0 || deltaRead !== 0 || deltaCreation !== 0 ||
+        deltaUncached !== 0 || deltaOutput !== 0 || deltaCost !== 0 ||
+        gainedUsage || gainedCostKnown || gainedCacheReported || breakdownStatusChanged;
 
-      if (!hasDelta && (existing.hasUsage || !hasUsage)) {
+      if (!hasMeaningfulChange) {
         this.pushRecentRequest(record, {
           requestId,
           at: new Date().toISOString(),
@@ -1896,81 +1941,160 @@ export class TaskBudgetLedger {
         return;
       }
 
-      if (!existing.hasUsage && hasUsage) {
+      const oldBreakdown = prior.costBreakdown ? structuredClone(prior.costBreakdown) : undefined;
+      const targetItem = record.breakdowns[prior.breakdownKey] ?? item;
+
+      if (gainedUsage) {
         record.usageUnknownRequests = Math.max(0, record.usageUnknownRequests - 1);
         record.usageKnownRequests += 1;
-        record.estimatedFallbackInputTokens = Math.max(0, (record.estimatedFallbackInputTokens ?? 0) - existing.estimatedFallbackInputTokens);
-        record.estimatedFallbackUncachedTokens = Math.max(0, (record.estimatedFallbackUncachedTokens ?? 0) - existing.estimatedFallbackUncachedTokens);
-        record.estimatedFallbackCostUsd = Math.max(0, (record.estimatedFallbackCostUsd ?? 0) - existing.estimatedFallbackCostUsd);
-        existing.estimatedFallbackInputTokens = 0;
-        existing.estimatedFallbackUncachedTokens = 0;
-        existing.estimatedFallbackCostUsd = 0;
-        existing.hasUsage = true;
+        record.estimatedFallbackInputTokens = Math.max(0, (record.estimatedFallbackInputTokens ?? 0) - prior.estimatedFallbackInputTokens);
+        record.estimatedFallbackUncachedTokens = Math.max(0, (record.estimatedFallbackUncachedTokens ?? 0) - prior.estimatedFallbackUncachedTokens);
+        record.estimatedFallbackCostUsd = Math.max(0, (record.estimatedFallbackCostUsd ?? 0) - prior.estimatedFallbackCostUsd);
+        prior.estimatedFallbackInputTokens = 0;
+        prior.estimatedFallbackUncachedTokens = 0;
+        prior.estimatedFallbackCostUsd = 0;
+        prior.hasUsage = true;
       }
 
-      record.totalInputTokens += deltaInput;
-      record.uncachedInputTokens += deltaUncached;
-      record.cacheReadTokens += deltaRead;
-      record.cacheCreationTokens += deltaCreation;
-      record.outputTokens += deltaOutput;
-      if (usage.cacheReported && deltaInput > 0) {
-        if (!existing.cacheReported) {
-          record.reportedCacheRequests += 1;
-          record.reportedInputTokens += newInput;
-        } else {
-          record.reportedInputTokens += deltaInput;
-        }
-        existing.cacheReported = true;
-      } else if (usage.cacheReported && !existing.cacheReported && newInput > 0) {
+      record.totalInputTokens = Math.max(0, record.totalInputTokens + deltaInput);
+      record.uncachedInputTokens = Math.max(0, record.uncachedInputTokens + deltaUncached);
+      record.cacheReadTokens = Math.max(0, record.cacheReadTokens + deltaRead);
+      record.cacheCreationTokens = Math.max(0, record.cacheCreationTokens + deltaCreation);
+      record.outputTokens = Math.max(0, record.outputTokens + deltaOutput);
+      if (usage.cacheReported && !prior.cacheReported && newInput > 0) {
         record.reportedCacheRequests += 1;
         record.reportedInputTokens += newInput;
-        existing.cacheReported = true;
-      }
-      if (deltaCost > 0) {
-        if (!existing.costKnown && cost !== undefined) {
-          record.unknownCostRequests = Math.max(0, record.unknownCostRequests - 1);
-          record.knownCostRequests += 1;
-          existing.costKnown = true;
+        if (prior.inputTokens > 0) {
+          record.unreportedCacheRequests = Math.max(0, record.unreportedCacheRequests - 1);
         }
-        record.knownCostSumUsd += deltaCost;
+        prior.cacheReported = true;
+      } else if (prior.cacheReported && deltaInput !== 0) {
+        record.reportedInputTokens = Math.max(0, record.reportedInputTokens + deltaInput);
       }
 
-      item.inputTokens += deltaInput;
-      item.uncachedInputTokens += deltaUncached;
-      item.cacheReadTokens += deltaRead;
-      item.cacheCreationTokens += deltaCreation;
-      item.outputTokens += deltaOutput;
-      if (deltaCost > 0) {
-        item.knownCostUsd = Math.round(((item.knownCostUsd ?? 0) + deltaCost) * 1_000_000) / 1_000_000;
-        const settledCostStatus: TaskCostStatus = pricingVerified && !record.unverifiedPricingSeen ? 'exact' : 'estimated';
-        if (item.costStatus === 'unknown' || (item.costStatus === 'exact' && settledCostStatus === 'estimated')) {
-          item.costStatus = settledCostStatus;
-        }
-      }
-      if (existing.cacheReported && item.inputTokens > 0) {
-        item.cacheHitRate = Math.min(100, Math.round((item.cacheReadTokens / item.inputTokens) * 1000) / 10);
+      if (gainedCostKnown) {
+        record.unknownCostRequests = Math.max(0, record.unknownCostRequests - 1);
+        record.knownCostRequests += 1;
+        record.knownCostSumUsd = Math.max(0, record.knownCostSumUsd + (cost ?? 0));
+        prior.costKnown = true;
+      } else if (prior.costKnown && cost !== undefined && deltaCost !== 0) {
+        record.knownCostSumUsd = Math.max(0, record.knownCostSumUsd + deltaCost);
       }
 
-      existing.inputTokens = newInput;
-      existing.uncachedInputTokens = newUncached;
-      existing.cacheReadTokens = newRead;
-      existing.cacheCreationTokens = newCreation;
-      existing.outputTokens = newOutput;
-      existing.costUsd = newCost;
-      if (existing.pricingSnapshot === undefined) {
-        existing.pricingSnapshot = frozenPricingRecord ? structuredClone(frozenPricingRecord) : null;
+      targetItem.inputTokens = Math.max(0, targetItem.inputTokens + deltaInput);
+      targetItem.uncachedInputTokens = Math.max(0, targetItem.uncachedInputTokens + deltaUncached);
+      targetItem.cacheReadTokens = Math.max(0, targetItem.cacheReadTokens + deltaRead);
+      targetItem.cacheCreationTokens = Math.max(0, targetItem.cacheCreationTokens + deltaCreation);
+      targetItem.outputTokens = Math.max(0, targetItem.outputTokens + deltaOutput);
+      if (gainedCostKnown || deltaCost !== 0) {
+        const appliedCostDelta = gainedCostKnown ? (cost ?? 0) : deltaCost;
+        targetItem.knownCostUsd = Math.max(0, Math.round(((targetItem.knownCostUsd ?? 0) + appliedCostDelta) * 1_000_000) / 1_000_000);
+        const settledCostStatus: TaskCostStatus = pricingVerified && !record.unverifiedPricingSeen && !isEstimatedUsage ? 'exact' : 'estimated';
+        if (targetItem.costStatus === 'unknown' || (targetItem.costStatus === 'exact' && settledCostStatus === 'estimated')) {
+          targetItem.costStatus = settledCostStatus;
+        }
       }
-      existing.costBreakdown = costBreakdown;
-      existing.usageEstimated = isEstimatedUsage ? true : undefined;
-      if (usage.actualModelId) existing.actualModelId = usage.actualModelId;
-      if (reservation.context.turnId && !existing.turnId) existing.turnId = reservation.context.turnId;
-      if (usage.turnKey && !existing.turnKey) existing.turnKey = usage.turnKey;
-      existing.updatedAt = new Date().toISOString();
+      if (prior.cacheReported && targetItem.inputTokens > 0) {
+        targetItem.cacheHitRate = Math.min(100, Math.round((targetItem.cacheReadTokens / targetItem.inputTokens) * 1000) / 10);
+      }
+      if (gainedUsage) {
+        targetItem.usageCompleteness = record.usageUnknownRequests === 0 ? 'complete' : 'partial';
+      }
+
+      prior.source = usage.source;
+      prior.inputTokens = newInput;
+      prior.uncachedInputTokens = newUncached;
+      prior.cacheReadTokens = newRead;
+      prior.cacheCreationTokens = newCreation;
+      prior.outputTokens = newOutput;
+      prior.costUsd = newCost;
+      if (prior.pricingSnapshot === undefined) {
+        prior.pricingSnapshot = frozenPricingRecord ? structuredClone(frozenPricingRecord) : null;
+      }
+      // 保留最准确的归属并更新冻结后的费用分项。
+      const finalBreakdown = existing ? costBreakdown : (
+        oldBreakdown?.exchangeRatesSnapshot?.length && !costBreakdown.exchangeRatesSnapshot?.length
+          ? { ...costBreakdown, exchangeRatesSnapshot: oldBreakdown.exchangeRatesSnapshot }
+          : costBreakdown
+      );
+      prior.costBreakdown = finalBreakdown;
+      prior.usageEstimated = isEstimatedUsage ? true : undefined;
+      if (usage.cacheCreationReported) prior.cacheCreationReported = true;
+      if (usage.actualModelId) prior.actualModelId = usage.actualModelId;
+      if (reservation.context.turnId && !prior.turnId) prior.turnId = reservation.context.turnId;
+      if (usage.turnKey && !prior.turnKey) prior.turnKey = usage.turnKey;
+      prior.updatedAt = new Date().toISOString();
+
+      if (!existing && archivedBaseline) {
+        // 对位校正归档汇总层（严格减旧加新，保证原币种、阶段、轮次与冻结汇率换算全部守恒）。
+        const targetBreakdownKey = prior.breakdownKey;
+        const targetTurnId = prior.turnId;
+        if (oldBreakdown) {
+          if (record.archivedCostSummary) {
+            addBreakdownToCostSummary(record.archivedCostSummary, oldBreakdown, -1);
+          }
+          if (record.archivedBreakdownCostSummaries?.[targetBreakdownKey]) {
+            addBreakdownToCostSummary(record.archivedBreakdownCostSummaries[targetBreakdownKey], oldBreakdown, -1);
+          }
+          if (record.archivedConversionLedger) {
+            addBreakdownToArchivedConversionLedger(record.archivedConversionLedger, oldBreakdown, undefined, -1);
+          }
+          if (targetTurnId) {
+            if (record.archivedTurnCostSummaries?.[targetTurnId]) {
+              addBreakdownToCostSummary(record.archivedTurnCostSummaries[targetTurnId], oldBreakdown, -1);
+            }
+            if (record.archivedTurnConversionLedgers?.[targetTurnId]) {
+              addBreakdownToArchivedConversionLedger(record.archivedTurnConversionLedgers[targetTurnId], oldBreakdown, undefined, -1);
+            }
+          }
+        }
+        record.archivedCostSummary ??= emptyMultiCurrencyCostSummary();
+        addBreakdownToCostSummary(record.archivedCostSummary, finalBreakdown, 1);
+
+        record.archivedBreakdownCostSummaries ??= {};
+        const bArchived = record.archivedBreakdownCostSummaries[targetBreakdownKey] ?? emptyMultiCurrencyCostSummary();
+        addBreakdownToCostSummary(bArchived, finalBreakdown, 1);
+        record.archivedBreakdownCostSummaries[targetBreakdownKey] = bArchived;
+
+        record.archivedConversionLedger ??= {};
+        addBreakdownToArchivedConversionLedger(record.archivedConversionLedger, finalBreakdown);
+
+        if (targetTurnId) {
+          record.archivedTurnCostSummaries ??= {};
+          const tArchived = record.archivedTurnCostSummaries[targetTurnId] ?? emptyMultiCurrencyCostSummary();
+          addBreakdownToCostSummary(tArchived, finalBreakdown, 1);
+          record.archivedTurnCostSummaries[targetTurnId] = tArchived;
+
+          record.archivedTurnConversionLedgers ??= {};
+          const tLedger = record.archivedTurnConversionLedgers[targetTurnId] ?? {};
+          addBreakdownToArchivedConversionLedger(tLedger, finalBreakdown);
+          record.archivedTurnConversionLedgers[targetTurnId] = tLedger;
+        }
+
+        if (!prior.isSynthetic && prior.turnKey && record.archivedTurnKeyTotals?.[prior.turnKey]) {
+          const tTotals = record.archivedTurnKeyTotals[prior.turnKey];
+          tTotals.inputTokens = Math.max(0, tTotals.inputTokens + deltaInput);
+          tTotals.uncachedInputTokens = Math.max(0, tTotals.uncachedInputTokens + deltaUncached);
+          tTotals.cacheReadTokens = Math.max(0, tTotals.cacheReadTokens + deltaRead);
+          tTotals.cacheCreationTokens = Math.max(0, tTotals.cacheCreationTokens + deltaCreation);
+          tTotals.outputTokens = Math.max(0, tTotals.outputTokens + deltaOutput);
+        }
+
+        record.archivedSettledRequestIds ??= {};
+        record.archivedSettledRequestIds[requestId] = prior.source;
+        if (isCorrectableSettledRequest(prior)) {
+          record.archivedCorrectableRequests ??= {};
+          record.archivedCorrectableRequests[requestId] = prior;
+        } else if (record.archivedCorrectableRequests) {
+          delete record.archivedCorrectableRequests[requestId];
+        }
+      }
+
       this.recomputeCostSummaries(record);
 
       this.pushRecentRequest(record, {
         requestId,
-        at: existing.updatedAt,
+        at: prior.updatedAt,
         phase: reservation.context.phase,
         stageId: reservation.context.stageId,
         harnessId: reservation.context.harnessId,
@@ -1983,8 +2107,9 @@ export class TaskBudgetLedger {
         cacheReadTokens: newRead,
         cacheCreationTokens: newCreation,
         outputTokens: newOutput,
-        cacheReported: existing.cacheReported,
-        ...(existing.costKnown ? { knownCostUsd: Math.round(newCost * 1_000_000) / 1_000_000 } : { costUnknown: true }),
+        cacheReported: prior.cacheReported,
+        ...(prior.costKnown ? { knownCostUsd: Math.round(newCost * 1_000_000) / 1_000_000 } : { costUnknown: true }),
+        costBreakdown: finalBreakdown,
         outcome: usage.outcome ?? 'complete',
       });
     } else {

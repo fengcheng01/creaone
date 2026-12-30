@@ -1058,7 +1058,8 @@ function exchangeRateKey(rate: ExchangeRateRef): string {
 }
 
 /**
- * 将一条被淘汰出有限明细窗口的历史请求并入冻结汇率归档账本（原地更新并返回）。
+ * 将一条被淘汰出有限明细窗口的历史请求并入或扣减自冻结汇率归档账本（原地更新并返回）。
+ * - multiplier=1：归档并入；multiplier=-1：归档请求收到补报或更权威覆盖时先撤销旧值再并入新值；
  * - 原币种等于目标币种时累加到 nativeTargetTotal，绝不重复换算；
  * - 异币种有冻结快照时立即按冻结汇率定点累加到 snapshotConvertedTotal，后续现时汇率变化永不改写；
  * - 异币种无冻结快照时累加原币种到 fallbackSourceTotals，展示时再按 fallbackRates 换算并标注 mixed/current_reference。
@@ -1067,6 +1068,7 @@ export function addBreakdownToArchivedConversionLedger(
   ledger: ArchivedConversionLedger,
   breakdown: RequestCostBreakdown,
   defaultTargetCurrencies: readonly string[] = ['USD', 'CNY'],
+  multiplier: 1 | -1 = 1,
 ): ArchivedConversionLedger {
   if (breakdown.total === null || !Number.isFinite(breakdown.total)) return ledger;
   const srcCurrency = normalizeCurrencyCode(breakdown.currency, 'USD');
@@ -1078,6 +1080,7 @@ export function addBreakdownToArchivedConversionLedger(
   for (const target of targets) {
     let bucket = ledger[target];
     if (!bucket) {
+      if (multiplier < 0) continue;
       bucket = {
         snapshotConvertedTotal: 0,
         snapshotRatesUsed: [],
@@ -1088,27 +1091,40 @@ export function addBreakdownToArchivedConversionLedger(
       ledger[target] = bucket;
     }
     if (srcCurrency === target) {
-      const scaled = Math.round(bucket.nativeTargetTotal * 100_000_000) + Math.round(breakdown.total * 100_000_000);
-      bucket.nativeTargetTotal = roundCostAmount(scaled / 100_000_000);
+      const scaled = Math.round(bucket.nativeTargetTotal * 100_000_000) + multiplier * Math.round(breakdown.total * 100_000_000);
+      bucket.nativeTargetTotal = Math.max(0, roundCostAmount(scaled / 100_000_000));
       continue;
     }
-    bucket.sawForeignCurrency = true;
     const snapRate = breakdown.exchangeRatesSnapshot?.find(r =>
       normalizeCurrencyCode(r.from) === srcCurrency &&
       normalizeCurrencyCode(r.to) === target &&
       Number.isFinite(r.rate) && r.rate > 0,
     );
     if (snapRate) {
-      const scaled = Math.round(bucket.snapshotConvertedTotal * 100_000_000) + Math.round(breakdown.total * snapRate.rate * 100_000_000);
-      bucket.snapshotConvertedTotal = roundCostAmount(scaled / 100_000_000);
-      const key = exchangeRateKey(snapRate);
-      if (bucket.snapshotRatesUsed.length < MAX_ARCHIVED_SNAPSHOT_RATES && !bucket.snapshotRatesUsed.some(r => exchangeRateKey(r) === key)) {
-        bucket.snapshotRatesUsed.push({ ...snapRate });
+      const scaled = Math.round(bucket.snapshotConvertedTotal * 100_000_000) + multiplier * Math.round(breakdown.total * snapRate.rate * 100_000_000);
+      bucket.snapshotConvertedTotal = Math.max(0, roundCostAmount(scaled / 100_000_000));
+      if (multiplier > 0) {
+        const key = exchangeRateKey(snapRate);
+        if (bucket.snapshotRatesUsed.length < MAX_ARCHIVED_SNAPSHOT_RATES && !bucket.snapshotRatesUsed.some(r => exchangeRateKey(r) === key)) {
+          bucket.snapshotRatesUsed.push({ ...snapRate });
+        }
+      } else if (bucket.snapshotConvertedTotal === 0) {
+        bucket.snapshotRatesUsed = [];
       }
     } else {
       const prev = bucket.fallbackSourceTotals[srcCurrency] ?? 0;
-      const scaled = Math.round(prev * 100_000_000) + Math.round(breakdown.total * 100_000_000);
-      bucket.fallbackSourceTotals[srcCurrency] = roundCostAmount(scaled / 100_000_000);
+      const scaled = Math.round(prev * 100_000_000) + multiplier * Math.round(breakdown.total * 100_000_000);
+      const next = Math.max(0, roundCostAmount(scaled / 100_000_000));
+      if (next > 0) {
+        bucket.fallbackSourceTotals[srcCurrency] = next;
+      } else {
+        delete bucket.fallbackSourceTotals[srcCurrency];
+      }
+    }
+    if (multiplier > 0) {
+      bucket.sawForeignCurrency = true;
+    } else {
+      bucket.sawForeignCurrency = bucket.snapshotConvertedTotal > 0 || Object.keys(bucket.fallbackSourceTotals).length > 0;
     }
   }
   return ledger;

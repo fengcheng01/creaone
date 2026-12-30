@@ -976,3 +976,139 @@ test('P1 独立复现：超过 512 笔结算明细淘汰后，原币种、冻结
   assert.equal(mixedSnap?.used.costSummary?.convertedEstimate?.total, 512 * 7 + 1 * 8);
   assert.equal(mixedSnap?.used.costSummary?.convertedEstimate?.rateBasis, 'mixed');
 });
+
+test('P1 独立复现：归档后未知费用补报、更权威结算覆盖与重复事件拦截（含重启后补报）', t => {
+  const { home, store } = withStore(t);
+  let currentUsdToCny = 7;
+  const makeLedger = (persistence) => new TaskBudgetLedger({
+    persistence,
+    defaultLimitOverride: () => ({
+      maxGenerationRequests: 2000,
+      maxTotalInputTokens: 1_000_000,
+      maxUncachedInputTokens: 1_000_000,
+      maxCostUsd: 2000,
+    }),
+    unifiedPricingResolver: () => ({
+      currency: 'USD',
+      billingMode: 'payg',
+      inputPerMillion: 1_000_000,
+      outputPerMillion: 0,
+      source: 'provider_quote',
+      verified: true,
+    }),
+    exchangeRateProvider: () => buildBidirectionalUsdCnyRates(currentUsdToCny, {
+      updatedAt: '2026-12-30T00:00:00Z',
+      effectiveDate: '2026-12-30',
+      source: 'manual',
+    }),
+  });
+  const ratesAt8 = buildBidirectionalUsdCnyRates(8, {
+    updatedAt: '2026-12-31T00:00:00Z',
+    effectiveDate: '2026-12-31',
+    source: 'live',
+  });
+  const baseCtx = {
+    kind: 'chat_standard',
+    harnessId: 'creaone-native',
+    modelSource: 'creaone',
+    providerId: 'p1',
+    providerName: 'P1',
+    modelId: 'm1',
+    controlMode: 'enforced_pre_request',
+  };
+
+  // 1. 窗口内未知补报对照（10 笔）：$9 + unknown 1 -> $10 + unknown 0
+  const l10 = makeLedger(store);
+  const ctx10 = { ...baseCtx, logicalTaskId: 'task-backfill-10', sessionId: 'sess-bf-10', turnId: 'turn-bf-10', phase: 'main' };
+  l10.reserveRequest(ctx10, { requestId: 'b-1', estimatedInputTokens: 1, maxOutputTokens: 1 })
+    .settle({ requestId: 'b-1', source: 'provider', cacheReported: false, outcome: 'cancelled' });
+  for (let i = 2; i <= 10; i++) {
+    l10.reserveRequest(ctx10, { requestId: `b-${i}`, estimatedInputTokens: 1, maxOutputTokens: 1 })
+      .settle({ requestId: `b-${i}`, source: 'provider', inputTokens: 1, outputTokens: 0, cacheReported: false, outcome: 'complete' });
+  }
+  const before10 = l10.snapshot('task-backfill-10');
+  assert.equal(before10?.used.costSummary?.byCurrency.USD?.total, 9);
+  assert.equal(before10?.used.costSummary?.unknownRequests, 1);
+
+  l10.recordObservedUsage(ctx10, { requestId: 'b-1', source: 'provider', inputTokens: 1, outputTokens: 0, cacheReported: false, outcome: 'complete' });
+  const after10 = l10.snapshot('task-backfill-10');
+  assert.equal(after10?.used.generationRequests, 10);
+  assert.equal(after10?.used.costSummary?.byCurrency.USD?.total, 10);
+  assert.equal(after10?.used.costSummary?.unknownRequests, 0);
+  assert.equal(after10?.used.costSummary?.status, 'exact');
+
+  // 2. 超 512 笔归档后真实补报（513 笔 + 改汇率 8 + 关闭重开 Store 后补报第 1 笔）
+  const l513 = makeLedger(store);
+  const ctx513 = { ...baseCtx, logicalTaskId: 'task-backfill-513', sessionId: 'sess-bf-513', turnId: 'turn-bf-513' };
+  l513.reserveRequest({ ...ctx513, phase: 'planning' }, { requestId: 'bf-1', estimatedInputTokens: 1, maxOutputTokens: 1 })
+    .settle({ requestId: 'bf-1', source: 'provider', cacheReported: false, outcome: 'cancelled' });
+  for (let i = 2; i <= 513; i++) {
+    l513.reserveRequest({ ...ctx513, phase: 'main' }, { requestId: `bf-${i}`, estimatedInputTokens: 1, maxOutputTokens: 1 })
+      .settle({ requestId: `bf-${i}`, source: 'provider', inputTokens: 1, outputTokens: 0, cacheReported: false, outcome: 'complete' });
+  }
+  const before513 = l513.snapshot('task-backfill-513', { targetCurrency: 'CNY', fallbackRates: ratesAt8 });
+  assert.equal(before513?.used.generationRequests, 513);
+  assert.equal(before513?.used.costSummary?.byCurrency.USD?.total, 512);
+  assert.equal(before513?.used.costSummary?.unknownRequests, 1);
+
+  currentUsdToCny = 8;
+  const reopened = new Store(home);
+  try {
+    const reloaded = makeLedger(reopened);
+    reloaded.recordObservedUsage(
+      { ...ctx513, phase: 'planning' },
+      { requestId: 'bf-1', source: 'provider', inputTokens: 1, outputTokens: 0, cacheReported: false, outcome: 'complete' },
+    );
+    const after513 = reloaded.snapshot('task-backfill-513', { targetCurrency: 'CNY', fallbackRates: ratesAt8 });
+    assert.equal(after513?.used.generationRequests, 513, '补报不得增加请求次数');
+    assert.equal(after513?.used.knownCostUsd, 513);
+    assert.equal(after513?.used.costSummary?.byCurrency.USD?.total, 513, '归档后补报必须将总计更新为 $513');
+    assert.equal(after513?.used.costSummary?.unknownRequests, 0, '未知项必须归零');
+    assert.equal(after513?.used.costSummary?.status, 'exact');
+    assert.equal(after513?.used.costSummary?.convertedEstimate?.total, 513 * 7, '补报仍应沿用第 1 笔当初冻结的汇率 7');
+    assert.equal(after513?.used.costSummary?.convertedEstimate?.rateBasis, 'historical_snapshot');
+
+    const sess513 = reloaded.sessionCostSummary('sess-bf-513', 'turn-bf-513', { targetCurrency: 'CNY', fallbackRates: ratesAt8 });
+    assert.equal(sess513.turnCostSummary.byCurrency.USD?.total, 513);
+    assert.equal(sess513.turnCostSummary.unknownRequests, 0);
+    assert.equal(sess513.turnCostSummary.convertedEstimate?.total, 513 * 7);
+
+    const planningBd = reloaded.breakdowns('task-backfill-513').find(b => b.phase === 'planning');
+    assert.equal(planningBd?.costSummary?.byCurrency.USD?.total, 1, '旧 planning 阶段金额必须同步补正为 $1');
+    assert.equal(planningBd?.costSummary?.unknownRequests, 0, '旧 planning 阶段未知项必须归零');
+
+    // 再次重放相同的第 1 笔补报：必须被幂等拦截
+    reloaded.recordObservedUsage(
+      { ...ctx513, phase: 'planning' },
+      { requestId: 'bf-1', source: 'provider', inputTokens: 1, outputTokens: 0, cacheReported: false, outcome: 'complete' },
+    );
+    const afterDup = reloaded.snapshot('task-backfill-513');
+    assert.equal(afterDup?.used.generationRequests, 513);
+    assert.equal(afterDup?.used.costSummary?.byCurrency.USD?.total, 513);
+  } finally {
+    reopened.close();
+  }
+
+  // 3. 超 512 笔归档后更权威来源覆盖（adapter $0.50 -> relay $1.00，以及低权威重复拦截）
+  currentUsdToCny = 7;
+  const lAuth = makeLedger(store);
+  const ctxAuth = { ...baseCtx, logicalTaskId: 'task-auth-513', sessionId: 'sess-auth-513', turnId: 'turn-auth-513', phase: 'main' };
+  lAuth.recordObservedUsage(ctxAuth, { requestId: 'a-1', source: 'adapter', inputTokens: 0.5, outputTokens: 0, cacheReported: false, outcome: 'complete' });
+  for (let i = 2; i <= 513; i++) {
+    lAuth.reserveRequest(ctxAuth, { requestId: `a-${i}`, estimatedInputTokens: 1, maxOutputTokens: 1 })
+      .settle({ requestId: `a-${i}`, source: 'provider', inputTokens: 1, outputTokens: 0, cacheReported: false, outcome: 'complete' });
+  }
+  assert.equal(lAuth.snapshot('task-auth-513')?.used.costSummary?.byCurrency.USD?.total, 512.5);
+
+  lAuth.recordObservedUsage(ctxAuth, { requestId: 'a-1', source: 'relay', inputTokens: 1, outputTokens: 0, cacheReported: false, outcome: 'complete' });
+  const afterAuth = lAuth.snapshot('task-auth-513', { targetCurrency: 'CNY', fallbackRates: ratesAt8 });
+  assert.equal(afterAuth?.used.generationRequests, 513);
+  assert.equal(afterAuth?.used.costSummary?.byCurrency.USD?.total, 513, '更高权威 relay 覆盖应将 $512.50 精准校正为 $513');
+  assert.equal(afterAuth?.used.costSummary?.convertedEstimate?.total, 513 * 7);
+
+  // 低权威 adapter/provider 重放不得覆盖已达终态的 relay 结算
+  lAuth.recordObservedUsage(ctxAuth, { requestId: 'a-1', source: 'adapter', inputTokens: 2, outputTokens: 0, cacheReported: false, outcome: 'complete' });
+  lAuth.recordObservedUsage(ctxAuth, { requestId: 'a-1', source: 'provider', inputTokens: 3, outputTokens: 0, cacheReported: false, outcome: 'complete' });
+  assert.equal(lAuth.snapshot('task-auth-513')?.used.costSummary?.byCurrency.USD?.total, 513);
+  assert.equal(lAuth.snapshot('task-auth-513')?.used.generationRequests, 513);
+});
