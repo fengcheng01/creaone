@@ -7,7 +7,7 @@ import test from 'node:test';
 import { MockLanguageModelV3, simulateReadableStream } from 'ai/test';
 import { AgentLoop } from '../src/runtime/agent-loop.ts';
 import { resolveDefaultMaxOutputTokens } from '../src/runtime/models.ts';
-import { COMPACTION_SYSTEM_PROMPT, SUMMARY_SUPPLEMENT_HEADER, buildSummarySupplement, estimateCompactionInputTokens, supplementSummaryText } from '../src/runtime/history-messages.ts';
+import { COMPACTION_SYSTEM_PROMPT, SUMMARY_SUPPLEMENT_HEADER, buildSummarySupplement, estimateCompactionInputTokens, shouldCompactHistory, summaryInputFits, supplementSummaryText } from '../src/runtime/history-messages.ts';
 import { TaskBudgetLedger } from '../src/runtime/task-budget.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { Store } from '../src/storage/db.ts';
@@ -131,8 +131,8 @@ test('摘要补缺默认关闭：开启后只补摘要未逐字带到的最近�
   assert.match(capped, /序号 2）：短要求/u, '装不下时从最早的一条开始丢');
   assert.doesNotMatch(capped, /很{10}/u);
   assert.ok(Buffer.byteLength(capped, 'utf8') <= cap);
-  assert.equal(supplementSummaryText('一段很长的摘要'.repeat(50), [{ role: 'user', content: '短要求', turnId: 'a', seq: 1 }]),
-    '一段很长的摘要'.repeat(50), '补入后不短于被归档的历史则不补');
+  assert.match(supplementSummaryText('一段很长的摘要'.repeat(50), [{ role: 'user', content: '短要求', turnId: 'a', seq: 1 }]),
+    /短要求/u, '候选合并时不能静默丢掉要求，净收益由提交前统一核对');
 
   // 前台路径：开关关闭保持原行为；开启后补缺并随游标同事务提交，摘要本身不被拒用。
   const runFront = async taskStateRecovery => {
@@ -535,4 +535,72 @@ test('摘要逐字核对同前缀纠正，长消息尾部不丢，已覆盖最�
   assert.equal(buildSummarySupplement(messages.slice(1).map(item => item.content).join('，'), messages), '');
   const long = buildSummarySupplement('', [{ ...messages[0], content: '请核对'.repeat(200) + '，最后不要推送' }]);
   assert.match(long, /最后不要推送/u);
+  const instruction = '左'.repeat(800) + '中间的限制不可丢失' + '右'.repeat(800);
+  const merged = supplementSummaryText('概要', [{ ...messages[0], instruction: true, content: instruction }]);
+  assert.ok(merged.includes(instruction));
+  assert.equal(supplementSummaryText(merged, [{ ...messages[0], instruction: true, content: instruction }]), merged);
+});
+
+test('摘要补缺后无法缩短历史时，前台与缓存命中均保留原游标继续本轮，不二次付费', async t => {
+  for (const enabled of [true, false]) {
+    const model = new MockLanguageModelV3({ doGenerate: [summaryResponse('摘要'.repeat(40))], doStream: [textResponse()] });
+    const { agent, store, session, events, models } = setup(t, model, { enabled, taskStateRecovery: true });
+    seedHistory(store, session);
+    setHighContext(store, session);
+    if (enabled) await agent.backgroundSummaries.runNow(session.id, models.select());
+    agent.start(session.id, { content: '继续' });
+    await agent.waitForTurn(session.id);
+    assert.equal(events.at(-1).type, 'turn_completed');
+    assert.equal(store.session(session.id).compactedBeforeSeq ?? 0, 0);
+    assert.equal(agent.backgroundSummaries.getStats().consumed, 0);
+    assert.equal(agent.backgroundSummaries.getStats().discarded, enabled ? 1 : 0);
+    assert.equal(model.doGenerateCalls.length, 1);
+    assert.match(JSON.stringify(model.doStreamCalls[0].prompt), /历史消息 0/u);
+    assert.ok(!events.some(item => item.type === 'session_compacted'));
+  }
+});
+
+test('辅助模型窗口只用于压缩预检，不暂停原任务，手动、自动与后台使用相同窗口', async t => {
+  assert.equal(summaryInputFits(3000, { tokens: 4096, budgetMode: 'input' }), true);
+  assert.equal(summaryInputFits(3000, { tokens: 4096, budgetMode: 'total' }), false);
+  assert.equal(summaryInputFits(3000, { tokens: 4096, source: 'fallback' }), true);
+  const model = new MockLanguageModelV3({ doGenerate: [], doStream: [textResponse()] });
+  const { agent, store, session, models } = setup(t, model, { enabled: true });
+  models.resolveContextWindow = choice => ({ tokens: choice.id === 'tiny' ? 4096 : 128000, budgetMode: 'total' });
+  models.utility = () => ({ ...models.select(), id: 'tiny' });
+  seedChineseHistory(store, session);
+  setHighContext(store, session);
+  await agent.backgroundSummaries.runNow(session.id, models.select());
+  await assert.rejects(agent.compactSession(session.id), /辅助模型/u);
+  agent.start(session.id, { content: '继续' });
+  await agent.waitForTurn(session.id);
+  assert.equal(model.doGenerateCalls.length, 0);
+  assert.equal(model.doStreamCalls.length, 1);
+  assert.equal(store.session(session.id).compactedBeforeSeq ?? 0, 0);
+});
+
+test('内置压缩试验只看真实可回收历史，上一轮临时工具结果占满窗口不产生新摘要请求', async t => {
+  assert.equal(shouldCompactHistory(256000, 20000, 80000), false);
+  assert.equal(shouldCompactHistory(128000, 22000, 90000), true);
+  assert.equal(shouldCompactHistory(128000, 129000, 5000), false);
+  assert.equal(shouldCompactHistory(undefined, 5000, 90000), false);
+  const previous = process.env.CREAONE_COMPACTION_PRESSURE;
+  process.env.CREAONE_COMPACTION_PRESSURE = '1';
+  t.after(() => {
+    if (previous === undefined) delete process.env.CREAONE_COMPACTION_PRESSURE;
+    else process.env.CREAONE_COMPACTION_PRESSURE = previous;
+  });
+  for (const long of [false, true]) {
+    const model = new MockLanguageModelV3({ doGenerate: [summaryResponse('已归档')], doStream: [textResponseWithPrompt(110000)] });
+    const { agent, store, session } = setup(t, model, { enabled: true });
+    seedHistory(store, session);
+    if (long) store.append(session.id, 'assistant', 'assistant_message', { turnId: 'more', content: '可回收'.repeat(31000) });
+    else setHighContext(store, session);
+    agent.start(session.id, { content: '继续' });
+    await agent.waitForTurn(session.id);
+    await agent.backgroundSummaries.whenIdle();
+    assert.equal(model.doGenerateCalls.length, long ? 1 : 0);
+    assert.equal(model.doStreamCalls.length, 1);
+    assert.equal(Boolean(store.session(session.id).compactedBeforeSeq), long);
+  }
 });

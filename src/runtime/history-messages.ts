@@ -1,3 +1,4 @@
+import type { ContextWindowResolution } from '../../common/model-specs.ts';
 import type { AttachmentMeta, HistoryEvent } from '../shared/contract.ts';
 import { redactSensitiveText } from '../shared/redaction.ts';
 import { estimateRequestFootprint } from './request-footprint.ts';
@@ -22,7 +23,7 @@ export function estimateCompactionInputTokens(promptPayload: string): number {
   return Math.max(64, footprint.inputTokens);
 }
 
-export type UncompressedMessage = { role: 'user' | 'assistant'; content: string; turnId: string; seq: number };
+export type UncompressedMessage = { role: 'user' | 'assistant'; content: string; turnId: string; seq: number; instruction?: true };
 
 export function uncompressedMessages(events: HistoryEvent[], compactedBeforeSeq: number): UncompressedMessage[] {
   return events.flatMap<UncompressedMessage>(event => {
@@ -40,7 +41,7 @@ export function uncompressedMessages(events: HistoryEvent[], compactedBeforeSeq:
         content += '\n\n' + manifest.join('\n');
       }
     }
-    return [{ role, content, turnId: typeof payload.turnId === 'string' ? payload.turnId : event.id, seq }];
+    return [{ role, content, ...(type === 'turn_instruction' ? { instruction: true as const } : {}), turnId: typeof payload.turnId === 'string' ? payload.turnId : event.id, seq }];
   });
 }
 
@@ -80,11 +81,26 @@ export function buildSummarySupplement(
   return render(items);
 }
 
-/** 补缺后的摘要；补入后不再短于被归档的历史时保持原摘要，保证压缩确实缩短上下文。 */
 export function supplementSummaryText(summaryText: string, history: readonly UncompressedMessage[]): string {
+  // 最新明确纠正可能位于长指令中间，不能用首尾摘录替代。能否完整容纳由提交前的窗口检查决定。
+  const latest = history.findLast(message => message.role === 'user');
+  const instruction = latest?.instruction ? redactSensitiveText(latest.content).trim() : '';
+  if (instruction && !summaryText.includes(instruction)) {
+    summaryText += '\n\n本轮追加要求（序号 ' + latest?.seq + '）：' + instruction;
+  }
   const supplement = buildSummarySupplement(summaryText, history);
   if (!supplement) return summaryText;
-  const merged = `${summaryText}\n\n${supplement}`;
-  const archivedTokens = history.reduce((sum, message) => sum + estimateTokens(message.content), 0);
-  return estimateTokens(merged) < archivedTokens ? merged : summaryText;
+  return `${summaryText}\n\n${supplement}`;
+}
+
+/** 辅助请求实际发送的输出上限为 2048。独立输入上限不重复扣除。 */
+export function summaryInputFits(input: number, spec?: ContextWindowResolution) {
+  if (!spec?.tokens || spec.source === 'fallback') return true;
+  const capacity = spec.budgetMode === 'input' ? spec.tokens : spec.tokens - 2048;
+  return input <= Math.min(spec.maxInputTokens ?? capacity, capacity);
+}
+
+/** 内置自动压缩试验仅考虑可回收的实际输入。缓存冷暖、空闲时长不参与决策。 */
+export function shouldCompactHistory(capacity: number | undefined, fixed: number, history: number) {
+  return Boolean(capacity && capacity > fixed && history > 0 && fixed + history >= capacity * 0.75);
 }

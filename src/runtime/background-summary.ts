@@ -3,7 +3,7 @@ import { generateText } from 'ai';
 import type { ModelProvider } from '../shared/contract.ts';
 import { redactSensitiveText } from '../shared/redaction.ts';
 import type { Store } from '../storage/db.ts';
-import { COMPACTION_SYSTEM_PROMPT, estimateCompactionInputTokens, uncompressedMessages } from './history-messages.ts';
+import { COMPACTION_SYSTEM_PROMPT, estimateCompactionInputTokens, summaryInputFits, uncompressedMessages } from './history-messages.ts';
 import type { Models, ModelTransportOverride } from './models.ts';
 import type { TaskBudgetLedger, TaskBudgetReservation } from './task-budget.ts';
 import { filterCurrentWorkflowReports } from './workflow-report-history.ts';
@@ -166,6 +166,10 @@ export class BackgroundSummarizer {
     }
   }
 
+  hasPending(sessionId: string) {
+    return this.inFlight.has(sessionId);
+  }
+
   /** 动态关闭后台摘要开关时调用：取消全部在途任务、推进全局代次并清空缓存。 */
   disableAll(): void {
     this.globalGeneration += 1;
@@ -193,8 +197,13 @@ export class BackgroundSummarizer {
       return undefined;
     }
     this.cache.delete(sessionId);
-    this.counters.consumed++;
     return entry;
+  }
+
+  /** 取出仅表示候选匹配，只有游标和摘要提交成功才算命中。 */
+  recordApplication(applied: boolean) {
+    if (applied) this.counters.consumed++;
+    else this.counters.discarded++;
   }
 
   /** 会话发生真实压缩、切换模型或删除时立即作废缓存并推进代次。 */
@@ -273,10 +282,11 @@ export class BackgroundSummarizer {
           已有摘要: cursor > 0 && session.summaryText ? redactSensitiveText(session.summaryText) : null,
           新增对话: history.map(({ role, content }) => ({ role, content })),
         });
+        const estInput = estimateCompactionInputTokens(promptPayload);
+        if (!summaryInputFits(estInput, this.models.resolveContextWindow?.(current))) return;
         if (this.budgetLedger) {
           budgetLogicalId = this.budgetLedger.getSessionAnchor(sessionId)?.logicalTaskId ?? `turn:${sessionId}:bg-compact`;
           if (this.budgetLedger.isPaused(budgetLogicalId)) return;
-          const estInput = estimateCompactionInputTokens(promptPayload);
           reservation = this.budgetLedger.reserveRequest(
             {
               logicalTaskId: budgetLogicalId,

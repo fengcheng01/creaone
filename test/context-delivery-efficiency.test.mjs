@@ -241,6 +241,18 @@ test('P0-2b：投递确认以计划生成时的代次为准，晚到旧计划不
   tracker.commitDelivery(firstPlan, 'ext-c1');
   assert.deepEqual([record(freshScope.scopeKey).nativeCompactionEpoch, record(freshScope.scopeKey).deliveredCompactionEpoch], [1, 0]);
   assert.equal(tracker.planDelivery(freshScope, blocks).invalidateReason, 'native_compacted');
+
+  const late = tracker.planDelivery(freshScope, blocks);
+  tracker.invalidateScope(freshScope.scopeKey);
+  tracker.commitDelivery(late, 'ext-c1');
+  assert.equal(record(freshScope.scopeKey), undefined, '失效后收到迟到确认不得恢复旧记录');
+  const firstAttempt = tracker.planDelivery(freshScope, blocks);
+  tracker.invalidateSession(sessionId);
+  const nextAttempt = tracker.planDelivery(freshScope, blocks);
+  tracker.commitDelivery(firstAttempt, 'old');
+  assert.equal(record(freshScope.scopeKey), undefined, '无历史的首次计划同样受会话失效保护');
+  tracker.commitDelivery(nextAttempt, 'new');
+  assert.equal(record(freshScope.scopeKey).externalSessionId, 'new');
 });
 
 test('P0-2b：任务状态补缺只从来源白名单提取，按字节上限保留最新条目且不产 alwaysDeliver 块', () => {

@@ -854,3 +854,52 @@ test('固定十轮回放：观察不增加请求，主线程与 Worker 分组，
     assert.equal(rows.length, 11);
     assert.doesNotMatch(JSON.stringify(rows), /核对第|执行回归测试|read_file/u);
   });
+
+test('内置主轮次仅折叠已识别的测试日志，原事件完整，后续能按引用读取且不改变工具前缀', { timeout: 30000 }, async t => {
+  const original = process.env.CREAONE_COMMAND_LOG_FOLDING;
+  process.env.CREAONE_COMMAND_LOG_FOLDING = '1';
+  t.after(() => {
+    if (original === undefined) delete process.env.CREAONE_COMMAND_LOG_FOLDING;
+    else process.env.CREAONE_COMMAND_LOG_FOLDING = original;
+  });
+  let call = 0;
+  let ref;
+  const model = new MockLanguageModelV3({ doStream: async ({ prompt }) => {
+    const response = (...calls) => ({ stream: simulateReadableStream({ chunks: [...calls, finish('tool-calls')] }) });
+    if (call++ === 0) return response(toolCall('build', 'run_shell', {
+      command: 'node --test --test-reporter=spec fixture.test.mjs',
+    }));
+    if (call === 2) {
+      ref = JSON.stringify(prompt).match(/creaone-log:[a-f0-9-]{36}/u)?.[0];
+      if (ref) return response(
+        toolCall('lookup', 'read_session_history', { query: ref + ':40-45' }),
+        toolCall('denied', 'read_session_history', { query: ref + ':45-50', sessionId: 'another-session' }),
+      );
+    }
+    return textResponse();
+  } });
+  const fixture = setup(t, model, undefined, 'openai-compatible', true);
+  const { emitter, agent, session, root, store } = fixture;
+  writeFileSync(join(root, 'fixture.test.mjs'),
+    "import test from 'node:test';for (let i = 1; i <= 240; i++) test('log-message-index-' + i, () => {});\n");
+  emitter.on('approval_required', item => {
+    assert.equal(item.toolName, 'run_shell');
+    setImmediate(() => agent.gate.resolve(item.approvalId, 'allow_once'));
+  });
+  await runWorkspaceTurn(fixture, false, 'log-test-turn');
+  const raw = store.events(session.id).find(item => item.type === 'tool_result' && item.payload.callId === 'build').payload;
+  assert.equal(raw.output?.exitCode, 0, raw.output?.stderr || raw.summary);
+  assert.match(raw.output.stdout, /log-message-index-42\b/u);
+  assert.doesNotMatch(raw.output.stdout, /creaone-log/u);
+  assert.ok(ref, '下一步应带有本轮回查句柄');
+  assert.equal(model.doStreamCalls.length, 3);
+  const [, second, third] = model.doStreamCalls;
+  const prior = item => item.prompt.find(message => message.role === 'tool').content[0];
+  assert.deepEqual(prior(second), prior(third));
+  assert.doesNotMatch(JSON.stringify(prior(second)), /log-message-index-42\b/u);
+  assert.match(JSON.stringify(third.prompt), /log-message-index-42\b/u);
+  assert.match(JSON.stringify(third.prompt), /只允许回查当前会话/u);
+  assert.doesNotMatch(JSON.stringify(third.prompt), /log-message-index-48\b/u);
+  assert.equal(JSON.stringify(second.tools), JSON.stringify(third.tools));
+  assert.equal(store.events(session.id).filter(item => item.type === 'tool_call' && item.payload.toolName === 'run_shell').length, 1);
+});

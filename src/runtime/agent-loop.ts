@@ -86,7 +86,11 @@ import { removePathWhenReleased } from '../platform/process.ts';
 import { formatOrchestrationPrompt } from './workflow-pipeline.ts';
 import { sliceWorkflowAttachmentText, WorkflowAttachmentTextCache } from './workflow-attachment-cache.ts';
 import { filterCurrentWorkflowReports } from './workflow-report-history.ts';
-import { COMPACTION_SYSTEM_PROMPT, estimateCompactionInputTokens, summaryPrefix, supplementSummaryText, uncompressedMessages } from './history-messages.ts';
+import {
+  COMPACTION_SYSTEM_PROMPT, estimateCompactionInputTokens, shouldCompactHistory, summaryInputFits, summaryPrefix,
+  supplementSummaryText, uncompressedMessages,
+} from './history-messages.ts';
+import { TurnCommandLogs } from './command-log.ts';
 import { BackgroundSummarizer } from './background-summary.ts';
 import {
   type CommandSource, type FootprintInput, estimateRequestFootprint, footprintExperiment, inputWindow, requestFootprints, toolDefinitionCost,
@@ -166,6 +170,7 @@ export async function extractReadableAttachmentText(
 
 interface Turn {
   commandSources?: Map<string, CommandSource>;
+  commandLogs?: TurnCommandLogs;
   answerStart?: number;
   outputPosition?: () => { textOffset: number; reasoningOffset: number } | undefined;
   session: Session;
@@ -878,7 +883,7 @@ export class AgentLoop {
   }
 
   private async compact(session: Session, history: ReturnType<typeof uncompressedMessages>, compactedBeforeSeq: number,
-    _selection: ReturnType<Models['select']>, signal: AbortSignal, autoTurnId?: string): Promise<CompactSessionResult> {
+    selection: ReturnType<Models['select']>, signal: AbortSignal, autoTurnId?: string, summaryBudget?: number): Promise<CompactSessionResult> {
     // 上下文状态只随真实进度报告：开始、完成、失败各一次，不估算进度。
     const status = (state: 'running' | 'completed' | 'failed', extra: { detail?: string; stats?: SessionStats } = {}) =>
       this.publishCompactionStatus(session.id, autoTurnId, state, extra);
@@ -897,12 +902,17 @@ export class AgentLoop {
         ? redactSensitiveText(session.summaryText) : null,
       新增对话: history.map(({ role, content }) => ({ role, content })),
     });
+    const estInput = estimateCompactionInputTokens(promptPayload);
+    if (!summaryInputFits(estInput, this.models.resolveContextWindow?.(utility))) {
+      const detail = '摘要输入超过辅助模型的可用窗口，已保留原历史';
+      status('failed', { detail });
+      throw new ApiError(40901, detail);
+    }
     let compactReservation: TaskBudgetReservation | undefined;
     try {
       if (this.budgetLedger) {
         this.budgetLedger.assertNotPaused(compactLogicalTaskId);
         // 中文按字符数除以 4 会低估约四倍；前后台摘要统一按 estimateTokens 计量预留，预检口径一致。
-        const estInput = estimateCompactionInputTokens(promptPayload);
         compactReservation = this.budgetLedger.reserveRequest(
           {
             logicalTaskId: compactLogicalTaskId,
@@ -968,17 +978,26 @@ export class AgentLoop {
       status('failed', { detail: '模型未能生成会话摘要' });
       throw new ApiError(50001, '模型未能生成会话摘要，请重试');
     }
-    return await this.applyCompaction(session, summaryText, compactedBeforeSeq, history, autoTurnId);
+    return await this.applyCompaction(session, summaryText, compactedBeforeSeq, history, autoTurnId,
+      summaryBudget ?? this.models.resolveContextWindow?.(selection)?.effectiveInputLimit);
   }
 
   /** 把一份已经得到的摘要落库并广播；同步压缩与后台预生成都走这里，保证产物一致。 */
   private async applyCompaction(session: Session, summaryText: string, compactedBeforeSeq: number,
-    history: ReturnType<typeof uncompressedMessages>, autoTurnId?: string): Promise<CompactSessionResult> {
+    history: ReturnType<typeof uncompressedMessages>, autoTurnId?: string, summaryBudget?: number): Promise<CompactSessionResult> {
     const sessionId = session.id;
-    // 开关开启时，把摘要未逐字带到的最近用户要求按事件确定性补回，随摘要和游标同事务提交（前后台摘要共用此入口）。
-    // 只补确实缺的原话，不拒用摘要；开关关闭时与原行为一致。
-    const supplementedText = this.store.agentConfig().taskStateRecoveryEnabled === true
-      ? supplementSummaryText(summaryText, history) : summaryText;
+    const recover = this.store.agentConfig().taskStateRecoveryEnabled === true;
+    const supplementedText = recover ? supplementSummaryText(summaryText, history) : summaryText;
+    if (recover || process.env.CREAONE_COMPACTION_PRESSURE === '1') {
+      const previous = session.compactedBeforeSeq && session.summaryText ? estimateTokens(summaryPrefix + session.summaryText) : 0;
+      const archived = history.reduce((sum, message) => sum + estimateTokens(message.content), previous);
+      const cost = estimateTokens(summaryPrefix + supplementedText);
+      if (cost >= archived || (summaryBudget !== undefined && cost > summaryBudget)) {
+        const detail = '摘要无法缩短历史或无法完整装入目标窗口，已保留原对话';
+        this.publishCompactionStatus(sessionId, autoTurnId, 'failed', { detail });
+        throw new ApiError(40901, detail);
+      }
+    }
     const stats = { ...session.stats, lastContextTokens: estimateTokens(supplementedText) };
     const event = { sessionId, summaryText: supplementedText, compactedBeforeSeq, stats, ...(autoTurnId ? { auto: true } : {}) };
     let eventId: string;
@@ -1168,37 +1187,36 @@ export class AgentLoop {
       let summary = cursor > 0 && session.summaryText ? redactSensitiveText(session.summaryText) : null;
       const retainedHistory = uncompressedMessages(past, cursor);
       const inputLimit = stats.contextInputLimit ?? stats.contextWindow;
-      if (inputLimit > 0 && session.stats.lastContextTokens / inputLimit >= 0.75 && retainedHistory.length >= 4) {
+      const pressure = process.env.CREAONE_COMPACTION_PRESSURE === '1';
+      const deferSummary = pressure || this.store.agentConfig().taskStateRecoveryEnabled;
+      const legacyPressure = inputLimit > 0 && session.stats.lastContextTokens / inputLimit >= 0.75;
+      const compactHistory = async (budget?: number) => {
         const compactedBeforeSeq = past.at(-1)!.seq;
-        // 后台摘要命中（游标与连接指纹一致）时直接落库，省掉本轮开头的摘要模型往返。
         const cached = this.backgroundSummaries.isEnabled()
           ? this.backgroundSummaries.take(session.id, compactedBeforeSeq, this.backgroundSummaries.versionFor(selection))
           : undefined;
-        if (cached) {
-          const applied = await this.applyCompaction(session, cached.summaryText, compactedBeforeSeq, retainedHistory, turnId);
-          cursor = applied.compactedBeforeSeq;
-          summary = applied.summaryText ? redactSensitiveText(applied.summaryText) : null;
+        // 试验中不让前后台为同一批历史同时发付费请求，也不等待后台任务拖慢本轮。
+        if (!cached && pressure && this.backgroundSummaries.hasPending(session.id)) return;
+        if (!cached) this.backgroundSummaries.cancelInFlight(session.id);
+        try {
+          const result = cached
+            ? await this.applyCompaction(session, cached.summaryText, compactedBeforeSeq, retainedHistory, turnId, budget)
+            : await this.compact(session, retainedHistory, compactedBeforeSeq, selection, signal, turnId, budget);
+          if (cached) this.backgroundSummaries.recordApplication(true);
+          cursor = result.compactedBeforeSeq;
+          summary = result.summaryText ? redactSensitiveText(result.summaryText) : null;
           stats = {
-            ...applied.stats, lastTurnTelemetry: undefined, contextWindow: stats.contextWindow,
+            ...result.stats, lastTurnTelemetry: undefined, contextWindow: stats.contextWindow,
             ...(stats.contextInputLimit !== undefined ? { contextInputLimit: stats.contextInputLimit } : {}),
           };
-        } else {
-          // 前台接管这段历史：无论当前开关状态，均无条件取消仍在后台生成的同会话摘要，避免重复摘要。
-          this.backgroundSummaries.cancelInFlight(session.id);
-          try {
-            const compacted = await this.compact(session, retainedHistory, compactedBeforeSeq, selection, signal, turnId);
-            cursor = compacted.compactedBeforeSeq;
-            summary = compacted.summaryText ? redactSensitiveText(compacted.summaryText) : null;
-            stats = {
-              ...compacted.stats, lastTurnTelemetry: undefined, contextWindow: stats.contextWindow,
-              ...(stats.contextInputLimit !== undefined ? { contextInputLimit: stats.contextInputLimit } : {}),
-            };
-          } catch {
-            // 摘要模型暂不可用时保留原对话，仍可尝试继续本轮请求。
-            signal.throwIfAborted();
-          }
+        } catch (error) {
+          if (cached) this.backgroundSummaries.recordApplication(false);
+          signal.throwIfAborted();
+          // 缓存候选无法容纳时保留历史，不重复付费。存储故障沿用原错误路径。
+          if (cached && !(error instanceof ApiError && error.code === 40901)) throw error;
         }
-      }
+      };
+      if (!deferSummary && legacyPressure && retainedHistory.length >= 4) await compactHistory();
       const extensions = this.store.extensions();
       const enabledPlugins = new Set(extensions.plugins.filter(plugin => plugin.enabled && plugin.status === 'ready').map(plugin => plugin.id));
       // 仅记录本轮显式通过 toolGroups 按需挂载的插件 ID；常规插件在运行中关闭后 load_skill 实时拒绝。
@@ -1265,13 +1283,13 @@ export class AgentLoop {
         ...(turn.worker?.worktreeRoot ? { worktreeRoot: turn.worker.worktreeRoot } : {}),
         protectedHome: this.snapshots.home, sessionId: turn.session.id, turnId: turn.turnId,
       }) ?? '' : '';
-      const system = this.systemPrompt(session, root, extensions.skills, enabledPlugins, input.skillIds ?? [], 0,
+      const baseSystem = this.systemPrompt(session, root, extensions.skills, enabledPlugins, input.skillIds ?? [], 0,
         turn.orchestration?.context.collaborationMode !== 'single', content, skillPrompt.prompt, fastshGuidance,
         turn.permissionCap, turn.botId, taskProfile.guidance, durationMs => diagnostics.recordMemoryQuery(durationMs),
         browserRoute) +
         (options.systemAppend ? '\n\n' + options.systemAppend : '') +
-        (turn.orchestration?.guidance ? '\n\n' + turn.orchestration.guidance : '') +
-        (summary ? '\n\n历史对话压缩摘要用于参考，以本轮用户要求为准。' : '');
+        (turn.orchestration?.guidance ? '\n\n' + turn.orchestration.guidance : '');
+      const summaryNote = '\n\n历史对话压缩摘要用于参考，以本轮用户要求为准。';
       const messages: ModelMessage[] = [];
       // 电脑操作截图只进入紧随其后的那次模型请求：以一条临时的图片消息随请求发送，模型回应后立即移除。
       // 它不进入工具结果（部分供应商会把工具结果里的图像序列化成 Base64 文本），也不写入会话历史或工具事件。
@@ -1292,14 +1310,28 @@ export class AgentLoop {
         }
       };
       const contextAssemblyStartedAt = performance.now();
-      const fullHistory = uncompressedMessages(past, cursor);
       const promptText = buildPromptText(modelContent, textBlocks, imageAttachments);
-      let history: ReturnType<typeof uncompressedMessages> = fullHistory;
       const contextWindow = stats.contextWindow;
       const experiment = footprintExperiment();
       const windowSpec = { contextWindow, budgetMode: windowResolution?.budgetMode,
         maxInputTokens: windowResolution?.maxInputTokens, maxOutputTokens };
       const messageCache: FootprintInput['cache'] = experiment.enabled ? new WeakMap() : undefined;
+      let measuredTools: number | undefined;
+      if (deferSummary && retainedHistory.length >= 4 && (pressure || legacyPressure)) {
+        measuredTools = toolDefinitionCost(tools);
+        const { capacity } = inputWindow(windowSpec);
+        const fixed = estimateTokens(baseSystem + summaryNote) + measuredTools + estimateTokens(promptText)
+          + imageAttachments.length * 1024 + estimateTokens(handoffPrefix ?? '');
+        const available = capacity === undefined ? undefined : capacity - fixed;
+        const recoverable = retainedHistory.reduce((sum, msg) => sum + estimateTokens(msg.content),
+          summary ? estimateTokens(summaryPrefix + summary) : 0);
+        if (pressure ? shouldCompactHistory(capacity, fixed, recoverable) : available === undefined || available > 0) {
+          await compactHistory(available);
+        }
+      }
+      const fullHistory = cursor === (session.compactedBeforeSeq ?? 0) ? retainedHistory : uncompressedMessages(past, cursor);
+      let history = fullHistory;
+      const system = baseSystem + (summary ? summaryNote : '');
       const systemCost = estimateTokens(system);
       let toolCost = 0;
       let skillInputCapacity = contextWindow;
@@ -1312,8 +1344,9 @@ export class AgentLoop {
         const inputCapacity = !experiment.window && budgetMode === 'input' ? contextWindow : capacity ?? contextWindow;
         const summaryCost = summary ? estimateTokens(summaryPrefix + summary) : 0;
         const toolBudget = inputCapacity - systemCost - currentCost - handoffCost - summaryCost;
+        const originalTools = tools;
         tools = fitToolsToBudget(tools, toolBudget);
-        toolCost = toolDefinitionCost(tools);
+        toolCost = tools === originalTools && measuredTools !== undefined ? measuredTools : toolDefinitionCost(tools);
         skillInputCapacity = inputCapacity - toolCost;
         const mandatoryCost = systemCost + currentCost + handoffCost + toolCost + summaryCost;
         if (mandatoryCost > inputCapacity) {
@@ -1326,6 +1359,8 @@ export class AgentLoop {
         const historyBudget = inputCapacity - mandatoryCost;
         history = fitHistoryToBudget(fullHistory, historyBudget);
       }
+      if (process.env.CREAONE_COMMAND_LOG_FOLDING === '1' && tools.run_shell && tools.read_session_history &&
+          root && !options.cwd && turn.permissionCap !== 'read_only') turn.commandLogs = new TurnCommandLogs();
       if (experiment.enabled && !contextWindow) toolCost = toolDefinitionCost(tools);
       if (summary) messages.push({ role: 'user', content: summaryPrefix + summary });
       for (const { role, content } of history) messages.push({ role, content });
@@ -1422,6 +1457,7 @@ export class AgentLoop {
                 let shrunk = false;
                 const nextContent = msg.content.map(part => {
                   if (part.type === 'tool-result' && typeof part.output === 'object' && part.output !== null) {
+                    if (part.toolName === 'run_shell' && turn.commandLogs?.lookup(part.toolCallId, part.output)) return part;
                     const serialized = JSON.stringify(part.output);
                     if (serialized.length > 600) {
                       shrunk = true;
@@ -1449,6 +1485,17 @@ export class AgentLoop {
                   usedTokens = estimateMessageTokens();
                   if (usedTokens <= threshold) break;
                 }
+              }
+            }
+            if (turn.commandLogs && step > 0 && usedTokens > threshold) {
+              const capacity = inputWindow(windowSpec).capacity ?? contextWindow;
+              const fits = () => {
+                const current = measure();
+                return current.missing || current.inputTokens <= capacity;
+              };
+              if (!fits()) {
+                turn.commandLogs.relieve(messages, fits);
+                usedTokens = estimateMessageTokens();
               }
             }
             turn.skillBudget?.reset((measured ? threshold : Math.min(threshold, skillInputCapacity)) - usedTokens);
@@ -1921,7 +1968,10 @@ export class AgentLoop {
       // 仅当上下文已接近自动压缩阈值（同一 75%）才预生成摘要：低占用时下一轮不会压缩，
       // 提前生成只会白花额度。预生成仍异步，不阻塞本轮返回。
       const scheduledInputLimit = stats.contextInputLimit ?? stats.contextWindow;
-      if (scheduledInputLimit > 0 && stats.lastContextTokens / scheduledInputLimit >= 0.75) {
+      // 轮末临时工具结果不会进入下轮历史。试验组只为可复用的实际对话预生成。
+      if (scheduledInputLimit > 0 && stats.lastContextTokens / scheduledInputLimit >= 0.75 &&
+          (!pressure || shouldCompactHistory(inputWindow(windowSpec).capacity, systemCost + toolCost,
+            fullHistory.reduce((sum, msg) => sum + estimateTokens(msg.content), estimateTokens(content) + estimateTokens(text))))) {
         this.backgroundSummaries.maybeSchedule(sessionId, selection);
       }
       if (!past.some(event => event.type === 'turn_completed' && event.payload.finishReason === 'stop')) {
@@ -1999,6 +2049,7 @@ export class AgentLoop {
         this.publish('turn_error', event, undefined, terminalEventId, terminalCreatedAt);
       }
     } finally {
+      turn.commandLogs?.clear();
       if (turn.tempDir) {
         const tempDir = turn.tempDir;
         turn.tempDir = undefined;
@@ -2645,6 +2696,12 @@ export class AgentLoop {
           const resultEventId = this.appendEvent(session.id, 'tool', 'tool_result', result);
           this.publish('tool_result', result, undefined, resultEventId);
         }
+        // 事件、守卫、UI 和执行回执始终使用原值。输出投影失败不重试已执行的命令。
+        if (turn.commandLogs && name === 'run_shell' && baseExecution?.backend === 'native') {
+          try {
+            output = turn.commandLogs.fold(callId, (executionInput as { command?: unknown }).command, output);
+          } catch { /* 无法建立完整回查时原样返回。 */ }
+        }
         return { ok, summary, output, ...failure };
       }, name === 'desktop_act' && 'retry' in input && input.retry === true),
     });
@@ -2710,7 +2767,17 @@ export class AgentLoop {
       description: sessionHistoryDescription,
       inputSchema: sessionHistorySchema,
       execute: (input, { toolCallId }) => trackTool(toolCallId, 'read_session_history',
-        async () => readSessionHistory(this.store, session.id, input, signal)),
+        async () => {
+          if (turn.commandLogs && input.query?.startsWith('creaone-log:')) {
+            signal.throwIfAborted();
+            if (input.sessionId && input.sessionId !== session.id) throw new ApiError(40301, '只允许回查当前会话');
+            const current = this.store.session(session.id);
+            if (current.workspaceId !== session.workspaceId || current.permissionMode !== session.permissionMode ||
+                this.store.workspace(session.workspaceId).rootPath !== root) throw new ApiError(40301, '工作区或授权已发生变化');
+            return turn.commandLogs.read(input.query);
+          }
+          return readSessionHistory(this.store, session.id, input, signal);
+        }),
     });
     // 统一按需技能加载工具：主 Agent 与内置编排 Worker 共享同一套只读核心工具（不受单个插件开关影响），确保工具清单与 Prompt Cache 稳定。
     {

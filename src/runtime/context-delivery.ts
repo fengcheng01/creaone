@@ -99,6 +99,8 @@ export interface ContextDeliveryPersistence {
 }
 
 export interface ContextDeliveryPlan {
+  /** 仅用于本进程的投递确认。作用域失效后，旧尝试不能重建被删除的记录。 */
+  attempt: { sessionId: string };
   scope: ContextDeliveryScope;
   /** 计划生成时实际看到的原生压缩代次（记录与作用域取大）；提交只能把已确认代次推进到这里。 */
   plannedNativeCompactionEpoch: number;
@@ -164,6 +166,7 @@ function roundRatio(value: number): number {
  * - 压缩、重建、换模型/路由、权限变更、切项目或回滚时按实际失效范围重新投递。
  */
 export class ContextDeliveryTracker {
+  private readonly attempts = new Map<string, ContextDeliveryPlan['attempt']>();
   private readonly memory = new Map<string, PersistedContextDeliveryRecord>();
   private readonly persistence?: ContextDeliveryPersistence;
 
@@ -326,8 +329,10 @@ export class ContextDeliveryTracker {
             ? 'explicit_always'
             : 'blocks_changed';
 
+    const attempt = this.attempts.get(scope.scopeKey) ?? { sessionId: scope.sessionId };
+    this.attempts.set(scope.scopeKey, attempt);
     return {
-      scope,
+      scope, attempt,
       plannedNativeCompactionEpoch: Math.max(existing?.nativeCompactionEpoch ?? 0, scope.nativeCompactionEpoch ?? 0),
       ...(existing ? { plannedRecord: recordVersion(existing) } : {}),
       toDeliver,
@@ -449,7 +454,9 @@ export class ContextDeliveryTracker {
    *   通知晚于计划到达时保留差距，下次计划据此重投必要恢复块。
    */
   commitDelivery(plan: ContextDeliveryPlan, actualExternalSessionId?: string) {
+    if (this.attempts.get(plan.scope.scopeKey) !== plan.attempt) return;
     const current = this.load(plan.scope.scopeKey);
+    if (plan.plannedRecord && !current) return;
     // 仅由原生压缩通知播种、从未提交过的记录不构成冲突。
     const uncommitted = !Object.keys(current?.blocks ?? {}).length && (current?.deliveredCompactionEpoch ?? 0) === 0;
     if (current && !(plan.plannedRecord
@@ -480,18 +487,23 @@ export class ContextDeliveryTracker {
       blocks: { ...plan.pendingHashes },
       updatedAt: new Date().toISOString(),
     };
+    this.attempts.delete(plan.scope.scopeKey);
     this.memory.set(plan.scope.scopeKey, record);
     this.persistence?.saveContextDeliveryRecord(record);
   }
 
   /** 失效单个作用域的已投递指纹（如原生会话 resume 失败回退新建线程时）。 */
   invalidateScope(scopeKey: string) {
+    this.attempts.delete(scopeKey);
     this.memory.delete(scopeKey);
     this.persistence?.deleteContextDeliveryByScope(scopeKey);
   }
 
   /** 失效整条会话的已投递指纹（如上下文压缩、回滚或切换项目时）。 */
   invalidateSession(sessionId: string) {
+    for (const [key, attempt] of this.attempts) {
+      if (attempt.sessionId === sessionId) this.attempts.delete(key);
+    }
     for (const [key, item] of this.memory) {
       if (item.sessionId === sessionId) this.memory.delete(key);
     }
