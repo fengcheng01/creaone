@@ -568,6 +568,7 @@ export class TaskBudgetLedger {
     normalized.estimatedFallbackUncachedTokens ??= 0;
     normalized.estimatedFallbackCostUsd ??= 0;
     this.initializeLegacyBreakdownCacheCounters(normalized);
+    this.initializeLegacyBreakdownConversionLedgers(normalized);
     return normalized;
   }
 
@@ -921,6 +922,9 @@ export class TaskBudgetLedger {
       }
 
       if (evicted.costBreakdown) {
+        // 先迁移旧账本已有归档再写入新淘汰明细，确保单/多归档阶段均不丢失旧归档历史。
+        this.initializeLegacyBreakdownConversionLedgers(record);
+
         record.archivedCostSummary ??= emptyMultiCurrencyCostSummary();
         addBreakdownToCostSummary(record.archivedCostSummary, evicted.costBreakdown, 1);
 
@@ -1189,6 +1193,66 @@ export class TaskBudgetLedger {
     };
   }
 
+  /**
+   * 迁移旧账本缺失的阶段级冻结汇率归档账本（确保读、淘汰、补报三条路径都基于完整基线）：
+   * - 唯一归档阶段：直接完整复制记录级 archivedConversionLedger，后续新淘汰与补报严格守恒；
+   * - 多归档阶段：先计入归属该阶段的 archivedCorrectableRequests 真实冻结快照（确保补报差额抵消守恒），
+   *   其余无阶段汇率依据的旧归档金额以无快照合成明细写入 fallbackSourceTotals（诚实标为 mixed / current_reference）。
+   */
+  private initializeLegacyBreakdownConversionLedgers(record: PersistedTaskBudgetRecord): void {
+    const archivedSummaries = record.archivedBreakdownCostSummaries;
+    if (!archivedSummaries) return;
+    const allKeys = Object.keys(archivedSummaries);
+    if (!allKeys.length) return;
+    const existingLedgers = record.archivedBreakdownConversionLedgers ?? {};
+    const missingKeys = allKeys.filter(key => !existingLedgers[key]);
+    if (!missingKeys.length) return;
+
+    record.archivedBreakdownConversionLedgers = existingLedgers;
+    if (allKeys.length === 1 && missingKeys.length === 1 && record.archivedConversionLedger) {
+      existingLedgers[missingKeys[0]] = structuredClone(record.archivedConversionLedger);
+      return;
+    }
+
+    const targetCurrencies = [...new Set([
+      'USD',
+      'CNY',
+      ...Object.keys(record.archivedConversionLedger ?? {}),
+    ])];
+    for (const key of missingKeys) {
+      const bLedger: ArchivedConversionLedger = {};
+      const coveredScaledByCurrency: Record<string, number> = {};
+      for (const req of Object.values(record.archivedCorrectableRequests ?? {})) {
+        if (req.breakdownKey !== key || !req.costBreakdown) continue;
+        if (req.costBreakdown.total === null || !Number.isFinite(req.costBreakdown.total)) continue;
+        addBreakdownToArchivedConversionLedger(bLedger, req.costBreakdown, targetCurrencies, 1);
+        const code = (req.costBreakdown.currency || 'USD').trim().toUpperCase();
+        coveredScaledByCurrency[code] = (coveredScaledByCurrency[code] ?? 0)
+          + Math.round(req.costBreakdown.total * 100_000_000);
+      }
+      for (const bucket of Object.values(archivedSummaries[key].byCurrency)) {
+        const code = (bucket.currency || 'USD').trim().toUpperCase();
+        const remScaled = Math.round(bucket.total * 100_000_000) - (coveredScaledByCurrency[code] ?? 0);
+        const remTotal = Math.round(remScaled) / 100_000_000;
+        if (remTotal <= 0) continue;
+        const synthetic: RequestCostBreakdown = {
+          currency: bucket.currency,
+          total: remTotal,
+          inputCost: 0,
+          outputCost: 0,
+          cacheReadCost: 0,
+          cacheWriteCost: 0,
+          status: bucket.incomplete ? 'partial' : (bucket.hasEstimated ? 'estimated' : 'exact'),
+          billingMode: 'payg',
+          source: bucket.sources[0] ?? 'official',
+          verified: false,
+        };
+        addBreakdownToArchivedConversionLedger(bLedger, synthetic, targetCurrencies, 1);
+      }
+      existingLedgers[key] = bLedger;
+    }
+  }
+
   /** 返回按阶段/尝试分组的用量明细（可选附带按请求冻结汇率快照聚合的目标币种估算值）。 */
   breakdowns(
     logicalTaskId: string,
@@ -1196,8 +1260,8 @@ export class TaskBudgetLedger {
   ): TaskBudgetBreakdownItem[] {
     const record = this.loadRecord(logicalTaskId);
     if (!record) return [];
+    this.initializeLegacyBreakdownConversionLedgers(record);
     const settledList = conversion?.targetCurrency ? Object.values(record.settledRequests ?? {}) : [];
-    const archivedBreakdownKeys = Object.keys(record.archivedBreakdownCostSummaries ?? {});
     return Object.values(record.breakdowns).map(item => {
       const cloned: TaskBudgetBreakdownItem = { ...item };
       if (conversion?.targetCurrency && item.costSummary) {
@@ -1205,49 +1269,14 @@ export class TaskBudgetLedger {
         const itemBreakdowns = settledList
           .filter(s => s.breakdownKey === item.key && s.costBreakdown)
           .map(s => s.costBreakdown!);
-        const archivedSummary = record.archivedBreakdownCostSummaries?.[item.key];
         const archivedLedger = record.archivedBreakdownConversionLedgers?.[item.key];
-        if (!archivedSummary || archivedLedger) {
-          // 无已淘汰归档，或已持久化阶段级冻结汇率归档账本：严格按冻结汇率快照聚合。
-          const converted = computeHistoricalConvertedEstimate(
-            itemBreakdowns,
-            conversion.targetCurrency,
-            conversion.fallbackRates,
-            archivedLedger ? [archivedLedger] : undefined,
-          );
-          if (converted) costSummary.convertedEstimate = converted;
-        } else if (archivedBreakdownKeys.length === 1 && record.archivedConversionLedger) {
-          // 旧账本单归档阶段特例：记录级归档账本 100% 等价于该唯一归档阶段，可精确还原历史冻结汇率。
-          const converted = computeHistoricalConvertedEstimate(
-            itemBreakdowns,
-            conversion.targetCurrency,
-            conversion.fallbackRates,
-            [record.archivedConversionLedger],
-          );
-          if (converted) costSummary.convertedEstimate = converted;
-        } else {
-          // 旧账本多归档阶段缺少阶段级历史汇率依据：仅作现时参考换算（mixed / current_reference），绝不伪称 historical_snapshot。
-          const legacyArchivedBreakdowns: RequestCostBreakdown[] = Object.values(archivedSummary.byCurrency)
-            .filter(bucket => bucket.total > 0)
-            .map(bucket => ({
-              currency: bucket.currency,
-              total: bucket.total,
-              inputCost: bucket.inputCost,
-              outputCost: bucket.outputCost,
-              cacheReadCost: bucket.cacheReadCost,
-              cacheWriteCost: bucket.cacheWriteCost,
-              status: bucket.incomplete ? 'partial' : (bucket.hasEstimated ? 'estimated' : 'exact'),
-              billingMode: 'payg',
-              source: bucket.sources[0] ?? 'official',
-              verified: false,
-            }));
-          const converted = computeHistoricalConvertedEstimate(
-            [...legacyArchivedBreakdowns, ...itemBreakdowns],
-            conversion.targetCurrency,
-            conversion.fallbackRates,
-          );
-          if (converted) costSummary.convertedEstimate = converted;
-        }
+        const converted = computeHistoricalConvertedEstimate(
+          itemBreakdowns,
+          conversion.targetCurrency,
+          conversion.fallbackRates,
+          archivedLedger ? [archivedLedger] : undefined,
+        );
+        if (converted) costSummary.convertedEstimate = converted;
         cloned.costSummary = costSummary;
       }
       return cloned;
@@ -2366,7 +2395,8 @@ export class TaskBudgetLedger {
       prior.updatedAt = new Date().toISOString();
 
       if (!existing && archivedBaseline) {
-        // 对位校正归档汇总层（严格减旧加新，保证原币种、阶段、轮次与冻结汇率换算全部守恒）。
+        // 对位校正归档汇总层（先迁移旧账本阶段换算归档，再严格减旧加新，保证原币种、阶段、轮次与冻结汇率换算全部守恒）。
+        this.initializeLegacyBreakdownConversionLedgers(record);
         const targetBreakdownKey = prior.breakdownKey;
         const targetTurnId = prior.turnId;
         if (oldBreakdown) {

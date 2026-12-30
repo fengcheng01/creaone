@@ -525,3 +525,183 @@ test('P1-2：旧账本升级并续发时阶段缓存分母纳入历史归档，�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('旧账本 513 笔升级后继续第 514 笔及补报：阶段与顶部冻结汇率归档严格守恒', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'creaone-legacy-513-514-'));
+  const store = new Store(dir);
+  const rate7 = { from: 'USD', to: 'CNY', rate: 7.0, updatedAt: '2026-12-30T00:00:00Z', source: 'manual' };
+  const rate8 = { from: 'USD', to: 'CNY', rate: 8.0, updatedAt: '2026-12-31T00:00:00Z', source: 'live' };
+  let activeRates = [rate7];
+  const makeLedger = () => new TaskBudgetLedger({
+    persistence: store,
+    unifiedPricingResolver: () => ({
+      currency: 'USD',
+      billingMode: 'payg',
+      inputPerMillion: 1000, // 1000 tok = $1.00
+      outputPerMillion: 0,
+      cacheReadPerMillion: 0,
+      source: 'provider_quote',
+      verified: true,
+    }),
+    exchangeRateProvider: () => activeRates,
+  });
+
+  try {
+    // 场景 1：旧账本单归档阶段 513 笔（汇率 7）-> 删除 archivedBreakdownConversionLedgers 模拟旧格式 -> 升级加载 -> 续发 514/515 -> 补报第 1 笔
+    const taskSingle = 'chat:legacy-513-single';
+    const l1 = makeLedger();
+    l1.ensureTask(
+      { logicalTaskId: taskSingle, kind: 'chat', sessionId: 's-leg-1', turnId: 't1', phase: 'main', modelId: 'model-x' },
+      { maxGenerationRequests: 1000, maxTotalInputTokens: 10_000_000, maxUncachedInputTokens: 10_000_000 },
+    );
+    for (let i = 1; i <= 513; i++) {
+      const r = l1.reserveRequest(
+        { logicalTaskId: taskSingle, sessionId: 's-leg-1', turnId: 't1', phase: 'main', modelId: 'model-x' },
+        { requestId: `ls-${i}` },
+      );
+      r.settle({
+        source: i === 1 ? 'cli' : 'relay',
+        inputTokens: 1000,
+        uncachedInputTokens: 1000,
+        cacheReadInputTokens: 0,
+        outputTokens: 0,
+        cacheReported: true,
+        outcome: 'complete',
+      });
+    }
+    const rawSingle = store.loadTaskBudgetLedger(taskSingle);
+    delete rawSingle.archivedBreakdownConversionLedgers;
+    store.saveTaskBudgetLedger(rawSingle);
+
+    // 升级后仍显示 ¥3,591
+    const l2 = makeLedger();
+    const conv7 = { targetCurrency: 'CNY', fallbackRates: activeRates };
+    assert.equal(l2.snapshot(taskSingle, conv7).used.costSummary.convertedEstimate.total, 3591);
+    assert.equal(l2.breakdowns(taskSingle, conv7)[0].costSummary.convertedEstimate.total, 3591);
+
+    // 继续第 514 笔（汇率 7，$1）-> 顶部与阶段必须同时变为 ¥3,598
+    const r514 = l2.reserveRequest(
+      { logicalTaskId: taskSingle, sessionId: 's-leg-1', turnId: 't1', phase: 'main', modelId: 'model-x' },
+      { requestId: 'ls-514' },
+    );
+    r514.settle({
+      source: 'relay',
+      inputTokens: 1000,
+      uncachedInputTokens: 1000,
+      cacheReadInputTokens: 0,
+      outputTokens: 0,
+      cacheReported: true,
+      outcome: 'complete',
+    });
+    assert.equal(l2.snapshot(taskSingle, conv7).used.costSummary.convertedEstimate.total, 3598);
+    assert.equal(l2.breakdowns(taskSingle, conv7)[0].costSummary.convertedEstimate.total, 3598);
+    assert.equal(l2.breakdowns(taskSingle, conv7)[0].costSummary.convertedEstimate.rateBasis, 'historical_snapshot');
+
+    // 切现时汇率 8 继续第 515 笔（$1 -> ¥8）-> 顶部与阶段同步为 ¥3,606（historical_snapshot）
+    activeRates = [rate8];
+    const conv8 = { targetCurrency: 'CNY', fallbackRates: activeRates };
+    const r515 = l2.reserveRequest(
+      { logicalTaskId: taskSingle, sessionId: 's-leg-1', turnId: 't1', phase: 'main', modelId: 'model-x' },
+      { requestId: 'ls-515' },
+    );
+    r515.settle({
+      source: 'relay',
+      inputTokens: 1000,
+      uncachedInputTokens: 1000,
+      cacheReadInputTokens: 0,
+      outputTokens: 0,
+      cacheReported: true,
+      outcome: 'complete',
+    });
+    assert.equal(l2.snapshot(taskSingle, conv8).used.costSummary.convertedEstimate.total, 3606);
+    assert.equal(l2.breakdowns(taskSingle, conv8)[0].costSummary.convertedEstimate.total, 3606);
+    assert.equal(l2.breakdowns(taskSingle, conv8)[0].costSummary.convertedEstimate.rateBasis, 'historical_snapshot');
+
+    // 对已淘汰的第 1 笔（可校正来源 cli，冻结汇率 7）发起更权威补报（$1 -> $2）-> 顶部与阶段同步为 ¥3,613
+    l2.recordObservedUsage(
+      { logicalTaskId: taskSingle, sessionId: 's-leg-1', turnId: 't1', phase: 'main', modelId: 'model-x' },
+      {
+        requestId: 'ls-1',
+        source: 'relay',
+        inputTokens: 2000,
+        uncachedInputTokens: 2000,
+        cacheReadInputTokens: 0,
+        outputTokens: 0,
+        cacheReported: true,
+      },
+    );
+    assert.equal(l2.snapshot(taskSingle, conv8).used.costSummary.convertedEstimate.total, 3613);
+    assert.equal(l2.breakdowns(taskSingle, conv8)[0].costSummary.convertedEstimate.total, 3613);
+    assert.equal(l2.breakdowns(taskSingle, conv8)[0].costSummary.convertedEstimate.rateBasis, 'historical_snapshot');
+
+    // 场景 2：多归档阶段旧账本（含 1 笔已淘汰可校正 cli + 1 笔不可校正 relay），删除 archivedBreakdownConversionLedgers 后续发淘汰与补报
+    activeRates = [rate7];
+    const taskMulti = 'chat:legacy-multi-archived';
+    const l3 = makeLedger();
+    l3.ensureTask(
+      { logicalTaskId: taskMulti, kind: 'chat', sessionId: 's-leg-2', turnId: 't1', phase: 'main', modelId: 'model-x' },
+      { maxGenerationRequests: 1000, maxTotalInputTokens: 10_000_000, maxUncachedInputTokens: 10_000_000 },
+    );
+    for (let i = 1; i <= 516; i++) {
+      const phase = i <= 2 ? 'main' : (i <= 4 ? 'followup' : 'main');
+      const r = l3.reserveRequest(
+        { logicalTaskId: taskMulti, sessionId: 's-leg-2', turnId: 't1', phase, modelId: 'model-x' },
+        { requestId: `lm-${i}` },
+      );
+      r.settle({
+        source: i === 1 ? 'cli' : 'relay',
+        inputTokens: 1000,
+        uncachedInputTokens: 1000,
+        cacheReadInputTokens: 0,
+        outputTokens: 0,
+        cacheReported: true,
+        outcome: 'complete',
+      });
+    }
+    const rawMulti = store.loadTaskBudgetLedger(taskMulti);
+    delete rawMulti.archivedBreakdownConversionLedgers;
+    store.saveTaskBudgetLedger(rawMulti);
+
+    activeRates = [rate8];
+    const l4 = makeLedger();
+    const convMulti = { targetCurrency: 'CNY', fallbackRates: activeRates };
+    // 继续第 517 笔（main 阶段，汇率 8，$1）-> 不得丢失旧归档且不得伪称 historical_snapshot
+    const r517 = l4.reserveRequest(
+      { logicalTaskId: taskMulti, sessionId: 's-leg-2', turnId: 't1', phase: 'main', modelId: 'model-x' },
+      { requestId: 'lm-517' },
+    );
+    r517.settle({
+      source: 'relay',
+      inputTokens: 1000,
+      uncachedInputTokens: 1000,
+      cacheReadInputTokens: 0,
+      outputTokens: 0,
+      cacheReported: true,
+      outcome: 'complete',
+    });
+    const mainBefore = l4.breakdowns(taskMulti, convMulti).find(item => item.phase === 'main');
+    // main 共 515 笔：1 笔可校正历史冻结 7（¥7）+ 1 笔不可校正旧归档按参考 8（¥8）+ 512 笔窗口冻结 7（¥3,584）+ 1 笔续发冻结 8（¥8）= ¥3,607
+    assert.equal(mainBefore.costSummary.convertedEstimate.total, 3607);
+    assert.notEqual(mainBefore.costSummary.convertedEstimate.rateBasis, 'historical_snapshot');
+
+    // 对已淘汰可校正的第 1 笔（冻结汇率 7）补报 $1 -> $2 -> 精确增加 ¥7 = ¥3,614，且仍不伪称 historical_snapshot
+    l4.recordObservedUsage(
+      { logicalTaskId: taskMulti, sessionId: 's-leg-2', turnId: 't1', phase: 'main', modelId: 'model-x' },
+      {
+        requestId: 'lm-1',
+        source: 'relay',
+        inputTokens: 2000,
+        uncachedInputTokens: 2000,
+        cacheReadInputTokens: 0,
+        outputTokens: 0,
+        cacheReported: true,
+      },
+    );
+    const mainAfter = l4.breakdowns(taskMulti, convMulti).find(item => item.phase === 'main');
+    assert.equal(mainAfter.costSummary.convertedEstimate.total, 3614);
+    assert.notEqual(mainAfter.costSummary.convertedEstimate.rateBasis, 'historical_snapshot');
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
