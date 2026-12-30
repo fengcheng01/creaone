@@ -13,7 +13,11 @@ import { AcpAdapter } from '../src/runtime/harnesses/acp-adapter.ts';
 import { classifyCliLaunchFailure } from '../src/runtime/harnesses/cli-launch.ts';
 import { OMP_PACKAGE_NAME, inspectHarnessInstallation } from '../src/runtime/harnesses/install-channel.ts';
 import { OMP_ACP_ARGS, ompMessages } from '../src/runtime/harnesses/omp-acp.ts';
-import { HarnessRegistry } from '../src/runtime/harnesses/registry.ts';
+import {
+  HarnessRegistry,
+  resolveHarnessExecutableCandidates,
+  resolveHarnessExecutableCandidatesAsync,
+} from '../src/runtime/harnesses/registry.ts';
 import {
   checkHarnessUpdates, downloadAndReplaceOmpBinary, ompExpectedBinaryName, ompStencilTarget, ompVersionSources,
   upgradeHarness, verifyOmpBuildManifest,
@@ -116,8 +120,8 @@ test('OMP 探测：--version 启动/原生依赖失败阻断握手并报 launch_
   const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-omp-states-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
-  // 1. CLI 原生依赖加载失败（模拟 --version 返回 non-zero + DLL 错误）
-  const brokenCli = join(dir, 'omp');
+  // 1. CLI 原生依赖加载失败（模拟 --version 返回 non-zero + DLL 错误；Windows 必须带 .cmd 后缀）
+  const brokenCli = join(dir, process.platform === 'win32' ? 'omp.cmd' : 'omp');
   writeFileSync(brokenCli, process.platform === 'win32'
     ? '@echo off\r\necho Error [ERR_DLOPEN_FAILED]: native binding failed to load 1>&2\r\nexit /b 1\r\n'
     : '#!/bin/sh\necho "Error [ERR_DLOPEN_FAILED]: native binding failed to load" >&2\nexit 1\n', { mode: 0o755 });
@@ -660,6 +664,82 @@ test('HarnessRegistry.resolveLaunchTargetAsync 严格执行工作区排除约束
     );
     await manualRegistry.close();
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('OMP 同步与异步候选列表、顺序、去重和缓存指纹完全一致，成功探测的入口在启动时不被丢弃', async () => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-omp-sync-async-')));
+  const ompDir = join(dir, 'omp');
+  const workspace = join(dir, 'workspace');
+  mkdirSync(ompDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+  const ext = process.platform === 'win32' ? '.cmd' : '';
+  const ompMain = join(ompDir, `omp${ext}`);
+  const ompAlias = join(ompDir, `pi${ext}`);
+  const content = process.platform === 'win32'
+    ? '@echo omp/18.20.3\r\n'
+    : '#!/bin/sh\necho omp/18.20.3\n';
+  writeFileSync(ompMain, content, { mode: 0o755 });
+  writeFileSync(ompAlias, content, { mode: 0o755 });
+  const saved = {
+    PATH: process.env.PATH,
+    LOCALAPPDATA: process.env.LOCALAPPDATA,
+    APPDATA: process.env.APPDATA,
+  };
+  try {
+    // 故意把 ompDir 同时放进 PATH 与 LOCALAPPDATA，验证重复入口去重与顺序一致
+    process.env.PATH = [ompDir, saved.PATH ?? ''].filter(Boolean).join(process.platform === 'win32' ? ';' : ':');
+    process.env.LOCALAPPDATA = dir;
+    delete process.env.APPDATA;
+
+    const syncList = resolveHarnessExecutableCandidates('omp', { command: 'omp' });
+    const asyncList = await resolveHarnessExecutableCandidatesAsync('omp', { command: 'omp' });
+    assert.deepEqual(asyncList, syncList, '同步与异步候选列表、规范化路径与顺序必须完全一致');
+    assert.ok(syncList.includes(ompMain), '应包含 omp 主入口');
+    assert.ok(syncList.includes(ompAlias), '应包含 omp 目录下的 pi 别名');
+
+    // 验证排除工作区时同步与异步结果同样一致
+    const wsOmp = join(workspace, `omp${ext}`);
+    writeFileSync(wsOmp, content, { mode: 0o755 });
+    process.env.PATH = [workspace, ompDir, saved.PATH ?? ''].filter(Boolean).join(process.platform === 'win32' ? ';' : ':');
+    const syncFiltered = resolveHarnessExecutableCandidates('omp', { command: 'omp' }, { excludedRoots: [workspace] });
+    const asyncFiltered = await resolveHarnessExecutableCandidatesAsync('omp', { command: 'omp' }, { excludedRoots: [workspace] });
+    assert.deepEqual(asyncFiltered, syncFiltered, '带 excludedRoots 时同步与异步候选列表必须一致');
+    assert.equal(syncFiltered.includes(wsOmp), false, '不得包含被排除工作区内的入口');
+
+    // 验证探测成功后启动阶段命中同一指纹并复用已验证入口
+    let probeCalls = 0;
+    const adapter = {
+      id: 'omp', name: 'Oh My Pi (ACP)', kind: 'acp',
+      capabilities: { supportsResume: true, supportsStreaming: true, supportsTools: true, supportsImages: false, supportsWriteWorker: false },
+      probe: async () => {
+        probeCalls += 1;
+        return {
+          id: 'omp', name: 'Oh My Pi (ACP)', kind: 'acp', presetId: 'omp',
+          available: true, authenticated: true, probeStatus: 'ready',
+          executablePath: ompMain, configuredPath: '', defaultModel: '', models: [],
+          version: '18.20.3', reason: null, checkedAt: new Date().toISOString(),
+          capabilities: { supportsResume: true, supportsStreaming: true, supportsTools: true, supportsImages: false, supportsWriteWorker: false },
+        };
+      },
+      run: async () => {},
+    };
+    const registry = new HarnessRegistry([adapter], () => ({ command: 'omp' }));
+    const probed = await registry.probe('omp');
+    assert.equal(probed.available, true);
+    assert.equal(probeCalls, 1);
+    assert.equal(registry.resolveExecutable('omp', { command: 'omp' }, { excludedRoots: [workspace] }), ompMain);
+    const launch = await registry.resolveLaunchTargetAsync('omp', { command: 'omp' }, { excludedRoots: [workspace] });
+    assert.equal(launch.executablePath, ompMain);
+    assert.equal(probeCalls, 1, '指纹一致时启动应直接复用探测结果而不重复探测或丢弃入口');
+    await registry.close();
+  } finally {
+    process.env.PATH = saved.PATH;
+    if (saved.LOCALAPPDATA === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = saved.LOCALAPPDATA;
+    if (saved.APPDATA === undefined) delete process.env.APPDATA;
+    else process.env.APPDATA = saved.APPDATA;
     rmSync(dir, { recursive: true, force: true });
   }
 });

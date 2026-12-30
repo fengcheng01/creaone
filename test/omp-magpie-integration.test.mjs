@@ -182,39 +182,44 @@ test('真实 OMP CLI + 本地模拟 Magpie 上游：受限握手、路由组直�
     });
     return { status: res.status, json: await res.json() };
   };
+  const apiOk = async (path, method = 'GET', body, label = path) => {
+    const res = await api(path, method, body);
+    assert.equal(res.status, 200, `${label} HTTP 状态异常（${res.status}）：${JSON.stringify(res.json)}`);
+    assert.equal(res.json?.code, 0, `${label} 业务错误（code=${res.json?.code}）：${res.json?.message}`);
+    assert.ok(res.json?.data !== null && res.json?.data !== undefined, `${label} 返回空 data：${JSON.stringify(res.json)}`);
+    return res.json.data;
+  };
 
   // 1. 同步本地模拟 Magpie 上游（无 API Key）
-  const syncRes = await api('/magpie/sync', 'POST', {
+  await apiOk('/magpie/sync', 'POST', {
     models: ['qwen-local', 'group/balanced'],
     isDefault: true,
     baseUrl: mock.baseUrl,
-  });
-  assert.equal(syncRes.json.code, 0, syncRes.json.message);
-  const conns = (await api('/agent-model-connections')).json.data;
+  }, '同步 Magpie');
+  const conns = await apiOk('/agent-model-connections', 'GET', undefined, '读取共享连接');
   const magpieConn = conns.find(c => c.providerId === 'magpie-router' && c.supportedHarnesses.includes('omp'));
   assert.ok(magpieConn);
 
   // 2. 真实 OMP 受限 ACP 探测通过，且不支持写入型 Worker
-  const probed = (await api('/harnesses/omp/probe', 'POST', {})).json.data;
+  const probed = await apiOk('/harnesses/omp/probe', 'POST', {}, '探测 OMP');
   assert.equal(probed.available, true, probed.reason);
   assert.equal(probed.capabilities.supportsWriteWorker, false);
 
   // 3. 普通对话原子切换 OMP + Magpie 普通模型与路由组
-  const ws = (await api('/workspaces', 'POST', { name: 'OMP Magpie 验收', kind: 'coding', rootPath: work })).json.data;
-  const created = (await api('/sessions', 'POST', { workspaceId: ws.id, scene: 'coding', title: 'OMP Magpie' })).json.data;
+  const ws = await apiOk('/workspaces', 'POST', { name: 'OMP Magpie 验收', kind: 'coding', rootPath: work }, '创建工作区');
+  const created = await apiOk('/sessions', 'POST', { workspaceId: ws.id, scene: 'coding', title: 'OMP Magpie' }, '创建会话');
   const sp = `/sessions/${created.id}`;
 
-  const switchOk = await api(`${sp}/harness`, 'POST', {
+  const switchOkData = await apiOk(`${sp}/harness`, 'POST', {
     harnessId: 'omp',
     modelSource: 'creaone',
     providerId: magpieConn.id,
     modelId: 'group/balanced',
-  });
-  assert.equal(switchOk.json.code, 0, switchOk.json.message);
-  assert.equal(switchOk.json.data.session.activeHarness, 'omp');
-  assert.equal(switchOk.json.data.session.activeProvider, magpieConn.id);
-  assert.equal(switchOk.json.data.session.activeModelSource, 'creaone');
-  assert.equal(switchOk.json.data.session.activeModel, 'group/balanced');
+  }, '切换 OMP + Magpie');
+  assert.equal(switchOkData.session.activeHarness, 'omp');
+  assert.equal(switchOkData.session.activeProvider, magpieConn.id);
+  assert.equal(switchOkData.session.activeModelSource, 'creaone');
+  assert.equal(switchOkData.session.activeModel, 'group/balanced');
 
   // 无效连接切换必须失败且保留旧配置
   const switchBad = await api(`${sp}/harness`, 'POST', {
@@ -224,14 +229,15 @@ test('真实 OMP CLI + 本地模拟 Magpie 上游：受限握手、路由组直�
     modelId: 'nonexistent-model',
   });
   assert.notEqual(switchBad.json.code, 0, '非法模型切换必须报错');
-  const sessionAfterBad = (await api(sp)).json.data;
+  const sessionAfterBad = await apiOk(sp, 'GET', undefined, '读取非法切换后会话');
   assert.equal(sessionAfterBad.activeModel, 'group/balanced', '切换失败必须保留旧模型');
 
-  // 发送消息：验证请求真正打到本地模拟 Magpie 并带 group/balanced
+  // 发送消息：先断言 HTTP 与业务响应成功且存在 turnId，避免 null.turnId 掩盖真正错误
   mock.requests.length = 0;
-  const turn1 = (await api(`${sp}/messages`, 'POST', { content: 'Say hi' })).json.data;
+  const turn1 = await apiOk(`${sp}/messages`, 'POST', { content: 'Say hi' }, '发送首轮消息');
+  assert.ok(typeof turn1.turnId === 'string' && turn1.turnId.length > 0, `首轮发送未返回有效 turnId：${JSON.stringify(turn1)}`);
   const done1 = await until(async () => {
-    const events = (await api(`${sp}/events`)).json.data.filter(e => e.payload.turnId === turn1.turnId);
+    const events = (await apiOk(`${sp}/events`, 'GET', undefined, '读取首轮事件')).filter(e => e.payload.turnId === turn1.turnId);
     return events.find(e => e.type === 'turn_completed' || e.type === 'turn_error');
   }, 'OMP Magpie 路由组首轮未结束');
   assert.equal(done1.type, 'turn_completed', JSON.stringify(done1.payload));
@@ -241,21 +247,22 @@ test('真实 OMP CLI + 本地模拟 Magpie 上游：受限握手、路由组直�
 
   // 4. 重启运行时，核对会话路由字段与续接
   await boot();
-  const restored = (await api(sp)).json.data;
+  const restored = await apiOk(sp, 'GET', undefined, '重启后读取会话');
   assert.equal(restored.activeHarness, 'omp');
   assert.equal(restored.activeProvider, magpieConn.id);
   assert.equal(restored.activeModelSource, 'creaone');
   assert.equal(restored.activeModel, 'group/balanced');
 
-  // 5. 失败不回退：模拟上游返回不可重试的 HTTP 401，确认本轮迅速报 turn_error 且绝不回退到原生模型伪装成功
+  // 5. 失败不回退：模拟上游返回不可重试的 HTTP 401，先断言发送接口成功再核验不回退到原生模型
   mock.requests.length = 0;
   mock.setFailAll({ status: 401, message: 'simulated magpie auth failure' });
-  const turnFail = (await api(`${sp}/messages`, 'POST', { content: 'Should fail' })).json.data;
+  const turnFail = await apiOk(`${sp}/messages`, 'POST', { content: 'Should fail' }, '发送 401 失败轮消息');
+  assert.ok(typeof turnFail.turnId === 'string' && turnFail.turnId.length > 0, `401 轮发送未返回有效 turnId：${JSON.stringify(turnFail)}`);
   const doneFail = await until(async () => {
-    const events = (await api(`${sp}/events`)).json.data.filter(e => e.payload.turnId === turnFail.turnId);
+    const events = (await apiOk(`${sp}/events`, 'GET', undefined, '读取 401 轮事件')).filter(e => e.payload.turnId === turnFail.turnId);
     return events.find(e => e.type === 'turn_completed' || e.type === 'turn_error');
   }, '模拟上游 401 未返回终止事件');
-  const failEvents = (await api(`${sp}/events`)).json.data.filter(e => e.payload.turnId === turnFail.turnId);
+  const failEvents = (await apiOk(`${sp}/events`, 'GET', undefined, '读取 401 轮完整事件')).filter(e => e.payload.turnId === turnFail.turnId);
   const failMsgs = failEvents.filter(e => e.type === 'assistant_message').map(e => e.payload.content).join('');
   assert.ok(mock.requests.some(r => r.url?.startsWith('/v1/chat/completions')), '失败请求仍须打到 Magpie 上游而非 MiMo/Claude Code');
   assert.ok(!failMsgs.includes('MOCK_MAGPIE_OK'), '上游失败时不得伪装返回成功内容');
@@ -282,11 +289,11 @@ test('真实 OMP CLI + 本地模拟 Magpie 上游：受限握手、路由组直�
     assert.equal(topicRes.json.code, 0, topicRes.json.message);
     const topicId = topicRes.json.data.sessionId ?? topicRes.json.data.id;
     mock.requests.length = 0;
-    const botTurn = await api(`/sessions/${topicId}/messages`, 'POST', { content: 'Bot ping' });
-    assert.equal(botTurn.json.code, 0, botTurn.json.message);
+    const botTurn = await apiOk(`/sessions/${topicId}/messages`, 'POST', { content: 'Bot ping' }, '发送个人助手消息');
+    assert.ok(typeof botTurn.turnId === 'string' && botTurn.turnId.length > 0, `Bot 发送未返回有效 turnId：${JSON.stringify(botTurn)}`);
     const botDone = await until(async () => {
-      const events = (await api(`/sessions/${topicId}/events`)).json.data
-        .filter(e => e.payload.turnId === botTurn.json.data.turnId);
+      const events = (await apiOk(`/sessions/${topicId}/events`, 'GET', undefined, '读取个人助手事件'))
+        .filter(e => e.payload.turnId === botTurn.turnId);
       return events.find(e => e.type === 'turn_completed' || e.type === 'turn_error');
     }, '个人助手 OMP + Magpie 轮次未结束');
     assert.equal(botDone.type, 'turn_completed', JSON.stringify(botDone.payload));

@@ -1,7 +1,8 @@
-import { accessSync, constants, readFileSync, realpathSync, statSync } from 'node:fs';
-import { access, readFile, realpath, stat } from 'node:fs/promises';
+import { accessSync, constants, readFileSync, realpath as realpathCallback, realpathSync, statSync } from 'node:fs';
+import { access, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { extname, isAbsolute, join, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import { expandHostPath, within } from '../../platform/paths.ts';
 import {
   agentCliEnvironment, agentCliEnvironmentAsync, cliCandidateEntries, cliCandidateEntriesAsync, refreshAgentCliEnvironment,
@@ -77,6 +78,12 @@ const PROBE_CACHE_SCHEMA = 2;
 const defaultRefreshAfterMs = 10 * 60_000;
 const defaultMaxProbeConcurrency = 3;
 const defaultFsTimeoutMs = 1_500;
+const realpathNativeAsync = promisify(realpathCallback.native);
+
+/** 路径去重与前缀比对键：Windows 忽略大小写，避免同一文件因盘符/大小写差异生成不同指纹。 */
+function pathCompareKey(filePath: string): string {
+  return process.platform === 'win32' ? filePath.toLowerCase() : filePath;
+}
 
 function stableValue(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(stableValue);
@@ -535,7 +542,7 @@ export class HarnessRegistry {
         throw new ApiError(40001, `配置的引擎路径不存在或不可执行：${manual}`);
       }
     }
-    const fingerprint = this.cacheFingerprint(id, effective);
+    const fingerprint = await this.cacheFingerprintAsync(id, effective);
     const inMemory = this.verifiedExecutables.get(id);
     const cachedInfo = this.cachedInfo(id);
     const rawVerifiedPath = inMemory?.fingerprint === fingerprint
@@ -839,15 +846,21 @@ const BUILTIN_COMMANDS: Record<string, string> = {
 };
 
 /**
- * OMP 安装目录里的入口。Windows 安装版可能只提供 %LOCALAPPDATA%\omp\pi.cmd 一类别名，
+ * OMP 安装目录里的全部候选入口。Windows 安装版可能只提供 %LOCALAPPDATA%\omp\pi.cmd 一类别名，
  * PATH 上没有 omp 命令。只认目录名为 omp 的安装目录，不拿 PATH 上任意 pi 当 OMP；
  * 这样找到的入口是否真的是 Oh My Pi，由探测用 --version（omp/<版本>）确认。只读检查，不改 PATH。
+ * 同步与异步实现保持完全一致的枚举顺序、过滤与去重口径，确保探测与启动缓存指纹一致。
  */
-function ompInstallDirEntry(env: NodeJS.ProcessEnv = process.env): string | null {
+function ompInstallDirEntries(
+  env: NodeJS.ProcessEnv = process.env,
+  excludedRoots?: readonly string[],
+): string[] {
   const isWindows = process.platform === 'win32';
   const entries = isWindows
     ? ['omp.exe', 'omp.cmd', 'omp.bat', 'pi.exe', 'pi.cmd', 'pi.bat']
     : ['omp', 'pi', 'omp.exe', 'omp.cmd', 'omp.bat', 'pi.exe', 'pi.cmd', 'pi.bat'];
+  const result: string[] = [];
+  const seen = new Set<string>();
   for (const base of [env.LOCALAPPDATA, env.APPDATA]) {
     if (!base) continue;
     for (const name of entries) {
@@ -855,28 +868,38 @@ function ompInstallDirEntry(env: NodeJS.ProcessEnv = process.env): string | null
       try {
         const file = realpathSync.native(candidate);
         if (isWindows && !/\.(?:exe|cmd|bat)$/iu.test(file)) continue;
+        if (isExcludedPath(file, excludedRoots)) continue;
         if (!statSync(file).isFile()) continue;
         accessSync(file, isWindows ? constants.F_OK : constants.X_OK);
-        return file;
+        const key = pathCompareKey(file);
+        if (!seen.has(key)) {
+          seen.add(key);
+          result.push(file);
+        }
       } catch {
         // 下一个候选。
       }
     }
   }
-  return null;
+  return result;
 }
 
 /**
- * Antigravity（agy）默认安装目录入口。Windows 官方安装器默认放在 %LOCALAPPDATA%\agy\bin\agy.exe，
+ * Antigravity（agy）默认安装目录的全部候选入口。Windows 官方安装器默认放在 %LOCALAPPDATA%\agy\bin\agy.exe，
  * 未及时刷新 PATH 时作为回退检测；保留手动路径优先，只读检查且不改 PATH。
  */
-function agyInstallDirEntry(env: NodeJS.ProcessEnv = process.env, excludedRoots?: readonly string[]): string | null {
+function agyInstallDirEntries(
+  env: NodeJS.ProcessEnv = process.env,
+  excludedRoots?: readonly string[],
+): string[] {
   const isWindows = process.platform === 'win32';
   const entries = isWindows
     ? ['agy.exe', 'agy.cmd', 'agy.bat']
     : ['agy', 'agy.exe', 'agy.cmd', 'agy.bat'];
   const base = env.LOCALAPPDATA;
-  if (!base) return null;
+  if (!base) return [];
+  const result: string[] = [];
+  const seen = new Set<string>();
   for (const name of entries) {
     const candidate = join(base, 'agy', 'bin', name);
     try {
@@ -885,12 +908,16 @@ function agyInstallDirEntry(env: NodeJS.ProcessEnv = process.env, excludedRoots?
       if (isExcludedPath(file, excludedRoots)) continue;
       if (!statSync(file).isFile()) continue;
       accessSync(file, isWindows ? constants.F_OK : constants.X_OK);
-      return file;
+      const key = pathCompareKey(file);
+      if (!seen.has(key)) {
+        seen.add(key);
+        result.push(file);
+      }
     } catch {
       // 下一个候选。
     }
   }
-  return null;
+  return result;
 }
 
 function isExcludedPath(candidate: string, excludedRoots?: readonly string[]): boolean {
@@ -919,16 +946,16 @@ function canonicalExistingExecutable(candidate: string): string | null {
 }
 
 function installedChannelMatcher(installedPath: string): ((candidate: string) => boolean) | null {
-  const normalized = installedPath.replaceAll('\\', '/');
-  const brew = /^(.*)\/(Cellar|Caskroom)\/([^/]+)\//u.exec(normalized);
+  const normalized = pathCompareKey(installedPath.replaceAll('\\', '/'));
+  const brew = /^(.*)\/(cellar|caskroom)\/([^/]+)\//iu.exec(normalized);
   if (brew) {
     const root = `${brew[1]}/${brew[2]}/${brew[3]}/`;
-    return candidate => candidate.replaceAll('\\', '/').startsWith(root);
+    return candidate => pathCompareKey(candidate.replaceAll('\\', '/')).startsWith(root);
   }
-  const npm = /^(.*\/node_modules\/)((?:@[^/]+\/)?[^/]+)\//u.exec(normalized);
+  const npm = /^(.*\/node_modules\/)((?:@[^/]+\/)?[^/]+)\//iu.exec(normalized);
   if (npm) {
     const root = `${npm[1]}${npm[2]}/`;
-    return candidate => candidate.replaceAll('\\', '/').startsWith(root);
+    return candidate => pathCompareKey(candidate.replaceAll('\\', '/')).startsWith(root);
   }
   return null;
 }
@@ -944,8 +971,9 @@ function collectPiCandidates(
   const addCandidate = (raw: string | null) => {
     if (!raw) return;
     const file = canonicalExistingExecutable(raw);
-    if (!file || isExcludedPath(file, options.excludedRoots) || seen.has(file)) return;
-    seen.add(file);
+    const key = file ? pathCompareKey(file) : '';
+    if (!file || isExcludedPath(file, options.excludedRoots) || seen.has(key)) return;
+    seen.add(key);
     candidates.push(file);
   };
   if (manual) {
@@ -1022,18 +1050,23 @@ async function ompInstallDirEntriesAsync(
     ? ['omp.exe', 'omp.cmd', 'omp.bat', 'pi.exe', 'pi.cmd', 'pi.bat']
     : ['omp', 'pi', 'omp.exe', 'omp.cmd', 'omp.bat', 'pi.exe', 'pi.cmd', 'pi.bat'];
   const result: string[] = [];
+  const seen = new Set<string>();
   for (const base of [env.LOCALAPPDATA, env.APPDATA]) {
     if (!base) continue;
     for (const name of entries) {
       const candidate = join(base, 'omp', name);
       try {
-        const file = await withFsTimeout(realpath(candidate), timeoutMs);
+        const file = await withFsTimeout(realpathNativeAsync(candidate), timeoutMs);
         if (isWindows && !/\.(?:exe|cmd|bat)$/iu.test(file)) continue;
         if (isExcludedPath(file, excludedRoots)) continue;
         const info = await withFsTimeout(stat(file), timeoutMs);
         if (!info.isFile()) continue;
         await withFsTimeout(access(file, isWindows ? constants.F_OK : constants.X_OK), timeoutMs);
-        if (!result.includes(file)) result.push(file);
+        const key = pathCompareKey(file);
+        if (!seen.has(key)) {
+          seen.add(key);
+          result.push(file);
+        }
       } catch {
         // 超时或不可访问，继续下一个候选。
       }
@@ -1054,16 +1087,21 @@ async function agyInstallDirEntriesAsync(
   const base = env.LOCALAPPDATA;
   if (!base) return [];
   const result: string[] = [];
+  const seen = new Set<string>();
   for (const name of entries) {
     const candidate = join(base, 'agy', 'bin', name);
     try {
-      const file = await withFsTimeout(realpath(candidate), timeoutMs);
+      const file = await withFsTimeout(realpathNativeAsync(candidate), timeoutMs);
       if (isWindows && !/\.(?:exe|cmd|bat)$/iu.test(file)) continue;
       if (isExcludedPath(file, excludedRoots)) continue;
       const info = await withFsTimeout(stat(file), timeoutMs);
       if (!info.isFile()) continue;
       await withFsTimeout(access(file, isWindows ? constants.F_OK : constants.X_OK), timeoutMs);
-      if (!result.includes(file)) result.push(file);
+      const key = pathCompareKey(file);
+      if (!seen.has(key)) {
+        seen.add(key);
+        result.push(file);
+      }
     } catch {
       // 超时或不可访问，继续下一个候选。
     }
@@ -1080,7 +1118,7 @@ async function canonicalHarnessCandidate(
   const candidate = expandHostPath(raw.trim());
   if (!candidate || !isAbsolute(candidate)) return null;
   try {
-    const file = await withFsTimeout(realpath(candidate), timeoutMs);
+    const file = await withFsTimeout(realpathNativeAsync(candidate), timeoutMs);
     if (process.platform === 'win32' && !/^(?:\.exe|\.cmd|\.bat)$/iu.test(extname(file))) return null;
     if (isExcludedPath(file, options.excludedRoots)) return null;
     const info = await withFsTimeout(stat(file), timeoutMs);
@@ -1130,12 +1168,15 @@ export async function resolveHarnessExecutableCandidatesAsync(
     entries.push(...await agyInstallDirEntriesAsync(process.env, options.excludedRoots, timeoutMs));
   }
   const resolved: string[] = [];
+  const seen = new Set<string>();
   for (const entry of entries) {
     const candidate = await canonicalHarnessCandidate(entry, options, timeoutMs, requireExecutable);
-    if (candidate && !isExcludedPath(candidate, options.excludedRoots) &&
-      (!matchesInstalledChannel || matchesInstalledChannel(candidate)) && !resolved.includes(candidate)) {
-      resolved.push(candidate);
-    }
+    if (!candidate || isExcludedPath(candidate, options.excludedRoots) ||
+      (matchesInstalledChannel && !matchesInstalledChannel(candidate))) continue;
+    const key = pathCompareKey(candidate);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    resolved.push(candidate);
   }
   return resolved;
 }
@@ -1174,17 +1215,19 @@ export function resolveHarnessExecutableCandidates(
     ? [commandPath]
     : cliCandidateEntries(command, process.env, options);
   if (command === 'omp') {
-    const fallback = ompInstallDirEntry(process.env);
-    if (fallback) entries.push(fallback);
+    entries.push(...ompInstallDirEntries(process.env, options.excludedRoots));
   } else if (command === 'agy') {
-    const fallback = agyInstallDirEntry(process.env, options.excludedRoots);
-    if (fallback) entries.push(fallback);
+    entries.push(...agyInstallDirEntries(process.env, options.excludedRoots));
   }
   const candidates: string[] = [];
+  const seen = new Set<string>();
   for (const entry of entries) {
     const file = canonicalExistingExecutable(entry);
     if (!file || isExcludedPath(file, options.excludedRoots) ||
-      (matchesInstalledChannel && !matchesInstalledChannel(file)) || candidates.includes(file)) continue;
+      (matchesInstalledChannel && !matchesInstalledChannel(file))) continue;
+    const key = pathCompareKey(file);
+    if (seen.has(key)) continue;
+    seen.add(key);
     candidates.push(file);
   }
   return candidates;
