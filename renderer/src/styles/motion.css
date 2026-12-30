@@ -343,6 +343,31 @@ html[data-theme="dark"] .titlebar .titlebar-view-switcher.has-indicator .titleba
   transform: scale(0.93);
 }
 
+.activity-chevron {
+  transition: transform var(--motion-menu) var(--ease-standard);
+}
+
+/* 执行时间线一次性纵向展开/收起过渡（仅在切换瞬间启用，结束后恢复 height: auto，避免流式输出果冻屏）。 */
+.trace-panel-collapse {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.trace-panel-collapse.is-animating {
+  overflow: hidden;
+  will-change: height, opacity;
+  transition:
+    height var(--motion-menu) var(--ease-standard),
+    opacity var(--motion-fast) var(--ease-standard);
+}
+
+.trace-panel-collapse.is-animating.is-closing {
+  pointer-events: none !important;
+  transition:
+    height var(--motion-menu) var(--ease-exit),
+    opacity 115ms var(--ease-exit);
+}
+
 /* 任务状态图标与短状态文字：仅在状态切换时执行一次 130ms 微过渡 */
 .turn-status-swap {
   display: inline-flex;
@@ -375,6 +400,8 @@ html[data-reduced-motion="on"] :is(
 
 html[data-reduced-motion="on"] .titlebar .titlebar-view-indicator,
 html[data-reduced-motion="on"] .group-collapse svg,
+html[data-reduced-motion="on"] .activity-chevron,
+html[data-reduced-motion="on"] .trace-panel-collapse,
 html[data-reduced-motion="on"] .u433-sw,
 html[data-reduced-motion="on"] .u433-sw::before,
 html[data-reduced-motion="on"] .u433-sw::after {

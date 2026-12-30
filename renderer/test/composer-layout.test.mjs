@@ -89,11 +89,12 @@ test("思考等级入口：统一归入 Agent & 模型选择器内，不再放�
   assert.match(container, /\.model-popover-reasoning\s*\{[^}]*display:\s*flex/su, "窄窗口下在模型菜单内同样展示思考等级");
 });
 
-test("常规阅读列与输入区共用 900px，宽表、代码和工作流保留 1120px 上限", () => {
+test("对话消息列与输入区统一固定 900px 阅读宽度，不因展开时间线/代码/宽表产生横向跳变", () => {
   const workbench = readFileSync(join(root, "src/styles/workbench.css"), "utf8");
   assert.match(ruleBody(".main-stage"), /--reading-width:\s*900px/u);
   assert.match(workbench, /\.composer-wrap\s*\{\s*--conversation-width:\s*var\(--reading-width\)/u);
-  assert.match(workbench, /\.msg-row:not\(:has\(pre, table, \.trace-body\)\)\s*\{\s*max-width:\s*var\(--reading-width\)/u);
+  assert.match(workbench, /\.main-stage:not\(\.welcome\)\s+\.msg-row\s*\{\s*max-width:\s*var\(--reading-width\)/u);
+  assert.doesNotMatch(workbench, /:has\(pre,\s*table,\s*\.trace-body\)/u, "不得因动态内容切换消息宽度");
   assert.match(ruleBody(".main-stage"), /--conversation-width:\s*1120px/u);
   for (const selector of [".msg-row", ".composer-box", ".telemetry-bar", ".workflow-card"]) {
     assert.match(ruleBody(selector), /max-width:\s*var\(--conversation-width\)/u, selector);

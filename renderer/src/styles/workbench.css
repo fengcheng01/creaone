@@ -398,9 +398,9 @@
   font: var(--code-font-weight) var(--code-font-size)/1.65 var(--font-mono);
 }
 
-/* 对话列与输入框对齐，代码和宽表保留原有的可用宽度。 */
+/* 对话消息列与输入框统一使用固定阅读宽度，严禁因展开时间线、代码块或表格触发横向跳变。 */
 .main-stage:not(.welcome) .composer-wrap { --conversation-width: var(--reading-width); }
-.main-stage:not(.welcome) .msg-row:not(:has(pre, table, .trace-body)) { max-width: var(--reading-width); }
+.main-stage:not(.welcome) .msg-row { max-width: var(--reading-width); }
 .msg-head strong { color: var(--text-primary); font-size: var(--ui-font-size); }
 .msg-engine { max-width: 100%; display: flex; align-items: center; color: var(--text-muted); }
 .msg-engine summary, .diff-group-tools summary {

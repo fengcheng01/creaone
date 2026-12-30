@@ -31,6 +31,7 @@ import {
   summarizeTurnCapabilities
 } from "../../utils/turnCapabilities";
 import { useThrottledValue } from "../../hooks/useThrottledValue";
+import { isReducedMotionPreferred, useAnimatedPresence } from "../../hooks/useAnimatedPresence";
 
 interface Props {
   header?: React.ReactNode;
@@ -154,6 +155,10 @@ export const TurnActivity = memo(function TurnActivity({
 }: Props) {
   const panelId = React.useId();
   const [expanded, setExpanded] = useHistoryState(id + ":activity", !!sourceCall);
+  const panelPresence = useAnimatedPresence(expanded, 165);
+  const panelCollapseRef = React.useRef<HTMLDivElement | null>(null);
+  const prevExpandedRef = React.useRef(expanded);
+  const collapseTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const [issuesOnly, setIssuesOnly] = useHistoryState(id + ":issues", false);
   const [capOnly, setCapOnly] = useHistoryState(id + ":capOnly", false);
   const [limit, setLimit] = useHistoryState(id + ":limit", pageSize);
@@ -251,13 +256,81 @@ export const TurnActivity = memo(function TurnActivity({
   const preview = recent && !expanded && !waiting && !stopping
     ? resolveLiveActivityPreview(effectiveTrace?.steps ?? [], points, reasoning, progress) : null;
   const visiblePreview = useThrottledValue(preview);
-  const grouped = expanded && !live && !!effectiveTrace && !!(reasoning || progress) && !points?.some(p => !p.inferred);
+  // 仅在用户主动切换 expanded 时执行一次性 165ms 纵向高度过渡；
+  // 过渡结束后立即清除内联 height 恢复 auto，避免流式输出和新增工具步骤触发反复高度动画。
+  React.useLayoutEffect(() => {
+    const clearCollapseTimer = () => {
+      if (collapseTimerRef.current !== null) {
+        clearTimeout(collapseTimerRef.current);
+        collapseTimerRef.current = null;
+      }
+    };
+    if (prevExpandedRef.current === expanded) return;
+    prevExpandedRef.current = expanded;
+    clearCollapseTimer();
+    const el = panelCollapseRef.current;
+    if (!el || isReducedMotionPreferred()) {
+      if (el) {
+        el.classList.remove("is-animating", "is-closing");
+        el.style.height = "";
+        el.style.opacity = "";
+      }
+      return;
+    }
+
+    const cleanup = () => {
+      clearCollapseTimer();
+      el.removeEventListener("transitionend", onEnd);
+      el.classList.remove("is-animating", "is-closing");
+      el.style.height = "";
+      el.style.opacity = "";
+    };
+    const onEnd = (event: TransitionEvent) => {
+      if (event.target === el && event.propertyName === "height") cleanup();
+    };
+
+    if (expanded) {
+      const startH = el.classList.contains("is-animating") ? el.getBoundingClientRect().height : 0;
+      el.classList.remove("is-animating", "is-closing");
+      el.style.height = "";
+      const targetH = el.scrollHeight;
+      el.style.height = `${startH}px`;
+      el.style.opacity = startH > 0 ? "1" : "0";
+      void el.offsetHeight;
+      el.classList.add("is-animating");
+      el.addEventListener("transitionend", onEnd);
+      el.style.height = `${targetH}px`;
+      el.style.opacity = "1";
+      collapseTimerRef.current = setTimeout(cleanup, 195);
+    } else {
+      const startH = el.getBoundingClientRect().height;
+      el.classList.remove("is-animating", "is-closing");
+      el.style.height = `${startH}px`;
+      el.style.opacity = "1";
+      void el.offsetHeight;
+      el.classList.add("is-animating", "is-closing");
+      el.style.height = "0px";
+      el.style.opacity = "0";
+      collapseTimerRef.current = setTimeout(() => {
+        collapseTimerRef.current = null;
+        el.classList.remove("is-animating", "is-closing");
+        el.style.height = "";
+        el.style.opacity = "";
+      }, 195);
+    }
+    return () => {
+      clearCollapseTimer();
+      el.removeEventListener("transitionend", onEnd);
+    };
+  }, [expanded, panelPresence.mounted]);
+
+  const grouped = panelPresence.mounted && !live && !!effectiveTrace && !!(reasoning || progress) && !points?.some(p => !p.inferred);
   const rows = useMemo(() => {
-    if (!expanded) return [];
+    if (!panelPresence.mounted) return [];
     const base = activityRows(effectiveTrace?.steps ?? [], points, grouped ? "" : reasoning ?? "", grouped ? "" : progress, approvals.resolved, filtering);
     if (!filterCapOnly) return base;
     return base.filter(row => row.kind === "step" && resolveStepCapability(row.step) !== null);
-  }, [expanded, effectiveTrace, points, reasoning, progress, approvals.resolved, filtering, filterCapOnly, grouped]);
+  }, [panelPresence.mounted, effectiveTrace, points, reasoning, progress, approvals.resolved, filtering, filterCapOnly, grouped]);
   const sourceIndex = sourceCall ? rows.findIndex(row =>
     row.kind === "step" && "callId" in row.step && row.step.callId === sourceCall) : -1;
   const pagination = resolveActivityPagination(
@@ -400,7 +473,8 @@ export const TurnActivity = memo(function TurnActivity({
           )}
         </div>
       )}
-      {expanded && <ActivityPanel key={recent ? String(filtering) : "history"} id={panelId}
+      {panelPresence.mounted && <div ref={panelCollapseRef} className="trace-panel-collapse" {...panelPresence.props}>
+      <ActivityPanel key={recent ? String(filtering) : "history"} id={panelId}
         recent={recent} rows={rows} historyLimit={Math.max(limit, sourceIndex + 1, loadedEvents.length)} setLimit={setLimit} header={<>
         {computerUseSummary.hasComputerUse && computerUseSummary.toolCount > 0 && (
           <div className="computer-use-summary-strip" role="region" aria-label="电脑操作执行摘要">
@@ -706,7 +780,8 @@ export const TurnActivity = memo(function TurnActivity({
             </div>
           );
         }}
-      </ActivityPanel>}
+      </ActivityPanel>
+      </div>}
     </div>
   );
 });
