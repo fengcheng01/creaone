@@ -155,6 +155,15 @@ test('主对话合并只读子代理用量，历史与导出保持同一份任�
     elapsedMs: done.elapsedMs, calls: done.calls, inputTokens: done.inputTokens,
     outputTokens: done.outputTokens, partialCalls: done.partialCalls,
     timeLimitMs: 0, tokenLimit: 0,
+    costSummary: {
+      byCurrency: {},
+      unknownRequests: done.calls,
+      partialRequests: 0,
+      hasEstimated: false,
+      hasSubscriptionReference: false,
+      status: 'unknown',
+    },
+    costStatus: 'unknown',
   });
 
   const searched = await f.api('/activity/history?range=24h&q=' + encodeURIComponent('复核') + '&status=completed');

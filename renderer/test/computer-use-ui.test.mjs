@@ -396,12 +396,15 @@ test("紧凑桌面状态胶囊与等值比较：优先级清晰、状态未变�
 
   const stage = read("../src/components/ChatStage.tsx");
   const css = read("../src/styles/app.css");
+  const slimCss = read("../src/styles/workbench-slim.css");
   const historyCss = read("../src/styles/history.css");
-  assert.match(stage, /className="composer-tools-row"[\s\S]*desktop-grant-bar/u);
+  assert.match(stage, /className="telemetry-right"[\s\S]*desktop-grant-bar/u);
   assert.match(stage, /createPortal\([\s\S]*desktop-status-popover/u);
   assert.match(css, /\.desktop-grant-bar\s*\{[^}]*height:\s*28px;[^}]*max-width:\s*min\(240px,\s*100%\);/u);
   assert.match(css, /\.desktop-grant-target\s*\{[^}]*text-overflow:\s*ellipsis;/u);
   assert.match(css, /\.composer-tools-row\s*\{[^}]*height:\s*30px;/u);
+  assert.match(slimCss, /\.composer-tools-row\s*\{[^}]*flex-wrap:\s*nowrap;[^}]*height:\s*30px;/u);
+  assert.doesNotMatch(slimCss, /\.composer-tools-row\s*\{[^}]*flex-wrap:\s*wrap;/u);
   const popoverCss = css.slice(css.indexOf(".desktop-status-popover {"), css.indexOf("}", css.indexOf(".desktop-status-popover {")) + 1);
   assert.match(popoverCss, /position:\s*fixed;/u);
   assert.doesNotMatch(popoverCss, /backdrop-filter/u);

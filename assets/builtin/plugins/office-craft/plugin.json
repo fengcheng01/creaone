@@ -8,7 +8,7 @@
       "id": "office-docx-layout",
       "name": "Word 文档保真排版",
       "scene": "office",
-      "description": "用于已有 Word（.docx）文档的保真排版优化与结构检查：严禁改动原文、数据与图片内容，默认另存副本并执行保真验收。",
+      "description": "仅用于已有 Word（.docx）办公文档的保真排版优化与结构检查（不改原文、数据与图片）；不适用于网页/前端 UI 布局或浏览器操作。",
       "match": {
         "strongTriggers": [
           "word排版", "word 排版", "word文档", "word 文档", "docx排版", "docx 排版", ".docx",
@@ -30,7 +30,7 @@
       "id": "office-pptx-craft",
       "name": "PPT 演示文稿设计",
       "scene": "office",
-      "description": "用于 PPT/PPTX 制作、结构检查与版式美化：统一网格、留白与叙事层次，避免 AI 模板感与不可编辑截图页。",
+      "description": "仅用于 PPT/PPTX 演示文稿制作、结构检查与版式美化；不适用于网页/前端界面设计或桌面操作。",
       "match": {
         "strongTriggers": [
           "ppt美化", "ppt 美化", "ppt排版", "ppt 排版", "pptx", ".pptx", ".ppt",
@@ -52,7 +52,7 @@
       "id": "office-xlsx-craft",
       "name": "Excel 数据与表格规范",
       "scene": "office",
-      "description": "用于 Excel/CSV 结构检查、公式与合并单元格保留式更新、数据分析与图表配置：数据精度优先于美化。",
+      "description": "仅用于 Excel/CSV 办公表格的结构检查、公式与合并单元格保留式更新及图表配置；不适用于网页表格采集、电脑操作读表或数据库 SQL。",
       "match": {
         "strongTriggers": [
           "excel图表", "excel 图表", "excel表格", "excel 表格", "excel分析", "excel 分析",
@@ -75,7 +75,7 @@
       "id": "office-writing-style",
       "name": "专业写作与去 AI 味润色",
       "scene": "office",
-      "description": "仅在用户明确要求撰写或润色文字内容时生效：自然具体、克制版式、不改事实数据与原意。",
+      "description": "仅在用户明确要求撰写或润色办公文档/汇报正文文字时使用；不适用于仅排版不改字、代码注释、网页界面设计或浏览器操作。",
       "match": {
         "strongTriggers": [
           "报告润色", "文档润色", "文案润色", "去 ai 味", "去ai味", "改写正文", "润色文字", "撰写报告", "起草报告"

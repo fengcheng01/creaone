@@ -322,7 +322,7 @@ test('手动选择优先、多 Skill 协同去重（含 UI 设计与 Oil UI）�
   assert.match(explicitOverride.prompt, /MOTION_BODY_CONTENT/u);
   assert.doesNotMatch(explicitOverride.prompt, new RegExp(COORDINATION_MARKER, 'u'));
 
-  // 同时命中 UI 设计与 Motion 时自动附加协同分工提示，避免重复规范
+  // 渐进式加载：普通对话不预先自动注入正文；仅显式选择（或模型通过 load_skill 按需加载）时注入正文并附协同分工提示
   const dualAuto = resolveSkillPrompt({
     skills: [motionSkill, uiSkill],
     enabledPluginIds: enabled,
@@ -330,10 +330,22 @@ test('手动选择优先、多 Skill 协同去重（含 UI 设计与 Oil UI）�
     projectRoot: null,
     userText: '重构这个设置页面的布局，并优化展开折叠动画性能',
   });
-  assert.deepEqual(new Set(dualAuto.includedIds), new Set([uiSkill.id, motionSkill.id]));
-  assert.match(dualAuto.prompt, new RegExp(COORDINATION_MARKER, 'u'));
-  assert.match(dualAuto.prompt, /UI_BODY_CONTENT/u);
-  assert.match(dualAuto.prompt, /MOTION_BODY_CONTENT/u);
+  assert.deepEqual(dualAuto.includedIds, []);
+  assert.deepEqual(new Set(dualAuto.catalogIds), new Set([uiSkill.id, motionSkill.id]));
+  assert.doesNotMatch(dualAuto.prompt, /UI_BODY_CONTENT|MOTION_BODY_CONTENT/u);
+
+  const dualExplicit = resolveSkillPrompt({
+    skills: [motionSkill, uiSkill],
+    enabledPluginIds: enabled,
+    scene: 'coding',
+    projectRoot: null,
+    explicitSkillIds: [uiSkill.id, motionSkill.id],
+    userText: '重构这个设置页面的布局，并优化展开折叠动画性能',
+  });
+  assert.deepEqual(new Set(dualExplicit.includedIds), new Set([uiSkill.id, motionSkill.id]));
+  assert.match(dualExplicit.prompt, new RegExp(COORDINATION_MARKER, 'u'));
+  assert.match(dualExplicit.prompt, /UI_BODY_CONTENT/u);
+  assert.match(dualExplicit.prompt, /MOTION_BODY_CONTENT/u);
 
   // 与外部 oil-ui Skill 同时选择时同样触发协同分工说明
   const withOilUi = resolveSkillPrompt({
@@ -347,7 +359,7 @@ test('手动选择优先、多 Skill 协同去重（含 UI 设计与 Oil UI）�
   assert.deepEqual(withOilUi.includedIds, [oilUiSkill.id, motionSkill.id]);
   assert.match(withOilUi.prompt, new RegExp(COORDINATION_MARKER, 'u'));
 
-  // 纯动画性能优化任务仅加载 Motion，不误加载 UI 设计 Skill
+  // 渐进式加载：普通对话均只进入稳定轻量目录，不提前自动注入任何正文
   const perfOnly = resolveSkillPrompt({
     skills: [motionSkill, uiSkill],
     enabledPluginIds: enabled,
@@ -355,11 +367,14 @@ test('手动选择优先、多 Skill 协同去重（含 UI 设计与 Oil UI）�
     projectRoot: null,
     userText: '排查动画掉帧，优化动画性能',
   });
-  assert.deepEqual(perfOnly.includedIds, [motionSkill.id]);
-  assert.doesNotMatch(perfOnly.prompt, /UI_BODY_CONTENT/u);
+  assert.deepEqual(perfOnly.includedIds, []);
+  assert.deepEqual(new Set(perfOnly.catalogIds), new Set([uiSkill.id, motionSkill.id]));
+  assert.doesNotMatch(perfOnly.prompt, /UI_BODY_CONTENT|MOTION_BODY_CONTENT/u);
   assert.doesNotMatch(perfOnly.prompt, new RegExp(COORDINATION_MARKER, 'u'));
 
-  // 只做 UI 布局、不做动画时，仅加载 UI 设计 Skill，不误加载 Motion Skill
+  // 只做 UI 布局、不做动画时，辅助匹配亦只命中 UI 而非 Motion，且不预先注入正文
+  assert.equal(matchesSkillIntent(uiSkill, '只做 UI 布局，不做动画'), true);
+  assert.equal(matchesSkillIntent(motionSkill, '只做 UI 布局，不做动画'), false);
   const uiOnlyNoAnim = resolveSkillPrompt({
     skills: [motionSkill, uiSkill],
     enabledPluginIds: enabled,
@@ -367,11 +382,12 @@ test('手动选择优先、多 Skill 协同去重（含 UI 设计与 Oil UI）�
     projectRoot: null,
     userText: '只做 UI 布局，不做动画',
   });
-  assert.deepEqual(uiOnlyNoAnim.includedIds, [uiSkill.id]);
-  assert.doesNotMatch(uiOnlyNoAnim.prompt, /MOTION_BODY_CONTENT/u);
+  assert.deepEqual(uiOnlyNoAnim.includedIds, []);
+  assert.doesNotMatch(uiOnlyNoAnim.prompt, /MOTION_BODY_CONTENT|UI_BODY_CONTENT/u);
   assert.doesNotMatch(uiOnlyNoAnim.prompt, new RegExp(COORDINATION_MARKER, 'u'));
 
-  // 否定局部视觉属性（不要改配色）不撤回整体 UI 设计 Skill 命中
+  // 否定局部视觉属性（不要改配色）不撤回辅助匹配
+  assert.equal(matchesSkillIntent(uiSkill, '重构设置页面，不要改配色'), true);
   const uiKeepColor = resolveSkillPrompt({
     skills: [motionSkill, uiSkill],
     enabledPluginIds: enabled,
@@ -379,8 +395,8 @@ test('手动选择优先、多 Skill 协同去重（含 UI 设计与 Oil UI）�
     projectRoot: null,
     userText: '重构设置页面，不要改配色',
   });
-  assert.deepEqual(uiKeepColor.includedIds, [uiSkill.id]);
-  assert.match(uiKeepColor.prompt, /UI_BODY_CONTENT/u);
+  assert.deepEqual(uiKeepColor.includedIds, []);
+  assert.ok(uiKeepColor.catalogIds.includes(uiSkill.id));
 });
 
 async function startApi(t, options = {}) {

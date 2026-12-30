@@ -27,9 +27,11 @@ import type {
 import { apiClient } from "../../api/client";
 import {
   formatBillingModeLabel,
+  formatExchangeRateSourceLabel,
   formatModelPriceTag,
   formatPricingSourceLabel,
 } from "../../utils/costFormat";
+import { useCostDisplay } from "../../hooks/useCostDisplay";
 import { DatabaseStorage } from "./DatabaseStorage";
 import { confirmAction } from "../../utils/appDialog";
 import { ModelCheckPanel } from "./ModelCheckPanel";
@@ -256,8 +258,15 @@ export const ModelsSecurityTab: React.FC = () => {
     desktopConfig,
     savingTrayLowMemory,
     saveTrayLowMemory,
+    costDisplayConfig,
+    exchangeRateStatus,
+    savingCostDisplay,
+    saveCostDisplayConfig,
+    refreshExchangeRates,
     pushToast
   } = useWorkbench();
+  const costDisplay = useCostDisplay();
+  const [manualRateDraft, setManualRateDraft] = useState("");
 
   // 模型上下文窗口覆盖输入草稿与保存态（key = providerId::modelId）
   const [ctxOverrideDrafts, setCtxOverrideDrafts] = useState<Record<string, string>>({});
@@ -2217,6 +2226,73 @@ export const ModelsSecurityTab: React.FC = () => {
                       : "未拉取（离线可用）"}
                   </span>
                 )}
+                <span className="pd-currency-bar" style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <label htmlFor="global-display-currency" style={{ color: "var(--text-secondary)" }}>费用显示币种：</label>
+                  <Select
+                    id="global-display-currency"
+                    aria-label="全局费用显示币种"
+                    value={costDisplayConfig.displayCurrency}
+                    disabled={savingCostDisplay}
+                    onChange={(event) => {
+                      const next = event.target.value === "CNY" ? "CNY" : "USD";
+                      void saveCostDisplayConfig({ displayCurrency: next });
+                    }}
+                    style={{ height: 24, fontSize: "var(--ui-font-xs)", padding: "0 6px" }}
+                  >
+                    <option value="USD">USD（$）</option>
+                    <option value="CNY">CNY（¥）</option>
+                  </Select>
+                  <button
+                    type="button"
+                    className="btn btn-subtle"
+                    style={{ padding: "2px 7px", fontSize: "var(--ui-font-xs)" }}
+                    disabled={savingCostDisplay}
+                    onClick={() => void refreshExchangeRates()}
+                    title="刷新 USD/CNY 参考汇率（本地缓存 12 小时，不会改写历史账本原值）"
+                  >
+                    刷新汇率
+                  </button>
+                  {exchangeRateStatus && (
+                    <span style={{ fontSize: "var(--ui-font-xs)", color: exchangeRateStatus.unavailable || exchangeRateStatus.stale ? "var(--amber)" : "var(--text-muted)" }}>
+                      {(() => {
+                        const usdCny = exchangeRateStatus.rates.find(r => r.from === "USD" && r.to === "CNY");
+                        if (!usdCny) return `汇率：${formatExchangeRateSourceLabel(exchangeRateStatus.source)}`;
+                        return `1 USD = ${usdCny.rate} CNY（${formatExchangeRateSourceLabel(usdCny.source)}${usdCny.effectiveDate ? ` · ${usdCny.effectiveDate}` : ""}）`;
+                      })()}
+                    </span>
+                  )}
+                  <input
+                    type="number"
+                    step="0.0001"
+                    min="0.01"
+                    max="1000"
+                    aria-label="手动覆盖 USD 转 CNY 汇率"
+                    placeholder="手动汇率"
+                    value={manualRateDraft}
+                    onChange={(e) => setManualRateDraft(e.target.value)}
+                    style={{ width: 78, height: 24, fontSize: "var(--ui-font-xs)", padding: "0 5px" }}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-subtle"
+                    style={{ padding: "2px 7px", fontSize: "var(--ui-font-xs)" }}
+                    disabled={savingCostDisplay}
+                    onClick={() => {
+                      const val = Number(manualRateDraft);
+                      if (manualRateDraft.trim() === "") {
+                        void saveCostDisplayConfig({ exchangeRateMode: "auto", manualUsdToCnyRate: null });
+                        return;
+                      }
+                      if (!Number.isFinite(val) || val <= 0 || val > 1000) {
+                        pushToast("请输入有效的 USD→CNY 正数汇率", "error");
+                        return;
+                      }
+                      void saveCostDisplayConfig({ exchangeRateMode: "manual", manualUsdToCnyRate: val });
+                    }}
+                  >
+                    {manualRateDraft.trim() === "" && costDisplayConfig.exchangeRateMode === "manual" ? "恢复自动" : "应用汇率"}
+                  </button>
+                </span>
               </div>
 
               <div className="pd-test-bar">
@@ -2314,7 +2390,7 @@ export const ModelsSecurityTab: React.FC = () => {
                 const unifiedSpec = specsByKey[key];
                 const { resolution, offlineEstimated } = resolveProviderModelContext(m.id, modelId);
                 const visionBadge = formatVisionCapabilityBadge(unifiedSpec?.capabilities.vision ?? modelContextWindows[key]?.vision);
-                const priceTag = formatModelPriceTag(unifiedSpec?.pricing);
+                const priceTag = formatModelPriceTag(unifiedSpec?.pricing, costDisplay);
                 const lifecycle = unifiedSpec?.lifecycle;
                 const displayName = lifecycle?.customName || modelId;
                 const caps = unifiedSpec?.capabilities;

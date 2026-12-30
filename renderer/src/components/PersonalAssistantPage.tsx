@@ -4,7 +4,8 @@
  * 与工作台、设置中心共用轻量化视觉语言与统一厂商/引擎/模型图标体系。
  */
 
-import { formatMultiCurrencyCostSummary, hasCostSummaryData } from "../utils/costFormat";
+import { formatDisplayAmount, formatMultiCurrencyCostSummary, hasCostSummaryData } from "../utils/costFormat";
+import { useCostDisplay } from "../hooks/useCostDisplay";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Bot,
@@ -560,6 +561,7 @@ function AssistantSettingsDialog({
 /** 个人 Bot 单页主组件。 */
 export function PersonalAssistantPage() {
   const workbench = useWorkbench();
+  const costDisplay = useCostDisplay();
   const { workspaces, selectSession, setMainView, pushToast } = workbench;
   const harnesses = workbench.harnesses ?? [];
   const models = workbench.models ?? [];
@@ -964,23 +966,23 @@ export function PersonalAssistantPage() {
           {hasCostSummaryData(usage.costSummary)
             ? (
               <span>
-                估算费用：<strong>{formatMultiCurrencyCostSummary(usage.costSummary)}</strong>
-                {profile?.dailyCostBudgetUsd ? ` / $${profile.dailyCostBudgetUsd.toFixed(2)}` : ""}
+                估算费用：<strong>{formatMultiCurrencyCostSummary(usage.costSummary, costDisplay)}</strong>
+                {profile?.dailyCostBudgetUsd ? ` / ${formatDisplayAmount(profile.dailyCostBudgetUsd, "USD", costDisplay)}` : ""}
               </span>
             )
             : usage.costIncomplete
               ? (
                 <span>
                   {(usage.knownCostUsd ?? 0) > 0
-                    ? `已知成本：≥ $${(usage.knownCostUsd ?? 0).toFixed(2)}（部分未知）`
+                    ? `已知成本：≥ ${formatDisplayAmount(usage.knownCostUsd ?? 0, "USD", costDisplay)}（部分未知）`
                     : "成本不完整（部分调用未知）"}
-                  {profile?.dailyCostBudgetUsd ? ` / $${profile.dailyCostBudgetUsd.toFixed(2)}` : ""}
+                  {profile?.dailyCostBudgetUsd ? ` / ${formatDisplayAmount(profile.dailyCostBudgetUsd, "USD", costDisplay)}` : ""}
                 </span>
               )
               : usage.costUsd !== null && (
                 <span>
-                  估算费用：<strong>${usage.costUsd.toFixed(2)}</strong>
-                  {profile?.dailyCostBudgetUsd ? ` / $${profile.dailyCostBudgetUsd.toFixed(2)}` : ""}
+                  估算费用：<strong>{formatDisplayAmount(usage.costUsd, "USD", costDisplay)}</strong>
+                  {profile?.dailyCostBudgetUsd ? ` / ${formatDisplayAmount(profile.dailyCostBudgetUsd, "USD", costDisplay)}` : ""}
                 </span>
               )}
           {usage.exceeded && <span className="pa-usage-alert">已达预算上限</span>}

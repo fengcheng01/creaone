@@ -178,6 +178,20 @@ export class NativeHelperDriver {
     });
   }
 
+  /** 发送无 id 的单向 JSON-RPC 通知（如协作取消 session/cancel），不阻塞等待回执。 */
+  notify(method: string, params: unknown = {}): boolean {
+    const child = this.child;
+    if (!child?.stdin?.writable || !this.running) return false;
+    try {
+      const message = encodeRpcMessage({ jsonrpc: '2.0', method, params });
+      if (Buffer.byteLength(message) > COMPUTER_USE_LIMITS.helper.maxMessageBytes) return false;
+      child.stdin.write(message, () => { /* 通知写入失败不抛出，停机链路仍会兜底核验。 */ });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private write(method: string, params: unknown, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
     if (!isDesktopRpcMethod(method)) return Promise.reject(marked(desktopError('invalid_request'), false));
     const child = this.child;
@@ -200,7 +214,12 @@ export class NativeHelperDriver {
         this.pending.delete(id);
         run();
       };
-      const onAbort = () => finish(() => reject(marked(desktopError('cancelled'), true)));
+      const onAbort = () => {
+        if (entry.written && method !== DESKTOP_RPC_METHODS.stop) {
+          this.notify('session/cancel', { requestId: id });
+        }
+        finish(() => reject(marked(desktopError('cancelled'), true)));
+      };
       const timer = setTimeout(() => finish(() => reject(marked(desktopError('timeout'), true))), timeoutMs);
       const entry: Pending = { id, method, written: false, resolve, reject, timer, onAbort, signal };
       this.pending.set(id, entry);

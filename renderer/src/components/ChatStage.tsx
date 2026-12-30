@@ -4143,50 +4143,7 @@ export const ChatStage: React.FC = () => {
               </div>
               )}
 
-              {/* 触点 2.5：Computer Use 单行紧凑状态标签（复用工具栏恒定高度，点击展开不占空间的 Portal 详情浮层） */}
-              {desktopPillModel.visible && (
-                <div
-                  className={`desktop-grant-bar tone-${desktopPillModel.tone}${desktopPopoverOpen ? " open" : ""}`}
-                  role="status"
-                  aria-live="polite"
-                  ref={desktopPillWrapRef}
-                >
-                  <button
-                    type="button"
-                    className="desktop-grant-trigger"
-                    aria-haspopup="dialog"
-                    aria-expanded={desktopPopoverOpen}
-                    aria-label={`电脑操作状态：${desktopPillModel.badge}，${desktopPillModel.label}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setPlusPopoverOpen(false);
-                      setModelPopoverOpen(false);
-                      setPermPopoverOpen(false);
-                      setPendingFullConfirm(false);
-                      setDesktopPopoverOpen((v) => !v);
-                    }}
-                  >
-                    <span className={`desktop-grant-dot tone-${desktopPillModel.tone}`} aria-hidden="true" />
-                    <MonitorSmartphone size={13} aria-hidden="true" />
-                    <span className="desktop-grant-target">{desktopPillModel.label}</span>
-                    <span className="desktop-grant-badge">{desktopPillModel.badge}</span>
-                  </button>
-                  {desktopPillModel.running && (
-                    <button
-                      type="button"
-                      className="desktop-grant-stop"
-                      aria-label="停止电脑操作"
-                      disabled={resolvingDesktopHandoff}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void stopDesktopSession();
-                      }}
-                    >
-                      停止
-                    </button>
-                  )}
-                </div>
-              )}
+              {/* 触点 2.5 已迁移至底部状态栏 .telemetry-bar 右侧，保持输入区恒定单行不遮挡。 */}
               </div>
             </div>
 
@@ -4601,6 +4558,52 @@ export const ChatStage: React.FC = () => {
             </div>
 
             <div className="telemetry-right">
+              {/* 电脑操作 / 本机浏览器状态迁至底栏右侧，紧凑显示并截断长名称，点击展开 Portal 详情浮层。 */}
+              {desktopPillModel.visible && (
+                <div
+                  className={`desktop-grant-bar telemetry-desktop-chip tone-${desktopPillModel.tone}${desktopPopoverOpen ? " open" : ""}`}
+                  role="status"
+                  aria-live="polite"
+                  ref={desktopPillWrapRef}
+                >
+                  <button
+                    type="button"
+                    className="desktop-grant-trigger"
+                    aria-haspopup="dialog"
+                    aria-expanded={desktopPopoverOpen}
+                    aria-label={`电脑操作状态：${desktopPillModel.badge}，${desktopPillModel.label}`}
+                    title={`${desktopPillModel.badge} · ${desktopPillModel.label}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setPlusPopoverOpen(false);
+                      setModelPopoverOpen(false);
+                      setPermPopoverOpen(false);
+                      setPendingFullConfirm(false);
+                      setDesktopPopoverOpen((v) => !v);
+                    }}
+                  >
+                    <span className={`desktop-grant-dot tone-${desktopPillModel.tone}`} aria-hidden="true" />
+                    <MonitorSmartphone size={12} aria-hidden="true" />
+                    <span className="desktop-grant-target">{desktopPillModel.label}</span>
+                    <span className="desktop-grant-badge">{desktopPillModel.badge}</span>
+                  </button>
+                  {desktopPillModel.running && (
+                    <button
+                      type="button"
+                      className="desktop-grant-stop"
+                      aria-label="停止电脑操作"
+                      disabled={resolvingDesktopHandoff}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void stopDesktopSession();
+                      }}
+                    >
+                      停止
+                    </button>
+                  )}
+                </div>
+              )}
+
               {!sourceTask && <MessageFinder feed={chatFeed} key={activeSession?.id} entries={chatEntries}
                 shortcutLabel={shortcutDisplayText(appShortcuts.findMessages, osStyle)}
                 loading={history.loading} hasEarlier={history.before !== null} onEarlier={requestEarlier} onSelect={setJumpId} />}

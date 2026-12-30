@@ -83,6 +83,8 @@ import { MagpieStatusMonitor } from './magpie.ts';
 import { IdeaIntegration } from '../integrations/idea/integration.ts';
 import { Models } from './models.ts';
 import { ModelsDevCatalog } from './models-dev-catalog.ts';
+import { attachConvertedCostEstimate } from '../../common/model-pricing.ts';
+import { ExchangeRateService } from './exchange-rate-service.ts';
 import { OrchestratorEngine, summarizeToolAction } from './orchestrator.ts';
 import { OrchestratorMcpServer } from './orchestrator-mcp.ts';
 import { SessionHostTools } from './session-host-tools.ts';
@@ -226,6 +228,8 @@ export async function startRuntime({
   const promptCacheDiagnostics = new PromptCacheDiagnosticsStore();
   const contextDelivery = new ContextDeliveryTracker(store);
   const modelsDevCatalog = new ModelsDevCatalog(home);
+  const exchangeRates = new ExchangeRateService({ homeDir: home });
+  exchangeRates.warmUp();
   modelsDevCatalog.warmUp();
   const models = new Models(store, host, {}, { catalog: modelsDevCatalog });
   let registryRef: HarnessRegistry | undefined;
@@ -233,6 +237,7 @@ export async function startRuntime({
     persistence: store,
     prefixStore: promptCacheDiagnostics,
     unifiedPricingResolver: ctx => models.resolvePricingForLedger(ctx),
+    exchangeRateProvider: () => exchangeRates.getStatus(store.costDisplayConfig()).rates,
   });
   const sharedModels = new SharedModelRouter(store, host, modelRelay, models, {
     harnessVersion: id => registryRef?.cachedInfo(id)?.version,
@@ -339,18 +344,31 @@ export async function startRuntime({
     const latest = store.latestEventTurnId(sessionId);
     return latest && latest.trim() ? latest.trim() : undefined;
   };
-  /** 统一从 TaskBudgetLedger 为 stats 注入会话累计与本轮费用（不改写原对象，无本轮数据时显式清除残留）。 */
+  /** 统一从 TaskBudgetLedger 为 stats 注入会话累计与本轮费用（不改写原对象，无本轮数据时显式清除残留），并附带当前全局显示币种换算参考。 */
   const attachSessionCostStats = (sessionId: string, stats: SessionStats, explicitTurnId?: string): SessionStats => {
     const turnId = resolveSessionCostTurnId(sessionId, explicitTurnId);
     const costs = taskBudgetLedger.sessionCostSummary(sessionId, turnId);
+    const costConfig = store.costDisplayConfig();
+    const rateStatus = exchangeRates.getStatus(costConfig);
+    const withConversion = (summary: typeof costs.sessionCostSummary) => {
+      if (!summary || !hasCostSummaryEntries(summary)) return summary;
+      const currencies = Object.keys(summary.byCurrency);
+      if (!currencies.length) return summary;
+      // 仅当存在与目标显示币种不同的币种，且有可用汇率时附带换算参考值。
+      const needsConversion = currencies.some(c => c !== costConfig.displayCurrency);
+      if (!needsConversion || rateStatus.rates.length === 0) return summary;
+      return attachConvertedCostEstimate(summary, costConfig.displayCurrency, rateStatus.rates, {
+        rateBasis: 'current_reference',
+      });
+    };
     const next: SessionStats = { ...stats };
     if (hasCostSummaryEntries(costs.sessionCostSummary)) {
-      next.sessionCostSummary = costs.sessionCostSummary;
+      next.sessionCostSummary = withConversion(costs.sessionCostSummary);
     } else {
       delete next.sessionCostSummary;
     }
     if (turnId && hasCostSummaryEntries(costs.turnCostSummary)) {
-      next.turnCostSummary = costs.turnCostSummary;
+      next.turnCostSummary = withConversion(costs.turnCostSummary);
     } else {
       delete next.turnCostSummary;
     }
@@ -908,6 +926,7 @@ export async function startRuntime({
   const sessionHostTools = new SessionHostTools({
     store, writer, snapshots, browser, mcp, gate, publish: publishAll, denials: orchestrator, desktop, assistantTools,
     onDesktopTelemetry: event => agent.recordDesktopTelemetry(event),
+    onSkillLoaded: (sessionId, turnId, notice) => agent.recordSkillLoaded(sessionId, turnId, notice),
   });
   const orchestratorMcp = new OrchestratorMcpServer(
     orchestrator, context => agent.isMasterActive(context), sessionHostTools);
@@ -1759,7 +1778,7 @@ export async function startRuntime({
     if (await handleSessionsRoutes({
       req, res, url, parts, method, resource, id, action, nested, operation, count,
       compact, streaming, attachmentPreview, deliverablePreview, maxAttachmentBodyBytes,
-      home, store, writer, jobs, snapshots, attachments, browser, streams, gate, taskUsage, taskBudgetLedger,
+      home, store, writer, jobs, snapshots, attachments, browser, streams, gate, desktop, taskUsage, taskBudgetLedger,
       enrichSessionCost, attachSessionCostStats,
       externalSessions, queues, turnInputOperations, turnInput, orchestrator, pipeline, dag, agent,
       deletingWorkspaces, deletingSessions, updatingVersions, shutdownSignal: shutdown.signal,
@@ -1775,6 +1794,7 @@ export async function startRuntime({
       store, writer, agent, browser, checkAppUpdate,
       fastsh,
       diagnostics,
+      exchangeRates,
       onUpdateConfigChanged: feedChanged => {
         if (feedChanged) {
           updateFeedGeneration++;

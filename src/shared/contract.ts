@@ -635,6 +635,57 @@ export const desktopConfigPatchSchema = z.object({
   trayLowMemory: trayLowMemorySchema.optional(),
   appShortcuts: appShortcutsPatchSchema.optional(),
 }).strict();
+
+export const displayCurrencySchema = z.enum(['USD', 'CNY']);
+export type DisplayCurrency = z.infer<typeof displayCurrencySchema>;
+export const exchangeRateModeSchema = z.enum(['auto', 'manual']);
+export type ExchangeRateMode = z.infer<typeof exchangeRateModeSchema>;
+
+export const costDisplayConfigSchema = z.object({
+  /** 全局费用显示币种：默认 USD（$），可选 CNY（¥）。 */
+  displayCurrency: displayCurrencySchema,
+  /** 汇率来源模式：auto=自动在线参考汇率（含本地缓存），manual=用户手动覆盖。 */
+  exchangeRateMode: exchangeRateModeSchema,
+  /** 用户手动覆盖的 USD → CNY 汇率（仅在 manual 模式或显式覆盖时生效）。 */
+  manualUsdToCnyRate: z.number().finite().positive().max(1000).nullable().optional(),
+}).strict();
+export type CostDisplayConfig = z.infer<typeof costDisplayConfigSchema>;
+
+export const costDisplayConfigPatchSchema = z.object({
+  displayCurrency: displayCurrencySchema.optional(),
+  exchangeRateMode: exchangeRateModeSchema.optional(),
+  manualUsdToCnyRate: z.number().finite().positive().max(1000).nullable().optional(),
+}).strict();
+export type CostDisplayConfigPatch = z.infer<typeof costDisplayConfigPatchSchema>;
+
+export const DEFAULT_COST_DISPLAY_CONFIG: CostDisplayConfig = {
+  displayCurrency: 'USD',
+  exchangeRateMode: 'auto',
+  manualUsdToCnyRate: null,
+};
+
+export interface ExchangeRateStatus {
+  mode: ExchangeRateMode;
+  /** 当前生效汇率来源：manual | live | cached | stale_cache | unavailable */
+  source: 'manual' | 'live' | 'cached' | 'stale_cache' | 'unavailable';
+  /** 汇率数据更新时间 ISO（无可用汇率时为 null）。 */
+  updatedAt: string | null;
+  /** 汇率生效日期 YYYY-MM-DD（无可用汇率时为 null）。 */
+  effectiveDate: string | null;
+  /** 是否超出正常 TTL 但仍在宽限期内。 */
+  stale: boolean;
+  /** 当前是否无可用汇率（不得伪造换算值）。 */
+  unavailable: boolean;
+  /** 最近一次拉取错误（脱敏简短提示）。 */
+  lastError?: string | null;
+  /** 当前生效的双向汇率清单（如 USD->CNY 与 CNY->USD）。 */
+  rates: import('../../common/model-pricing.ts').ExchangeRateRef[];
+}
+
+export interface CostDisplaySettingsPayload {
+  config: CostDisplayConfig;
+  exchangeRateStatus: ExchangeRateStatus;
+}
 const sceneFields = z.object({
   label, shortLabel: label.optional(), description: z.string().trim().max(4096).optional(),
   toolsBadge: z.string().trim().max(4096).optional(), instruction: content.trim().min(1),
@@ -4325,7 +4376,7 @@ export interface SkillUnavailableNotice {
   reason: SkillUnavailableReason;
 }
 
-export type LoadedSkillTrigger = 'explicit' | 'always' | 'matched';
+export type LoadedSkillTrigger = 'explicit' | 'always' | 'matched' | 'on_demand';
 export type LoadedSkillStatus = 'prepared' | 'delivered' | 'invoked';
 
 export interface LoadedSkillNotice {
@@ -4334,6 +4385,12 @@ export interface LoadedSkillNotice {
   trigger: LoadedSkillTrigger;
   /** 技能在本轮中的真实状态：prepared=已准备正文，delivered=已随请求送达引擎/模型，invoked=被工具显式调用。 */
   status?: LoadedSkillStatus;
+  /** 技能按需加载时的模型说明原因。 */
+  reason?: string;
+  /** 技能内容指纹（用于同上下文去重与版本校验）。 */
+  fingerprint?: string;
+  /** 技能或所属插件版本号。 */
+  version?: string;
 }
 
 export interface StreamEvents {

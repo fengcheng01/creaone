@@ -22,6 +22,7 @@ import type {
 } from "../types/contract";
 import { apiClient } from "../api/client";
 import { formatModelPriceTag } from "../utils/costFormat";
+import { useCostDisplay } from "../hooks/useCostDisplay";
 import type { SwitchSessionHarnessOptions } from "../utils/harnessModelSelection";
 import { resolveHandoffModeLabel, resolveHarnessDisplayMeta } from "../utils/harness";
 import { REASONING_LABELS, REASONING_OPTION_LABELS } from "../utils/reasoning";
@@ -191,6 +192,7 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
     return () => { cancelled = true; };
   }, [open]);
 
+  const costDisplay = useCostDisplay();
   const formatSpecTooltipLine = useCallback((providerId: string, modelId: string): string => {
     const spec = specsByKey[`${providerId}::${modelId}`];
     if (!spec) return "";
@@ -199,12 +201,12 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
     if (spec.capabilities.vision.support === "supported") caps.push("视觉");
     if (spec.capabilities.supportsTools.value === true) caps.push("工具");
     if (spec.capabilities.supportsStructuredOutput.value === true) caps.push("结构化输出");
-    const priceTag = formatModelPriceTag(spec.pricing);
+    const priceTag = formatModelPriceTag(spec.pricing, costDisplay);
     return [
       caps.length ? `能力：${caps.join(" / ")}` : "",
       `价格：${priceTag.label}`,
     ].filter(Boolean).join(" · ");
-  }, [specsByKey]);
+  }, [specsByKey, costDisplay]);
   const [isNarrow, setIsNarrow] = useState<boolean>(() =>
     typeof window !== "undefined" ? window.innerWidth < 580 : false
   );

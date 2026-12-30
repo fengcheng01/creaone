@@ -3,7 +3,9 @@
  */
 
 import brandIcon from "../../../../build/icon.png";
-import React, { memo, useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { computeFloatingTooltipPosition } from "../../utils/floatingTooltip";
 import {
   Activity, ArrowDown, ChevronDown, Check, CirclePause, Copy, CornerUpLeft, FileDiff, LoaderCircle, Quote, RotateCcw, ShieldAlert, Table2, X
 } from "lucide-react";
@@ -14,12 +16,15 @@ import { TurnActivity } from "./TurnActivity";
 import { UsageBadge } from "../UsageBadge";
 import {
   formatCurrencyAmount,
+  formatExchangeRateSourceLabel,
   formatFooterCostChip,
   formatMultiCurrencyCostSummary,
   formatPricingSourceLabel,
   hasCostSummaryData,
+  resolveConvertedDisplayTotal,
   resolveEffectiveTurnCostSummary,
 } from "../../utils/costFormat";
+import { useCostDisplay } from "../../hooks/useCostDisplay";
 import {
   resolveSceneMeta,
   type AgentTaskRecord,
@@ -127,6 +132,7 @@ export const SessionStatsReadout = memo(function SessionStatsReadout({
   contextSummaryText?: string;
 }) {
   const live = useSessionTelemetry(isStreaming ? sessionId : null);
+  const costDisplay = useCostDisplay();
   const stats = live?.stats ?? fallbackStats;
   const rateTelemetry = resolveSessionRateTelemetry({ isStreaming, live, fallback: stats });
   const cacheDisplay = describeCacheTelemetry({
@@ -143,7 +149,9 @@ export const SessionStatsReadout = memo(function SessionStatsReadout({
   const compactCache = formatCompactCacheLabel(cacheDisplay, stats);
   const cacheBreakdown = resolveSessionCacheBreakdown(stats);
   const [detailOpen, setDetailOpen] = useState(false);
+  const [popoverStyle, setPopoverStyle] = useState<React.CSSProperties | null>(null);
   const anchorRef = useRef<HTMLDivElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
   const popoverId = `telemetry-detail-${sessionId ?? "default"}`;
 
   // 切换会话时自动收起明细浮层
@@ -151,13 +159,74 @@ export const SessionStatsReadout = memo(function SessionStatsReadout({
     setDetailOpen(false);
   }, [sessionId]);
 
+  // Portal 固定定位并监听尺寸/视口变化，避免被 .composer-wrap 容器裁切或遮挡。
+  useLayoutEffect(() => {
+    if (!detailOpen) {
+      setPopoverStyle(null);
+      return;
+    }
+    const updatePosition = () => {
+      const anchor = anchorRef.current;
+      const pop = popoverRef.current;
+      if (!anchor || !pop) return;
+      const anchorRect = anchor.getBoundingClientRect();
+      const popRect = pop.getBoundingClientRect();
+      const pos = computeFloatingTooltipPosition({
+        triggerRect: {
+          left: anchorRect.left,
+          top: anchorRect.top,
+          right: anchorRect.right,
+          bottom: anchorRect.bottom,
+          width: anchorRect.width,
+          height: anchorRect.height,
+        },
+        tooltipSize: {
+          width: Math.ceil(pop.offsetWidth || popRect.width || 376),
+          height: Math.ceil(pop.offsetHeight || popRect.height || 260),
+        },
+        viewport: {
+          width: window.visualViewport?.width ?? window.innerWidth,
+          height: window.visualViewport?.height ?? window.innerHeight,
+        },
+        obstacleRects: [],
+        gap: 8,
+        margin: 10,
+        preferredPlacement: "top",
+      });
+      setPopoverStyle({
+        position: "fixed",
+        left: Math.round(pos.left),
+        top: Math.round(pos.top),
+        bottom: "auto",
+        right: "auto",
+        maxHeight: pos.maxHeight,
+        zIndex: 630,
+      });
+    };
+    updatePosition();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(updatePosition) : null;
+    if (anchorRef.current) ro?.observe(anchorRef.current);
+    if (popoverRef.current) ro?.observe(popoverRef.current);
+    window.addEventListener("resize", updatePosition);
+    window.addEventListener("scroll", updatePosition, true);
+    window.visualViewport?.addEventListener("resize", updatePosition);
+    window.visualViewport?.addEventListener("scroll", updatePosition);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("scroll", updatePosition, true);
+      window.visualViewport?.removeEventListener("resize", updatePosition);
+      window.visualViewport?.removeEventListener("scroll", updatePosition);
+    };
+  }, [detailOpen]);
+
   // 展开状态下支持点击外部或按 Escape 收起浮层
   useEffect(() => {
     if (!detailOpen) return;
     const onPointerDown = (event: PointerEvent) => {
-      if (anchorRef.current && !anchorRef.current.contains(event.target as Node)) {
-        setDetailOpen(false);
-      }
+      const target = event.target as Node;
+      if (anchorRef.current?.contains(target) || popoverRef.current?.contains(target)) return;
+      setDetailOpen(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
@@ -178,22 +247,26 @@ export const SessionStatsReadout = memo(function SessionStatsReadout({
     isStreaming,
     currentTurnStatsAvailable: live?.currentTurnStatsAvailable === true,
   });
-  const costChip = formatFooterCostChip(effectiveTurnCost, stats.sessionCostSummary, { streaming: isStreaming });
+  const costChip = formatFooterCostChip(effectiveTurnCost, stats.sessionCostSummary, { streaming: isStreaming, displayContext: costDisplay });
   const sessionBuckets = stats.sessionCostSummary ? Object.values(stats.sessionCostSummary.byCurrency) : [];
   const primarySources = Array.from(new Set(sessionBuckets.flatMap(b => b.sources))).map(formatPricingSourceLabel);
+  const resolvedDisplay = stats.sessionCostSummary ? resolveConvertedDisplayTotal(stats.sessionCostSummary, costDisplay) : null;
   const currencyList = sessionBuckets.map(b => b.currency);
   const headerBadge = hasCostSummaryData(stats.sessionCostSummary) || hasCostSummaryData(effectiveTurnCost)
     ? [
         effectiveTurnCost?.hasSubscriptionReference || stats.sessionCostSummary?.hasSubscriptionReference
           ? "订阅参考"
           : (costChip.isEstimated || stats.sessionCostSummary?.hasEstimated ? "估算" : (primarySources.join("/") || "计价")),
-        currencyList.length ? currencyList.join(" / ") : "",
+        costDisplay.displayCurrency,
+        currencyList.length && (currencyList.length > 1 || currencyList[0] !== costDisplay.displayCurrency)
+          ? `原 ${currencyList.join("/")}`
+          : "",
       ].filter(Boolean).join(" · ")
     : "费用未知";
   const summaryTooltip = [
     `${speed.detailLabel} · ${cacheDisplay.compactLabel}`,
-    `本轮费用：${hasCostSummaryData(effectiveTurnCost) ? formatMultiCurrencyCostSummary(isStreaming && effectiveTurnCost ? { ...effectiveTurnCost, provisional: true } : effectiveTurnCost) : (isStreaming ? "计费中…" : "未知")}`,
-    `会话累计：${formatMultiCurrencyCostSummary(stats.sessionCostSummary)}`,
+    `本轮费用：${hasCostSummaryData(effectiveTurnCost) ? formatMultiCurrencyCostSummary(isStreaming && effectiveTurnCost ? { ...effectiveTurnCost, provisional: true } : effectiveTurnCost, costDisplay) : (isStreaming ? "计费中…" : "未知")}`,
+    `会话累计：${formatMultiCurrencyCostSummary(stats.sessionCostSummary, costDisplay)}`,
     `执行：${stats.rounds} 轮 ${stats.steps} 步`,
     ...(contextSummaryText ? [`上下文：${contextSummaryText}`] : []),
     "点击展开完整用量与费用明细",
@@ -257,13 +330,15 @@ export const SessionStatsReadout = memo(function SessionStatsReadout({
         />
       </button>
 
-      {detailOpen && (
+      {detailOpen && typeof document !== "undefined" && createPortal(
         <div
+          ref={popoverRef}
           id={popoverId}
           className="telemetry-detail-popover telemetry-rate-detail-panel"
           role="dialog"
           aria-label="用量与费用明细"
           data-testid="telemetry-detail-popover"
+          style={popoverStyle ?? { position: "fixed", left: -9999, top: -9999, zIndex: 630 }}
         >
           <div className="telemetry-pop-head">
             <div className="telemetry-pop-title">
@@ -285,13 +360,13 @@ export const SessionStatsReadout = memo(function SessionStatsReadout({
               <span>本轮费用</span>
               <strong>
                 {hasCostSummaryData(effectiveTurnCost)
-                  ? formatMultiCurrencyCostSummary(isStreaming && effectiveTurnCost ? { ...effectiveTurnCost, provisional: true } : effectiveTurnCost)
+                  ? formatMultiCurrencyCostSummary(isStreaming && effectiveTurnCost ? { ...effectiveTurnCost, provisional: true } : effectiveTurnCost, costDisplay)
                   : (isStreaming ? "计费中…" : "未知")}
               </strong>
             </div>
             <div>
               <span>会话累计</span>
-              <strong>{formatMultiCurrencyCostSummary(stats.sessionCostSummary)}</strong>
+              <strong>{formatMultiCurrencyCostSummary(stats.sessionCostSummary, costDisplay)}</strong>
             </div>
           </div>
 
@@ -337,13 +412,28 @@ export const SessionStatsReadout = memo(function SessionStatsReadout({
           </div>
 
           <div className="telemetry-pop-footnote">
+            {resolvedDisplay && resolvedDisplay.ratesUsed.length > 0 && (
+              <div>
+                显示币种：{costDisplay.displayCurrency}（换算汇率：
+                {resolvedDisplay.ratesUsed
+                  .map(r => `${r.from}→${r.to} = ${r.rate} · ${formatExchangeRateSourceLabel(r.source)}${r.effectiveDate ? ` · ${r.effectiveDate}` : ""}${r.stale ? "（过期缓存）" : ""}`)
+                  .join("；")}
+                {resolvedDisplay.rateBasis === "current_reference" ? " · 当前换算参考" : ""}）
+              </div>
+            )}
+            {resolvedDisplay && resolvedDisplay.unconvertedCurrencies.length > 0 && (
+              <div>
+                未换算币种：{resolvedDisplay.unconvertedCurrencies.join(" / ")}（暂无可用汇率，保留原始币种金额不伪造换算）。
+              </div>
+            )}
             {contextSummaryText && <div>上下文 {contextSummaryText}</div>}
             <div>
-              汇总自统一任务账本的冻结价格快照；多币种分开展示，绝不直接相加。
+              汇总自统一任务账本的冻结价格快照；原始币种金额永久保留，多币种绝不直接相加。
               {showSubscriptionNote ? "订阅制按量参考估算，非实际扣费。" : (showEstimatedUsageNote ? "含估算用量或参考单价，非实际账单。" : "估算金额不等同于渠道实际账单。")}
             </div>
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );

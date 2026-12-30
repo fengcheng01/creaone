@@ -195,14 +195,15 @@ test('统一解析器：目录简介常驻上下文，仅显式选择、明确�
   assert.match(auto.prompt, /项目内简介/u);
   assert.doesNotMatch(auto.prompt, /SCENE_RULE|PROJECT_IN|UI_RULE|PROJECT_OUT/u);
 
+  // 渐进式加载：即使匹配 UI 关键词也不提前注入正文，仅列入稳定目录供模型按需调用 load_skill。
   const uiAuto = resolveSkillPrompt({
     skills: all, enabledPluginIds: enabled, scene: 'office', projectRoot,
     userText: '重构这个设置页面的布局和视觉样式',
   });
-  assert.deepEqual(uiAuto.includedIds, ['ui']);
-  assert.deepEqual(uiAuto.catalogIds, ['beta']);
-  assert.match(uiAuto.prompt, /UI_RULE/u);
-  assert.doesNotMatch(uiAuto.prompt, /BETA_RULE/u);
+  assert.deepEqual(uiAuto.includedIds, []);
+  assert.deepEqual([...uiAuto.catalogIds].sort(), ['beta', 'ui']);
+  assert.doesNotMatch(uiAuto.prompt, /UI_RULE|BETA_RULE/u);
+  assert.match(uiAuto.prompt, /load_skill/u);
 
   const uiExplicit = resolveSkillPrompt({
     skills: all, enabledPluginIds: enabled, scene: 'office', projectRoot,
@@ -260,7 +261,7 @@ test('统一解析器：目录简介常驻上下文，仅显式选择、明确�
   }), error => error.code === 40001 && /过长/u.test(error.message));
   const explicitWins = resolveSkillPrompt({
     skills: [first, second], enabledPluginIds: new Set(), scene: 'coding', projectRoot,
-    explicitSkillIds: ['first'], userText: '', budgetChars: ('### First\n' + 'A'.repeat(80)).length,
+    explicitSkillIds: ['first'], userText: '', budgetChars: ('### First（first）\n' + 'A'.repeat(80)).length,
   });
   assert.deepEqual(explicitWins.includedIds, ['first']);
   assert.deepEqual(explicitWins.omitted.map(item => item.id), ['second']);
@@ -279,16 +280,17 @@ test('通用 Skill 默认仅按需加载：场景不直接注入正文，仅点�
     });
     assert.deepEqual(result.includedIds, [], text);
     assert.deepEqual(result.catalogIds, ['release-check'], text);
-    assert.match(result.prompt, /- 发布前检查：发布前逐项检查清单/u);
+    assert.match(result.prompt, /- \[release-check\] 发布前检查：发布前逐项检查清单/u);
     assert.doesNotMatch(result.prompt, /发布检查正文/u);
   }
 
+  // 即使文本点名技能，普通对话也仅展示目录并由模型自主决定调用 load_skill，不再关键词自动注入正文。
   const mentioned = resolveSkillPrompt({
     skills: [release], enabledPluginIds: enabled, scene: 'coding', projectRoot: null, userText: '写一份发布前检查清单',
   });
-  assert.deepEqual(mentioned.includedIds, ['release-check']);
-  assert.deepEqual(mentioned.catalogIds, []);
-  assert.match(mentioned.prompt, /发布检查正文/u);
+  assert.deepEqual(mentioned.includedIds, []);
+  assert.deepEqual(mentioned.catalogIds, ['release-check']);
+  assert.doesNotMatch(mentioned.prompt, /发布检查正文/u);
 
   const negated = resolveSkillPrompt({
     skills: [release], enabledPluginIds: enabled, scene: 'coding', projectRoot: null, userText: '不要使用发布前检查',
@@ -307,7 +309,12 @@ test('通用 Skill 默认仅按需加载：场景不直接注入正文，仅点�
     explicitSkillIds: ['release-check'], userText: '你好',
   });
   assert.deepEqual(crossScene.includedIds, ['release-check']);
-  assert.deepEqual(crossScene.included, [{ id: 'release-check', name: release.name, trigger: 'explicit', status: 'prepared' }]);
+  assert.equal(crossScene.included.length, 1);
+  assert.equal(crossScene.included[0].id, 'release-check');
+  assert.equal(crossScene.included[0].name, release.name);
+  assert.equal(crossScene.included[0].trigger, 'explicit');
+  assert.equal(crossScene.included[0].status, 'prepared');
+  assert.match(crossScene.included[0].fingerprint ?? '', /^[a-f0-9]{16}$/u);
   assert.match(crossScene.prompt, /发布检查正文/u);
 
   // 显式常驻：在候选场景内每轮加载正文，不需要点名或手动选择。
@@ -315,7 +322,13 @@ test('通用 Skill 默认仅按需加载：场景不直接注入正文，仅点�
     skills: [{ ...release, always: true }], enabledPluginIds: enabled, scene: 'coding', projectRoot: null, userText: '你好',
   });
   assert.deepEqual(resident.includedIds, ['release-check']);
-  assert.deepEqual(resident.included, [{ id: 'release-check', name: release.name, trigger: 'always', status: 'prepared' }]);
+  assert.deepEqual(resident.includedIds, ['release-check']);
+  assert.equal(resident.included.length, 1);
+  assert.equal(resident.included[0].id, 'release-check');
+  assert.equal(resident.included[0].name, release.name);
+  assert.equal(resident.included[0].trigger, 'always');
+  assert.equal(resident.included[0].status, 'prepared');
+  assert.match(resident.included[0].fingerprint ?? '', /^[a-f0-9]{16}$/u);
   assert.deepEqual(resident.catalogIds, []);
   assert.match(resident.prompt, /发布检查正文/u);
 
@@ -401,11 +414,14 @@ test('内置 Agent 的真实模型请求按需注入 Skill，显式跨场景选�
     body.messages.some(message => message.role === 'user' && message.content === content))
     ?.messages.find(message => message.role === 'system')?.content ?? '';
 
+  // 渐进式加载：普通对话仅注目录，不提前注入完整正文；显式选择时注入正文。
   const auto = await api('/sessions/' + session.id + '/messages', 'POST', {
     content: '重构这个设置页面的布局和视觉样式',
   });
   await waitTurn(session.id, auto.turnId);
-  assert.match(systemFor('重构这个设置页面的布局和视觉样式'), new RegExp(SKILL_MARKER + '|' + RULE_MARKER, 'u'));
+  const autoSystem = systemFor('重构这个设置页面的布局和视觉样式');
+  assert.match(autoSystem, /load_skill/u);
+  assert.doesNotMatch(autoSystem, new RegExp(RULE_MARKER, 'u'));
 
   const backend = await api('/sessions/' + session.id + '/messages', 'POST', {
     content: '修复后端 API 的登录接口',
@@ -562,11 +578,13 @@ test('Claude Code、Codex、ACP 与 Pi 经会话路由收到同一 Skill 正文�
     assert.doesNotMatch(second.prompt, new RegExp(SKILL_MARKER, 'u'));
     assert.doesNotMatch(second.prompt, new RegExp(RULE_MARKER, 'u'));
   }
+  // 渐进式加载：普通外部会话请求不自动注入正文，仅包含稳定轻量目录提示。
   const auto = await api('/sessions/' + session.id + '/messages', 'POST', {
     harnessId: 'opencode', content: '优化这个弹窗的间距和视觉层次',
   });
   await waitTurn(session.id, auto.turnId);
-  assert.match(captured.at(-1).prompt, new RegExp(RULE_MARKER, 'u'));
+  assert.doesNotMatch(captured.at(-1).prompt, new RegExp(RULE_MARKER, 'u'));
+  assert.match(captured.at(-1).prompt, /UI 设计与精修/u);
 
   await api('/extensions/skills/' + uiSkill.id, 'PATCH', { enabled: false });
   const disabledExternal = '禁用技能后的外部发送';
@@ -629,12 +647,14 @@ test('通用 Skill 经真实会话默认按需加载，仅明确点名或显式�
     const system = systemFor(text);
     assert.doesNotMatch(system, new RegExp(bodyMarker, 'u'), text);
     assert.match(system, /发布前检查/u, text);
-    assert.match(system, /目录参考/u, text);
+    assert.match(system, /load_skill/u, text);
   }
 
+  // 即使文本点名技能，普通对话也仅展示目录而不提前注入正文，由模型按需调用 load_skill。
   const matched = await api('/sessions/' + session.id + '/messages', 'POST', { content: '执行发布前检查' });
   await waitTurn(session.id, matched.turnId);
-  assert.match(systemFor('执行发布前检查'), new RegExp(bodyMarker, 'u'));
+  assert.doesNotMatch(systemFor('执行发布前检查'), new RegExp(bodyMarker, 'u'));
+  assert.match(systemFor('执行发布前检查'), /发布前检查/u);
 
   const updated = await api('/extensions/skills/' + created.id, 'PATCH', { always: true });
   assert.equal(updated.always, true);

@@ -63,6 +63,8 @@ import type { HarnessTurnCallbacks, HarnessTurnRequest, HarnessUsage } from './h
 import { buildAssistantIdentityContext, buildAssistantMemoryContext, buildMemoryContext } from './memory-context.ts';
 import { reasoningProviderOptions, resolveDefaultMaxOutputTokens } from './models.ts';
 import { resolveSkillPrompt } from './skill-prompt.ts';
+import { createLoadSkillToolSpec, LOAD_SKILL_TOOL_NAME } from './skill-tools.ts';
+import type { LoadedSkillNotice, Skill } from '../shared/contract.ts';
 import { resolveToolGroups } from './tool-groups.ts';
 import type { Models, ModelRequestSlotKind } from './models.ts';
 import { orchestratorTools } from './orchestrator-mcp.ts';
@@ -183,6 +185,11 @@ interface Turn {
   taskProfile?: TaskProfile;
   /** 本轮冻结的任务级浏览器路由。 */
   browserRoute?: TaskBrowserRoute;
+  /** 本轮/会话上下文已加载技能指纹映射与对象（用于去重与多技能协同）。 */
+  loadedSkillFingerprints?: Map<string, string>;
+  loadedSkills?: Skill[];
+  extraEnabledPluginIds?: Set<string>;
+  onSkillLoaded?: (notice: LoadedSkillNotice) => void;
   /** 本轮无进展循环/失败收敛守卫与只读缓存。 */
   progressGuard?: TurnProgressGuard;
   readCache?: TurnReadCache;
@@ -284,7 +291,7 @@ function truncateForTokens(text: string, budget: number) {
 
 const essentialToolNames = new Set([
   'list_dir', 'search_files', 'search_text', 'read_file', 'patch_file', 'write_file', 'run_shell',
-  'read_session_history', 'run_project_action',
+  'read_session_history', 'run_project_action', LOAD_SKILL_TOOL_NAME,
   'orchestrator_list_agents', 'orchestrator_dispatch_task', 'orchestrator_wait_tasks',
   'orchestrator_get_task_output', 'orchestrator_cancel_task',
 ]);
@@ -341,15 +348,21 @@ function fitHistoryToBudget(history: ReturnType<typeof uncompressedMessages>, bu
   return preservedFirst ? [{ ...preservedFirst, role: 'user' as const }, notice, ...recent] : [notice, ...recent];
 }
 
-/** 将已过期的桌面观察结果折叠为紧凑摘要（保留最近 1 次完整控件树），减少多步任务上下文膨胀。 */
+/** 将已过期的桌面观察结果（及较早的大体积 desktop_read 文本/表格）折叠为紧凑摘要，减少多步任务上下文膨胀。 */
 function collapseStaleDesktopObservations(messages: ModelMessage[]): void {
-  const refs: Array<{ msgIndex: number; partIndex: number }> = [];
+  const obsRefs: Array<{ msgIndex: number; partIndex: number }> = [];
+  const readRefs: Array<{ msgIndex: number; partIndex: number; size: number }> = [];
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i];
     if (msg.role !== 'tool' || !Array.isArray(msg.content)) continue;
     for (let j = 0; j < msg.content.length; j++) {
       const part = msg.content[j];
       if (part.type !== 'tool-result') continue;
+      if (part.toolName === 'desktop_read') {
+        const serialized = typeof part.output === 'object' && part.output !== null ? JSON.stringify(part.output) : '';
+        if (serialized.length > 2000) readRefs.push({ msgIndex: i, partIndex: j, size: serialized.length });
+        continue;
+      }
       if (!['desktop_observe', 'desktop_act', 'desktop_wait'].includes(part.toolName)) continue;
       const out = part.output as { value?: unknown } | undefined;
       const payload = (out && typeof out === 'object' && 'value' in out ? out.value : out) as Record<string, unknown> | undefined;
@@ -359,13 +372,12 @@ function collapseStaleDesktopObservations(messages: ModelMessage[]): void {
       const obs = inner.observation as Record<string, unknown> | undefined;
       const hasNestedElements = Boolean(obs && Array.isArray(obs.elements) && obs.elements.length > 0);
       if (hasElements || hasNestedElements) {
-        refs.push({ msgIndex: i, partIndex: j });
+        obsRefs.push({ msgIndex: i, partIndex: j });
       }
     }
   }
-  if (refs.length <= 1) return;
-  for (let k = 0; k < refs.length - 1; k++) {
-    const { msgIndex, partIndex } = refs[k];
+  for (let k = 0; k < obsRefs.length - 1; k++) {
+    const { msgIndex, partIndex } = obsRefs[k];
     const msg = messages[msgIndex];
     if (!Array.isArray(msg.content)) continue;
     const part = msg.content[partIndex];
@@ -397,6 +409,19 @@ function collapseStaleDesktopObservations(messages: ModelMessage[]): void {
     nextContent[partIndex] = {
       ...part,
       output: (isWrapped ? { type: (out?.type ?? 'json') as 'json', value: nextRoot } : nextRoot) as typeof part.output,
+    };
+    messages[msgIndex] = { ...msg, content: nextContent } as ModelMessage;
+  }
+  for (let k = 0; k < readRefs.length - 1; k++) {
+    const { msgIndex, partIndex, size } = readRefs[k];
+    const msg = messages[msgIndex];
+    if (!Array.isArray(msg.content)) continue;
+    const part = msg.content[partIndex];
+    if (part.type !== 'tool-result') continue;
+    const nextContent = [...msg.content];
+    nextContent[partIndex] = {
+      ...part,
+      output: { type: 'text' as const, value: `[较早的 desktop_read 读取结果（约 ${size} 字符）已按上下文预算折叠；如仍需核对请重新读取]` },
     };
     messages[msgIndex] = { ...msg, content: nextContent } as ModelMessage;
   }
@@ -706,7 +731,7 @@ export class AgentLoop {
       turn.budgetContext = workerBudgetContext;
       const workerSystem = [this.systemPrompt(session, root, skills, enabled, [], request.depth,
         worker.mode !== 'workspace_write', request.input.content, undefined, undefined,
-        request.permissionCap, request.botId), request.systemAppend]
+        request.permissionCap, request.botId, undefined, undefined, undefined, 'manual_only'), request.systemAppend]
         .filter(Boolean).join('\n\n');
       let workerStepSeq = 0;
       let activeWorkerReservation: TaskBudgetReservation | undefined;
@@ -1157,6 +1182,8 @@ export class AgentLoop {
       // 按需加载的工具组只在本轮并入：工具定义照常经过同一套风险分级与审批，不放宽任何权限。
       for (const group of resolveToolGroups(extensions.plugins, input.toolGroups)) enabledPlugins.add(group);
       const skillMatchStartedAt = performance.now();
+      const loadedSkillFingerprints = new Map<string, string>();
+      const loadedSkills: Skill[] = [];
       const skillPrompt = resolveSkillPrompt({
         skills: extensions.skills,
         enabledPluginIds: enabledPlugins,
@@ -1164,7 +1191,22 @@ export class AgentLoop {
         projectRoot: root,
         explicitSkillIds: input.skillIds ?? [],
         userText: content,
+        loadingMode: 'tool',
+        alreadyLoadedFingerprints: loadedSkillFingerprints,
       });
+      for (const item of skillPrompt.included) {
+        if (item.fingerprint) loadedSkillFingerprints.set(item.id, item.fingerprint);
+        const found = extensions.skills.find(s => s.id === item.id);
+        if (found) loadedSkills.push(found);
+      }
+      turn.loadedSkillFingerprints = loadedSkillFingerprints;
+      turn.loadedSkills = loadedSkills;
+      turn.extraEnabledPluginIds = enabledPlugins;
+      turn.onSkillLoaded = notice => {
+        const loaded = { ...scope, skills: [notice] };
+        const loadedEventId = this.appendEvent(sessionId, 'system', 'skills_loaded', loaded);
+        this.publish('skills_loaded', loaded, undefined, loadedEventId);
+      };
       diagnostics.recordSkillMatch(performance.now() - skillMatchStartedAt);
       if (skillPrompt.unavailable.length) {
         const unavailable = { ...scope, skills: skillPrompt.unavailable };
@@ -1350,6 +1392,13 @@ export class AgentLoop {
                     const serialized = JSON.stringify(part.output);
                     if (serialized.length > 600) {
                       shrunk = true;
+                      // 若裁剪了按需加载的 load_skill 正文，同时清除对应指纹以便模型后续按需重新拉取。
+                      if (part.toolName === LOAD_SKILL_TOOL_NAME) {
+                        const out = part.output as { value?: { id?: string }; id?: string };
+                        const skillId = out.value?.id ?? out.id;
+                        if (skillId) turn.loadedSkillFingerprints?.delete(skillId);
+                        return { ...part, output: { type: 'text' as const, value: `[较早通过 load_skill 加载的技能 ${skillId ?? ''} 正文已按上下文预算裁剪；如需继续遵循其规范请重新调用 load_skill]` } };
+                      }
                       return { ...part, output: { type: 'text' as const, value: '[较早的工具输出已按上下文预算裁剪；如需完整结果可重新读取]' } };
                     }
                   }
@@ -1644,6 +1693,10 @@ export class AgentLoop {
               if (growth.action === 'nudge') {
                 turn.pendingProgressNotices ??= [];
                 turn.pendingProgressNotices.push(growth.reason);
+              } else if (growth.action === 'stop') {
+                turn.progressStopReason = growth.reason;
+                turn.pendingProgressNotices ??= [];
+                turn.pendingProgressNotices.push(growth.reason);
               }
             }
             // 当前轮首个模型用量取得后才提供本轮明细，避免流式快照沿用上一轮。
@@ -1704,19 +1757,25 @@ export class AgentLoop {
             const anyReportedUsage = stepInputReported || stepOutputReported;
             const isEstimatedOnly = !anyReportedUsage && (stepOutputTokens ?? 0) > 0;
             const usageEstimated = isEstimatedOnly || (anyReportedUsage && (!stepInputReported || !stepOutputReported || stepUsageEstimated));
-            budgetReservation?.settle({
-              requestId: modelRequestId,
-              source: isEstimatedOnly ? 'estimated' : 'provider',
-              ...(usageEstimated ? { usageEstimated: true } : {}),
-              inputTokens: stepInputReported ? stepInputTokens : undefined,
-              uncachedInputTokens: stepInputReported ? stepUncachedTokens : undefined,
-              cacheReadInputTokens: stepCacheReadTokens,
-              cacheCreationInputTokens: stepCacheCreationTokens,
-              outputTokens: (stepOutputReported || isEstimatedOnly) ? stepOutputTokens : undefined,
-              cacheReported: stepCacheReported,
-              cacheCreationReported: stepCacheCreationReported,
-              outcome: signal.aborted ? 'cancelled' : streamSucceeded ? 'complete' : 'error',
-            });
+            // 若在收到任何供应商 usage 或产生任何流式输出前就被用户停止，直接释放预留，
+            // 避免写入幽灵 unknown 请求导致已完成步骤被误标为「至少」。
+            if (signal.aborted && !anyReportedUsage && !isEstimatedOnly && !stepText && !stepReasoning) {
+              budgetReservation?.cancel();
+            } else {
+              budgetReservation?.settle({
+                requestId: modelRequestId,
+                source: isEstimatedOnly ? 'estimated' : 'provider',
+                ...(usageEstimated ? { usageEstimated: true } : {}),
+                inputTokens: stepInputReported ? stepInputTokens : undefined,
+                uncachedInputTokens: stepInputReported ? stepUncachedTokens : undefined,
+                cacheReadInputTokens: stepCacheReadTokens,
+                cacheCreationInputTokens: stepCacheCreationTokens,
+                outputTokens: (stepOutputReported || isEstimatedOnly) ? stepOutputTokens : undefined,
+                cacheReported: stepCacheReported,
+                cacheCreationReported: stepCacheCreationReported,
+                outcome: signal.aborted ? 'cancelled' : streamSucceeded ? 'complete' : 'error',
+              });
+            }
             if (modelRequestId && !modelRequestFinished) {
               turnPerformance.accept({ type: 'finish', requestId: modelRequestId,
                 outcome: signal.aborted ? 'cancelled' : streamSucceeded ? 'complete' : 'error' });
@@ -1842,8 +1901,11 @@ export class AgentLoop {
       }
       if (controller.signal.aborted && !checkpointFailed) {
         stats = applyTurnThroughput('stopped');
+        // 本轮已实际执行步数后中止时仍计入已执行轮次，避免界面显示「0 轮 25 步」。
+        const executedAnyStep = stats.steps > (session.stats.steps ?? 0);
         stats = {
           ...stats,
+          ...(executedAnyStep ? { rounds: stats.rounds + 1 } : {}),
           lastTurnTelemetry: diagnostics.snapshot({
             progressInterventions: progressGuard.interventionCount,
             lastContextTokens: stats.lastContextTokens,
@@ -1853,8 +1915,10 @@ export class AgentLoop {
         };
         await this.finish(turn, text, reasoning, 'aborted', stats);
       } else {
+        const executedAnyStep = stats.steps > (session.stats.steps ?? 0);
         stats = {
           ...stats,
+          ...(executedAnyStep ? { rounds: stats.rounds + 1 } : {}),
           lastTurnTelemetry: diagnostics.snapshot({
             progressInterventions: progressGuard.interventionCount,
             lastContextTokens: stats.lastContextTokens,
@@ -2031,10 +2095,11 @@ export class AgentLoop {
   private systemPrompt(session: Session, root: string | null, skills: ReturnType<Store['extensions']>['skills'],
     enabledPlugins: Set<string>, skillIds: string[], depth = 0, dispatchAllowed = true, userText = '',
     resolvedSkillText?: string, fastshGuidance = '', permissionCap?: 'read_only', _unusedBotId?: string,
-    executionGuidance = '', onMemoryQuery?: (durationMs: number) => void, frozenBrowserRoute?: TaskBrowserRoute) {
+    executionGuidance = '', onMemoryQuery?: (durationMs: number) => void, frozenBrowserRoute?: TaskBrowserRoute,
+    skillLoadingMode: 'tool' | 'native_only' | 'manual_only' = 'tool') {
     const skillText = resolvedSkillText ?? resolveSkillPrompt({
       skills, enabledPluginIds: enabledPlugins, scene: session.scene, projectRoot: root,
-      explicitSkillIds: skillIds, userText,
+      explicitSkillIds: skillIds, userText, loadingMode: skillLoadingMode,
     }).prompt;
     const codingNote = !enabledPlugins.has('coding-essentials')
       ? '当前工作空间未启用「编码基础」插件，本地文件读写和终端工具不可用。若任务需要操作代码或命令，请提示用户在设置中启用该插件。'
@@ -2597,6 +2662,24 @@ export class AgentLoop {
       execute: (input, { toolCallId }) => trackTool(toolCallId, 'read_session_history',
         async () => readSessionHistory(this.store, session.id, input, signal)),
     });
+    // 统一按需技能加载工具：常驻注册为只读核心工具（不受单个插件开关影响），确保工具清单与 Prompt Cache 稳定。
+    if (!worker) {
+      const loadSkillSpec = createLoadSkillToolSpec({
+        store: this.store,
+        projectRoot: root,
+        extraEnabledPluginIds: turn.extraEnabledPluginIds ?? enabledPlugins,
+        loadedFingerprints: turn.loadedSkillFingerprints ?? new Map<string, string>(),
+        loadedSkills: turn.loadedSkills ?? [],
+        onSkillLoaded: turn.onSkillLoaded,
+        signal,
+      });
+      tools[loadSkillSpec.name] = tool({
+        description: loadSkillSpec.description,
+        inputSchema: loadSkillSpec.schema as FlexibleSchema<unknown>,
+        execute: (input, { toolCallId }) => trackTool(toolCallId, loadSkillSpec.name,
+          () => loadSkillSpec.run(input as Parameters<typeof loadSkillSpec.run>[0])),
+      });
+    }
     if (!worker && session.assistantTopicKind && this.assistantTools) {
       const assistantContext: AssistantToolContext = {
         sessionId: session.id,

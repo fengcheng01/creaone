@@ -1341,8 +1341,9 @@ export class ExternalMeter {
       mergedCache.unreportedRequests > 0 ||
       Boolean(mergedCache.cacheCreationReported) ||
       Boolean(base.cache);
+    const executedRound = completed || this.calls.size > 0;
     return {
-      ...base, rounds: base.rounds + Number(completed), steps: base.steps + this.calls.size,
+      ...base, rounds: base.rounds + Number(executedRound), steps: base.steps + this.calls.size,
       inputTokens, outputTokens, cachedInputTokens, totalTokens: inputTokens + outputTokens,
       ...(cacheCreationInputTokens !== undefined ? { cacheCreationInputTokens } : {}),
       usageEstimated: !!base.usageEstimated || turn.inputTokens === undefined || turn.outputTokens === undefined,

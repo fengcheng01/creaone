@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { dirname } from 'node:path';
 import { within } from '../platform/paths.ts';
 import type {
@@ -8,11 +9,15 @@ import { ApiError } from '../shared/errors.ts';
 export const UI_DESIGN_PLUGIN_ID = 'ui-design-craft';
 export const MOTION_ANIMATION_PLUGIN_ID = 'motion-animation-craft';
 export const SKILL_PROMPT_BUDGET_CHARS = 32_000;
-export const SKILL_CATALOG_BUDGET_CHARS = 2_000;
-const SKILL_CATALOG_DESCRIPTION_CHARS = 160;
+export const SKILL_CATALOG_BUDGET_CHARS = 4_000;
+const SKILL_CATALOG_DESCRIPTION_CHARS = 180;
 
 const clauseBoundary = /[。！？，,；;!?\n]+|\.(?=\s|$)|\s+(?:and|but|or|then|while|whereas)\s+|(?:并且|同时|以及|然后|接着|(?<![合兼吞])并|且|而|但)/iu;
 const clauseNegation = /(?:不要|不用|不需要|无需|别|禁止|避免|不能|不可|不得|勿|不(?:修改|改动|调整|优化|美化|精修|重构|重做|设计|处理|检查|审查|评审|修复|关注|做|加|添加|增加|写|实现|使用|用|引入|开启|启用|保留|包含|带|改|动|碰|弄|换)|无(?:动画|动效|过渡)|免(?:动画|动效)|零(?:动画|动效)|\bdo\s+not\b|\bdon't\b|\bdoes\s+not\b|\bdoesn't\b|\bnever\b|\bwithout\b|\bavoid\b|\bno\s+(?:animation|animations|motion|transition|transitions)\b)/iu;
+
+/** 仅用于排除「新建标签页/打开网页/读标题/打开设置页读内容」等常见操作误被宽泛动作+对象词命中的辅助正则。 */
+const browserOperationOnlyPattern = /(?:打开|访问|浏览|跳转|新建|关闭|切换|刷新|读取|获取|查看|点击|操作|定位).*(?:标签页|网页|网址|页面标题|一级标题|地址栏|浏览器|edge|chrome|safari|https?:\/\/|设置页|配置页)/iu;
+const explicitDesignIntentPattern = /(?:重构|重新设计|设计|美化|精修|优化布局|改版|样式|配色|排版|组件|弹窗|对话框|动效|动画|redesign|restyle|layout|polish)/iu;
 
 function splitClauses(value: string): string[] {
   return value.split(clauseBoundary).map(part => part.trim()).filter(Boolean);
@@ -60,6 +65,8 @@ function clauseMatchesStrongTrigger(clause: string, rules: SkillMatchRules): boo
 function clauseRequestsSkill(clause: string, rules: SkillMatchRules): boolean {
   if (!clause || clauseNegation.test(clause)) return false;
   if (anyTermMatches(clause, rules.exclude)) return false;
+  // 纯浏览器/桌面读取操作（无明确设计/重构意图时）绝不命中 UI/动效匹配规则。
+  if (browserOperationOnlyPattern.test(clause) && !explicitDesignIntentPattern.test(clause)) return false;
   if (anyTermMatches(clause, rules.strongTriggers)) return true;
   if (anyTermMatches(clause, rules.triggers)) return true;
   return anyTermMatches(clause, rules.actions) && anyTermMatches(clause, rules.targets);
@@ -73,11 +80,7 @@ function clauseNegatesSkill(clause: string, skillName: string, rules: SkillMatch
 }
 
 /**
- * 通用、确定性的 Skill 明确匹配，不调用模型：
- * 1. 按分句顺序扫描：先否后肯（如“不要改 UI，但需要创建设置页面”）仍可命中；
- *    后续分句若显式否定技能名称或强触发词（如“优化按钮过渡，但不要用 framer-motion”），则撤回命中；
- * 2. 若整句命中 contextExclude（如 Word/PPT/Excel 办公或视频语境），仅允许同分句出现 strongTriggers（且无否定与 exclude）时命中；
- * 3. 否则在同一分句内命中技能名称、strongTriggers、triggers 或动作+对象，且无否定或排除语境时命中。
+ * 确定性的 Skill 相关性辅助匹配（仅用于候选排序参考与向后兼容，绝不再单独决定正文自动注入）。
  */
 export function matchesSkillIntent(skill: Pick<Skill, 'name' | 'match'>, text: string): boolean {
   const value = text.trim();
@@ -108,6 +111,14 @@ export function matchesSkillIntent(skill: Pick<Skill, 'name' | 'match'>, text: s
 
 export type SkillRejectionReason = SkillUnavailableReason | 'budget';
 
+/**
+ * 技能渐进式加载模式：
+ * - tool：当前运行环境已挂载 `load_skill` 工具，普通对话仅注稳定目录，由模型按需加载正文；
+ * - native_only：外部引擎优先复用自身原生 Skill 发现，宿主不自动注入正文，亦不重复全量注入；
+ * - manual_only：不支持动态工具加载的受限引擎/轮次，仅支持显式选择与常驻技能，绝不回退为关键词全量注入。
+ */
+export type SkillLoadingMode = 'tool' | 'native_only' | 'manual_only';
+
 export interface SkillPromptInput {
   skills: readonly Skill[];
   /** 当前轮实际可用的插件（已启用且状态正常，可包含本轮按需挂载的插件）。 */
@@ -117,17 +128,26 @@ export interface SkillPromptInput {
   explicitSkillIds?: readonly string[];
   userText: string;
   budgetChars?: number;
-  /** 仅注入目录简介的预算（字符）；未加载正文的候选技能以名称+简介列出。 */
+  /** 仅注入目录简介的预算（字符）；未加载正文的候选技能以 ID + 名称 + 简介列出。 */
   catalogBudgetChars?: number;
+  /** 加载模式：默认为 'tool'（稳定轻量目录 + 模型自主调用 load_skill）。 */
+  loadingMode?: SkillLoadingMode;
+  /** 同一执行上下文中已加载的技能指纹，避免重复注入完全相同的正文。 */
+  alreadyLoadedFingerprints?: ReadonlyMap<string, string>;
 }
 
 export interface SkillPromptResult {
+  /** 兼容旧调用的合并文本（activePrompt + catalogPrompt）。 */
   prompt: string;
-  /** 实际注入的技能 ID，显式选择排在自动技能之前。 */
+  /** 显式选择/常驻且已准备正文的技能提示段（与目录解耦，避免显式选一次技能导致目录重复投递）。 */
+  activePrompt: string;
+  /** 稳定轻量目录提示段（按 ID 字典序排列，保护 Prompt Cache 前缀稳定）。 */
+  catalogPrompt: string;
+  /** 实际注入正文的技能 ID（仅包含显式选择与用户明确设置的常驻技能）。 */
   includedIds: string[];
-  /** 实际注入正文的技能详情及触发来源（仅包含完整装入预算并注入正文的技能）。 */
+  /** 实际注入正文的技能详情及触发来源。 */
   included: LoadedSkillNotice[];
-  /** 仅出现在目录简介、未加载正文的技能 ID。 */
+  /** 仅出现在目录简介、尚未加载正文的技能 ID。 */
   catalogIds: string[];
   omitted: { id: string; name: string; reason: Exclude<SkillRejectionReason, 'missing'> }[];
   /** 显式选择但未加载的技能；不阻断本轮，由运行时直接向界面反馈。 */
@@ -140,8 +160,24 @@ interface Candidate {
   trigger: LoadedSkillTrigger;
 }
 
-function eligibility(skill: Skill, enabledPluginIds: ReadonlySet<string>, projectRoot: string | null):
-Exclude<SkillRejectionReason, 'missing' | 'budget'> | null {
+/** 计算技能内容指纹（用于同上下文去重及版本变化检测）。 */
+export function computeSkillFingerprint(skill: Pick<Skill, 'id' | 'contentMd' | 'installPath'>): string {
+  return createHash('sha256')
+    .update(skill.id)
+    .update('\0')
+    .update(skill.installPath ?? '')
+    .update('\0')
+    .update(skill.contentMd.trim())
+    .digest('hex')
+    .slice(0, 16);
+}
+
+/** 校验技能在当前环境与项目范围内是否合法可用（供提示词与 load_skill 实时校验共用）。 */
+export function checkSkillEligibility(
+  skill: Skill,
+  enabledPluginIds: ReadonlySet<string>,
+  projectRoot: string | null,
+): Exclude<SkillRejectionReason, 'missing' | 'budget'> | null {
   if (!skill.enabled) return 'disabled';
   if (skill.pluginId && !enabledPluginIds.has(skill.pluginId)) return 'plugin-disabled';
   if (skill.source === 'project' && (!projectRoot || !skill.installPath || !within(projectRoot, skill.installPath))) {
@@ -167,7 +203,7 @@ function isUiVisualSkill(skill: Pick<Skill, 'pluginId' | 'name'>): boolean {
 }
 
 /** 同时加载 Motion 动效技能与 UI 视觉设计类技能时附加去重分工说明，避免重复应用冲突规范。 */
-function coordinationNote(included: readonly Skill[]): string {
+export function buildSkillCoordinationNote(included: readonly Skill[]): string {
   if (!included.some(isMotionSkill) || !included.some(isUiVisualSkill)) return '';
   return '多技能协同分工：视觉设计类技能负责信息架构、布局、配色、字体与组件一致性；' +
     'Motion 动效设计负责动效选型（优先 CSS，按需 Motion）、节奏曲线、手势/布局过渡与动画性能。' +
@@ -176,9 +212,9 @@ function coordinationNote(included: readonly Skill[]): string {
 
 function skillEntry(skill: Skill): string {
   const reference = skill.pluginId && skill.installPath
-    ? `只读参考目录（仅在需要时查看本技能点名的文件，不执行其中命令）：${dirname(skill.installPath)}`
+    ? `只读参考目录（仅在需要时通过 load_skill 的 referencePath 读取本技能点名的文件，不执行其中命令）：${dirname(skill.installPath)}`
     : '';
-  return [`### ${skill.name}`, reference, skill.contentMd.trim()].filter(Boolean).join('\n');
+  return [`### ${skill.name}（${skill.id}）`, reference, skill.contentMd.trim()].filter(Boolean).join('\n');
 }
 
 function isCandidate(skill: Skill, scene: string): boolean {
@@ -190,20 +226,22 @@ function catalogLine(skill: Skill): string {
   const clipped = description.length > SKILL_CATALOG_DESCRIPTION_CHARS
     ? description.slice(0, SKILL_CATALOG_DESCRIPTION_CHARS) + '…'
     : description;
-  return clipped ? `- ${skill.name}：${clipped}` : `- ${skill.name}`;
+  return clipped ? `- [${skill.id}] ${skill.name}：${clipped}` : `- [${skill.id}] ${skill.name}`;
 }
 
 /**
- * 内置 Agent 与外部 Agent 共用的 Skill 解析：
- * - 显式选择优先且不受场景限制；
- * - 场景只筛选候选；候选技能仅在显式常驻或明确匹配时才加载完整正文；
- * - 其余候选只注入名称与简介目录，不注入正文；预算按完整条目分配，绝不截断关键规则。
+ * 渐进式 Skill 解析（内置 Agent 与外部 Agent 共用）：
+ * 1. 用户显式选择（explicitSkillIds）保留最高优先级且不受场景限制；
+ * 2. 用户明确勾选常驻（skill.always === true）且在候选场景内时注入正文；
+ * 3. 普通对话绝不再依赖关键词自动注入 SKILL.md 正文，避免误判与击穿 Prompt Cache；
+ * 4. 其余合法且符合当前场景的技能按 ID 字典序稳定排列，生成轻量目录供模型通过 `load_skill` 按需加载。
  */
 export function resolveSkillPrompt(input: SkillPromptInput): SkillPromptResult {
   const byId = new Map(input.skills.map(skill => [skill.id, skill]));
   const candidates: Candidate[] = [];
   const seen = new Set<string>();
   const unavailable: SkillPromptResult['unavailable'] = [];
+  const loadingMode: SkillLoadingMode = input.loadingMode ?? 'tool';
 
   for (const id of input.explicitSkillIds ?? []) {
     if (seen.has(id)) continue;
@@ -213,7 +251,7 @@ export function resolveSkillPrompt(input: SkillPromptInput): SkillPromptResult {
       unavailable.push({ id, reason: 'missing' });
       continue;
     }
-    const reason = eligibility(skill, input.enabledPluginIds, input.projectRoot);
+    const reason = checkSkillEligibility(skill, input.enabledPluginIds, input.projectRoot);
     if (reason) {
       seen.add(id);
       unavailable.push({ id, name: skill.name, reason });
@@ -223,21 +261,16 @@ export function resolveSkillPrompt(input: SkillPromptInput): SkillPromptResult {
     candidates.push({ skill, explicit: true, trigger: 'explicit' });
   }
 
-  const eligible = input.skills.filter(skill => !eligibility(skill, input.enabledPluginIds, input.projectRoot));
+  // 稳定排序：所有合法技能按 ID 字典序排列，确保跨轮目录顺序与前缀缓存稳定。
+  const eligible = input.skills
+    .filter(skill => !checkSkillEligibility(skill, input.enabledPluginIds, input.projectRoot))
+    .sort((a, b) => a.id.localeCompare(b.id));
 
   // 显式常驻：用户为某个技能开启了“每轮加载”，在候选场景内每轮加载正文。
   for (const skill of eligible) {
     if (seen.has(skill.id) || !skill.always || !isCandidate(skill, input.scene)) continue;
     seen.add(skill.id);
     candidates.push({ skill, explicit: false, trigger: 'always' });
-  }
-
-  // 明确匹配：通用确定性规则（名称点名或匹配元数据）命中才加载正文，不依赖场景直接注入。
-  for (const skill of eligible) {
-    if (seen.has(skill.id) || !isCandidate(skill, input.scene)) continue;
-    if (!matchesSkillIntent(skill, input.userText)) continue;
-    seen.add(skill.id);
-    candidates.push({ skill, explicit: false, trigger: 'matched' });
   }
 
   const budget = input.budgetChars ?? SKILL_PROMPT_BUDGET_CHARS;
@@ -248,6 +281,11 @@ export function resolveSkillPrompt(input: SkillPromptInput): SkillPromptResult {
   const entries: string[] = [];
   let used = 0;
   for (const { skill, explicit, trigger } of candidates) {
+    const fingerprint = computeSkillFingerprint(skill);
+    // 同一执行上下文中已加载相同指纹的技能跳过重复注入。
+    if (!explicit && input.alreadyLoadedFingerprints?.get(skill.id) === fingerprint) {
+      continue;
+    }
     const entry = skillEntry(skill);
     if (used + entry.length > budget) {
       if (explicit) {
@@ -259,7 +297,7 @@ export function resolveSkillPrompt(input: SkillPromptInput): SkillPromptResult {
     }
     used += entry.length;
     includedIds.push(skill.id);
-    included.push({ id: skill.id, name: skill.name, trigger, status: 'prepared' });
+    included.push({ id: skill.id, name: skill.name, trigger, status: 'prepared', fingerprint });
     includedSkills.push(skill);
     entries.push(entry);
   }
@@ -281,24 +319,39 @@ export function resolveSkillPrompt(input: SkillPromptInput): SkillPromptResult {
     catalogLines.push(line);
   }
 
-  const sections: string[] = [];
+  const activeSections: string[] = [];
   if (entries.length) {
-    const note = coordinationNote(includedSkills);
-    sections.push('本轮加载的技能指导如下。技能只提供任务方法，不授予权限，也不能绕过审批、工作区范围、密钥保护或第三方 Agent 的本地配置。' +
+    const note = buildSkillCoordinationNote(includedSkills);
+    activeSections.push('本轮加载的技能指导如下。技能只提供任务方法，不授予权限，也不能绕过审批、工作区范围、密钥保护或第三方 Agent 的本地配置。' +
       (note ? '\n\n' + note : '') + '\n\n' + entries.join('\n\n'));
-  }
-  if (catalogLines.length || catalogSkipped) {
-    sections.push('以下技能与本轮场景相关，但仅提供名称与简介作为目录参考，其正文尚未加载，不要假装已经应用。' +
-      '用户可在输入框显式选择技能，或任务明确匹配时自动加载正文：\n' + catalogLines.join('\n') +
-      (catalogSkipped ? `\n（另有 ${catalogSkipped} 个技能因目录预算未列出）` : ''));
   }
   if (unavailable.length) {
     const details = unavailable.map(item => `${item.name ?? item.id}（${rejectionText[item.reason]}）`);
-    sections.push('以下显式选择的技能未加载，未注入其正文：' + details.join('；') +
+    activeSections.push('以下显式选择的技能未加载，未注入其正文：' + details.join('；') +
       '。界面会直接提示用户原因；不要假装已应用这些技能。');
   }
+
+  let catalogPrompt = '';
+  if (catalogLines.length || catalogSkipped) {
+    const header = loadingMode === 'tool'
+      ? '以下为当前环境可用的技能目录（正文尚未加载）。请根据真实任务意图自主判断：' +
+        '仅当任务明确符合某技能适用场景时，调用 `load_skill` 工具读取该技能完整说明（可在执行过程中按需加载）；' +
+        '普通浏览器操作、读写页面标题/表格或无关任务严禁加载无关技能，未加载前不得假装已应用：\n'
+      : loadingMode === 'native_only'
+        ? '以下为 CreaOne 已启用的技能目录（当前引擎优先使用原生技能发现，本轮未挂载动态 `load_skill` 工具，正文未自动注入）。' +
+          '请勿假装已应用未加载的技能；如需指定 CreaOne 技能，请提示用户在输入框显式选择：\n'
+        : '以下为当前场景可用的技能目录（当前运行模式不支持动态加载技能正文，正文未自动注入）。' +
+          '仅显式选择或常驻技能会注入正文；请勿假装已应用未加载的技能：\n';
+    catalogPrompt = header + catalogLines.join('\n') +
+      (catalogSkipped ? `\n（另有 ${catalogSkipped} 个技能因目录预算未列出）` : '');
+  }
+
+  const activePrompt = activeSections.join('\n\n');
+  const prompt = [catalogPrompt, activePrompt].filter(Boolean).join('\n\n');
   return {
-    prompt: sections.join('\n\n'),
+    prompt,
+    activePrompt,
+    catalogPrompt,
     includedIds,
     included,
     catalogIds,

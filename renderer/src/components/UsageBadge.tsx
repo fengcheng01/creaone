@@ -3,7 +3,13 @@ import { Download, Gauge, PlusCircle, X } from "lucide-react";
 import type { TaskBudgetBreakdownItem, TaskUsage, UsageSource } from "../types/contract";
 import { apiClient } from "../api/client";
 import { UsageContext } from "../stores/usage";
-import { formatMultiCurrencyCostSummary, hasCostSummaryData } from "../utils/costFormat";
+import {
+  formatDisplayAmount,
+  formatMultiCurrencyCostSummary,
+  hasCostSummaryData,
+  type CostDisplayContext,
+} from "../utils/costFormat";
+import { useCostDisplay } from "../hooks/useCostDisplay";
 import "../styles/usage.css";
 
 const labels: Record<UsageSource, string> = {
@@ -44,11 +50,14 @@ export function formatCostLabel(row: Pick<TaskUsage, "costStatus" | "budget">): 
 }
 
 /** 格式化费用金额：单价未知时明确显示「未知」，参考单价明确标注为估算，绝不冒充精确账单。 */
-export function formatKnownCost(row: Pick<TaskUsage, "knownCostUsd" | "costStatus" | "budget">): string {
+export function formatKnownCost(
+  row: Pick<TaskUsage, "knownCostUsd" | "costStatus" | "budget">,
+  displayContext?: CostDisplayContext,
+): string {
   const status = row.budget?.used.costStatus ?? row.costStatus ?? "unknown";
   const usd = row.budget?.used.knownCostUsd ?? row.knownCostUsd;
   if (status === "unknown" || usd === null || usd === undefined) return "未知";
-  const formatted = `$${usd.toFixed(usd < 0.01 ? 4 : 3)}`;
+  const formatted = formatDisplayAmount(usd, "USD", displayContext);
   if (status === "partial") return `约 ${formatted}（部分估算）`;
   if (status === "estimated") return `约 ${formatted}（参考单价）`;
   return formatted;
@@ -56,6 +65,7 @@ export function formatKnownCost(row: Pick<TaskUsage, "knownCostUsd" | "costStatu
 
 export function UsageBadge({ turnId, stopping: stopRequested = false }: { turnId: string; stopping?: boolean }) {
   const row = useContext(UsageContext).get(turnId);
+  const costDisplay = useCostDisplay();
   const dialog = useRef<HTMLDialogElement>(null);
   const [open, setOpen] = useState(false);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
@@ -162,7 +172,7 @@ export function UsageBadge({ turnId, stopping: stopRequested = false }: { turnId
             <div>已记录 Token<strong>{total.toLocaleString()}</strong></div>
             <div>未命中输入<strong>{(budget?.used.uncachedInputTokens ?? row.uncachedInputTokens ?? 0).toLocaleString()}</strong></div>
             <div>加权缓存命中率<strong>{formatCacheHitRate(row)}</strong></div>
-            <div>{formatCostLabel(row)}<strong>{hasCostSummaryData(budget?.used.costSummary ?? row.costSummary) ? formatMultiCurrencyCostSummary(budget?.used.costSummary ?? row.costSummary) : formatKnownCost(row)}</strong></div>
+            <div>{formatCostLabel(row)}<strong>{hasCostSummaryData(budget?.used.costSummary ?? row.costSummary) ? formatMultiCurrencyCostSummary(budget?.used.costSummary ?? row.costSummary, costDisplay) : formatKnownCost(row, costDisplay)}</strong></div>
             <div>{stopping ? "已冻结执行耗时" : "执行耗时"}<strong>{duration(elapsed)}</strong></div>
           </div>
           {budget && (
@@ -213,8 +223,8 @@ export function UsageBadge({ turnId, stopping: stopRequested = false }: { turnId
                     <td>{item.uncachedInputTokens.toLocaleString()}</td>
                     <td>{item.cacheHitRate === null ? "未上报" : `${item.cacheHitRate.toFixed(1)}%`}</td>
                     <td>{hasCostSummaryData(item.costSummary)
-                      ? formatMultiCurrencyCostSummary(item.costSummary)
-                      : (item.knownCostUsd !== null ? `$${item.knownCostUsd.toFixed(item.knownCostUsd < 0.01 ? 4 : 3)}` : "未知")}</td>
+                      ? formatMultiCurrencyCostSummary(item.costSummary, costDisplay)
+                      : (item.knownCostUsd !== null ? formatDisplayAmount(item.knownCostUsd, "USD", costDisplay) : "未知")}</td>
                   </tr>
                 ))}</tbody>
               </table>

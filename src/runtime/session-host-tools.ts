@@ -14,6 +14,8 @@ import type { Snapshots } from '../storage/snapshots.ts';
 import { browserToolSpecs } from '../tools/browser-tools.ts';
 import { operationFingerprint } from './autonomous-collaboration.ts';
 import { resolveToolGroups } from './tool-groups.ts';
+import { createLoadSkillToolSpec, LOAD_SKILL_TOOL_NAME } from './skill-tools.ts';
+import type { LoadedSkillNotice, Skill } from '../shared/contract.ts';
 import type { BrowserToolSpec } from '../tools/browser-tools.ts';
 import {
   editPptx, exportPptx, exportSpreadsheet, exportWord, formatDocx, inspectDocx, inspectPptx, inspectSpreadsheet,
@@ -22,7 +24,7 @@ import {
 import type { BrowserManager } from './browser-manager.ts';
 import type { DesktopControlManager, DesktopScope } from '../integrations/computer-use/manager.ts';
 import { isDesktopError } from '../integrations/computer-use/errors.ts';
-import { desktopToolSpecs, buildDesktopExecutionTrace } from '../tools/desktop-tools.ts';
+import { buildDesktopExecutionTrace, compactDesktopResult, desktopToolSpecs } from '../tools/desktop-tools.ts';
 import type { DesktopToolSpec } from '../tools/desktop-tools.ts';
 import type { ComputerUseToolName } from '../../common/computer-use.ts';
 import { checkWorkBrowserToolAllowed } from './browser-route.ts';
@@ -115,6 +117,10 @@ export class SessionHostTools {
     approvals?: number;
     handoffMs?: number;
   }) => void;
+  /** 外部 Agent 轮次按需加载技能成功时的回传钩子。 */
+  private readonly onSkillLoaded?: (sessionId: string, turnId: string, notice: LoadedSkillNotice) => void;
+  /** 按 sessionId:turnId 记录外部 Agent 同一执行上下文已加载的技能指纹与对象（用于去重）。 */
+  private readonly loadedSkillContext = new Map<string, { fingerprints: Map<string, string>; skills: Skill[] }>();
   /** 同轮次被拒操作登记处；与主 Agent、Worker 的审批共用同一份拒绝事实。 */
   private readonly denials?: OperationDenials;
   /** 记录 Host Bridge 转发的共享 MCP 真实元数据（精确名、扁平化名、12 位哈希三索引）。 */
@@ -137,6 +143,7 @@ export class SessionHostTools {
     desktop?: DesktopControlManager;
     assistantTools?: AssistantToolController;
     onDesktopTelemetry?: SessionHostTools['onDesktopTelemetry'];
+    onSkillLoaded?: SessionHostTools['onSkillLoaded'];
   }) {
     this.store = options.store;
     this.writer = options.writer;
@@ -152,6 +159,7 @@ export class SessionHostTools {
     this.desktop = options.desktop;
     this.assistantTools = options.assistantTools;
     this.onDesktopTelemetry = options.onDesktopTelemetry;
+    this.onSkillLoaded = options.onSkillLoaded;
   }
 
   /**
@@ -360,7 +368,7 @@ export class SessionHostTools {
         const result = await spec.run(input, scope);
         const { ok, status } = desktopReceiptStatus(name, result);
         record(ok, status, result);
-        return result;
+        return compactDesktopResult(name, result);
       } catch (error) {
         record(false, hostToolErrorStatus(error, context.signal), undefined, error);
         throw error;
@@ -493,6 +501,7 @@ export class SessionHostTools {
 
   releaseFastshTurn(context: Pick<HostToolContext, 'sessionId' | 'turnId'>) {
     this.mcp?.releaseFastshTurn(context.sessionId, context.turnId);
+    this.loadedSkillContext.delete(`${context.sessionId}:${context.turnId}`);
   }
 
   tools(context: HostToolContext & { stillActive?: () => boolean }): SessionHostTool[] {
@@ -620,6 +629,25 @@ export class SessionHostTools {
         });
         tools.push(this.desktopTool(name, specs[name], context));
       }
+    }
+    if (context.depth === 0) {
+      const skillCtxKey = `${context.sessionId}:${context.turnId}`;
+      let skillCtx = this.loadedSkillContext.get(skillCtxKey);
+      if (!skillCtx) {
+        skillCtx = { fingerprints: new Map(), skills: [] };
+        this.loadedSkillContext.set(skillCtxKey, skillCtx);
+      }
+      const loadSkillSpec = createLoadSkillToolSpec({
+        store: this.store,
+        projectRoot: root,
+        extraEnabledPluginIds: plugins,
+        loadedFingerprints: skillCtx.fingerprints,
+        loadedSkills: skillCtx.skills,
+        onSkillLoaded: notice => this.onSkillLoaded?.(context.sessionId, context.turnId, notice),
+        signal: context.signal,
+      });
+      tools.push(hostTool(LOAD_SKILL_TOOL_NAME, loadSkillSpec.description, loadSkillSpec.schema,
+        input => loadSkillSpec.run(input)));
     }
     if (context.depth === 0 && isAssistantTopic && this.assistantTools) {
       const assistantContext: AssistantToolContext = {

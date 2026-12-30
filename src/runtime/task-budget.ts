@@ -19,6 +19,7 @@ import {
   computeNormalizedRequestCost,
   emptyMultiCurrencyCostSummary,
   mergeMultiCurrencyCostSummaries,
+  type ExchangeRateRef,
   type ModelPricingRecord,
   type MultiCurrencyCostSummary,
   type RequestCostBreakdown,
@@ -470,6 +471,7 @@ export class TaskBudgetLedger {
     modelId?: string;
     modelSource?: 'native' | 'creaone';
   }) => ModelPricingRecord | undefined;
+  private readonly exchangeRateProvider?: () => readonly ExchangeRateRef[];
   private readonly prefixStore?: PromptCacheDiagnosticsStore;
   private readonly onWarning?: (snapshot: TaskBudgetSnapshot, dimension: TaskBudgetDimension) => void;
   private readonly onPaused?: (snapshot: TaskBudgetSnapshot) => void;
@@ -487,6 +489,7 @@ export class TaskBudgetLedger {
       modelId?: string;
       modelSource?: 'native' | 'creaone';
     }) => ModelPricingRecord | undefined;
+    exchangeRateProvider?: () => readonly ExchangeRateRef[];
     prefixStore?: PromptCacheDiagnosticsStore;
     onWarning?: (snapshot: TaskBudgetSnapshot, dimension: TaskBudgetDimension) => void;
     onPaused?: (snapshot: TaskBudgetSnapshot) => void;
@@ -496,6 +499,7 @@ export class TaskBudgetLedger {
     this.defaultLimitOverride = options.defaultLimitOverride;
     this.pricingResolver = options.pricingResolver;
     this.unifiedPricingResolver = options.unifiedPricingResolver;
+    this.exchangeRateProvider = options.exchangeRateProvider;
     this.prefixStore = options.prefixStore;
     this.onWarning = options.onWarning;
     this.onPaused = options.onPaused;
@@ -1648,7 +1652,7 @@ export class TaskBudgetLedger {
         frozenPricingRecord = null;
       }
     }
-    const costBreakdown: RequestCostBreakdown = computeNormalizedRequestCost(frozenPricingRecord ?? undefined, {
+    const rawCostBreakdown: RequestCostBreakdown = computeNormalizedRequestCost(frozenPricingRecord ?? undefined, {
       inputTokens: input ?? existing?.inputTokens,
       uncachedInputTokens: uncached ?? existing?.uncachedInputTokens,
       cacheReadInputTokens: read ?? (existing?.cacheReported ? existing.cacheReadTokens : undefined),
@@ -1658,6 +1662,12 @@ export class TaskBudgetLedger {
       cacheCreationReported: Boolean(usage.cacheCreationReported || existing?.cacheCreationReported),
       usageEstimated: isEstimatedUsage,
     });
+    // 结算时冻结汇率快照（仅作为历史换算依据，不覆盖已冻结的历史快照，也不修改原始币种金额）。
+    const frozenRates = existing?.costBreakdown?.exchangeRatesSnapshot
+      ?? this.exchangeRateProvider?.()?.map(r => ({ ...r }));
+    const costBreakdown: RequestCostBreakdown = frozenRates?.length
+      ? { ...rawCostBreakdown, exchangeRatesSnapshot: frozenRates }
+      : rawCostBreakdown;
     if ((frozenPricingRecord && !frozenPricingRecord.verified) || isEstimatedUsage) {
       record.unverifiedPricingSeen = true;
     }

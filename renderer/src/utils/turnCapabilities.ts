@@ -67,7 +67,8 @@ export interface TurnCapabilitiesSummary {
 
 const ORCHESTRATOR_MCP_PREFIX = "creaone_orchestrator_mcp_";
 const ORCHESTRATOR_TOOL_PREFIX = /^(?:mcp__)?creaone[-_]orchestrator(?:__|_)(.+)$/iu;
-const SKILL_TOOL_NAME = /^(?:skill|load_skill|use_skill)$/iu;
+const SKILL_TOOL_NAME = /^(?:skill|use_skill)$/iu;
+const CREAONE_LOAD_SKILL_NAME = /^(?:mcp__creaone[-_]orchestrator__|creaone[-_]orchestrator_)?load_skill$/iu;
 const MCP_TOOL_NAME = /^mcp__([A-Za-z0-9_.-]+?)__(.+)$/u;
 const STD_BRIDGE_TOOL = /^mcp__([a-f0-9]{12})__(.+)$/iu;
 const FLAT_BRIDGE_TOOL = /^mcp_([a-f0-9]{12})_(.+)$/iu;
@@ -213,11 +214,12 @@ export function parseMcpToolCall(
   return null;
 }
 
-/** 解析外部引擎直接触发的 Skill 工具调用。 */
+/** 解析外部引擎直接触发的 Skill 工具调用（排除 CreaOne 托管 load_skill，只认成功发布的 skills_loaded 事件）。 */
 export function parseSkillToolCall(
   toolName: string,
   args?: Record<string, unknown>
 ): { name: string } | null {
+  if (CREAONE_LOAD_SKILL_NAME.test(toolName)) return null;
   if (!SKILL_TOOL_NAME.test(toolName)) return null;
   const candidates = [args?.skill, args?.skillName, args?.name, args?.id];
   for (const val of candidates) {
@@ -608,10 +610,15 @@ export function describeMcpCapabilitySource(source?: ToolMcpSource): string {
 
 /** 将技能触发来源与送达状态转化为简明中文说明。 */
 export function describeSkillCapabilityOrigin(skill: SkillCapabilitySummary): string {
-  if (skill.origin === "engine" || skill.status === "invoked") {
+  if (skill.origin === "engine") {
     return "外部引擎通过 Skill 工具调用";
   }
-  const statusText = skill.status === "prepared" ? "已准备正文，待送达" : "已送达本轮请求";
+  if (skill.trigger === "on_demand") {
+    return "CreaOne 模型按需加载 · 已调用";
+  }
+  const statusText = skill.status === "invoked"
+    ? "已调用"
+    : skill.status === "prepared" ? "已准备正文，待送达" : "已送达本轮请求";
   switch (skill.trigger) {
     case "explicit":
       return `CreaOne 显式挂载 · ${statusText}`;
@@ -638,14 +645,23 @@ export function mergeLoadedSkills(
         id: item.id,
         name: item.name,
         trigger: item.trigger,
-        ...(item.status ? { status: item.status } : {})
+        ...(item.status ? { status: item.status } : {}),
+        ...(item.reason ? { reason: item.reason } : {}),
+        ...(item.fingerprint ? { fingerprint: item.fingerprint } : {}),
+        ...(item.version ? { version: item.version } : {})
       });
       continue;
     }
     const prevRank = prev.status ? STATUS_RANK[prev.status] : 0;
     const nextRank = item.status ? STATUS_RANK[item.status] : 0;
     if (nextRank > prevRank) {
-      byId.set(item.id, { ...prev, status: item.status });
+      byId.set(item.id, {
+        ...prev,
+        status: item.status,
+        ...(item.reason ? { reason: item.reason } : {}),
+        ...(item.fingerprint ? { fingerprint: item.fingerprint } : {}),
+        ...(item.version ? { version: item.version } : {})
+      });
     }
   }
   return Array.from(byId.values());

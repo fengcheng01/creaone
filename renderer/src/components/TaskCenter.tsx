@@ -1,5 +1,6 @@
 import { isolatedValue } from "../utils/chartDisplay";
 import { formatMultiCurrencyCostSummary, hasCostSummaryData } from "../utils/costFormat";
+import { useCostDisplay } from "../hooks/useCostDisplay";
 import { Select } from "./ui/Select";
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { confirmAction } from "../utils/appDialog";
@@ -112,9 +113,10 @@ type PendingTaskNavigation = { requestId: number; target: TaskFocusTarget };
 const tokenExplanation = "按任务累计模型上报的输入和输出，输入可能包含系统提示和上下文。缓存按引擎上报口径计入，此处不单列。";
 
 function UsageDetail({ usage }: { usage: NonNullable<SessionActivity["usage"]> }) {
+  const costDisplay = useCostDisplay();
   const { inputTokens, outputTokens, calls, elapsedMs, partialCalls } = usage;
   const costText = hasCostSummaryData(usage.costSummary)
-    ? formatMultiCurrencyCostSummary(usage.costSummary)
+    ? formatMultiCurrencyCostSummary(usage.costSummary, costDisplay)
     : undefined;
   return <span title={tokenExplanation}>
     {formatStepTime(elapsedMs)} · {calls} 次调用 · {(inputTokens + outputTokens).toLocaleString()} Token

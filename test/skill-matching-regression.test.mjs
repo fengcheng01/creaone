@@ -72,35 +72,30 @@ test('UI Skill 对明确的 Web/桌面界面与组件精修任务仍正常匹配
   }
 });
 
-test('办公专业 Skill 按需精准匹配：仅排版绝不触发去 AI 味写作润色 Skill', () => {
+test('办公与浏览器操作渐进加载：普通对话仅注稳定轻量目录，绝不自动注入无关正文', () => {
   const docxRes = resolveSkillPrompt({
     skills: allSkills, enabledPluginIds: allEnabled, scene: 'office', projectRoot: null,
     userText: '帮我对这份 Word 文档仅优化排版，禁止修改文字、数据和图片内容',
   });
-  assert.ok(docxRes.includedIds.includes('office-craft:office-docx-layout'));
-  assert.ok(!docxRes.includedIds.includes(uiSkill.id));
-  assert.ok(!docxRes.includedIds.includes('office-craft:office-writing-style'));
+  assert.deepEqual(docxRes.includedIds, []);
+  assert.ok(docxRes.catalogIds.includes('office-craft:office-docx-layout'));
+  assert.doesNotMatch(docxRes.prompt, /测试正文-/u);
 
-  const pptxRes = resolveSkillPrompt({
-    skills: allSkills, enabledPluginIds: allEnabled, scene: 'office', projectRoot: null,
-    userText: '帮我美化这个 PPTX 演示文稿，统一网格与字体',
-  });
-  assert.ok(pptxRes.includedIds.includes('office-craft:office-pptx-craft'));
-  assert.ok(!pptxRes.includedIds.includes(uiSkill.id));
-
-  const xlsxRes = resolveSkillPrompt({
-    skills: allSkills, enabledPluginIds: allEnabled, scene: 'office', projectRoot: null,
-    userText: '帮我检查这份 Excel 图表与工作簿公式，保留合并单元格',
-  });
-  assert.ok(xlsxRes.includedIds.includes('office-craft:office-xlsx-craft'));
-  assert.ok(!xlsxRes.includedIds.includes(uiSkill.id));
-
-  const polishRes = resolveSkillPrompt({
-    skills: allSkills, enabledPluginIds: allEnabled, scene: 'office', projectRoot: null,
-    userText: '请帮我做报告润色，去掉 AI 味，但不要改变事实和数字',
-  });
-  assert.ok(polishRes.includedIds.includes('office-craft:office-writing-style'));
-  assert.ok(!polishRes.includedIds.includes(uiSkill.id));
+  const browserNegatives = [
+    '通过本机 Microsoft Edge 新建标签页、访问 https://example.com/、读取实际页面标题及一级标题',
+    '打开设置页读取当前代理配置内容',
+    '点击现有按钮进入详情页并读取表格',
+    '网页采集列表页数据',
+    '电脑操作读取表格内容',
+  ];
+  for (const text of browserNegatives) {
+    assert.equal(matchesSkillIntent(uiSkill, text), false, `UI Skill 不应误判浏览器/桌面操作：${text}`);
+    const res = resolveSkillPrompt({
+      skills: allSkills, enabledPluginIds: allEnabled, scene: 'coding', projectRoot: null, userText: text,
+    });
+    assert.deepEqual(res.includedIds, [], `不应自动注入正文：${text}`);
+    assert.doesNotMatch(res.prompt, /测试正文-/u, text);
+  }
 });
 
 test('显式选择 Skill 优先级最高，无相关任务仅提供精简目录不注入正文', () => {
@@ -125,7 +120,8 @@ test('显式选择 Skill 优先级最高，无相关任务仅提供精简目录�
     userText: '修复登录接口的空指针异常',
   });
   assert.deepEqual(unrelatedCoding.includedIds, []);
-  assert.deepEqual(unrelatedCoding.catalogIds, [uiSkill.id, motionSkill.id]);
+  // 目录严格按 ID 字典序稳定排列，保护 Prompt Cache 前缀稳定。
+  assert.deepEqual(unrelatedCoding.catalogIds, [uiSkill.id, motionSkill.id].sort((a, b) => a.localeCompare(b)));
 });
 
 test('Motion Skill 跨插件回归：办公与视频任务不误触发，与 UI 设计协同加载', () => {
@@ -157,11 +153,21 @@ test('Motion Skill 跨插件回归：办公与视频任务不误触发，与 UI 
     assert.equal(matchesSkillIntent(motionSkill, text), true, `Motion Skill 应正常匹配：${text}`);
   }
 
-  const dual = resolveSkillPrompt({
+  // 渐进式加载：普通对话即使命中 UI+Motion 语义也不预先注入正文，改为显式选择或模型按需调用 load_skill。
+  const dualAuto = resolveSkillPrompt({
     skills: allSkills, enabledPluginIds: allEnabled, scene: 'coding', projectRoot: null,
     userText: '重构这个设置页面的布局，并优化展开折叠动画性能',
   });
-  assert.ok(dual.includedIds.includes(uiSkill.id));
-  assert.ok(dual.includedIds.includes(motionSkill.id));
-  assert.match(dual.prompt, /多技能协同分工/u);
+  assert.deepEqual(dualAuto.includedIds, []);
+  assert.ok(dualAuto.catalogIds.includes(uiSkill.id));
+  assert.ok(dualAuto.catalogIds.includes(motionSkill.id));
+
+  const dualExplicit = resolveSkillPrompt({
+    skills: allSkills, enabledPluginIds: allEnabled, scene: 'coding', projectRoot: null,
+    explicitSkillIds: [uiSkill.id, motionSkill.id],
+    userText: '重构这个设置页面的布局，并优化展开折叠动画性能',
+  });
+  assert.ok(dualExplicit.includedIds.includes(uiSkill.id));
+  assert.ok(dualExplicit.includedIds.includes(motionSkill.id));
+  assert.match(dualExplicit.prompt, /多技能协同分工/u);
 });

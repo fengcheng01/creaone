@@ -1798,6 +1798,24 @@ class CreaOneApiClient {
     });
   }
 
+  public getCostDisplaySettings(): Promise<import("../types/contract").CostDisplaySettingsPayload> {
+    return this.request<import("../types/contract").CostDisplaySettingsPayload>("/app/currency/config");
+  }
+
+  public saveCostDisplayConfig(input: import("../types/contract").CostDisplayConfigPatch): Promise<import("../types/contract").CostDisplaySettingsPayload> {
+    return this.request<import("../types/contract").CostDisplaySettingsPayload>("/app/currency/config", {
+      method: "PATCH",
+      body: JSON.stringify(input)
+    });
+  }
+
+  public refreshExchangeRates(): Promise<import("../types/contract").CostDisplaySettingsPayload> {
+    return this.request<import("../types/contract").CostDisplaySettingsPayload>("/app/currency/refresh", {
+      method: "POST",
+      body: JSON.stringify({})
+    });
+  }
+
   public checkAppUpdate(input?: CheckUpdateInput): Promise<UpdateCheckResult> {
     return this.request<UpdateCheckResult>("/app/update/check", {
       method: "POST",

@@ -43,6 +43,9 @@ import type {
   CollaborationMode,
   ContextStatusPayload,
   ContextWindowResolution,
+  CostDisplayConfig,
+  CostDisplayConfigPatch,
+  ExchangeRateStatus,
   CreateAcpHarnessInput,
   CreateMemoryInput,
   CreateSceneInput,
@@ -551,6 +554,13 @@ export interface WorkbenchContextValue extends ReturnType<typeof useAppearance> 
   saveGlobalShortcut: (accelerator: string) => Promise<DesktopConfig | null>;
   saveAppShortcuts: (config: AppShortcutConfig) => Promise<DesktopConfig | null>;
   saveTrayLowMemory: (config: NonNullable<DesktopConfig["trayLowMemory"]>) => Promise<DesktopConfig | null>;
+
+  // 全局费用显示币种与汇率参考
+  costDisplayConfig: CostDisplayConfig;
+  exchangeRateStatus: ExchangeRateStatus | null;
+  savingCostDisplay: boolean;
+  saveCostDisplayConfig: (patch: CostDisplayConfigPatch) => Promise<CostDisplayConfig | null>;
+  refreshExchangeRates: () => Promise<ExchangeRateStatus | null>;
 
   // Toast 通知
   toasts: ToastMessage[];

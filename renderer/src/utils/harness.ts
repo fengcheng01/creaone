@@ -57,7 +57,7 @@ function toolExecution(value: unknown): ToolExecutionTrace | undefined {
   };
 }
 
-const loadedSkillTriggers = new Set(["explicit", "always", "matched"]);
+const loadedSkillTriggers = new Set(["explicit", "always", "matched", "on_demand"]);
 const loadedSkillStatuses = new Set(["prepared", "delivered", "invoked"]);
 const validMcpSources = new Set(["native", "bridge", "external", "computer_use", "work_browser"]);
 
@@ -93,11 +93,17 @@ function normalizeLoadedSkillNotices(value: unknown): LoadedSkillNotice[] {
     const status = typeof item.status === "string" && loadedSkillStatuses.has(item.status)
       ? (item.status as LoadedSkillNotice["status"])
       : undefined;
+    const reason = typeof item.reason === "string" && item.reason.trim() ? item.reason.trim() : undefined;
+    const fingerprint = typeof item.fingerprint === "string" && item.fingerprint.trim() ? item.fingerprint.trim() : undefined;
+    const version = typeof item.version === "string" && item.version.trim() ? item.version.trim() : undefined;
     notices.push({
       id: item.id,
       name: item.name.trim(),
       trigger: item.trigger as LoadedSkillNotice["trigger"],
-      ...(status ? { status } : {})
+      ...(status ? { status } : {}),
+      ...(reason ? { reason } : {}),
+      ...(fingerprint ? { fingerprint } : {}),
+      ...(version ? { version } : {})
     });
   }
   return notices;

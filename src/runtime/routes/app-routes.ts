@@ -1,8 +1,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
-  agentConfigPatchSchema, desktopConfigPatchSchema, emptyBodySchema,
+  agentConfigPatchSchema, costDisplayConfigPatchSchema, desktopConfigPatchSchema, emptyBodySchema,
   sceneCreateSchema, sceneUpdateSchema, schemas, updateCheckSchema, updatePatchSchema,
 } from '../../shared/contract.ts';
+import type { ExchangeRateService } from '../exchange-rate-service.ts';
 import { ApiError } from '../../shared/errors.ts';
 import type { DatabaseJobs } from '../../storage/database-jobs.ts';
 import type { Store } from '../../storage/db.ts';
@@ -157,6 +158,7 @@ export interface SystemRouteContext {
   disableBackgroundSummaries?: () => void;
   fastsh?: FastshRuntime;
   diagnostics?: RuntimeDiagnosticsStore;
+  exchangeRates?: ExchangeRateService;
 }
 
 /** 处理场景、应用配置、更新检查、审批裁决与快照撤销路由。 */
@@ -243,6 +245,54 @@ export async function handleSystemRoutes(ctx: SystemRouteContext): Promise<boole
     if (action === 'check' && method === 'POST') {
       const { feedUrl } = await readBody(req, updateCheckSchema);
       send(res, await checkAppUpdate(feedUrl));
+      return true;
+    }
+  }
+  if (resource === 'app' && count === 3 && id === 'currency') {
+    if (action === 'config' && method === 'GET') {
+      const config = store.costDisplayConfig();
+      const exchangeRateStatus = ctx.exchangeRates?.getStatus(config) ?? {
+        mode: config.exchangeRateMode,
+        source: 'unavailable' as const,
+        updatedAt: null,
+        effectiveDate: null,
+        stale: false,
+        unavailable: true,
+        rates: [],
+      };
+      send(res, { config, exchangeRateStatus });
+      return true;
+    }
+    if (action === 'config' && method === 'PATCH') {
+      const config = store.patchCostDisplayConfig(await readBody(req, costDisplayConfigPatchSchema));
+      if (config.exchangeRateMode === 'auto') {
+        void ctx.exchangeRates?.refresh(false).catch(() => undefined);
+      }
+      const exchangeRateStatus = ctx.exchangeRates?.getStatus(config) ?? {
+        mode: config.exchangeRateMode,
+        source: 'unavailable' as const,
+        updatedAt: null,
+        effectiveDate: null,
+        stale: false,
+        unavailable: true,
+        rates: [],
+      };
+      send(res, { config, exchangeRateStatus });
+      return true;
+    }
+    if (action === 'refresh' && method === 'POST') {
+      await ctx.exchangeRates?.refresh(true);
+      const config = store.costDisplayConfig();
+      const exchangeRateStatus = ctx.exchangeRates?.getStatus(config) ?? {
+        mode: config.exchangeRateMode,
+        source: 'unavailable' as const,
+        updatedAt: null,
+        effectiveDate: null,
+        stale: false,
+        unavailable: true,
+        rates: [],
+      };
+      send(res, { config, exchangeRateStatus });
       return true;
     }
   }

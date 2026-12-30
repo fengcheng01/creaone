@@ -93,6 +93,10 @@ export interface ExchangeRateRef {
   rate: number;
   updatedAt: string;
   source: string;
+  /** 汇率生效日期（YYYY-MM-DD）。 */
+  effectiveDate?: string;
+  /** 是否已超出正常缓存 TTL 处于宽限期。 */
+  stale?: boolean;
 }
 
 /** 单次请求的费用明细状态。 */
@@ -125,6 +129,8 @@ export interface RequestCostBreakdown {
   usageEstimated?: boolean;
   /** 保守预算估计（仅作内部风控参考，绝不混入展示账本 total / byCurrency）。 */
   conservativeEstimate?: number;
+  /** 请求结算时刻冻结的汇率快照（用于历史跨币种可重复换算，绝不修改原始币种金额）。 */
+  exchangeRatesSnapshot?: ExchangeRateRef[];
 }
 
 /** 单币种费用累计分桶。 */
@@ -153,6 +159,8 @@ export interface ConvertedCostEstimate {
   estimated: true;
   ratesUsed: ExchangeRateRef[];
   unconvertedCurrencies?: string[];
+  /** 换算汇率依据：历史请求冻结快照 / 当前参考汇率 / 混合。 */
+  rateBasis?: 'historical_snapshot' | 'current_reference' | 'mixed';
 }
 
 /** 多币种费用汇总（严格禁止将不同币种直接相加）。 */
@@ -203,9 +211,56 @@ export function normalizeCurrencyCode(raw: unknown, fallback = 'USD'): string {
   return fallback;
 }
 
-/** 金额按微单位四舍五入（避免浮点累计尾差）。 */
+/** 金额按微单位四舍五入（避免浮点累计尾差），并保留极小非零金额至 8 位小数以免误舍为 0。 */
 export function roundCostAmount(value: number): number {
-  return Math.round(value * 1_000_000) / 1_000_000;
+  if (!Number.isFinite(value) || value === 0) return 0;
+  const micro = Math.round(value * 1_000_000) / 1_000_000;
+  if (micro === 0 && Math.abs(value) > 0) {
+    return Math.round(value * 100_000_000) / 100_000_000;
+  }
+  return micro;
+}
+
+/** 构造 USD 与 CNY 双向精确汇率引用（绝不写死来源或伪造时间戳）。 */
+export function buildBidirectionalUsdCnyRates(
+  usdToCnyRate: number,
+  meta: { updatedAt: string; source: string; effectiveDate?: string; stale?: boolean },
+): ExchangeRateRef[] {
+  if (!Number.isFinite(usdToCnyRate) || usdToCnyRate <= 0) return [];
+  const roundedForward = Math.round(usdToCnyRate * 1_000_000) / 1_000_000;
+  const roundedReverse = Math.round((1 / usdToCnyRate) * 1_000_000) / 1_000_000;
+  const base = {
+    updatedAt: meta.updatedAt,
+    source: meta.source,
+    ...(meta.effectiveDate ? { effectiveDate: meta.effectiveDate } : {}),
+    ...(meta.stale ? { stale: true } : {}),
+  };
+  return [
+    { from: 'USD', to: 'CNY', rate: roundedForward, ...base },
+    { from: 'CNY', to: 'USD', rate: roundedReverse, ...base },
+  ];
+}
+
+/** 使用显式汇率换算单个金额；同币种原样返回绝不重复换算，缺汇率返回 null。 */
+export function convertSingleAmount(
+  amount: number,
+  fromCurrency: string,
+  toCurrency: string,
+  rates: readonly ExchangeRateRef[],
+): { amount: number; rateUsed?: ExchangeRateRef } | null {
+  if (!Number.isFinite(amount)) return null;
+  const from = normalizeCurrencyCode(fromCurrency, 'USD');
+  const to = normalizeCurrencyCode(toCurrency, 'USD');
+  if (from === to) return { amount: roundCostAmount(amount) };
+  const direct = rates.find(r =>
+    normalizeCurrencyCode(r.from) === from &&
+    normalizeCurrencyCode(r.to) === to &&
+    Number.isFinite(r.rate) && r.rate > 0,
+  );
+  if (!direct) return null;
+  // 定点整数缩放避免浮点乘法误差。
+  const scaled = Math.round(amount * 100_000_000 * direct.rate) / 100_000_000;
+  return { amount: roundCostAmount(scaled), rateUsed: direct };
 }
 
 /** 规整阶梯费率数组并按 minInputTokens 升序排序。 */
@@ -933,23 +988,26 @@ export function mergeMultiCurrencyCostSummaries(
 
 /**
  * 仅在调用方提供了明确汇率、时间和来源时，为多币种汇总附带换算参考总额（始终标记 estimated=true）。
- * 缺少汇率的币种绝不硬算，列在 unconvertedCurrencies 中。
+ * - 原币种等于目标币种时绝不重复换算；
+ * - 多币种各自按有效汇率换算后使用定点整数缩放累加，杜绝浮点累计误差；
+ * - 缺少汇率的币种绝不硬算，列在 unconvertedCurrencies 中。
  */
 export function attachConvertedCostEstimate(
   summary: MultiCurrencyCostSummary,
   targetCurrency: string,
   rates: readonly ExchangeRateRef[],
+  options?: { rateBasis?: 'historical_snapshot' | 'current_reference' | 'mixed' },
 ): MultiCurrencyCostSummary {
   const target = normalizeCurrencyCode(targetCurrency, 'USD');
   const currencies = Object.keys(summary.byCurrency);
   if (!currencies.length) return summary;
-  let total = 0;
+  let scaledTotal = 0;
   const used: ExchangeRateRef[] = [];
   const unconverted: string[] = [];
   for (const currency of currencies) {
     const bucket = summary.byCurrency[currency];
     if (currency === target) {
-      total += bucket.total;
+      scaledTotal += Math.round(bucket.total * 100_000_000);
       continue;
     }
     const direct = rates.find(r =>
@@ -958,7 +1016,7 @@ export function attachConvertedCostEstimate(
       Number.isFinite(r.rate) && r.rate > 0,
     );
     if (direct) {
-      total += bucket.total * direct.rate;
+      scaledTotal += Math.round(bucket.total * direct.rate * 100_000_000);
       used.push(direct);
     } else {
       unconverted.push(currency);
@@ -968,10 +1026,11 @@ export function attachConvertedCostEstimate(
     ...summary,
     convertedEstimate: {
       currency: target,
-      total: roundCostAmount(total),
+      total: roundCostAmount(scaledTotal / 100_000_000),
       estimated: true,
       ratesUsed: used,
       ...(unconverted.length ? { unconvertedCurrencies: unconverted } : {}),
+      ...(options?.rateBasis ? { rateBasis: options.rateBasis } : {}),
     },
   };
 }

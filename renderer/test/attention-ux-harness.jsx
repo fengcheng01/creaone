@@ -236,7 +236,7 @@ window.runAttentionUxScenarios = async () => {
     fallbackStats={{ ...stats, throughput: { model: { tokensPerSec: 198 } } }} harness="creaone-native" contextSummaryText="12K / 128K · 9%" />);
   await waitFor(() => probe.querySelector("[data-testid='telemetry-speed']")?.textContent.includes("198 tok/s"), "结束后显示最终模型速度");
   probe.querySelector("[data-testid='session-cost-pill']").click();
-  await waitFor(() => probe.querySelector("[data-testid='telemetry-detail-popover']")?.textContent.includes("12K"), "点击摘要向上展开明细可见累计 Token");
+  await waitFor(() => find("[data-testid='telemetry-detail-popover']")?.textContent.includes("12K"), "点击摘要向上展开明细可见累计 Token");
   telemetry.unmount();
   probe.remove();
   clearLocalStreamRate("probe");

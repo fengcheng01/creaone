@@ -15,7 +15,8 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::{BSTR, Error as ComError, HRESULT, Interface, PWSTR};
@@ -41,6 +42,61 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, PostMessageW, GWL_EXSTYLE, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
     WS_EX_TOOLWINDOW,
 };
+
+/// 当前是否收到协作取消通知（由独立 stdin 读取线程在收到 session/cancel 或 session/stop 时置位）。
+static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+const TEXT_ELEMENT: i32 = 50020;
+
+/// 在文档子树内轻量收集可见文本（跳过密码框），供 Edge/Chromium 文档控件 TextPattern 不可用或为空时回退。
+fn collect_document_text(walker: &IUIAutomationTreeWalker, root: &IUIAutomationElement, max_nodes: usize, max_bytes: usize) -> (String, bool) {
+    let mut parts: Vec<String> = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut truncated = false;
+    let mut queue: Vec<(IUIAutomationElement, usize)> = children(walker, root, 64)
+        .into_iter()
+        .map(|el| (el, 1))
+        .collect();
+    let mut cursor = 0usize;
+    while cursor < queue.len() && cursor < max_nodes {
+        if CANCEL_REQUESTED.load(Ordering::Acquire) {
+            truncated = true;
+            break;
+        }
+        let (el, depth) = queue[cursor].clone();
+        cursor += 1;
+        let secure = unsafe { el.CurrentIsPassword() }.map(|v| v.as_bool()).unwrap_or(false);
+        if secure {
+            continue;
+        }
+        let ctrl = control_of(&el);
+        if ctrl == TEXT_ELEMENT || ctrl == BUTTON || ctrl == 50005 {
+            if let Ok(name) = unsafe { el.CurrentName() } {
+                let text = name.to_string();
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    let add_len = trimmed.len() + if parts.is_empty() { 0 } else { 1 };
+                    if total_bytes + add_len > max_bytes {
+                        truncated = true;
+                        break;
+                    }
+                    total_bytes += add_len;
+                    parts.push(trimmed.to_string());
+                }
+            }
+        }
+        if depth < 24 && queue.len() < max_nodes {
+            let room = max_nodes.saturating_sub(queue.len());
+            for child in children(walker, &el, room.min(64)) {
+                queue.push((child, depth + 1));
+            }
+        }
+    }
+    if cursor < queue.len() {
+        truncated = true;
+    }
+    (parts.join("\n"), truncated)
+}
 
 const HELPER_VERSION: &str = "0.1.0";
 const PROTOCOL_VERSION: i64 = 1;
@@ -519,7 +575,7 @@ fn map_role(control: i32, secure: bool, class: &str) -> &'static str {
         50025 => "generic",                       // Custom
         DATA_GRID => "table",                     // DataGrid
         DATA_ITEM => "cell",                      // DataItem
-        DOCUMENT => "scroll_area",                // Document
+        DOCUMENT => "web_area",                   // Document（对齐 macOS AXWebArea）
         50031 => "splitter",                      // SplitButton
         50032 if class == "#32770" => "dialog",
         50032 | 50033 => "window",                // Window
@@ -836,14 +892,15 @@ fn observe(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
                 truncated.get_or_insert("depth_limit");
                 continue;
             }
-            if started.elapsed() > OBSERVE_BUDGET {
+            if started.elapsed() > OBSERVE_BUDGET || CANCEL_REQUESTED.load(Ordering::Acquire) {
                 truncated.get_or_insert("capability");
                 break;
             }
             let desc = describe(&element);
             elements.push(wire(&desc, &path, include_values, max_chars, origin, scale, &mut redactions));
             if path.len() < max_depth {
-                let room = max_nodes.saturating_mul(8).saturating_sub(queue.len());
+                // 收紧预入队上限至 max_nodes * 2，避免 Chromium 等复杂树白白遍历数千个不会被输出的子节点。
+                let room = max_nodes.saturating_mul(2).saturating_sub(queue.len());
                 let mut next_children = children(walker, &element, room.saturating_add(1));
                 if next_children.len() > room {
                     truncated.get_or_insert("node_limit");
@@ -1069,13 +1126,13 @@ fn read(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
         return Err(err(NOT_DISPATCHED, "target_changed"));
     }
     let scope = scope.unwrap_or_else(|| root.clone());
-    let is_container = |element: &IUIAutomationElement| {
-        wanted.contains(&control_of(element)) || (mode == "text" && describe(element).text)
-    };
-    // 指定的控件自己就是目标结构时直接读取；text 模式下指定了静态标签也允许直接读取其显示文本。
+    // 轻量容器判定：禁止在 BFS 搜索中对每个非容器节点调用完整 describe()，避免 2000×13 次 COM IPC 爆炸。
+    let is_container = |element: &IUIAutomationElement| wanted.contains(&control_of(element));
+    // 指定的控件自己就是目标结构时直接读取；text 模式下指定了静态标签或带 TextPattern 的控件也允许直接读取。
     let container = match (is_container(&scope), mode, requested.is_some()) {
         (true, _, _) => Some(scope.clone()),
-        (false, "text", true) if matches!(map_role(control_of(&scope), false, ""), "static_text" | "text") => Some(scope.clone()),
+        (false, "text", true) if unsafe { scope.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }.is_ok()
+            || matches!(map_role(control_of(&scope), false, ""), "static_text" | "text") => Some(scope.clone()),
         (false, "text", false) => {
             // 未指定正文容器时优先挑选非密码的多行文档或面积最大的文本编辑控件，避免误选单行标题/密码框。
             let mut candidates: Vec<(IUIAutomationElement, i64)> = Vec::new();
@@ -1284,21 +1341,31 @@ fn read(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
             if unsafe { container.CurrentIsPassword() }.map(|v| v.as_bool()).unwrap_or(false) {
                 return Err(err(NOT_DISPATCHED, "sensitive_target"));
             }
-            // 优先 TextPattern；WinForms/WPF TextBox 与 Win32 Edit 常仅支持 ValuePattern；
-            // 静态标签（static_text/text）进一步回退 GetWindowTextW/Name，避免无谓报错触发重试。
-            let full = match unsafe { container.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) } {
+            let container_ctrl = control_of(&container);
+            // 优先 TextPattern（限制单次读取字符上限防超大网页卡死）；
+            // 对 DOCUMENT（网页文档）绝不回落 ValuePattern（Edge 中其值为 URL 而非正文！），改为子树文本收集。
+            let (full, subtree_partial) = match unsafe { container.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) } {
                 Ok(pattern) => {
                     let range = unsafe { pattern.DocumentRange() }.map_err(com)?;
-                    unsafe { range.GetText(-1) }.map_err(com)?.to_string()
+                    let txt = unsafe { range.GetText(32_768) }.map_err(com)?.to_string();
+                    if container_ctrl == DOCUMENT && txt.trim().is_empty() {
+                        collect_document_text(walker, &container, 800, TEXT_BYTE_LIMIT)
+                    } else {
+                        (txt, false)
+                    }
+                }
+                Err(_) if container_ctrl == DOCUMENT => {
+                    collect_document_text(walker, &container, 800, TEXT_BYTE_LIMIT)
                 }
                 Err(_) => match value_pattern(&container) {
-                    Some(pattern) => unsafe { pattern.CurrentValue() }.map_err(com)?.to_string(),
+                    Some(pattern) => (unsafe { pattern.CurrentValue() }.map_err(com)?.to_string(), false),
                     None => {
-                        let role = map_role(control_of(&container), false, "");
+                        let role = map_role(container_ctrl, false, "");
                         if role == "static_text" || role == "text" {
-                            control_display_text(&container)
+                            let txt = control_display_text(&container)
                                 .or_else(|| unsafe { container.CurrentName() }.ok().map(|v| v.to_string()))
-                                .unwrap_or_default()
+                                .unwrap_or_default();
+                            (txt, false)
                         } else {
                             return Err(err(UNSUPPORTED, "no_pattern"));
                         }
@@ -1306,7 +1373,8 @@ fn read(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
                 },
             };
             let total = full.chars().count();
-            let (clipped, partial) = clip_utf8(&full, TEXT_BYTE_LIMIT);
+            let (clipped, byte_partial) = clip_utf8(&full, TEXT_BYTE_LIMIT);
+            let partial = byte_partial || subtree_partial;
             object.insert("headers".into(), Value::Null);
             object.insert("rows".into(), json!([]));
             object.insert("visibleRange".into(), Value::Null);
@@ -1522,16 +1590,47 @@ fn wait(ctx: &mut Ctx, params: &Map<String, Value>) -> R {
     let (root, _) = window_root(ctx, &win)?;
     let (_, walker) = ctx.uia()?;
     let condition = params.get("condition").and_then(Value::as_object).ok_or_else(|| err(INVALID_REQUEST, "missing_condition"))?;
-    let timeout = int_of(params, "timeoutMs", 3000).clamp(0, 5000);
+    let timeout = int_of(params, "timeoutMs", 5000).clamp(0, 15_000);
     let path = path_of(condition.get("path"));
     let selector = condition.get("selector").and_then(Value::as_object);
     let gone = condition.get("gone").and_then(Value::as_bool).unwrap_or(false);
+    let wanted_role = selector.and_then(|s| str_of(s, "role")).map(str::to_string);
+    let wanted_name = selector.and_then(|s| str_of(s, "name")).map(str::to_string);
+    let wanted_contains = selector.and_then(|s| str_of(s, "nameContains")).map(str::to_string);
     let started = Instant::now();
     loop {
+        if CANCEL_REQUESTED.load(Ordering::Acquire) {
+            return Err(err(NOT_DISPATCHED, "cancelled"));
+        }
         let found = if let Some(path) = &path {
             navigate(walker, &root, path).map(|element| (element, path.clone()))
         } else if selector.is_some() {
-            find(walker, &root, 20, 2000, |element, _| selector_matches(selector, &describe(element)))
+            // 先按轻量角色与名称预筛选，避免对每个节点无差别调用 13 次 COM IPC。
+            find(walker, &root, 20, 2000, |element, _| {
+                if CANCEL_REQUESTED.load(Ordering::Acquire) {
+                    return false;
+                }
+                if let Some(ref role) = wanted_role {
+                    let secure = unsafe { element.CurrentIsPassword() }.map(|v| v.as_bool()).unwrap_or(false);
+                    if map_role(control_of(element), secure, "") != role.as_str() {
+                        return false;
+                    }
+                }
+                if wanted_name.is_some() || wanted_contains.is_some() {
+                    let name = unsafe { element.CurrentName() }.map(|v| v.to_string()).unwrap_or_default();
+                    if let Some(ref exact) = wanted_name {
+                        if name != *exact {
+                            return false;
+                        }
+                    }
+                    if let Some(ref part) = wanted_contains {
+                        if !name.contains(part.as_str()) {
+                            return false;
+                        }
+                    }
+                }
+                selector_matches(selector, &describe(element))
+            })
         } else {
             None
         };
@@ -1713,28 +1812,45 @@ fn main() {
         }
     });
     let mut ctx = Ctx { automation: None, walker: None, idle_exit_ms, last_message_ms };
-    let stdin = std::io::stdin();
-    let mut reader = stdin.lock();
-    let mut line = String::new();
-    loop {
-        line.clear();
-        // stdin 关闭：宿主已退出或主动断开，正常结束。
-        if !matches!(reader.read_line(&mut line), Ok(count) if count > 0) {
-            break;
+    // 将 stdin 读取移至独立线程，收到 session/cancel 通知或 session/stop 时立即置位 CANCEL_REQUESTED 协作中断长耗时操作。
+    let (tx, rx) = mpsc::channel::<(Value, String, Value)>();
+    let reader_last = Arc::clone(&ctx.last_message_ms);
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut reader = stdin.lock();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if !matches!(reader.read_line(&mut line), Ok(count) if count > 0) {
+                break;
+            }
+            reader_last.store(now_ms(), Ordering::SeqCst);
+            let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
+                continue;
+            };
+            if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+                continue;
+            }
+            let method = message.get("method").and_then(Value::as_str).unwrap_or("").to_string();
+            let Some(id) = message.get("id").cloned() else {
+                if method == "session/cancel" {
+                    CANCEL_REQUESTED.store(true, Ordering::Release);
+                }
+                continue;
+            };
+            if method == "session/stop" {
+                CANCEL_REQUESTED.store(true, Ordering::Release);
+            }
+            let params = message.get("params").cloned().unwrap_or(Value::Null);
+            if tx.send((id, method, params)).is_err() {
+                break;
+            }
         }
-        ctx.last_message_ms.store(now_ms(), Ordering::SeqCst);
-        let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
-        };
-        if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-            continue;
+    });
+    while let Ok((id, method, params)) = rx.recv() {
+        if method != "session/stop" {
+            CANCEL_REQUESTED.store(false, Ordering::Release);
         }
-        // helper 不接收客户端通知：没有 id 的消息直接忽略。
-        let Some(id) = message.get("id") else {
-            continue;
-        };
-        let method = message.get("method").and_then(Value::as_str).unwrap_or("").to_string();
-        let params = message.get("params").cloned().unwrap_or(Value::Null);
         match handle(&mut ctx, &method, &params) {
             Ok(result) => send(&json!({ "jsonrpc": "2.0", "id": id, "result": result })),
             Err(RpcError(code, message)) => send(&json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })),

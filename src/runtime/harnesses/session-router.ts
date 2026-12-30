@@ -1079,9 +1079,20 @@ export class SessionRouter {
     const contextWindow = targetModel?.tokens;
     const targetStats = session.activeHarness === target ? session.stats : session.stats.otherContexts?.[target];
     const planningSession: Session = input.scene ? { ...session, scene: input.scene } : session;
+    const canInjectHostSkillTool = Boolean(
+      this.orchestratorMcp &&
+      !execution?.disableOrchestration &&
+      permissionCap !== 'read_only' &&
+      adapter.capabilities?.canBeMaster &&
+      (adapter.capabilities?.canInjectMcp || adapter.kind === 'acp' || adapter.id === 'pi'),
+    );
+    const usesNativeSkills = (target === 'claude-code' && !providerId) || target === 'codex';
+    const skillLoadingMode: 'tool' | 'native_only' | 'manual_only' = canInjectHostSkillTool
+      ? 'tool'
+      : usesNativeSkills ? 'native_only' : 'manual_only';
     const externalPrompt = external ? this.externalSystemPrompt(planningSession, rootPath, attachedPaths,
       !execution?.disableOrchestration && adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp), 0, autonomy,
-      input.skillIds ?? [], effectiveContent, turnId, effectiveBotId, permissionCap, execution?.systemAppendExtra)
+      input.skillIds ?? [], effectiveContent, turnId, effectiveBotId, permissionCap, execution?.systemAppendExtra, skillLoadingMode)
       : { text: undefined, blocks: [] as ContextBlock[], unavailable: [], loaded: [], timing: { skillMatchMs: 0, memoryQueryMs: 0 } };
     const planningSystem = externalPrompt.text ?? '';
     const fullHandoffBytes = external ? handoffMaxBytes({
@@ -1773,9 +1784,17 @@ export class SessionRouter {
     return { code, message };
   }
 
+  /** 记录外部引擎通过宿主 load_skill 成功按需加载的技能事件。 */
+  recordSkillLoaded(sessionId: string, turnId: string, notice: LoadedSkillNotice) {
+    const loaded = { sessionId, turnId, skills: [notice] };
+    const loadedEventId = this.appendEvent(sessionId, 'system', 'skills_loaded', loaded);
+    this.publish('skills_loaded', loaded, undefined, loadedEventId);
+  }
+
   private externalSystemPrompt(session: Session, root: string | null, attached: string[], orchestrated: boolean, depth = 0,
     autonomy?: AutonomousTurnPlan, skillIds: string[] = [], userText = '', turnId?: string, _unusedBotId?: string,
-    permissionCap?: 'read_only', extraSystemAppend?: string):
+    permissionCap?: 'read_only', extraSystemAppend?: string,
+    skillLoadingMode: 'tool' | 'native_only' | 'manual_only' = 'tool'):
     {
       text: string | undefined;
       blocks: ContextBlock[];
@@ -1788,7 +1807,7 @@ export class SessionRouter {
     const skillMatchStartedAt = performance.now();
     const skillPrompt = resolveSkillPrompt({
       skills, enabledPluginIds: ready, scene: session.scene, projectRoot: root,
-      explicitSkillIds: skillIds, userText,
+      explicitSkillIds: skillIds, userText, loadingMode: skillLoadingMode,
     });
     const skillMatchMs = performance.now() - skillMatchStartedAt;
     const isAssistantTopic = Boolean(session.assistantTopicKind);
@@ -1835,7 +1854,8 @@ export class SessionRouter {
       { key: 'assistant_identity', content: identityText },
       { key: 'memory', content: memoryContext || '' },
       { key: 'extra_system', content: extraSystemAppend || '' },
-      { key: 'skills', content: skillPrompt.prompt || '' },
+      { key: 'skill_catalog', content: skillPrompt.catalogPrompt || '' },
+      { key: 'skill_active', content: skillPrompt.activePrompt || '' },
       { key: 'attached_files', content: attachedText },
       { key: 'orchestration_guidance', content: orchText },
       { key: 'fastsh_guidance', content: fastshText },

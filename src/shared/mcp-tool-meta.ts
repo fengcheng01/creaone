@@ -16,7 +16,8 @@ const ORCHESTRATOR_TOOL_PREFIX = /^(?:mcp__)?creaone[-_]orchestrator(?:__|_)(.+)
 const MCP_TOOL_NAME = /^mcp__([A-Za-z0-9_.-]+?)__(.+)$/u;
 const STD_BRIDGE_TOOL = /^mcp__([a-f0-9]{12})__(.+)$/iu;
 const FLAT_BRIDGE_TOOL = /^mcp_([a-f0-9]{12})_(.+)$/iu;
-const SKILL_TOOL_NAME = /^(?:skill|load_skill|use_skill)$/iu;
+const SKILL_TOOL_NAME = /^(?:skill|use_skill)$/iu;
+const CREAONE_LOAD_SKILL_NAME = /^(?:mcp__creaone[-_]orchestrator__|creaone[-_]orchestrator_)?load_skill$/iu;
 const SHORT_HASH_SERVER = /^[a-f0-9]{12}$/iu;
 const VALID_MCP_SOURCES = new Set<ToolMcpSource>(['native', 'bridge', 'external', 'computer_use', 'work_browser']);
 const ORCHESTRATOR_INTERNAL_TOOLS = new Set([
@@ -278,11 +279,12 @@ export function resolveToolMcpMeta(options: ResolveToolMcpOptions): ToolMcpMeta 
   return undefined;
 }
 
-/** 解析外部引擎直接触发的 Skill 工具调用名称。 */
+/** 解析外部引擎直接触发的 Skill 工具调用名称（排除 CreaOne 托管 load_skill，避免失败调用或重复徽章）。 */
 export function parseEngineSkillToolName(
   toolName: string,
   args?: Record<string, unknown>,
 ): string | undefined {
+  if (CREAONE_LOAD_SKILL_NAME.test(toolName)) return undefined;
   if (!SKILL_TOOL_NAME.test(toolName)) return undefined;
   const candidates = [args?.skill, args?.skillName, args?.name, args?.id];
   for (const val of candidates) {

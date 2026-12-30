@@ -232,9 +232,18 @@ export interface DeltaResult {
   unreliable: boolean;
 }
 
-/** 比较两次完整观察：返回新增、移除与状态变化；基准或本次被截断、变化过大时标记不可靠。 */
+/**
+ * 比较两次观察：返回新增、移除与状态变化。
+ * 对 Chromium/Edge 等复杂窗口（常规命中 node_limit/depth_limit 为 partial），只要两次观察的截断原因一致
+ * 且变化比例未超阈值，仍返回可靠增量 delta，避免反复推回整棵控件树；其他截断或前后不一致仍回退 full。
+ */
 export function computeDelta(base: BuiltObservation, next: BuiltObservation): DeltaResult {
-  const truncated = base.completeness !== 'complete' || next.completeness !== 'complete';
+  const consistentLimitTruncation =
+    base.completeness === 'partial' &&
+    next.completeness === 'partial' &&
+    base.truncatedReason === next.truncatedReason &&
+    (base.truncatedReason === 'node_limit' || base.truncatedReason === 'depth_limit');
+  const hardTruncated = !consistentLimitTruncation && (base.completeness !== 'complete' || next.completeness !== 'complete');
   const added: DesktopElementInfo[] = [];
   const removed: string[] = [];
   const changed: Array<Pick<DesktopElementInfo, 'elementId'> & Partial<DesktopElementInfo>> = [];
@@ -250,9 +259,10 @@ export function computeDelta(base: BuiltObservation, next: BuiltObservation): De
   for (const key of base.order) if (!next.elements.has(key)) removed.push(base.elements.get(key)!.info.elementId);
   const changedCount = added.length + removed.length + changed.length;
   const ratio = changedCount / Math.max(1, base.order.length);
+  const unreliable = hardTruncated || ratio > maxDeltaRatio;
   return {
-    delta: { added, removed, changed, unreliable: truncated || ratio > maxDeltaRatio },
-    unreliable: truncated || ratio > maxDeltaRatio,
+    delta: { added, removed, changed, unreliable },
+    unreliable,
   };
 }
 

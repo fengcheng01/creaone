@@ -246,17 +246,18 @@ const rules = [
     platform: true,
   },
   {
-    pattern: /^src\/runtime\/(?:orchestrator-mcp|skill-prompt)\.|^assets\/builtin\/plugins\/(?:ui-design-craft|office-craft|motion-animation-craft)\//u,
+    pattern: /^src\/runtime\/(?:orchestrator-mcp|skill-prompt|skill-tools)\.|^assets\/builtin\/plugins\/(?:ui-design-craft|office-craft|motion-animation-craft)\//u,
     tests: () => [
       'test/ui-design-skill.test.mjs',
       'test/motion-animation-skill.test.mjs',
       'test/skill-matching-regression.test.mjs',
+      'test/turn-capabilities-accuracy.test.mjs',
       'test/windows-stability.test.mjs',
     ],
     platform: true,
   },
   {
-    pattern: /^(?:common\/(?:model-specs|model-pricing|models-dev-match|reasoning-capabilities)\.|src\/runtime\/(?:models|models-dev-catalog|routes\/models-routes)\.)/u,
+    pattern: /^(?:common\/(?:model-specs|model-pricing|models-dev-match|reasoning-capabilities)\.|src\/runtime\/(?:models|models-dev-catalog|exchange-rate-service|routes\/models-routes)\.)/u,
     tests: () => [
       'test/model-spec-v2-discovery.test.mjs',
       'test/models-dev-catalog.test.mjs',

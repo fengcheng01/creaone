@@ -23,7 +23,7 @@ import {
   workspaceRollbackOrder
 } from "../utils/workspaceReorder";
 import { sanitizeOutgoingEngineFields } from "../utils/assistantRouting";
-import { clearTurnCostFromStats } from "../utils/costFormat";
+import { clearTurnCostFromStats, setGlobalCostDisplayContext } from "../utils/costFormat";
 /**
  * CreaOne 工作台全局状态管理（React Context + Actions）
  * 负责协调本地 Runtime 连接、工作空间/会话切换、SSE 实时流归并、审批交互、快照回滚与设置同步
@@ -594,6 +594,13 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [updateRollback, setUpdateRollback] = useState<MacUpdateRollbackResult | null>(null);
   const [updateRollbackBannerDismissed, setUpdateRollbackBannerDismissed] = useState(false);
   const [desktopConfig, setDesktopConfig] = useState<DesktopConfig | null>(null);
+  const [costDisplayConfig, setCostDisplayConfig] = useState<import("../types/contract").CostDisplayConfig>({
+    displayCurrency: "USD",
+    exchangeRateMode: "auto",
+    manualUsdToCnyRate: null,
+  });
+  const [exchangeRateStatus, setExchangeRateStatus] = useState<import("../types/contract").ExchangeRateStatus | null>(null);
+  const [savingCostDisplay, setSavingCostDisplay] = useState(false);
   const appShortcuts = useMemo(
     () => resolveAppShortcuts(desktopConfig?.appShortcuts, osStyle),
     [desktopConfig?.appShortcuts, osStyle]
@@ -1312,7 +1319,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       orchPresets,
       orchProfile,
       graphsState,
-      desktopCfg
+      desktopCfg,
+      costDisplayRes
     ] = await Promise.all([
       apiClient.listModelContextWindows().catch(() => null),
       apiClient.listAcpPresets().catch(() => [] as AcpHarnessPreset[]),
@@ -1327,6 +1335,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       apiClient.getOrchestrationProfile().catch(() => null),
       apiClient.listWorkflowGraphs().catch(() => null),
       apiClient.getDesktopConfig().catch(() => null),
+      apiClient.getCostDisplaySettings().catch(() => null),
       modelLoad
     ]);
 
@@ -1362,6 +1371,15 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
     if (desktopCfg) {
       setDesktopConfig(desktopCfg);
+    }
+    if (costDisplayRes?.config && costDisplayRes?.exchangeRateStatus && Array.isArray(costDisplayRes.exchangeRateStatus.rates)) {
+      setCostDisplayConfig(costDisplayRes.config);
+      setExchangeRateStatus(costDisplayRes.exchangeRateStatus);
+      setGlobalCostDisplayContext({
+        displayCurrency: costDisplayRes.config.displayCurrency,
+        rates: costDisplayRes.exchangeRateStatus.rates,
+        rateStatus: costDisplayRes.exchangeRateStatus,
+      });
     }
     if (sceneList && sceneList.length > 0) {
       setScenes(sceneList);
@@ -7921,6 +7939,61 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [pushToast, desktopConfig, appShortcuts, osStyle]
   );
 
+  /** 保存全局费用显示币种或汇率设置，立即同步所有展示入口。 */
+  const saveCostDisplayConfig = useCallback(
+    async (patch: import("../types/contract").CostDisplayConfigPatch) => {
+      setSavingCostDisplay(true);
+      try {
+        const res = await apiClient.saveCostDisplayConfig(patch);
+        setCostDisplayConfig(res.config);
+        setExchangeRateStatus(res.exchangeRateStatus);
+        setGlobalCostDisplayContext({
+          displayCurrency: res.config.displayCurrency,
+          rates: res.exchangeRateStatus.rates,
+          rateStatus: res.exchangeRateStatus,
+        });
+        if (patch.displayCurrency !== undefined) {
+          pushToast(`已将费用显示币种切换为 ${res.config.displayCurrency}（原始定价与历史账本保持不变）`);
+        } else {
+          pushToast("已更新汇率配置");
+        }
+        return res.config;
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : "保存币种设置失败", "error");
+        return null;
+      } finally {
+        setSavingCostDisplay(false);
+      }
+    },
+    [pushToast]
+  );
+
+  /** 手动刷新在线参考汇率缓存。 */
+  const refreshExchangeRates = useCallback(async () => {
+    setSavingCostDisplay(true);
+    try {
+      const res = await apiClient.refreshExchangeRates();
+      setCostDisplayConfig(res.config);
+      setExchangeRateStatus(res.exchangeRateStatus);
+      setGlobalCostDisplayContext({
+        displayCurrency: res.config.displayCurrency,
+        rates: res.exchangeRateStatus.rates,
+        rateStatus: res.exchangeRateStatus,
+      });
+      if (res.exchangeRateStatus.unavailable) {
+        pushToast(res.exchangeRateStatus.lastError || "暂未获取到有效参考汇率", "error");
+      } else {
+        pushToast("已刷新参考汇率");
+      }
+      return res.exchangeRateStatus;
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "刷新汇率失败", "error");
+      return null;
+    } finally {
+      setSavingCostDisplay(false);
+    }
+  }, [pushToast]);
+
   /** 保存托盘低内存策略；实际计时由桌面主进程在隐藏窗口时读取最新配置。 */
   const saveTrayLowMemory = useCallback(
     async (input: NonNullable<DesktopConfig["trayLowMemory"]>): Promise<DesktopConfig | null> => {
@@ -8504,6 +8577,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     saveGlobalShortcut,
     saveAppShortcuts,
     saveTrayLowMemory,
+
+    costDisplayConfig,
+    exchangeRateStatus,
+    savingCostDisplay,
+    saveCostDisplayConfig,
+    refreshExchangeRates,
 
     toasts,
     pushToast,

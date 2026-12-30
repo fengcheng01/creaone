@@ -2,13 +2,13 @@
   "id": "motion-animation-craft",
   "name": "Motion 动效设计",
   "version": "1.0.0",
-  "description": "基于 Motion 官方免费 MIT /motion 指南并补充 CreaOne 动效工程规范：覆盖 CSS 与 Motion 选型、React/Vue/Vanilla 实现、性能与减少动效约束，完全离线可用。",
+  "description": "面向前端 UI 动效设计的离线方法规范：仅用于微交互过渡、手势/布局动画与动画性能优化；不适用于常规页面操作、后端代码、视频剪辑或办公文档排版。",
   "skills": [
     {
       "id": "motion-animation-craft",
       "name": "Motion 动效设计",
       "scene": "coding",
-      "description": "用于前端 UI 动效设计、微交互过渡、手势与布局动画、framer-motion 迁移及动画性能优化；简单交互优先 CSS，复杂动效按需使用 Motion，完全离线可用。",
+      "description": "仅用于前端 UI 动效设计、微交互过渡、手势与布局动画、framer-motion 迁移及动画性能优化；不适用于常规浏览器/桌面操作、后端接口、视频剪辑或办公文档排版。",
       "match": {
         "anyScene": true,
         "strongTriggers": [

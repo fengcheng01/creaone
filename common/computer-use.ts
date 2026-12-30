@@ -76,7 +76,7 @@ export const COMPUTER_USE_LIMITS = Object.freeze({
   /** 低风险微批的默认步数上限；数量上限不是授权依据。 */
   batchSteps: 8,
   /** 单次 wait 的默认与最长等待。 */
-  waitMs: Object.freeze({ default: 3000, max: 5000, pollMs: 80 }),
+  waitMs: Object.freeze({ default: 5000, max: 15_000, pollMs: 80 }),
   /** 同一绑定保留的未确认动作指纹数量。 */
   unreplayedLimit: 64,
   /** 视觉帧句柄的存活时间与帧环大小。 */

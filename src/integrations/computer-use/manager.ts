@@ -141,6 +141,8 @@ interface SessionContext {
   semanticInsufficientObserved: boolean;
   /** 最近一次视觉定位结果，用于核验坐标点击是否确有定位依据。 */
   lastLocate?: { screenshotId: string; frameRevision: number; observationId?: string; candidates: DesktopVisionCandidate[]; at: number };
+  /** 微批连续可逆动作内短窗口复用的窗口核验时间戳（避免每步重复 EnumWindows）。 */
+  lastVerified?: { key: string; at: number };
 }
 
 interface PlannedStep {
@@ -829,6 +831,19 @@ export class DesktopControlManager {
     }
   }
 
+  /** 同步中断指定会话的待审批与正在执行的 helper 操作（发送无阻塞协作取消通知）。 */
+  abortSession(sessionId: string): void {
+    const context = this.contexts.get(sessionId);
+    if (!context) return;
+    context.approvalAbort.abort();
+    context.approvalAbort = new AbortController();
+    context.pendingApprovalTurnId = undefined;
+    const notifier = this.bridge as { notify?: (method: string, params?: unknown) => boolean } | undefined;
+    if (typeof notifier?.notify === 'function' && this.helperRunning) {
+      notifier.notify('session/cancel', { sessionId });
+    }
+  }
+
   /** 同步中断当前会话的待审批、待交接、截图帧与派发：不等待 context.queue，避免停止死锁。 */
   private interruptSession(context: SessionContext): void {
     context.approvalAbort.abort();
@@ -1248,13 +1263,19 @@ export class DesktopControlManager {
     identity: DesktopWindowIdentity,
     signal?: AbortSignal,
     context?: SessionContext,
+    reuseWithinMs = 0,
   ): Promise<DesktopWindowIdentity> {
+    const identityKey = `${identity.pid}:${identity.nativeWindowId}:${identity.windowEpoch}`;
+    if (reuseWithinMs > 0 && context?.lastVerified?.key === identityKey && Date.now() - context.lastVerified.at <= reuseWithinMs) {
+      return identity;
+    }
     const result = wireVerifyWindowResultSchema.parse(
       await this.call(DESKTOP_RPC_METHODS.verifyWindow, { window: identity }, { signal }));
     if (!result.ok || !result.window) {
       throw desktopError(result.reason === 'not_found' ? 'target_not_found' : 'target_changed');
     }
     if (!sameWindow(result.window, identity)) throw desktopError('target_changed');
+    if (context) context.lastVerified = { key: identityKey, at: Date.now() };
     // 同步页面导航后的最新窗口标题，避免旧标题残留。
     if (result.window.title && result.window.title !== identity.title) {
       identity.title = result.window.title;
@@ -2258,7 +2279,7 @@ export class DesktopControlManager {
     return this.receiptFor(item, index, { failureReason: reason, error: desktopError(code, detail).message });
   }
 
-  private async dispatchStep(scope: DesktopScope, context: SessionContext, binding: DesktopBinding, item: PlannedStep, index: number): Promise<DesktopActionReceipt> {
+  private async dispatchStep(scope: DesktopScope, context: SessionContext, binding: DesktopBinding, item: PlannedStep, index: number, batchReuseVerifyMs = 0): Promise<DesktopActionReceipt> {
     const { step, element } = item;
     if (scope.signal.aborted) return this.refused(item, index, 'cancelled', 'cancelled');
     try {
@@ -2274,7 +2295,7 @@ export class DesktopControlManager {
     let targetRole: string | undefined = element?.wire.role;
     let targetName: string | undefined = element?.wire.name;
     try {
-      await this.verifyWindow(binding.identity, scope.signal, context);
+      await this.verifyWindow(binding.identity, scope.signal, context, index > 0 ? batchReuseVerifyMs : 0);
       if (element) fresh = await this.freshElement(binding, element, scope.signal);
     } catch (error) {
       return this.receiptFor(item, index, { failureReason: failureReasonOf(error), error: errorText(error) });
@@ -2525,7 +2546,7 @@ export class DesktopControlManager {
         try {
           for (const [index, item] of plan.entries()) {
             const dispatchStarted = performance.now();
-            const receipt = await this.dispatchStep(scope, context, binding, item, index);
+            const receipt = await this.dispatchStep(scope, context, binding, item, index, plan.length > 1 ? 300 : 0);
             clocks.dispatchMs = performance.now() - dispatchStarted;
             if (receipt.state === 'dispatched' || receipt.state === 'verified') {
               scope.timing?.onAction();

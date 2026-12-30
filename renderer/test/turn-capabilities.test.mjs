@@ -147,13 +147,15 @@ test("resolveStepCapability 优先使用后端结构化 mcp 元数据（内置 U
   assert.equal(deduped.mcps.find(item => item.kind === "work_browser")?.totalCount, 1);
 });
 
-test("parseSkillToolCall 准确提取外部引擎 Skill 调用名称", () => {
+test("parseSkillToolCall 准确提取外部引擎 Skill 调用名称并排除 CreaOne 托管 load_skill", () => {
   assert.deepEqual(parseSkillToolCall("Skill", { skill: "idea-code-review" }), {
     name: "idea-code-review"
   });
-  assert.deepEqual(parseSkillToolCall("load_skill", { name: "java-trace" }), {
+  assert.deepEqual(parseSkillToolCall("use_skill", { name: "java-trace" }), {
     name: "java-trace"
   });
+  assert.equal(parseSkillToolCall("load_skill", { name: "ui-design-craft" }), null);
+  assert.equal(parseSkillToolCall("mcp__creaone-orchestrator__load_skill", { skill: "ui-design-craft" }), null);
   assert.deepEqual(parseSkillToolCall("Skill", {}), { name: "技能调用" });
   assert.equal(parseSkillToolCall("search_text", { name: "foo" }), null);
 });

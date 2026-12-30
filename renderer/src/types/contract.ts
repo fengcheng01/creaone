@@ -7,6 +7,7 @@ export type {
 };
 export type {
   ComputerUseConfig, ComputerUseConfigPatchInput, ComputerUseDiagnostics, ComputerUseView, DesktopActionPhase,
+  CostDisplayConfig, CostDisplayConfigPatch, CostDisplaySettingsPayload, DisplayCurrency, ExchangeRateMode, ExchangeRateStatus,
   DesktopHostSigningInfo, DesktopPermissionRefreshResult, DesktopPublicState,
 } from "../../../src/shared/contract.ts";
 import type * as Wire from "../../../src/shared/contract.ts";

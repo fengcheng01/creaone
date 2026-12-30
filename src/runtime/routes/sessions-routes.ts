@@ -43,6 +43,7 @@ export interface SessionsRouteContext extends Omit<SessionFilesRouteContext, 're
   browser: BrowserManager;
   streams: EventStreams;
   gate: PermissionGate;
+  desktop?: { abortSession(sessionId: string): void };
   taskUsage: TaskUsageTracker;
   taskBudgetLedger?: import('../task-budget.ts').TaskBudgetLedger;
   enrichSessionCost?: (session: Session) => Session;
@@ -476,15 +477,18 @@ export async function handleSessionsRoutes(ctx: SessionsRouteContext): Promise<b
         throw new ApiError(40901, '当前轮次已变化，没有发送停止请求', 'TURN_CHANGED');
       }
       if (pipeline.hasActiveRun(id)) {
+        ctx.desktop?.abortSession(id);
         await pipeline.abortSessionRuns(id);
         send(res, { aborted: true });
         return true;
       }
       if (dag?.hasActiveRun(id)) {
+        ctx.desktop?.abortSession(id);
         await dag.abortSessionRuns(id);
         send(res, { aborted: true });
         return true;
       }
+      ctx.desktop?.abortSession(id);
       send(res, { aborted: await agent.abort(id) });
       return true;
     }

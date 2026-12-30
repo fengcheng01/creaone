@@ -13389,7 +13389,6 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
 }
 @container composer (max-width: 560px) {
   .telemetry-ctx-label { display: none; }
-  .telemetry-bar .telemetry-ctx-bar { width: 28px; }
   .telemetry-right { gap: 6px; }
 }
 @container composer (max-width: 440px) {
@@ -13566,8 +13565,7 @@ html[data-reduced-motion="on"] {
   padding: 7px;
   border-radius: 13px;
   border: 1px solid var(--border-strong);
-  background: color-mix(in srgb, var(--bg-elevated) 96%, transparent);
-  backdrop-filter: blur(16px);
+  background: var(--bg-elevated);
   box-shadow: var(--shadow-lg);
   z-index: 55;
   display: flex;
@@ -13677,8 +13675,7 @@ html[data-reduced-motion="on"] {
   max-height: min(440px, 68vh);
   overflow: hidden;
   border-radius: 14px;
-  background: color-mix(in srgb, var(--bg-elevated) 97%, transparent);
-  backdrop-filter: blur(18px);
+  background: var(--bg-elevated);
 }
 .dual-em-body {
   display: flex;
@@ -13808,8 +13805,7 @@ html[data-reduced-motion="on"] {
   width: 318px;
   max-width: calc(100vw - 40px);
   border-radius: 14px;
-  background: color-mix(in srgb, var(--bg-elevated) 97%, transparent);
-  backdrop-filter: blur(18px);
+  background: var(--bg-elevated);
 }
 .policy-hub-body {
   padding: 12px;

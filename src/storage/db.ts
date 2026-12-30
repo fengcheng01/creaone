@@ -6,11 +6,13 @@ import {
   agentConfigPatchSchema, agentConfigSchema, computerUseConfigPatchSchema, computerUseConfigSchema, DEFAULT_AGENT_CONFIG,
   DEFAULT_COMPUTER_USE_CONFIG, DEFAULT_CONTEXT_WINDOW, DEFAULT_DESKTOP_CONFIG, DEFAULT_SCENES, DEFAULT_TITLE,
   migrateComputerUseConfig, sameVisionModelTarget,
-  DEFAULT_UPDATE_CONFIG, activeWorkflowStatuses, desktopConfigPatchSchema, desktopConfigSchema, NATIVE_HARNESS, orchestrationProfileSchema,
+  DEFAULT_UPDATE_CONFIG, DEFAULT_COST_DISPLAY_CONFIG, activeWorkflowStatuses,
+  costDisplayConfigPatchSchema, costDisplayConfigSchema,
+  desktopConfigPatchSchema, desktopConfigSchema, NATIVE_HARNESS, orchestrationProfileSchema,
   PERSONAL_WORKSPACE_ID, reviewChecklistSchema, schemas, skillMatchSchema, updateConfigSchema, workflowGraphsStateSchema,
 } from '../shared/contract.ts';
 import type {
-  AgentModelConnection, AgentModelConnectionInput, AgentRuntimeConfig, AgentTaskRecord, ComputerUseConfig, ComputerUseConfigPatchInput, CreateAcpHarnessInput, DeferredTurnActivitySummary, DesktopConfig, DesktopConfigPatch, DiscoveredSkill, ExtensionsData, GitCheckpoint, GitCheckpointFile, HarnessId, HarnessSwitchedPayload, HistoryEvent, HistoryPage,
+  AgentModelConnection, AgentModelConnectionInput, AgentRuntimeConfig, AgentTaskRecord, ComputerUseConfig, ComputerUseConfigPatchInput, CostDisplayConfig, CostDisplayConfigPatch, CreateAcpHarnessInput, DeferredTurnActivitySummary, DesktopConfig, DesktopConfigPatch, DiscoveredSkill, ExtensionsData, GitCheckpoint, GitCheckpointFile, HarnessId, HarnessSwitchedPayload, HistoryEvent, HistoryPage,
   ExternalSessionCapturedMessage, ExternalSessionHarness, ExternalSessionMessage, HarnessInfo, HarnessRuntimeConfig, HostBridge, Input, McpConnection, McpServer, Memory, MemoryPatch, ModelProvider, ModelReasoningConfigMap,
   Plugin, Role, SavedReview, SaveWorkspaceProjectActionsInput, ScanSkillsResult, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionActivity, SessionStats, TurnActivityPage, WorkflowRunStatus, PendingApprovalRecord, PendingApprovalTarget,
   Skill, TeamBundleConfig, UpdateConfig, UpdateHarnessConfigInput, Workspace, WorkspaceProjectActionsConfig,
@@ -134,6 +136,9 @@ function activityUsage(json: string | null | undefined): SessionActivity['usage'
   try {
     const value = JSON.parse(json) as Partial<NonNullable<SessionActivity['usage']>>;
     const number = (input: unknown) => typeof input === 'number' && Number.isFinite(input) ? input : 0;
+    const costSummary = value.costSummary && typeof value.costSummary === 'object' ? value.costSummary : undefined;
+    const knownCostUsd = typeof value.knownCostUsd === 'number' && Number.isFinite(value.knownCostUsd) ? value.knownCostUsd : undefined;
+    const costStatus = typeof value.costStatus === 'string' ? value.costStatus : undefined;
     return {
       elapsedMs: number(value.elapsedMs),
       calls: number(value.calls),
@@ -141,7 +146,10 @@ function activityUsage(json: string | null | undefined): SessionActivity['usage'
       outputTokens: number(value.outputTokens),
       partialCalls: number(value.partialCalls),
       timeLimitMs: number(value.timeLimitMs),
-      tokenLimit: number(value.tokenLimit)
+      tokenLimit: number(value.tokenLimit),
+      ...(costSummary ? { costSummary } : {}),
+      ...(knownCostUsd !== undefined ? { knownCostUsd } : {}),
+      ...(costStatus ? { costStatus } : {}),
     };
   } catch {
     return undefined;
@@ -5247,6 +5255,33 @@ export class Store extends DatabaseConnection {
 
   clearUpdateCheckTime(): void {
     this.run("DELETE FROM app_settings WHERE key='update_last_check'");
+  }
+
+  costDisplayConfig(): CostDisplayConfig {
+    const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='cost_display_config'");
+    if (!row) return { ...DEFAULT_COST_DISPLAY_CONFIG };
+    try {
+      const parsed = costDisplayConfigSchema.safeParse(JSON.parse(row.value));
+      return parsed.success ? parsed.data : { ...DEFAULT_COST_DISPLAY_CONFIG };
+    } catch {
+      return { ...DEFAULT_COST_DISPLAY_CONFIG };
+    }
+  }
+
+  patchCostDisplayConfig(patch: CostDisplayConfigPatch): CostDisplayConfig {
+    const parsed = costDisplayConfigPatchSchema.safeParse(patch);
+    if (!parsed.success) throw new ApiError(40001, '费用显示币种配置无效');
+    const current = this.costDisplayConfig();
+    const merged: CostDisplayConfig = {
+      displayCurrency: parsed.data.displayCurrency ?? current.displayCurrency,
+      exchangeRateMode: parsed.data.exchangeRateMode ?? current.exchangeRateMode,
+      manualUsdToCnyRate: parsed.data.manualUsdToCnyRate !== undefined
+        ? parsed.data.manualUsdToCnyRate
+        : (current.manualUsdToCnyRate ?? null),
+    };
+    const config = costDisplayConfigSchema.parse(merged);
+    this.run("INSERT INTO app_settings VALUES ('cost_display_config',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json", JSON.stringify(config));
+    return config;
   }
 
   desktopConfig(): DesktopConfig {

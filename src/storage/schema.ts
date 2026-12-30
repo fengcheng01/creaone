@@ -994,11 +994,11 @@ const plugins = [
 ] as const;
 
 const skills = [
-  ['coding-checklist', 'coding-essentials', 'coding', '代码变更检查', '逐项核对改动范围、兼容性、错误处理和测试结果。'],
-  ['office-report', 'office-suite', 'office', '工作报告', '先整理事实与数据，再输出工作进展、问题和下一步计划。'],
-  ['review-checklist', 'review-triage-kit', 'review', '需求评审', '核对范围、约束、异常流程和验收标准，标明待确认项。'],
-  ['triage-checklist', 'review-triage-kit', 'triage', '问题排查', '记录现象和环境，按证据验证假设，再给出结论。'],
-  ['browser-notes', 'work-browser', 'office', '网页资料整理', '整理用户提供的网页资料，保留出处并区分事实与推断。'],
+  ['coding-checklist', 'coding-essentials', 'coding', '代码变更检查', '仅在评审或提交代码改动时使用：逐项核对改动范围、兼容性、错误处理和测试结果；不适用于普通浏览或文档排版。'],
+  ['office-report', 'office-suite', 'office', '工作报告', '仅在撰写工作报告/周报/月报时使用：先整理事实与数据，再输出进展、问题和下一步计划；不适用于代码实现或网页操作。'],
+  ['review-checklist', 'review-triage-kit', 'review', '需求评审', '仅在做需求/方案评审时使用：核对范围、约束、异常流程和验收标准，标明待确认项。'],
+  ['triage-checklist', 'review-triage-kit', 'triage', '问题排查', '仅在故障与 Bug 排查时使用：记录现象和环境，按证据验证假设，再给出结论。'],
+  ['browser-notes', 'work-browser', 'office', '网页资料整理', '仅在明确要求汇总整理已采集的网页资料时使用：保留出处并区分事实与推断；单纯打开网页或读标题无需加载。'],
 ] as const;
 
 function addMissingColumns(db: DatabaseSync, table: string, definitions: Record<string, string>) {

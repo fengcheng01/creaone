@@ -148,6 +148,10 @@ const mockPreload = `
     if (path.startsWith("/models")) return ok([]);
     if (path === "/agent-model-connections") return ok({ connections: [], items: [] });
     if (path === "/orchestration/graphs") return ok({ graphs: [], items: [] });
+    if (path === "/app/currency/config") return ok({
+      config: { displayCurrency: "USD", exchangeRateMode: "auto", manualUsdToCnyRate: null },
+      exchangeRateStatus: { mode: "auto", source: "unavailable", updatedAt: null, effectiveDate: null, stale: false, unavailable: true, rates: [] },
+    });
     if (path === "/extensions") return ok({ plugins: [], skills: [] });
     if (path === "/harnesses") return ok([]);
     if (path === "/bots") return ok([]);

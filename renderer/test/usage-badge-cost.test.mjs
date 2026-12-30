@@ -1,53 +1,48 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import test from "node:test";
-import ts from "typescript";
+import {
+  formatCurrencyAmount,
+  formatDisplayAmount,
+  formatFooterCostChip,
+  formatMultiCurrencyCostSummary,
+  setGlobalCostDisplayContext,
+} from "../src/utils/costFormat.ts";
 
-function loadCostFormatters() {
-  const sourcePath = resolve(import.meta.dirname, "../src/components/UsageBadge.tsx");
-  const source = readFileSync(sourcePath, "utf8");
-  const labelMatch = source.match(/export function formatCostLabel[\s\S]*?\n\}/u);
-  const valueMatch = source.match(/export function formatKnownCost[\s\S]*?\n\}/u);
-  assert.ok(labelMatch, "UsageBadge.tsx 应导出 formatCostLabel");
-  assert.ok(valueMatch, "UsageBadge.tsx 应导出 formatKnownCost");
-  const snippet = `${labelMatch[0]}\n${valueMatch[0]}`;
-  const transpiled = ts.transpileModule(snippet, {
-    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
-  }).outputText;
-  const runnable = transpiled.replaceAll("export function ", "function ");
-  return new Function(`${runnable}\nreturn { formatCostLabel, formatKnownCost };`)();
-}
+test("费用格式化：默认 USD，支持切换 CNY，极小非零不舍为 0，缺汇率不伪造", () => {
+  // 默认 USD
+  setGlobalCostDisplayContext({ displayCurrency: "USD", rates: [] });
+  assert.equal(formatCurrencyAmount(0.00004, "USD"), "<$0.0001");
+  assert.equal(formatCurrencyAmount(0.00004, "CNY"), "<¥0.0001");
+  assert.equal(formatCurrencyAmount(0.0042, "USD"), "$0.0042");
+  assert.equal(formatCurrencyAmount(0.16, "CNY"), "¥0.16");
 
-test("UsageBadge 区分估算费用（参考单价/部分估算/未知）与已确认费用", () => {
-  const { formatCostLabel, formatKnownCost } = loadCostFormatters();
+  // 切换为 CNY 且提供有效汇率
+  const rates = [{ from: "USD", to: "CNY", rate: 7.2, updatedAt: "2026-12-30T00:00:00Z", source: "manual" }];
+  setGlobalCostDisplayContext({ displayCurrency: "CNY", rates });
+  assert.equal(formatDisplayAmount(0.02, "USD"), "≈¥0.14");
+  assert.equal(formatDisplayAmount(1.5, "CNY"), "¥1.50"); // 原币种已是 CNY 不重复换算
 
-  // 参考单价 $0.30075 必须明确标为「估算费用」与「约 $0.301（参考单价）」
-  const estimatedRow = { knownCostUsd: 0.30075, costStatus: "estimated" };
-  assert.equal(formatCostLabel(estimatedRow), "估算费用");
-  assert.equal(formatKnownCost(estimatedRow), "约 $0.301（参考单价）");
-
-  // 预算快照状态优先于行级状态
-  const snapEstimatedRow = {
-    knownCostUsd: 0.30075,
-    costStatus: "exact",
-    budget: { used: { knownCostUsd: 0.30075, costStatus: "estimated" } },
+  const summary = {
+    byCurrency: {
+      USD: {
+        currency: "USD", total: 0.02, inputCost: 0.015, outputCost: 0.005,
+        cacheReadCost: 0, cacheWriteCost: 0, knownRequests: 1, partialRequests: 0,
+        freeRequests: 0, subscriptionReferenceRequests: 0, sources: ["models_dev"],
+        hasEstimated: true, hasSubscriptionReference: false, incomplete: false,
+      },
+    },
+    unknownRequests: 0, partialRequests: 0, hasEstimated: true,
+    hasSubscriptionReference: false, status: "estimated",
   };
-  assert.equal(formatCostLabel(snapEstimatedRow), "估算费用");
-  assert.equal(formatKnownCost(snapEstimatedRow), "约 $0.301（参考单价）");
+  assert.equal(formatMultiCurrencyCostSummary(summary), "≈¥0.14（估算）");
+  assert.equal(formatFooterCostChip(summary, summary).text, "≈¥0.14");
 
-  // 部分估算
-  const partialRow = { knownCostUsd: 0.1234, costStatus: "partial" };
-  assert.equal(formatCostLabel(partialRow), "估算费用");
-  assert.equal(formatKnownCost(partialRow), "约 $0.123（部分估算）");
+  // 缺汇率时保留原币种 USD，绝不伪造人民币金额
+  setGlobalCostDisplayContext({ displayCurrency: "CNY", rates: [] });
+  assert.equal(formatDisplayAmount(0.02, "USD"), "$0.02");
+  assert.equal(formatMultiCurrencyCostSummary(summary), "$0.02（估算 · 待换算为 CNY）");
+  assert.equal(formatFooterCostChip(summary, summary).text, "≈$0.02");
 
-  // 未知
-  const unknownRow = { knownCostUsd: null, costStatus: "unknown" };
-  assert.equal(formatCostLabel(unknownRow), "估算费用");
-  assert.equal(formatKnownCost(unknownRow), "未知");
-
-  // 仅已确认费率显示「已确认费用」且无「约」前缀
-  const exactRow = { knownCostUsd: 0.30075, costStatus: "exact" };
-  assert.equal(formatCostLabel(exactRow), "已确认费用");
-  assert.equal(formatKnownCost(exactRow), "$0.301");
+  // 恢复默认 USD
+  setGlobalCostDisplayContext({ displayCurrency: "USD", rates: [] });
 });
