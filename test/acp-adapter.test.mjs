@@ -358,7 +358,7 @@ test('ACP REST 预设、校验、加密持久化、配置更新和删除回退',
     ['deepseek-harness', 'opencode', 'mimo-code', 'antigravity', 'qoder', 'qoder-cn', 'zcode', 'gemini-cli', 'omp', 'custom']);
   // 本测试以空外部引擎清单启动：这份清单里没有内置实例；默认清单下的内置 OMP 入口由下面的用例覆盖。
   assert.deepEqual(presets.data.find(item => item.id === 'omp'), {
-    id: 'omp', name: 'Oh My Pi (ACP)', description: 'Oh My Pi 编程 Agent（omp acp；受限预设：写入只经命令审批，暂不承担写入型 Worker）',
+    id: 'omp', name: 'Oh My Pi', description: 'Oh My Pi 编程 Agent（默认原生 RPC，可兼容 ACP；写入只经命令审批，暂不承担写入型 Worker）',
     command: 'omp', args: [...OMP_ACP_ARGS], defaultModel: '',
   });
   assert.equal((await api('/harnesses')).data.some(item => item.presetId === 'omp'), false);

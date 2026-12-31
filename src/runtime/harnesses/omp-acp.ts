@@ -26,11 +26,11 @@ export const ompMessages = {
   pathInvalid: (configuredPath: string) =>
     `配置的 OMP 路径不存在或不可执行：${configuredPath}。请修正路径或留空以自动检测`,
   wrongEntry: '该入口的 --version 不是 omp/<版本>，不能确认是 Oh My Pi。请填写 omp 可执行文件的绝对路径后重新检测',
-  piEntryIsOmp: '当前路径是 Oh My Pi，请切换至 Oh My Pi (ACP)，或选择官方 Pi 路径',
+  piEntryIsOmp: '当前路径是 Oh My Pi，请切换至 Oh My Pi，或选择官方 Pi 路径',
   startupFailed: '已找到 omp，但无法启动，请检查安装是否完整',
   handshakeFailed: '已找到 omp，但 ACP 握手失败。请确认版本支持 omp acp 后重试',
   bypassesApproval: '已连接，但当前启动参数下 OMP 的 write、edit 等工具不经过 CreaOne 审批，未通过写入约束验收，'
-    + '不会标为就绪。可改用预设「Oh My Pi (ACP)」的受限参数，让写入逐次经命令审批',
+    + '不会标为就绪。可改用预设「Oh My Pi」的受限参数，让写入逐次经命令审批',
 };
 
 export function isOmpCommand(command: string) {
@@ -120,7 +120,7 @@ export function ompUpgradeMessage(version: string, detail?: string) {
 /** Pi 入口实际是 Oh My Pi 且没有配置手动路径时的提示：继续找官方 Pi，找不到如实报告。 */
 export function ompForeignPiEntryMessage(version: string) {
   return `未找到官方 Pi：pi 入口是 Oh My Pi（omp/${version}），已跳过且未启动 Pi。` +
-    '请安装官方 Pi，或改用「Oh My Pi (ACP)」引擎';
+    '请安装官方 Pi，或改用「Oh My Pi」引擎';
 }
 
 /** 已登录时建会话会返回 model 配置项；没有该项说明尚未登录或没有可选模型。 */

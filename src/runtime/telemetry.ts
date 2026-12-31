@@ -1123,9 +1123,11 @@ export class ExternalMeter {
   private readonly completedTools = new Set<string>();
   private readonly activeTools = new Set<string>();
   private readonly activeToolStarts = new Map<string, number>();
-  private readonly modelRequestIds = new Set<string>();
+  private readonly relayRequestIds = new Set<string>();
+  private readonly adapterRequestIds = new Set<string>();
   private readonly usageAggregator = new TurnUsageAggregator();
   private readonly performance = new TurnPerformanceMeter();
+  private readonly relayPerformance = new TurnPerformanceMeter();
   private output = 0;
   private input = 0;
   private previousContext = 0;
@@ -1197,6 +1199,7 @@ export class ExternalMeter {
     // 累计分数，避免流式英文单字符被逐块向上取整。
     this.output += tokenWeight(delta);
     this.performance.setPhase('decoding');
+    this.relayPerformance.setPhase('decoding');
   }
 
   markSetup() {
@@ -1230,7 +1233,9 @@ export class ExternalMeter {
   }
 
   metric(event: ModelMetricEvent) {
-    this.modelRequestIds.add(event.requestId);
+    const relay = this.isRelayMetric(event);
+    if (relay) this.relayRequestIds.add(event.requestId);
+    else this.adapterRequestIds.add(event.requestId);
     if (event.type === 'output') this.markOutput();
     if (event.type === 'usage' && (
       event.inputTokens !== undefined ||
@@ -1240,7 +1245,7 @@ export class ExternalMeter {
     )) {
       this.usageAggregator.recordRequest({
         requestId: event.requestId,
-        source: event.source ?? 'relay',
+        source: event.source ?? 'acp',
         ...(event.inputTokens !== undefined ? { inputTokens: event.inputTokens } : {}),
         ...(event.uncachedInputTokens !== undefined ? { uncachedInputTokens: event.uncachedInputTokens } : {}),
         ...(event.cacheReadInputTokens !== undefined ? { cacheReadInputTokens: event.cacheReadInputTokens } : {}),
@@ -1253,10 +1258,20 @@ export class ExternalMeter {
         ...(event.final !== undefined ? { final: event.final } : {}),
       });
     }
-    this.performance.accept(event);
+    (relay ? this.relayPerformance : this.performance).accept(event);
   }
 
-  phase(phase: ModelMetricPhase) { this.performance.setPhase(phase); }
+  /** Relay 与原生适配器可能对同一模型请求各报一次（requestId 不同）；Relay 观测存在时由其独占计时与请求计数。 */
+  private isRelayMetric(event: ModelMetricEvent): boolean {
+    if (event.type === 'start') return event.source === 'relay';
+    if (event.type === 'usage' && event.source !== undefined) return event.source === 'relay';
+    return this.relayRequestIds.has(event.requestId);
+  }
+
+  phase(phase: ModelMetricPhase) {
+    this.performance.setPhase(phase);
+    this.relayPerformance.setPhase(phase);
+  }
 
   report(snapshot: HarnessUsage) {
     if (snapshot.requestUsage) {
@@ -1282,14 +1297,17 @@ export class ExternalMeter {
 
   snapshot(base: SessionStats, modelId: string, completed = false): SessionStats {
     const turn = this.usageAggregator.summarize();
-    const model = this.performance.snapshot();
+    const relayActive = this.relayRequestIds.size > 0;
+    const activePerformance = relayActive ? this.relayPerformance : this.performance;
+    const requestIds = relayActive ? this.relayRequestIds : this.adapterRequestIds;
+    const model = activePerformance.snapshot();
     const input = turn.inputTokens ?? this.input;
     const modelOutput = model?.outputTokens && model.outputTokens > 0 ? model.outputTokens : undefined;
     const output = turn.outputTokens ?? modelOutput ?? Math.ceil(this.output);
     const outputEstimated = turn.outputTokens === undefined &&
       (modelOutput === undefined || model?.estimated !== false);
     const elapsedMs = Math.max(1, Date.now() - this.start);
-    const phase = completed ? 'complete' : this.performance.currentPhase();
+    const phase = completed ? 'complete' : activePerformance.currentPhase();
     if (model) model.phase = phase;
     const throughput = throughputStats(model, turnAverageStats(output, elapsedMs, outputEstimated), phase);
     const baseCache = deriveLegacyCacheBreakdown(base);
@@ -1311,7 +1329,7 @@ export class ExternalMeter {
     diagnostics.recordContextAssembly(this.contextAssemblyMs);
     diagnostics.recordApprovalWait(this.approvalWaitMs);
     diagnostics.recordProviderWait(this.providerWaitMs);
-    for (let index = 0; index < this.modelRequestIds.size; index++) diagnostics.recordModelRequest();
+    for (let index = 0; index < requestIds.size; index++) diagnostics.recordModelRequest();
     diagnostics.recordToolSummary(this.toolCalls, this.toolFailures, this.toolDurationMs, this.validationMs);
     diagnostics.recordStepTokens({
       inputTokens: input,
@@ -1330,7 +1348,7 @@ export class ExternalMeter {
         lastContextTokens,
         model,
         ...(this.firstOutputAt !== undefined ? { firstOutputAt: this.firstOutputAt } : {}),
-        modelRequestsReported: this.modelRequestIds.size > 0,
+        modelRequestsReported: requestIds.size > 0,
       }),
       ...(this.handoffMs > 0 ? { handoffMs: this.handoffMs } : {}),
       ...(this.approvals > 0 ? { approvals: this.approvals } : {}),

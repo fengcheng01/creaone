@@ -71,7 +71,7 @@ export const ACP_HARNESS_PRESETS: AcpHarnessPreset[] = [
     command: 'gemini', args: ['--experimental-acp', '--extensions', 'none'], defaultModel: '' },
   // 可选外部引擎：只出现在「添加 ACP 引擎」的预设里，不进默认模板，也不随安装器分发。
   // 受限参数下没有直接落盘的工具，写入全部经 bash 逐次请求 CreaOne 审批（依据见 omp-acp.ts）。
-  { id: 'omp', name: 'Oh My Pi (ACP)', description: 'Oh My Pi 编程 Agent（omp acp；受限预设：写入只经命令审批，暂不承担写入型 Worker）',
+  { id: 'omp', name: 'Oh My Pi', description: 'Oh My Pi 编程 Agent（默认原生 RPC，可兼容 ACP；写入只经命令审批，暂不承担写入型 Worker）',
     command: 'omp', args: [...OMP_ACP_ARGS], defaultModel: '' },
   { id: 'custom', name: '自定义本地 ACP Agent', description: '使用本机命令启动支持 ACP 的 Agent',
     command: '', args: [], defaultModel: '' },
@@ -286,7 +286,7 @@ export function createBuiltinAcpHarnesses(sharedStateRoot?: string): AcpAdapter[
     // 不进默认编排模板，不自动安装，不替代手动添加的 acp-* 实例。
     new AcpAdapter({
       id: 'omp',
-      name: 'Oh My Pi (ACP)',
+      name: 'Oh My Pi',
       command: 'omp',
       args: [...OMP_ACP_ARGS],
       presetId: 'omp',

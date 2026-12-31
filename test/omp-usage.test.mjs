@@ -4,6 +4,7 @@ import {
   buildOmpCacheBreakdown, diffOmpSessionStats, normalizeOmpCost, normalizeOmpMessageUsage,
   ompCacheHitRatePercent,
 } from '../src/runtime/harnesses/omp-usage.ts';
+import { ExternalMeter } from '../src/runtime/telemetry.ts';
 
 test('OMP Usage：未命中输入与缓存读取不重复相加，缓存命中率保留一位小数', () => {
   const normalized = normalizeOmpMessageUsage({
@@ -112,4 +113,40 @@ test('OMP Usage：get_session_stats 校准只并入差值，会话变化/回退�
   assert.equal(reasoningRegressed.comparable, false);
   assert.equal(reasoningRegressed.reasoningTokens, 10);
   assert.equal(reasoningRegressed.cost, 0.1);
+});
+
+test('OMP Usage：非共享模型原生请求经 ExternalMeter 正确统计缓存命中', () => {
+  const normalized = normalizeOmpMessageUsage({
+    input: 1270,
+    output: 320,
+    cacheRead: 176128,
+    cacheWrite: 0,
+    totalTokens: 177718,
+    contextTokens: 178038,
+    cost: { input: 0.001, output: 0.002, cacheRead: 0.003, cacheWrite: 0, total: 0.006 },
+  }, 'omp-native-1', { contextWindow: 200000 });
+  const meter = new ExternalMeter();
+  meter.begin('hi', 0);
+  meter.metric({ type: 'start', requestId: 'omp-native-1', source: 'adapter' });
+  meter.metric({
+    type: 'usage', requestId: 'omp-native-1', source: normalized.requestUsage.source,
+    inputTokens: normalized.inputTokens, uncachedInputTokens: normalized.uncachedInputTokens,
+    outputTokens: normalized.outputTokens, cacheReadInputTokens: normalized.cacheReadInputTokens,
+    cacheCreationInputTokens: normalized.cacheCreationInputTokens,
+    cacheReported: normalized.cacheReported, cacheCreationReported: normalized.cacheCreationReported,
+    contextTokens: normalized.contextTokens, contextWindow: 200000, final: true,
+  });
+  meter.metric({ type: 'finish', requestId: 'omp-native-1', outcome: 'complete' });
+  const stats = meter.snapshot({
+    rounds: 0, steps: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, totalTokens: 0,
+    lastContextTokens: 0, contextWindow: 0, tokensPerSec: 0, cacheHitRate: 0,
+  }, 'native/model-a', true);
+  assert.equal(stats.inputTokens, 177398);
+  assert.equal(stats.outputTokens, 320);
+  assert.equal(stats.cachedInputTokens, 176128);
+  assert.equal(stats.cacheReported, true);
+  assert.equal(stats.cacheHitRate, 99);
+  assert.equal(stats.cache.source, 'omp');
+  assert.equal(stats.cache.coverage, 'complete');
+  assert.equal(stats.lastTurnTelemetry.modelRequests, 1);
 });

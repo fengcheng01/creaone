@@ -381,8 +381,8 @@ test("动态 acp-* 引擎元数据解析、预设列表与事件流投影", () =
   // OMP 预设使用受限参数：写入只经逐次审批的 bash。
   assert.deepEqual(DEFAULT_ACP_PRESETS.find((p) => p.id === "omp"), {
     id: "omp",
-    name: "Oh My Pi (ACP)",
-    description: "Oh My Pi 编程 Agent（omp acp；受限预设：写入只经命令审批，暂不承担写入型 Worker）",
+    name: "Oh My Pi",
+    description: "Oh My Pi 编程 Agent（默认原生 RPC，可兼容 ACP；写入只经命令审批，暂不承担写入型 Worker）",
     command: "omp",
     args: ["acp", "--approval-mode=always-ask", "--tools=read,grep,glob,todo,bash", "--no-extensions"],
     defaultModel: ""
@@ -405,7 +405,7 @@ test("动态 acp-* 引擎元数据解析、预设列表与事件流投影", () =
   assert.equal(ompEntry.kind, "acp");
   assert.deepEqual(ompEntry.args, ["acp", "--approval-mode=always-ask", "--tools=read,grep,glob,todo,bash", "--no-extensions"]);
   assert.equal(ompEntry.capabilities.supportsWriteWorker, false);
-  assert.equal(resolveHarnessDisplayMeta("omp", DEFAULT_HARNESS_LIST).name, "Oh My Pi (ACP)");
+  assert.equal(resolveHarnessDisplayMeta("omp", DEFAULT_HARNESS_LIST).name, "Oh My Pi");
   assert.equal(resolveHarnessDisplayMeta("omp", DEFAULT_HARNESS_LIST).badgeTone, "acp");
   // 新增 OMP 入口不抢占默认引擎：已有可用引擎保持不变，只有 OMP 可用时才会自动选它。
   const codexReady = DEFAULT_HARNESS_LIST.map((h) => h.id === "codex" ? { ...h, available: true, authenticated: true } : h);

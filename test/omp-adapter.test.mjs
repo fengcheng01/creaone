@@ -126,18 +126,21 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     return;
   }
   if (frame.type === 'switch_session') {
-    const ok = (mode === 'resume-ok' && frame.sessionId === 'old-session') ||
-      (mode === 'resume-file' && typeof frame.sessionPath === 'string' && frame.sessionPath.endsWith('old-session.jsonl'));
-    if (ok) currentSessionId = 'old-session';
+    const known = ['old-session', 'second-session'];
+    const fileSession = mode === 'resume-file' && typeof frame.sessionPath === 'string'
+      ? known.find(id => frame.sessionPath.endsWith(id + '.jsonl')) : undefined;
+    const ok = (mode === 'resume-ok' && known.includes(frame.sessionId)) || Boolean(fileSession);
+    const matched = mode === 'resume-ok' ? frame.sessionId : fileSession;
+    if (ok && matched) currentSessionId = matched;
     send({ type: 'response', id: frame.id, type: 'response', command: 'switch_session', success: ok,
       ...(ok ? { data: { cancelled: false } } : { error: 'session not found' }) });
     return;
   }
   if (frame.type === 'open_session') {
-    const ok = mode === 'resume-open' && frame.sessionId === 'old-session';
-    if (ok) currentSessionId = 'old-session';
+    const ok = mode === 'resume-open' && ['old-session', 'second-session'].includes(frame.sessionId);
+    if (ok) currentSessionId = frame.sessionId;
     send({ type: 'response', id: frame.id, type: 'response', command: 'open_session', success: true,
-      data: { cancelled: false, resumed: ok, sessionId: ok ? 'old-session' : frame.sessionId } });
+      data: { cancelled: false, resumed: ok, sessionId: frame.sessionId } });
     return;
   }
   if (frame.type === 'new_session') {
@@ -265,7 +268,7 @@ test('OMP 原生探测：协议版本、模型与受限工具，参数不绕过�
   assert.equal(info.protocol, 'omp-rpc');
   assert.equal(info.protocolVersion, 2);
   assert.equal(info.kind, 'acp');
-  assert.equal(info.name, 'Oh My Pi (ACP)');
+  assert.equal(info.name, 'Oh My Pi');
   assert.equal(info.presetId, 'omp');
   assert.ok(info.args?.includes('--approval-mode=always-ask'));
   assert.ok(info.args?.includes('--tools=read,grep,glob,todo,bash'));
@@ -646,4 +649,44 @@ test('OMP 迁移：旧会话按文件路径或官方 open_session 恢复，不�
   assert.equal(openResult.externalSessionId, 'old-session');
   assert.equal(openCallbacks.events.some(([type]) => type === 'resumeFallback'), false);
   assert.ok(byOpen.readRecord().some(item => item.kind === 'frame' && item.frame.type === 'open_session' && item.frame.sessionId === 'old-session'));
+});
+
+test('OMP 迁移：两份历史会话各自精准恢复，不串线也不删除旧文件', async t => {
+  const byFile = setup(t, 'resume-file');
+  const sessionsDir = join(byFile.home, 'omp-shared-sessions');
+  mkdirSync(sessionsDir, { recursive: true });
+  const files = ['old-session', 'second-session'].map(id => {
+    const file = join(sessionsDir, `legacy_${id}.jsonl`);
+    writeFileSync(file, JSON.stringify({ legacy: id }) + '\n');
+    return { id, file };
+  });
+  for (const item of files) {
+    const callbacks = callbacksFor();
+    const result = await byFile.adapter.run({
+      sessionId: 's', turnId: 't', cwd: process.cwd(), executablePath: byFile.executable,
+      signal: AbortSignal.timeout(10000), input: { content: 'continue ' + item.id }, externalSessionId: item.id,
+    }, callbacks.callbacks);
+    assert.equal(result.externalSessionId, item.id);
+    assert.equal(callbacks.events.some(([type]) => type === 'resumeFallback'), false);
+    assert.equal(existsSync(item.file), true);
+  }
+  const switched = byFile.readRecord()
+    .filter(entry => entry.kind === 'frame' && entry.frame.type === 'switch_session' && entry.frame.sessionPath)
+    .map(entry => entry.frame.sessionPath);
+  assert.deepEqual(switched, files.map(item => item.file));
+
+  const byOpen = setup(t, 'resume-open');
+  for (const item of files) {
+    const callbacks = callbacksFor();
+    const result = await byOpen.adapter.run({
+      sessionId: 's', turnId: 't', cwd: process.cwd(), executablePath: byOpen.executable,
+      signal: AbortSignal.timeout(10000), input: { content: 'open ' + item.id }, externalSessionId: item.id,
+    }, callbacks.callbacks);
+    assert.equal(result.externalSessionId, item.id);
+    assert.equal(callbacks.events.some(([type]) => type === 'resumeFallback'), false);
+  }
+  const opened = byOpen.readRecord()
+    .filter(entry => entry.kind === 'frame' && entry.frame.type === 'open_session')
+    .map(entry => entry.frame.sessionId);
+  assert.deepEqual(opened, files.map(item => item.id));
 });

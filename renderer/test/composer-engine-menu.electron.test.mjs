@@ -58,7 +58,7 @@ const harnesses = [
   { id: "opencode", name: "OpenCode", available: true, authenticated: true, defaultModel: "oc-1", models: [{ id: "oc-1", label: "OpenCode 1" }], capabilities: { canBeMaster: true } },
   { id: "antigravity", name: "Antigravity", available: true, authenticated: true, defaultModel: "ag-1", models: [{ id: "ag-1", label: "AGY 1" }], capabilities: { canBeMaster: true } },
   { id: "zcode", name: "ZCode", available: true, authenticated: true, defaultModel: "glm-5", models: [{ id: "glm-5", label: "GLM-5" }], capabilities: { canBeMaster: true } },
-  { id: "omp", name: "Oh My Pi (ACP)", available: true, authenticated: false, nativeAuthenticated: false, probeStatus: "auth_or_model_failed", defaultModel: "", models: [], capabilities: { canBeMaster: true, supportsWriteWorker: false } },
+  { id: "omp", name: "Oh My Pi", available: true, authenticated: false, nativeAuthenticated: false, probeStatus: "auth_or_model_failed", defaultModel: "", models: [], capabilities: { canBeMaster: true, supportsWriteWorker: false } },
 ];
 
 const magpieConn = {

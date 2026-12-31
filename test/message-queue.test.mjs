@@ -42,6 +42,10 @@ async function fixture(t) {
     if (task === '查看目录' && !toolCount) {
       await hold.promise;
       writeToolCalls(write, ['list_dir', { path: '.' }]);
+    } else if (task === '工具失败后继续' && !toolCount) {
+      writeToolCalls(write, ['read_file', { path: 'missing-after-tool-failure.txt' }]);
+    } else if (task === '工具失败后继续') {
+      write({ content: '已根据工具错误自行纠正' }, 'stop');
     } else if (task === '申请写入' && !toolCount) writeToolCalls(write, ['write_file', { path: 'test.md', content: 'ok' }]);
     else write({ content: '已完成' }, 'stop');
     return true;
@@ -139,6 +143,21 @@ test('引导接口直接绑定当前内置轮次，在下一个安全工具节�
     [{ sessionId: guidance.sessionId, turnId, id: guidance.queue.items[0].id, content: '只列名称' }],
   );
   assert.equal(events.filter(event => event.type === 'user_message').length, 1);
+});
+
+test('单次工具调用失败仅记入工具记录，当前任务完成后自动发送下一条队列消息', async t => {
+  const { api, path, seen, get, add, release } = await fixture(t);
+  const { turnId } = await api(path + '/messages', { content: '工具失败后继续' });
+  await add('下一条正常任务');
+  release();
+  await until(async () => seen.includes('下一条正常任务') && (await get()).items.length === 0);
+  assert.equal(seen.at(-1), '下一条正常任务');
+  assert.equal(seen.filter(task => task === '下一条正常任务').length, 1);
+  assert.equal((await get()).paused, null, '工具失败不得暂停待发队列');
+  const events = await api(path + '/events');
+  const failed = events.find(event => event.type === 'tool_result'
+    && event.payload.turnId === turnId && event.payload.ok === false);
+  assert.ok(failed, '失败的工具调用仍应保留在工具记录中');
 });
 
 test('内置轮次没有后续工具步骤时，本轮引导保持待处理且不会误投下一轮', async t => {

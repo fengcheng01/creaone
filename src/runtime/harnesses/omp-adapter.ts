@@ -462,7 +462,7 @@ function findSessionFile(sessionId: string, roots: Array<string | undefined>) {
 
 export class OmpAdapter implements HarnessAdapter {
   readonly id = 'omp';
-  readonly name = 'Oh My Pi (ACP)';
+  readonly name = 'Oh My Pi';
   // 延续现有 OMP 卡片与预设立场（设置中仍只显示一个 Oh My Pi 入口）；协议细节由 protocol 字段暴露。
   readonly kind = 'acp' as const;
   readonly resumeFallbackHandoff = true;

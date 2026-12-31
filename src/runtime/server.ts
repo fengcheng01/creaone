@@ -747,8 +747,6 @@ export async function startRuntime({
         else if (data.stepLimitReached) queues.pause(data.sessionId, '上一轮达到步数上限');
       } else if (type === 'turn_error' && !('recoverable' in data && data.recoverable)) {
         queues.pause(data.sessionId, '上一轮执行失败');
-      } else if (type === 'tool_result' && 'ok' in data && !data.ok) {
-        queues.pause(data.sessionId, '工具调用失败，请核对结果');
       }
     }
     // 内置轮次和外部引擎共用这里的运行事件。状态桥只接收结构化动作摘要。

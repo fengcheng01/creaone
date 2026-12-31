@@ -886,7 +886,7 @@ export const HarnessesTab: React.FC = () => {
                   <div>
                     <div className="harness-detail-title">
                       <h3>{selectedHarness.name}</h3>
-                      {(selectedHarness.kind === "acp" || selectedHarness.id.startsWith("acp-")) && (
+                      {selectedHarness.id !== "omp" && (selectedHarness.kind === "acp" || selectedHarness.id.startsWith("acp-")) && (
                         <span className="harness-badge tone-acp">ACP</span>
                       )}
                       <span className={`harness-status-pill ${selectedStatus.tone}`}>{selectedStatus.label}</span>

@@ -415,7 +415,7 @@ export const DEFAULT_HARNESS_LIST: HarnessInfo[] = [
   },
   {
     id: "omp",
-    name: "Oh My Pi (ACP)",
+    name: "Oh My Pi",
     kind: "acp",
     command: "omp",
     args: ["acp", "--approval-mode=always-ask", "--tools=read,grep,glob,todo,bash", "--no-extensions"],
@@ -548,8 +548,8 @@ export const DEFAULT_ACP_PRESETS: AcpHarnessPreset[] = [
   },
   {
     id: "omp",
-    name: "Oh My Pi (ACP)",
-    description: "Oh My Pi 编程 Agent（omp acp；受限预设：写入只经命令审批，暂不承担写入型 Worker）",
+    name: "Oh My Pi",
+    description: "Oh My Pi 编程 Agent（默认原生 RPC，可兼容 ACP；写入只经命令审批，暂不承担写入型 Worker）",
     command: "omp",
     args: ["acp", "--approval-mode=always-ask", "--tools=read,grep,glob,todo,bash", "--no-extensions"],
     defaultModel: ""
