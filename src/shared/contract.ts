@@ -45,7 +45,7 @@ export type {
   ModelsDevCatalogDocument, ModelsDevCatalogEntry, ModelsDevMatchConfidence, ModelsDevMatchResult,
 } from '../../common/models-dev-match.ts';
 
-export const VERSION = '2.0.18';
+export const VERSION = '2.0.19';
 export const DEFAULT_TITLE = '新会话';
 export const PERSONAL_WORKSPACE_ID = 'personal';
 export const DEFAULT_CONTEXT_WINDOW = FALLBACK_CONTEXT_WINDOW;
