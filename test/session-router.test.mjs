@@ -2278,6 +2278,16 @@ async function createP22GitRouterFixture(t, { onStubbornWrite, modelFactory, tra
     },
   };
   const loop = new AgentLoop(store, snapshots, models, publish, mcp, undefined, undefined, gate);
+  const run = loop.run.bind(loop);
+  loop.run = async (...args) => {
+    p22Trace(traceScope, 'run_start');
+    try {
+      return await run(...args);
+    } catch (error) {
+      p22Trace(traceScope, `run_error: ${error?.stack ?? String(error)}`);
+      throw error;
+    }
+  };
   loop.cleanupGraceMs = 30;
   const native = new NativeAdapter(loop, store, models);
   const registry = new HarnessRegistry([native], id => store.harnessConfig(id) ?? {});
