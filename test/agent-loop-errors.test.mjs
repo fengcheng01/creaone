@@ -1660,8 +1660,9 @@ test('P1-1（第四轮）：主代理超窗续写绝不删除当前用户指令�
     }
   }
 
-  // 3) 无法再压缩且已有正文：停止发超窗请求、正常收口并保留已生成正文与原因提示
+  // 3) 不可压缩的补充指令导致超窗且已有正文：停止发第 2 次超窗请求、保留已有正文并明确报告未完成原因
   let partialCalls = 0;
+  let hugeInjected = false;
   const partialModel = new MockLanguageModelV3({
     doStream: async () => {
       partialCalls++;
@@ -1672,20 +1673,86 @@ test('P1-1（第四轮）：主代理超窗续写绝不删除当前用户指令�
               { type: 'text-start', id: 'pc1' },
               { type: 'text-delta', id: 'pc1', delta: '丙'.repeat(50) },
               { type: 'text-end', id: 'pc1' },
+              toolCall('c-pc-noop', 'mcp__r4__noop', {}),
+              finish('tool-calls'),
+            ],
+          }),
+        };
+      }
+      return textResponse();
+    },
+  });
+  const partial = createLoop(partialModel, {
+    spec: { contextWindow: 64_000, budgetMode: 'total', maxInputTokens: 50_000, maxOutputTokens: 16_000 },
+    mcp: noopMcp,
+    takeInstruction: () => {
+      if (!hugeInjected) {
+        hugeInjected = true;
+        return '必'.repeat(54_000);
+      }
+      return undefined;
+    },
+  });
+  const done3 = once(partial.emitter, 'terminal', { signal: AbortSignal.timeout(5_000) });
+  partial.agent.start(partial.session.id, { content: '短任务' });
+  const [term3] = await done3;
+  assert.equal(term3.type, 'turn_completed');
+  assert.equal(partialCalls, 1, '不可压缩补充指令超窗时不得发出第 2 次不合规请求');
+  const partialText = partial.events.filter(e => e.type === 'text_delta').map(e => e.data.delta).join('');
+  assert.match(partialText, /丙{50}/u);
+  assert.match(partialText, /输出未完成/u);
+  assert.match(partialText, /输入预算不足/u);
+
+  // 4) 第五轮 P1-1 复现：128k / 独立输入 30k / 最大输出 50k，首轮返回 35,000 个“甲”截断，数组正文须反复收敛缩减以继续第 2 次请求
+  const { requestFootprints } = await import('../src/runtime/request-footprint.ts');
+  const r5Fps = [];
+  const onR5Fp = msg => r5Fps.push(msg);
+  requestFootprints.subscribe(onR5Fp);
+  t.after(() => requestFootprints.unsubscribe(onR5Fp));
+  const r5Prompts = [];
+  let r5Calls = 0;
+  const r5Model = new MockLanguageModelV3({
+    doStream: async options => {
+      r5Calls++;
+      r5Prompts.push(JSON.stringify(options.prompt ?? []));
+      if (r5Calls === 1) {
+        return {
+          stream: simulateReadableStream({
+            chunks: [
+              { type: 'text-start', id: 'r5-1' },
+              { type: 'text-delta', id: 'r5-1', delta: '首标：' + '甲'.repeat(35_000) },
+              { type: 'text-end', id: 'r5-1' },
               finish('length'),
             ],
           }),
         };
       }
-      return textResponse('不应发出超窗第 2 次请求');
+      return {
+        stream: simulateReadableStream({
+          chunks: [
+            { type: 'text-start', id: 'r5-2' },
+            { type: 'text-delta', id: 'r5-2', delta: '尾标收口' },
+            { type: 'text-end', id: 'r5-2' },
+            finish('stop'),
+          ],
+        }),
+      };
     },
   });
-  const partial = createLoop(partialModel, {
-    spec: { contextWindow: 16_000, budgetMode: 'total', maxInputTokens: 3_000, maxOutputTokens: 4_000 },
+  const r5 = createLoop(r5Model, {
+    spec: { contextWindow: 128_000, budgetMode: 'input', maxInputTokens: 30_000, maxOutputTokens: 50_000 },
   });
-  const done3 = once(partial.emitter, 'terminal', { signal: AbortSignal.timeout(5_000) });
-  partial.agent.start(partial.session.id, { content: '需'.repeat(500) });
-  const [term3] = await done3;
-  assert.equal(term3.type, 'turn_completed');
-  assert.match(partial.events.filter(e => e.type === 'text_delta').map(e => e.data.delta).join(''), /丙{50}/u);
+  const done4 = once(r5.emitter, 'terminal', { signal: AbortSignal.timeout(10_000) });
+  r5.agent.start(r5.session.id, { content: '短问题' });
+  const [term4] = await done4;
+  assert.equal(term4.type, 'turn_completed');
+  assert.equal(r5Calls, 2, '数组正文反复收敛缩减后应发出第 2 次续写请求');
+  assert.ok(r5Prompts.every(p => p.includes('短问题')), '两次请求都必须保留原始用户指令');
+  const mainR5Fps = r5Fps.filter(item => item.scope === 'main');
+  assert.equal(mainR5Fps.length, 2);
+  assert.ok(mainR5Fps[1].inputTokens <= 30_000, `第 2 次估算输入 ${mainR5Fps[1].inputTokens} 超过上限 30,000`);
+  const r5Text = r5.events.filter(e => e.type === 'text_delta').map(e => e.data.delta).join('');
+  assert.match(r5Text, /首标：/u);
+  assert.equal((r5Text.match(/甲/gu) ?? []).length, 35_000, '内存中完整保留全部 35,000 个甲');
+  assert.match(r5Text, /尾标收口/u);
 });

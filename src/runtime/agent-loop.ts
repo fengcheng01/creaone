@@ -1886,83 +1886,86 @@ export class AgentLoop {
                 }
               }
             }
-            // 阶段 3b：若仍超窗，缩短剩余过长的纯文本 assistant 续写段（仅缩短请求副本，内存 text 完整保留）。
+            // 阶段 3b（第五轮 P1-1）：字符串与数组正文使用同一收敛缩减规则（仅缩短请求副本，内存 text 完整保留）。
+            const shrinkAssistantTextOnce = (raw: string): string | null => {
+              if (raw.length <= 320) return null;
+              const keep = Math.max(160, Math.floor(raw.length / 2));
+              const prefix = '…（前段已省略）…\n';
+              if (prefix.length + keep >= raw.length) return null;
+              return prefix + raw.slice(-keep);
+            };
             if (!stepBudget.ok) {
               for (let i = 0; i < messages.length && !stepBudget.ok; i++) {
                 const msg = messages[i];
                 if (msg.role !== 'assistant' || protectedMessages.has(msg)) continue;
-                if (typeof msg.content === 'string' && msg.content.length > 320) {
-                  let currentText = msg.content;
-                  while (!stepBudget.ok && currentText.length > 320) {
-                    const keep = Math.max(160, Math.floor(currentText.length / 2));
-                    const prefix = '…（前段已省略）…\n';
-                    if (prefix.length + keep >= currentText.length) break;
-                    const prev = messages[i];
-                    const shortened = prefix + currentText.slice(-keep);
-                    messages[i] = { ...msg, content: shortened };
-                    const retryFootprint = measureActual();
-                    if (retryFootprint.inputTokens < stepFootprint.inputTokens) {
-                      stepFootprint = retryFootprint;
-                      stepBudget = resolveSingleRequestBudget(turn.modelSpec, stepFootprint.inputTokens);
-                      currentText = shortened;
-                    } else {
-                      messages[i] = prev;
-                      break;
-                    }
+                while (!stepBudget.ok) {
+                  signal.throwIfAborted();
+                  const current = messages[i];
+                  if (current.role !== 'assistant') break;
+                  let candidate: ModelMessage | null = null;
+                  if (typeof current.content === 'string') {
+                    const shortened = shrinkAssistantTextOnce(current.content);
+                    if (shortened !== null) candidate = { ...current, content: shortened };
+                  } else if (Array.isArray(current.content) && !current.content.some(part => part.type === 'tool-call')) {
+                    let shrunk = false;
+                    const nextContent = current.content.map(part => {
+                      if (part.type !== 'text') return part;
+                      const shortened = shrinkAssistantTextOnce(part.text);
+                      if (shortened === null) return part;
+                      shrunk = true;
+                      return { ...part, text: shortened };
+                    });
+                    if (shrunk) candidate = { ...current, content: nextContent };
                   }
-                } else if (Array.isArray(msg.content) && !msg.content.some(part => part.type === 'tool-call')) {
-                  let shrunk = false;
-                  const nextContent = msg.content.map(part => {
-                    if (part.type !== 'text' || part.text.length <= 320) return part;
-                    const keep = Math.max(160, Math.floor(part.text.length / 2));
-                    const prefix = '…（前段已省略）…\n';
-                    if (prefix.length + keep >= part.text.length) return part;
-                    shrunk = true;
-                    return { ...part, text: prefix + part.text.slice(-keep) };
-                  });
-                  if (shrunk) {
-                    const prev = messages[i];
-                    messages[i] = { ...msg, content: nextContent };
-                    const retryFootprint = measureActual();
-                    if (retryFootprint.inputTokens < stepFootprint.inputTokens) {
-                      stepFootprint = retryFootprint;
-                      stepBudget = resolveSingleRequestBudget(turn.modelSpec, stepFootprint.inputTokens);
-                    } else {
-                      messages[i] = prev;
-                    }
+                  if (!candidate) break;
+                  messages[i] = candidate;
+                  const retryFootprint = measureActual();
+                  if (retryFootprint.inputTokens < stepFootprint.inputTokens) {
+                    stepFootprint = retryFootprint;
+                    stepBudget = resolveSingleRequestBudget(turn.modelSpec, stepFootprint.inputTokens);
+                  } else {
+                    messages[i] = current;
+                    break;
                   }
                 }
               }
             }
-            // 阶段 4：尾部单条 tool-result 自身超窗时（如长输出子代理汇总），保留 toolCallId 配对并缩减正文。
+            // 阶段 4：尾部单条 tool-result 自身超窗时（如长输出子代理汇总），保留 toolCallId 配对并收敛缩减正文。
             if (!stepBudget.ok) {
+              const minimalToolPlaceholder = '[工具输出已按单次输入预算裁剪]';
               for (let i = messages.length - 1; i >= 0 && !stepBudget.ok; i--) {
                 const msg = messages[i];
                 if (msg.role !== 'tool' || !Array.isArray(msg.content)) continue;
-                let shrunk = false;
-                const nextContent = msg.content.map(part => {
-                  if (part.type !== 'tool-result') return part;
-                  const serialized = JSON.stringify(part.output ?? '');
-                  if (serialized.length <= 128) return part;
-                  shrunk = true;
-                  const raw = typeof part.output === 'object' && part.output !== null && 'value' in part.output
-                    ? (typeof part.output.value === 'string' ? part.output.value : JSON.stringify(part.output.value))
-                    : serialized;
-                  const keep = Math.max(200, Math.min(2000, Math.floor(raw.length / 8)));
-                  const snippet = raw.length > keep * 2 + 64
-                    ? `${raw.slice(0, keep)}\n…（中间内容已按单次输入预算裁剪）…\n${raw.slice(-keep)}`
-                    : '[工具输出已按单次输入预算裁剪]';
-                  return { ...part, output: { type: 'text' as const, value: snippet } };
-                });
-                if (!shrunk) continue;
-                const prev = messages[i];
-                messages[i] = { ...msg, content: nextContent };
-                const retryFootprint = measureActual();
-                if (retryFootprint.inputTokens < stepFootprint.inputTokens) {
-                  stepFootprint = retryFootprint;
-                  stepBudget = resolveSingleRequestBudget(turn.modelSpec, stepFootprint.inputTokens);
-                } else {
-                  messages[i] = prev;
+                while (!stepBudget.ok) {
+                  signal.throwIfAborted();
+                  const current = messages[i];
+                  if (current.role !== 'tool' || !Array.isArray(current.content)) break;
+                  let shrunk = false;
+                  const nextContent = current.content.map(part => {
+                    if (part.type !== 'tool-result') return part;
+                    const serialized = JSON.stringify(part.output ?? '');
+                    if (serialized.length <= 128) return part;
+                    const raw = typeof part.output === 'object' && part.output !== null && 'value' in part.output
+                      ? (typeof part.output.value === 'string' ? part.output.value : JSON.stringify(part.output.value))
+                      : serialized;
+                    if (raw === minimalToolPlaceholder) return part;
+                    shrunk = true;
+                    const keep = Math.max(200, Math.min(2000, Math.floor(raw.length / 8)));
+                    const snippet = raw.length > keep * 2 + 64
+                      ? `${raw.slice(0, keep)}\n…（中间内容已按单次输入预算裁剪）…\n${raw.slice(-keep)}`
+                      : minimalToolPlaceholder;
+                    return { ...part, output: { type: 'text' as const, value: snippet } };
+                  });
+                  if (!shrunk) break;
+                  messages[i] = { ...current, content: nextContent };
+                  const retryFootprint = measureActual();
+                  if (retryFootprint.inputTokens < stepFootprint.inputTokens) {
+                    stepFootprint = retryFootprint;
+                    stepBudget = resolveSingleRequestBudget(turn.modelSpec, stepFootprint.inputTokens);
+                  } else {
+                    messages[i] = current;
+                    break;
+                  }
                 }
               }
             }
