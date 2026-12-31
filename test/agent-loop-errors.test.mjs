@@ -973,3 +973,17 @@ test('C-4：awaitBoundedCleanup 在宽限期到达后立即返回未退出项而
   assert.equal(ok.timedOut, false);
   assert.equal(ok.pending.length, 0);
 });
+
+test('S2：AgentLoop 暴露只读压缩观测统计快照', t => {
+  const fixture = setup(t, new MockLanguageModelV3());
+  const stats = fixture.agent.getCompactionObservationStats();
+  assert.deepEqual(stats, {
+    syncSkippedPendingBackground: 0,
+    duplicateSummaryRequests: 0,
+    historyTrimmedMessages: 0,
+    historyTrimmedTokens: 0,
+    mandatoryBudgetExceeded: 0,
+  });
+  stats.historyTrimmedMessages = 99;
+  assert.equal(fixture.agent.getCompactionObservationStats().historyTrimmedMessages, 0, '返回快照应不可回写内部计数');
+});

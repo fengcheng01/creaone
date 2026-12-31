@@ -2607,6 +2607,14 @@ export interface TurnTelemetrySummary {
   ttftMs: number | null;
   modelDecodeMs: number | null;
   tokens: TurnTelemetryTokens;
+  /** S2：同步压缩跳过与窗口裁剪只读观测计数（不影响默认控制流）。 */
+  compactionObservation?: {
+    syncSkippedPendingBackground: number;
+    duplicateSummaryRequests: number;
+    historyTrimmedMessages: number;
+    historyTrimmedTokens: number;
+    mandatoryBudgetExceeded: number;
+  };
 }
 
 export interface SessionStats extends HarnessContextStats {

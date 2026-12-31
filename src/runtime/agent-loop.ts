@@ -671,6 +671,19 @@ export class AgentLoop {
 
   /** 收尾宽限期（毫秒），默认为 8 秒；测试可覆写该字段验证超时拦截行为。 */
   cleanupGraceMs = DEFAULT_CLEANUP_GRACE_MS;
+  /** S2：同步压缩跳过与裁剪观测计数器（纯观测，不改变默认控制流）。 */
+  private readonly compactionObservation = {
+    syncSkippedPendingBackground: 0,
+    duplicateSummaryRequests: 0,
+    historyTrimmedMessages: 0,
+    historyTrimmedTokens: 0,
+    mandatoryBudgetExceeded: 0,
+  };
+
+  /** 返回只读的压缩观测统计快照。 */
+  getCompactionObservationStats() {
+    return { ...this.compactionObservation };
+  }
 
   async runWorker(request: HarnessTurnRequest, callbacks: HarnessTurnCallbacks) {
     if (request.depth !== 1 || !request.worker) throw new ApiError(40301, '独立 Worker 的执行边界无效');
@@ -1203,6 +1216,21 @@ export class AgentLoop {
         ...(throughput ? { throughput } : { throughput: undefined }) };
       return stats;
     };
+    const turnCompactionObs = {
+      syncSkippedPendingBackground: 0,
+      duplicateSummaryRequests: 0,
+      historyTrimmedMessages: 0,
+      historyTrimmedTokens: 0,
+      mandatoryBudgetExceeded: 0,
+    };
+    const attachCompactionObservation = (snapshot: ReturnType<TurnDiagnosticsMeter['snapshot']>) => {
+      const hasAny = turnCompactionObs.syncSkippedPendingBackground > 0
+        || turnCompactionObs.duplicateSummaryRequests > 0
+        || turnCompactionObs.historyTrimmedMessages > 0
+        || turnCompactionObs.historyTrimmedTokens > 0
+        || turnCompactionObs.mandatoryBudgetExceeded > 0;
+      return hasAny ? { ...snapshot, compactionObservation: { ...turnCompactionObs } } : snapshot;
+    };
     try {
       finishSetup = diagnostics.begin('setupMs', turnStartedAt);
       const started = {
@@ -1232,8 +1260,18 @@ export class AgentLoop {
           ? this.backgroundSummaries.take(session.id, compactedBeforeSeq, this.backgroundSummaries.versionFor(selection))
           : undefined;
         // 试验中不让前后台为同一批历史同时发付费请求，也不等待后台任务拖慢本轮。
-        if (!cached && pressure && this.backgroundSummaries.hasPending(session.id)) return;
-        if (!cached) this.backgroundSummaries.cancelInFlight(session.id);
+        if (!cached && pressure && this.backgroundSummaries.hasPending(session.id)) {
+          this.compactionObservation.syncSkippedPendingBackground++;
+          turnCompactionObs.syncSkippedPendingBackground++;
+          return;
+        }
+        if (!cached) {
+          if (this.backgroundSummaries.hasPending(session.id)) {
+            this.compactionObservation.duplicateSummaryRequests++;
+            turnCompactionObs.duplicateSummaryRequests++;
+          }
+          this.backgroundSummaries.cancelInFlight(session.id);
+        }
         try {
           const result = cached
             ? await this.applyCompaction(session, cached.summaryText, compactedBeforeSeq, retainedHistory, turnId, budget)
@@ -1387,6 +1425,8 @@ export class AgentLoop {
         skillInputCapacity = inputCapacity - toolCost;
         const mandatoryCost = systemCost + currentCost + handoffCost + toolCost + summaryCost;
         if (mandatoryCost > inputCapacity) {
+          this.compactionObservation.mandatoryBudgetExceeded++;
+          turnCompactionObs.mandatoryBudgetExceeded++;
           throw new ApiError(40901, `目标模型输入预算不足：系统提示、核心工具定义、摘要与本轮输入预计占用 ${mandatoryCost} tokens，输入上限为 ${inputCapacity}。请缩短本轮消息、附件、减少同时启用的插件或切换更大窗口模型`);
         }
         // 未声明上限的大窗口模型保留上游默认值；已声明上限且剩余空间充足时透传完整输出规格，
@@ -1399,6 +1439,16 @@ export class AgentLoop {
         }
         const historyBudget = inputCapacity - mandatoryCost;
         history = fitHistoryToBudget(fullHistory, historyBudget);
+        const trimmedMessages = Math.max(0, fullHistory.length - history.length);
+        if (trimmedMessages > 0) {
+          const trimmedTokens = fullHistory
+            .slice(0, trimmedMessages)
+            .reduce((sum, msg) => sum + estimateTokens(msg.content), 0);
+          this.compactionObservation.historyTrimmedMessages += trimmedMessages;
+          this.compactionObservation.historyTrimmedTokens += trimmedTokens;
+          turnCompactionObs.historyTrimmedMessages += trimmedMessages;
+          turnCompactionObs.historyTrimmedTokens += trimmedTokens;
+        }
       }
       if (process.env.CREAONE_COMMAND_LOG_FOLDING === '1' && tools.run_shell && tools.read_session_history &&
           root && !options.cwd && turn.permissionCap !== 'read_only') turn.commandLogs = new TurnCommandLogs();
@@ -1829,13 +1879,13 @@ export class AgentLoop {
               progressGuard.recordContextGrowth(stepInputTokens, toolCount > 0 && !stepText);
             }
             // 当前轮首个模型用量取得后才提供本轮明细，避免流式快照沿用上一轮。
-            stats = { ...stats, lastTurnTelemetry: diagnostics.snapshot({
+            stats = { ...stats, lastTurnTelemetry: attachCompactionObservation(diagnostics.snapshot({
               progressInterventions: progressGuard.interventionCount,
               contextGrowthObservations: progressGuard.contextGrowthObservationCount,
               lastContextTokens: stats.lastContextTokens,
               model: stats.throughput?.model,
               ...(firstOutputAt !== undefined ? { firstOutputAt } : {}),
-            }) };
+            })) };
             const finish = await result.finishReason;
             if (this.gate.hasPendingTurn(sessionId, turnId)) throw new ApiError(50001, '仍有未处理的工具审批');
             if (finish === 'error' || finish === 'content-filter') throw new ApiError(50001, '模型未能返回可用响应');
@@ -1987,13 +2037,13 @@ export class AgentLoop {
       signal.throwIfAborted();
       stats = {
         ...stats,
-        lastTurnTelemetry: diagnostics.snapshot({
+        lastTurnTelemetry: attachCompactionObservation(diagnostics.snapshot({
           progressInterventions: progressGuard.interventionCount,
           contextGrowthObservations: progressGuard.contextGrowthObservationCount,
           lastContextTokens: stats.lastContextTokens,
           model: stats.throughput?.model,
           ...(firstOutputAt !== undefined ? { firstOutputAt } : {}),
-        }),
+        })),
       };
       if (!await this.finish(turn, text, reasoning, 'stop', stats, false, completedToolCalls)) return;
       // 仅当上下文已接近自动压缩阈值（同一 75%）才预生成摘要：低占用时下一轮不会压缩，
@@ -2042,26 +2092,26 @@ export class AgentLoop {
         if (stats.steps > initialSteps) countRoundOnce();
         stats = {
           ...stats,
-          lastTurnTelemetry: diagnostics.snapshot({
+          lastTurnTelemetry: attachCompactionObservation(diagnostics.snapshot({
             progressInterventions: progressGuard.interventionCount,
             contextGrowthObservations: progressGuard.contextGrowthObservationCount,
             lastContextTokens: stats.lastContextTokens,
             model: stats.throughput?.model,
             ...(firstOutputAt !== undefined ? { firstOutputAt } : {}),
-          }),
+          })),
         };
         await this.finish(turn, text, reasoning, 'aborted', stats);
       } else {
         if (stats.steps > initialSteps) countRoundOnce();
         stats = {
           ...stats,
-          lastTurnTelemetry: diagnostics.snapshot({
+          lastTurnTelemetry: attachCompactionObservation(diagnostics.snapshot({
             progressInterventions: progressGuard.interventionCount,
             contextGrowthObservations: progressGuard.contextGrowthObservationCount,
             lastContextTokens: stats.lastContextTokens,
             model: stats.throughput?.model,
             ...(firstOutputAt !== undefined ? { firstOutputAt } : {}),
-          }),
+          })),
         };
         const { code, message } = apiError(error);
         const event = { ...scope, code, message };
