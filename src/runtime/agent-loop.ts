@@ -353,22 +353,23 @@ function fitHistoryToBudget(history: ReturnType<typeof uncompressedMessages>, bu
   active: ReadonlySet<number>) {
   const selected = new Map<number, typeof history[number]>();
   const goals = history.filter(item => item.role === 'user' && active.has(item.seq));
-  const marker = '[系统说明] 历史有省略，按需用 read_session_history 回查 #' +
-    history[0].seq + '–#' + history.at(-1)!.seq + '。';
+  const marker = '[系统说明] 部分历史未包含在本次请求中，按需用 read_session_history 回查。';
   let remaining = budget - estimateTokens(marker);
   if (remaining < 0) return [];
+  const framingAllowance = 8;
   const keep = (item: typeof history[number], allowance: number) => {
-    if (selected.has(item.seq) || allowance < 1) return;
+    const roomLimit = allowance - framingAllowance;
+    if (selected.has(item.seq) || roomLimit < 8) return;
     let content = item.content;
-    if (estimateTokens(content) > allowance) {
+    if (estimateTokens(content) > roomLimit) {
       const tag = '…[节选 #' + item.seq + ']…';
-      const room = allowance - estimateTokens(tag) - 2;
+      const room = roomLimit - estimateTokens(tag) - 2;
       if (room < 8) return;
       const front = truncateForTokens(content, Math.floor(room / 2));
       const tail = Array.from(content).slice(-Math.floor(room / 2)).join('');
       content = front + tag + tail;
     }
-    const cost = estimateTokens(content);
+    const cost = estimateTokens(content) + framingAllowance;
     if (cost > remaining) return;
     selected.set(item.seq, { ...item, content });
     remaining -= cost;
@@ -380,13 +381,36 @@ function fitHistoryToBudget(history: ReturnType<typeof uncompressedMessages>, bu
     keep(goals[0], Math.max(Math.floor(remaining / 4), Math.min(estimateTokens(goals[0].content), remaining - 24)));
     for (const goal of goals.slice(1, -1).reverse()) keep(goal, remaining - 24);
   }
+  const recentProgress = history.filter(item => item.role === 'assistant' && active.has(item.seq)).slice(-2).reverse();
+  for (const item of recentProgress) keep(item, remaining);
   for (let index = history.length - 1; index >= 0 && remaining > 0; index--) {
     const item = history[index];
     if (item.role === 'user' && !active.has(item.seq)) continue;
     keep(item, remaining);
   }
-  const notice = { role: 'user' as const, content: marker, turnId: history[0].turnId, seq: 0 };
-  return [notice, ...Array.from(selected.values()).sort((left, right) => left.seq - right.seq)];
+  return Array.from(selected.values()).sort((left, right) => left.seq - right.seq);
+}
+
+function historyOmissionMarker(history: readonly { seq: number }[], visible: ReadonlySet<number>, lookup: boolean) {
+  const omitted = history.map(item => item.seq).filter(seq => !visible.has(seq));
+  if (!omitted.length) return '';
+  const ranges: string[] = [];
+  let start = omitted[0];
+  let end = start;
+  const pushRange = () => ranges.push(start === end ? '#' + start : '#' + start + '–#' + end);
+  for (const seq of omitted.slice(1)) {
+    if (seq === end + 1) {
+      end = seq;
+      continue;
+    }
+    pushRange();
+    start = end = seq;
+  }
+  pushRange();
+  const refs = ranges.length > 12 ? ranges.slice(0, 11).join('、') + ' 等 ' + ranges.length + ' 段' : ranges.join('、');
+  return lookup
+    ? `[系统说明] 部分历史未完整包含在本次请求中，按需用 read_session_history 回查序号 ${refs}。`
+    : `[系统说明] 部分历史未完整包含在本次请求中（序号 ${refs}），当前环境没有历史回查工具。`;
 }
 
 
@@ -1621,12 +1645,57 @@ export class AgentLoop {
       if (experiment.enabled && !contextWindow) toolCost = toolDefinitionCost(tools);
       if (summary) messages.push({ role: 'user', content: summaryPrefix + summary });
       const historySources = new Map<ModelMessage, number>();
+      const protectedSeqs = new Set<number>();
+      const historyBySeq = new Map(fullHistory.map(item => [item.seq, item.content]));
+      const historyActive = activeHistory();
+      const recentProgressSeqs = new Set(history.filter(item => item.role === 'assistant' &&
+        historyActive.has(item.seq))
+        .slice(-2).map(item => item.seq));
       for (const item of history) {
         const message = { role: item.role, content: item.content };
         historySources.set(message, item.seq);
+        if (item.seq !== 0 && item.role === 'user') {
+          protectedSeqs.add(item.seq);
+        } else if (item.seq !== 0 && historyActive.has(item.seq) &&
+          (recentProgressSeqs.has(item.seq) || item.content.includes('下一步') || item.content.includes('待办'))) {
+          protectedSeqs.add(item.seq);
+        }
         messages.push(message);
       }
       let historyChanged = history !== fullHistory;
+      let omissionNotice: ModelMessage | undefined;
+      const syncOmissionNotice = (lookup: boolean) => {
+        const visible = new Set<number>();
+        for (const message of messages) {
+          if (message === omissionNotice) continue;
+          const seq = historySources.get(message);
+          if (seq && message.content === historyBySeq.get(seq)) visible.add(seq);
+        }
+        const marker = historyOmissionMarker(fullHistory, visible, lookup);
+        if (!marker) {
+          if (omissionNotice) {
+            const index = messages.indexOf(omissionNotice);
+            if (index >= 0) {
+              messages.splice(index, 1);
+              protectedMessages.delete(omissionNotice);
+              historyChanged = true;
+            }
+            omissionNotice = undefined;
+          }
+          return;
+        }
+        if (omissionNotice?.content === marker && messages.includes(omissionNotice)) return;
+        if (omissionNotice) {
+          const index = messages.indexOf(omissionNotice);
+          if (index >= 0) messages.splice(index, 1);
+          protectedMessages.delete(omissionNotice);
+        }
+        omissionNotice = { role: 'user', content: marker };
+        protectedMessages.add(omissionNotice);
+        const currentIndex = messages.indexOf(currentUserMessage);
+        messages.splice(currentIndex < 0 ? messages.length : currentIndex, 0, omissionNotice);
+        historyChanged = true;
+      };
       const recordHistory = () => {
         historyChanged = false;
         const retained = new Map<number, string>();
@@ -1908,32 +1977,12 @@ export class AgentLoop {
             });
             let stepFootprint = measureActual();
             let stepBudget = resolveSingleRequestBudget(turn.modelSpec, stepFootprint.inputTokens);
-            // 阶段 1：仅移除位于 currentUserMessage 之前且未受保护的旧轮次历史（保持 tool-call/tool-result 配对完整）。
+            syncOmissionNotice(Boolean(stepTools?.read_session_history));
+            stepFootprint = measureActual();
+            stepBudget = resolveSingleRequestBudget(turn.modelSpec, stepFootprint.inputTokens);
+            // 阶段 1：先折叠较早的大 tool-result，避免仅因工具输出膨胀而删除任务目标或进展。
             if (!stepBudget.ok) {
-              while (!stepBudget.ok) {
-                const taskIdx = messages.indexOf(currentUserMessage);
-                if (taskIdx <= 0) break;
-                const index = messages.findIndex((message, position) => {
-                  if (position >= taskIdx || protectedMessages.has(message)) return false;
-                  const seq = historySources.get(message);
-                  return seq !== undefined && seq !== 0 && (message.role !== 'user' || !activeHistory().has(seq));
-                });
-                if (index < 0) break;
-                const removed = messages.splice(index, 1);
-                historyChanged = true;
-                const retryFootprint = measureActual();
-                if (retryFootprint.inputTokens < stepFootprint.inputTokens) {
-                  stepFootprint = retryFootprint;
-                  stepBudget = resolveSingleRequestBudget(turn.modelSpec, stepFootprint.inputTokens);
-                } else {
-                  messages.splice(index, 0, ...removed);
-                  break;
-                }
-              }
-            }
-            // 阶段 2：裁剪较早大 tool-result，保留 toolCallId 配对，仅接受严格缩小。
-            if (!stepBudget.ok) {
-              for (let i = 0; i < Math.max(0, messages.length - 2) && !stepBudget.ok; i++) {
+              for (let i = 0; i < messages.length && !stepBudget.ok; i++) {
                 const msg = messages[i];
                 if (msg.role !== 'tool' || !Array.isArray(msg.content)) continue;
                 let shrunk = false;
@@ -1956,6 +2005,34 @@ export class AgentLoop {
                 }
               }
             }
+            // 阶段 2：仅移除未受保护的旧轮次历史，保留任务保留集中的目标、纠正、未决项与进展。
+            if (!stepBudget.ok) {
+              while (!stepBudget.ok) {
+                const taskIdx = messages.indexOf(currentUserMessage);
+                if (taskIdx <= 0) break;
+                const index = messages.findIndex((message, position) => {
+                  if (position >= taskIdx || protectedMessages.has(message)) return false;
+                  const seq = historySources.get(message);
+                  return seq !== undefined && seq !== 0 && message.role !== 'user' && !protectedSeqs.has(seq) && !activeHistory().has(seq);
+                });
+                if (index < 0) break;
+                const removed = messages.splice(index, 1);
+                historyChanged = true;
+                const retryFootprint = measureActual();
+                if (retryFootprint.inputTokens < stepFootprint.inputTokens) {
+                  stepFootprint = retryFootprint;
+                  stepBudget = resolveSingleRequestBudget(turn.modelSpec, stepFootprint.inputTokens);
+                } else {
+                  messages.splice(index, 0, ...removed);
+                  break;
+                }
+              }
+            }
+            if (!stepBudget.ok) {
+              syncOmissionNotice(Boolean(stepTools?.read_session_history));
+              stepFootprint = measureActual();
+              stepBudget = resolveSingleRequestBudget(turn.modelSpec, stepFootprint.inputTokens);
+            }
             // 阶段 3a：在 currentUserMessage 之后，折叠较早的纯文本续写轮次（保留所有受保护消息、tool 配对及尾部最近两条）。
             if (!stepBudget.ok) {
               const taskIdx = messages.indexOf(currentUserMessage);
@@ -1968,6 +2045,7 @@ export class AgentLoop {
                 const middle = messages.slice(startIdx, tailStart);
                 const canFold = middle.every(msg =>
                   !protectedMessages.has(msg) &&
+                  !protectedSeqs.has(historySources.get(msg) ?? -1) &&
                   msg.role !== 'tool' &&
                   !(msg.role === 'assistant' && Array.isArray(msg.content) && msg.content.some(part => part.type === 'tool-call')),
                 );
@@ -2004,6 +2082,8 @@ export class AgentLoop {
               for (let i = 0; i < messages.length && !stepBudget.ok; i++) {
                 const msg = messages[i];
                 if (msg.role !== 'assistant' || protectedMessages.has(msg)) continue;
+                const msgSeq = historySources.get(msg);
+                if (msgSeq !== undefined && protectedSeqs.has(msgSeq)) continue;
                 while (!stepBudget.ok) {
                   signal.throwIfAborted();
                   const current = messages[i];
@@ -2082,6 +2162,38 @@ export class AgentLoop {
                   stepBudget = smallest.budget;
                 }
               }
+            }
+            // 最后兜底：仅对非当前输入的历史助手正文做首尾节选，保留末尾进展并给出原事件序号，不删除任何用户要求。
+            if (!stepBudget.ok) {
+              for (let i = 0; i < messages.length && !stepBudget.ok; i++) {
+                const msg = messages[i];
+                if (msg.role !== 'assistant' || protectedMessages.has(msg)) continue;
+                const seq = historySources.get(msg);
+                if (seq === undefined || typeof msg.content !== 'string') continue;
+                const original = msg;
+                while (!stepBudget.ok) {
+                  const current = messages[i];
+                  if (current.role !== 'assistant' || typeof current.content !== 'string' || current.content.length < 240) break;
+                  const tag = `…[节选 #${seq}，完整原文用 read_session_history 回查]…`;
+                  const keepChars = Math.max(80, Math.floor(current.content.length * 0.6));
+                  const nextText = current.content.slice(0, Math.floor(keepChars / 2)) + tag +
+                    current.content.slice(-Math.ceil(keepChars / 2));
+                  if (nextText.length >= current.content.length) break;
+                  messages[i] = { ...current, content: nextText };
+                  const retryFootprint = measureActual();
+                  if (retryFootprint.inputTokens < stepFootprint.inputTokens) {
+                    stepFootprint = retryFootprint;
+                    stepBudget = resolveSingleRequestBudget(turn.modelSpec, stepFootprint.inputTokens);
+                  } else {
+                    messages[i] = current;
+                    break;
+                  }
+                }
+                if (messages[i] !== original) historyChanged = true;
+              }
+              syncOmissionNotice(Boolean(stepTools?.read_session_history));
+              stepFootprint = measureActual();
+              stepBudget = resolveSingleRequestBudget(turn.modelSpec, stepFootprint.inputTokens);
             }
             if (!stepBudget.ok) {
               const budgetReason = `目标模型单次输入预算不足（预计 ${stepFootprint.inputTokens} tokens，上限 ${stepBudget.inputLimit} tokens，缺口 ${stepBudget.overflowTokens} tokens）`;

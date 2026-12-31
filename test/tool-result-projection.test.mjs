@@ -176,3 +176,23 @@ test('没有回查能力且没有可保留证据时不生成空投影', () => {
     maxEvidenceChars: 0,
   }), undefined);
 });
+
+test('技能分页折叠保留版本、相对路径、页内偏移和可直接执行的续读参数', () => {
+  const body = projectToolResultForBudget({
+    toolName: 'load_skill', toolCallId: 'skill-page', historyLookup: true, eventId: 'evt-skill-1',
+    output: { ok: true, id: 'csv-rules', fingerprint: 'fp-v3', content: '规范'.repeat(900), truncated: true, nextOffset: 1800 },
+  });
+  assert.ok(body && body.length < 1_200);
+  assert.match(body, /skill=csv-rules version=fp-v3 nextOffset=1800/u);
+  assert.match(body, /load_skill\(\{"skill":"csv-rules","offset":1800\}\)/u);
+  assert.match(body, /"eventId":"evt-skill-1","includeToolOutput":true/u);
+
+  const refPage = projectToolResultForBudget({
+    toolName: 'load_skill', toolCallId: 'ref-page', historyLookup: false,
+    output: { ok: true, id: 'csv-rules', referencePath: 'references/encoding.md', content: '表头\n'.repeat(800), truncated: true, nextOffset: 960 },
+  });
+  assert.ok(refPage);
+  assert.match(refPage, /path=references\/encoding\.md nextOffset=960/u);
+  assert.match(refPage, /load_skill\(\{"skill":"csv-rules","referencePath":"references\/encoding\.md","offset":960\}\)/u);
+  assert.doesNotMatch(refPage, /read_session_history/u);
+});
