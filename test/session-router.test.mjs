@@ -2167,7 +2167,7 @@ async function createP22GitRouterFixture(t, { onStubbornWrite, modelFactory }) {
   const sessionWriter2 = store.createSession({ workspaceId: workspace.id, title: '后续写入会话', permissionMode: 'workspace' });
   const provider = store.saveProvider({
     name: 'Mock Provider', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1',
-    apiKey: 'test', models: ['mock-model'], isDefault: true,
+    apiKey: 'test', models: ['mock-model', 'mock-title-model'], isDefault: true,
   }, createKeychain());
 
   const events = [];
@@ -2179,13 +2179,27 @@ async function createP22GitRouterFixture(t, { onStubbornWrite, modelFactory }) {
   };
   let currentTurnId = '';
   const model = modelFactory({ MockLanguageModelV3, simulateReadableStream });
+  // 首条消息会并发启动后台标题生成；它必须走独立模型，不能消费主对话模型按调用次数推进的测试脚本。
+  const titleModel = new MockLanguageModelV3({
+    doStream: async () => ({
+      stream: simulateReadableStream({
+        chunks: [
+          { type: 'text-start', id: 'title' },
+          { type: 'text-delta', id: 'title', delta: '迟到写入回归' },
+          { type: 'text-end', id: 'title' },
+          p22FinishChunk('stop'),
+        ],
+      }),
+    }),
+  });
+  const utilitySelection = { id: 'mock-title-model', provider: { ...provider, apiKey: 'test' } };
   const models = {
     select: () => ({ id: 'mock-model', provider: { ...provider, apiKey: 'test' } }),
     contextWindow: () => 128_000,
     maxOutputTokens: selection => resolveDefaultMaxOutputTokens(selection),
-    utility: () => ({ id: 'mock-model', provider: { ...provider, apiKey: 'test' } }),
-    resolveUtility: () => ({ selection: { id: 'mock-model', provider: { ...provider, apiKey: 'test' } }, availability: 'ready', detail: '已配置' }),
-    connect: () => model,
+    utility: () => utilitySelection,
+    resolveUtility: () => ({ selection: utilitySelection, availability: 'ready', detail: '已配置' }),
+    connect: selection => selection.id === 'mock-title-model' ? titleModel : model,
   };
   const mcp = {
     listPublicServers: () => [],
@@ -2224,7 +2238,7 @@ async function createP22GitRouterFixture(t, { onStubbornWrite, modelFactory }) {
   });
 
   t.after(async () => {
-    router.close?.();
+    await router.close?.();
     await loop.close();
     store.close();
     rmSync(home, { recursive: true, force: true });

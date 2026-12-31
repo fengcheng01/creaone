@@ -1604,11 +1604,7 @@ test('P1-2：内置 Worker 取消后先结束任务，未退出的写工具结�
     '未确认退出前不得通过丢弃改动绕过隔离');
 
   releaseTool.resolve();
-  for (let round = 0; round < 200; round++) {
-    const current = store.agentTask(task.id);
-    if (!current.worktreePath && !existsSync(cancelled.task.worktreePath)) break;
-    await new Promise(resolve => setTimeout(resolve, 10));
-  }
+  await engine.waitForTaskWorkerExit(task.id);
   const cleaned = store.agentTask(task.id);
   assert.equal(cleaned.worktreePath, null, '迟到写工具退出后才能清理隔离工作树');
   assert.equal(existsSync(cancelled.task.worktreePath), false);
@@ -1656,11 +1652,7 @@ test('隔离 Worker 超过停止宽限期后才报错退出，仍保留引用并
   assert.ok(existsSync(cancelled.task.worktreePath), '手动丢弃也必须等待适配器退出确认');
 
   finishAdapter.resolve();
-  for (let round = 0; round < 100; round++) {
-    const current = store.agentTask(task.id);
-    if (!current.worktreePath && !existsSync(cancelled.task.worktreePath)) break;
-    await new Promise(resolve => setTimeout(resolve, 10));
-  }
+  await engine.waitForTaskWorkerExit(task.id);
   const cleaned = store.agentTask(task.id);
   assert.deepEqual({ worktreePath: cleaned.worktreePath, worktreeBranch: cleaned.worktreeBranch, baseTree: cleaned.baseTree },
     { worktreePath: null, worktreeBranch: null, baseTree: null });
@@ -1706,10 +1698,7 @@ test('A-2：延迟退出 Worker 写入真实改动时不误删工作树；差异
   await started.promise;
   const cancelled = await engine.cancelSessionTask(sessionId, task.id);
   finishAdapter.resolve();
-  for (let round = 0; round < 100; round++) {
-    if (!engine.isTaskAwaitingWorkerExit(task.id)) break;
-    await new Promise(resolve => setTimeout(resolve, 10));
-  }
+  await engine.waitForTaskWorkerExit(task.id);
   const kept = store.agentTask(task.id);
   assert.equal(kept.status, 'cancelled');
   assert.equal(kept.worktreePath, cancelled.task.worktreePath, '延迟退出存在真实改动时必须保留工作树');

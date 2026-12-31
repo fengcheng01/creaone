@@ -2250,6 +2250,11 @@ export class OrchestratorEngine {
     return this.awaitingWorkerExit.has(taskId);
   }
 
+  /** 等待未确认退出 Worker 的延迟清理链真正完成；无待处理任务时立即返回。 */
+  waitForTaskWorkerExit(taskId: string) {
+    return this.awaitingWorkerExit.get(taskId) ?? Promise.resolve();
+  }
+
   /** 只检查删除前置条件，供批量删除在开始清理前先确认所有会话。 */
   assertSessionCleanupReady(sessionId: string) {
     const tasks = this.store.agentTasks(sessionId);

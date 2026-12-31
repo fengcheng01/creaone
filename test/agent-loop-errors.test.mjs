@@ -1522,10 +1522,13 @@ test('P1-1（第四轮）：主代理超窗续写绝不删除当前用户指令�
     const session = store.createSession({ workspaceId, title: 'R4 P1-1', permissionMode: 'workspace' });
     const events = [];
     const emitter = new EventEmitter();
+    const utilityId = `${model.modelId}-utility`;
     const selection = {
       id: model.modelId,
-      provider: { id: 'provider-r4', name: 'R4', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1', models: [model.modelId] },
+      provider: { id: 'provider-r4', name: 'R4', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1', models: [model.modelId, utilityId] },
     };
+    const utilitySelection = { id: utilityId, provider: selection.provider };
+    const utilityModel = new MockLanguageModelV3({ doStream: async () => textResponse() });
     const agent = new AgentLoop(store, new Snapshots(store, home), {
       select: () => selection,
       contextWindow: () => spec.contextWindow,
@@ -1537,9 +1540,9 @@ test('P1-1（第四轮）：主代理超窗续写绝不删除当前用户指令�
         source: 'user',
       }),
       maxOutputTokens: sel => spec.maxOutputTokens !== undefined ? spec.maxOutputTokens : resolveDefaultMaxOutputTokens(sel),
-      utility: () => selection,
-      resolveUtility: () => ({ selection, availability: 'ready', detail: '已配置' }),
-      connect: () => model,
+      utility: () => utilitySelection,
+      resolveUtility: () => ({ selection: utilitySelection, availability: 'ready', detail: '已配置' }),
+      connect: selected => selected.id === utilityId ? utilityModel : model,
     }, (type, data) => {
       events.push({ type, data });
       emitter.emit(type, data);
@@ -1652,7 +1655,11 @@ test('P1-1（第四轮）：主代理超窗续写绝不删除当前用户指令�
   const done2 = once(multi.emitter, 'terminal', { signal: AbortSignal.timeout(10_000) });
   multi.agent.start(multi.session.id, { content: '当前唯一指令：核查登录边界' });
   const [term2] = await done2;
-  assert.equal(term2.type, 'turn_completed', JSON.stringify(term2.data));
+  assert.equal(term2.type, 'turn_completed', JSON.stringify({
+    terminal: term2.data,
+    modelCalls: multiCalls,
+    eventTypes: multi.events.map(event => event.type),
+  }));
   for (const [idx, prompt] of multiPrompts.entries()) {
     assert.ok(prompt.includes('当前唯一指令：核查登录边界'), `第 ${idx + 1} 次请求丢失当前指令`);
     if (idx >= 1) {
