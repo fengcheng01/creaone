@@ -2648,7 +2648,7 @@ export class WorkflowPipelineEngine {
           implementationRoleLabel(run, role) + '任务未完成：' + (task.errorMessage || task.status));
       }
       const missingWork = implementationPhase && task.files.length === 0 &&
-        (strictImplement || !task.summary?.trim());
+        (strictImplement || !this.readTaskOutput(execution.run.sessionId, task).trim());
       if (missingWork) {
         const detail = formatStageFailureDetail(execution.run, stage.id) || previousToolFailure;
         throw new EmptyImplementationOutput(role, detail || '未产生任何文件改动（请实际修改工作区文件，不要只汇报）');
@@ -3063,9 +3063,20 @@ export class WorkflowPipelineEngine {
     return run.specMd || run.tasksMd ? '规格书：\n' + run.specMd + '\n\n任务拆解：\n' + run.tasksMd : '';
   }
 
+  /**
+   * 第六轮 P1-1：按任务身份读取已校验的完整正式正文；
+   * 仅当简化测试夹具未实现 readTaskOutput 时才回退 task.summary，真实运行时校验失败一律向上抛出。
+   */
+  private readTaskOutput(sessionId: string, task: Pick<AgentTaskRecord, 'id' | 'summary'>): string {
+    if (typeof this.orchestrator.readTaskOutput === 'function') {
+      return this.orchestrator.readTaskOutput(sessionId, task.id);
+    }
+    return task.summary ?? '';
+  }
+
   /** 切分规划产物并写回运行；未识别出「任务拆解」时在规划阶段摘要上显式告警，避免把空任务清单静默传给实现阶段。 */
   private applyPlan(execution: Execution, task: AgentTaskRecord) {
-    const plan = parsePlan(task.summary!);
+    const plan = parsePlan(this.readTaskOutput(execution.run.sessionId, task));
     const stageIndex = execution.run.stages.findIndex(item => item.taskId === task.id);
     const warningIndex = plan.tasksMd ? -1 : stageIndex;
     const changed = planDigest({ ...execution.run, ...plan }) !== planDigest(execution.run);
@@ -3263,7 +3274,16 @@ export class WorkflowPipelineEngine {
             }
           : undefined;
         if (!saved && previousStage && !check && stageWorkspaceCurrent && stageEvidenceCurrent) {
-          const parsed = reviewJson(previousStage.output ?? previousStage.summary ?? '');
+          let previousOutput = previousStage.output ?? previousStage.summary ?? '';
+          if (previousStage.taskId && typeof this.orchestrator.readTaskOutput === 'function') {
+            try {
+              previousOutput = this.orchestrator.readTaskOutput(execution.run.sessionId, previousStage.taskId);
+            } catch (error) {
+              // 仅在旧任务记录已不存在（40401）时回退阶段快照；完整性校验失败（50001）必须抛错阻断复用。
+              if (!(error instanceof ApiError && error.code === 40401)) throw error;
+            }
+          }
+          const parsed = reviewJson(previousOutput);
           if (parsed) saved = { passed: parsed.passed, summary: parsed.summary, issues: parsed.issues };
         }
         if (resume && !replaceExisting && attempt === 1) {
@@ -3308,7 +3328,7 @@ export class WorkflowPipelineEngine {
           if (check) throw new ApiError(50001, title + '未完成：' + apiError(error).message);
           throw error;
         }
-        const result = parseReview(task.summary!, execution.run);
+        const result = parseReview(this.readTaskOutput(execution.run.sessionId, task), execution.run);
         const missingRoleReview = unresolvedRequiredRoles(execution.run).some(item =>
           !(result.roleReviews ?? []).some(decision => decision.role === item.role && decision.decision === 'no_change_required' &&
             decision.reason.trim()));
@@ -3482,7 +3502,7 @@ export class WorkflowPipelineEngine {
           '\n\n注意：上次执行未成功（' + apiError(error).message + '，如超时/被中止）。请精简步骤，优先基于已有信息尽快给出结论并输出完整结果。';
         continue;
       }
-      const summary = task.summary?.trim() ?? '';
+      const summary = this.readTaskOutput(execution.run.sessionId, task).trim();
       const invalid = summary ? invalidOutput?.(summary) : undefined;
       if (summary && !invalid) return task;
       const stageId = execution.run.stages.findLast(item => item.taskId === task.id)?.id;

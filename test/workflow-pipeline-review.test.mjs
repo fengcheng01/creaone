@@ -1073,3 +1073,25 @@ test('后端返工后，旧的前端无需变更结论不能替新工作区放�
     item.owner === 'frontend' && item.id === 'required-role/frontend' && /无需变更/u.test(item.summary)
   )));
 });
+
+test('第六轮 P1-1：review_only 合法超长 JSON（summary 含 60k / 65k 个 a）均一次解析通过完成', { timeout: 60_000 }, async t => {
+  for (const repeatCount of [60_000, 65_000]) {
+    let reviewCalls = 0;
+    const expectedSummary = 'ok' + 'a'.repeat(repeatCount);
+    const f = await fixture(t, ({ task }) => {
+      if (task.startsWith('[reviewing/')) {
+        reviewCalls += 1;
+        return JSON.stringify({ passed: true, summary: expectedSummary, issues: [] });
+      }
+      return '已完成';
+    });
+    await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false });
+    const started = await f.launch(`验证审测合法长 JSON ${repeatCount}`, { mode: 'review_only' });
+    assert.equal(started.code, 0, started.message);
+    const done = await f.latest(item => item.id === started.data.id && terminal(item));
+    assert.equal(done.status, 'completed', `${repeatCount} 长度合法审测 JSON 应直接通过：${done.errorMessage ?? ''}`);
+    assert.equal(reviewCalls, 1, `${repeatCount} 长度合法审测 JSON 必须只调用 1 次`);
+    assert.equal(done.reviews.at(-1)?.passed, true);
+    assert.equal(done.reviews.at(-1)?.summary.length, expectedSummary.length);
+  }
+});

@@ -1048,3 +1048,59 @@ test('重跑失败保留运行原有的终态与失败原因，重跑自身的�
   assert.equal(recovered.data.run.status, 'halted');
   assert.equal(recovered.data.run.errorMessage, null);
 });
+
+test('第六轮 P1-1：长规划超出 64k 落盘阈值后完整保留中段约束与任务拆解，重启后再审批仍交接完整规划', { timeout: 60_000 }, async t => {
+  for (const sideLen of [30_000, 34_000]) {
+    const midConstraint = '重要约束666';
+    const expectedSpec = `${'A'.repeat(sideLen)}${midConstraint}${'B'.repeat(sideLen)}`;
+    const expectedTasks = '1. 后端实现独立接口校验\n2. 前端接入长规划审批展示';
+    const fullPlan = `# 规格书\n${expectedSpec}\n\n# 任务拆解\n${expectedTasks}`;
+    const implementPrompts = [];
+    let plannerCalls = 0;
+    await t.test(`侧长 ${sideLen}`, async st => {
+      const f = await fixture(st, ({ task }) => {
+        if (task.startsWith('[planning/')) {
+          plannerCalls += 1;
+          return fullPlan;
+        }
+        if (task.startsWith('[implementing/')) {
+          implementPrompts.push(task);
+          return [['write_file', { path: 'impl.txt', content: '已完成实现' }]];
+        }
+        if (task.startsWith('[reviewing/')) return reviewWithoutChanges('frontend', 'backend');
+        return '已完成';
+      });
+      await f.configure({ requirePlanApproval: true, useWorktreeForParallel: false });
+      assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+      const started = await f.launch(`验证长规划侧长 ${sideLen}`);
+      assert.equal(started.code, 0, started.message);
+      const awaiting = await f.latest(item => item.id === started.data.id && item.status === 'awaiting_approval');
+      assert.equal(plannerCalls, 1);
+      assert.equal(awaiting.specMd.length, sideLen * 2 + midConstraint.length,
+        `侧长 ${sideLen} 时待审批规格书不得退化为 8KB 预览`);
+      assert.ok(awaiting.specMd.includes(midConstraint), `侧长 ${sideLen} 时必须保留中段约束`);
+      assert.ok(!awaiting.specMd.includes('已完整落盘'), `侧长 ${sideLen} 时不得混入落盘预览文案`);
+      assert.ok(awaiting.tasksMd.includes('后端实现独立接口校验'), `侧长 ${sideLen} 时必须保留独立任务拆解`);
+
+      // 模拟服务重启中断后再恢复进入审批门禁，验证未重跑规划且完整保留中段约束
+      await restoreInterruptedRun(f, awaiting);
+      const recovered = await f.api(f.workflow + started.data.id + '/recover', 'POST', {});
+      assert.equal(recovered.code, 0, recovered.message);
+      const afterRestart = await f.latest(item => item.id === started.data.id && item.status === 'awaiting_approval');
+      assert.equal(plannerCalls, 1, '重启恢复后应复用完整规划，不得重跑规划');
+      assert.equal(afterRestart.specMd.length, sideLen * 2 + midConstraint.length);
+      assert.ok(afterRestart.specMd.includes(midConstraint));
+      assert.ok(afterRestart.tasksMd.includes('后端实现独立接口校验'));
+
+      const approved = await f.api(f.workflow + started.data.id + '/approve', 'POST', { decision: 'approve' });
+      assert.equal(approved.code, 0, approved.message);
+      const done = await f.latest(item => item.id === started.data.id && terminal(item));
+      assert.equal(done.status, 'completed', `${done.haltReason ?? ''} ${done.errorMessage ?? ''} ${done.finalReportMd ?? ''}`);
+      assert.ok(implementPrompts.length > 0);
+      assert.ok(
+        implementPrompts.some(text => text.includes('后端实现独立接口校验') || text.includes('前端接入长规划审批展示')),
+        `侧长 ${sideLen} 审批后下游实现应收到完整任务拆解`,
+      );
+    });
+  }
+});
