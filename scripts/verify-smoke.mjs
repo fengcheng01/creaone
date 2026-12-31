@@ -547,7 +547,9 @@ export async function verifySmoke() {
     assert.equal((await api('/sessions?q=' + encodeURIComponent('冒烟检索')))[0].id, id);
     assert.equal((await api('/sessions?q=' + encodeURIComponent('请验证写入')))[0].id, id);
     const events = await api('/sessions/' + id + '/events');
-    assert.equal(events.at(-1).type, 'session_title_updated');
+    // 首条消息受理后即前置生成标题（不等待轮次结束），校验标题更新与轮次完成事件均已持久化即可。
+    assert.ok(events.some(event => event.type === 'session_title_updated' && event.payload.title === '请验证写入'));
+    assert.ok(events.some(event => event.type === 'turn_completed'));
     assert.ok(events.some(event => event.type === 'assistant_message' && event.payload.content.includes('项目写入')));
     assert.ok(fake.contexts.some(body => JSON.stringify(body.messages).includes('工作区技能标记') &&
       JSON.stringify(body.messages).includes('工作区记忆标记')));
