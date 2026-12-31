@@ -2257,6 +2257,18 @@ async function createP22GitRouterFixture(t, { onStubbornWrite, modelFactory, tra
     resolveUtility: () => ({ selection: utilitySelection, availability: 'ready', detail: '已配置' }),
     connect: selection => selection.id === 'mock-title-model' ? titleModel : model,
   };
+  const connect = models.connect;
+  models.connect = selection => {
+    p22Trace(traceScope, `model_connect:${selection.id}`);
+    try {
+      const result = connect(selection);
+      p22Trace(traceScope, `model_connect_done:${selection.id}`);
+      return result;
+    } catch (error) {
+      p22Trace(traceScope, `model_connect_error: ${error?.stack ?? String(error)}`);
+      throw error;
+    }
+  };
   const mcp = {
     listPublicServers: () => [],
     releaseFastshTurn: () => {},
@@ -2285,6 +2297,30 @@ async function createP22GitRouterFixture(t, { onStubbornWrite, modelFactory, tra
       return await run(...args);
     } catch (error) {
       p22Trace(traceScope, `run_error: ${error?.stack ?? String(error)}`);
+      throw error;
+    }
+  };
+  const systemPrompt = loop.systemPrompt.bind(loop);
+  loop.systemPrompt = (...args) => {
+    p22Trace(traceScope, 'system_prompt_start');
+    try {
+      const result = systemPrompt(...args);
+      p22Trace(traceScope, 'system_prompt_done');
+      return result;
+    } catch (error) {
+      p22Trace(traceScope, `system_prompt_error: ${error?.stack ?? String(error)}`);
+      throw error;
+    }
+  };
+  const tools = loop.tools.bind(loop);
+  loop.tools = async (...args) => {
+    p22Trace(traceScope, 'tools_start');
+    try {
+      const result = await tools(...args);
+      p22Trace(traceScope, 'tools_done');
+      return result;
+    } catch (error) {
+      p22Trace(traceScope, `tools_error: ${error?.stack ?? String(error)}`);
       throw error;
     }
   };
