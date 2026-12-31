@@ -11,7 +11,7 @@ import { ChangePath, RelatedFiles, WorkflowOverview } from "./WorkflowOverview";
 import { WorkflowIcon } from "./ui/WorkflowIcon";
 import { ArrowDown, ArrowUp, ArrowUpDown, Download, RefreshCw, X } from "lucide-react";
 import { Select } from "./ui/Select";
-import { implementationGroups, remainingRevisions } from "../../../common/workflow-routing";
+import { implementationGroups } from "../../../common/workflow-routing";
 
 import React, { useEffect, useMemo, useState } from "react";
 import type {
@@ -706,7 +706,8 @@ export const RightPanel: React.FC = () => {
   /** 右侧「⚡ 实时编排」Tab 所需状态与投影 */
   const latestWorkflowRun = sessionWorkflows.find(run => run.sessionId === activeSession?.id) ?? null;
   const managedTasks = useMemo(() => new Set(sessionTasks
-    .filter(task => task.sessionId === activeSession?.id && task.worktreePath && task.status === "completed")
+    .filter(task => task.sessionId === activeSession?.id && Boolean(task.worktreePath) &&
+      (task.status === "completed" || task.status === "failed" || task.status === "cancelled"))
     .map(task => task.id)), [sessionTasks, activeSession?.id]);
   const worktrees = diffTimeline.groups.filter(group =>
     group.source === "worktree_task" && group.taskId && managedTasks.has(group.taskId)
@@ -802,7 +803,7 @@ export const RightPanel: React.FC = () => {
                   badge = ` · ${workflowApprovalAttention.label}`;
                   dotTone = "waiting";
                 } else if (hasActiveWorkflow) {
-                  badge = ` · R${latestWorkflowRun.round}/${latestWorkflowRun.maxRounds}`;
+                  badge = ` · R${latestWorkflowRun.round}`;
                   dotTone = "live";
                 }
               }
@@ -1724,9 +1725,9 @@ export const RightPanel: React.FC = () => {
                           latestWorkflowRun.status
                         )}
                       </strong>
-                      {latestWorkflowRun.maxRounds > 0 && (
+                      {latestWorkflowRun.round > 0 && (
                         <span style={{ marginLeft: 6, fontFamily: "var(--font-mono)" }}>
-                          (Round {latestWorkflowRun.round}/{latestWorkflowRun.maxRounds})
+                          (第 {latestWorkflowRun.round} 轮)
                         </span>
                       )}
                     </div>
@@ -1841,10 +1842,10 @@ export const RightPanel: React.FC = () => {
                         <button
                           type="button"
                           className="btn btn-subtle studio-btn-sm"
-                          disabled={submittingMiniGate || remainingRevisions(latestWorkflowRun) === 0}
+                          disabled={submittingMiniGate}
                           onClick={() => void handleMiniGateDecision("revise")}
                         >
-                          {remainingRevisions(latestWorkflowRun) === 0 ? "修订已达上限" : "✎ 修订"}
+                          ✎ 修订
                         </button>
                         <button
                           type="button"

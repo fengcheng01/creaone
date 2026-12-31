@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from '
 import { open, readdir, rm, stat } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { buildIsolatedAgentEnvironment } from '../../platform/process.ts';
 import { promisify } from 'node:util';
 import { zstdDecompress } from 'node:zlib';
 import { ApiError } from '../../shared/errors.ts';
@@ -16,7 +17,6 @@ export const CREAONE_SHARED_PROVIDER_ID = 'creaone_shared';
 export const CREAONE_SHARED_TOKEN_ENV = 'CREAONE_SHARED_MODEL_TOKEN';
 
 const DEFAULT_CONTEXT_WINDOW = 128_000;
-const DEFAULT_MAX_OUTPUT_TOKENS = 8_192;
 
 /** 需要临时文件或目录的共享模型运行环境（轮次结束后必须调用 dispose 清理）。 */
 export interface AcpSharedModelRuntime {
@@ -569,7 +569,7 @@ function routeLimits(route: NonNullable<HarnessTurnRequest['modelRoute']>) {
   const maxOutputTokens =
     typeof route.maxOutputTokens === 'number' && Number.isSafeInteger(route.maxOutputTokens) && route.maxOutputTokens > 0
       ? route.maxOutputTokens
-      : DEFAULT_MAX_OUTPUT_TOKENS;
+      : contextWindow;
   return { contextWindow, maxOutputTokens };
 }
 
@@ -630,17 +630,13 @@ export function buildMimoSharedModelEnvironment(
   baseEnv: NodeJS.ProcessEnv = process.env,
 ): { env: NodeJS.ProcessEnv; acpModelId: string } {
   const config = buildAcpSharedModelConfig(route);
-  const env: NodeJS.ProcessEnv = { ...baseEnv };
-  deleteEnvKeys(env, [
-    'MIMO_API_KEY',
-    'MIMOCODE_API_KEY',
-    'XIAOMI_API_KEY',
-    'OPENAI_API_KEY',
-    'ANTHROPIC_API_KEY',
-    'MIMOCODE_CONFIG_CONTENT',
-  ]);
-  env.MIMOCODE_CONFIG_CONTENT = JSON.stringify(config);
-  env[CREAONE_SHARED_TOKEN_ENV] = route.token;
+  const env = buildIsolatedAgentEnvironment(baseEnv, {
+    allowPrefixes: ['XDG_'],
+    overrides: {
+      MIMOCODE_CONFIG_CONTENT: JSON.stringify(config),
+      [CREAONE_SHARED_TOKEN_ENV]: route.token,
+    },
+  });
   return { env, acpModelId: config.model };
 }
 
@@ -653,16 +649,15 @@ export function buildOpenCodeSharedModelEnvironment(
   isolatedEnv: NodeJS.ProcessEnv,
 ): { env: NodeJS.ProcessEnv; acpModelId: string } {
   const config = buildAcpSharedModelConfig(route);
-  const env: NodeJS.ProcessEnv = { ...isolatedEnv };
-  deleteEnvKeys(env, [
-    'OPENAI_API_KEY',
-    'ANTHROPIC_API_KEY',
-    'OPENCODE_API_KEY',
-    'OPENCODE_CONFIG_CONTENT',
-  ]);
-  env.OPENCODE_DISABLE_PROJECT_CONFIG = '1';
-  env.OPENCODE_CONFIG_CONTENT = JSON.stringify(config);
-  env[CREAONE_SHARED_TOKEN_ENV] = route.token;
+  const env = buildIsolatedAgentEnvironment(isolatedEnv, {
+    allowPrefixes: ['XDG_', 'OPENCODE_'],
+    overrides: {
+      OPENCODE_DISABLE_PROJECT_CONFIG: '1',
+      OPENCODE_CONFIG_CONTENT: JSON.stringify(config),
+      [CREAONE_SHARED_TOKEN_ENV]: route.token,
+    },
+  });
+  deleteEnvKeys(env, ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENCODE_API_KEY']);
   return { env, acpModelId: config.model };
 }
 

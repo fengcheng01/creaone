@@ -186,14 +186,14 @@ export const successfulProjectAction = async (_command, args) => {
   return { stdout: '', stderr: '', exitCode: 0, timedOut: false, truncated: false, treeTerminated: null };
 };
 
-export async function saveRoute(f, rules = {}, rounds = 3) {
+export async function saveRoute(f, rules = {}) {
   const { applyRouting } = await import('../../common/workflow-routing.ts');
   await f.configure({});
   const { graphs } = (await f.api('/orchestration/graphs')).data;
   const graph = graphs.find(item => item.id === 'creaone-native-only');
   const { nodes, edges, execution } = applyRouting(graph, {
-    first: 'backend', maxRevisions: 1, frontend: true, backend: true, ...rules,
-  }, rounds);
+    first: 'backend', frontend: true, backend: true, ...rules,
+  });
   const result = await f.api('/orchestration/graphs/' + graph.id, 'PATCH', { nodes, edges, execution, activate: true });
   assert.equal(result.code, 0, result.message);
   return result.data;

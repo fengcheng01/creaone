@@ -29,27 +29,6 @@ import {
 } from '../../common/model-pricing.ts';
 import type { PromptCacheDiagnosticsStore } from './prompt-cache-diagnostics.ts';
 
-/** 逻辑任务预算超限错误：本地成本保护拒绝，禁止当作普通失败自动重试或换租约绕过。 */
-export class BudgetExhaustedError extends ApiError {
-  readonly logicalTaskId: string;
-  readonly dimension: TaskBudgetDimension;
-  readonly snapshot: TaskBudgetSnapshot;
-  readonly relayCode = 'task_budget_exhausted' as const;
-
-  constructor(
-    logicalTaskId: string,
-    dimension: TaskBudgetDimension,
-    snapshot: TaskBudgetSnapshot,
-    message: string,
-  ) {
-    super(42901, message);
-    this.name = 'BudgetExhaustedError';
-    this.logicalTaskId = logicalTaskId;
-    this.dimension = dimension;
-    this.snapshot = snapshot;
-  }
-}
-
 export type TaskBudgetKind = 'chat_simple' | 'chat_standard' | 'workflow' | 'workflow_free';
 
 export type SessionLogicalTaskState = 'active' | 'paused' | 'resumed_after_increase' | 'completed';
@@ -425,45 +404,9 @@ function isCorrectableSettledRequest(state: PersistedSettledRequestState): boole
   if (state.costBreakdown?.status === 'unknown' || state.costBreakdown?.status === 'partial') return true;
   return SOURCE_AUTHORITY[state.source] < SOURCE_AUTHORITY.relay;
 }
-const DEFAULT_CONSERVATIVE_OUTPUT_RESERVE = 1024;
-/** 字节近似估算（bytes/4）面对中文、JSON 与工具 schema 易低估，发送前按 1.2x 上浮预留。 */
-const INPUT_ESTIMATE_SAFETY_FACTOR = 1.2;
-
-/**
- * 计算发送前保守费用上界：
- * - 输入单价取普通输入、缓存写入、缓存读取三者最高值（把缓存创建溢价如 1.25x 完整纳入预留）；
- * - 非精确输入 Token（近似估算）按 1.2x 安全系数上浮，避免估小穿透费用上限。
- */
-function computeConservativeReserveCostUsd(
-  pricing: ModelPricing,
-  params: {
-    estimatedInputTokens: number;
-    estimatedUncachedTokens: number;
-    conservativeOutputTokens: number;
-    inputTokenExact: boolean;
-  },
-): number {
-  const worstInputPerMillion = Math.max(
-    pricing.inputPerMillionUsd,
-    pricing.cacheCreationPerMillionUsd ?? 0,
-    pricing.cacheReadPerMillionUsd ?? 0,
-  );
-  const baseInput = Math.max(0, params.estimatedInputTokens, params.estimatedUncachedTokens);
-  const guardedInput = params.inputTokenExact ? baseInput : Math.ceil(baseInput * INPUT_ESTIMATE_SAFETY_FACTOR);
-  return (guardedInput / 1_000_000) * worstInputPerMillion +
-    (Math.max(0, params.conservativeOutputTokens) / 1_000_000) * pricing.outputPerMillionUsd;
-}
-
 function routeCacheKey(ctx: TaskBudgetContext): string {
   return [ctx.harnessId ?? '', ctx.modelSource ?? '', ctx.providerName ?? '', ctx.modelId ?? '', ctx.connectionIdentity ?? ''].join('|');
 }
-
-const dimensionLabels: Record<TaskBudgetDimension, string> = {
-  requests: '生成请求次数',
-  total_input_tokens: '累计输入 Token',
-  uncached_input_tokens: '未命中缓存输入 Token',
-  cost_usd: '已知费用(USD)',
-};
 
 function sanitizeReason(value?: string): string | undefined {
   if (!value) return undefined;
@@ -508,7 +451,6 @@ export class TaskBudgetLedger {
   private readonly reservations = new Map<string, ActiveReservation>();
   private readonly sessionAnchors = new Map<string, SessionLogicalTaskAnchor>();
   private readonly persistence?: TaskBudgetPersistence;
-  private readonly defaultLimitOverride?: (kind: TaskBudgetKind, modelId?: string) => Partial<TaskBudgetLimit> | undefined;
   private readonly pricingResolver?: (modelId?: string) => ModelPricing | undefined;
   private readonly unifiedPricingResolver?: (ctx: {
     providerId?: string;
@@ -519,14 +461,11 @@ export class TaskBudgetLedger {
   }) => ModelPricingRecord | undefined;
   private readonly exchangeRateProvider?: () => readonly ExchangeRateRef[];
   private readonly prefixStore?: PromptCacheDiagnosticsStore;
-  private readonly onWarning?: (snapshot: TaskBudgetSnapshot, dimension: TaskBudgetDimension) => void;
-  private readonly onPaused?: (snapshot: TaskBudgetSnapshot) => void;
   private readonly persistAsync?: (record: PersistedTaskBudgetRecord) => void;
 
   constructor(options: {
     persistence?: TaskBudgetPersistence;
     persistAsync?: (record: PersistedTaskBudgetRecord) => void;
-    defaultLimitOverride?: (kind: TaskBudgetKind, modelId?: string) => Partial<TaskBudgetLimit> | undefined;
     pricingResolver?: (modelId?: string) => ModelPricing | undefined;
     unifiedPricingResolver?: (ctx: {
       providerId?: string;
@@ -537,18 +476,13 @@ export class TaskBudgetLedger {
     }) => ModelPricingRecord | undefined;
     exchangeRateProvider?: () => readonly ExchangeRateRef[];
     prefixStore?: PromptCacheDiagnosticsStore;
-    onWarning?: (snapshot: TaskBudgetSnapshot, dimension: TaskBudgetDimension) => void;
-    onPaused?: (snapshot: TaskBudgetSnapshot) => void;
   } = {}) {
     this.persistence = options.persistence;
     this.persistAsync = options.persistAsync;
-    this.defaultLimitOverride = options.defaultLimitOverride;
     this.pricingResolver = options.pricingResolver;
     this.unifiedPricingResolver = options.unifiedPricingResolver;
     this.exchangeRateProvider = options.exchangeRateProvider;
     this.prefixStore = options.prefixStore;
-    this.onWarning = options.onWarning;
-    this.onPaused = options.onPaused;
   }
 
   private normalizeLoadedRecord(record: PersistedTaskBudgetRecord): { record: PersistedTaskBudgetRecord; migrated: boolean } {
@@ -566,11 +500,8 @@ export class TaskBudgetLedger {
   }
 
   /**
-   * 兼容旧账本（无条件移除全部历史任务级 Token 与 API 请求次数硬上限）：
-   * - 无论原始默认额度、追加额度（如 12M→18M）还是历史自定义 Token/请求配置，一律取消；
-   * - 仅因 requests / total_input_tokens / uncached_input_tokens 被暂停的任务自动解除暂停；
-   * - 保留原生会话绑定、检查点、历史追加记录、历史用量、缓存统计与费用；
-   * - 严格保留用户主动设置的 maxCostUsd 费用预算（若仍超限则切换 pauseDimension 为 cost_usd）。
+   * 兼容旧账本：彻底移除全部历史任务级 Token、API 请求次数与费用硬上限，
+   * 并将任意旧配额暂停状态自动解除（仅保留统计、费用明细、缓存与检查点）。
    */
   private normalizeLegacyTokenAndRequestLimitState(record: PersistedTaskBudgetRecord): boolean {
     let changed = false;
@@ -586,48 +517,22 @@ export class TaskBudgetLedger {
       record.limits.maxUncachedInputTokens = null;
       changed = true;
     }
-    if (record.userConfiguredLimits) {
-      if (record.userConfiguredLimits.maxTotalInputTokens !== undefined) {
-        delete record.userConfiguredLimits.maxTotalInputTokens;
-        changed = true;
-      }
-      if (record.userConfiguredLimits.maxUncachedInputTokens !== undefined) {
-        delete record.userConfiguredLimits.maxUncachedInputTokens;
-        changed = true;
-      }
-    }
-
-    const filteredWarnings = record.warningDimensions.filter(dim =>
-      dim === 'cost_usd' && record.limits.maxCostUsd !== null && record.limits.maxCostUsd !== undefined && record.limits.maxCostUsd > 0,
-    );
-    if (filteredWarnings.length !== record.warningDimensions.length) {
-      record.warningDimensions = filteredWarnings;
+    if (record.limits.maxCostUsd !== null && record.limits.maxCostUsd !== undefined) {
+      record.limits.maxCostUsd = null;
       changed = true;
     }
-
-    const legacyPauseDim = record.pauseDimension === 'requests'
-      || record.pauseDimension === 'total_input_tokens'
-      || record.pauseDimension === 'uncached_input_tokens';
-    if (record.status === 'paused' && legacyPauseDim) {
-      const guarded = this.guardedTotals(record);
-      const inFlight = this.activeTotals(record);
-      const costExceeded = this.checkDimension(record, {
-        requests: guarded.requests + inFlight.requests,
-        inputTokens: guarded.inputTokens + inFlight.inputTokens,
-        uncachedTokens: guarded.uncachedTokens + inFlight.uncachedTokens,
-        costUsd: guarded.costUsd + inFlight.costUsd,
-      });
-      if (costExceeded) {
-        record.pauseDimension = costExceeded;
-        record.pauseReason = `已达到用户设置的${dimensionLabels[costExceeded]}硬上限，已停止后续请求并保留当前改动与检查点。`;
-      } else {
-        record.status = record.warningDimensions.length > 0 ? 'warning' : 'ok';
-        record.pauseDimension = undefined;
-        record.pauseReason = undefined;
-      }
+    if (record.userConfiguredLimits && Object.keys(record.userConfiguredLimits).length > 0) {
+      record.userConfiguredLimits = {};
       changed = true;
-    } else if (record.status === 'warning' && record.warningDimensions.length === 0) {
+    }
+    if (record.warningDimensions.length > 0) {
+      record.warningDimensions = [];
+      changed = true;
+    }
+    if (record.status !== 'ok' || record.pauseDimension !== undefined || record.pauseReason !== undefined) {
       record.status = 'ok';
+      record.pauseDimension = undefined;
+      record.pauseReason = undefined;
       changed = true;
     }
     return changed;
@@ -661,29 +566,19 @@ export class TaskBudgetLedger {
     return record;
   }
 
-  private getOrCreate(ctx: TaskBudgetContext, limitsOverride?: Partial<TaskBudgetLimit>): PersistedTaskBudgetRecord {
+  private getOrCreate(ctx: TaskBudgetContext): PersistedTaskBudgetRecord {
     let record = this.loadRecord(ctx.logicalTaskId);
     if (!record) {
       const kind = ctx.kind ?? (ctx.runId ? (ctx.logicalTaskId.startsWith('dag:') ? 'workflow_free' : 'workflow') : 'chat_standard');
       const base = defaultTaskBudgetLimits(kind);
-      const configured = this.defaultLimitOverride?.(kind, ctx.modelId);
-      const rawMaxCostUsd = limitsOverride?.maxCostUsd ?? configured?.maxCostUsd ?? null;
-      const effectiveMaxCostUsd = typeof rawMaxCostUsd === 'number' && Number.isFinite(rawMaxCostUsd) && rawMaxCostUsd > 0
-        ? Math.round(rawMaxCostUsd * 1_000_000) / 1_000_000
-        : null;
-      const rawWarningRatio = limitsOverride?.warningRatio ?? configured?.warningRatio ?? base.warningRatio;
       const limits: TaskBudgetLimit = {
-        // 已彻底移除任务级累计请求数与 Token 硬上限；仅保留用户主动设置的费用预算。
+        // 已彻底移除全部本地用量限制，仅统计用量、成本、缓存率与异常预警。
         maxGenerationRequests: null,
         maxTotalInputTokens: null,
         maxUncachedInputTokens: null,
-        maxCostUsd: effectiveMaxCostUsd,
-        warningRatio: rawWarningRatio,
+        maxCostUsd: null,
+        warningRatio: base.warningRatio,
       };
-      const userConfiguredLimits: NonNullable<PersistedTaskBudgetRecord['userConfiguredLimits']> = {};
-      if (effectiveMaxCostUsd !== null) {
-        userConfiguredLimits.maxCostUsd = true;
-      }
       record = {
         logicalTaskId: ctx.logicalTaskId,
         kind,
@@ -695,7 +590,6 @@ export class TaskBudgetLedger {
         agentExecutions: 0,
         controlMode: ctx.controlMode ?? 'enforced_pre_request',
         limits,
-        ...(Object.keys(userConfiguredLimits).length ? { userConfiguredLimits } : {}),
         status: 'ok',
         warningDimensions: [],
         requests: 0,
@@ -765,14 +659,19 @@ export class TaskBudgetLedger {
     }
   }
 
-  /** 读取指定会话当前持久化的活跃逻辑任务锚点。 */
+  /** 读取指定会话当前持久化的活跃逻辑任务锚点（自动解除旧配额 paused 状态）。 */
   getSessionAnchor(sessionId: string): SessionLogicalTaskAnchor | undefined {
     const persisted = this.persistence?.loadSessionActiveLogicalTask?.(sessionId);
     if (persisted) {
-      this.sessionAnchors.set(sessionId, persisted);
-      return persisted;
+      const normalized = persisted.state === 'paused' ? { ...persisted, state: 'active' as const } : persisted;
+      if (persisted.state === 'paused') {
+        this.persistence?.saveSessionActiveLogicalTask?.(normalized);
+      }
+      this.sessionAnchors.set(sessionId, normalized);
+      return normalized;
     }
-    return this.sessionAnchors.get(sessionId);
+    const cached = this.sessionAnchors.get(sessionId);
+    return cached?.state === 'paused' ? { ...cached, state: 'active' } : cached;
   }
 
   /** 绑定并同步持久化会话活跃逻辑任务锚点。 */
@@ -850,15 +749,11 @@ export class TaskBudgetLedger {
     };
   }
 
-  /** 在本轮正常结束且未触发预算暂停时，将锚点标记为 completed。 */
+  /** 在本轮正常结束时将锚点标记为 completed（已移除预算暂停态）。 */
   markSessionTaskCompleted(sessionId: string, logicalTaskId: string) {
     const anchor = this.getSessionAnchor(sessionId);
     if (anchor && anchor.logicalTaskId !== logicalTaskId) return;
     const record = this.loadRecord(logicalTaskId);
-    if (record?.status === 'paused') {
-      this.bindSessionLogicalTask(sessionId, logicalTaskId, 'paused', inferSourceKind(logicalTaskId, record.kind));
-      return;
-    }
     this.bindSessionLogicalTask(sessionId, logicalTaskId, 'completed', inferSourceKind(logicalTaskId, record?.kind));
   }
 
@@ -1199,7 +1094,6 @@ export class TaskBudgetLedger {
     const record = this.loadRecord(logicalTaskId);
     if (!record) return undefined;
     const { knownCostUsd, costStatus } = this.costStatusOf(record);
-    const maxCost = record.limits.maxCostUsd ?? null;
     const cacheCoverage = this.cacheCoverageOf(record);
     const cacheHitRate = computeWeightedHitRate(
       record.cacheReadTokens,
@@ -1208,49 +1102,29 @@ export class TaskBudgetLedger {
     );
     const guarded = this.guardedTotals(record);
     const inFlight = this.activeTotals(record);
-    const hasVerifiedPricingSource = Boolean(this.pricingResolver || this.unifiedPricingResolver) ||
-      (record.requests > 0 && !record.unverifiedPricingSeen);
-    const hardCostGuaranteed = record.controlMode === 'enforced_pre_request' &&
-      hasVerifiedPricingSource &&
-      !record.unknownPriceSeen &&
-      !record.unverifiedPricingSeen &&
-      !record.estimatedInputSeen &&
-      !record.estimatedOutputBoundSeen &&
-      record.unknownCostRequests === 0 &&
-      record.usageUnknownRequests === 0;
-    const budgetGuardKind: TaskBudgetSnapshot['budgetGuardKind'] =
-      record.controlMode === 'advisory_stream'
-        ? 'advisory_stream'
-        : hardCostGuaranteed
-          ? 'exact_known_pricing'
-          : 'estimated_pre_request';
-    const hasConfiguredCostLimit = maxCost !== null && maxCost > 0;
-    const limitsConfigured = hasConfiguredCostLimit;
     const anomalyWarnings: string[] = [];
     if (
-      !limitsConfigured &&
       record.uncachedInputTokens >= ANOMALY_UNCACHED_TOKEN_THRESHOLD &&
       cacheHitRate !== null &&
       cacheHitRate < ANOMALY_LOW_CACHE_HIT_RATE_PERCENT
     ) {
       anomalyWarnings.push(
-        `异常消耗预警（仅提醒不暂停）：当前未命中输入已达 ${record.uncachedInputTokens.toLocaleString()} Token，且缓存命中率仅 ${cacheHitRate.toFixed(1)}%。`,
+        `异常消耗提示（仅统计不暂停）：当前未命中输入已达 ${record.uncachedInputTokens.toLocaleString()} Token，且缓存命中率仅 ${cacheHitRate.toFixed(1)}%。`,
       );
     }
     return {
       logicalTaskId: record.logicalTaskId,
-      status: record.status,
+      status: 'ok',
       controlMode: record.controlMode,
-      hardCostGuaranteed,
-      budgetGuardKind,
-      limitsConfigured,
+      hardCostGuaranteed: false,
+      budgetGuardKind: record.controlMode === 'advisory_stream' ? 'advisory_stream' : 'estimated_pre_request',
+      limitsConfigured: false,
       ...(anomalyWarnings.length ? { anomalyWarnings } : {}),
       limits: {
-        ...record.limits,
         maxGenerationRequests: null,
         maxTotalInputTokens: null,
         maxUncachedInputTokens: null,
-        maxCostUsd: hasConfiguredCostLimit ? maxCost : null,
+        maxCostUsd: null,
       },
       used: {
         agentExecutions: record.agentExecutions,
@@ -1291,13 +1165,9 @@ export class TaskBudgetLedger {
         generationRequests: null,
         totalInputTokens: null,
         uncachedInputTokens: null,
-        costUsd: hasConfiguredCostLimit && knownCostUsd !== null
-          ? Math.max(0, Math.round((maxCost - guarded.costUsd) * 1_000_000) / 1_000_000)
-          : null,
+        costUsd: null,
       },
-      warningDimensions: record.warningDimensions.filter(dim => dim === 'cost_usd'),
-      ...(record.pauseDimension ? { pauseDimension: record.pauseDimension } : {}),
-      ...(record.pauseReason ? { pauseReason: record.pauseReason } : {}),
+      warningDimensions: [],
       ...(record.checkpointId ? { checkpointId: record.checkpointId } : {}),
       increaseHistory: record.increaseHistory.map(item => ({ ...item })),
       updatedAt: record.updatedAt,
@@ -1603,28 +1473,12 @@ export class TaskBudgetLedger {
     );
   }
 
-  /** 判断某逻辑任务当前是否已处于预算暂停态（用于派单/续跑前置拦截）。 */
-  isPaused(logicalTaskId: string): boolean {
-    return this.snapshot(logicalTaskId)?.status === 'paused';
-  }
-
-  /** 若已预算暂停则立即抛出 BudgetExhaustedError。 */
-  assertNotPaused(logicalTaskId: string) {
-    const snap = this.snapshot(logicalTaskId);
-    if (snap && snap.status === 'paused') {
-      throw new BudgetExhaustedError(
-        logicalTaskId,
-        snap.pauseDimension ?? 'cost_usd',
-        snap,
-        snap.pauseReason ?? '本次任务已达到用户设置的费用预算上限，已暂停后续执行；请确认追加或清除费用预算后继续',
-      );
-    }
-  }
-
-  /** 初始化或绑定任务预算上限（仅在尚无记录时生效，重启/重试绝不归零）。 */
-  ensureTask(ctx: TaskBudgetContext, limitsOverride?: Partial<TaskBudgetLimit>): TaskBudgetSnapshot {
-    const record = this.getOrCreate(ctx, limitsOverride);
-    this.persist(record);
+  /** 初始化或绑定逻辑任务统计账本（仅统计，不再设置任何本地用量限制）。 */
+  ensureTask(ctx: TaskBudgetContext): TaskBudgetSnapshot {
+    const record = this.getOrCreate(ctx);
+    try {
+      this.persist(record);
+    } catch { /* 统计落盘失败不阻断业务 */ }
     return this.snapshot(ctx.logicalTaskId)!;
   }
 
@@ -1677,49 +1531,6 @@ export class TaskBudgetLedger {
     return item;
   }
 
-  private checkDimension(
-    record: PersistedTaskBudgetRecord,
-    projected: { requests: number; inputTokens: number; uncachedTokens: number; costUsd: number },
-  ): TaskBudgetDimension | undefined {
-    const { limits } = record;
-    // 已彻底移除任务级请求次数与 Token 硬上限；仅当用户主动设置了正数费用预算时才触发拦截。
-    if (limits.maxCostUsd !== null && limits.maxCostUsd !== undefined && limits.maxCostUsd > 0 && projected.costUsd > limits.maxCostUsd) {
-      return 'cost_usd';
-    }
-    return undefined;
-  }
-
-  private evaluateWarnings(record: PersistedTaskBudgetRecord) {
-    const ratio = record.limits.warningRatio ?? 0.75;
-    const guarded = this.guardedTotals(record);
-    const maxCost = record.limits.maxCostUsd;
-    if (maxCost === null || maxCost === undefined || maxCost <= 0) return;
-    if (guarded.costUsd >= maxCost * ratio && !record.warningDimensions.includes('cost_usd')) {
-      record.warningDimensions.push('cost_usd');
-      const snap = this.snapshot(record.logicalTaskId)!;
-      this.onWarning?.(snap, 'cost_usd');
-    }
-  }
-
-  private pause(record: PersistedTaskBudgetRecord, dimension: TaskBudgetDimension, reason: string) {
-    const wasPaused = record.status === 'paused';
-    record.status = 'paused';
-    record.pauseDimension = dimension;
-    record.pauseReason = sanitizeReason(reason);
-    this.persist(record);
-    if (record.sessionId) {
-      this.bindSessionLogicalTask(
-        record.sessionId,
-        record.logicalTaskId,
-        'paused',
-        inferSourceKind(record.logicalTaskId, record.kind),
-      );
-    }
-    if (!wasPaused) {
-      this.onPaused?.(this.snapshot(record.logicalTaskId)!);
-    }
-  }
-
   private pushRecentRequest(record: PersistedTaskBudgetRecord, entry: PersistedBudgetRequestRecord) {
     record.recentRequests.push(entry);
     if (record.recentRequests.length > MAX_RECENT_REQUESTS) {
@@ -1747,18 +1558,16 @@ export class TaskBudgetLedger {
       maxOutputTokens?: number;
       /** 是否来自精确 tokenizer 计数；默认 false（近似估算将按保守安全系数上浮并禁用硬保证宣称）。 */
       inputTokenExact?: boolean;
-      /** 单价是否来自实际供应商连接的已确认费率；默认 false（参考目录单价仅作估算保护）。 */
+      /** 单价是否来自实际供应商连接的已确认费率；默认 false（参考目录单价仅作估算统计）。 */
       pricingVerified?: boolean;
-      limitsOverride?: Partial<TaskBudgetLimit>;
     } = {},
   ): TaskBudgetReservation {
-    const record = this.getOrCreate(ctx, options.limitsOverride);
+    const record = this.getOrCreate(ctx);
     const estInput = Math.max(0, Math.trunc(options.estimatedInputTokens ?? 0));
     const inputTokenExact = options.inputTokenExact === true;
     if (!inputTokenExact) {
       record.estimatedInputSeen = true;
     }
-    // 发送前硬预算一律按冷启动 100% 未命中保守预留，禁止借用旧模型高缓存命中率。
     const estUncached = this.estimateUncachedTokens(record, estInput, options.estimatedUncachedTokens);
     const explicitMaxOut = typeof options.maxOutputTokens === 'number' && Number.isFinite(options.maxOutputTokens) && options.maxOutputTokens > 0
       ? Math.trunc(options.maxOutputTokens)
@@ -1766,7 +1575,6 @@ export class TaskBudgetLedger {
     const explicitEstOut = typeof options.estimatedOutputTokens === 'number' && Number.isFinite(options.estimatedOutputTokens) && options.estimatedOutputTokens >= 0
       ? Math.trunc(options.estimatedOutputTokens)
       : undefined;
-    const conservativeOutput = explicitMaxOut ?? explicitEstOut ?? DEFAULT_CONSERVATIVE_OUTPUT_RESERVE;
     if (explicitMaxOut === undefined && explicitEstOut === undefined) {
       record.estimatedOutputBoundSeen = true;
     }
@@ -1811,68 +1619,9 @@ export class TaskBudgetLedger {
         };
       }
     }
-    const estCostUsd = pricing
-      ? computeConservativeReserveCostUsd(pricing, {
-          estimatedInputTokens: estInput,
-          estimatedUncachedTokens: estUncached,
-          conservativeOutputTokens: conservativeOutput,
-          inputTokenExact,
-        })
-      : 0;
+    const estCostUsd = 0;
     if (!pricing) {
       record.unknownPriceSeen = true;
-    }
-
-    if (record.status === 'paused') {
-      const snap = this.snapshot(record.logicalTaskId)!;
-      this.pushRecentRequest(record, {
-        requestId: options.requestId ?? `blocked-${randomUUID()}`,
-        at: new Date().toISOString(),
-        phase: ctx.phase,
-        stageId: ctx.stageId,
-        harnessId: ctx.harnessId,
-        modelSource: ctx.modelSource,
-        providerName: ctx.providerName,
-        modelId: ctx.modelId,
-        source: 'relay',
-        cacheReported: false,
-        outcome: 'blocked',
-        retryReason: ctx.retryReason,
-      });
-      throw new BudgetExhaustedError(
-        record.logicalTaskId,
-        record.pauseDimension ?? 'cost_usd',
-        snap,
-        record.pauseReason ?? '本次任务已达到用户设置的费用预算上限，已拦截新模型请求；请追加或清除费用预算后继续',
-      );
-    }
-
-    const guarded = this.guardedTotals(record);
-    const inFlight = this.activeTotals(record);
-    const exceeded = this.checkDimension(record, {
-      requests: guarded.requests + inFlight.requests + 1,
-      inputTokens: guarded.inputTokens + inFlight.inputTokens + estInput,
-      uncachedTokens: guarded.uncachedTokens + inFlight.uncachedTokens + estUncached,
-      costUsd: guarded.costUsd + inFlight.costUsd + estCostUsd,
-    });
-    if (exceeded) {
-      const reason = `已达到任务级${dimensionLabels[exceeded]}硬上限，已阻止新的模型生成请求并保留当前改动与恢复点。请确认增加预算后继续。`;
-      this.pause(record, exceeded, reason);
-      this.pushRecentRequest(record, {
-        requestId: options.requestId ?? `blocked-${randomUUID()}`,
-        at: new Date().toISOString(),
-        phase: ctx.phase,
-        stageId: ctx.stageId,
-        harnessId: ctx.harnessId,
-        modelSource: ctx.modelSource,
-        providerName: ctx.providerName,
-        modelId: ctx.modelId,
-        source: 'relay',
-        cacheReported: false,
-        outcome: 'blocked',
-        retryReason: ctx.retryReason,
-      });
-      throw new BudgetExhaustedError(record.logicalTaskId, exceeded, this.snapshot(record.logicalTaskId)!, reason);
     }
 
     const reservationId = randomUUID();
@@ -1913,14 +1662,19 @@ export class TaskBudgetLedger {
     record.inFlightReservations.push(persistedEntry);
     try {
       this.persistStrict(record);
-    } catch (error) {
-      // 写库失败立即回滚内存预留并抛出异常，严禁吞错放行上游请求。
+    } catch {
+      // 纯统计持久化失败仅降级标记不完整并清理本次在途内存记录，绝不阻止模型请求发出。
       this.reservations.delete(reservationId);
       this.removePersistedReservation(record, reservationId);
-      throw new ApiError(
-        50001,
-        `无法持久化任务预算预留，已阻止模型请求以防预算失控：${error instanceof Error ? error.message : String(error)}`,
-      );
+      record.usageUnknownRequests += 1;
+      return {
+        reservationId,
+        logicalTaskId: record.logicalTaskId,
+        requestId: options.requestId,
+        updateStream: () => { /* 统计降级空操作 */ },
+        settle: () => { /* 统计降级空操作 */ },
+        cancel: () => { /* 统计降级空操作 */ },
+      };
     }
 
     return {
@@ -1940,7 +1694,7 @@ export class TaskBudgetLedger {
         if (read !== undefined) reservation.streamCacheReadTokens = Math.max(reservation.streamCacheReadTokens, read);
         if (creation !== undefined) reservation.streamCacheCreationTokens = Math.max(reservation.streamCacheCreationTokens, creation);
         if (output !== undefined) reservation.streamOutputTokens = Math.max(reservation.streamOutputTokens, output);
-        // 流式阶段严格沿用请求启动时冻结的价格快照，禁止重查最新费率。
+        // 流式阶段严格沿用请求启动时冻结的价格快照，仅更新统计不触发任何暂停。
         const streamCostResult = computeNormalizedRequestCost(reservation.pricingSnapshot ?? undefined, {
           inputTokens: reservation.streamInputTokens || undefined,
           uncachedInputTokens: reservation.streamUncachedTokens || undefined,
@@ -1952,17 +1706,6 @@ export class TaskBudgetLedger {
         });
         if (reservation.pricingSnapshot?.currency === 'USD' && streamCostResult.total !== null) {
           reservation.streamCostUsd = Math.max(reservation.streamCostUsd, streamCostResult.total);
-        }
-        const g = this.guardedTotals(record);
-        const liveTotals = this.activeTotals(record);
-        const dim = this.checkDimension(record, {
-          requests: g.requests + liveTotals.requests,
-          inputTokens: g.inputTokens + liveTotals.inputTokens,
-          uncachedTokens: g.uncachedTokens + liveTotals.uncachedTokens,
-          costUsd: g.costUsd + liveTotals.costUsd,
-        });
-        if (dim) {
-          this.pause(record, dim, `流式用量实时达到任务级${dimensionLabels[dim]}硬上限，已触发预算暂停并禁止后续请求。`);
         }
       },
       settle: usage => {
@@ -1980,7 +1723,9 @@ export class TaskBudgetLedger {
         reservation.settled = true;
         this.reservations.delete(reservationId);
         this.removePersistedReservation(record, reservationId);
-        this.persist(record);
+        try {
+          this.persist(record);
+        } catch { /* 统计落盘失败不影响取消 */ }
       },
     };
   }
@@ -2743,22 +2488,9 @@ export class TaskBudgetLedger {
       this.applyReconciledDelta(record, reservation.context, turnKey);
     }
 
-    this.evaluateWarnings(record);
-    const guarded = this.guardedTotals(record);
-    const exceeded = this.checkDimension(record, {
-      requests: guarded.requests,
-      inputTokens: guarded.inputTokens,
-      uncachedTokens: guarded.uncachedTokens,
-      costUsd: guarded.costUsd,
-    });
-    if (exceeded && record.status !== 'paused') {
-      this.pause(record, exceeded, `任务已达到${dimensionLabels[exceeded]}硬上限，已停止后续请求并保留当前改动与检查点。`);
-      return;
-    }
-    if (record.warningDimensions.length > 0 && record.status === 'ok') {
-      record.status = 'warning';
-    }
-    this.persist(record);
+    try {
+      this.persist(record);
+    } catch { /* 纯统计写入失败不阻断任务执行 */ }
   }
 
   /**
@@ -2771,7 +2503,7 @@ export class TaskBudgetLedger {
     ctx: TaskBudgetContext,
     turnKey: string,
     totals: Omit<RequestUsageInput, 'requestId' | 'turnKey'>,
-  ): { paused: boolean; error?: BudgetExhaustedError; snapshot: TaskBudgetSnapshot; deltaApplied: boolean } {
+  ): { paused: false; snapshot: TaskBudgetSnapshot; deltaApplied: boolean } {
     const observedCtx: TaskBudgetContext = {
       ...ctx,
       controlMode: ctx.controlMode ?? 'advisory_stream',
@@ -2879,46 +2611,23 @@ export class TaskBudgetLedger {
       };
       pruneMapObject(record.reconciledTurns, MAX_RECONCILED_TURNS);
       deltaApplied = this.applyReconciledDelta(record, observedCtx, turnKey);
-      this.evaluateWarnings(record);
-      const guarded = this.guardedTotals(record);
-      const exceeded = this.checkDimension(record, {
-        requests: guarded.requests,
-        inputTokens: guarded.inputTokens,
-        uncachedTokens: guarded.uncachedTokens,
-        costUsd: guarded.costUsd,
-      });
-      if (exceeded && record.status !== 'paused') {
-        this.pause(record, exceeded, `终态对账用量达到任务级${dimensionLabels[exceeded]}硬上限，已停止后续执行。`);
-      } else {
+      try {
         this.persist(record);
-      }
+      } catch { /* 纯统计写入失败不阻断执行 */ }
     }
 
     const snap = this.snapshot(record.logicalTaskId)!;
-    if (snap.status === 'paused') {
-      return {
-        paused: true,
-        error: new BudgetExhaustedError(
-          record.logicalTaskId,
-          snap.pauseDimension ?? 'cost_usd',
-          snap,
-          snap.pauseReason ?? '外部引擎终态用量已达到用户设置的费用预算上限',
-        ),
-        snapshot: snap,
-        deltaApplied,
-      };
-    }
     return { paused: false, snapshot: snap, deltaApplied };
   }
 
   /**
    * 供外部原生 CLI（绕过本机 Relay）在流式回调中实时入账。
-   * 强制标记 controlMode='advisory_stream'，按 requestId 跨重启幂等合并去重。
+   * 仅作统计与对账，按 requestId 跨重启幂等合并去重，绝不触发任务暂停。
    */
   recordObservedUsage(
     ctx: TaskBudgetContext,
     usage: RequestUsageInput,
-  ): { paused: boolean; error?: BudgetExhaustedError; snapshot: TaskBudgetSnapshot } {
+  ): { paused: false; snapshot: TaskBudgetSnapshot } {
     const observedCtx: TaskBudgetContext = {
       ...ctx,
       controlMode: ctx.controlMode ?? 'advisory_stream',
@@ -2945,149 +2654,10 @@ export class TaskBudgetLedger {
     if (obsPricing && !obsPricing.verified) record.unverifiedPricingSeen = true;
     this.commitSettledRequest(record, reservation, { ...usage, requestId }, obsPricing?.pricing, false, Boolean(obsPricing?.verified));
     const snap = this.snapshot(record.logicalTaskId)!;
-    if (snap.status === 'paused') {
-      const error = new BudgetExhaustedError(
-        record.logicalTaskId,
-        snap.pauseDimension ?? 'cost_usd',
-        snap,
-        snap.pauseReason ?? '外部引擎实时用量已达到用户设置的费用预算上限，已尽早中止执行并保留当前进度',
-      );
-      return { paused: true, error, snapshot: snap };
-    }
     return { paused: false, snapshot: snap };
   }
 
-  /**
-   * 仅保留用户主动设置的费用预算（传 null 表示清除费用上限，仅保留统计与异常预警）。
-   * 任何 Token 或请求次数上限均已永久移除并保持为 null。
-   */
-  configureBudget(
-    logicalTaskId: string,
-    patch: {
-      maxCostUsd?: number | null;
-      reason?: string;
-    },
-    conversion?: { targetCurrency: string; fallbackRates?: readonly ExchangeRateRef[] },
-  ): TaskBudgetSnapshot {
-    const record = this.loadRecord(logicalTaskId);
-    if (!record) throw new ApiError(40401, '未找到对应的任务预算账本');
-    record.limits.maxGenerationRequests = null;
-    record.limits.maxTotalInputTokens = null;
-    record.limits.maxUncachedInputTokens = null;
-    record.userConfiguredLimits ??= {};
-    delete record.userConfiguredLimits.maxTotalInputTokens;
-    delete record.userConfiguredLimits.maxUncachedInputTokens;
-
-    if (patch.maxCostUsd !== undefined) {
-      if (patch.maxCostUsd === null) {
-        record.limits.maxCostUsd = null;
-        delete record.userConfiguredLimits.maxCostUsd;
-      } else {
-        if (typeof patch.maxCostUsd !== 'number' || !Number.isFinite(patch.maxCostUsd) || patch.maxCostUsd <= 0) {
-          throw new ApiError(40001, '费用预算上限必须为正数');
-        }
-        record.limits.maxCostUsd = Math.round(patch.maxCostUsd * 1_000_000) / 1_000_000;
-        record.userConfiguredLimits.maxCostUsd = true;
-      }
-    }
-
-    const guarded = this.guardedTotals(record);
-    const inFlight = this.activeTotals(record);
-    const ratio = record.limits.warningRatio ?? 0.75;
-    record.warningDimensions = [];
-    if (record.limits.maxCostUsd !== null && record.limits.maxCostUsd !== undefined && record.limits.maxCostUsd > 0 && guarded.costUsd >= record.limits.maxCostUsd * ratio) {
-      record.warningDimensions.push('cost_usd');
-    }
-    const stillExceeded = this.checkDimension(record, {
-      requests: guarded.requests + inFlight.requests,
-      inputTokens: guarded.inputTokens + inFlight.inputTokens,
-      uncachedTokens: guarded.uncachedTokens + inFlight.uncachedTokens,
-      costUsd: guarded.costUsd + inFlight.costUsd,
-    });
-    if (!stillExceeded) {
-      const wasPaused = record.status === 'paused';
-      record.status = record.warningDimensions.length > 0 ? 'warning' : 'ok';
-      record.pauseDimension = undefined;
-      record.pauseReason = undefined;
-      if (wasPaused && record.sessionId) {
-        this.bindSessionLogicalTask(
-          record.sessionId,
-          record.logicalTaskId,
-          'resumed_after_increase',
-          inferSourceKind(record.logicalTaskId, record.kind),
-        );
-      }
-    } else if (record.status === 'paused') {
-      record.pauseDimension = stillExceeded;
-      record.pauseReason = `当前已超出用户设置的${dimensionLabels[stillExceeded]}上限，请调整费用预算后继续。`;
-    }
-    this.persist(record);
-    return this.snapshot(logicalTaskId, conversion)!;
-  }
-
-  /**
-   * 仅允许在用户明确追加费用预算后提升费用上限并解除暂停状态。
-   * 已彻底移除 Token 与请求次数增额逻辑（旧调用传废弃字段且未暂停时无害返回当前快照）。
-   */
-  increaseBudget(
-    logicalTaskId: string,
-    delta: {
-      addedCostUsd?: number;
-      reason?: string;
-    },
-    conversion?: { targetCurrency: string; fallbackRates?: readonly ExchangeRateRef[] },
-  ): TaskBudgetSnapshot {
-    const record = this.loadRecord(logicalTaskId);
-    if (!record) throw new ApiError(40401, '未找到对应的任务预算账本');
-    const addCost = typeof delta.addedCostUsd === 'number' && Number.isFinite(delta.addedCostUsd) && delta.addedCostUsd > 0
-      ? delta.addedCostUsd : 0;
-    if (!addCost) {
-      if (record.status !== 'paused') {
-        return this.snapshot(logicalTaskId, conversion)!;
-      }
-      throw new ApiError(40001, '已彻底移除 Token 与请求次数上限，请增加正数费用预算（addedCostUsd）或清除费用预算后再继续');
-    }
-    record.limits.maxGenerationRequests = null;
-    record.limits.maxTotalInputTokens = null;
-    record.limits.maxUncachedInputTokens = null;
-    record.userConfiguredLimits ??= {};
-    delete record.userConfiguredLimits.maxTotalInputTokens;
-    delete record.userConfiguredLimits.maxUncachedInputTokens;
-    record.limits.maxCostUsd = (record.limits.maxCostUsd ?? record.knownCostSumUsd) + addCost;
-    record.userConfiguredLimits.maxCostUsd = true;
-    record.increaseHistory.push({
-      at: new Date().toISOString(),
-      addedCostUsd: addCost,
-      ...(delta.reason ? { reason: sanitizeReason(delta.reason) } : {}),
-    });
-    const guarded = this.guardedTotals(record);
-    const stillExceeded = this.checkDimension(record, {
-      requests: guarded.requests,
-      inputTokens: guarded.inputTokens,
-      uncachedTokens: guarded.uncachedTokens,
-      costUsd: guarded.costUsd,
-    });
-    if (!stillExceeded) {
-      record.status = 'ok';
-      record.pauseDimension = undefined;
-      record.pauseReason = undefined;
-      if (record.sessionId) {
-        this.bindSessionLogicalTask(
-          record.sessionId,
-          record.logicalTaskId,
-          'resumed_after_increase',
-          inferSourceKind(record.logicalTaskId, record.kind),
-        );
-      }
-    } else {
-      record.pauseDimension = stillExceeded;
-      record.pauseReason = `增加费用预算后仍超出${dimensionLabels[stillExceeded]}上限，请继续提高费用额度或清除预算。`;
-    }
-    this.persist(record);
-    return this.snapshot(logicalTaskId, conversion)!;
-  }
-
-  /** 导出脱敏后的成本与缓存前缀诊断 JSON（严禁含 API Key、鉴权头、源码或工具正文）。 */
+  /** 导出脱敏后的用量、费用与缓存前缀诊断 JSON（严禁含 API Key、鉴权头、源码或工具正文）。 */
   exportDiagnostics(logicalTaskId: string, appVersion = VERSION): TaskBudgetDiagnosticsReport | undefined {
     const snap = this.snapshot(logicalTaskId);
     const record = this.loadRecord(logicalTaskId);
@@ -3139,10 +2709,7 @@ export class TaskBudgetLedger {
         hasCacheControl: item.hasCacheControl,
       })),
       continuityEvents: this.prefixStore?.listContinuity(logicalTaskId) ?? [],
-      notice: '本报告已脱敏，不含 API Key、鉴权头、源码正文或工具正文；simulatedPrefixRatio 为本地出站前缀模拟比对指标，真实缓存命中率以厂商 usage 上报为准。' +
-        (snap.hardCostGuaranteed
-          ? ''
-          : ' 当前费用保护基于参考单价与发送前保守估算（含缓存写入溢价）或存在未知单价/缺失 usage，不构成账单级精确硬费用保证。'),
+      notice: '本报告已脱敏，不含 API Key、鉴权头、源码正文或工具正文；simulatedPrefixRatio 为本地出站前缀模拟比对指标，真实缓存命中率以厂商 usage 上报为准。CreaOne 仅统计用量与参考费用，不设本地用量限制。',
     };
   }
 }

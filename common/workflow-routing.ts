@@ -1,11 +1,10 @@
 import type {
-  WorkflowGraphRecord, WorkflowGraphNode, WorkflowGraphEdge, WorkflowReviewIssue, WorkflowRun, WorkflowRunMode,
+  WorkflowGraphRecord, WorkflowGraphNode, WorkflowGraphEdge, WorkflowReviewIssue, WorkflowRunMode,
 } from '../src/shared/contract.ts';
 
 export type Implementer = 'frontend' | 'backend';
 export type Routing = {
   first: Implementer | 'independent';
-  maxRevisions: number;
   frontend: boolean;
   backend: boolean;
 };
@@ -109,7 +108,6 @@ export function routingError(graph: WorkflowGraphRecord): string | undefined {
   }
   if (required.size) return '缺少必要的阶段连线，请检查规划、确认、实现、合并、审测和交付。';
   if (graph.execution) {
-    if (seen.has('gate/planner') !== (graph.execution.maxRevisions > 0)) return '重新规划次数与门禁回跳连线不一致。';
     for (const role of ['gate', 'reviewer']) {
       const node = graph.nodes.find(item => item.role === role)!;
       const exits = graph.edges.filter(edge => edge.kind === 'loop' && edge.from === node.id);
@@ -128,30 +126,26 @@ export function readRouting(graph: WorkflowGraphRecord): Routing {
   if (isUnifiedWorkflow(graph)) {
     return {
       first: 'independent',
-      maxRevisions: graph.execution?.maxRevisions ?? 2,
       frontend: has('reviewer', 'frontend'),
       backend: false,
     };
   }
   return {
     first: has('frontend', 'backend') ? 'frontend' : has('backend', 'frontend') ? 'backend' : 'independent',
-    maxRevisions: graph.execution?.maxRevisions ?? 2,
     frontend: graph.execution ? has('reviewer', 'frontend') : legacyFix,
     backend: graph.execution ? has('reviewer', 'backend') : legacyFix,
   };
 }
 
-export function applyRouting(graph: WorkflowGraphRecord, rules: Routing, rounds: number): WorkflowGraphRecord {
+export function applyRouting(graph: WorkflowGraphRecord, rules: Routing): WorkflowGraphRecord {
   const id = (name: Role) => graph.nodes.find(node => node.role === name)!.id;
   const unified = isUnifiedWorkflow(graph);
   const activeImplementers = unified ? ['frontend'] as const : implementers;
   const edges: WorkflowGraphEdge[] = graph.edges.filter(edge => {
     if (edge.kind === 'normal' && !unified && implementers.some(role =>
       edge.from === id(role) && edge.to === id(role === 'frontend' ? 'backend' : 'frontend'))) return false;
-    if (edge.kind === 'loop' && (edge.from === id('gate') || edge.from === id('reviewer'))) {
-      return !activeImplementers.some(role =>
-        (edge.from === id('reviewer') && edge.to === id(role)) ||
-        (edge.from === id('gate') && edge.to === id('planner')));
+    if (edge.kind === 'loop' && edge.from === id('reviewer')) {
+      return !activeImplementers.some(role => edge.to === id(role));
     }
     return true;
   });
@@ -162,16 +156,16 @@ export function applyRouting(graph: WorkflowGraphRecord, rules: Routing, rounds:
     edges.push({ id: edgeId, from: id(from), to: id(to), kind, label });
   };
   if (!unified && rules.first !== 'independent') add(rules.first, rules.first === 'frontend' ? 'backend' : 'frontend', rules.first === 'frontend' ? '前端先行' : '后端先行', 'normal');
-  if (rules.maxRevisions) add('gate', 'planner', '修改方案 · 最多 ' + rules.maxRevisions + ' 次');
   if (rules.frontend) add('reviewer', 'frontend', unified ? '审查问题返工' : '前端问题返工');
   if (!unified && rules.backend) add('reviewer', 'backend', '后端问题返工');
   const nodes = graph.nodes.map((node): WorkflowGraphNode => {
-    if (node.role === 'gate') return { ...node, onFail: rules.maxRevisions ? `loop-to:${id('planner')}` : 'block' };
-    if (node.role === 'reviewer') return { ...node, maxRounds: rounds,
+    if (node.role === 'reviewer') return { ...node,
       onFail: rules.frontend || rules.backend ? `loop-to:${id(rules.frontend ? 'frontend' : 'backend')}` : 'block' };
     return node;
   });
-  return { ...graph, execution: { ...graph.execution, maxRevisions: rules.maxRevisions }, nodes, edges };
+  // 旧图的 maxRevisions 只作历史字段，不再写入新规则，也不据此增删门禁回跳连线。
+  const { maxRevisions: _legacyMaxRevisions, ...execution } = graph.execution ?? {};
+  return { ...graph, execution, nodes, edges };
 }
 
 export function implementationGroups(graph: WorkflowGraphRecord | undefined, roles: Implementer[]): Implementer[][] {
@@ -276,10 +270,9 @@ export function trialIssues(trial: Trial, active: Implementer[]): WorkflowReview
 }
 
 export function trialRoute(graph: WorkflowGraphRecord, mode: WorkflowRunMode, trial: Trial,
-  profile: { requirePlanApproval: boolean; maxReviewRounds: number; haltOnContractConflict: boolean; haltOnRepeatedError: boolean }) {
+  profile: { requirePlanApproval: boolean; haltOnContractConflict: boolean; haltOnRepeatedError: boolean }) {
   const steps: string[] = [];
   const node = (role: Role) => graph.nodes.find(item => item.role === role);
-  const rounds = node('reviewer')?.maxRounds ?? profile.maxReviewRounds;
   const approval = node('gate')?.requireApproval ?? profile.requirePlanApproval;
   const unified = isUnifiedWorkflow(graph);
   const names = { frontend: '前端', backend: '后端' };
@@ -296,28 +289,20 @@ export function trialRoute(graph: WorkflowGraphRecord, mode: WorkflowRunMode, tr
     if (approval) {
       steps.push('人工确认');
       if (trial === 'revise') {
-        for (let n = 0; n < (graph.execution?.maxRevisions ?? 0); n++) steps.push('重规划 ' + (n + 1), '人工确认');
-        return [...steps, '达到重规划上限，停止'];
+        // 用户主动修订没有次数上限：每次修订后都必须重新等待人工确认。
+        steps.push('重规划', '人工确认');
       }
     }
     implement(participants(mode, graph), '实现');
   }
-  for (let round = 1; round <= rounds; round++) {
+  for (let round = 1; ; round++) {
     steps.push(...reviewChecks(graph).map(check => check.title), '审测 ' + round);
     if (trial === 'pass' || trial === 'revise' || (round > 1 && trial !== 'repeat')) return [...steps, '交付'];
     if (trial === 'contract' && profile.haltOnContractConflict) return [...steps, '契约冲突，停止'];
     if (round > 1 && trial === 'repeat' && profile.haltOnRepeatedError) return [...steps, '问题重复，停止'];
     const roles = fixTargetsForIssues(graph, mode, trialIssues(trial, participants(mode, graph)));
     if (!roles) return [...steps, '需要人工处理，停止'];
-    if (round === rounds) return [...steps, '达到审测上限，停止'];
+    if (round > 1 && trial === 'repeat') return [...steps, '继续按实际进展返工，无固定次数上限'];
     implement(roles, '返工');
   }
-  return steps;
-}
-
-export function remainingRevisions(run?: WorkflowRun | null) {
-  const limit = run?.graphSnapshot?.execution?.maxRevisions;
-  if (!run || limit === undefined) return undefined;
-  const plans = run.stages.filter(stage => stage.phase === 'planning' && stage.status === 'completed').length;
-  return Math.max(0, limit - Math.max(0, plans - 1));
 }

@@ -1179,7 +1179,10 @@ test('OMP 入口解析：优先 PATH 的 omp；只认 omp 安装目录里的 pi 
   const entry = resolveHarnessExecutable('omp', config);
   assert.equal(entry, realpathSync.native(alias));
   const adapter = new AcpAdapter(
-    { id: 'omp', name: 'Oh My Pi (ACP)', command: 'omp', args: [...OMP_ACP_ARGS], presetId: 'omp' });
+    {
+      id: 'omp', name: 'Oh My Pi (ACP)', command: 'omp', args: [...OMP_ACP_ARGS], presetId: 'omp',
+      readEnv: () => (process.env.FAKE_OMP_VERSION ? { FAKE_OMP_VERSION: process.env.FAKE_OMP_VERSION } : {}),
+    });
   // 入口的 --version 不是 omp/<版本>：不做 ACP 握手，提示填写 omp 绝对路径。
   process.env.FAKE_OMP_VERSION = 'pi/9.9.9';
   const wrong = await adapter.probe({}, AbortSignal.timeout(20000));
@@ -1245,8 +1248,11 @@ test('低版本 OMP 握手失败时提示升级，不去掉受限参数', { time
   assert.equal(ompVersionOlderThan('18.20.3'), true);
   assert.equal(ompVersionOlderThan('19.3.0'), false);
   assert.equal(ompVersionOlderThan('20.1.0'), false);
-  const adapter = new AcpAdapter({ id: 'omp-old', name: 'Oh My Pi (ACP)', command: 'omp',
-    args: [...OMP_ACP_ARGS, '--omp-acp-unsupported'], presetId: 'omp' });
+  const adapter = new AcpAdapter({
+    id: 'omp-old', name: 'Oh My Pi (ACP)', command: 'omp',
+    args: [...OMP_ACP_ARGS, '--omp-acp-unsupported'], presetId: 'omp',
+    readEnv: () => (process.env.FAKE_OMP_VERSION ? { FAKE_OMP_VERSION: process.env.FAKE_OMP_VERSION } : {}),
+  });
   const info = await adapter.probe({ executablePath: wrapper }, AbortSignal.timeout(25000));
   assert.equal(info.available, false);
   assert.equal(info.probeStatus, 'handshake_failed');

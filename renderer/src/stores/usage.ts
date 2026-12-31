@@ -1,5 +1,5 @@
 import { createContext, useCallback, useState, type RefObject } from "react";
-import type { TaskBudgetSnapshot, TaskUsage } from "../types/contract";
+import type { TaskUsage } from "../types/contract";
 import { apiClient } from "../api/client";
 
 type UsageRow = TaskUsage & { receivedAt: number };
@@ -8,12 +8,10 @@ export const UsageContext = createContext<ReadonlyMap<string, UsageRow>>(empty);
 
 /** 任务用量面板的轻量动作上下文：保持 UsageContext 只读映射签名不变。 */
 export interface UsageActions {
-  patchBudgetSnapshot: (logicalTaskId: string, snapshot: TaskBudgetSnapshot) => void;
   refreshSessionUsage: (sessionId: string) => Promise<void>;
 }
 
 export const UsageActionsContext = createContext<UsageActions>({
-  patchBudgetSnapshot: () => {},
   refreshSessionUsage: async () => {},
 });
 
@@ -39,31 +37,5 @@ export function useUsageFeed(session: RefObject<string | null>, notify: (message
       if (id === session.current) notify("暂时无法同步任务用量", "error");
     }
   }, [session, updateUsage, notify]);
-  const patchBudgetSnapshot = useCallback((logicalTaskId: string, snapshot: TaskBudgetSnapshot) => {
-    setFeed(old => {
-      if (!old.rows.size) return old;
-      let changed = false;
-      const next = new Map(old.rows);
-      for (const [turnId, row] of old.rows) {
-        if (row.logicalTaskId !== logicalTaskId) continue;
-        changed = true;
-        next.set(turnId, {
-          ...row,
-          agentExecutions: snapshot.used.agentExecutions,
-          generationRequests: snapshot.used.generationRequests,
-          cacheReadTokens: snapshot.used.cacheReadTokens,
-          cacheCreationTokens: snapshot.used.cacheCreationTokens,
-          uncachedInputTokens: snapshot.used.uncachedInputTokens,
-          cacheHitRate: snapshot.used.cacheHitRate,
-          usageCompleteness: snapshot.used.usageCompleteness,
-          knownCostUsd: snapshot.used.knownCostUsd,
-          costStatus: snapshot.used.costStatus,
-          ...(snapshot.used.costSummary ? { costSummary: snapshot.used.costSummary } : {}),
-          budget: snapshot,
-        });
-      }
-      return changed ? { id: old.id, rows: next } : old;
-    });
-  }, []);
-  return { usage: feed.id === session.current ? feed.rows : empty, updateUsage, loadUsage, patchBudgetSnapshot };
+  return { usage: feed.id === session.current ? feed.rows : empty, updateUsage, loadUsage };
 }

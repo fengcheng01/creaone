@@ -219,7 +219,8 @@ import {
   resolveDefaultHarnessId,
   resolveHarnessDisplayMeta,
   resolveHarnessEffectiveModel,
-  resolveSelectedHarnessModel
+  resolveSelectedHarnessModel,
+  resolveSubagentStatus
 } from "../utils/harness";
 import {
   resolveAtomicHarnessSwitchPayload,
@@ -829,11 +830,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setToasts((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
-  const { usage, updateUsage, loadUsage, patchBudgetSnapshot } = useUsageFeed(activeSessionIdRef, pushToast);
+  const { usage, updateUsage, loadUsage } = useUsageFeed(activeSessionIdRef, pushToast);
   const usageActions = useMemo(() => ({
-    patchBudgetSnapshot,
     refreshSessionUsage: loadUsage,
-  }), [patchBudgetSnapshot, loadUsage]);
+  }), [loadUsage]);
   const [queue, setQueue] = useState<MessageQueue | null>(null);
   const applyQueue = useCallback((next: MessageQueue) => {
     if (next.sessionId !== activeSessionIdRef.current) return;
@@ -2821,6 +2821,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       },
       onSubagentCompleted: (p) => {
         if (activeSessionIdRef.current !== sid) return;
+        const status = resolveSubagentStatus(p);
+        const incomplete = p.incomplete === true || status === "partial";
+        const incompleteReason = typeof p.incompleteReason === "string" && p.incompleteReason ? p.incompleteReason : undefined;
+        const summaryTruncated = p.summaryTruncated === true;
+        const result = typeof p.result === "string" && p.result ? p.result : undefined;
         setChatEntries((prev) =>
           prev.map((e) => {
             if (e.turnId !== p.turnId || e.role !== "assistant") return e;
@@ -2831,10 +2836,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                   s.subagentId === p.subagentId
                     ? {
                         ...s,
-                        status: p.ok ? ("done" as const) : ("error" as const),
+                        status,
                         ok: p.ok,
                         summary: p.summary,
-                        durationMs: p.durationMs
+                        durationMs: p.durationMs,
+                        incomplete: incomplete || undefined,
+                        incompleteReason,
+                        summaryTruncated: summaryTruncated || undefined,
+                        result
                       }
                     : s
                 )
@@ -2845,10 +2854,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                     precedingTools: e.toolCalls.length,
                     role: p.role,
                     task: "",
-                    status: p.ok ? ("done" as const) : ("error" as const),
+                    status,
                     ok: p.ok,
                     summary: p.summary,
-                    durationMs: p.durationMs
+                    durationMs: p.durationMs,
+                    ...(incomplete ? { incomplete: true } : {}),
+                    ...(incompleteReason ? { incompleteReason } : {}),
+                    ...(summaryTruncated ? { summaryTruncated: true } : {}),
+                    ...(result ? { result } : {})
                   }
                 ];
             return { ...e, subagents: nextSubs };
@@ -6799,13 +6812,13 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [commitWorkflowRuns, pushToast]
   );
 
-  /** 从当前进度继续流水线（重跑审测→返工→交付）；extraRounds>0 时先提高审测轮次上限 */
+  /** 从当前进度继续流水线（重跑审测→返工→交付），是否继续由实际审测结论决定。 */
   const continueWorkflow = useCallback(
-    async (runId: string, extraRounds = 0): Promise<WorkflowRun | null> => {
+    async (runId: string): Promise<WorkflowRun | null> => {
       try {
-        const run = await apiClient.continueWorkflow(runId, extraRounds);
+        const run = await apiClient.continueWorkflow(runId);
         commitWorkflowRuns(run.sessionId, [run]);
-        pushToast(extraRounds > 0 ? `已提高审测轮次上限（+${extraRounds}）并继续流水线` : "已继续流水线（审测→返工→交付）");
+        pushToast("已继续流水线（审测→返工→交付）");
         return run;
       } catch (err) {
         const msg = err instanceof Error ? err.message : "继续流水线失败";
@@ -6842,7 +6855,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (input.decision === "approve") {
           pushToast("已确认规划方案，开始进入编码实现阶段");
         } else if (input.decision === "revise") {
-          pushToast(run.haltReason === "revision_limit" ? "重新规划次数已用尽，任务已停止" : "已提交修改建议，正在重新规划");
+          pushToast("已提交修改建议，正在重新规划");
         } else {
           pushToast("已取消本次编排流水线");
         }

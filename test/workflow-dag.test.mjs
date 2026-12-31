@@ -850,6 +850,179 @@ test('结构化审查按规则自动返工一次，并携带返工意见重跑�
   assert.equal(finished.state.reworkCounts['review-writer'], 1);
 });
 
+test('P1-4：相同审查意见且产物与输入均无变化时暂停，不再无限自动返工', async t => {
+  const { engine, calls } = engineFixture(t, () => '实现完成', {
+    waitTask: ({ call, result }) => {
+      if (call.role === '审查') {
+        result.summary = JSON.stringify({ decision: 'rework', targetId: 'writer', reason: '修正边界' });
+      }
+      return [result];
+    },
+  });
+  const graph = workflow([
+    node('writer', '实现', { access: 'serial_write' }),
+    node('review', '审查', { outputMode: 'review' }),
+  ], [['writer', 'review']], {
+    reworkRules: [{ id: 'review-writer', from: 'review', to: 'writer', maxReturns: 8, label: '修正实现' }],
+  });
+  const saved = engine.createTemplate(graph);
+  await engine.start('session', {
+    graphId: saved.graphId, revision: saved.revision, prompt: '实现并审查',
+    triggerSource: 'manual', triggerReason: '无进展返工测试',
+  });
+  const blocked = await until(() => engine.runs('session')[0], run => run.status === 'blocked');
+  assert.match(blocked.error, /未发生变化|无.*进展/u);
+  assert.equal(calls.filter(call => call.role === '实现').length, 2, '只能派发一次无进展返工');
+  assert.equal(calls.filter(call => call.role === '审查').length, 2);
+  assert.equal(blocked.state.reworkCounts['review-writer'], 1);
+  assert.equal(blocked.state.nodes.review.attempts.at(-1).reviewDecision, 'rework');
+  assert.equal(blocked.state.nodes.writer.output, '实现完成', '保留已有产物证据');
+});
+
+test('P1-2：serial_write 真实内容变化允许继续（同摘要/同增删行数/超100文件），无磁盘变化仅改轮次号必须暂停', async t => {
+  // 1) 同路径 value=1 -> value=2，摘要始终为“更新完成”，审查第 3 轮通过
+  let writerRound = 0;
+  let reviewCalls = 0;
+  const changed = engineFixture(t, call => {
+    if (call.role === '实现') {
+      writerRound++;
+      writeFileSync(join(changed.home, 'target.txt'), `value=${writerRound}\n`);
+      return '更新完成';
+    }
+    return '实现完成';
+  }, {
+    waitTask: ({ call, result }) => {
+      if (call.role === '实现') {
+        result.files = [{ filePath: 'target.txt', additions: 1, deletions: writerRound > 1 ? 1 : 0 }];
+      }
+      if (call.role === '审查') {
+        reviewCalls++;
+        result.summary = reviewCalls < 3
+          ? JSON.stringify({ decision: 'rework', targetId: 'writer', reason: '修正边界' })
+          : JSON.stringify({ decision: 'pass', reason: '已修复' });
+      }
+      return [result];
+    },
+  });
+  const graph = workflow([
+    node('writer', '实现', { access: 'serial_write' }),
+    node('review', '审查', { outputMode: 'review' }),
+  ], [['writer', 'review']], {
+    reworkRules: [{ id: 'review-writer', from: 'review', to: 'writer', maxReturns: 8, label: '修正实现' }],
+  });
+  const saved1 = changed.engine.createTemplate(graph);
+  await changed.engine.start('session', {
+    graphId: saved1.graphId, revision: saved1.revision, prompt: '同摘要真实改内容',
+    triggerSource: 'manual', triggerReason: 'P1-2 双向验证-正向',
+  });
+  const done = await until(() => changed.engine.runs('session')[0], run => run.status === 'completed' || run.status === 'blocked');
+  assert.equal(done.status, 'completed', done.error);
+  assert.equal(writerRound, 3, '真实内容每次变化（同摘要、同增删行数）必须允许继续返工');
+
+  // 2) 磁盘内容完全不变，摘要每轮改为“第 N 轮”，必须第 2 次审查即暂停且不再派单
+  let noisyRound = 0;
+  let noisyReviews = 0;
+  const noisy = engineFixture(t, call => {
+    if (call.role === '实现') {
+      noisyRound++;
+      if (noisyRound === 1) writeFileSync(join(noisy.home, 'fixed.txt'), 'unchanged\n');
+      return `第 ${noisyRound} 轮执行完成`;
+    }
+    return '实现完成';
+  }, {
+    waitTask: ({ call, result }) => {
+      if (call.role === '实现' && noisyRound === 1) {
+        result.files = [{ filePath: 'fixed.txt', additions: 1, deletions: 0 }];
+      }
+      if (call.role === '审查') {
+        noisyReviews++;
+        result.summary = noisyReviews < 6
+          ? JSON.stringify({ decision: 'rework', targetId: 'writer', reason: '修正边界' })
+          : JSON.stringify({ decision: 'pass', reason: '不应到达第 6 轮' });
+      }
+      return [result];
+    },
+  });
+  const saved2 = noisy.engine.createTemplate(graph);
+  await noisy.engine.start('session', {
+    graphId: saved2.graphId, revision: saved2.revision, prompt: '磁盘不变仅改摘要轮次号',
+    triggerSource: 'manual', triggerReason: 'P1-2 双向验证-反向',
+  });
+  const paused = await until(() => noisy.engine.runs('session')[0], run => run.status === 'blocked' || run.status === 'completed');
+  assert.equal(paused.status, 'blocked', '磁盘未变仅改轮次号必须识别为无实质变化并暂停');
+  assert.match(paused.error ?? '', /未发生变化/u);
+  assert.equal(noisyRound, 2, '暂停后不得继续派单');
+  assert.equal(noisyReviews, 2);
+
+  // 3) 超过展示 100 项限制的第 105 个文件变化仍能被识别
+  let manyRound = 0;
+  let manyReviews = 0;
+  const many = engineFixture(t, call => {
+    if (call.role === '实现') {
+      manyRound++;
+      if (manyRound === 1) {
+        for (let i = 1; i <= 105; i++) writeFileSync(join(many.home, `f-${String(i).padStart(3, '0')}.txt`), `v1-${i}\n`);
+      } else {
+        writeFileSync(join(many.home, 'f-105.txt'), `v${manyRound}-105\n`);
+      }
+      return '批量更新完成';
+    }
+    return '实现完成';
+  }, {
+    waitTask: ({ call, result }) => {
+      if (call.role === '实现') {
+        result.files = manyRound === 1
+          ? Array.from({ length: 105 }, (_, i) => ({
+            filePath: `f-${String(i + 1).padStart(3, '0')}.txt`, additions: 1, deletions: 0,
+          }))
+          : [{ filePath: 'f-105.txt', additions: 1, deletions: 1 }];
+      }
+      if (call.role === '审查') {
+        manyReviews++;
+        result.summary = manyReviews < 3
+          ? JSON.stringify({ decision: 'rework', targetId: 'writer', reason: '检查尾文件' })
+          : JSON.stringify({ decision: 'pass', reason: '已修复' });
+      }
+      return [result];
+    },
+  });
+  const saved3 = many.engine.createTemplate(graph);
+  await many.engine.start('session', {
+    graphId: saved3.graphId, revision: saved3.revision, prompt: '超过100文件变化检测',
+    triggerSource: 'manual', triggerReason: 'P1-2 超限文件',
+  });
+  const manyDone = await until(() => many.engine.runs('session')[0], run => run.status === 'completed' || run.status === 'blocked');
+  assert.equal(manyDone.status, 'completed', manyDone.error);
+  assert.equal(manyRound, 3);
+});
+
+test('P1-2：worktree_write 证据缺失时暂停并提示无法核验，不误报未变化也不自动通过', async t => {
+  const { engine, calls } = engineFixture(t, () => '写入完成', {
+    waitTask: ({ call, result }) => {
+      if (call.role === '审查') {
+        result.summary = JSON.stringify({ decision: 'rework', targetId: 'writer', reason: '修正边界' });
+      }
+      return [result];
+    },
+  });
+  const graph = workflow([
+    node('writer', '实现', { access: 'worktree_write' }),
+    { ...node('merge', '合并', { prompt: '' }), kind: 'merge', access: 'control' },
+    node('review', '审查', { outputMode: 'review' }),
+  ], [['writer', 'merge'], ['merge', 'review']], {
+    reworkRules: [{ id: 'review-writer', from: 'review', to: 'writer', maxReturns: 8, label: '修正实现' }],
+  });
+  const saved = engine.createTemplate(graph);
+  await engine.start('session', {
+    graphId: saved.graphId, revision: saved.revision, prompt: '缺少候选树证据',
+    triggerSource: 'manual', triggerReason: 'P1-2 证据缺失',
+  });
+  const blocked = await until(() => engine.runs('session')[0], run => run.status === 'blocked');
+  assert.match(blocked.error ?? '', /证据缺失|无法核验|缺少已完成/u);
+  assert.doesNotMatch(blocked.error ?? '', /未发生变化/u);
+  assert.equal(calls.filter(call => call.role === '实现').length, 1, '证据缺失时不得盲目继续派发返工');
+});
+
 test('审查返回普通文字时标记节点失败，显式重试只重跑审查节点', async t => {
   let first = true;
   const { engine, calls } = engineFixture(t, call => {
@@ -1263,4 +1436,254 @@ test('自由编排队列撤回在队列写入失败或运行写入失败时整�
   } finally {
     reopenedStore.close();
   }
+});
+
+test('P1-3：无关 unrelated.log 与其他节点改动不得掩盖返工空转；目标 delivery.log 与依赖变化允许继续且支持重启恢复', async t => {
+  const graph = workflow([
+    node('writer', '实现', { access: 'serial_write' }),
+    node('review', '审查', { outputMode: 'review' }),
+  ], [['writer', 'review']], {
+    reworkRules: [{ id: 'review-writer', from: 'review', to: 'writer', maxReturns: 8, label: '修正实现' }],
+  });
+
+  // 1) 复现场景：目标文件与摘要未变，审查节点每轮另行更新 unrelated.log → 第 2 次审查即识别空转并暂停（不跑满 6 轮）
+  let w1 = 0;
+  let r1 = 0;
+  const f1 = engineFixture(t, call => {
+    if (call.role === '实现') {
+      w1++;
+      if (w1 === 1) writeFileSync(join(f1.home, 'target.txt'), 'unchanged\n');
+      return '实现完成';
+    }
+    return '审查中';
+  }, {
+    waitTask: ({ call, result }) => {
+      if (call.role === '实现' && w1 === 1) {
+        result.files = [{ filePath: 'target.txt', additions: 1, deletions: 0 }];
+      }
+      if (call.role === '审查') {
+        r1++;
+        writeFileSync(join(f1.home, 'unrelated.log'), `review tick ${r1}\n`);
+        result.summary = r1 < 6
+          ? JSON.stringify({ decision: 'rework', targetId: 'writer', reason: '修正边界' })
+          : JSON.stringify({ decision: 'pass', reason: '不应到达第 6 轮' });
+      }
+      return [result];
+    },
+  });
+  const saved1 = f1.engine.createTemplate(graph);
+  await f1.engine.start('session', {
+    graphId: saved1.graphId, revision: saved1.revision, prompt: '验证无关日志不掩盖空转',
+    triggerSource: 'manual', triggerReason: 'P1-3 无关日志反例',
+  });
+  const paused1 = await until(() => f1.engine.runs('session')[0], run => run.status === 'blocked' || run.status === 'completed');
+  assert.equal(paused1.status, 'blocked', '目标未变仅更新 unrelated.log 必须识别空转并暂停');
+  assert.match(paused1.error ?? '', /未发生变化/u);
+  assert.equal(w1, 2, '第 2 次审查后不得再派发返工');
+  assert.equal(r1, 2);
+
+  // 2) 反向场景：目标交付日志 delivery.log 每轮变化 → 允许继续（绝不按扩展名全局排除 .log）
+  let w2 = 0;
+  let r2 = 0;
+  const f2 = engineFixture(t, call => {
+    if (call.role === '实现') {
+      w2++;
+      writeFileSync(join(f2.home, 'delivery.log'), `entry=${w2}\n`);
+      return '已更新日志交付物';
+    }
+    return '审查中';
+  }, {
+    waitTask: ({ call, result }) => {
+      if (call.role === '实现') {
+        result.files = [{ filePath: 'delivery.log', additions: 1, deletions: w2 > 1 ? 1 : 0 }];
+      }
+      if (call.role === '审查') {
+        r2++;
+        result.summary = r2 < 3
+          ? JSON.stringify({ decision: 'rework', targetId: 'writer', reason: '继续补充日志' })
+          : JSON.stringify({ decision: 'pass', reason: '日志交付已通过' });
+      }
+      return [result];
+    },
+  });
+  const saved2 = f2.engine.createTemplate(graph);
+  await f2.engine.start('session', {
+    graphId: saved2.graphId, revision: saved2.revision, prompt: '验证目标 delivery.log 变化允许继续',
+    triggerSource: 'manual', triggerReason: 'P1-3 目标日志正向',
+  });
+  const done2 = await until(() => f2.engine.runs('session')[0], run => run.status === 'completed' || run.status === 'blocked');
+  assert.equal(done2.status, 'completed', done2.error);
+  assert.equal(w2, 3);
+
+  // 3) 反向场景：关键依赖 package.json 变化 → 允许继续
+  let w3 = 0;
+  let r3 = 0;
+  const f3 = engineFixture(t, call => {
+    if (call.role === '实现') {
+      w3++;
+      writeFileSync(join(f3.home, 'package.json'), JSON.stringify({ name: 'demo', version: `1.0.${w3}` }));
+      return '已更新依赖';
+    }
+    return '审查中';
+  }, {
+    waitTask: ({ call, result }) => {
+      if (call.role === '实现') {
+        result.files = [{ filePath: 'package.json', additions: 1, deletions: w3 > 1 ? 1 : 0 }];
+      }
+      if (call.role === '审查') {
+        r3++;
+        result.summary = r3 < 3
+          ? JSON.stringify({ decision: 'rework', targetId: 'writer', reason: '升级依赖版本' })
+          : JSON.stringify({ decision: 'pass', reason: '依赖已满足' });
+      }
+      return [result];
+    },
+  });
+  const saved3 = f3.engine.createTemplate(graph);
+  await f3.engine.start('session', {
+    graphId: saved3.graphId, revision: saved3.revision, prompt: '验证依赖配置变化允许继续',
+    triggerSource: 'manual', triggerReason: 'P1-3 依赖正向',
+  });
+  const done3 = await until(() => f3.engine.runs('session')[0], run => run.status === 'completed' || run.status === 'blocked');
+  assert.equal(done3.status, 'completed', done3.error);
+  assert.equal(w3, 3);
+
+  // 4) 重启后继续第 2 轮（目标未变但 unrelated.log 更新）仍识别空转并暂停（trackedArtifactPaths 已持久化）
+  assert.deepEqual(paused1.state.nodes.writer.trackedArtifactPaths, ['target.txt']);
+  assert.ok(paused1.state.reworkSignatures?.['review-writer']);
+});
+
+test('第五轮 P1-2：消除固定 64k 字符上限，按目标模型真实窗口保留首尾标、省略说明与完整结构化协议', async t => {
+  const longOutput = '首标' + 'a'.repeat(65_000) + '尾标';
+
+  // 1) 未知窗口 / 大窗口下，65,004 字符上游完整传递给普通文本节点与结构化审查节点，不丢失首尾标也不阻断
+  const big = engineFixture(t, call => call.role === '上游' ? longOutput : 'ok', {
+    waitTask: ({ call, result }) => {
+      if (call.role === '审查') {
+        result.summary = JSON.stringify({ decision: 'pass', reason: '完整收到' });
+      }
+      return [result];
+    },
+  });
+  const graphReview = workflow([
+    node('src', '上游', { access: 'serial_write' }),
+    node('review', '审查', { access: 'read_only', outputMode: 'review' }),
+    node('text', '文本下游', { access: 'read_only', outputMode: 'text' }),
+  ], [['src', 'review'], ['src', 'text']], {
+    reworkRules: [{ id: 'rw', from: 'review', to: 'src', maxReturns: 2, label: '返工' }],
+  });
+  const savedBig = big.engine.createTemplate(graphReview);
+  await big.engine.start('session', {
+    graphId: savedBig.graphId, revision: savedBig.revision, prompt: '大窗口验证',
+    triggerSource: 'manual', triggerReason: 'R5 P1-2 大窗口',
+  });
+  const doneBig = await until(() => big.engine.runs('session')[0], r => r.status === 'completed' || r.status === 'blocked');
+  assert.equal(doneBig.status, 'completed', doneBig.error);
+  const reviewPromptBig = big.calls.find(c => c.role === '审查').taskPrompt;
+  const textPromptBig = big.calls.find(c => c.role === '文本下游').taskPrompt;
+  assert.ok(reviewPromptBig.includes('首标') && reviewPromptBig.includes('尾标'), '大窗口下审查节点必须完整收到首尾标');
+  assert.ok(reviewPromptBig.includes('可返工目标') && reviewPromptBig.includes('- src：'), '结构化审查协议与允许目标必须完整');
+  assert.ok(textPromptBig.includes('首标') && textPromptBig.includes('尾标'), '大窗口下普通文本节点必须完整收到首尾标');
+  assert.ok(textPromptBig.length > 65_000, '不再被旧 64,000 字符上限截断');
+
+  // 2) 小窗口下（maxTokens=1500），自动保留首尾标、省略范围说明与完整结构化审查/分工协议
+  const smallComposed = composeDagPrompt({
+    globalPrompt: '全局约束', modulePrompt: '', nodePrompt: '审查变更', userTask: '检查超长输出',
+    upstream: [{ nodeId: 'src', title: '上游', output: longOutput, fullOutputRef: '/tmp/full-output.txt' }],
+    protocolSection: '## 系统允许的审查结论\n只输出 JSON\n可返工目标：\n- src：上游',
+    maxTokens: 1500,
+  });
+  assert.equal(smallComposed.overflowed, false);
+  assert.equal(smallComposed.truncated, true);
+  assert.ok(smallComposed.prompt.includes('首标'), '小窗口缩减必须保留首标');
+  assert.ok(smallComposed.prompt.includes('尾标'), '小窗口缩减必须保留尾标');
+  assert.ok(smallComposed.prompt.includes('已省略中间第'), '必须注明省略范围');
+  assert.ok(smallComposed.prompt.includes('/tmp/full-output.txt'), '必须提供完整结果读取引用');
+  assert.ok(smallComposed.prompt.includes('可返工目标：\n- src：上游'), '结构化协议段绝不能被裁剪或遗失');
+
+  // 3) 分工节点同样在预算前并入协议段
+  const assignComposed = composeDagPrompt({
+    globalPrompt: '全局', modulePrompt: '', nodePrompt: '分工', userTask: '拆解任务',
+    upstream: [{ nodeId: 'src', title: '上游', output: longOutput }],
+    protocolSection: '## 系统提供的分配目标\n- a：后端\n- b：前端',
+    maxTokens: 1500,
+  });
+  assert.equal(assignComposed.overflowed, false);
+  assert.ok(assignComposed.prompt.includes('系统提供的分配目标') && assignComposed.prompt.includes('- a：后端'));
+
+  // 4) 核心内容自身超小窗口时明确返回 overflowed=true
+  const coreOverflow = composeDagPrompt({
+    globalPrompt: '核'.repeat(500), modulePrompt: '', nodePrompt: '心'.repeat(500), userTask: '任务',
+    upstream: [], protocolSection: '## 系统允许的审查结论', maxTokens: 100,
+  });
+  assert.equal(coreOverflow.overflowed, true);
+});
+
+test('第六轮 P1-4：DAG 极小余量下最终整串严格计量，放不下必返回 overflowed 且禁止丢弃必需上游', async () => {
+  const { estimateTokens } = await import('../common/token-estimate.ts');
+  const fullPath = '/tmp/creaone/task-outputs/session-x/task-y-with-full-output.txt';
+  const longUpstream = '文'.repeat(65_000);
+
+  // 1) 470 个「核」：成功则必须 <= 512 且包含上游标题与完整路径；否则必须 overflowed=true
+  const r470 = composeDagPrompt({
+    globalPrompt: '', modulePrompt: '', nodePrompt: '审查',
+    userTask: '核'.repeat(470),
+    upstream: [{ nodeId: 'up1', title: '上游产物', output: longUpstream, fullOutputRef: fullPath }],
+    protocolSection: '只输出 JSON',
+    maxTokens: 512,
+  });
+  if (!r470.overflowed) {
+    assert.ok(estimateTokens(r470.prompt) <= 512, `实际估算 ${estimateTokens(r470.prompt)} 超过 512`);
+    assert.ok(r470.prompt.includes('上游产物 (up1)'), '必须包含上游标题');
+    assert.ok(r470.prompt.includes(fullPath), '必须保留完整读取路径');
+  } else {
+    assert.ok(r470.overflowReason && r470.overflowReason.includes('上游产物'), '超窗原因必须说明缺少的上游');
+  }
+
+  // 2) 480 个「核」：无法同时容纳核心段与必需上游读取方式，必须返回 overflowed=true 阻止空审查
+  const r480 = composeDagPrompt({
+    globalPrompt: '', modulePrompt: '', nodePrompt: '审查',
+    userTask: '核'.repeat(480),
+    upstream: [{ nodeId: 'up1', title: '上游产物', output: longUpstream, fullOutputRef: fullPath }],
+    protocolSection: '只输出 JSON',
+    maxTokens: 512,
+  });
+  assert.equal(r480.overflowed, true, '绝不允许丢弃必需上游并标 overflowed=false');
+  assert.match(r480.overflowReason ?? '', /上游产物/u);
+
+  // 3) 多上游 + 长路径 + 未落盘内联结果 + 极小余量矩阵检查
+  const longPathA = '/very/long/path/'.repeat(6) + 'a.txt';
+  const multiTight = composeDagPrompt({
+    globalPrompt: '全局', modulePrompt: '', nodePrompt: '审查',
+    userTask: '核'.repeat(200),
+    upstream: [
+      { nodeId: 'u1', title: '落盘上游', output: longUpstream, fullOutputRef: longPathA },
+      { nodeId: 'u2', title: '内联上游', output: '关键内联头' + '内'.repeat(2_000) + '内联尾' },
+    ],
+    protocolSection: '只输出 JSON',
+    maxTokens: 320,
+  });
+  if (!multiTight.overflowed) {
+    assert.ok(estimateTokens(multiTight.prompt) <= 320, `多上游极小余量估算超限：${estimateTokens(multiTight.prompt)}`);
+    assert.ok(multiTight.prompt.includes('落盘上游 (u1)') && multiTight.prompt.includes(longPathA));
+    assert.ok(multiTight.prompt.includes('内联上游 (u2)') && multiTight.prompt.includes('关键内联头'));
+  } else {
+    assert.ok(multiTight.overflowReason && /落盘上游|内联上游/u.test(multiTight.overflowReason));
+  }
+
+  // 4) 充足但仍需裁剪的多上游场景：两条上游均保留标题与可用读取方式且整串 <= maxTokens
+  const multiFit = composeDagPrompt({
+    globalPrompt: '全局', modulePrompt: '', nodePrompt: '审查',
+    userTask: '对比两份上游',
+    upstream: [
+      { nodeId: 'u1', title: '落盘上游', output: longUpstream, fullOutputRef: longPathA },
+      { nodeId: 'u2', title: '内联上游', output: '关键内联头' + '内'.repeat(2_000) + '内联尾' },
+    ],
+    protocolSection: '只输出 JSON',
+    maxTokens: 600,
+  });
+  assert.equal(multiFit.overflowed, false, multiFit.overflowReason ?? '');
+  assert.ok(estimateTokens(multiFit.prompt) <= 600);
+  assert.ok(multiFit.prompt.includes('落盘上游 (u1)') && multiFit.prompt.includes(longPathA));
+  assert.ok(multiFit.prompt.includes('内联上游 (u2)') && multiFit.prompt.includes('关键内联头'));
 });

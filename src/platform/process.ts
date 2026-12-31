@@ -116,6 +116,65 @@ export async function agentCliEnvironmentAsync(
   return { ...env, PATH: directories.join(delimiter) };
 }
 
+const ISOLATED_BASE_ENV_KEYS = new Set([
+  'PATH', 'PATHEXT', 'HOME', 'USERPROFILE', 'SYSTEMROOT', 'WINDIR', 'COMSPEC',
+  'TEMP', 'TMP', 'TMPDIR', 'LANG', 'APPDATA', 'LOCALAPPDATA', 'SHELL',
+  'TERM', 'COLORTERM', 'NO_COLOR', 'FORCE_COLOR', 'USER', 'LOGNAME',
+  'HOMEDRIVE', 'HOMEPATH', 'PROGRAMDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)',
+  'COMMONPROGRAMFILES', 'OS', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE',
+  // 代理与证书变量：确保企业网络/代理环境下子进程可用。
+  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY',
+  'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
+]);
+
+export type IsolatedAgentEnvOptions = {
+  /** 额外允许透传的环境变量名（大小写不敏感）。 */
+  allowKeys?: readonly string[];
+  /** 额外允许透传的环境变量前缀（大小写不敏感）。 */
+  allowPrefixes?: readonly string[];
+  /** 显式覆盖写入的键值对（不受白名单过滤影响）。 */
+  overrides?: Readonly<Record<string, string | undefined>>;
+  platform?: NodeJS.Platform;
+};
+
+/**
+ * 构造隔离的 Agent 子进程环境：仅透传基础系统/代理/证书变量与显式允许键，
+ * 在 Windows 下执行大小写不敏感去重合并，防止无关宿主密钥泄露给子进程。
+ */
+export function buildIsolatedAgentEnvironment(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  options: IsolatedAgentEnvOptions = {},
+): NodeJS.ProcessEnv {
+  const platform = options.platform ?? process.platform;
+  const allowKeys = new Set((options.allowKeys ?? []).map(key => key.toUpperCase()));
+  const allowPrefixes = (options.allowPrefixes ?? []).map(prefix => prefix.toUpperCase());
+  const isAllowed = (key: string) => {
+    const upper = key.toUpperCase();
+    if (ISOLATED_BASE_ENV_KEYS.has(upper) || upper.startsWith('LC_')) return true;
+    if (allowKeys.has(upper)) return true;
+    return allowPrefixes.some(prefix => upper.startsWith(prefix));
+  };
+  const result: NodeJS.ProcessEnv = {};
+  const windowsKeys = new Map<string, string>();
+  const assign = (key: string, value: string | undefined) => {
+    if (value === undefined) return;
+    if (platform === 'win32') {
+      const upper = key.toUpperCase();
+      const prevKey = windowsKeys.get(upper);
+      if (prevKey && prevKey !== key) delete result[prevKey];
+      windowsKeys.set(upper, key);
+    }
+    result[key] = value;
+  };
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (isAllowed(key)) assign(key, value);
+  }
+  for (const [key, value] of Object.entries(options.overrides ?? {})) {
+    assign(key, value);
+  }
+  return result;
+}
+
 /**
  * 桌面端从 Finder / Dock 启动时拿不到登录 shell 的 PATH。仅用于 Agent 子进程环境：
  * 保留应用继承的 PATH，按优先级补充 macOS 常见且实际存在的绝对目录并去重。

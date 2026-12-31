@@ -7,20 +7,19 @@ import { ClaudeCodeAdapter } from '../src/runtime/harnesses/claude-code-adapter.
 import { evaluateTurnSettlement } from '../src/runtime/harnesses/turn-outcome.ts';
 import { COMPACTION_SYSTEM_PROMPT, estimateCompactionInputTokens } from '../src/runtime/history-messages.ts';
 import { startLocalModelRelay } from '../src/runtime/local-model-relay.ts';
-import { BudgetExhaustedError, defaultTaskBudgetLimits, TaskBudgetLedger } from '../src/runtime/task-budget.ts';
+import { defaultTaskBudgetLimits, TaskBudgetLedger } from '../src/runtime/task-budget.ts';
 import { TurnProgressGuard } from '../src/runtime/progress-guard.ts';
 import { classifyDetailedErrorKind, classifyTurnError, classifyWorkflowFailure, parseRetryAfterMs } from '../src/shared/errors.ts';
 import { Store } from '../src/storage/db.ts';
 import { estimateTokens } from '../common/token-estimate.ts';
 import { startMockModelUpstream } from './helpers/mock-model-upstream.mjs';
 
-test('验收1：模拟 300 次大输入请求、换租约、切模型、重启恢复均无法绕过用户费用预算硬熔断', async t => {
+test('验收1：300 次大输入请求、换租约、切模型、重启恢复均不被本地预算阻断且统计准确', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'creaone-budget-300-'));
   let store = new Store(dir);
   const up = await startMockModelUpstream({
     usageFor: record => ({
       inputTokens: 200_000,
-      // 模拟前 5 次命中高缓存，随后缓存骤降至 0%
       cachedTokens: record.index < 5 ? 190_000 : 0,
       outputTokens: 500,
     }),
@@ -34,20 +33,11 @@ test('验收1：模拟 300 次大输入请求、换租约、切模型、重启�
   });
 
   const logicalTaskId = 'workflow:cost-300-test';
-  let warnings = 0;
-  let pausedEvents = 0;
-  let ledger = new TaskBudgetLedger({
-    persistence: store,
-    onWarning: () => { warnings++; },
-    onPaused: () => { pausedEvents++; },
-  });
-  // 仅配置用户显式费用上限 $3.0（前 5 次高缓存 ~$0.4725，第 6~9 次冷缓存 ~$2.43，第 10 次触达上限熔断）
+  let ledger = new TaskBudgetLedger({ persistence: store });
   ledger.ensureTask(
     { logicalTaskId, kind: 'workflow', runId: 'cost-300-test', sessionId: 's1', phase: 'implementing', modelId: 'claude-sonnet-4-5' },
-    { maxCostUsd: 3.0, warningRatio: 0.75 },
   );
 
-  let blockedByBudget = 0;
   let currentModel = 'claude-sonnet-4-5';
   let lease = relay.issue({
     connectionId: 'c1', revision: 'r1', protocol: 'openai-chat-completions',
@@ -57,176 +47,108 @@ test('验收1：模拟 300 次大输入请求、换租约、切模型、重启�
   });
 
   for (let i = 0; i < 300; i++) {
+    if (i === 150) {
+      relay.revoke(lease.id);
+      currentModel = 'claude-opus-4';
+      lease = relay.issue({
+        connectionId: 'c2', revision: 'r2', protocol: 'openai-chat-completions',
+        baseUrl: up.baseUrl, apiKey: 'sk-test-secret', authMode: 'bearer', modelId: currentModel,
+        budgetLedger: ledger,
+        budgetContext: { logicalTaskId, phase: 'fixing', attempt: 2, harnessId: 'claude-code', modelSource: 'creaone', modelId: currentModel },
+      });
+    }
     const res = await fetch(lease.baseUrl + '/v1/chat/completions', {
       method: 'POST',
       headers: { authorization: 'Bearer ' + lease.token, 'content-type': 'application/json' },
       body: JSON.stringify({ model: currentModel, stream: true, messages: [{ role: 'user', content: `step-${i}` }] }),
     });
-    const text = await res.text();
-    if (res.status === 429 && (res.headers.get('x-creaone-relay-failure') === 'task_budget_exhausted' || text.includes('task_budget_exhausted'))) {
-      blockedByBudget++;
-      // 模拟试图通过刷新租约和切换模型绕过费用预算限制
-      if (blockedByBudget === 1) {
-        relay.revoke(lease.id);
-        currentModel = 'claude-opus-4';
-        lease = relay.issue({
-          connectionId: 'c2', revision: 'r2', protocol: 'openai-chat-completions',
-          baseUrl: up.baseUrl, apiKey: 'sk-test-secret', authMode: 'bearer', modelId: currentModel,
-          budgetLedger: ledger,
-          budgetContext: { logicalTaskId, phase: 'fixing', attempt: 2, harnessId: 'claude-code', modelSource: 'creaone', modelId: currentModel },
-        });
-      }
-      continue;
-    }
     assert.equal(res.status, 200);
+    await res.text();
   }
 
-  const upstreamCountBeforeRestart = up.requests.length;
-  assert.ok(upstreamCountBeforeRestart <= 10, `缓存骤降后必须在费用上限触发熔断，实测到达上游 ${upstreamCountBeforeRestart} 次`);
-  assert.equal(blockedByBudget, 300 - upstreamCountBeforeRestart);
-  assert.ok(warnings >= 1, '应触发至少一次软预警');
-  assert.equal(pausedEvents, 1, '暂停事件应只触发一次');
-
+  assert.equal(up.requests.length, 300, '300 次请求应全部直达上游，不被本地预算阻断');
   const snapBefore = ledger.snapshot(logicalTaskId);
-  assert.equal(snapBefore.status, 'paused');
-  assert.equal(snapBefore.pauseDimension, 'cost_usd');
-  assert.ok(snapBefore.used.knownCostUsd !== null && snapBefore.used.knownCostUsd >= 3.0);
+  assert.equal(snapBefore.status, 'ok');
+  assert.equal(snapBefore.limitsConfigured, false);
+  assert.equal(snapBefore.limits.maxCostUsd, null);
+  assert.ok(snapBefore.used.knownCostUsd !== null && snapBefore.used.knownCostUsd > 0);
   assert.equal(snapBefore.used.costStatus, 'estimated');
 
-  // 模拟进程重启后重新从 SQLite 加载账本：累计用量、费用和暂停态不得归零
+  // 重启后统计累计完整保留
   store.close();
   store = new Store(dir);
   ledger = new TaskBudgetLedger({ persistence: store });
   const snapAfterRestart = ledger.snapshot(logicalTaskId);
-  assert.equal(snapAfterRestart.status, 'paused');
-  assert.equal(snapAfterRestart.used.generationRequests, snapBefore.used.generationRequests);
+  assert.equal(snapAfterRestart.status, 'ok');
+  assert.equal(snapAfterRestart.used.generationRequests, 300);
   assert.equal(snapAfterRestart.used.uncachedInputTokens, snapBefore.used.uncachedInputTokens);
   assert.equal(snapAfterRestart.used.knownCostUsd, snapBefore.used.knownCostUsd);
-  assert.throws(() => ledger.assertNotPaused(logicalTaskId), BudgetExhaustedError);
-
-  // 未增加费用预算直接重试/换租约仍必须拦截
-  const freshLease = relay.issue({
-    connectionId: 'c3', revision: 'r3', protocol: 'openai-chat-completions',
-    baseUrl: up.baseUrl, apiKey: 'sk-test-secret', authMode: 'bearer', modelId: 'claude-sonnet-4-5',
-    budgetLedger: ledger,
-    budgetContext: { logicalTaskId, phase: 'followup', modelId: 'claude-sonnet-4-5' },
-  });
-  const blockedRetry = await fetch(freshLease.baseUrl + '/v1/chat/completions', {
-    method: 'POST',
-    headers: { authorization: 'Bearer ' + freshLease.token, 'content-type': 'application/json' },
-    body: JSON.stringify({ model: 'claude-sonnet-4-5', messages: [{ role: 'user', content: 'try bypass' }] }),
-  });
-  assert.equal(blockedRetry.status, 429);
-  assert.equal(blockedRetry.headers.get('x-creaone-relay-failure'), 'task_budget_exhausted');
-  assert.equal(up.requests.length, upstreamCountBeforeRestart, '重启后未经扩容不得向上游发出任何新请求');
-
-  // 用户显式增加费用预算后才能继续
-  const increased = ledger.increaseBudget(logicalTaskId, {
-    addedCostUsd: 2.0,
-    reason: '用户确认追加费用预算继续排查剩余问题',
-  });
-  assert.equal(increased.status, 'ok');
-  const allowedAfterIncrease = await fetch(freshLease.baseUrl + '/v1/chat/completions', {
-    method: 'POST',
-    headers: { authorization: 'Bearer ' + freshLease.token, 'content-type': 'application/json' },
-    body: JSON.stringify({ model: 'claude-sonnet-4-5', messages: [{ role: 'user', content: 'resume' }] }),
-  });
-  assert.equal(allowedAfterIncrease.status, 200);
-  assert.equal(up.requests.length, upstreamCountBeforeRestart + 1);
 });
 
-test('验收1b：并发请求按用户费用预算原子预留不超额', async () => {
+test('验收1b：并发请求全部放行且统计写库失败不阻断发送', async () => {
   const ledger = new TaskBudgetLedger();
   const logicalTaskId = 'concurrent-test';
-  // claude-sonnet-4-5 精确输入按缓存写入溢价 $3.75/M + maxOutputTokens=1 ($15/M)：每次预留 $0.003765，上限 $0.012 最多放行 3 个
-  ledger.ensureTask(
-    { logicalTaskId, kind: 'chat_simple', modelId: 'claude-sonnet-4-5' },
-    { maxCostUsd: 0.012 },
-  );
+  ledger.ensureTask({ logicalTaskId, kind: 'chat_simple', modelId: 'claude-sonnet-4-5' });
   const acquired = [];
-  let rejected = 0;
   for (let i = 0; i < 10; i++) {
-    try {
-      acquired.push(ledger.reserveRequest(
-        { logicalTaskId, modelId: 'claude-sonnet-4-5', phase: 'main' },
-        { requestId: `r-${i}`, estimatedInputTokens: 1000, maxOutputTokens: 1, inputTokenExact: true, pricingVerified: true },
-      ));
-    } catch (error) {
-      assert.ok(error instanceof BudgetExhaustedError);
-      rejected++;
-    }
+    acquired.push(ledger.reserveRequest(
+      { logicalTaskId, modelId: 'claude-sonnet-4-5', phase: 'main' },
+      { requestId: `r-${i}`, estimatedInputTokens: 1000, maxOutputTokens: 1 },
+    ));
   }
-  assert.equal(acquired.length, 3, '并发在途预留最多只能放行 3 个');
-  assert.equal(rejected, 7, '超出费用硬上限的 7 个并发请求必须被同步拦截');
   for (const r of acquired) r.settle({ source: 'relay', inputTokens: 1000, outputTokens: 1, cacheReported: false, outcome: 'complete' });
-  assert.equal(ledger.snapshot(logicalTaskId).used.generationRequests, 3);
+  assert.equal(ledger.snapshot(logicalTaskId).used.generationRequests, 10);
+
+  // 统计写库失败仅标记不完整并放行，绝不抛错阻断模型请求
+  const failingLedger = new TaskBudgetLedger({
+    persistence: {
+      loadTaskBudgetLedger: () => undefined,
+      saveTaskBudgetLedger: () => { throw new Error('DISK_FULL'); },
+    },
+  });
+  const noop = failingLedger.reserveRequest(
+    { logicalTaskId: 'disk-fail-stats', modelId: 'unknown-model', phase: 'main' },
+    { requestId: 'df-1', estimatedInputTokens: 100 },
+  );
+  assert.doesNotThrow(() => noop.settle({ source: 'relay', inputTokens: 100, outputTokens: 10, cacheReported: false, outcome: 'complete' }));
 });
 
-test('验收1c：外部原生 CLI 绕过 Relay 时标记 advisory_stream 并在超过用户费用预算时尽早触发暂停信号', () => {
+test('验收1c：外部原生 CLI 上报仅统计不暂停，并准确计算估算费用', () => {
   const ledger = new TaskBudgetLedger();
   const logicalTaskId = 'native-cli-test';
-  // r1 ~$0.0099, r2 ~$0.0099, r3 ~$0.0315 => 累计 ~$0.0513 > $0.05 触发暂停
-  ledger.ensureTask(
-    { logicalTaskId, kind: 'chat_simple', controlMode: 'advisory_stream', modelId: 'claude-sonnet-4-5' },
-    { maxCostUsd: 0.05 },
-  );
-  const r1 = ledger.recordObservedUsage(
-    { logicalTaskId, harnessId: 'claude-code', modelSource: 'native', modelId: 'claude-sonnet-4-5', controlMode: 'advisory_stream' },
-    { requestId: 'msg-1', source: 'cli', inputTokens: 10_000, uncachedInputTokens: 2_000, cacheReadInputTokens: 8_000, outputTokens: 100, cacheReported: true },
-  );
-  assert.equal(r1.paused, false);
-  assert.equal(r1.snapshot.controlMode, 'advisory_stream');
-
-  const r2 = ledger.recordObservedUsage(
-    { logicalTaskId, harnessId: 'claude-code', modelSource: 'native', modelId: 'claude-sonnet-4-5', controlMode: 'advisory_stream' },
-    { requestId: 'msg-2', source: 'cli', inputTokens: 10_000, uncachedInputTokens: 2_000, cacheReadInputTokens: 8_000, outputTokens: 100, cacheReported: true },
-  );
-  assert.equal(r2.paused, false);
-
-  const r3 = ledger.recordObservedUsage(
-    { logicalTaskId, harnessId: 'claude-code', modelSource: 'native', modelId: 'claude-sonnet-4-5', controlMode: 'advisory_stream' },
-    { requestId: 'msg-3', source: 'cli', inputTokens: 10_000, uncachedInputTokens: 10_000, outputTokens: 100, cacheReported: true },
-  );
-  assert.equal(r3.paused, true);
-  assert.ok(r3.error instanceof BudgetExhaustedError);
-  // 已上报已知参考单价（claude-sonnet-4-5）必须计算出真实非 null 费用，且诚实标为 estimated（非账单级 exact）
-  assert.ok(r3.snapshot.used.knownCostUsd !== null && r3.snapshot.used.knownCostUsd > 0);
-  assert.equal(r3.snapshot.used.costStatus, 'estimated');
+  ledger.ensureTask({ logicalTaskId, kind: 'chat_simple', controlMode: 'advisory_stream', modelId: 'claude-sonnet-4-5' });
+  for (const [id, input, cacheRead, uncached] of [
+    ['msg-1', 10_000, 8_000, 2_000],
+    ['msg-2', 10_000, 8_000, 2_000],
+    ['msg-3', 10_000, 0, 10_000],
+  ]) {
+    const res = ledger.recordObservedUsage(
+      { logicalTaskId, harnessId: 'claude-code', modelSource: 'native', modelId: 'claude-sonnet-4-5', controlMode: 'advisory_stream' },
+      { requestId: id, source: 'cli', inputTokens: input, uncachedInputTokens: uncached, cacheReadInputTokens: cacheRead, outputTokens: 100, cacheReported: true },
+    );
+    assert.equal(res.paused, false);
+    assert.equal(res.snapshot.status, 'ok');
+  }
+  const snap = ledger.snapshot(logicalTaskId);
+  assert.ok(snap.used.knownCostUsd !== null && snap.used.knownCostUsd > 0);
+  assert.equal(snap.used.costStatus, 'estimated');
+  assert.equal(snap.used.generationRequests, 3);
 });
 
-test('验收2：精准区分本地上限、真实 429 + Retry-After、余额不足、认证失败与模型不匹配', async () => {
+test('验收2：精准区分真实 429 + Retry-After、余额不足、认证失败与副作用保护，已退役本地限额文案不再误报', async () => {
   assert.equal(parseRetryAfterMs('7'), 7000);
   assert.equal(parseRetryAfterMs('Retry-After: 3.5'), 3500);
   assert.equal(parseRetryAfterMs('999'), 30_000);
 
-  assert.equal(classifyDetailedErrorKind(new Error('creaone_model_relay ticket_request_limit: 本次任务的模型生成请求次数已达上限')), 'ticket_request_limit');
-  assert.equal(classifyDetailedErrorKind(new Error('task_budget_exhausted')), 'task_budget_exhausted');
-  assert.equal(classifyDetailedErrorKind(new Error('ticket_count_limit')), 'ticket_count_limit');
   assert.equal(classifyDetailedErrorKind(new Error('Your credit balance is too low')), 'insufficient_balance');
   assert.equal(classifyDetailedErrorKind({ status: 429, message: 'Rate limit exceeded, Retry-After: 5' }), 'rate_limited');
   assert.equal(classifyDetailedErrorKind({ status: 401, message: 'Invalid API key' }), 'auth_failed');
 
-  assert.equal(classifyTurnError(new Error('ticket_request_limit')).category, 'budget_exhausted');
   assert.equal(classifyTurnError(new Error('Your credit balance is too low')).category, 'insufficient_balance');
   assert.equal(classifyTurnError({ status: 429, message: 'Rate limit exceeded, Retry-After: 4' }).category, 'rate_limited');
-  assert.equal(classifyWorkflowFailure(new Error('ticket_request_limit')), 'budget_exhausted');
   assert.equal(classifyWorkflowFailure(new Error('Your credit balance is too low')), 'insufficient_balance');
 
-  // 验证 ClaudeCodeAdapter 不再误报登录态，且保留脱敏真实错误
-  const adapter = new ClaudeCodeAdapter(async function* () {
-    yield { type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['ticket_request_limit: 本次任务的模型生成请求次数已达上限'] };
-  });
-  await assert.rejects(
-    adapter.run({ executablePath: process.execPath, signal: new AbortController().signal, input: { content: 'x' }, cwd: process.cwd() }, { bind() {}, emit() {}, approve: () => false }),
-    error => {
-      assert.equal(error.code, 42901);
-      assert.doesNotMatch(error.message, /请检查登录态或会话配置/u);
-      assert.match(error.message, /本地保护限制|生成请求次数已达上限/u);
-      return true;
-    },
-  );
-
-  // 已有写操作/副作用发生后遇错误或预算耗尽，严禁自动重试
+  // 已有写操作/副作用发生后遇错误，严禁自动重试
   const decisionAfterWrite = evaluateTurnSettlement({
     hasUserTask: true,
     dispatched: true,
@@ -241,21 +163,7 @@ test('验收2：精准区分本地上限、真实 429 + Retry-After、余额不�
   });
   assert.equal(decisionAfterWrite.canAutoRetry, false);
   assert.equal(decisionAfterWrite.lifecycle, 'outcome_unknown');
-
-  const budgetDecision = evaluateTurnSettlement({
-    hasUserTask: true,
-    dispatched: true,
-    cancelled: false,
-    delivered: true,
-    effectiveTextLength: 0,
-    effectiveReasoningLength: 0,
-    toolCallCount: 0,
-    toolResultCount: 0,
-    sideEffectToolCount: 0,
-    adapterError: new Error('task_budget_exhausted: 已达到上限'),
-  });
-  assert.equal(budgetDecision.canAutoRetry, false);
-  assert.equal(budgetDecision.errorCategory, 'budget_exhausted');
+  void ClaudeCodeAdapter;
 });
 
 test('验收2b：Relay 透传上游真实 429 的 Retry-After 头并标记 upstream-status', async t => {
@@ -426,7 +334,7 @@ test('旧账本兼容恢复：仅因 requests 暂停自动解除并保留累计�
     assert.equal(snap2.limits.maxUncachedInputTokens, null);
     assert.equal(snap2.limits.maxGenerationRequests, null);
 
-    // 场景 2b：旧账本 pauseDimension=requests 但同时超出用户显式设置的 maxCostUsd -> 保持 paused 并切换 pauseDimension=cost_usd
+    // 场景 2b：旧账本 pauseDimension=requests 且同时含旧 maxCostUsd -> 升级后也统一解除暂停并清空全部限额
     const taskId2b = 'chat:legacy-req-plus-cost';
     ledger4.ensureTask({ logicalTaskId: taskId2b, kind: 'chat_standard', phase: 'main' });
     const raw2b = store.loadTaskBudgetLedger(taskId2b);
@@ -441,8 +349,9 @@ test('旧账本兼容恢复：仅因 requests 暂停自动解除并保留累计�
 
     const ledger5 = new TaskBudgetLedger({ persistence: store });
     const snap2b = ledger5.snapshot(taskId2b);
-    assert.equal(snap2b.status, 'paused', '仍超用户显式费用预算时必须保持暂停');
-    assert.equal(snap2b.pauseDimension, 'cost_usd');
+    assert.equal(snap2b.status, 'ok', '旧库 maxCostUsd 暂停也必须自动解除');
+    assert.equal(snap2b.pauseDimension, undefined);
+    assert.equal(snap2b.limits.maxCostUsd, null);
 
     // 场景 3：无进展死循环守卫仍正常触发 stop
     const guard = new TurnProgressGuard();
@@ -483,28 +392,11 @@ test('摘要预留按 estimateTokens 计量：中英文与混合代码口径统�
   assert.ok(estimates.英文 <= legacyEstimate(samples.英文) * 1.1, `英文 ${estimates.英文} 对旧值 ${legacyEstimate(samples.英文)}`);
 
   const ctx = { sessionId: 's-summary', phase: 'compaction', harnessId: 'creaone-native', modelSource: 'creaone', controlMode: 'enforced_pre_request' };
-  // 账本创建记录时把累计输入与未命中上限固定为 null，用户能显式配置的只有费用上限。单价固定时输入估值
-  // 低估近四倍会让费用预留同比例偏低：上限落在两者之间时，旧估值放行、新估值被拦截，预检因此更早生效。
-  const pricing = { inputPerMillionUsd: 3, outputPerMillionUsd: 15 };
-  const reserveCostUsd = tokens => tokens * 3 * 1.2 / 1e6 + 2048 * 15 / 1e6;
-  const maxCostUsd = (reserveCostUsd(legacyEstimate(samples.中文)) + reserveCostUsd(estimates.中文)) / 2;
-  const costCtx = { ...ctx, modelId: 'priced-model' };
-  const legacy = new TaskBudgetLedger({ pricingResolver: () => pricing });
-  legacy.reserveRequest({ ...costCtx, logicalTaskId: 'summary-legacy' }, {
-    requestId: 'compact:s:1', estimatedInputTokens: legacyEstimate(samples.中文), maxOutputTokens: 2048, limitsOverride: { maxCostUsd },
-  });
-  assert.notEqual(legacy.snapshot('summary-legacy').status, 'paused');
-  const limited = new TaskBudgetLedger({ pricingResolver: () => pricing });
-  assert.throws(() => limited.reserveRequest({ ...costCtx, logicalTaskId: 'summary-limited' }, {
-    requestId: 'compact:s:1', estimatedInputTokens: estimates.中文, maxOutputTokens: 2048, limitsOverride: { maxCostUsd },
-  }), BudgetExhaustedError);
-  assert.equal(limited.snapshot('summary-limited').pauseDimension, 'cost_usd');
-
-  // 默认不限额：预留直接放行，不进入暂停；同一预留重复结算只计一次，取消不留悬挂预留。
+  // 默认不限额：即使传入旧 maxCostUsd 也不再进入暂停；同一预留重复结算只计一次，取消不留悬挂预留。
   const open = new TaskBudgetLedger();
   const reservation = open.reserveRequest({ ...ctx, logicalTaskId: 'summary-open' },
     { requestId: 'compact:s:1', estimatedInputTokens: estimates.中文 });
-  assert.notEqual(open.snapshot('summary-open').status, 'paused');
+  assert.equal(open.snapshot('summary-open').status, 'ok');
   const settled = { requestId: 'compact:s:1', source: 'provider', inputTokens: 12_136, outputTokens: 100, cacheReported: false, outcome: 'complete' };
   reservation.settle(settled);
   reservation.settle(settled);

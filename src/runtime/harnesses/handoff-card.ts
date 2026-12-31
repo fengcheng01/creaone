@@ -49,7 +49,7 @@ function workflowAttachmentPublicId(runId: string, index: number) {
 
 export type HandoffConfirmInput =
   | { harnessId: string; kind: 'attachment'; sourceSeq: number; attachmentId: string }
-  | { harnessId: string; kind: 'excerpt'; sourceSeq: number; excerpt: string }
+  | { harnessId: string; kind: 'excerpt'; sourceSeq: number; excerpt: string; startOffset?: number; endOffset?: number }
   | { harnessId: string; kind: 'code'; sourceSeq: number; referenceId: string };
 
 type InternalAttachment = AttachmentMeta & {
@@ -72,8 +72,9 @@ function excerptSlice(value: string, limit: number) {
   return value.slice(0, end);
 }
 
+/** 展示与预览统一先脱敏再截断，避免截断边界切开凭据导致泄露。 */
 function compact(value: string, limit: number) {
-  return clip(value.replace(/\s+/gu, ' ').trim(), limit);
+  return clip(redactSensitiveText(value).replace(/\s+/gu, ' ').trim(), limit);
 }
 
 function positiveInteger(value: unknown) {
@@ -484,21 +485,35 @@ export function resolveHandoffSelection(
       },
     };
   }
-  const excerpt = input.excerpt.trim();
-  if (!excerpt || !content.includes(excerpt)) {
+  let matchedExcerpt = '';
+  if (typeof input.startOffset === 'number' && typeof input.endOffset === 'number' &&
+      Number.isSafeInteger(input.startOffset) && Number.isSafeInteger(input.endOffset) &&
+      input.startOffset >= 0 && input.endOffset > input.startOffset && input.endOffset <= content.length) {
+    // 优先按原文区间偏移提取，严禁使用脱敏文本反查原文。
+    matchedExcerpt = content.slice(input.startOffset, input.endOffset).trim();
+  } else {
+    const rawExcerpt = input.excerpt.trim();
+    if (rawExcerpt && content.includes(rawExcerpt)) matchedExcerpt = rawExcerpt;
+  }
+  if (!matchedExcerpt) {
     throw new ApiError(40001, '交接摘录必须来自所选历史消息，请重新选择或调整范围');
   }
   const round = roundAt(events, event.seq, workflowOrigins);
   if (round < 1) throw new ApiError(40001, '所选内容还未形成完整对话轮次');
   const workflowReport = workflowReportIdentity(event, workflowOrigins);
   const role = workflowReport ? workflowReport.label : event.type === 'assistant_message' ? '助手' : '用户';
+  const safeExcerpt = redactSensitiveText(matchedExcerpt);
   return {
     kind: 'excerpt', sourceSeq: event.seq, round,
     ...(string(event.payload.turnId) ? { sourceTurnId: string(event.payload.turnId) } : {}),
     label: '第 ' + round + ' 轮 · ' + role + '摘录',
-    preview: compact(excerpt, 120),
+    preview: compact(safeExcerpt, 120),
     payload: {
-      excerpt, role: event.type === 'assistant_message' ? 'assistant' : 'user',
+      excerpt: safeExcerpt,
+      role: event.type === 'assistant_message' ? 'assistant' : 'user',
+      ...(typeof input.startOffset === 'number' && typeof input.endOffset === 'number'
+        ? { startOffset: input.startOffset, endOffset: input.endOffset }
+        : {}),
       ...(workflowReport?.runId ? { workflowRunId: workflowReport.runId } : {}),
     },
   };

@@ -1,5 +1,5 @@
 import { readArtifactStream } from "./artifact-stream.ts";
-import type { VersionStorage, VersionStorageReminder, VersionReminderHistoryEntry, MoveResult, FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StorageDeletion, StorageBatchDeletion, StorageOverview, StorageRetentionState, StorageRetentionRunResult, StreamEvents, TaskUsage, TaskBudgetDiagnosticsReport, TaskBudgetSnapshot, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, TurnActivityPage, WriteRecovery, TurnInputOperation, TurnInputReasonCode, TurnInputSnapshot, PromptPolishReasonCode, PromptPolishRequest, PromptPolishResult, UtilityUsageSummary, UtilityModelState, UtilityModelTarget, ComputerUseConfigPatchInput, ComputerUseDiagnostics, ComputerUseView, DesktopPermissionRefreshResult, DesktopPublicState, ModelsDevCatalogStatus, ModelSyncApplyResult, ModelSyncPreviewResult, UnifiedModelSpecItem, ApplyModelSyncInput, UpdateModelPricingInput, UpdateModelSpecInput } from "../types/contract";
+import type { VersionStorage, VersionStorageReminder, VersionReminderHistoryEntry, MoveResult, FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StorageDeletion, StorageBatchDeletion, StorageOverview, StorageRetentionState, StorageRetentionRunResult, StreamEvents, TaskUsage, TaskBudgetDiagnosticsReport, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, TurnActivityPage, WriteRecovery, TurnInputOperation, TurnInputReasonCode, TurnInputSnapshot, PromptPolishReasonCode, PromptPolishRequest, PromptPolishResult, UtilityUsageSummary, UtilityModelState, UtilityModelTarget, ComputerUseConfigPatchInput, ComputerUseDiagnostics, ComputerUseView, DesktopPermissionRefreshResult, DesktopPublicState, ModelsDevCatalogStatus, ModelSyncApplyResult, ModelSyncPreviewResult, UnifiedModelSpecItem, ApplyModelSyncInput, UpdateModelPricingInput, UpdateModelSpecInput } from "../types/contract";
 import type {
   DagDecisionInput, DagModule, DagRolePreset, DagWorkflow, DagWorkflowReadinessBlocker, DagWorkflowReadinessWarning,
   DagWorkflowRecord, DagWorkflowRun, StartDagWorkflowInput,
@@ -936,32 +936,6 @@ class CreaOneApiClient {
 
   public taskUsage(sessionId: string) {
     return this.request<TaskUsage[]>(`/sessions/${encodeURIComponent(sessionId)}/usage`);
-  }
-
-  public increaseTaskBudget(
-    logicalTaskId: string,
-    delta: {
-      addedCostUsd: number;
-      reason?: string;
-    },
-  ) {
-    return this.request<TaskBudgetSnapshot>(`/task-budgets/${encodeURIComponent(logicalTaskId)}/increase`, {
-      method: "POST",
-      body: JSON.stringify(delta),
-    });
-  }
-
-  public updateTaskBudgetLimits(
-    logicalTaskId: string,
-    patch: {
-      maxCostUsd?: number | null;
-      reason?: string;
-    },
-  ) {
-    return this.request<TaskBudgetSnapshot>(`/task-budgets/${encodeURIComponent(logicalTaskId)}/limits`, {
-      method: "PUT",
-      body: JSON.stringify(patch),
-    });
   }
 
   public exportTaskBudgetDiagnostics(logicalTaskId: string): Promise<TaskBudgetDiagnosticsReport> {
@@ -2098,11 +2072,11 @@ class CreaOneApiClient {
     });
   }
 
-  /** 从当前进度继续流水线（重跑审测→返工→交付）；extraRounds>0 时先提高审测轮次上限 */
-  public continueWorkflow(runId: string, extraRounds = 0): Promise<WorkflowRun> {
+  /** 从当前进度继续流水线（重跑审测→返工→交付），是否继续由实际审测结论决定。 */
+  public continueWorkflow(runId: string): Promise<WorkflowRun> {
     return this.request<WorkflowRun>(`/workflows/${encodeURIComponent(runId)}/continue`, {
       method: "POST",
-      body: JSON.stringify(extraRounds > 0 ? { extraRounds } : {})
+      body: JSON.stringify({})
     });
   }
 

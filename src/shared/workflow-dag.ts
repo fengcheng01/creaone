@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { estimateTokens } from '../../common/token-estimate.ts';
 import { invalidatedDagNodes, validateDagStructure, type DagValidation } from '../../common/workflow-dag.ts';
 import type { WorkflowFailureCategory, WorkflowModelBinding } from './contract.ts';
 
@@ -58,7 +59,8 @@ export const dagReworkRuleSchema = z.strictObject({
   id,
   from: id,
   to: id,
-  maxReturns: z.number().int().min(1).max(10),
+  /** 旧版历史字段：保留旧流程事实，不再作为自动返工次数上限。 */
+  maxReturns: z.number().int().optional(),
   label: z.string().trim().min(1).max(160).default('返工'),
 });
 export type DagReworkRule = z.infer<typeof dagReworkRuleSchema>;
@@ -220,6 +222,12 @@ export interface DagAttemptRecord {
   inputDigest?: string;
   inputPreview?: string;
   files?: Array<{ path: string; additions: number; deletions: number }>;
+  /** P1-3：本尝试完整归属产物路径集合（不截断 100，用于返工进展比较）。 */
+  artifactPaths?: string[];
+  /** 第四轮 P1-2：严格区分已核验归属、已确认无改动与归属未知/基线缺失。 */
+  artifactEvidenceStatus?: 'verified' | 'confirmed_unchanged' | 'unverified';
+  artifactEvidenceReason?: string;
+  unverifiedArtifactPaths?: string[];
   startedAt: string;
   finishedAt?: string;
   output?: string;
@@ -236,6 +244,8 @@ export interface DagNodeRunRecord {
   nodeId: string;
   status: DagNodeRunStatus;
   attempts: DagAttemptRecord[];
+  /** P1-3：跨轮次与重启累计追踪的该节点真实归属产物路径（不含无关工作区变动）。 */
+  trackedArtifactPaths?: string[];
   output?: string;
   error?: string;
   approvedAt?: string;
@@ -249,6 +259,8 @@ export interface DagRunState {
   /** 创建运行时解析的模型绑定。执行只读取这里，不在出队时悄悄改用新默认值。 */
   bindings?: Record<string, { harnessId: string; modelBinding: WorkflowModelBinding }>;
   reworkCounts: Record<string, number>;
+  /** 自动返工进度指纹：同一返工规则下目标、理由、输入、产物与验证结果均未变化时暂停而非重复派发。 */
+  reworkSignatures?: Record<string, string>;
   decisions: Array<{
     id: string; nodeId: string; attemptId: string; decision: 'approve' | 'rework' | 'reject';
     feedback: string; actor: string; createdAt: string; validationActions?: string[];
@@ -407,14 +419,53 @@ export interface DagPromptContext {
   userTask: string;
   assignedTask?: string;
   acceptance?: readonly string[];
-  upstream: ReadonlyArray<{ nodeId: string; title: string; output: string }>;
+  upstream: ReadonlyArray<{ nodeId: string; title: string; output: string; fullOutputRef?: string }>;
   reworkFeedback?: string;
   outputFormat?: string;
+  /** 第五轮 P1-2：系统生成的结构化审查/分工协议段，在预算计量前并入核心段防止裁后超限。 */
+  protocolSection?: string;
+  /** 第五轮 P1-2：基于目标模型真实可用输入窗口的 token 预算（未提供时不人为按固定 64,000 字符截断）。 */
+  maxTokens?: number;
   maxCharacters?: number;
 }
 
+/** 从开头安全截取字符，避免切断 UTF-16 代理对（emoji）。 */
+function safeSliceHead(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  let end = Math.max(0, maxChars);
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  return text.slice(0, end);
+}
+
+/** 从末尾安全截取字符，避免切断 UTF-16 代理对（emoji）。 */
+function safeSliceTail(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  let start = Math.max(0, text.length - maxChars);
+  const code = text.charCodeAt(start);
+  if (code >= 0xdc00 && code <= 0xdfff && start + 1 < text.length) start += 1;
+  return text.slice(start);
+}
+
+/** 为必需上游生成最低可用读取方式：有落盘引用时绝不截断路径，无引用时保留可见开头与省略说明。 */
+function buildMinimalUpstreamBody(item: { output: string; fullOutputRef?: string }): string {
+  if (item.fullOutputRef) {
+    return `读取路径：${item.fullOutputRef}`;
+  }
+  if (item.output.length <= 24) return item.output;
+  return `${safeSliceHead(item.output, 16)}…（已省略，共 ${item.output.length} 字符）…`;
+}
+
 /** 所有派发入口共用同一组装顺序，审查、预览和实际执行不会出现不同提示词。 */
-export function composeDagPrompt(input: DagPromptContext) {
+export function composeDagPrompt(input: DagPromptContext): {
+  prompt: string;
+  truncated: boolean;
+  droppedCharacters: number;
+  overflowed: boolean;
+  overflowReason?: string;
+} {
+  const upstreamBody = input.upstream.map(item =>
+    `### ${item.title} (${item.nodeId})\n${item.output}`).join('\n\n');
   const sections = [
     input.globalPrompt && `## 流程全局要求\n${input.globalPrompt}`,
     input.modulePrompt && `## 模块要求\n${input.modulePrompt}`,
@@ -422,29 +473,131 @@ export function composeDagPrompt(input: DagPromptContext) {
     `## 本次用户任务\n${input.userTask}`,
     input.assignedTask && `## 分配给你的任务\n${input.assignedTask}`,
     input.acceptance?.length && `## 验收标准\n${input.acceptance.map((item, index) => `${index + 1}. ${item}`).join('\n')}`,
-    input.upstream.length && `## 上游结果\n${input.upstream.map(item =>
-      `### ${item.title} (${item.nodeId})\n${item.output}`).join('\n\n')}`,
+    input.upstream.length && `## 上游结果\n${upstreamBody}`,
     input.reworkFeedback && `## 本次返工意见\n${input.reworkFeedback}`,
     input.outputFormat && `## 输出要求\n${input.outputFormat}`,
+    input.protocolSection && input.protocolSection,
   ].filter(Boolean) as string[];
-  const max = input.maxCharacters ?? 64_000;
   const combined = sections.join('\n\n');
-  if (combined.length <= max) return { prompt: combined, truncated: false, droppedCharacters: 0, overflowed: false };
 
-  // 只裁剪上游背景，核心任务、分工、验收与权限要求不得静默消失。
-  const core = sections.filter(section => !section.startsWith('## 上游结果')).join('\n\n');
-  if (core.length + 200 > max) {
-    return { prompt: core, truncated: false, droppedCharacters: 0, overflowed: true };
+  // 第五轮 P1-2：未提供真实模型 token 预算或显式字符上限时，不再按固定 64,000 字符截断。
+  const useTokens = input.maxTokens !== undefined && input.maxTokens > 0;
+  const useChars = !useTokens && input.maxCharacters !== undefined && input.maxCharacters > 0;
+  if (!useTokens && !useChars) {
+    return { prompt: combined, truncated: false, droppedCharacters: 0, overflowed: false };
   }
-  const room = Math.max(0, max - core.length - 80);
-  const excerpts = input.upstream.map(item => {
-    const share = Math.max(80, Math.floor(room / Math.max(1, input.upstream.length)));
-    return `${item.title} (${item.nodeId}): ${item.output.slice(-share)}`;
-  });
-  const excerpt = `## 上游结果（按总长度优先级保留末尾）\n${excerpts.join('\n\n')}`.slice(0, room);
+  const max = useTokens ? input.maxTokens! : input.maxCharacters!;
+  const measure = useTokens ? estimateTokens : (value: string) => value.length;
+  const unit = useTokens ? 'tokens' : '字符';
+  if (measure(combined) <= max) {
+    return { prompt: combined, truncated: false, droppedCharacters: 0, overflowed: false };
+  }
+
+  // 只裁剪上游背景；核心任务、分工、验收、权限与结构化协议段绝不静默消失。
+  const coreSections = sections.filter(section => !section.startsWith('## 上游结果'));
+  const coreWithoutProtocol = coreSections.filter(s => s !== input.protocolSection);
+  const core = coreSections.join('\n\n');
+  if (measure(core) > max) {
+    return {
+      prompt: core,
+      truncated: false,
+      droppedCharacters: 0,
+      overflowed: true,
+      overflowReason: `核心要求、任务说明与结构化协议估算 ${measure(core)} ${unit}，超过可用上限 ${max} ${unit}`,
+    };
+  }
+  if (!input.upstream.length) {
+    return { prompt: core, truncated: false, droppedCharacters: 0, overflowed: false };
+  }
+
+  const header = '## 上游结果（已按目标模型窗口保留首尾）\n';
+  const assemble = (parts: readonly string[]) => [
+    ...coreWithoutProtocol,
+    `${header}${parts.join('\n\n')}`,
+    ...(input.protocolSection ? [input.protocolSection] : []),
+  ].join('\n\n');
+
+  // 第六轮 P1-4：先以每条必需上游的最低可用读取方式执行真实整串终检；放不下必须阻止派发并说明缺少哪些上游。
+  const minimalBodies = input.upstream.map(item => buildMinimalUpstreamBody(item));
+  const minimalParts = input.upstream.map((item, idx) => `### ${item.title} (${item.nodeId})\n${minimalBodies[idx]}`);
+  const minimalAssembled = assemble(minimalParts);
+  const minimalSize = measure(minimalAssembled);
+  if (minimalSize > max) {
+    const missingNames = input.upstream.map(item => `${item.title}(${item.nodeId})`).join('、');
+    return {
+      prompt: minimalAssembled,
+      truncated: true,
+      droppedCharacters: upstreamBody.length,
+      overflowed: true,
+      overflowReason: `核心要求与必需上游读取指引（${missingNames}）合并后估算 ${minimalSize} ${unit}，超过可用上限 ${max} ${unit}，已阻止空审查派发`,
+    };
+  }
+
+  // 2) 小窗口下（maxTokens=1500），先尝试保证所有必需上游最低可用读取方式；
+  // 只有全部满足最低可用读取方式且整串 <= max 才进一步均分余量保留首尾。
+  const finalParts = [...minimalParts];
+  let droppedTotal = 0;
+  for (let i = 0; i < input.upstream.length; i++) {
+    const item = input.upstream[i];
+    const minBody = minimalBodies[i];
+    const fullPart = `### ${item.title} (${item.nodeId})\n${item.output}`;
+    const trialFull = [...finalParts];
+    trialFull[i] = fullPart;
+    if (measure(assemble(trialFull)) <= max) {
+      finalParts[i] = fullPart;
+      continue;
+    }
+    const remainingCount = input.upstream.length - i;
+    const baseSize = measure(assemble(finalParts));
+    const roomForAll = Math.max(0, max - baseSize);
+    const fairExtra = Math.floor(roomForAll / remainingCount);
+    const bodyRoom = measure(minBody) + fairExtra;
+    const refNote = item.fullOutputRef ? `，完整结果可从 ${item.fullOutputRef} 读取` : '';
+    let bestPart = finalParts[i];
+    let bestDropped = Math.max(0, item.output.length - minBody.length);
+    const minInlineHead = item.fullOutputRef ? 1 : Math.max(1, Math.min(16, Math.floor(item.output.length / 2)));
+    let lo = minInlineHead;
+    let hi = Math.floor(item.output.length / 2);
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      const head = safeSliceHead(item.output, mid);
+      const tail = safeSliceTail(item.output, mid);
+      const omitted = Math.max(0, item.output.length - head.length - tail.length);
+      const start = head.length + 1;
+      const end = Math.max(start, item.output.length - tail.length);
+      const body = `${head}\n…（已省略中间第 ${start}–${end} 字符，共省略 ${omitted} 字符；完整结果共 ${item.output.length} 字符${refNote}）…\n${tail}`;
+      const testPart = `### ${item.title} (${item.nodeId})\n${body}`;
+      const nextTrial = [...finalParts];
+      nextTrial[i] = testPart;
+      if (measure(body) <= bodyRoom && measure(assemble(nextTrial)) <= max) {
+        bestPart = testPart;
+        bestDropped = omitted;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    finalParts[i] = bestPart;
+    droppedTotal += bestDropped;
+  }
+
+  const assembled = assemble(finalParts);
+  const finalSize = measure(assembled);
+  if (finalSize > max) {
+    const missingNames = input.upstream.map(item => `${item.title}(${item.nodeId})`).join('、');
+    return {
+      prompt: assembled,
+      truncated: true,
+      droppedCharacters: droppedTotal,
+      overflowed: true,
+      overflowReason: `最终组装文本含上游（${missingNames}）估算 ${finalSize} ${unit}，超过可用上限 ${max} ${unit}`,
+    };
+  }
   return {
-    prompt: `${core}\n\n${excerpt}`, truncated: true,
-    droppedCharacters: combined.length - core.length - excerpt.length, overflowed: false,
+    prompt: assembled,
+    truncated: droppedTotal > 0 || measure(combined) > max,
+    droppedCharacters: droppedTotal,
+    overflowed: false,
   };
 }
 

@@ -2,11 +2,15 @@ import {
   type WorkflowRecoveryAction,
   type WorkflowRecoveryDecision,
   type WorkflowRecoveryRecord,
-  type WorkflowReviewIssue,
   type WorkflowRun,
   type WorkflowStageRecord
 } from '../src/shared/contract.ts';
-import { fixTargetsForIssues, isUnifiedWorkflow, participants, reviewChecks, type Implementer } from './workflow-routing.ts';
+import { isUnifiedWorkflow, participants, reviewChecks, type Implementer } from './workflow-routing.ts';
+import {
+  workflowReviewDecision,
+  workflowReviewEvidenceIsCurrent,
+  type WorkflowReviewDecision,
+} from './workflow-review-decision.ts';
 
 export type { WorkflowRecoveryAction };
 export type WorkflowRecoveryItemState = 'completed' | 'pending';
@@ -91,17 +95,6 @@ const phaseLabels: Record<string, string> = {
   reviewing: '只读审测',
   fixing: '返工修复'
 };
-
-function unresolved(issue: WorkflowReviewIssue) {
-  return issue.severity !== 'minor';
-}
-
-function reviewFingerprint(issues: WorkflowReviewIssue[]) {
-  const entries = issues.filter(unresolved).map(issue =>
-    [issue.owner, issue.severity, issue.file?.replaceAll('\\', '/').replace(/^\.\//u, '') ?? '', issue.summary]
-      .map(value => value.normalize('NFKC').trim().toLowerCase().replace(/\s+/gu, ' ')));
-  return [...new Set(entries.map(entry => JSON.stringify(entry)))].sort().join('\n');
-}
 
 function completedStage(stage?: WorkflowStageRecord) {
   return stage?.status === 'completed';
@@ -225,7 +218,6 @@ export function workflowRecoveryPlan(run: WorkflowRun): WorkflowRecoveryPlan | n
   }
 
   const lastReview = run.reviews.at(-1);
-  const previousReview = run.reviews.at(-2);
   const movedPastLastReview = lastReview !== undefined && (run.reviews.length > lastReview.round ||
     run.round > lastReview.round ||
     run.stages.some(stage => stage.phase === 'reviewing' && stage.round > lastReview.round));
@@ -237,46 +229,41 @@ export function workflowRecoveryPlan(run: WorkflowRun): WorkflowRecoveryPlan | n
         ? `第 ${lastReview.round} 轮审测仅核验本次改动的 ${verification.files} 个文件；恢复时按相同范围复核，发生变化或无法确认会重新只读审测。`
         : `第 ${lastReview.round} 轮审测会先核对工作区摘要；工作区未变时复用，发生变化或无法确认时重新只读审测。`);
   }
-  const lastIssues = lastReview?.issues.filter(unresolved) ?? [];
+  const savedReviewUsable = Boolean(lastReview && !movedPastLastReview &&
+    workflowReviewEvidenceIsCurrent(run, lastReview));
   let fixRoles: Implementer[] | null = null;
   let settlementLabel = '';
   let settlementDetail = '';
   if (lastReview && !movedPastLastReview) {
-    const graph = run.graphSnapshot;
-    const reviewerBlocked = Boolean(graph && !graph.execution &&
-      graph.nodes.find(node => node.role === 'reviewer')?.onFail === 'block' && lastIssues.length);
-    const contractStopped = run.profileSnapshot.haltOnContractConflict &&
-      lastIssues.some(issue => issue.owner === 'contract');
-    const repeatedStopped = run.profileSnapshot.haltOnRepeatedError && previousReview !== undefined &&
-      Boolean(reviewFingerprint(lastIssues)) && reviewFingerprint(lastIssues) === reviewFingerprint(previousReview.issues);
-    const targets = fixTargetsForIssues(graph, run.mode, lastIssues);
-    const routeBlocked = targets === null || Boolean(graph?.execution && targets.length === 0);
-    const passed = lastReview.passed && lastIssues.length === 0;
-    const canAttemptFix = !passed && !reviewerBlocked && !contractStopped && !repeatedStopped && !routeBlocked &&
-      lastReview.round < run.maxRounds;
-    if (canAttemptFix) {
-      fixRoles = targets;
+    const decision: WorkflowReviewDecision | undefined = savedReviewUsable
+      ? workflowReviewDecision(run, lastReview)
+      : undefined;
+    if (decision?.kind === 'fix') {
+      fixRoles = decision.roles;
     } else {
-      settlementLabel = passed ? '结算并交付' : '结算本轮审测结果';
-      settlementDetail = passed
-        ? !lastReview.workspaceFingerprint
-          ? `第 ${lastReview.round} 轮审测旧记录缺少工作区摘要，恢复时会先重新只读审测，再决定是否交付`
-          : lastReview.workspaceVerification?.scope === 'changed-files'
-            ? `第 ${lastReview.round} 轮审测已通过；恢复时复核其覆盖的 ${lastReview.workspaceVerification.files} 个改动文件，一致就复用结论，有变化或无法确认会重新只读审测`
+      if (decision?.kind === 'complete' || decision?.kind === 'halt') {
+        settlementLabel = decision.kind === 'complete' ? '结算并交付' : '结算本轮审测结果';
+        const verification = lastReview.workspaceVerification;
+        settlementDetail = decision.kind === 'complete'
+          ? verification?.scope === 'changed-files'
+            ? `第 ${lastReview.round} 轮审测已通过；恢复时复核其覆盖的 ${verification.files} 个改动文件，一致就复用结论，有变化或无法确认会重新只读审测`
             : `第 ${lastReview.round} 轮审测已通过；恢复时先核对工作区，未变化就复用结论并交付，有变化或无法确认会重新只读审测`
-        : reviewerBlocked ? '图审测策略配置为失败即阻断，恢复后将停止并保留现有产物'
-          : contractStopped ? '审测发现契约冲突，恢复后将按停止策略熔断'
-            : repeatedStopped ? '连续两轮出现相同的主要问题，恢复后将按停止策略熔断'
-              : lastReview.round >= run.maxRounds ? `第 ${lastReview.round} 轮已达审测上限，恢复后将停止并保留现有产物`
-                : routeBlocked ? '当前执行规则不允许自动返工，恢复后将停止等待人工处理'
-                  : '恢复后将按本轮审测结论结算本次运行';
-      if (!action) action = 'settle';
-      pending.push({
-        id: `settle-${lastReview.round}`,
-        label: settlementLabel,
-        detail: settlementDetail,
-        state: 'pending'
-      });
+          : decision.errorMessage
+            ?? (decision.haltReason === 'contract_conflict'
+              ? '审测发现契约冲突，恢复后将按停止策略熔断'
+              : decision.haltReason === 'repeated_error'
+                ? '连续两轮出现相同的主要问题，恢复后将按停止策略熔断'
+                : '当前执行规则不允许自动返工，恢复后将停止等待人工处理');
+        if (!action) action = 'settle';
+        pending.push({
+          id: `settle-${lastReview.round}`,
+          label: settlementLabel,
+          detail: settlementDetail,
+          state: 'pending'
+        });
+      } else {
+        action ??= 'review';
+      }
     }
   }
   if (fixRoles && lastReview) {
@@ -322,12 +309,16 @@ export function workflowRecoveryPlan(run: WorkflowRun): WorkflowRecoveryPlan | n
       custom: false
     }
   ];
-  const roundSettled = run.reviews.some(review => review.round === reviewRound);
+  const savedRoundNeedsReview = Boolean(lastReview && lastReview.round === reviewRound &&
+    !movedPastLastReview && !savedReviewUsable);
+  const roundSettled = !savedRoundNeedsReview &&
+    run.reviews.some(review => review.round === reviewRound);
   let missingReview = false;
   for (const expected of expectedReviews) {
     const stage = latestStage(run, item => item.phase === 'reviewing' && item.round === reviewRound &&
       (item.nodeId === expected.id || (!item.nodeId && expected.id === (reviewerNodeId ?? 'reviewer'))));
-    const reusable = expected.custom ? Boolean(stage?.reviewResult) : completedStage(stage);
+    const reusable = !savedRoundNeedsReview &&
+      (expected.custom ? Boolean(stage?.reviewResult) : completedStage(stage));
     if (expected.custom && completedStage(stage) && !stage?.reviewResult) {
       warnings.push(`旧记录中的「${expected.label}」缺少可恢复结论，恢复时会重新执行该专项。`);
     }
@@ -343,7 +334,9 @@ export function workflowRecoveryPlan(run: WorkflowRun): WorkflowRecoveryPlan | n
       pending.push({
         id: `${reviewRound}-${expected.id}`,
         label: `第 ${reviewRound} 轮 · ${expected.label}`,
-        detail: expected.detail + '尚未完成',
+        detail: expected.detail + (savedRoundNeedsReview
+          ? '旧结论缺少可用证据，需重新只读审测'
+          : '尚未完成'),
         state: 'pending'
       });
     }

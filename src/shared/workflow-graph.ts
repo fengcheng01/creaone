@@ -51,7 +51,7 @@ export function createBuiltinWorkflowGraph(preset: OrchestrationPreset, updatedA
     ];
     return syncGraphWithProfile({
       id: preset.id, name: preset.name, description: preset.description, builtin: true, presetId: preset.id,
-      execution: { maxRevisions: 2, implementationMode: 'unified' },
+      execution: { implementationMode: 'unified' },
       nodes, edges, updatedAt,
     }, { ...DEFAULT_ORCHESTRATION_PROFILE, implementationMode: 'unified', roles: presetRoleConfigs(preset) });
   }
@@ -115,8 +115,7 @@ export function syncGraphWithProfile(graph: WorkflowGraphRecord, profile: Orches
     const source = modelSource ?? (sharedConnectionId ? 'creaone' : 'inherit');
     settings.set(node, { harnessId, modelId, modelSource: source,
       sharedConnectionId: source === 'creaone' ? sharedConnectionId || '' : '',
-      prompt: extraPrompt, ...(reasoning ? { reasoning } : {}),
-      ...(role === 'reviewer' && { maxRounds: profile.maxReviewRounds }) });
+      prompt: extraPrompt, ...(reasoning ? { reasoning } : {}) });
   }
   return { ...graph, nodes: graph.nodes.map(node => {
     if (graph.execution && node.role === 'custom') {
@@ -148,6 +147,5 @@ export function extractProfilePatchFromGraph(graph: WorkflowGraphRecord, current
         ...(node.reasoning ? { reasoning: node.reasoning } : {}) } : currentProfile.roles[role];
     }),
     requirePlanApproval: workflowControlNode(graph, 'gate')?.requireApproval ?? currentProfile.requirePlanApproval,
-    maxReviewRounds: workflowRoleNode(graph, 'reviewer')?.maxRounds ?? currentProfile.maxReviewRounds,
   };
 }

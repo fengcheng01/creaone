@@ -68,9 +68,14 @@ test('已送达结果稳定复用，真实压力时可降为短引用，保留�
   const stable = JSON.stringify(messages);
   assert.match(stable, /ERROR: first/u);
   assert.match(stable, /退出码 1/u);
-  assert.equal(messages.length, 8);
-  assert.match(messages[3].content, /已归档/u);
-  assert.equal(store.read(ref(messages[3].content) + ':20-20').lines[0].text, log[19]);
+  // #3：保留 tool-call / tool-result 配对结构（长度不变、无连续 assistant），仅替换可归档结果输出。
+  assert.equal(messages.length, 9);
+  assert.equal(messages[3].role, 'assistant');
+  assert.equal(messages[3].content[0].type, 'tool-call');
+  assert.equal(messages[4].role, 'tool');
+  assert.equal(messages[4].content[0].output.type, 'text');
+  assert.match(messages[4].content[0].output.value, /已归档/u);
+  assert.equal(store.read(ref(messages[4].content[0].output.value) + ':20-20').lines[0].text, log[19]);
   assert.deepEqual(messages.slice(-4), latest);
   store.relieve(messages, () => false);
   assert.equal(JSON.stringify(messages), stable);

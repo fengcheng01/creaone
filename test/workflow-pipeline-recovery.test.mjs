@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
 import { workflowDeliveryEvidence, workflowValidationEvidence } from '../common/workflow-delivery.ts';
+import { workflowRecoveryPlan } from '../common/workflow-recovery.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { formatReworkMinimalContext, recordVisibleFragments, resolveIncrementalDelivery } from '../src/runtime/task-context.ts';
 import { WorkflowPipelineEngine } from '../src/runtime/workflow-pipeline.ts';
@@ -245,7 +246,7 @@ test('审测专项中断只复用已完成结论并补跑剩余节点', { timeou
   assert.ok(resumedRequests.some(task => task.startsWith('[reviewing/reviewer/1]') && !task.includes('专项要求')));
 });
 
-test('末轮审测后退出会按现有结论结算，不追加返工或重复审测', { timeout: 60_000 }, async t => {
+test('重复问题真实阻断的恢复预览、记录与实际结算一致，不追加返工或重复审测', { timeout: 60_000 }, async t => {
   const requests = [];
   const f = await fixture(t, ({ task }) => {
     requests.push(task.split('\n', 1)[0]);
@@ -259,22 +260,109 @@ test('末轮审测后退出会按现有结论结算，不追加返工或重复�
   assert.equal(started.code, 0, started.message);
   const halted = await f.latest(run => run.id === started.data.id && terminal(run));
   assert.equal(halted.status, 'halted');
-  assert.equal(halted.haltReason, 'max_rounds_exceeded');
+  assert.equal(halted.haltReason, 'repeated_error');
 
   const snapshot = {
     ...halted,
-    status: 'reviewing', currentPhase: 'reviewing', round: 1, maxRounds: 1,
+    status: 'reviewing', currentPhase: 'reviewing', round: halted.round, maxRounds: halted.round,
     finalReportMd: '', haltReason: null, errorMessage: null, activeEdgeIds: []
   };
   await restoreInterruptedRun(f, snapshot);
+  const store = new Store(f.data);
+  let interrupted;
+  try {
+    interrupted = store.workflowRun(halted.id);
+  } finally {
+    store.close();
+  }
+  const preview = workflowRecoveryPlan(interrupted);
+  assert.equal(preview?.action, 'settle');
+  assert.match(preview.pending.find(item => item.id === `settle-${halted.round}`).detail, /连续两轮/u);
   const fromResume = requests.length;
   const recovered = await f.api(f.workflow + started.data.id + '/recover', 'POST', {});
   assert.equal(recovered.code, 0, recovered.message);
   const settled = await f.latest(run => run.id === started.data.id && terminal(run));
   assert.equal(settled.status, 'halted');
-  assert.equal(settled.haltReason, 'max_rounds_exceeded');
-  assert.equal(settled.reviews.length, 1);
+  assert.equal(settled.haltReason, 'repeated_error');
+  assert.equal(settled.reviews.length, halted.reviews.length);
   assert.deepEqual(requests.slice(fromResume), []);
+  assert.equal(settled.recoveryRecords?.at(-1)?.action, 'settle');
+});
+
+test('恢复预览、恢复记录与实际返工共用审测判定，超过旧轮次上限仍只派发一次', { timeout: 60_000 }, async t => {
+  const requests = [];
+  const f = await fixture(t, ({ task, toolCount }) => {
+    requests.push(task.split('\n', 1)[0]);
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[implementing/')) {
+      if (toolCount) return '已完成写入';
+      return [['write_file', {
+        path: task.includes('/frontend/') ? 'frontend.txt' : 'backend.txt',
+        content: '初始实现',
+      }]];
+    }
+    if (task.startsWith('[fixing/')) {
+      if (toolCount) return '修复完成';
+      return [['write_file', { path: 'backend.txt', content: '修复版本' }]];
+    }
+    if (task.startsWith('[reviewing/reviewer/1]')) return review(issue('backend'));
+    return review();
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const started = await f.launch('旧上限之后的恢复判单');
+  assert.equal(started.code, 0, started.message);
+  const completed = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(completed.status, 'completed', completed.errorMessage);
+  assert.equal(completed.reviews.length, 2, '旧 maxReviewRounds 不得截断实际审测');
+
+  const firstFix = completed.stages.findIndex(stage => stage.phase === 'fixing');
+  assert.ok(firstFix > 0);
+  writeFileSync(join(f.root, 'frontend.txt'), '初始实现');
+  writeFileSync(join(f.root, 'backend.txt'), '初始实现');
+  const snapshot = {
+    ...completed,
+    status: 'reviewing',
+    currentPhase: 'reviewing',
+    round: 1,
+    maxRounds: 1,
+    reviews: completed.reviews.filter(item => item.round === 1),
+    stages: completed.stages.slice(0, firstFix).map(stage => {
+      const { invalidatedAt: _at, invalidatedReason: _reason, invalidatedByRound: _round, ...clean } = stage;
+      return clean;
+    }),
+    finalReportMd: '', haltReason: null, errorMessage: null, activeEdgeIds: [], loopTriggered: false,
+  };
+  await restoreInterruptedRun(f, snapshot);
+
+  const store = new Store(f.data);
+  let interrupted;
+  try {
+    interrupted = store.workflowRun(completed.id);
+  } finally {
+    store.close();
+  }
+  const preview = workflowRecoveryPlan(interrupted);
+  assert.equal(preview?.action, 'fix');
+  assert.ok(preview.pending.some(item => item.id === 'fixing-1-backend'));
+  assert.equal(preview.pending.some(item => item.id === 'settle-1'), false);
+  assert.doesNotMatch(preview.pending.map(item => item.detail).join('\n'), /审测上限|轮次耗尽/u);
+
+  const fromResume = requests.length;
+  const recovered = await f.api(f.workflow + completed.id + '/recover', 'POST', {});
+  assert.equal(recovered.code, 0, recovered.message);
+  const done = await f.latest(run => run.id === completed.id && terminal(run));
+  assert.equal(done.status, 'completed', done.errorMessage);
+  const resumedRequests = requests.slice(fromResume);
+  assert.ok(resumedRequests.some(task => task.startsWith('[fixing/backend/')));
+  assert.equal(done.stages.filter(stage => stage.phase === 'fixing' && stage.role === 'backend').length, 1);
+  assert.equal(resumedRequests.some(task => task.startsWith('[fixing/frontend/')), false);
+  const record = done.recoveryRecords?.at(-1);
+  assert.equal(record?.action, 'fix');
+  assert.ok(record?.checks.some(check => check.kind === 'fix' && check.decision === 'rerun' &&
+    /后端/u.test(check.label)), JSON.stringify(record?.checks));
+  assert.equal(done.reviews.length, 2);
+  assert.equal(readFileSync(join(f.root, 'backend.txt'), 'utf8'), '修复版本');
 });
 
 test('审测通过后恢复前修改工作区会重新只读审测再交付', { timeout: 60_000 }, async t => {
@@ -363,6 +451,17 @@ test('审测通过后工作区未变会直接复用结论交付', { timeout: 60_
     finalReportMd: '', haltReason: null, errorMessage: null, activeEdgeIds: []
   };
   await restoreInterruptedRun(f, snapshot);
+  const plainStore = new Store(f.data);
+  let interrupted;
+  try {
+    interrupted = plainStore.workflowRun(completed.id);
+  } finally {
+    plainStore.close();
+  }
+  const preview = workflowRecoveryPlan(interrupted);
+  assert.equal(preview?.action, 'settle');
+  assert.ok(preview.pending.some(item => item.id === 'settle-1'));
+  assert.equal(preview.pending.some(item => item.id.startsWith('fixing-')), false);
   const recovered = await f.api(f.workflow + started.data.id + '/recover', 'POST', {});
   assert.equal(recovered.code, 0, recovered.message);
   const done = await f.latest(run => run.id === started.data.id && terminal(run));
@@ -789,14 +888,27 @@ test('返工中断恢复保留有效失败审测作为返工依据，并复用�
     finalReportMd: '', haltReason: null, errorMessage: null, activeEdgeIds: []
   };
   await restoreInterruptedRun(f, snapshot);
+  const plainStore = new Store(f.data);
+  let interrupted;
+  try {
+    interrupted = plainStore.workflowRun(completed.id);
+  } finally {
+    plainStore.close();
+  }
+  const preview = workflowRecoveryPlan(interrupted);
+  assert.equal(preview?.action, 'review');
+  assert.ok(preview.completed.some(item => item.id === 'fixing-1-backend'));
+  assert.equal(preview.pending.some(item => item.id.startsWith('fixing-')), false);
   const recovered = await f.api(f.workflow + started.data.id + '/recover', 'POST', {});
   assert.equal(recovered.code, 0, recovered.message);
   const done = await f.latest(run => run.id === started.data.id && terminal(run));
   assert.equal(done.status, 'completed', done.errorMessage);
   assert.equal(firstRoundReviews, 1, '返工后的文件变化不得让原失败审测重复执行');
   assert.equal(done.reviews.length, 2);
+  assert.equal(done.stages.filter(stage => stage.phase === 'fixing').length, 1);
   assert.equal(readFileSync(join(f.root, 'backend.txt'), 'utf8'), '修复版本');
   const record = done.recoveryRecords?.at(-1);
+  assert.equal(record?.action, 'review');
   assert.ok(record?.checks.some(check => check.kind === 'review' && check.decision === 'reused'));
   assert.ok(record?.checks.some(check => check.kind === 'fix' && check.decision === 'reused'));
 });
@@ -934,3 +1046,98 @@ test('返工增量按块分别决定是否重发：需求未变不推断规划�
   assert.notEqual(clipped.pendingHashes.plan_context, digest(roleInstructions), '下一轮按完整内容比较不会命中，未看全的块仍会重发');
   assert.deepEqual(plan.pendingHashes, { requirement: 'r', plan_context: 'full-role', attachments: 'full-attach' }, '不改动原计划');
 });
+
+for (const staleMode of ['zero', 'missing']) {
+  test(`P1-4：planVersion=1 时旧审测 planVersion ${staleMode === 'zero' ? '为 0' : '缺失'}必须先重新只读审测，不得直接触发返工写入`, { timeout: 60_000 }, async t => {
+    const requests = [];
+    let recoverPhase = false;
+    const writeTasksDuringRecoverBeforeReviewDone = [];
+    let reviewCompletedDuringRecover = false;
+    const f = await fixture(t, ({ task, toolCount }) => {
+      const tag = task.split('\n', 1)[0];
+      requests.push(tag);
+      if (recoverPhase && (tag.startsWith('[fixing/') || tag.startsWith('[implementing/')) && !reviewCompletedDuringRecover) {
+        writeTasksDuringRecoverBeforeReviewDone.push(tag);
+      }
+      if (task.startsWith('[planning/')) return plan;
+      if (task.startsWith('[implementing/')) {
+        if (toolCount) return '已完成写入';
+        return [['write_file', {
+          path: task.includes('/frontend/') ? 'frontend.txt' : 'backend.txt',
+          content: '初始实现',
+        }]];
+      }
+      if (task.startsWith('[fixing/')) {
+        if (toolCount) return '修复完成';
+        return [['write_file', { path: 'backend.txt', content: '不应触发的旧返工写入' }]];
+      }
+      if (task.startsWith('[reviewing/reviewer/1]') && !recoverPhase) {
+        return review(issue('backend'));
+      }
+      // 恢复后新审测直接通过：绝不得执行旧返工写入。
+      if (recoverPhase && task.startsWith('[reviewing/reviewer/')) {
+        reviewCompletedDuringRecover = true;
+        return review();
+      }
+      return review();
+    });
+    await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+    assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+    const started = await f.launch('P1-4 过期审测反例');
+    assert.equal(started.code, 0, started.message);
+    const completed = await f.latest(run => run.id === started.data.id && terminal(run));
+    assert.equal(completed.status, 'completed', completed.errorMessage);
+
+    const firstFix = completed.stages.findIndex(stage => stage.phase === 'fixing');
+    assert.ok(firstFix > 0);
+    writeFileSync(join(f.root, 'frontend.txt'), '初始实现');
+    writeFileSync(join(f.root, 'backend.txt'), '初始实现');
+    const round1Review = { ...completed.reviews.find(item => item.round === 1) };
+    if (staleMode === 'zero') round1Review.planVersion = 0;
+    else delete round1Review.planVersion;
+    const snapshot = {
+      ...completed,
+      status: 'reviewing',
+      currentPhase: 'reviewing',
+      round: 1,
+      maxRounds: 1,
+      planVersion: 1,
+      reviews: [round1Review],
+      stages: completed.stages.slice(0, firstFix).map(stage => {
+        const { invalidatedAt: _at, invalidatedReason: _reason, invalidatedByRound: _round, ...clean } = stage;
+        return clean;
+      }),
+      finalReportMd: '', haltReason: null, errorMessage: null, activeEdgeIds: [], loopTriggered: false,
+    };
+    await restoreInterruptedRun(f, snapshot);
+
+    const store = new Store(f.data);
+    let interrupted;
+    try {
+      interrupted = store.workflowRun(completed.id);
+    } finally {
+      store.close();
+    }
+    const preview = workflowRecoveryPlan(interrupted);
+    assert.equal(preview?.action, 'review', '预览必须要求重新只读审测');
+
+    recoverPhase = true;
+    const fromResume = requests.length;
+    const recovered = await f.api(f.workflow + completed.id + '/recover', 'POST', {});
+    assert.equal(recovered.code, 0, recovered.message);
+    const done = await f.latest(run => run.id === completed.id && terminal(run));
+    assert.equal(done.status, 'completed', done.errorMessage);
+
+    const resumedRequests = requests.slice(fromResume);
+    assert.ok(resumedRequests.length > 0);
+    assert.match(resumedRequests[0], /^\[reviewing\//u, `首个模型请求必须是只读审测，实际为: ${resumedRequests[0]}`);
+    assert.deepEqual(writeTasksDuringRecoverBeforeReviewDone, [], '审测结束前写任务数必须为 0');
+    assert.equal(resumedRequests.some(tag => tag.startsWith('[fixing/')), false, '新审测通过后不得执行旧返工');
+    const record = done.recoveryRecords?.at(-1);
+    assert.equal(record?.checks.some(check => check.kind === 'review' && check.decision === 'reused'), false,
+      `过期审测不得标记为 reused: ${JSON.stringify(record?.checks)}`);
+    assert.equal(record?.checks.some(check => check.kind === 'review' && check.decision === 'rerun'), true,
+      `过期审测必须标记为 rerun: ${JSON.stringify(record?.checks)}`);
+    assert.equal(readFileSync(join(f.root, 'backend.txt'), 'utf8'), '初始实现', '最终文件不得被旧意见改动');
+  });
+}

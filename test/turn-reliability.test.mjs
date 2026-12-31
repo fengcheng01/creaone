@@ -267,7 +267,7 @@ test('classifyTurnError 区分认证/额度/网络/模型/API/进程/上下文/�
   assert.equal(classifyTurnError(new ApiError(40100, 'Unauthorized')).category, 'auth');
   assert.equal(classifyTurnError(new ApiError(42901, 'rate limit exceeded')).category, 'rate_limited');
   assert.equal(classifyTurnError(new Error('Your credit balance is too low')).category, 'insufficient_balance');
-  assert.equal(classifyTurnError(new Error('task_budget_exhausted')).category, 'budget_exhausted');
+  assert.equal(classifyTurnError(new Error('task_budget_exhausted')).category, 'unknown');
   assert.equal(classifyTurnError(new Error('ECONNRESET fetch failed')).category, 'network');
   assert.equal(classifyTurnError(new Error('model not found: foo')).category, 'model');
   assert.equal(classifyTurnError(new Error('spawn ENOEXEC')).category, 'process');

@@ -965,7 +965,7 @@ test('等待人工审批期间暂停空闲看门狗，审批放行后任务正�
   assert.equal(done.summary, '审批后完成');
 });
 
-test('自动放行的工具调用不暂停也不重置 Worker 的总时限', { timeout: 10_000 }, async t => {
+test('自动放行的工具调用不阻断空闲超时，总时长硬上限已取消', { timeout: 10_000 }, async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-auto-approve-timeout-')));
   const store = new Store(home);
   store.saveHarnessConfig('codex', { executablePath: process.execPath });
@@ -974,10 +974,8 @@ test('自动放行的工具调用不暂停也不重置 Worker 的总时限', { t
   let waiting = false;
   const engine = new OrchestratorEngine({
     store, home, gate, publish: () => {}, isMasterActive: () => true,
-    // 空闲时限远长于总时限：总时限若被取消，Worker 只会被空闲看门狗以另一个原因中止。
-    workerIdleTimeoutMs: 3000, workerTimeoutMs: 300,
+    workerIdleTimeoutMs: 400,
     registry: { get: () => ({ async run(request, callbacks) {
-      // 标准模式下的低风险只读操作直接放行，不产生待审批记录。
       assert.equal(await callbacks.approve({ callId: 'c1', toolName: 'Read', commandOrPath: 'a.txt', riskLevel: 'L1' }), true);
       waiting = true;
       await new Promise(resolve => request.signal.addEventListener('abort', () => resolve(), { once: true }));
@@ -991,7 +989,7 @@ test('自动放行的工具调用不暂停也不重置 Worker 的总时限', { t
   assert.equal(approvals.length, 0);
   assert.equal(waiting, true);
   assert.equal(done.status, 'failed');
-  assert.match(done.errorMessage, /Worker 执行超时/u);
+  assert.match(done.errorMessage, /长时间无输出或工具进展/u);
 });
 
 test('只读 Worker 读取工作空间外的文件：标准与工作空间模式交由用户逐次审批，完整访问自动放行，凭据路径一律拒绝',
@@ -1147,7 +1145,7 @@ test('并行只读 Worker 的相同人工审批共用一张卡，并各自保留
   );
 });
 
-test('审批只暂停总执行预算，批准后继续使用此前剩余额度', { timeout: 10_000 }, async t => {
+test('审批等待暂停空闲超时计时，批准后继续使用此前剩余额度', { timeout: 10_000 }, async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-approval-budget-')));
   const store = new Store(home);
   store.saveHarnessConfig('codex', { executablePath: process.execPath });
@@ -1155,7 +1153,7 @@ test('审批只暂停总执行预算，批准后继续使用此前剩余额度',
   const gate = new PermissionGate((type, data) => { if (type === 'approval_required') approvals.push(data); });
   const engine = new OrchestratorEngine({
     store, home, gate, publish: () => {}, isMasterActive: () => true,
-    workerIdleTimeoutMs: 0, workerTimeoutMs: 260, workerAbortGraceMs: 0,
+    workerIdleTimeoutMs: 260, workerAbortGraceMs: 0,
     registry: { get: () => ({ async run(request, callbacks) {
       await new Promise(resolve => setTimeout(resolve, 130));
       assert.equal(await callbacks.approve({
@@ -1170,15 +1168,13 @@ test('审批只暂停总执行预算，批准后继续使用此前剩余额度',
   const task = engine.dispatchTask(context, { workerHarness: 'codex', role: '实现', taskPrompt: '累计预算', mode: 'workspace_write' });
   for (let round = 0; round < 100 && !approvals.length; round++) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(approvals.length, 1);
-  // 审批等待远长于整个总时限，但暂停期间不应被中止。
+  // 审批等待远长于空闲时限，暂停期间不应被中止。
   await new Promise(resolve => setTimeout(resolve, 350));
   assert.equal(store.agentTask(task.id).status, 'running');
   gate.resolve(approvals[0].approvalId, 'allow_once');
-  // 此前已消耗约一半；若批准后错误地从零重计，180ms 内不会触发 260ms 的总时限。
-  await new Promise(resolve => setTimeout(resolve, 180));
-  assert.equal(store.agentTask(task.id).status, 'failed');
   const [done] = await engine.waitTasks(context, { taskIds: [task.id], timeoutMs: 5_000 });
-  assert.match(done.errorMessage, /执行超时/);
+  assert.equal(done.status, 'failed');
+  assert.match(done.errorMessage, /长时间无输出或工具进展/u);
 });
 
 test('内置 Worker 的审批直接经过闸门时同样挂起，审批结束后恢复剩余计时额度', { timeout: 10_000 }, async t => {
@@ -1494,6 +1490,132 @@ test('宽限期后未确认退出的可写 Worker 保留工作区锁，直到适
   assert.equal(acquired, true);
 });
 
+test('P1-2：内置 Worker 取消后先结束任务，未退出的写工具结算前保留隔离工作树并隔离迟到结果', { timeout: 15_000 }, async t => {
+  const withTimeout = (promise, ms, message) => {
+    let timer;
+    return Promise.race([
+      promise,
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), ms); }),
+    ]).finally(() => clearTimeout(timer));
+  };
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-native-cancel-lock-')));
+  const data = join(home, 'data');
+  const root = join(home, 'repo');
+  const jdkHome = join(home, 'JDK 8');
+  const mavenHome = join(home, 'Maven');
+  const java = process.platform === 'win32' ? 'java.exe' : 'java';
+  for (const directory of [root, join(jdkHome, 'bin'), join(mavenHome, 'bin'), join(mavenHome, 'boot')]) {
+    mkdirSync(directory, { recursive: true });
+  }
+  execFileSync('git', ['-C', root, 'init', '-q']);
+  writeFileSync(join(root, 'note.txt'), '基线');
+  for (const file of [join(jdkHome, 'bin', java), join(mavenHome, 'bin', 'm2.conf'),
+    join(mavenHome, 'boot', 'plexus-classworlds-2.6.0.jar')]) writeFileSync(file, '');
+  const store = new Store(data);
+  const workspace = store.createWorkspace({ name: '取消写锁回归', kind: 'coding', rootPath: root });
+  const config = store.saveWorkspaceProjectActions(workspace.id, {
+    trusted: true, jdkHome, mavenHome, modulePath: '', testClass: '', timeoutSec: 120,
+  });
+  const sessionId = store.createSession({ workspaceId: workspace.id }).id;
+  const grants = createValidationGrants(['compile'], config);
+  const toolStarted = Promise.withResolvers();
+  const releaseTool = Promise.withResolvers();
+  const executor = async (_program, args) => {
+    if (args.length === 1 && args[0] === '-version') {
+      return { stdout: '', stderr: 'openjdk version "1.8.0_402"', exitCode: 0, timedOut: false, truncated: false, treeTerminated: null };
+    }
+    if (args.at(-1) === '--version') {
+      return { stdout: 'Apache Maven 3.9.9', stderr: '', exitCode: 0, timedOut: false, truncated: false, treeTerminated: null };
+    }
+    toolStarted.resolve();
+    // 模拟忽略取消、直到测试主动放行才退出的写工具。
+    await releaseTool.promise;
+    return { stdout: '迟到完成', stderr: '', exitCode: 0, timedOut: false, truncated: false, treeTerminated: null };
+  };
+  const model = new MockLanguageModelV3({ doStream: [
+    { stream: simulateReadableStream({ chunks: [
+      { type: 'tool-call', toolCallId: 'compile-hang', toolName: 'run_project_action',
+        input: JSON.stringify({ actionId: 'compile' }) },
+      { type: 'finish', finishReason: { unified: 'tool-calls' }, usage },
+    ] }) },
+    textResponse('迟到回复'),
+  ] });
+  const selection = {
+    id: model.modelId,
+    provider: { id: 'provider-cancel', name: '取消测试', apiType: 'openai-compatible' },
+  };
+  const gate = {
+    async wait() { return true; },
+    hasPendingTask() { return false; },
+    hasPendingTurn() { return false; },
+    forget() {},
+  };
+  const agent = new AgentLoop(store, new Snapshots(store, join(home, 'agent')), {
+    select: () => selection,
+    contextWindow: () => 128_000,
+    maxOutputTokens: selection => resolveDefaultMaxOutputTokens(selection),
+    connect: () => model,
+  }, () => {}, undefined, undefined, executor, gate);
+  agent.cleanupGraceMs = 20;
+  const emittedToolResults = [];
+  let adapterRun;
+  const adapter = {
+    id: 'creaone-native', name: '内置',
+    capabilities: { enforcedReadOnly: true },
+    async run(request, callbacks) {
+      adapterRun = agent.runWorker(request, {
+        ...callbacks,
+        emit: (type, payload) => {
+          if (type === 'tool_result') emittedToolResults.push(payload);
+          callbacks.emit(type, payload);
+        },
+      });
+      return adapterRun;
+    },
+  };
+  const engine = new OrchestratorEngine({
+    store, home: join(home, 'orchestrator'), publish: () => {}, isMasterActive: () => true,
+    workerIdleTimeoutMs: 0, workerTimeoutMs: 5_000, workerAbortGraceMs: 40,
+    registry: { get: () => adapter, async list() { return []; } },
+    gate,
+    withRepoLock: (_session, _repo, work) => work(),
+  });
+  t.after(async () => {
+    releaseTool.resolve();
+    await adapterRun?.catch(() => {});
+    await new Promise(resolve => setTimeout(resolve, 20));
+    await agent.close();
+    await engine.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const context = { sessionId, turnId: 'turn', masterHarness: 'creaone-native', depth: 0 };
+  const task = engine.dispatchTask(context, {
+    workerHarness: 'creaone-native', role: 'backend', taskPrompt: '取消顽固验证', mode: 'workspace_write', useWorktree: true,
+  }, { validationGrants: grants });
+  await withTimeout(toolStarted.promise, 3000, '内置 Worker 写工具未进入执行态');
+  const cancelled = await withTimeout(engine.cancelSessionTask(sessionId, task.id), 2000,
+    '取消后任务终态仍被未退出写工具阻塞');
+  assert.equal(cancelled.task.status, 'cancelled');
+  assert.ok(cancelled.task.worktreePath, '未确认退出前必须保留隔离工作树');
+  assert.ok(existsSync(cancelled.task.worktreePath), '未确认退出前不能删除仍在使用的隔离目录');
+  assert.ok(store.agentTask(task.id).baseTree, '未确认退出前必须保留工作树基线与恢复依据');
+  assert.throws(() => engine.discardTask(sessionId, task.id), /Worker 仍在退出/u,
+    '未确认退出前不得通过丢弃改动绕过隔离');
+
+  releaseTool.resolve();
+  for (let round = 0; round < 200; round++) {
+    const current = store.agentTask(task.id);
+    if (!current.worktreePath && !existsSync(cancelled.task.worktreePath)) break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  const cleaned = store.agentTask(task.id);
+  assert.equal(cleaned.worktreePath, null, '迟到写工具退出后才能清理隔离工作树');
+  assert.equal(existsSync(cancelled.task.worktreePath), false);
+  assert.equal(emittedToolResults.length, 0, '迟到写工具的 tool_result 不得回写已取消任务');
+  assert.equal(store.agentTask(task.id).status, 'cancelled', '迟到完成不得把已取消任务改写为成功');
+});
+
 test('隔离 Worker 超过停止宽限期后才报错退出，仍保留引用并完成工作树清理', { timeout: 10_000 }, async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-worktree-cancel-')));
   const root = join(home, 'repo');
@@ -1546,6 +1668,76 @@ test('隔离 Worker 超过停止宽限期后才报错退出，仍保留引用并
   assert.equal(execFileSync('git', ['-C', root, 'branch', '--list', 'creaone/wt/*'], { encoding: 'utf8' }).trim(), '');
 });
 
+test('A-2：延迟退出 Worker 写入真实改动时不误删工作树；差异读取失败时保留目录与引用；恢复幂等不覆写终态', { timeout: 15_000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-a2-cleanup-')));
+  const root = join(home, 'repo');
+  const store = new Store(join(home, 'data'));
+  store.saveHarnessConfig('antigravity', { executablePath: process.execPath });
+  mkdirSync(root);
+  execFileSync('git', ['-C', root, 'init', '-q']);
+  writeFileSync(join(root, 'note.txt'), '基线');
+  const workspace = store.createWorkspace({ name: 'A2清理回归', kind: 'coding', rootPath: root });
+  const sessionId = store.createSession({ workspaceId: workspace.id }).id;
+  const started = Promise.withResolvers();
+  const finishAdapter = Promise.withResolvers();
+  let capturedCwd;
+  const engine = new OrchestratorEngine({
+    store, home, publish: () => {}, isMasterActive: () => true,
+    workerIdleTimeoutMs: 0, workerAbortGraceMs: 30,
+    registry: { get: () => ({ async run(request) {
+      capturedCwd = request.cwd;
+      started.resolve();
+      await finishAdapter.promise;
+      // 模拟适配器在停止宽限期后仍写入了真实改动再退出
+      writeFileSync(join(capturedCwd, 'late-change.txt'), '真实改动');
+      throw new Error('late exit after write');
+    } }) },
+  });
+  t.after(async () => {
+    finishAdapter.resolve();
+    await engine.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const context = { sessionId, turnId: 'turn-a2', masterHarness: 'codex', depth: 0 };
+  const task = engine.dispatchTask(context, {
+    workerHarness: 'antigravity', role: '修改', taskPrompt: '延迟退出写改动', mode: 'workspace_write', useWorktree: true,
+  });
+  await started.promise;
+  const cancelled = await engine.cancelSessionTask(sessionId, task.id);
+  finishAdapter.resolve();
+  for (let round = 0; round < 100; round++) {
+    if (!engine.isTaskAwaitingWorkerExit(task.id)) break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  const kept = store.agentTask(task.id);
+  assert.equal(kept.status, 'cancelled');
+  assert.equal(kept.worktreePath, cancelled.task.worktreePath, '延迟退出存在真实改动时必须保留工作树');
+  assert.ok(existsSync(kept.worktreePath));
+  assert.ok(kept.files.some(file => file.filePath === 'late-change.txt'), '延迟退出后必须保留改动文件证据');
+
+  // 差异读取失败时判定 keep_unknown，保留工作树目录与分支引用
+  const origPreview = GitWorktrees.prototype.previewWorktree;
+  t.mock.method(GitWorktrees.prototype, 'previewWorktree', async () => {
+    throw new Error('mock diff failure');
+  });
+  assert.equal(await engine.cleanupTaskWorktreeIfEmpty(sessionId, task.id), 'kept');
+  assert.ok(existsSync(kept.worktreePath));
+  assert.ok(store.agentTask(task.id).worktreeBranch);
+  t.mock.restoreAll();
+  void origPreview;
+
+  // 连续两次调用 recoverInterruptedTasks：已终态任务状态与改动证据不被覆写，且不重复发事件
+  const beforeEvents = store.events(sessionId).length;
+  await engine.recoverInterruptedTasks();
+  await engine.recoverInterruptedTasks();
+  const afterTwice = store.agentTask(task.id);
+  assert.equal(afterTwice.status, 'cancelled');
+  assert.ok(afterTwice.worktreePath && existsSync(afterTwice.worktreePath));
+  assert.ok(afterTwice.files.some(file => file.filePath === 'late-change.txt'));
+  assert.equal(store.events(sessionId).length, beforeEvents, '已终态任务恢复不得重复追加 task_completed 事件');
+});
+
 test('工作区自动与只读模式下编排子任务执行 Test-Path node_modules 直接放行不弹窗', { timeout: 10_000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-test-path-orchestrator-'));
   const data = join(home, 'data');
@@ -1574,4 +1766,197 @@ test('工作区自动与只读模式下编排子任务执行 Test-Path node_modu
     assert.equal(done.status, 'completed', done.errorMessage);
   }
   assert.equal(approvals.length, 0);
+});
+
+test('第五轮 P1-3：取消 100 万字符失败限制，支持分块落盘、emoji 完整回读、先写文件不失败、重启回读与取消/损坏校验', { timeout: 20_000 }, async t => {
+  const { chmodSync, readFileSync, writeFileSync } = await import('node:fs');
+  const { readTaskOutput, readTaskOutputSlice, removeSessionTaskOutputs } = await import('../src/storage/task-output-store.ts');
+  const home = mkdtempSync(join(tmpdir(), 'creaone-r5-p13-'));
+  const data = join(home, 'data');
+  const root = join(home, 'repo');
+  mkdirSync(root);
+  mkdirSync(data);
+  const store = new Store(data);
+  store.saveHarnessConfig('codex', { executablePath: process.execPath });
+  const workspace = store.createWorkspace({ name: '长输出仓库', kind: 'coding', rootPath: root });
+  const session = store.createSession({ workspaceId: workspace.id, permissionMode: 'workspace' });
+  const context = { sessionId: session.id, turnId: 'turn-r5-p13', masterHarness: 'codex', depth: 0 };
+  const published = [];
+  let mode = 'over_million_with_write';
+  const engine = new OrchestratorEngine({
+    store, home: data,
+    publish: (type, dataPayload) => published.push({ type, data: dataPayload }),
+    isMasterActive: () => true,
+    gate: new PermissionGate(() => {}),
+    withRepoLock: (_id, _repo, work) => work(),
+    registry: { get: () => ({ async run(_req, callbacks) {
+      if (mode === 'exact_million') {
+        for (let i = 0; i < 20; i++) callbacks.emit('text_delta', { delta: '文'.repeat(50_000) });
+      } else if (mode === 'over_million_with_write') {
+        writeFileSync(join(root, 'written-before-long.txt'), '已落盘修改\n', 'utf8');
+        for (let i = 0; i < 20; i++) callbacks.emit('text_delta', { delta: '文'.repeat(50_000) });
+        callbacks.emit('text_delta', { delta: '尾🚀🎉' });
+      } else if (mode === 'cancel') {
+        callbacks.emit('text_delta', { delta: '甲'.repeat(80_000) });
+        await new Promise((_, reject) => _req.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
+      }
+    } }) },
+  });
+  t.after(async () => {
+    await engine.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  // 1) 恰好 1,000,000 字符：成功并可完整回读
+  mode = 'exact_million';
+  const t1 = engine.dispatchTask(context, { workerHarness: 'codex', role: '长写', taskPrompt: '恰好百万字', mode: 'read_only' });
+  const [done1] = await engine.waitTasks(context, { taskIds: [t1.id], timeoutMs: 10_000 });
+  assert.equal(done1.status, 'completed', done1.errorMessage);
+  assert.ok(done1.outputRef, '超过内联阈值的正式输出应返回 outputRef');
+  assert.equal(done1.outputRef.totalChars, 1_000_000);
+  assert.ok(done1.summary.length < 20_000, '事件摘要必须保持有界，避免复制百万字');
+  assert.equal(engine.readTaskOutput(session.id, t1.id).length, 1_000_000);
+
+  // 2) 先写文件再输出 1,000,005 字符（含中文 + 尾标 + emoji）：直接完成、尾标不丢、文件改动保留
+  mode = 'over_million_with_write';
+  const t2 = engine.dispatchTask(context, { workerHarness: 'codex', role: '长写', taskPrompt: '超过百万字且先写文件', mode: 'workspace_write', useWorktree: false });
+  const [done2] = await engine.waitTasks(context, { taskIds: [t2.id], timeoutMs: 10_000 });
+  assert.equal(done2.status, 'completed', done2.errorMessage);
+  assert.equal(readFileSync(join(root, 'written-before-long.txt'), 'utf8'), '已落盘修改\n');
+  assert.ok(done2.outputRef && done2.outputRef.totalChars === 1_000_005);
+  const full2 = engine.readTaskOutput(session.id, t2.id);
+  assert.equal(full2.length, 1_000_005);
+  assert.ok(full2.endsWith('尾🚀🎉'), '超百万字正式输出不得丢失尾部与 emoji');
+  assert.equal(readTaskOutputSlice(data, session.id, t2.id, 1_000_000, 10), '尾🚀🎉');
+
+  // 3) 重启回读（新建 Store + OrchestratorEngine）仍可校验并还原完整正文
+  const reopenedStore = new Store(data);
+  const reopenedEngine = new OrchestratorEngine({
+    store: reopenedStore, home: data, publish: () => {}, isMasterActive: () => true,
+    gate: new PermissionGate(() => {}),
+    registry: { get: () => ({ async run() {} }) },
+  });
+  try {
+    assert.equal(reopenedEngine.getTaskOutputRef(session.id, t2.id)?.totalChars, 1_000_005);
+    assert.equal(reopenedEngine.readTaskOutput(session.id, t2.id), full2);
+  } finally {
+    await reopenedEngine.close();
+    reopenedStore.close();
+  }
+
+  // 4) 取消超过内联阈值的任务：标 cancelled 且不得留下已完成元信息
+  mode = 'cancel';
+  const t3 = engine.dispatchTask(context, { workerHarness: 'codex', role: '长写取消', taskPrompt: '取消测试', mode: 'read_only' });
+  await new Promise(resolve => setTimeout(resolve, 60));
+  const cancelled = await engine.cancelSessionTask(session.id, t3.id);
+  assert.equal(cancelled.task.status, 'cancelled');
+  assert.equal(engine.getTaskOutputRef(session.id, t3.id), undefined, '取消任务不得留下已完成的 outputRef');
+
+  // 5) 落盘文件被篡改时显式报校验错误，绝不静默返回残缺文本
+  writeFileSync(done1.outputRef.path, 'tampered', 'utf8');
+  assert.throws(() => readTaskOutput(data, session.id, t1.id), /校验失败/u);
+
+  // 6) 写入目录只读失败（非 root）：任务必须明确失败而非标为完成
+  if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+    const roHome = mkdtempSync(join(tmpdir(), 'creaone-r5-p13-ro-'));
+    const roData = join(roHome, 'data');
+    mkdirSync(join(roData, 'task-outputs'), { recursive: true });
+    chmodSync(join(roData, 'task-outputs'), 0o500);
+    const roStore = new Store(roData);
+    roStore.saveHarnessConfig('codex', { executablePath: process.execPath });
+    const roWs = roStore.createWorkspace({ name: 'ro', kind: 'coding', rootPath: root });
+    const roSession = roStore.createSession({ workspaceId: roWs.id, permissionMode: 'workspace' });
+    const roEngine = new OrchestratorEngine({
+      store: roStore, home: roData, publish: () => {}, isMasterActive: () => true,
+      gate: new PermissionGate(() => {}),
+      registry: { get: () => ({ async run(_req, callbacks) {
+        callbacks.emit('text_delta', { delta: '写'.repeat(80_000) });
+      } }) },
+    });
+    try {
+      const tFail = roEngine.dispatchTask(
+        { sessionId: roSession.id, turnId: 'ro-turn', masterHarness: 'codex', depth: 0 },
+        { workerHarness: 'codex', role: '落盘失败', taskPrompt: '触发写盘失败', mode: 'read_only' },
+      );
+      const [failed] = await roEngine.waitTasks(
+        { sessionId: roSession.id, turnId: 'ro-turn', masterHarness: 'codex', depth: 0 },
+        { taskIds: [tFail.id], timeoutMs: 5_000 },
+      );
+      assert.equal(failed.status, 'failed', '写盘失败不得标为 completed');
+      assert.match(failed.errorMessage ?? '', /落盘失败/u);
+    } finally {
+      await roEngine.close();
+      roStore.close();
+      chmodSync(join(roData, 'task-outputs'), 0o700);
+      rmSync(roHome, { recursive: true, force: true });
+    }
+  }
+
+  // 7) 会话清理回收磁盘落盘文件；持久 outputRef 仍存在时，元数据已被删除，必须严格报错而不是静默回退预览。
+  removeSessionTaskOutputs(data, session.id);
+  const { existsSync } = await import('node:fs');
+  assert.equal(existsSync(done2.outputRef.path), false);
+  assert.equal(existsSync(done2.outputRef.path.replace(/\.txt$/u, '.meta.json')), false);
+  assert.ok(engine.getTaskOutputRef(session.id, t2.id)?.digest);
+  assert.throws(() => engine.readTaskOutput(session.id, t2.id), /元数据已缺失/u);
+});
+
+test('第六轮 P1-2 / P2-2：编排器持久化 outputRef 重启后严禁降级预览，且内联任务分片读取正常', { timeout: 20_000 }, async t => {
+  const { unlinkSync } = await import('node:fs');
+  const home = mkdtempSync(join(tmpdir(), 'creaone-r6-orch-'));
+  const data = join(home, 'data');
+  mkdirSync(data, { recursive: true });
+  const store = new Store(data);
+  store.saveHarnessConfig('codex', { executablePath: process.execPath });
+  const workspace = store.createWorkspace({ name: '编排分片验证', kind: 'coding', rootPath: home });
+  const session = store.createSession({ workspaceId: workspace.id, permissionMode: 'workspace' });
+  const context = { sessionId: session.id, turnId: 'turn-r6-orch', masterHarness: 'codex', depth: 0 };
+  let payload = 'hello';
+  const engine = new OrchestratorEngine({
+    store, home: data, publish: () => {}, isMasterActive: () => true,
+    gate: new PermissionGate(() => {}),
+    registry: { get: () => ({ async run(_req, callbacks) {
+      callbacks.emit('text_delta', { delta: payload });
+    } }) },
+  });
+  t.after(async () => {
+    await engine.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  // 内联结果 hello -> offset=1, length=3 应返回 ell
+  const tInline = engine.dispatchTask(context, { workerHarness: 'codex', role: '内联', taskPrompt: '返回 hello', mode: 'read_only' });
+  const [doneInline] = await engine.waitTasks(context, { taskIds: [tInline.id], timeoutMs: 5_000 });
+  assert.equal(doneInline.status, 'completed');
+  assert.equal(doneInline.outputRef, undefined);
+  assert.equal(engine.readTaskOutput(session.id, tInline.id), 'hello');
+  assert.equal(engine.readTaskOutputSlice(session.id, tInline.id, 1, 3), 'ell');
+
+  // 长结果落盘并持久化 outputRef，重启后删掉元数据仍必须报错
+  payload = 'A'.repeat(65_000) + 'TAIL';
+  const tLong = engine.dispatchTask(context, { workerHarness: 'codex', role: '长结果', taskPrompt: '返回长正文', mode: 'read_only' });
+  const [doneLong] = await engine.waitTasks(context, { taskIds: [tLong.id], timeoutMs: 5_000 });
+  assert.equal(doneLong.status, 'completed');
+  assert.ok(doneLong.outputRef?.digest);
+  const storedTask = store.agentTask(tLong.id);
+  assert.deepEqual(storedTask?.outputRef, doneLong.outputRef);
+
+  const metaPath = join(data, 'task-outputs', session.id, `${tLong.id}.meta.json`);
+  unlinkSync(metaPath);
+
+  const reopenedStore = new Store(data);
+  const reopenedEngine = new OrchestratorEngine({
+    store: reopenedStore, home: data, publish: () => {}, isMasterActive: () => true,
+    gate: new PermissionGate(() => {}),
+    registry: { get: () => ({ async run() {} }) },
+  });
+  try {
+    assert.throws(() => reopenedEngine.readTaskOutput(session.id, tLong.id), /元数据已缺失/u);
+    assert.throws(() => reopenedEngine.readTaskOutputSlice(session.id, tLong.id, 0, 100), /元数据已缺失/u);
+  } finally {
+    await reopenedEngine.close();
+    reopenedStore.close();
+  }
 });

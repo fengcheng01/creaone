@@ -395,8 +395,12 @@ export interface SubagentTraceItem {
   subagentId: string;
   role: string;
   task: string;
-  status: "running" | "done" | "error" | "interrupted";
+  status: "running" | "done" | "partial" | "error" | "interrupted";
   ok?: boolean;
+  incomplete?: boolean;
+  incompleteReason?: string;
+  summaryTruncated?: boolean;
+  result?: string;
   summary?: string;
   durationMs?: number;
 }

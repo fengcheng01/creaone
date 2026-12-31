@@ -81,12 +81,17 @@ export class TurnCommandLogs {
   }
 
   lookup(callId: string, output: unknown) {
-    const value = (output as { value?: { output?: ShellOutput } })?.value;
-    const text = value?.output?.stdout;
+    const typed = output as { type?: unknown; value?: unknown } | undefined;
+    // 同时兼容 JSON 输出与已归档的文本输出，确保重复执行 relieve 保持严格幂等。
+    const text = typed?.type === 'text' && typeof typed.value === 'string'
+      ? typed.value
+      : (typed?.value as { output?: ShellOutput } | undefined)?.output?.stdout;
     if (typeof text !== 'string') return;
     const key = text.match(/creaone-log:[a-f0-9-]{36}/u)?.[0];
     const entry = key && this.entries.get(key);
-    if (entry && entry.callId === callId && (text === entry.excerpt || text === entry.brief)) return entry;
+    if (!entry || entry.callId !== callId) return;
+    const archivedText = entry.archive ? '[早期命令已归档] ' + entry.archive : '';
+    if (text === entry.excerpt || text === entry.brief || (archivedText && text === archivedText)) return entry;
   }
 
   /** 常规裁剪已用尽且真实容量不足时，才处理更早的已完成调用。 */
@@ -120,9 +125,14 @@ export class TurnCommandLogs {
         b.toolName !== a.toolName || a.toolCallId !== b.toolCallId || a.providerExecuted) continue;
       const entry = this.lookup(b.toolCallId, b.output);
       if (!entry?.archive) continue;
-      messages.splice(i - 1, 2, { role: 'assistant', content: '[早期命令已归档] ' + entry.archive });
+      const archivedText = '[早期命令已归档] ' + entry.archive;
+      // 保留 tool-call / tool-result 配对结构，只替换结果输出，避免产生连续 assistant 消息。
+      if (b.output.type === 'text' && b.output.value === archivedText) continue;
+      messages[i] = {
+        ...result,
+        content: [{ ...b, output: { type: 'text', value: archivedText } }],
+      };
       if (fits()) return;
-      i--;
     }
   }
 

@@ -759,9 +759,21 @@ test('工作浏览器审批文案、作用域隔离、并发同域放行、脱�
   assert.equal(required[2].title, 'CreaOne 工作浏览器：允许操作页面？');
   assert.equal(required[2].detail, '将在隔离的内置工作浏览器页面执行交互动作，不会操作真实桌面或修改本地文件。');
 
-  // 放行第 1 张 browser 审批卡，同会话同批其余 browser L2 卡应同步自动放行。
+  // B-3：放行第 1 张 browser_open 审批卡，同作用域的 browser_open 自动放行，但不同作用域的 browser_act 不应被连带放行。
   gate.resolve(required[0].approvalId, 'allow_session');
-  assert.deepEqual(await Promise.all([browser1, browser2, actWait]), [true, true, true]);
+  assert.deepEqual(await Promise.all([browser1, browser2]), [true, true]);
+  gate.resolve(required[2].approvalId, 'allow_once');
+  assert.equal(await actWait, true);
+
+  // B-1 & B-2：逐命令正向白名单拦截写输出/未知选项，通用短选项粘连路径解析拦截越界路径。
+  for (const cmd of ['tree -o out.txt', 'uniq in.txt out.txt', 'file -C', 'file -f list.txt', 'rg --hostname-bin=evil foo', 'rg -z foo']) {
+    const assessed = shell.assessShellCommand(cmd, root, data);
+    assert.notEqual(assessed.riskLevel, 'L1', `写副作用或未知选项不得评为只读 L1: ${cmd}`);
+  }
+  for (const cmd of ['grep -f/etc/passwd foo', 'grep -nf../secret.txt foo', 'cp -t/tmp/out a.txt', 'sort -o/tmp/out a.txt']) {
+    const assessed = shell.assessShellCommand(cmd, root, data);
+    assert.equal(assessed.outsideWorkspace, true, `粘连越界路径必须被识别: ${cmd}`);
+  }
 
   // browser 作用域的会话放行不能连带放行 workspace（write_file / run_shell）或 mcp。
   const writePending = gate.wait({

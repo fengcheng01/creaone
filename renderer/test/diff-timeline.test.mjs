@@ -463,3 +463,45 @@ test("mergeDiffTimeline 透传 Worktree 任务的越界文件清单，供 Diff �
   // 没有越界文件时不写该字段，旧记录保持原样
   assert.equal("taskOutOfScopeFiles" in merged.groups[0], false);
 });
+
+test("A-3：failed / cancelled 保留工作树的任务进入时间线，且 WorktreeActions 隐藏合并送审只提供丢弃", async () => {
+  const { readFileSync } = await import("node:fs");
+  const base = {
+    sessionId: "s1",
+    parentTurnId: "turn-a3",
+    masterHarness: "claude-code",
+    workerHarness: "codex",
+    role: "后端",
+    taskPrompt: "改动",
+    mode: "workspace_write",
+    modelId: "",
+    worktreePath: "/wt-a3",
+    worktreeBranch: "creaone/wt/a3",
+    summary: null,
+    errorMessage: "中断",
+    startedAt: "2026-12-04T10:05:01.000Z",
+    finishedAt: "2026-12-04T10:06:00.000Z",
+    mergedAt: null,
+    createdAt: "2026-12-04T10:05:00.000Z"
+  };
+  const merged = mergeDiffTimeline([], [], {}, [
+    { ...base, id: "t-failed-empty", status: "failed", files: [] },
+    {
+      ...base,
+      id: "t-cancelled-dirty",
+      status: "cancelled",
+      files: [{ filePath: "src/c.ts", isNew: true, isDeleted: false, additions: 3, deletions: 0, diffText: "+x", reverted: false }]
+    },
+    { ...base, id: "t-failed-cleaned", status: "failed", worktreePath: null, files: [] }
+  ]);
+  assert.deepEqual(merged.groups.map(g => g.taskId).sort(), ["t-cancelled-dirty", "t-failed-empty"]);
+  assert.equal(merged.groups.every(g => g.hasWorktree === true), true);
+
+  const actionsSrc = readFileSync(new URL("../src/components/WorktreeActions.tsx", import.meta.url), "utf8");
+  assert.match(actionsSrc, /const canAdopt = group\.taskStatus === "completed"/u);
+  assert.match(actionsSrc, /data-testid="task-discard"/u);
+  const diffGroupSrc = readFileSync(new URL("../src/components/DiffGroup.tsx", import.meta.url), "utf8");
+  assert.match(diffGroupSrc, /group\.taskStatus === "failed" \|\| group\.taskStatus === "cancelled"/u);
+  const rightPanelSrc = readFileSync(new URL("../src/components/RightPanel.tsx", import.meta.url), "utf8");
+  assert.match(rightPanelSrc, /task\.status === "completed" \|\| task\.status === "failed" \|\| task\.status === "cancelled"/u);
+});

@@ -1,4 +1,6 @@
-const sensitiveKey = /(?:secret|token|password|passwd|credential|authorization|cookie|(?:api|private|access|signing)[_-]?key|(?:^|[_-])(?:key|auth|jwt)(?:$|[_-]))/iu;
+const sensitiveKey = /(?:secret|token|password|passwd|credential|authorization|cookie|(?:api|private|access|signing)[_-]?key|(?:^|[_-])(?:key|auth|jwt|sig|signature)(?:$|[_-]))/iu;
+const presignedUrlParam = /^(?:x-amz-(?:signature|credential|security-token)|x-goog-(?:signature|credential)|awsaccesskeyid|googleaccessid|signature|sig|sas)$/iu;
+const pemBlockPattern = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gu;
 const secretFieldPrefix = /(?<![\w-])["']?([\w-]+)["']?\s*[:=]\s*/gu;
 const secretFlagPrefix = /(?<![\w-])--([\w-]+)\s+/gu;
 const secretSchemePrefix = /^(?:Bearer|Basic|Token)[ \t]+/iu;
@@ -98,17 +100,30 @@ function maskSensitiveValues(value: string, ranges: Array<{ start: number; end: 
   return masked + value.slice(cursor);
 }
 
+/** 逐行替换跨行 PEM 私钥块，严格保持原始换行数量以兼容命令日志行号索引。 */
+function redactPemBlocksPreservingLines(input: string): string {
+  return input.replace(pemBlockPattern, block =>
+    block.split(/\r?\n/u).map(() => REDACTED).join('\n'),
+  );
+}
+
 export function redactSensitiveText(value: string, env: NodeJS.ProcessEnv = process.env): string {
+  const pemMasked = redactPemBlocksPreservingLines(value);
   const ranges = [
-    ...sensitiveValueRanges(value),
-    ...environmentSecretRanges(value, env),
+    ...sensitiveValueRanges(pemMasked),
+    ...environmentSecretRanges(pemMasked, env),
   ];
-  const normalized = maskSensitiveValues(value, ranges)
+  const normalized = maskSensitiveValues(pemMasked, ranges)
     .replace(/\bBearer[ \t]+[A-Za-z0-9._~+\/:=-]+/giu, 'Bearer ' + REDACTED)
-    .replace(/\b(?:sk-[A-Za-z0-9_:-]+|gh[pousr]_[A-Za-z0-9_:]+|github_pat_[A-Za-z0-9_:]+|xox[baprs]-[A-Za-z0-9:-]+)\b/gu, REDACTED)
+    .replace(/\bBasic[ \t]+[A-Za-z0-9._~+\/:=-]+/giu, 'Basic ' + REDACTED)
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/gu, REDACTED)
+    .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/gu, REDACTED)
+    .replace(/\b(?:sk-[A-Za-z0-9_:-]+|pk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_:]+|github_pat_[A-Za-z0-9_:]+|glpat-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9:-]+)\b/gu, REDACTED)
     .replace(/\b(https?:\/\/)[^/\s@]+@/giu, '$1[已隐藏]@')
     .replace(/([?&])([\w-]+)=([^&#\s]+)/gu, (match, delimiter: string, key: string, rawValue: string) =>
-      sensitiveKey.test(key) && !redactedValue.test(rawValue) ? delimiter + REDACTED : match);
+      (sensitiveKey.test(key) || presignedUrlParam.test(key)) && !redactedValue.test(rawValue)
+        ? delimiter + REDACTED
+        : match);
   return normalized;
 }
 

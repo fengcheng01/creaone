@@ -6,7 +6,6 @@ import { useReducedMotion } from "../../stores/useReducedMotion";
  */
 
 import { WorkflowIcon } from "../ui/WorkflowIcon";
-import { remainingRevisions } from "../../../../common/workflow-routing";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
@@ -1000,13 +999,13 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
                       type="button"
                       className="btn btn-subtle studio-btn-sm"
                       data-gate-action="revise"
-                      disabled={submittingApproval || remainingRevisions(activeRun) === 0}
+                      disabled={submittingApproval}
                       onClick={() => {
                         onSelect({ kind: "node", id: node.id });
                         onToast?.("请在右侧抽屉输入修改意见后点击「提交重规划」");
                       }}
                     >
-                      {remainingRevisions(activeRun) === 0 ? "修订已达上限" : "✎ 修订"}
+                      ✎ 修订
                     </button>
                     <button
                       type="button"

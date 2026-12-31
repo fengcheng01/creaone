@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
   mkdirSync,
@@ -15,8 +16,29 @@ import test from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
 import { startRuntime } from '../src/runtime/server.ts';
+import { SessionRouter } from '../src/runtime/harnesses/session-router.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { handoffMaxBytes } from '../src/runtime/harnesses/handoff.ts';
+
+test('P1-2：轮次结束后仍存在未退出写工具时延迟释放工作区写锁', async () => {
+  const waiting = Promise.withResolvers();
+  let orphaned = true;
+  let releases = 0;
+  const router = {
+    native: {
+      loop: {
+        hasOrphanedWrites: () => orphaned,
+        waitForOrphanedWrites: () => orphaned ? waiting.promise : Promise.resolve(),
+      },
+    },
+  };
+  SessionRouter.prototype.releaseWorkspaceAfterOrphanedWrites.call(router, 'session-a', () => { releases++; });
+  assert.equal(releases, 0, '写工具未退出时不得释放工作区互斥');
+  orphaned = false;
+  waiting.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(releases, 1, '写工具确认退出后只释放一次');
+});
 
 test('发送前停止不把未送达的用量写入结束事件或会话状态', { timeout: 20000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-router-undelivered-stop-'));
@@ -2083,4 +2105,409 @@ test('Pi 与 ACP 延迟挂载 MCP 后 resume_fallback 恢复追加块，下一�
       /单 Agent 模式：用户已选择单 Agent|原生子代理能力|read_session_history|CreaOne 宿主工具遵守/u,
       `${adapter.id} 回退当轮已送达的块不得在下一轮重复投递`);
   }
+});
+
+test('C-6：ContextDelivery planDelivery 支持只读预览、唯一 attempt token 且拦截 externalSessionId 漂移', async () => {
+  const { ContextDeliveryTracker } = await import('../src/runtime/context-delivery.ts');
+  const manager = new ContextDeliveryTracker();
+  const scope = {
+    scopeKey: 'chat:s1:codex', sessionId: 's1', harnessId: 'codex', externalSessionId: 'ext-a',
+  };
+  const blocks = [{ key: 'k1', content: 'hello context' }];
+  const plan1 = manager.planDelivery(scope, blocks);
+  const preview = manager.planDelivery(scope, blocks, { preview: true });
+  assert.notEqual(preview.attempt.token, plan1.attempt.token);
+  // 先提交 plan1 建立基线（ext-a），后续增量计划（rebuilt=false）若回报漂移 ID 必须拒绝提交并失效作用域。
+  manager.commitDelivery(plan1, 'ext-a');
+  const plan2 = manager.planDelivery(scope, blocks);
+  assert.equal(plan2.rebuilt, false);
+  assert.notEqual(plan1.attempt, plan2.attempt, '两次真实发送必须分配独立 attempt 引用');
+  assert.notEqual(plan1.attempt.token, plan2.attempt.token, '两次真实发送必须分配唯一 attempt token');
+  manager.commitDelivery(plan2, 'ext-drifted');
+  const afterDrift = manager.planDelivery(scope, blocks);
+  assert.equal(afterDrift.rebuilt, true, '漂移拦截后下次计划必须重建并重投');
+  assert.equal(afterDrift.toDeliver.length, 1);
+});
+
+async function createP22GitRouterFixture(t, { onStubbornWrite, modelFactory }) {
+  const [{ EventEmitter }, { MockLanguageModelV3, simulateReadableStream }, { AgentLoop },
+    { resolveDefaultMaxOutputTokens }, { Store }, { Snapshots }, { GitCheckpoints },
+    { PermissionGate }, { NativeAdapter }, { HarnessRegistry }] = await Promise.all([
+    import('node:events'),
+    import('ai/test'),
+    import('../src/runtime/agent-loop.ts'),
+    import('../src/runtime/models.ts'),
+    import('../src/storage/db.ts'),
+    import('../src/storage/snapshots.ts'),
+    import('../src/storage/git-checkpoints.ts'),
+    import('../src/runtime/permission-gate.ts'),
+    import('../src/runtime/harnesses/native-adapter.ts'),
+    import('../src/runtime/harnesses/registry.ts'),
+  ]);
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-p22-router-')));
+  const data = join(home, 'data');
+  const repo = join(home, 'repo');
+  mkdirSync(repo, { recursive: true });
+  mkdirSync(data, { recursive: true });
+  const gitEnv = { ...process.env, GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' };
+  const gitRun = (...args) => execFileSync('git', args, { cwd: repo, env: gitEnv, stdio: 'pipe' });
+  gitRun('init');
+  writeFileSync(join(repo, 'note.txt'), '原始正文\n', 'utf8');
+  gitRun('add', 'note.txt');
+  gitRun('commit', '-m', '初始提交');
+
+  const store = new Store(data);
+  const snapshots = new Snapshots(store, data);
+  const checkpoints = new GitCheckpoints(store, data);
+  const gate = new PermissionGate(store);
+  const workspace = store.createWorkspace({ name: 'P2-2 仓库', kind: 'coding', rootPath: repo });
+  const session = store.createSession({ workspaceId: workspace.id, title: '迟到写入会话', permissionMode: 'workspace' });
+  const sessionReadOnly = store.createSession({ workspaceId: workspace.id, title: '只读并行会话', permissionMode: 'workspace' });
+  const sessionWriter2 = store.createSession({ workspaceId: workspace.id, title: '后续写入会话', permissionMode: 'workspace' });
+  const provider = store.saveProvider({
+    name: 'Mock Provider', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1',
+    apiKey: 'test', models: ['mock-model'], isDefault: true,
+  }, createKeychain());
+
+  const events = [];
+  const emitter = new EventEmitter();
+  const publish = (type, payload) => {
+    events.push({ type, data: payload });
+    emitter.emit(type, payload);
+    if (type === 'turn_completed' || type === 'turn_error') emitter.emit('terminal', { type, data: payload });
+  };
+  let currentTurnId = '';
+  const model = modelFactory({ MockLanguageModelV3, simulateReadableStream });
+  const models = {
+    select: () => ({ id: 'mock-model', provider: { ...provider, apiKey: 'test' } }),
+    contextWindow: () => 128_000,
+    maxOutputTokens: selection => resolveDefaultMaxOutputTokens(selection),
+    utility: () => ({ id: 'mock-model', provider: { ...provider, apiKey: 'test' } }),
+    resolveUtility: () => ({ selection: { id: 'mock-model', provider: { ...provider, apiKey: 'test' } }, availability: 'ready', detail: '已配置' }),
+    connect: () => model,
+  };
+  const mcp = {
+    listPublicServers: () => [],
+    releaseFastshTurn: () => {},
+    upsertAndMaybeTest: () => assert.fail('不应更新 MCP'),
+    tools: async () => [{
+      name: 'mcp__mock__stubborn_write_tool',
+      description: '忽略取消信号并迟到落盘或失败的模拟写工具',
+      inputSchema: { type: 'object' },
+      riskLevel: 'L1',
+      target: 'note.txt',
+      execute: async () => onStubbornWrite({ snapshots, session, repo, turnId: currentTurnId }),
+    }],
+  };
+  const loop = new AgentLoop(store, snapshots, models, publish, mcp, undefined, undefined, gate);
+  loop.cleanupGraceMs = 30;
+  const native = new NativeAdapter(loop, store, models);
+  const registry = new HarnessRegistry([native], id => store.harnessConfig(id) ?? {});
+  const router = new SessionRouter({ store, native, registry, checkpoints, snapshots, gate, publish });
+
+  const waitForTurnTerminal = (sessionId, turnId, timeoutMs = 4000) => new Promise((resolve, reject) => {
+    const existing = events.find(e => (e.type === 'turn_completed' || e.type === 'turn_error') &&
+      e.data?.sessionId === sessionId && e.data?.turnId === turnId);
+    if (existing) { resolve(existing); return; }
+    const timer = setTimeout(() => {
+      emitter.off('terminal', onTerminal);
+      reject(new Error(`等待轮次结束超时: ${sessionId}/${turnId}`));
+    }, timeoutMs);
+    const onTerminal = event => {
+      if (event.data?.sessionId !== sessionId || event.data?.turnId !== turnId) return;
+      clearTimeout(timer);
+      emitter.off('terminal', onTerminal);
+      resolve(event);
+    };
+    emitter.on('terminal', onTerminal);
+  });
+
+  t.after(async () => {
+    router.close?.();
+    await loop.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  return {
+    home, data, repo, store, snapshots, checkpoints, router, loop,
+    session, sessionReadOnly, sessionWriter2, events, emitter,
+    setCurrentTurnId: id => { currentTurnId = id; },
+    waitForTurnTerminal,
+  };
+}
+
+function p22ToolCallChunk(toolCallId, toolName) {
+  return { type: 'tool-call', toolCallId, toolName, input: '{}' };
+}
+
+function p22FinishChunk(unified) {
+  return {
+    type: 'finish',
+    finishReason: { unified, raw: unified },
+    usage: { inputTokens: { total: 10 }, outputTokens: { total: 5 } },
+  };
+}
+
+function p22TextChunk(simulateReadableStream, text = '完成') {
+  return {
+    stream: simulateReadableStream({
+      chunks: [
+        { type: 'text-start', id: 't1' },
+        { type: 'text-delta', id: 't1', delta: text },
+        { type: 'text-end', id: 't1' },
+        p22FinishChunk('stop'),
+      ],
+    }),
+  };
+}
+
+async function startWhenWorkspaceUnlocked(router, sessionId, input, timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      return router.start(sessionId, input);
+    } catch (error) {
+      if (error?.code !== 40301 || Date.now() >= deadline) throw error;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  }
+}
+
+test('P2-2：迟到写工具成功后在解锁前完成检查点结算与跟踪清理，只读任务不占写锁且可撤销', { timeout: 15_000 }, async t => {
+  const toolStarted = Promise.withResolvers();
+  const releaseTool = Promise.withResolvers();
+  const timeline = [];
+  let writer2Entered = false;
+  let stepIndex = 0;
+  const fixture = await createP22GitRouterFixture(t, {
+    modelFactory: ({ MockLanguageModelV3, simulateReadableStream }) => new MockLanguageModelV3({
+      doStream: async options => {
+        const promptText = JSON.stringify(options.prompt ?? []);
+        if (promptText.includes('后续写入验证')) {
+          writer2Entered = true;
+          timeline.push('writer2_entered');
+          return p22TextChunk(simulateReadableStream, '后续写入完成');
+        }
+        if (promptText.includes('只读并行检查')) {
+          return p22TextChunk(simulateReadableStream, '只读完成');
+        }
+        stepIndex += 1;
+        if (stepIndex === 1) {
+          return {
+            stream: simulateReadableStream({
+              chunks: [p22ToolCallChunk('c-late-ok', 'mcp__mock__stubborn_write_tool'), p22FinishChunk('tool-calls')],
+            }),
+          };
+        }
+        return p22TextChunk(simulateReadableStream);
+      },
+    }),
+    onStubbornWrite: async ({ snapshots, session, repo, turnId }) => {
+      toolStarted.resolve();
+      await releaseTool.promise;
+      snapshots.write(session.id, turnId, repo, 'note.txt', '迟到写入内容\n');
+      return { content: [{ type: 'text', text: '迟到写入已完成' }] };
+    },
+  });
+  const { store, snapshots, checkpoints, router, session, sessionReadOnly, sessionWriter2,
+    events, emitter, repo, setCurrentTurnId, waitForTurnTerminal } = fixture;
+  emitter.on('checkpoint_created', data => {
+    if (data.sessionId === session.id) timeline.push('checkpoint_settled');
+  });
+
+  const first = router.start(session.id, { content: '触发顽固写工具' });
+  setCurrentTurnId(first.turnId);
+  await first.ready;
+  await toolStarted.promise;
+
+  assert.equal(await router.abort(session.id, first.turnId), true);
+  const firstTerminal = await waitForTurnTerminal(session.id, first.turnId, 2000);
+  assert.equal(firstTerminal.type, 'turn_completed');
+  assert.equal(firstTerminal.data.finishReason, 'aborted');
+  assert.equal(snapshots.checkpointPaths.has(first.turnId), true, '迟到写工具未退出前必须保留跟踪');
+
+  // 写工具尚未退出时，同工作区只读任务不得被写锁阻塞
+  const ro = router.start(sessionReadOnly.id, { content: '只读并行检查' }, undefined, undefined, undefined, { forceReadOnly: true });
+  await ro.ready;
+  const roTerminal = await waitForTurnTerminal(sessionReadOnly.id, ro.turnId, 3000);
+  assert.equal(roTerminal.type, 'turn_completed');
+  assert.equal(roTerminal.data.finishReason, 'stop');
+
+  // 同工作区后续写任务必须被工作区互斥锁拒绝（未释放前绝不进入冲突写入）
+  assert.throws(
+    () => router.start(sessionWriter2.id, { content: '后续写入验证' }),
+    err => err?.code === 40301,
+    '写工具未退出前不得释放工作区写锁给冲突写轮次',
+  );
+  assert.equal(writer2Entered, false);
+
+  // 释放迟到写工具退出：应在解锁（writer2 可被受理）之前完成检查点结算与跟踪清理
+  releaseTool.resolve();
+  const writer2 = await startWhenWorkspaceUnlocked(router, sessionWriter2.id, { content: '后续写入验证' });
+  assert.equal(snapshots.checkpointPaths.has(first.turnId), false, '解锁瞬间必须已完成 checkpointPaths 跟踪清理');
+  assert.ok(store.turnCheckpoint(session.id, first.turnId)?.afterTree, '解锁瞬间必须已完成检查点结算');
+  await writer2.ready;
+  const w2Terminal = await waitForTurnTerminal(sessionWriter2.id, writer2.turnId, 4000);
+  assert.equal(w2Terminal.type, 'turn_completed');
+  assert.deepEqual(timeline, ['checkpoint_settled', 'writer2_entered'], '解锁前必须已完成检查点结算');
+
+  const cp = store.turnCheckpoint(session.id, first.turnId);
+  assert.ok(cp?.afterTree, '迟到写入结算后应生成包含 afterTree 的完整检查点');
+  const pendingJournal = store.all(
+    "SELECT id FROM file_writes WHERE session_id=? AND turn_id=? AND source='checkpoint' AND snapshot_json IS NOT NULL",
+    session.id, first.turnId,
+  );
+  assert.equal(pendingJournal.length, 0, '迟到结算后不得残留未结算的 checkpoint 备份记录');
+  const firstTerminals = events.filter(e =>
+    (e.type === 'turn_completed' || e.type === 'turn_error') && e.data?.turnId === first.turnId);
+  assert.equal(firstTerminals.length, 1, '绝不得为旧轮次补发额外终态');
+
+  // 核实迟到写入生成的检查点可精确撤销回原始正文
+  assert.equal(readFileSync(join(repo, 'note.txt'), 'utf8'), '迟到写入内容\n');
+  await checkpoints.revertTurn(session.id, first.turnId, false);
+  assert.equal(readFileSync(join(repo, 'note.txt'), 'utf8'), '原始正文\n');
+});
+
+test('P2-2：迟到写工具拒绝退出后清理空检查点与跟踪并安全解锁', { timeout: 15_000 }, async t => {
+  const toolStarted = Promise.withResolvers();
+  const releaseTool = Promise.withResolvers();
+  let writer2Entered = false;
+  let stepIndex = 0;
+  const fixture = await createP22GitRouterFixture(t, {
+    modelFactory: ({ MockLanguageModelV3, simulateReadableStream }) => new MockLanguageModelV3({
+      doStream: async options => {
+        if (JSON.stringify(options.prompt ?? []).includes('拒绝后续写')) {
+          writer2Entered = true;
+          return p22TextChunk(simulateReadableStream, '后续完成');
+        }
+        stepIndex += 1;
+        if (stepIndex === 1) {
+          return {
+            stream: simulateReadableStream({
+              chunks: [p22ToolCallChunk('c-late-fail', 'mcp__mock__stubborn_write_tool'), p22FinishChunk('tool-calls')],
+            }),
+          };
+        }
+        return p22TextChunk(simulateReadableStream);
+      },
+    }),
+    onStubbornWrite: async () => {
+      toolStarted.resolve();
+      await releaseTool.promise;
+      throw new Error('模拟迟到失败');
+    },
+  });
+  const { store, snapshots, router, session, sessionWriter2, events, setCurrentTurnId, waitForTurnTerminal } = fixture;
+  const first = router.start(session.id, { content: '触发会失败的写工具' });
+  setCurrentTurnId(first.turnId);
+  await first.ready;
+  await toolStarted.promise;
+  await router.abort(session.id, first.turnId);
+  const firstTerminal = await waitForTurnTerminal(session.id, first.turnId, 2000);
+  assert.equal(firstTerminal.data.finishReason, 'aborted');
+
+  assert.throws(
+    () => router.start(sessionWriter2.id, { content: '拒绝后续写' }),
+    err => err?.code === 40301,
+  );
+  assert.equal(writer2Entered, false);
+
+  releaseTool.resolve();
+  const writer2 = await startWhenWorkspaceUnlocked(router, sessionWriter2.id, { content: '拒绝后续写' });
+  assert.equal(snapshots.checkpointPaths.has(first.turnId), false, '解锁瞬间必须已完成跟踪清理');
+  assert.equal(store.turnCheckpoint(session.id, first.turnId), undefined, '无变更的 before 检查点应被清理');
+  await writer2.ready;
+  const w2Terminal = await waitForTurnTerminal(sessionWriter2.id, writer2.turnId, 4000);
+  assert.equal(w2Terminal.type, 'turn_completed');
+  assert.equal(events.filter(e =>
+    (e.type === 'turn_completed' || e.type === 'turn_error') && e.data?.turnId === first.turnId).length, 1);
+});
+
+test('P2-2：迟到结算写库双失败仍清理跟踪并解锁；重启 recover 不覆盖用户后续编辑', { timeout: 15_000 }, async t => {
+  const toolStarted = Promise.withResolvers();
+  const releaseTool = Promise.withResolvers();
+  let stepIndex = 0;
+  const fixture = await createP22GitRouterFixture(t, {
+    modelFactory: ({ MockLanguageModelV3, simulateReadableStream }) => new MockLanguageModelV3({
+      doStream: async options => {
+        if (JSON.stringify(options.prompt ?? []).includes('故障后续写')) {
+          return p22TextChunk(simulateReadableStream, '故障后续完成');
+        }
+        stepIndex += 1;
+        if (stepIndex === 1) {
+          return {
+            stream: simulateReadableStream({
+              chunks: [p22ToolCallChunk('c-late-dbfail', 'mcp__mock__stubborn_write_tool'), p22FinishChunk('tool-calls')],
+            }),
+          };
+        }
+        return p22TextChunk(simulateReadableStream);
+      },
+    }),
+    onStubbornWrite: async ({ snapshots, session, repo, turnId }) => {
+      toolStarted.resolve();
+      await releaseTool.promise;
+      snapshots.write(session.id, turnId, repo, 'note.txt', '迟到已落盘内容\n');
+      return { content: [{ type: 'text', text: '已落盘' }] };
+    },
+  });
+  const { data, repo, snapshots, checkpoints, router, session, sessionWriter2, events,
+    setCurrentTurnId, waitForTurnTerminal } = fixture;
+
+  // 仅对迟到轮次注入结算双失败：captureAfter 失败 + settleCheckpoint 写库失败（保留原始 file_writes 恢复记录）
+  const origCaptureAfter = checkpoints.captureAfter.bind(checkpoints);
+  let captureFailedOnce = false;
+  checkpoints.captureAfter = async (...args) => {
+    if (!captureFailedOnce) {
+      captureFailedOnce = true;
+      throw new Error('模拟检查点写库失败');
+    }
+    return origCaptureAfter(...args);
+  };
+  const origSettle = snapshots.settleCheckpoint.bind(snapshots);
+  let settleFailedOnce = false;
+  snapshots.settleCheckpoint = (sid, tid, completed) => {
+    if (!settleFailedOnce) {
+      settleFailedOnce = true;
+      throw new Error('模拟结算写库失败');
+    }
+    return origSettle(sid, tid, completed);
+  };
+
+  const first = router.start(session.id, { content: '触发结算故障写工具' });
+  setCurrentTurnId(first.turnId);
+  await first.ready;
+  await toolStarted.promise;
+  await router.abort(session.id, first.turnId);
+  const firstTerminal = await waitForTurnTerminal(session.id, first.turnId, 2000);
+  assert.equal(firstTerminal.data.finishReason, 'aborted');
+
+  assert.throws(
+    () => router.start(sessionWriter2.id, { content: '故障后续写' }),
+    err => err?.code === 40301,
+  );
+  releaseTool.resolve();
+  const writer2 = await startWhenWorkspaceUnlocked(router, sessionWriter2.id, { content: '故障后续写' });
+  assert.equal(snapshots.checkpointPaths.has(first.turnId), false, '即使结算失败解锁前也必须清理跟踪');
+  await writer2.ready;
+  const w2Terminal = await waitForTurnTerminal(sessionWriter2.id, writer2.turnId, 4000);
+  assert.equal(w2Terminal.type, 'turn_completed', '结算失败不得阻塞工作区锁释放');
+  assert.equal(events.filter(e =>
+    (e.type === 'turn_completed' || e.type === 'turn_error') && e.data?.turnId === first.turnId).length, 1);
+
+  // 用户在重启前主动编辑文件，重启 recover() 不得覆盖用户后续编辑，回滚应报冲突
+  writeFileSync(join(repo, 'note.txt'), '用户后续编辑\n', 'utf8');
+  const { Store } = await import('../src/storage/db.ts');
+  const { Snapshots } = await import('../src/storage/snapshots.ts');
+  const reopened = new Store(data);
+  t.after(() => reopened.close());
+  const recovered = new Snapshots(reopened, data);
+  recovered.recover();
+  assert.equal(readFileSync(join(repo, 'note.txt'), 'utf8'), '用户后续编辑\n');
+  const list = recovered.list(session.id);
+  assert.equal(list.length, 1, '重启 recover() 应将保留的 checkpoint 日志恢复为普通快照');
+  assert.throws(() => recovered.revert(list[0].id, false), err => err?.code === 40901, '回滚不得覆盖用户后续编辑');
+  assert.equal(readFileSync(join(repo, 'note.txt'), 'utf8'), '用户后续编辑\n');
 });

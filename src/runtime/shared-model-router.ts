@@ -502,12 +502,25 @@ export class SharedModelRouter {
     }
   }
 
-  contextWindow(connectionId: string, modelId: string) {
+  /**
+   * 第六轮 P1-3：按真实共享连接解析模型选择（含手动连接的 transport.connectionId），
+   * 供预算计算与原生 Worker 正确读取连接级手动覆盖。连接或供应商缺失时直接抛错。
+   */
+  resolveSelection(connectionId: string, modelId?: string) {
     const connection = this.resolveConnection(connectionId);
-    if (!connection) return undefined;
-    const provider = this.store.provider(connection.providerId);
-    return this.modelLimits.contextWindow(connection.automatic ? { id: modelId, provider } : {
-      id: modelId,
+    if (!connection) throw new ApiError(40401, 'Agent 模型连接不存在，请重新选择模型来源');
+    let provider;
+    try {
+      provider = this.store.provider(connection.providerId);
+    } catch {
+      throw new ApiError(40901, '模型连接关联的供应商已删除，请重新选择模型来源');
+    }
+    const resolvedModelId = modelId || provider.models[0];
+    if (!resolvedModelId || !provider.models.includes(resolvedModelId)) {
+      throw new ApiError(40001, '所选模型不在该模型连接已启用的模型列表中');
+    }
+    return connection.automatic ? { id: resolvedModelId, provider } : {
+      id: resolvedModelId,
       provider,
       transport: {
         baseUrl: connection.baseUrl,
@@ -516,7 +529,15 @@ export class SharedModelRouter {
         connectionId: connection.id,
         connectionRevision: connection.revision,
       },
-    });
+    };
+  }
+
+  contextWindow(connectionId: string, modelId: string) {
+    try {
+      return this.modelLimits.contextWindow(this.resolveSelection(connectionId, modelId));
+    } catch {
+      return undefined;
+    }
   }
 
   async issue(

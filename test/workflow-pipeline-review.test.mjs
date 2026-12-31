@@ -384,35 +384,92 @@ test('执行规则在上游重试失败后不会启动下游或审测', { timeou
   assert.deepEqual(failed.stages.map(s => s.role), ['planner', 'frontend', 'frontend']);
 });
 
-test('执行规则约束审批回跳，超过重规划次数直接停止，不能继续进入未批准的实现', async t => {
-  const f = await fixture(t, () => plan);
+test('用户主动修订没有次数上限：连续修订每次重新等待批准，最终批准后只执行一次', async t => {
+  const f = await fixture(t, ({ task, toolCount }) => {
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[implementing/')) {
+      if (toolCount) return '实现完成';
+      return [['write_file', {
+        path: task.includes('/frontend/') ? 'frontend.txt' : 'backend.txt',
+        content: '实现版本',
+      }]];
+    }
+    return review();
+  });
   await saveRoute(f, { maxRevisions: 1 });
   assert.equal((await f.launch('检查重规划上限')).code, 0);
   const pending = await f.latest(run => run.status === 'awaiting_approval');
   const route = f.workflow + pending.id;
-  assert.equal((await f.api(route + '/approve', 'POST', { decision: 'revise' })).data.status, 'planning');
-  await f.latest(run => run.status === 'awaiting_approval' && run.stages.length === 2);
-  const { data } = await f.api(route + '/approve', 'POST', { decision: 'revise' });
-  assert.equal(data.haltReason, 'revision_limit');
-  assert.deepEqual(data.stages.map(s => s.role), ['planner', 'planner']);
-  assert.equal((await f.api(route + '/continue', 'POST', { extraRounds: 1 })).code, 40001);
+  for (let round = 0; round < 3; round++) {
+    const { data } = await f.api(route + '/approve', 'POST', { decision: 'revise', feedback: '继续修改' });
+    assert.equal(data.status, 'planning');
+    const again = await f.latest(run => run.status === 'awaiting_approval'
+      && run.stages.filter(stage => stage.role === 'planner').length >= round + 2);
+    assert.equal(again.haltReason ?? null, null, '超过旧配置次数后不得再以 revision_limit 停止');
+    assert.equal(again.stages.some(stage => stage.role === 'frontend' || stage.role === 'backend'), false,
+      '修订后再次等待批准前不得进入实现');
+  }
+  assert.equal((await f.api(route + '/approve', 'POST', { decision: 'approve' })).code, 0);
+  const done = await f.latest(terminal);
+  assert.equal(done.status, 'completed', done.errorMessage);
+  assert.equal(done.stages.filter(stage => stage.role === 'frontend').length, 1, '最终批准后只执行一次实现');
+});
+
+test('旧限额停止的任务继续时重新进入审批，不自动执行', async t => {
+  const f = await fixture(t, ({ task, toolCount }) => {
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[implementing/')) {
+      if (toolCount) return '实现完成';
+      return [['write_file', {
+        path: task.includes('/frontend/') ? 'frontend.txt' : 'backend.txt',
+        content: '实现版本',
+      }]];
+    }
+    return review();
+  });
+  await saveRoute(f);
+  assert.equal((await f.launch('恢复旧限额任务')).code, 0);
+  const pending = await f.latest(run => run.status === 'awaiting_approval');
+  await f.restart(async () => {
+    const { Store } = await import('../src/storage/db.ts');
+    const store = new Store(f.data);
+    try {
+      store.updateWorkflowRun(pending.id, {
+        status: 'halted', currentPhase: 'halted', haltReason: 'revision_limit',
+        errorMessage: '历史版本达到重新规划次数上限', activeEdgeIds: [], loopTriggered: false,
+      });
+    } finally { store.close(); }
+  });
+  const continuing = f.api(f.workflow + pending.id + '/continue', 'POST', { extraRounds: 0 });
+  const awaiting = await f.latest(run => run.id === pending.id && run.status === 'awaiting_approval');
+  assert.equal(awaiting.haltReason ?? null, null);
+  assert.equal(awaiting.stages.some(stage => stage.role === 'frontend' || stage.role === 'backend'), false,
+    '旧限额停止记录继续后必须先重新批准，不得自动实现');
+  const approved = await f.api(f.workflow + pending.id + '/approve', 'POST', { decision: 'approve' });
+  assert.equal(approved.code, 0, approved.message);
+  assert.equal((await continuing).code, 0);
+  const done = await f.latest(run => run.id === pending.id && terminal(run));
+  assert.equal(done.status, 'completed', done.errorMessage);
 });
 
 test('执行规则按责任方阻断整轮返工，禁用的回跳在重启和继续时仍然无效', async t => {
   const f = await fixture(t, ({ task }) => task.startsWith('[planning/') ? plan :
     task.startsWith('[reviewing/') ? review(issue('frontend'), issue('backend')) : '完成');
-  await saveRoute(f, { backend: false, maxRevisions: 0 });
+  await saveRoute(f, { backend: false });
   await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false });
   await f.restart();
   assert.equal((await f.launch('检查条件分支')).code, 0);
   const halted = await f.latest(terminal);
   assert.equal(halted.haltReason, 'route_blocked');
-  assert.ok(!halted.graphSnapshot.edges.some(edge => edge.id === 'e10' || edge.id === 'e9'));
+  assert.equal(halted.graphSnapshot.edges.some(edge => edge.id === 'e10'), false,
+    '禁用的后端自动返工不得保留');
+  assert.equal(halted.graphSnapshot.edges.some(edge => edge.id === 'e9'), true,
+    '人工门禁原有的显式审批回跳必须保留');
   assert.deepEqual(halted.stages.map(s => s.role), ['planner', 'backend', 'frontend', 'reviewer']);
   assert.equal((await f.api(f.workflow + halted.id + '/continue', 'POST', { extraRounds: 1 })).code, 40001);
 });
 
-test('执行规则拒绝双向依赖、缺失合并、非法跳转和过高重规划次数，保留旧图', async t => {
+test('执行规则拒绝双向依赖、缺失合并与非法跳转，并兼容旧图遗留字段', async t => {
   const f = await fixture(t);
   const graph = await saveRoute(f);
   const { edges } = graph;
@@ -422,11 +479,14 @@ test('执行规则拒绝双向依赖、缺失合并、非法跳转和过高重�
     { edges: edges.filter(e => e.id !== 'e4') },
     { nodes: graph.nodes.map(node => node.role === 'reviewer' ? { ...node, onFail: 'block' } : node) },
     { edges: [...edges, { id: 'bypass', from: 'n-plan', to: 'n-done', label: '', kind: 'loop' }] },
-    { execution: { maxRevisions: 6 } }, { execution: { maxRevisions: 0 } },
+    { execution: { maxRevisions: 6 } },
   ]) assert.equal((await f.api(path + '/' + graph.id, 'PATCH', patch)).code, 40001);
+  // 旧图遗留的 maxRevisions（含 0）仍可读取保存，但不再决定回跳连线或运行时上限。
+  const legacy = await f.api(path + '/' + graph.id, 'PATCH', { execution: { ...graph.execution, maxRevisions: 0 } });
+  assert.equal(legacy.code, 0, legacy.message);
   const clone = await f.api(path, 'POST', { name: '复用依赖', sourceGraphId: graph.id });
   assert.deepEqual(clone.data.edges, edges);
-  assert.deepEqual(clone.data.execution, graph.execution);
+  assert.deepEqual(clone.data.execution, { ...graph.execution, maxRevisions: 0 });
 });
 
 test('执行规则仅审测时无需为不会派发的返工分支配置引擎', async t => {
@@ -941,8 +1001,8 @@ test('必要实现角色失败后，综合审测通过也不能直接交付', { 
   assert.equal(started.code, 0, started.message);
   const done = await f.latest(run => run.id === started.data.id && terminal(run));
   assert.equal(done.status, 'halted');
-  assert.equal(done.haltReason, 'max_rounds_exceeded');
-  assert.match(done.errorMessage ?? '', /已达到审测轮次上限.*实现阶段未完成/u);
+  assert.equal(done.haltReason, 'repeated_error');
+  assert.match(done.finalReportMd, /未完成|必要角色|重复/u);
   assert.match(done.finalReportMd, /未完成|必要角色/u);
   assert.ok(done.reviews.at(-1).issues.some(item => item.owner === 'frontend' && /实现阶段未完成/u.test(item.summary)));
 });
@@ -967,9 +1027,9 @@ test('必要角色只返工文字、没有落盘证据时，第二轮普通通�
   assert.equal(started.code, 0, started.message);
   const done = await f.latest(run => run.id === started.data.id && terminal(run));
   assert.equal(done.status, 'halted');
-  assert.equal(done.haltReason, 'max_rounds_exceeded');
+  assert.equal(done.haltReason, 'repeated_error');
   const fixes = done.stages.filter(stage => stage.phase === 'fixing' && stage.role === 'frontend');
-  assert.equal(fixes.length, 1);
+  assert.ok(fixes.length >= 1);
   assert.equal(fixes[0].files.length, 0);
   assert.ok(done.reviews.at(-1).issues.some(item => (
     item.owner === 'frontend' && item.id === 'required-role/frontend' && /无需变更/u.test(item.summary)
@@ -1012,4 +1072,26 @@ test('后端返工后，旧的前端无需变更结论不能替新工作区放�
   assert.ok(done.reviews.at(-1).issues.some(item => (
     item.owner === 'frontend' && item.id === 'required-role/frontend' && /无需变更/u.test(item.summary)
   )));
+});
+
+test('第六轮 P1-1：review_only 合法超长 JSON（summary 含 60k / 65k 个 a）均一次解析通过完成', { timeout: 60_000 }, async t => {
+  for (const repeatCount of [60_000, 65_000]) {
+    let reviewCalls = 0;
+    const expectedSummary = 'ok' + 'a'.repeat(repeatCount);
+    const f = await fixture(t, ({ task }) => {
+      if (task.startsWith('[reviewing/')) {
+        reviewCalls += 1;
+        return JSON.stringify({ passed: true, summary: expectedSummary, issues: [] });
+      }
+      return '已完成';
+    });
+    await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false });
+    const started = await f.launch(`验证审测合法长 JSON ${repeatCount}`, { mode: 'review_only' });
+    assert.equal(started.code, 0, started.message);
+    const done = await f.latest(item => item.id === started.data.id && terminal(item));
+    assert.equal(done.status, 'completed', `${repeatCount} 长度合法审测 JSON 应直接通过：${done.errorMessage ?? ''}`);
+    assert.equal(reviewCalls, 1, `${repeatCount} 长度合法审测 JSON 必须只调用 1 次`);
+    assert.equal(done.reviews.at(-1)?.passed, true);
+    assert.equal(done.reviews.at(-1)?.summary.length, expectedSummary.length);
+  }
 });

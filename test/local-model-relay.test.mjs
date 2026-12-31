@@ -167,7 +167,7 @@ function chatUpstream(response, content = 'ok') {
   response.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content }, finish_reason: 'stop' }] }));
 }
 
-test('共享票据：上下文计数不消耗生成额度，超过旧的 120 次总请求后仍可生成', async t => {
+test('共享票据：已移除本地生成与计数次数限制，超旧上限仍全部放行', async t => {
   const up = await upstream(async (request, response) => {
     for await (const _ of request) void _;
     chatUpstream(response);
@@ -177,7 +177,7 @@ test('共享票据：上下文计数不消耗生成额度，超过旧的 120 次
   const lease = relay.issue({
     connectionId: 'budget-split', revision: 'rev', protocol: 'anthropic-messages',
     upstreamProtocol: 'openai-chat-completions', baseUrl: up.url,
-    apiKey: 'secret', authMode: 'x-api-key', modelId: 'shared', maxRequests: 2, maxCountRequests: 121,
+    apiKey: 'secret', authMode: 'x-api-key', modelId: 'shared',
   });
   const headers = { authorization: 'Bearer ' + lease.token, 'content-type': 'application/json' };
   const count = () => fetch(lease.baseUrl + '/v1/messages/count_tokens', {
@@ -188,14 +188,10 @@ test('共享票据：上下文计数不消耗生成额度，超过旧的 120 次
     method: 'POST', headers,
     body: JSON.stringify({ model: 'shared', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] }),
   });
-  assert.equal((await generate()).status, 200);
-  assert.equal((await generate()).status, 200);
-  const limited = await generate();
-  assert.equal(limited.status, 429);
-  assert.match(await limited.text(), /ticket_request_limit|生成请求次数已达上限/u);
+  for (let index = 0; index < 5; index++) assert.equal((await generate()).status, 200);
 });
 
-test('共享票据：计数额度耗尽有独立提示，不影响生成', async t => {
+test('共享票据：计数请求不受本地配额阻断，且不影响生成', async t => {
   const up = await upstream(async (request, response) => {
     for await (const _ of request) void _;
     chatUpstream(response);
@@ -205,17 +201,13 @@ test('共享票据：计数额度耗尽有独立提示，不影响生成', async
   const lease = relay.issue({
     connectionId: 'budget-count', revision: 'rev', protocol: 'anthropic-messages',
     upstreamProtocol: 'openai-chat-completions', baseUrl: up.url,
-    apiKey: 'secret', authMode: 'x-api-key', modelId: 'shared', maxRequests: 5, maxCountRequests: 2,
+    apiKey: 'secret', authMode: 'x-api-key', modelId: 'shared',
   });
   const headers = { authorization: 'Bearer ' + lease.token, 'content-type': 'application/json' };
   const count = () => fetch(lease.baseUrl + '/v1/messages/count_tokens', {
     method: 'POST', headers, body: JSON.stringify({ model: 'shared', messages: [{ role: 'user', content: 'hi' }] }),
   });
-  assert.equal((await count()).status, 200);
-  assert.equal((await count()).status, 200);
-  const exhausted = await count();
-  assert.equal(exhausted.status, 429);
-  assert.match(await exhausted.text(), /ticket_count_limit|上下文计数请求次数已达上限/u);
+  for (let index = 0; index < 5; index++) assert.equal((await count()).status, 200);
   const generated = await fetch(lease.baseUrl + '/v1/messages', {
     method: 'POST', headers,
     body: JSON.stringify({ model: 'shared', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] }),
@@ -223,7 +215,7 @@ test('共享票据：计数额度耗尽有独立提示，不影响生成', async
   assert.equal(generated.status, 200);
 });
 
-test('共享票据：校验失败不预扣生成额度', async t => {
+test('共享票据：校验失败仍拒绝，合法请求不设本地总次数上限', async t => {
   const up = await upstream(async (request, response) => {
     for await (const _ of request) void _;
     response.writeHead(200, { 'content-type': 'application/json' });
@@ -233,33 +225,31 @@ test('共享票据：校验失败不预扣生成额度', async t => {
   t.after(async () => { await relay.close(); await up.close(); });
   const lease = relay.issue({
     connectionId: 'budget-validate', revision: 'rev', protocol: 'openai-responses', baseUrl: up.url,
-    apiKey: 'secret', authMode: 'bearer', modelId: 'model-a', maxRequests: 2,
+    apiKey: 'secret', authMode: 'bearer', modelId: 'model-a',
   });
   const generate = (model = 'model-a') => fetch(lease.baseUrl + '/v1/responses', {
     method: 'POST', headers: { authorization: 'Bearer ' + lease.token, 'content-type': 'application/json' },
     body: JSON.stringify({ model }),
   });
   assert.equal((await generate('other')).status, 403);
-  assert.equal((await generate()).status, 200);
-  assert.equal((await generate()).status, 200);
-  assert.equal((await generate()).status, 429);
+  for (let index = 0; index < 4; index++) assert.equal((await generate()).status, 200);
 });
 
-test('共享票据：并发拒绝不预扣生成额度', async t => {
+test('共享票据：并发上限仍生效，释放后可继续无限次生成', async t => {
   const started = Promise.withResolvers();
   const release = Promise.withResolvers();
   const up = await upstream(async (request, response) => {
     for await (const _ of request) void _;
     started.resolve();
     await release.promise;
-    response.writeHead(200, { 'content-type': 'application/json' });
+    response.writeHead(200, { 'content-type': 'application/json' },);
     response.end('{}');
   });
   const relay = await startLocalModelRelay();
   t.after(async () => { await relay.close(); await up.close(); });
   const lease = relay.issue({
     connectionId: 'budget-concurrent', revision: 'rev', protocol: 'openai-responses', baseUrl: up.url,
-    apiKey: 'secret', authMode: 'bearer', modelId: 'model-a', maxRequests: 2, maxConcurrent: 1,
+    apiKey: 'secret', authMode: 'bearer', modelId: 'model-a', maxConcurrent: 1,
   });
   const generate = () => fetch(lease.baseUrl + '/v1/responses', {
     method: 'POST', headers: { authorization: 'Bearer ' + lease.token, 'content-type': 'application/json' },
@@ -273,10 +263,10 @@ test('共享票据：并发拒绝不预扣生成额度', async t => {
   release.resolve();
   assert.equal((await first).status, 200);
   assert.equal((await generate()).status, 200);
-  assert.equal((await generate()).status, 429);
+  assert.equal((await generate()).status, 200);
 });
 
-test('共享票据：区分本地票据耗尽与上游限流', async t => {
+test('共享票据：透传真实上游 429 限流，不误报本地票据耗尽', async t => {
   const up = await upstream(async (request, response) => {
     for await (const _ of request) void _;
     response.writeHead(429, { 'content-type': 'application/json' });
@@ -286,20 +276,19 @@ test('共享票据：区分本地票据耗尽与上游限流', async t => {
   t.after(async () => { await relay.close(); await up.close(); });
   const lease = relay.issue({
     connectionId: 'budget-upstream', revision: 'rev', protocol: 'openai-responses', baseUrl: up.url,
-    apiKey: 'secret', authMode: 'bearer', modelId: 'model-a', maxRequests: 1,
+    apiKey: 'secret', authMode: 'bearer', modelId: 'model-a',
   });
   const generate = () => fetch(lease.baseUrl + '/v1/responses', {
     method: 'POST', headers: { authorization: 'Bearer ' + lease.token, 'content-type': 'application/json' },
     body: JSON.stringify({ model: 'model-a' }),
   });
-  const upstreamLimited = await generate();
-  assert.equal(upstreamLimited.status, 429);
-  const upstreamText = await upstreamLimited.text();
-  assert.match(upstreamText, /上游供应商限流/u);
-  assert.doesNotMatch(upstreamText, /ticket_request_limit/u);
-  const localLimited = await generate();
-  assert.equal(localLimited.status, 429);
-  assert.match(await localLimited.text(), /ticket_request_limit|生成请求次数已达上限/u);
+  for (let index = 0; index < 2; index++) {
+    const upstreamLimited = await generate();
+    assert.equal(upstreamLimited.status, 429);
+    const upstreamText = await upstreamLimited.text();
+    assert.match(upstreamText, /上游供应商限流/u);
+    assert.doesNotMatch(upstreamText, /ticket_request_limit/u);
+  }
 });
 
 const verdicts = report => Object.fromEntries(
@@ -557,7 +546,7 @@ test('转发链路不把 200 当成通过：非 SSE、空流、只有文本、�
     if (scenario.requests) assert.equal(requests, scenario.requests, scenario.name);
   }
 
-  // 转发器自己的请求限额不是上游限流：第二次请求被本机拦下时如实说明。
+  // 转发器已取消请求次数限制：第二次请求不再被本机拦下，直接透传上游响应并按响应形状判定。
   let requests = 0;
   const up = await upstream((request, response) => {
     void request.resume();
@@ -571,12 +560,11 @@ test('转发链路不把 200 当成通过：非 SSE、空流、只有文本、�
   t.after(async () => { await relay.close(); await up.close(); });
   const lease = relay.issue({
     connectionId: 'limited', revision: 'rev', protocol: 'anthropic-messages', baseUrl: up.url,
-    apiKey: 'secret', authMode: 'x-api-key', modelId: 'claude-test', maxRequests: 1,
+    apiKey: 'secret', authMode: 'x-api-key', modelId: 'claude-test',
   });
-  const limited = await checkSharedModel(lease, new AbortController().signal);
-  assert.deepEqual(verdicts(limited), { reachable: 'passed', streaming: 'passed', toolCalling: 'failed:unknown' });
-  assert.match(limited.phases.toolCalling.error.message, /本机转发器未放行/u);
-  assert.equal(requests, 1);
+  const checked = await checkSharedModel(lease, new AbortController().signal);
+  assert.deepEqual(verdicts(checked), { reachable: 'passed', streaming: 'passed', toolCalling: 'failed:invalid_response' });
+  assert.equal(requests, 2);
 });
 
 test('本机转发拒绝非法 Host 头（防 DNS Rebinding）', async t => {

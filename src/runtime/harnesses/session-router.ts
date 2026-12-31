@@ -446,14 +446,14 @@ export class SessionRouter {
   handoffCard(id: string, harnessId: HarnessId): SessionHandoffCard {
     this.store.session(id);
     this.registry.get(harnessId);
-    return buildSessionHandoffCard(id, harnessId, this.store.conversationEvents(id),
+    return buildSessionHandoffCard(id, harnessId, this.store.conversationEvents(id, 0, { includeFailureDiagnostics: false }),
       this.store.pendingHandoffSelections(id, harnessId), this.workflowReportOrigins(id));
   }
 
   confirmHandoff(id: string, input: Input<'handoffConfirm'>): SessionHandoffCard {
     this.store.session(id);
     this.registry.get(input.harnessId);
-    const events = this.store.conversationEvents(id);
+    const events = this.store.conversationEvents(id, 0, { includeFailureDiagnostics: false });
     const origins = this.workflowReportOrigins(id);
     const resolved = resolveHandoffSelection(events, input, origins);
     const selection: StoredHandoffSelection = {
@@ -470,7 +470,7 @@ export class SessionRouter {
     this.store.session(id);
     this.registry.get(input.harnessId);
     this.store.cancelPendingHandoffSelection(id, input.harnessId, input.id);
-    return buildSessionHandoffCard(id, input.harnessId, this.store.conversationEvents(id),
+    return buildSessionHandoffCard(id, input.harnessId, this.store.conversationEvents(id, 0, { includeFailureDiagnostics: false }),
       this.store.pendingHandoffSelections(id, input.harnessId), this.workflowReportOrigins(id));
   }
 
@@ -601,7 +601,7 @@ export class SessionRouter {
 
   handoffOptions(id: string): SessionHandoffOption[] {
     const session = this.store.session(id);
-    const history = this.store.conversationEvents(id);
+    const history = this.store.conversationEvents(id, 0, { includeFailureDiagnostics: false });
     return this.registry.ids().map(harnessId => {
       const routeId = harnessId === (session.activeHarness ?? NATIVE_HARNESS) && harnessId !== NATIVE_HARNESS
         ? this.harnessRouteIdentity(harnessId, this.store.sessionProvider(id), session.activeModel || '')
@@ -644,7 +644,7 @@ export class SessionRouter {
         throw new ApiError(40301, cachedTarget.reason || '该引擎当前启动参数绕过审批约束，已保留原配置');
       }
     }
-    const history = this.store.conversationEvents(id);
+    const history = this.store.conversationEvents(id, 0, { includeFailureDiagnostics: false });
     const routeId = this.harnessRouteIdentity(input.harnessId, providerId, modelId);
     const binding = this.binding(id, input.harnessId, history, routeId);
     const receiverChanged = input.harnessId === (session.activeHarness ?? NATIVE_HARNESS) &&
@@ -816,10 +816,6 @@ export class SessionRouter {
         this.store.run('DELETE FROM session_harness_bindings WHERE session_id=?', id);
         throw new ApiError(40301, '该话题绑定的项目授权已被撤销，请重新授权或新建独立话题');
       }
-      const usage = assistantRepo.getDailyUsageSummary();
-      if (usage.exceeded && assistantProfile.budgetExceededAction === 'block_new') {
-        throw new ApiError(42901, `个人助手今日用量已达预算上限：${usage.reasons.join('；')}`);
-      }
     }
     // 按需加载的工具组在受理前核对：不可用的直接拒绝，不让轮次开始后才发现。
     const toolGroups = [...resolveToolGroups(this.store.extensions().plugins, input.toolGroups)];
@@ -854,10 +850,6 @@ export class SessionRouter {
         }
         if (profile.permissionCap === 'read_only') {
           throw new ApiError(40301, '个人助手权限已降级为只读保护，已阻断写入任务执行');
-        }
-        const usage = repo.getDailyUsageSummary();
-        if (usage.exceeded && profile.budgetExceededAction === 'block_new') {
-          throw new ApiError(42901, `个人助手今日用量已达预算上限：${usage.reasons.join('；')}`);
         }
       }
     }
@@ -1009,7 +1001,7 @@ export class SessionRouter {
       throw new ApiError(40901, '仍有可写后台任务在执行，请等待完成或停止后再发送新消息');
     }
     const external = target !== NATIVE_HARNESS;
-    const history = this.store.conversationEvents(id);
+    const history = this.store.conversationEvents(id, 0, { includeFailureDiagnostics: false });
     let replyTo: MessageReplyReference | undefined;
     if (input.replyToMessageId) {
       const referenced = history.find(event => event.id === input.replyToMessageId &&
@@ -1102,7 +1094,6 @@ export class SessionRouter {
         })
       : { logicalTaskId: `turn:${id}:${turnId}`, inherited: false, sourceKind: 'chat_standard' as const };
     const logicalTaskId = resolvedTask.logicalTaskId;
-    this.budgetLedger?.assertNotPaused(logicalTaskId);
     const turnBudgetContext: TaskBudgetContext = {
       logicalTaskId,
       kind: resolvedTask.sourceKind === 'workflow'
@@ -1235,6 +1226,9 @@ export class SessionRouter {
     const importedSource = this.store.externalSessionImport(id);
     let checkpoint: CheckpointRecord | undefined;
     let stopTracking: (() => void) | undefined;
+    let deferredCheckpointPending = false;
+    let checkpointSettled = false;
+    let checkpointSettlePromise: Promise<void> | undefined;
     const declaredWrites = new Set<string>();
     let actualHandoffPrefix = '';
     const recoverHandoff = (prefix: string | undefined, fallback: boolean) => {
@@ -1265,11 +1259,13 @@ export class SessionRouter {
       const startTurnId = workflow?.turnId ?? (logicalTaskId.startsWith('turn:' + id + ':')
         ? logicalTaskId.slice(('turn:' + id + ':').length) : undefined);
       if (!startTurnId || (workflow && workflow.workspaceId !== session.workspaceId)) return prefix;
+      const compactedBeforeSeq = Math.max(session.compactedBeforeSeq ?? 0,
+        resumed && !native ? binding?.lastSyncedSeq ?? 0 : 0);
+      this.store.hydrateConversationFailureDiagnostics(id, history, { afterSeq: compactedBeforeSeq });
       const blocks = buildTaskStateBlocks({
         sessionId: id, events: history, startTurnId, currentTurnId: turnId,
         currentContent: effectiveContent, replyToEventId: replyTo?.messageId, workflow,
-        compactedBeforeSeq: Math.max(session.compactedBeforeSeq ?? 0,
-          resumed && !native ? binding?.lastSyncedSeq ?? 0 : 0),
+        compactedBeforeSeq,
         pending: this.gate.listPending(id), visible: [prefix ?? '', effectiveContent], historyLookup, maxBytes,
       });
       if (!blocks.length) return prefix;
@@ -1333,49 +1329,76 @@ export class SessionRouter {
       }
       return preparedHandoff(selectedContext || undefined);
     };
-    const afterTurn = async () => {
+    const settleCheckpointOnce = async () => {
+      if (checkpointSettled) return;
+      if (checkpointSettlePromise) return checkpointSettlePromise;
+      checkpointSettlePromise = (async () => {
+        try {
+          if (!checkpoint || !rootPath) return;
+          const journaled = this.store.all<{
+            filePath: string; beforeHash: string; afterHash: string;
+            beforeMode: number | null; afterMode: number | null;
+          }>(`SELECT w.file_path AS filePath,w.before_hash AS beforeHash,w.after_hash AS afterHash,
+            w.before_mode AS beforeMode,w.after_mode AS afterMode
+            FROM file_writes w WHERE w.session_id=? AND w.turn_id=? AND w.status='applied' AND w.source IN ('file','checkpoint')
+            ORDER BY w.rowid`, id, turnId);
+          const ownership = new Map<string, {
+            filePath: string;
+            writes: Array<{
+              beforeHash: string; afterHash: string;
+              beforeMode: number | null; afterMode: number | null;
+            }>;
+          }>();
+          for (const item of journaled) {
+            const entry = ownership.get(item.filePath) ?? { filePath: item.filePath, writes: [] };
+            entry.writes.push({
+              beforeHash: item.beforeHash,
+              afterHash: item.afterHash,
+              beforeMode: item.beforeMode,
+              afterMode: item.afterMode,
+            });
+            ownership.set(item.filePath, entry);
+          }
+          for (const filePath of declaredWrites) {
+            if (!ownership.has(filePath)) ownership.set(filePath, { filePath, writes: [] });
+          }
+          const hadTracking = Boolean(stopTracking);
+          const result = await this.checkpoints.captureAfter(checkpoint, rootPath, [],
+            [...ownership.values()].map(item => item.writes.length
+              ? item
+              : { filePath: item.filePath })).catch(error => {
+            if (hadTracking) {
+              // captureAfter 失败时降级为普通快照；若写库本身不可用则保留原始日志待重启 recover() 核对。
+              try { this.snapshots.settleCheckpoint(id, turnId, false); } catch { /* 保留恢复依据 */ }
+            }
+            throw error;
+          });
+          if (hadTracking) this.snapshots.settleCheckpoint(id, turnId, true);
+          if (!result) return;
+          const data = { sessionId: id, turnId, checkpoint: result };
+          const eventId = this.appendEvent(id, 'tool', 'checkpoint_created', data);
+          this.publish('checkpoint_created', data, undefined, eventId);
+        } finally {
+          checkpointSettled = true;
+          deferredCheckpointPending = false;
+          stopTracking?.();
+          stopTracking = undefined;
+        }
+      })();
+      try {
+        await checkpointSettlePromise;
+      } finally {
+        checkpointSettlePromise = undefined;
+      }
+    };
+    const afterTurn = async (controls?: { deferCheckpoint?: boolean }) => {
       if (controller.signal.aborted) await this.orchestrator?.abortSessionTasks(id);
-      stopTracking?.();
-      if (!checkpoint || !rootPath) return;
-      const journaled = this.store.all<{
-        filePath: string; beforeHash: string; afterHash: string;
-        beforeMode: number | null; afterMode: number | null;
-      }>(`SELECT w.file_path AS filePath,w.before_hash AS beforeHash,w.after_hash AS afterHash,
-        w.before_mode AS beforeMode,w.after_mode AS afterMode
-        FROM file_writes w WHERE w.session_id=? AND w.turn_id=? AND w.status='applied' AND w.source IN ('file','checkpoint')
-        ORDER BY w.rowid`, id, turnId);
-      const ownership = new Map<string, {
-        filePath: string;
-        writes: Array<{
-          beforeHash: string; afterHash: string;
-          beforeMode: number | null; afterMode: number | null;
-        }>;
-      }>();
-      for (const item of journaled) {
-        const entry = ownership.get(item.filePath) ?? { filePath: item.filePath, writes: [] };
-        entry.writes.push({
-          beforeHash: item.beforeHash,
-          afterHash: item.afterHash,
-          beforeMode: item.beforeMode,
-          afterMode: item.afterMode,
-        });
-        ownership.set(item.filePath, entry);
+      if (controls?.deferCheckpoint) {
+        // 写工具尚未退出：保留 before 检查点与跟踪，等真实退出后再在解锁前完成结算，不把中间状态记成已完成。
+        deferredCheckpointPending = true;
+        return;
       }
-      for (const filePath of declaredWrites) {
-        if (!ownership.has(filePath)) ownership.set(filePath, { filePath, writes: [] });
-      }
-      const result = await this.checkpoints.captureAfter(checkpoint, rootPath, [],
-        [...ownership.values()].map(item => item.writes.length
-          ? item
-          : { filePath: item.filePath })).catch(error => {
-        if (stopTracking) this.snapshots.settleCheckpoint(id, turnId, false);
-        throw error;
-      });
-      if (stopTracking) this.snapshots.settleCheckpoint(id, turnId, true);
-      if (!result) return;
-      const data = { sessionId: id, turnId, checkpoint: result };
-      const eventId = this.appendEvent(id, 'tool', 'checkpoint_created', data);
-      this.publish('checkpoint_created', data, undefined, eventId);
+      await settleCheckpointOnce();
     };
 
     let queuedMessage: StreamEvents['user_message'] | undefined;
@@ -1943,9 +1966,21 @@ export class SessionRouter {
       }
       release?.();
       releaseExternalTurn?.();
-      releaseWorkspace?.();
+      const beforeRelease = deferredCheckpointPending
+        ? () => settleCheckpointOnce().catch(() => { /* 迟到结算失败保留恢复记录，不阻塞解锁也不补发旧终态 */ })
+        : undefined;
+      if (releaseWorkspace) {
+        const release = releaseWorkspace;
+        releaseWorkspace = undefined;
+        this.releaseWorkspaceAfterOrphanedWrites(id, release, beforeRelease);
+      } else if (beforeRelease) {
+        this.releaseWorkspaceAfterOrphanedWrites(id, () => {}, beforeRelease);
+      } else if (stopTracking) {
+        stopTracking();
+        stopTracking = undefined;
+      }
       this.active.delete(id);
-      if (this.budgetLedger && !turnFailed && !controller.signal.aborted && !this.budgetLedger.isPaused(logicalTaskId)) {
+      if (this.budgetLedger && !turnFailed && !controller.signal.aborted) {
         const lastTurnEvent = this.store.get<{ type: string }>(
           `SELECT type FROM events WHERE session_id=? AND json_extract(payload_json, '$.turnId')=?
            AND type IN ('turn_completed','turn_error') ORDER BY seq DESC LIMIT 1`,
@@ -1969,6 +2004,37 @@ export class SessionRouter {
       this.publish('harness_switched', event, turnId);
     }
     return { turnId, accepted: true as const, ready: readiness.promise };
+  }
+
+  /** 写工具未退出时继续持有工作区写锁；退出后先完成延迟检查点结算与跟踪清理，再释放互斥锁。 */
+  private releaseWorkspaceAfterOrphanedWrites(
+    sessionId: string,
+    release: () => void,
+    beforeRelease?: () => Promise<void>,
+  ) {
+    const loop = this.native.loop as Partial<{
+      hasOrphanedWrites: (sessionId: string) => boolean;
+      waitForOrphanedWrites: (sessionId: string) => Promise<void>;
+    }>;
+    const finishRelease = () => {
+      if (!beforeRelease) {
+        release();
+        return;
+      }
+      void beforeRelease().finally(release);
+    };
+    if (typeof loop.hasOrphanedWrites !== 'function' || typeof loop.waitForOrphanedWrites !== 'function') {
+      finishRelease();
+      return;
+    }
+    const finish = () => {
+      if (!loop.hasOrphanedWrites!(sessionId)) {
+        finishRelease();
+        return;
+      }
+      void loop.waitForOrphanedWrites!(sessionId).then(finish, finish);
+    };
+    finish();
   }
 
   private errorPayload(error: unknown) {
@@ -2566,6 +2632,8 @@ export class SessionRouter {
             request.hostSkillGuidance = SKILL_TOOL_GUIDANCE;
             updateSkillCapacity(estimateTokens(turnPrompt(request)) + (request.externalSessionId ? session.stats.lastContextTokens ?? 0 : 0));
           }
+          // 重新签发前先吊销旧 MCP token，防止重试或重复握手留下有效孤儿令牌。
+          if (token) this.orchestratorMcp?.revokeSessionToken(token);
           token = mcp.issueSessionToken({
             skillBudget, preparedSkills: options.skillsLoaded, skillScene: options.skillScene,
             ...scope, masterHarness: adapter.id, depth: 0, signal,
@@ -2612,17 +2680,21 @@ export class SessionRouter {
           const metaRequest = request as HarnessTurnRequest & {
             _deliveryPlan?: ContextDeliveryPlan;
             _deliveryAdditionalBlocks?: ContextBlock[];
+            _baseSystemAppend?: string;
           };
+          // 首次调用时冻结基线 systemAppend，重试或重复握手时基于基线重建避免重复拼接。
+          if (metaRequest._baseSystemAppend === undefined) {
+            metaRequest._baseSystemAppend = request.systemAppend ?? '';
+          }
+          const baseSystemAppend = metaRequest._baseSystemAppend;
           // 记录本轮完整延迟追加候选。回退新线程必须收到这些块，且送达后应保留其指纹避免下轮重复投递。
           metaRequest._deliveryAdditionalBlocks = extraBlocks;
           if (this.contextDelivery && metaRequest._deliveryPlan) {
             const { toDeliver, mergedPlan } = this.contextDelivery.planAdditionalBlocks(metaRequest._deliveryPlan, extraBlocks);
             metaRequest._deliveryPlan = mergedPlan;
-            if (toDeliver.length) {
-              request.systemAppend = [request.systemAppend, ...toDeliver.map(b => b.content)].filter(Boolean).join('\n\n');
-            }
+            request.systemAppend = [baseSystemAppend, ...toDeliver.map(b => b.content)].filter(Boolean).join('\n\n') || undefined;
           } else if (extraBlocks.length) {
-            request.systemAppend = [request.systemAppend, ...extraBlocks.map(b => b.content)].filter(Boolean).join('\n\n');
+            request.systemAppend = [baseSystemAppend, ...extraBlocks.map(b => b.content)].filter(Boolean).join('\n\n');
           }
         };
         if (adapter.kind === 'acp') {
@@ -2747,7 +2819,6 @@ export class SessionRouter {
           try {
             if (request.providerId) {
               if (!this.sharedModels) throw new ApiError(50001, '共享模型路由尚未初始化');
-              this.budgetLedger?.assertNotPaused(logicalTaskId);
               // 用户消息落库到正式派发之间有异步准备：派发前再核对一次，期间改过地址、协议或连接版本就不发。
               options.verifyRoute?.();
               const providerWaitStartedAt = performance.now();
@@ -2765,8 +2836,7 @@ export class SessionRouter {
               meter.providerWait(performance.now() - providerWaitStartedAt);
               request.modelRoute = modelLease;
             } else {
-              // 外部原生 CLI 绕过 Relay：先校验既有预算暂停态，并按 requestUsage / authoritative 分流对账（advisory_stream）。
-              this.budgetLedger?.assertNotPaused(logicalTaskId);
+              // 外部原生 CLI 绕过 Relay：仅按 requestUsage / authoritative 分流对账统计，绝不触发中止。
               const prevUsageCb = attemptCallbacks.usage;
               const turnKey = `${scope.turnId}:native:${attempt}`;
               attemptCallbacks.usage = snapshot => {
@@ -2774,7 +2844,7 @@ export class SessionRouter {
                   const obsCtx: TaskBudgetContext = { ...baseBudgetContext, attempt, controlMode: 'advisory_stream' };
                   const reqUsage = snapshot.requestUsage;
                   if (reqUsage) {
-                    const res = this.budgetLedger.recordObservedUsage(obsCtx, {
+                    this.budgetLedger.recordObservedUsage(obsCtx, {
                       requestId: reqUsage.requestId ?? `${turnKey}:req`,
                       turnKey,
                       source: 'cli',
@@ -2787,12 +2857,9 @@ export class SessionRouter {
                       cacheCreationReported: reqUsage.cacheCreationReported,
                       outcome: 'complete',
                     });
-                    if (res.paused && !active.controller.signal.aborted) {
-                      active.controller.abort(res.error);
-                    }
                   }
                   if (snapshot.authoritative) {
-                    const recon = this.budgetLedger.reconcileTurnUsage(obsCtx, turnKey, {
+                    this.budgetLedger.reconcileTurnUsage(obsCtx, turnKey, {
                       source: 'cli',
                       inputTokens: snapshot.inputTokens,
                       uncachedInputTokens: snapshot.uncachedInputTokens,
@@ -2803,9 +2870,6 @@ export class SessionRouter {
                       cacheCreationReported: snapshot.cacheCreationReported,
                       outcome: 'complete',
                     });
-                    if (recon.paused && !active.controller.signal.aborted) {
-                      active.controller.abort(recon.error);
-                    }
                   }
                 }
                 prevUsageCb?.(snapshot);
@@ -2907,6 +2971,11 @@ export class SessionRouter {
           autoRetried = true;
           delivered = false;
           deliveredExternalId = '';
+          externalId = '';
+          deferredCommitPlan = undefined;
+          confirmedStartedAtIso = undefined;
+          fallbackNotice = options.contextFallback;
+          fallbackEmitted = false;
           sourceEvidence = undefined;
           adapterOutcome = undefined;
           toolCallCount = 0;
@@ -3507,9 +3576,10 @@ export class SessionRouter {
         remove();
       });
 
-      // 数据库提交已成功：清理会话级内存状态并释放外部句柄，再异步排空持久化清理队列。
+      // 数据库提交已成功：清理会话级内存状态、已落盘任务输出并释放外部句柄，再异步排空持久化清理队列。
       for (const session of sessions) {
         orchestrator?.forgetSessionState(session.id);
+        orchestrator?.cleanupSessionTaskOutputs(session.id);
         await this.releaseFastshSession?.(session.id);
       }
       for (const id of ids) {

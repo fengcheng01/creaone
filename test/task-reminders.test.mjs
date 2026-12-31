@@ -256,7 +256,7 @@ test('运行时只把真实结束的轮次和编排转成结果信号，忽略�
   }), undefined);
   assert.deepEqual(tracker.accept('turn_completed', {
     sessionId: 's1', turnId: 't2', finishReason: 'stop', stepLimitReached: true
-  }), { key: 'turn:t2', outcome: 'failed', sessionId: 's1' });
+  }), { key: 'turn:t2', outcome: 'completed', sessionId: 's1' });
   assert.equal(tracker.accept('turn_completed', {
     sessionId: 's1', turnId: 't3', finishReason: 'aborted'
   }), undefined);
@@ -333,7 +333,7 @@ test('主 Agent 提前退出：轮次结果等本轮 Worker 全部落定后只�
   assert.deepEqual(failedMaster.accept('task_completed', { sessionId: 's1', turnId: 't4', task: { id: 'w1', status: 'completed' } }),
     { key: 'turn:t4', outcome: 'failed', sessionId: 's1' });
   assert.deepEqual(failedMaster.accept('turn_completed', { sessionId: 's1', turnId: 't5', finishReason: 'stop', stepLimitReached: true }),
-    { key: 'turn:t5', outcome: 'failed', sessionId: 's1' });
+    { key: 'turn:t5', outcome: 'completed', sessionId: 's1' });
 });
 
 test('轮次结果在 Worker 已全部落定或没有任何 Worker 时立即汇总；用户取消 Worker 不改写主 Agent 的结果', () => {

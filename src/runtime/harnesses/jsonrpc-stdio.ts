@@ -192,10 +192,12 @@ export class JsonRpcStdio {
     return this.recentStderr(limit);
   }
 
-  private write(message: object) {
+  private write(message: object, onError?: (error: Error) => void) {
     const stdin = this.child.stdin;
     if (this.stopped || !stdin.writable) throw disconnected();
-    stdin.write(JSON.stringify({ ...this.versionField, ...message }) + '\n');
+    stdin.write(JSON.stringify({ ...this.versionField, ...message }) + '\n', error => {
+      if (error) onError?.(error);
+    });
   }
 
   notify(method: string, params?: object) {
@@ -243,7 +245,7 @@ export class JsonRpcStdio {
       signal?.addEventListener('abort', abort, { once: true });
       this.pending.set(id, settle);
       try {
-        this.write({ id, method, params });
+        this.write({ id, method, params }, error => settle(error));
         written = true;
       } catch (error) {
         settle(error);

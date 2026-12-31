@@ -75,9 +75,22 @@ const maxDependencyFileBytes = 512 * 1024;
 const maxDependencyFiles = 4000;
 const maxDependencyBytes = 16 * 1024 * 1024;
 
+const ENV_TEMPLATE_NAMES = new Set([
+  '.env.example', '.env.sample', '.env.template', '.env.dist', '.env.defaults', '.env.schema',
+]);
+
+/** 统一的工作区敏感文件分类（豁免无密钥的常见 .env 模板文件）。 */
+export function isSensitiveWorkspaceFile(name: string): boolean {
+  const lower = name.toLowerCase();
+  if (ENV_TEMPLATE_NAMES.has(lower)) return false;
+  return /^\.env(?:\.|$)/iu.test(lower)
+    || /^id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?$/iu.test(lower)
+    || /\.(?:pem|key|p12|pfx|jks|keystore)$/iu.test(lower)
+    || /^(?:credentials(?:\.json)?|\.npmrc|\.netrc|\.pypirc|\.git-credentials)$/iu.test(lower);
+}
+
 function sensitiveDependencyFile(name: string) {
-  return /^\.env(?:\.|$)/iu.test(name) || /^id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?$/iu.test(name) ||
-    /\.(?:pem|key|p12|pfx|jks|keystore)$/iu.test(name) || /^credentials(?:\.json)?$/iu.test(name);
+  return isSensitiveWorkspaceFile(name);
 }
 
 function textSearchSnippet(line: string) {
@@ -227,6 +240,7 @@ export class FileTools {
     const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
     const scanFile = (target: string): TextSearchResult['truncatedReason'] | undefined => {
       if (!this.visible(target, true)) return;
+      if (isSensitiveWorkspaceFile(basename(target))) return;
       const info = fileInfo(target);
       if (!info?.isFile() || info.size > maxTextFileBytes) return;
       if (scannedFiles === maxTextScanFiles) return 'file_limit';

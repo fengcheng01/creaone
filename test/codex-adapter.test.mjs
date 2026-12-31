@@ -1190,6 +1190,7 @@ const send = value => process.stdout.write(JSON.stringify(value) + '\n');
 const record = value => fs.appendFileSync(process.env.CODEX_TEST_LOG, JSON.stringify(value) + '\n');
 record({ event: 'start', pid: process.pid });
 process.on('exit', () => record({ event: 'exit', pid: process.pid }));
+let turnSeq = 0;
 rl.on('line', line => {
   const { id, method, params } = JSON.parse(line);
   if (method === 'initialize') return send({ id, result: {} });
@@ -1197,7 +1198,7 @@ rl.on('line', line => {
     return send({ id, result: { thread: { id: params.threadId || 'thread-keepalive' } } });
   }
   if (method === 'turn/start') {
-    const turnId = 'turn-' + process.pid;
+    const turnId = 'turn-' + process.pid + '-' + (++turnSeq);
     send({ id, result: { turn: { id: turnId } } });
     setImmediate(() => send({
       method: 'turn/completed',
@@ -1235,4 +1236,51 @@ rl.on('line', line => {
     await delay(10);
   }
   assert.equal(exited(), true, '取消常驻后应回到可回收状态');
+});
+
+test('C-5：turn/start 未确认仅收到 candidateTurnId 且超时时标记 confirmedStarted=false 并驱逐连接', { timeout: 15000 }, async t => {
+  const children = [];
+  const stub = String.raw`
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = value => process.stdout.write(JSON.stringify(value) + '\n');
+rl.on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') return send({ id, result: {} });
+  if (method === 'thread/start' || method === 'thread/resume') {
+    return send({ id, result: { thread: { id: params.threadId || 'thread-c5' } } });
+  }
+  if (method === 'turn/start') {
+    // 故意先发送通知（含 candidateTurnId 与 turn/completed），然后返回错误模拟 RPC 超时/未确认
+    send({ method: 'item/agentMessage/delta', params: { threadId: params.threadId, turnId: 'cand-1', itemId: 'i1', delta: '候选文本' } });
+    send({ method: 'turn/completed', params: { threadId: params.threadId, turn: { id: 'cand-1', status: 'completed' } } });
+    setTimeout(() => send({ id, error: { code: -32000, message: 'turn start timeout' } }), 30);
+    return;
+  }
+  send({ id, result: {} });
+});
+`;
+  const adapter = new CodexAdapter(executable => {
+    const child = spawn(executable, ['-e', stub], {
+      detached: process.platform !== 'win32', windowsHide: true, stdio: 'pipe',
+    });
+    children.push(child);
+    return child;
+  });
+  t.after(() => adapter.close());
+  let outcome;
+  let deliveredCount = 0;
+  await assert.rejects(() => adapter.run({
+    sessionId: 'session-c5', executablePath: process.execPath, signal: new AbortController().signal,
+    modelId: 'codex-test-model', externalSessionId: 'thread-c5', input: { content: '测试候选 ID' }, cwd: process.cwd(),
+  }, {
+    bind: () => {},
+    delivered: () => { deliveredCount++; },
+    emit: () => {},
+    approve: () => true,
+    reportOutcome: value => { outcome = value; },
+  }));
+  assert.equal(deliveredCount, 0, 'RPC 未确认前不得回调 delivered');
+  assert.equal(outcome?.confirmedStarted, false, '仅看到 candidateTurnId 时 confirmedStarted 必须为 false');
+  assert.notEqual(outcome?.engineConfirmedZeroExecution, true);
+  assert.ok(children[0].exitCode !== null || children[0].signalCode !== null || children[0].killed, '未确认失败后应强制关闭连接');
 });

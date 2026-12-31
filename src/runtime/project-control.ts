@@ -483,10 +483,6 @@ export class ProjectControlService {
       if (profile.permissionCap === 'read_only') {
         throw new ApiError(40301, '当前助手权限上限为只读保护，无法启动项目写入任务');
       }
-      const usage = this.assistant ? this.assistant.getUsage() : this.assistantRepo.getDailyUsageSummary();
-      if (usage.exceeded && profile.budgetExceededAction === 'block_new') {
-        throw new ApiError(42901, `已达今日助手预算上限：${usage.reasons.join('；')}`);
-      }
       const meta = this.resolveAssistantTaskMeta(task);
       const draftModelId = typeof meta.payload.modelId === 'string' ? meta.payload.modelId : undefined;
       const draftProviderId = typeof meta.payload.providerId === 'string' ? meta.payload.providerId : undefined;
@@ -1792,20 +1788,18 @@ export class ProjectControlService {
       || (typeof snapshot.harnessId === 'string' ? snapshot.harnessId : '')
       || 'creaone-native';
 
-    // P1-4/H04 运行时授权与预算复核：读库瞬时失败进入可恢复流程，绝不影响无关普通项目任务。
+    // 运行时授权与权限复核：读库瞬时失败进入可恢复流程，绝不影响无关普通项目任务。
     if (run.trigger === 'assistant') {
       let profile: ReturnType<PersonalAssistantRepository['getProfile']>;
       let authorized: boolean;
-      let usageDate: ReturnType<PersonalAssistantService['getUsage']>;
       try {
         profile = this.assistantRepo.getProfile();
         authorized = this.assistantRepo.isWorkspaceAuthorized(run.workspaceId, profile);
-        usageDate = this.assistant ? this.assistant.getUsage() : this.assistantRepo.getDailyUsageSummary();
       } catch (error) {
         await this.recoverPreDispatchUnknown(
           claimed.id,
           runId,
-          `读取助手配置或预算失败：${error instanceof Error ? error.message : String(error)}`,
+          `读取助手配置失败：${error instanceof Error ? error.message : String(error)}`,
         );
         return;
       }
@@ -1815,10 +1809,6 @@ export class ProjectControlService {
       }
       if (profile.permissionCap === 'read_only') {
         await this.failOutbox(claimed.id, runId, '助手权限已降级为只读保护，已阻断写入任务派发');
-        return;
-      }
-      if (usageDate.exceeded && profile.budgetExceededAction === 'block_new') {
-        await this.failOutbox(claimed.id, runId, `已达今日助手预算上限：${usageDate.reasons.join('；')}`);
         return;
       }
     }
@@ -2382,8 +2372,6 @@ export class ProjectControlService {
     let failureReason = this.pendingFailureReasons.get(settledTurnId) ?? '执行失败（主轮次或后台协作者未成功完成）';
     if (type === 'turn_error' && typeof data.message === 'string' && data.message.trim()) {
       failureReason = data.message;
-    } else if (type === 'turn_completed' && data.stepLimitReached === true) {
-      failureReason = '模型达到最大步数上限，任务未完成';
     } else if (type === 'task_completed' && data.task && typeof data.task === 'object') {
       const taskError = (data.task as Record<string, unknown>).errorMessage;
       if (typeof taskError === 'string' && taskError.trim() && !this.pendingFailureReasons.has(settledTurnId)) {

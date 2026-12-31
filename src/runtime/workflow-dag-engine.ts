@@ -30,7 +30,14 @@ import {
   createValidationGrants, validationGrantConfigDigest,
 } from './validation-grant.ts';
 import type { WorkerValidationGrant } from './worker-approval.ts';
-import { captureWorkspaceFingerprint, digestRegularFile } from './workflow-workspace-fingerprint.ts';
+import {
+  captureWorkspaceDependencyDigest,
+  captureWorkspaceFingerprint,
+  digestRegularFile,
+  digestScopedWorkspaceFiles,
+  scanWorkspaceFileStates,
+  type WorkspaceEntryState,
+} from './workflow-workspace-fingerprint.ts';
 
 const now = () => new Date().toISOString();
 const BUILTIN_TEMPLATE_IDS = ['analysis', 'cross-review', 'product-team'];
@@ -115,6 +122,13 @@ interface Options {
   onSettled?: (sessionId: string, status: DagWorkflowRun['status']) => void;
   projectActionExecutor?: ProjectActionExecutor;
   budgetLedger?: import('./task-budget.ts').TaskBudgetLedger;
+  /** 第五轮 P1-2：按节点冻结的模型解析可用输入 token 预算（未知窗口时返回 undefined，不固定截断）。 */
+  resolvePromptBudget?: (ctx: {
+    sessionId: string;
+    harnessId: HarnessId;
+    modelBinding?: WorkflowModelBinding;
+    node: DagNode;
+  }) => { maxInputTokens?: number } | undefined;
 }
 
 /**
@@ -126,6 +140,8 @@ export class DagWorkflowEngine {
   private readonly pumping = new Map<string, Promise<void>>();
   private readonly pumpRequested = new Set<string>();
   private readonly watching = new Set<string>();
+  /** P1-3：串行写入尝试派发前的磁盘状态快照，用于在缺少显式文件列表时精确提取本尝试自身改动路径。 */
+  private readonly serialBeforeStates = new Map<string, Map<string, WorkspaceEntryState>>();
   private readonly mergingRuns = new Set<string>();
   private readonly controllers = new Map<string, AbortController>();
   private readonly runControllers = new Map<string, AbortController>();
@@ -550,12 +566,7 @@ export class DagWorkflowEngine {
     run.updatedAt = updatedAt;
     if (this.options.budgetLedger) {
       const logicalTaskId = `dag:${run.id}`;
-      const isPaused = this.options.budgetLedger.isPaused(logicalTaskId);
-      const state = isPaused
-        ? 'paused'
-        : run.status === 'completed'
-          ? 'completed'
-          : 'active';
+      const state = run.status === 'completed' ? 'completed' : 'active';
       this.options.budgetLedger.bindSessionLogicalTask(run.sessionId, logicalTaskId, state, 'dag');
     }
     if (notify) this.publishRun(run);
@@ -880,11 +891,34 @@ export class DagWorkflowEngine {
     if (run.status !== 'blocked') run.error = undefined;
   }
 
-  private prompt(run: DagWorkflowRun, node: DagNode, state: DagRunState, reworkFeedback?: string) {
+  private buildPromptContext(
+    run: DagWorkflowRun,
+    node: DagNode,
+    state: DagRunState,
+    reworkFeedback?: string,
+  ): import('../shared/workflow-dag.ts').DagPromptContext {
     const parents = run.workflow.edges.filter(edge => edge.to === node.id).map(edge => edge.from);
     const assignment = state.assignments[node.id];
     const assigned = assignment?.items.find(item => item.targetId === node.id);
-    const composedResult = composeDagPrompt({
+    // 先构建结构化协议段，在预算计量前统一并入核心段，避免裁后追加又触发超限。
+    let protocolSection: string | undefined;
+    if (node.outputMode === 'assignments') {
+      const targets = node.assignmentTargets.map(targetId => {
+        const target = run.workflow.nodes.find(item => item.id === targetId)!;
+        return `- ${targetId}：${target.title}（${target.access}）`;
+      }).join('\n');
+      protocolSection = `## 系统提供的分配目标\n只能给下列节点各生成一份任务，不能增加或改写目标 ID：\n${targets}\n\n` +
+        '只输出 JSON：{"summary":"公共方案","assignments":[{"targetId":"目标 ID","task":"任务","acceptance":["可验证标准"]}]}';
+    }
+    if (node.outputMode === 'review') {
+      const targets = run.workflow.reworkRules.filter(rule => rule.from === node.id)
+        .map(rule => `- ${rule.to}：${run.workflow.nodes.find(item => item.id === rule.to)?.title ?? rule.to}`)
+        .join('\n');
+      protocolSection = `## 系统允许的审查结论\n只输出 JSON：` +
+        '{"decision":"pass|rework|block","targetId":"仅 rework 时填写允许目标","reason":"依据"}。' +
+        (targets ? `\n可返工目标：\n${targets}` : '\n此节点没有自动返工目标；发现问题时只能 pass 或 block。');
+    }
+    return {
       globalPrompt: run.workflow.globalPrompt,
       modulePrompt: node.modulePrompt,
       nodePrompt: node.prompt,
@@ -893,35 +927,73 @@ export class DagWorkflowEngine {
       acceptance: assigned?.acceptance,
       upstream: parents.flatMap(nodeId => {
         const parent = state.nodes[nodeId], workflowNode = run.workflow.nodes.find(item => item.id === nodeId);
-        return workflowNode && parent?.output ? [{ nodeId, title: workflowNode.title, output: parent.output }] : [];
+        if (!workflowNode || !parent?.output) return [];
+        const latestAttempt = [...parent.attempts].reverse().find(item => item.status === 'completed' && !item.invalidatedAt);
+        const taskId = latestAttempt?.taskId;
+        const outputRef = taskId ? this.options.orchestrator.getTaskOutputRef?.(run.sessionId, taskId) : undefined;
+        let fullOutput = parent.output;
+        if (taskId && typeof this.options.orchestrator.readTaskOutput === 'function') {
+          if (outputRef) {
+            // 第六轮 P1-2：已落盘上游读取或校验失败必须立即阻断依赖节点，严禁静默降级为预览摘要。
+            try {
+              fullOutput = this.options.orchestrator.readTaskOutput(run.sessionId, taskId);
+            } catch (error) {
+              const message = error instanceof Error ? error.message : String(error);
+              throw new ApiError(50001, `上游节点「${workflowNode.title}」(${nodeId}) 正式输出读取或校验失败，已阻止派发：${message}`);
+            }
+          } else {
+            try {
+              fullOutput = this.options.orchestrator.readTaskOutput(run.sessionId, taskId);
+            } catch (error) {
+              // 仅在简化单测未在 store 创建任务记录（40401）时回退 parent.output；任何完整性错误必须抛错。
+              if (!(error instanceof ApiError && error.code === 40401)) {
+                const message = error instanceof Error ? error.message : String(error);
+                throw new ApiError(50001, `上游节点「${workflowNode.title}」(${nodeId}) 正式输出读取或校验失败，已阻止派发：${message}`);
+              }
+            }
+          }
+        }
+        return [{
+          nodeId,
+          title: workflowNode.title,
+          output: fullOutput,
+          ...(outputRef ? { fullOutputRef: outputRef.path } : {}),
+        }];
       }),
       reworkFeedback,
       outputFormat: node.outputFormat,
+      protocolSection,
+    };
+  }
+
+  private resolvePromptInput(
+    run: DagWorkflowRun,
+    node: DagNode,
+    state: DagRunState,
+    reworkFeedback?: string,
+    frozen?: { harnessId: string; modelBinding: WorkflowModelBinding },
+  ) {
+    const promptInput = this.buildPromptContext(run, node, state, reworkFeedback);
+    const resolvedBudget = frozen && this.options.resolvePromptBudget
+      ? this.options.resolvePromptBudget({
+        sessionId: run.sessionId,
+        harnessId: frozen.harnessId as HarnessId,
+        modelBinding: frozen.modelBinding,
+        node,
+      })
+      : undefined;
+    const composedResult = composeDagPrompt({
+      ...promptInput,
+      ...(resolvedBudget?.maxInputTokens ? { maxTokens: resolvedBudget.maxInputTokens } : {}),
     });
     if (composedResult.overflowed) {
-      throw new Error('全局要求、节点提示词和本次任务的必要内容超过单次 Worker 输入上限，请精简节点提示词或任务后再试');
+      throw new Error(
+        composedResult.overflowReason
+          ? `输入超出目标模型单次可用窗口：${composedResult.overflowReason}`
+          : '全局要求、节点提示词、结构化协议和本次任务的必要内容超过目标模型单次可用输入窗口，请精简提示词或切换更大窗口模型后再试',
+      );
     }
-    let composed = composedResult.prompt;
-    if (node.outputMode === 'assignments') {
-      const targets = node.assignmentTargets.map(targetId => {
-        const target = run.workflow.nodes.find(item => item.id === targetId)!;
-        return `- ${targetId}：${target.title}（${target.access}）`;
-      }).join('\n');
-      composed += `\n\n## 系统提供的分配目标\n只能给下列节点各生成一份任务，不能增加或改写目标 ID：\n${targets}\n\n` +
-        '只输出 JSON：{"summary":"公共方案","assignments":[{"targetId":"目标 ID","task":"任务","acceptance":["可验证标准"]}]}';
-    }
-    if (node.outputMode === 'review') {
-      const targets = run.workflow.reworkRules.filter(rule => rule.from === node.id)
-        .map(rule => `- ${rule.to}：${run.workflow.nodes.find(item => item.id === rule.to)?.title ?? rule.to}，最多 ${rule.maxReturns} 次`)
-        .join('\n');
-      composed += `\n\n## 系统允许的审查结论\n只输出 JSON：` +
-        '{"decision":"pass|rework|block","targetId":"仅 rework 时填写允许目标","reason":"依据"}。' +
-        (targets ? `\n可返工目标：\n${targets}` : '\n此节点没有自动返工目标；发现问题时只能 pass 或 block。');
-    }
-    if (composed.length > 64_000) {
-      throw new Error('节点必要输入及结构化输出约定超过单次 Worker 输入上限，请精简节点提示词或任务后再试');
-    }
-    return composed;
+    return { promptInput, prompt: composedResult.prompt };
   }
 
   private schedule(runId: string) {
@@ -1239,12 +1311,6 @@ export class DagWorkflowEngine {
     const controller = new AbortController();
     this.controllers.set(attemptId, controller);
     try {
-      const prompt = this.prompt(run, node, run.state, nodeState.reworkFeedback);
-      attempt.inputDigest = digest(prompt);
-      const safePrompt = redactSensitiveText(prompt);
-      attempt.inputPreview = safePrompt.length <= 8000
-        ? safePrompt
-        : `${safePrompt.slice(0, 4000)}\n\n…（中间内容已省略）…\n\n${safePrompt.slice(-4000)}`;
       if (!run.state.bindings) run.state.bindings = {};
       let frozen = run.state.bindings[nodeId];
       if (!frozen) {
@@ -1255,6 +1321,12 @@ export class DagWorkflowEngine {
         const problem = this.options.validateModelBinding(frozen.harnessId, frozen.modelBinding);
         if (problem) throw new ApiError(40901, problem);
       }
+      const { promptInput, prompt } = this.resolvePromptInput(run, node, run.state, nodeState.reworkFeedback, frozen);
+      attempt.inputDigest = digest(prompt);
+      const safePrompt = redactSensitiveText(prompt);
+      attempt.inputPreview = safePrompt.length <= 8000
+        ? safePrompt
+        : `${safePrompt.slice(0, 4000)}\n\n…（中间内容已省略）…\n\n${safePrompt.slice(-4000)}`;
       attempt.harnessId = frozen.harnessId;
       attempt.modelId = frozen.modelBinding.modelId;
       attempt.modelSource = frozen.modelBinding.source;
@@ -1264,8 +1336,33 @@ export class DagWorkflowEngine {
       if (frozen.modelBinding.providerName) attempt.providerName = frozen.modelBinding.providerName;
       if (frozen.modelBinding.connectionName) attempt.connectionName = frozen.modelBinding.connectionName;
       this.save(run);
+      // 第四轮 P1-2：串行写入必须在派发 Worker 之前取得磁盘基线，避免快速写入漏拍或把派发后变化误判。
+      if (node.access === 'serial_write') {
+        const rootPath = this.store.workspace(run.workspaceId).rootPath;
+        if (rootPath) {
+          const before = await scanWorkspaceFileStates(rootPath, { ignoreRuntimeDb: true });
+          if (controller.signal.aborted) {
+            this.serialBeforeStates.delete(attemptId);
+            this.controllers.delete(attemptId);
+            return;
+          }
+          const latestRun = this.run(runId);
+          const latestNodeState = latestRun.state.nodes[nodeId];
+          const latestAttempt = latestNodeState?.attempts.find(item => item.id === attemptId);
+          if (['cancelled', 'completed'].includes(latestRun.status) || !latestAttempt ||
+              latestAttempt.invalidatedAt || latestNodeState.status !== 'running' || latestAttempt.status !== 'running') {
+            this.serialBeforeStates.delete(attemptId);
+            this.controllers.delete(attemptId);
+            return;
+          }
+          if (before.states) {
+            this.serialBeforeStates.set(attemptId, before.states);
+          } else {
+            this.serialBeforeStates.delete(attemptId);
+          }
+        }
+      }
       const logicalTaskId = `dag:${run.id}`;
-      this.options.budgetLedger?.assertNotPaused(logicalTaskId);
       const dagProviderId = frozen.modelBinding.source === 'creaone' ? frozen.modelBinding.connectionId : undefined;
       const dagBudgetContext: import('./task-budget.ts').TaskBudgetContext = {
         logicalTaskId,
@@ -1295,22 +1392,37 @@ export class DagWorkflowEngine {
       }, {
         ...(dagProviderId ? { modelConnectionId: dagProviderId } : {}),
         modelBinding: frozen.modelBinding,
+        recomposePrompt: (maxPromptTokens: number) => {
+          const recomposed = composeDagPrompt({ ...promptInput, maxTokens: maxPromptTokens });
+          return { prompt: recomposed.prompt, overflowed: recomposed.overflowed, reason: recomposed.overflowReason };
+        },
       });
-      attempt.taskId = task.id;
-      this.save(run);
+      const afterDispatch = this.run(runId);
+      const afterNodeState = afterDispatch.state.nodes[nodeId];
+      const afterAttempt = afterNodeState?.attempts.find(item => item.id === attemptId);
+      if (afterAttempt) {
+        afterAttempt.taskId = task.id;
+        this.save(afterDispatch);
+      }
       void this.watchTask(runId, nodeId, attemptId, task.id);
     } catch (error) {
-      attempt.status = 'failed';
-      attempt.error = error instanceof Error ? error.message : String(error);
-      attempt.failureCategory = classifyWorkflowFailure(error);
-      attempt.finishedAt = now();
-      nodeState.status = 'failed';
-      nodeState.error = attempt.error;
-      run.status = 'blocked';
-      run.error = `${node.title} 无法派发：${attempt.error}`;
+      this.serialBeforeStates.delete(attemptId);
       this.controllers.delete(attemptId);
-      this.save(run);
-      this.options.onSettled?.(run.sessionId, run.status);
+      const latestRun = this.run(runId);
+      const latestNodeState = latestRun.state.nodes[nodeId];
+      const latestAttempt = latestNodeState?.attempts.find(item => item.id === attemptId);
+      if (latestAttempt && !latestAttempt.invalidatedAt && !['cancelled', 'completed'].includes(latestRun.status)) {
+        latestAttempt.status = 'failed';
+        latestAttempt.error = error instanceof Error ? error.message : String(error);
+        latestAttempt.failureCategory = classifyWorkflowFailure(error);
+        latestAttempt.finishedAt = now();
+        latestNodeState.status = 'failed';
+        latestNodeState.error = latestAttempt.error;
+        latestRun.status = 'blocked';
+        latestRun.error = `${node.title} 无法派发：${latestAttempt.error}`;
+        this.save(latestRun);
+        this.options.onSettled?.(latestRun.sessionId, latestRun.status);
+      }
     }
   }
 
@@ -1337,8 +1449,10 @@ export class DagWorkflowEngine {
       let nodeState = run.state.nodes[nodeId];
       let attempt = nodeState.attempts.find(item => item.id === attemptId);
       if (!attempt || attempt.invalidatedAt || nodeState.status !== 'running') return;
-      attempt.finishedAt = now();
+      // 第四轮 P2-1：暂存待保存字段到局部变量，在最后一次重读并验证尝试有效后统一赋值保存。
+      const finishedAt = now();
       if (task.status !== 'completed') {
+        attempt.finishedAt = finishedAt;
         attempt.status = task.status === 'cancelled' ? 'cancelled' : 'failed';
         attempt.error = task.errorMessage ?? task.summary ?? `Worker 状态：${task.status}`;
         if (attempt.status === 'failed') {
@@ -1352,10 +1466,124 @@ export class DagWorkflowEngine {
         this.options.onSettled?.(run.sessionId, run.status);
         return;
       }
-      const output = task.summary ?? '';
-      attempt.files = task.files.slice(0, 100).map(file => ({
+      let output: string;
+      try {
+        output = this.options.orchestrator.readTaskOutput?.(run.sessionId, task.id) ?? (task.summary ?? '');
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        attempt.finishedAt = finishedAt;
+        attempt.status = 'failed';
+        attempt.error = `正式输出读取或校验失败：${message}`;
+        attempt.failureCategory = classifyWorkflowFailure(error);
+        nodeState.status = 'failed';
+        nodeState.error = attempt.error;
+        run.status = 'blocked';
+        run.error = `${run.workflow.nodes.find(node => node.id === nodeId)?.title ?? nodeId}：${attempt.error}`;
+        this.save(run);
+        this.options.onSettled?.(run.sessionId, run.status);
+        return;
+      }
+      // 若任务正式输出已分块落盘，DAG 状态仅保留有界预览摘要，下游派发时通过 outputRef 校验回读完整正文。
+      const persistedOutput = task.summary ?? output;
+      // 展示层仅保留前 100 项文件变更摘要；进展判定必须依赖真实可核验内容证据，绝不依赖本字段。
+      const displayFiles = task.files.slice(0, 100).map(file => ({
         path: file.filePath, additions: file.additions, deletions: file.deletions,
       }));
+      const node = run.workflow.nodes.find(item => item.id === nodeId)!;
+      const beforeStates = this.serialBeforeStates.get(attemptId);
+      const attemptStartedAt = attempt.startedAt;
+      let computedArtifactPaths: string[] | undefined;
+      let computedEvidenceStatus: 'verified' | 'confirmed_unchanged' | 'unverified' | undefined;
+      let computedEvidenceReason: string | undefined;
+      let computedUnverifiedPaths: string[] | undefined;
+      if (node.access === 'serial_write') {
+        const verifiedPaths = new Set<string>();
+        // 1) 完整任务报告的改动路径（不截断 100）。
+        for (const file of task.files) {
+          if (file.filePath) verifiedPaths.add(file.filePath.replaceAll('\\', '/').replace(/^\.\/+/u, ''));
+        }
+        // 2) 归属本尝试的真实写入日志（file_writes 中 status='applied'）。
+        try {
+          const writeRows = this.store.all<{ filePath: string }>(
+            `SELECT DISTINCT file_path AS filePath FROM file_writes
+             WHERE session_id=? AND status='applied'
+               AND (turn_id=? OR (turn_id=? AND created_at>=?))`,
+            run.sessionId, task.id, run.turnId, attemptStartedAt,
+          );
+          for (const row of writeRows) {
+            if (row.filePath) verifiedPaths.add(row.filePath.replaceAll('\\', '/').replace(/^\.\/+/u, ''));
+          }
+        } catch {
+          // 简化测试夹具无写入日志时继续走基线差集核对。
+        }
+        if (verifiedPaths.size > 0) {
+          computedEvidenceStatus = 'verified';
+          computedArtifactPaths = [...verifiedPaths].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+        } else if (!beforeStates) {
+          computedEvidenceStatus = 'unverified';
+          computedArtifactPaths = [];
+          computedEvidenceReason = '缺少串行写入执行前基线，无法核验产物归属';
+        } else {
+          const rootPath = this.store.workspace(run.workspaceId).rootPath;
+          const after = rootPath ? await scanWorkspaceFileStates(rootPath, { ignoreRuntimeDb: true }) : { reason: '未配置工作区目录' };
+          if (!after.states) {
+            computedEvidenceStatus = 'unverified';
+            computedArtifactPaths = [];
+            computedEvidenceReason = after.reason || '无法读取串行写入执行后工作区快照';
+          } else {
+            const windowDiffPaths: string[] = [];
+            const allKeys = new Set([...beforeStates.keys(), ...after.states.keys()]);
+            for (const key of allKeys) {
+              const prev = beforeStates.get(key);
+              const curr = after.states.get(key);
+              if (!prev || !curr || prev.kind !== curr.kind ||
+                  (prev.kind === 'file' && curr.kind === 'file' &&
+                    (prev.sha256 !== curr.sha256 || prev.size !== curr.size || prev.mode !== curr.mode)) ||
+                  (prev.kind === 'link' && curr.kind === 'link' && prev.target !== curr.target)) {
+                windowDiffPaths.push(key);
+              }
+            }
+            windowDiffPaths.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+            if (windowDiffPaths.length === 0) {
+              computedEvidenceStatus = 'confirmed_unchanged';
+              computedArtifactPaths = [];
+            } else {
+              // 仅凭同期变化无法证明归属，绝不把 windowDiffPaths 写入 trackedArtifactPaths。
+              computedEvidenceStatus = 'unverified';
+              computedArtifactPaths = [];
+              computedUnverifiedPaths = windowDiffPaths;
+              computedEvidenceReason = `任务未提供可核验的写入记录，执行期间仅检测到同期工作区变更（${windowDiffPaths.slice(0, 10).join('、')}），无法确认产物归属`;
+            }
+          }
+        }
+      // 第五轮 P2-1：统一封装当前尝试待持久化字段，确保重读运行态后的所有出口（含 rework 三个出口）都不丢文件摘要与归属证据。
+      }
+      const applyCurrentAttemptState = (
+        targetNodeState: DagRunState['nodes'][string],
+        targetAttempt: DagRunState['nodes'][string]['attempts'][number],
+      ) => {
+        targetAttempt.finishedAt = finishedAt;
+        targetAttempt.files = displayFiles;
+        if (node.access === 'serial_write') {
+          targetAttempt.artifactPaths = computedArtifactPaths;
+          targetAttempt.artifactEvidenceStatus = computedEvidenceStatus;
+          targetAttempt.artifactEvidenceReason = computedEvidenceReason;
+          targetAttempt.unverifiedArtifactPaths = computedUnverifiedPaths;
+          if (computedEvidenceStatus === 'verified' && computedArtifactPaths?.length) {
+            const mergedTracked = new Set([...(targetNodeState.trackedArtifactPaths ?? []), ...computedArtifactPaths]);
+            targetNodeState.trackedArtifactPaths = [...mergedTracked].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+          }
+        }
+      };
+      if (node.access === 'serial_write') {
+        // await 后重新读取以保证乐观锁 revision 一致，并统一回写暂存字段。
+        run = this.run(runId);
+        if (['cancelled', 'completed'].includes(run.status)) return;
+        nodeState = run.state.nodes[nodeId];
+        attempt = nodeState.attempts.find(item => item.id === attemptId);
+        if (!attempt || attempt.invalidatedAt || nodeState.status !== 'running') return;
+      }
+      applyCurrentAttemptState(nodeState, attempt);
       if (!output.trim()) {
         attempt.status = 'failed';
         attempt.error = 'Worker 已完成但没有返回可交付结果';
@@ -1367,7 +1595,6 @@ export class DagWorkflowEngine {
         this.options.onSettled?.(run.sessionId, run.status);
         return;
       }
-      const node = run.workflow.nodes.find(item => item.id === nodeId)!;
       if (node.outputMode === 'assignments') {
         const parsed = validateAssignments(node, parseStructuredJson(output));
         if (!parsed.ok) {
@@ -1420,9 +1647,9 @@ export class DagWorkflowEngine {
         if (decision === 'rework') {
           const targetId = typeof parsed.targetId === 'string' ? parsed.targetId : '';
           const rule = run.workflow.reworkRules.find(item => item.from === nodeId && item.to === targetId);
-          if (!rule || (run.state.reworkCounts[rule.id] ?? 0) >= rule.maxReturns) {
+          if (!rule) {
             attempt.status = 'failed';
-            attempt.error = rule ? '返工次数已用尽' : '审查选择了未授权或不存在的返工目标';
+            attempt.error = '审查选择了未授权或不存在的返工目标';
             attempt.finishedAt = now();
             nodeState.status = 'blocked';
             nodeState.error = attempt.error;
@@ -1433,6 +1660,49 @@ export class DagWorkflowEngine {
             return;
           }
           const feedback = typeof parsed.reason === 'string' && parsed.reason.trim() ? parsed.reason.trim() : '审查要求修改';
+          const targetNode = run.workflow.nodes.find(item => item.id === targetId);
+          const targetState = run.state.nodes[targetId];
+          const targetAttempt = [...(targetState?.attempts ?? [])].reverse().find(item => !item.invalidatedAt);
+          const evidence = await this.collectReworkArtifactEvidence(run, targetNode, targetAttempt);
+          // await 期间 run 状态可能已变更，重新读取以保持乐观锁 revision 一致，并统一合并当前审查节点自身的文件与归属证据。
+          run = this.run(runId);
+          if (['cancelled', 'completed'].includes(run.status)) return;
+          nodeState = run.state.nodes[nodeId];
+          attempt = nodeState.attempts.find(item => item.id === attemptId);
+          if (!attempt || attempt.invalidatedAt || nodeState.status !== 'running') return;
+          applyCurrentAttemptState(nodeState, attempt);
+          attempt.reviewDecision = decision;
+          attempt.finishedAt = now();
+          if (!evidence.verifiable) {
+            // 证据缺失时明确暂停待核对，禁止据此宣称“未变化”或自动通过。
+            attempt.status = 'completed';
+            attempt.output = output;
+            attempt.reworkTargetId = targetId;
+            nodeState.status = 'blocked';
+            nodeState.error = `产物证据缺失或无法核验，已暂停等待人工处理：${evidence.reason}`;
+            run.status = 'blocked';
+            run.error = `${node.title}：${nodeState.error}`;
+            this.save(run);
+            this.options.onSettled?.(run.sessionId, run.status);
+            return;
+          }
+          const signature = this.reworkSignature(run, rule.id, targetId, feedback, evidence.digest);
+          const previousSignature = run.state.reworkSignatures?.[rule.id];
+          if (previousSignature === signature) {
+            // 相同目标、意见、有效输入、真实产物证据与验证结果：无实际进展，保留证据并暂停等待人工处理。
+            attempt.status = 'completed';
+            attempt.output = output;
+            attempt.reworkTargetId = targetId;
+            nodeState.status = 'blocked';
+            nodeState.error = '审查要求同一返工，但目标输入、产物与验证结果均未发生变化，已暂停等待人工处理';
+            run.status = 'blocked';
+            run.error = `${node.title}：${nodeState.error}`;
+            this.save(run);
+            this.options.onSettled?.(run.sessionId, run.status);
+            return;
+          }
+          run.state.reworkSignatures ??= {};
+          run.state.reworkSignatures[rule.id] = signature;
           attempt.status = 'completed';
           attempt.output = output;
           attempt.reworkTargetId = targetId;
@@ -1445,8 +1715,8 @@ export class DagWorkflowEngine {
         }
       }
       attempt.status = 'completed';
-      attempt.output = output;
-      nodeState.output = output;
+      attempt.output = persistedOutput;
+      nodeState.output = persistedOutput;
       nodeState.status = 'completed';
       nodeState.error = undefined;
       this.markContinuable(run);
@@ -1470,6 +1740,7 @@ export class DagWorkflowEngine {
         this.options.onSettled?.(run.sessionId, run.status);
       }
     } finally {
+      this.serialBeforeStates.delete(attemptId);
       this.controllers.delete(attemptId);
       this.watching.delete(watchKey);
     }
@@ -1549,8 +1820,6 @@ export class DagWorkflowEngine {
         run = this.run(runId);
         currentState = run.state.nodes[nodeId];
         currentAttempt = currentState?.attempts.find(item => item.id === attempt.id);
-        if (['cancelled', 'completed'].includes(run.status) || !currentAttempt ||
-          currentAttempt.invalidatedAt) return;
         const credential = {
           taskId, sourceNodeId: source, files: [...new Set(result.mergedFiles)],
           fileStates: this.normalizeMergeFileStates(run,
@@ -1560,7 +1829,26 @@ export class DagWorkflowEngine {
             }))),
           mergedAt: result.task.mergedAt ?? now(),
         };
-        this.recordMergeCredential(run, nodeId, attempt.id, credential);
+        if (currentAttempt) {
+          // 即使运行已取消/已完成或当前尝试已失效，也要先将真实合入结果补证在原尝试下作审计，
+          // 绝不复活终态，也不记功到新尝试。若遇并发 abort()/retry() 乐观锁冲突则重读重试一次。
+          try {
+            this.recordMergeCredential(run, nodeId, attempt.id, credential, { allowInvalidated: true });
+          } catch (error) {
+            if (error instanceof ApiError && error.code === 40901) {
+              run = this.run(runId);
+              currentState = run.state.nodes[nodeId];
+              currentAttempt = currentState?.attempts.find(item => item.id === attempt.id);
+              if (currentAttempt) {
+                this.recordMergeCredential(run, nodeId, attempt.id, credential, { allowInvalidated: true });
+              }
+            } else {
+              throw error;
+            }
+          }
+        }
+        if (['cancelled', 'completed'].includes(run.status) || !currentAttempt ||
+          currentAttempt.invalidatedAt) return;
         for (const file of credential.files) merged.add(file);
       }
       run = this.run(runId);
@@ -1634,10 +1922,20 @@ export class DagWorkflowEngine {
     nodeId: string,
     attemptId: string,
     credential: Omit<DagMergeCredential, 'sequence'>,
-  ) {
+    options?: { allowInvalidated?: boolean; skipSave?: boolean },
+  ): boolean {
     const attempt = run.state.nodes[nodeId]?.attempts.find(item => item.id === attemptId);
-    if (!attempt || attempt.invalidatedAt) return;
-    if (this.findMergeCredential(run, nodeId, credential.sourceNodeId, credential.taskId)) return;
+    if (!attempt) return false;
+    if (attempt.invalidatedAt && !options?.allowInvalidated) return false;
+    // 以 (run.id, nodeId, attemptId, sourceNodeId, taskId) 作为幂等去重键；
+    // 对有效尝试还沿用既有跨有效尝试查重，防止同一补丁重复记账。
+    const duplicateInAttempt = (attempt.mergeCredentials ?? []).some(
+      item => item.sourceNodeId === credential.sourceNodeId && item.taskId === credential.taskId,
+    );
+    if (duplicateInAttempt) return false;
+    if (!attempt.invalidatedAt && this.findMergeCredential(run, nodeId, credential.sourceNodeId, credential.taskId)) {
+      return false;
+    }
     const existingSequence = Math.max(0, ...Object.values(run.state.nodes).flatMap(nodeState =>
       nodeState.attempts.flatMap(item => (item.mergeCredentials ?? []).map(value => value.sequence ?? 0))));
     const sequence = Math.max(run.state.nextMergeSequence ?? 1, existingSequence + 1);
@@ -1651,7 +1949,82 @@ export class DagWorkflowEngine {
     attempt.mergeCredentials = [...(attempt.mergeCredentials ?? []), {
       ...credential, files: [...new Set(credential.files)], fileStates, sequence,
     }];
-    this.save(run);
+    if (!options?.skipSave) this.save(run);
+    return true;
+  }
+
+  /** 按 task_merged 事件扫描并补齐尚未落盘的合并凭证，仅记在原合并尝试下作审计。 */
+  private reconcileMergedCredentialsFromEvents(run: DagWorkflowRun): boolean {
+    let changed = false;
+    for (const node of run.workflow.nodes) {
+      if (node.kind !== 'merge') continue;
+      const mergeState = run.state.nodes[node.id];
+      const attempts = mergeState?.attempts ?? [];
+      if (!attempts.length) continue;
+      const sources = run.workflow.edges.filter(edge => edge.to === node.id).map(edge => edge.from);
+      for (const source of sources) {
+        const sourceNode = run.workflow.nodes.find(item => item.id === source);
+        if (sourceNode?.access !== 'worktree_write') continue;
+        const sourceTaskId = run.state.nodes[source]?.attempts.filter(item => item.status === 'completed').at(-1)?.taskId;
+        if (!sourceTaskId) continue;
+        // 查重覆盖全部尝试（含已失效尝试），避免对同一 (source, sourceTaskId) 重复补证。
+        const alreadyRecorded = attempts.some(attempt =>
+          (attempt.mergeCredentials ?? []).some(
+            credential => credential.sourceNodeId === source && credential.taskId === sourceTaskId,
+          ));
+        if (alreadyRecorded) continue;
+        const row = this.store.get<{ payloadJson: string; createdAt: string }>(
+          `SELECT payload_json AS payloadJson, created_at AS createdAt FROM events
+           WHERE session_id=? AND type='task_merged' AND json_extract(payload_json,'$.taskId')=?
+           ORDER BY seq DESC LIMIT 1`, run.sessionId, sourceTaskId);
+        if (!row) continue;
+        const task = this.store.agentTask(sourceTaskId);
+        let mergedFiles = task?.files.map(file => file.filePath) ?? [];
+        let mergedAt = task?.mergedAt ?? row.createdAt ?? now();
+        try {
+          const payload = JSON.parse(row.payloadJson) as { mergedFiles?: unknown; task?: { mergedAt?: unknown } };
+          if (Array.isArray(payload.mergedFiles)) {
+            const files = payload.mergedFiles.filter((value): value is string => typeof value === 'string');
+            if (files.length) mergedFiles = files;
+          }
+          if (typeof payload.task?.mergedAt === 'string') mergedAt = payload.task.mergedAt;
+        } catch {
+          // 忽略损坏的附加字段，回退到任务记录。
+        }
+        // 按 mergedAt 匹配归属的原尝试：绝不记功到 startedAt > mergedAt 的新尝试。
+        const mergedMs = Date.parse(mergedAt);
+        let targetAttempt = undefined;
+        if (Number.isFinite(mergedMs)) {
+          for (let i = attempts.length - 1; i >= 0; i--) {
+            const startedMs = Date.parse(attempts[i].startedAt ?? '');
+            if (Number.isFinite(startedMs) && startedMs <= mergedMs) {
+              targetAttempt = attempts[i];
+              break;
+            }
+          }
+          // 若所有候选尝试的 startedAt 都晚于 mergedAt（均为后续新尝试），跳过补证以免张冠李戴。
+          if (!targetAttempt && attempts.every(item => Number.isFinite(Date.parse(item.startedAt ?? '')))) {
+            continue;
+          }
+        }
+        if (!targetAttempt) {
+          targetAttempt = attempts.find(item => item.status === 'running') ?? attempts[0];
+        }
+        const storedStates = this.taskMergedFileStates(run, sourceTaskId);
+        const recorded = this.recordMergeCredential(run, node.id, targetAttempt.id, {
+          taskId: sourceTaskId,
+          sourceNodeId: source,
+          files: mergedFiles,
+          fileStates: storedStates ?? mergedFiles.map(path => ({
+            path, state: 'unverified' as const,
+            reason: '恢复补证时缺少完整合并文件状态，无法证明产物未被修改',
+          })),
+          mergedAt,
+        }, { allowInvalidated: true, skipSave: true });
+        if (recorded) changed = true;
+      }
+    }
+    return changed;
   }
 
   private normalizeMergeFileStates(
@@ -1910,6 +2283,165 @@ export class DagWorkflowEngine {
       return this.pump(run.id);
     });
     return run;
+  }
+
+  /**
+   * 仅归一化明显运行噪声（轮次号、UUID、ISO 时间戳、毫秒耗时），保留代码与结构化内容中有语义的空白。
+   */
+  private normalizeRuntimeNoise(text: string): string {
+    return text
+      .replace(/第\s*\d+\s*轮/gu, '第 N 轮')
+      .replace(/\bround\s*[:#]?\s*\d+\b/giu, 'round N')
+      .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/giu, '<uuid>')
+      .replace(/\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\b/gu, '<ts>')
+      .replace(/\b\d+(?:\.\d+)?\s*ms\b/giu, '<ms>')
+      .trim();
+  }
+
+  /**
+   * P1-2：按节点类型收集真实可核验的产物内容证据。
+   * - serial_write：全工作区真实文件内容摘要（不截断 100 文件，不纳入自由文本摘要）；
+   * - worktree_write：任务候选树或已核验合并文件状态（不纳入自由文本摘要）；
+   * - read_only / 文本交付节点：归一化运行噪声但保留语义空白的有效输出。
+   */
+  private async collectReworkArtifactEvidence(
+    run: DagWorkflowRun,
+    node: DagNode | undefined,
+    attempt: DagRunState['nodes'][string]['attempts'][number] | undefined,
+  ): Promise<{ verifiable: true; digest: string } | { verifiable: false; reason: string }> {
+    if (!node || !attempt) {
+      return { verifiable: false, reason: '缺少目标节点或有效执行尝试记录' };
+    }
+    if (node.access === 'serial_write') {
+      const rootPath = this.store.workspace(run.workspaceId).rootPath;
+      if (!rootPath) return { verifiable: false, reason: '当前工作空间未绑定目录，无法核验磁盘文件变化' };
+      const nodeState = run.state.nodes[node.id];
+      const scopedSet = new Set<string>([
+        ...(nodeState?.trackedArtifactPaths ?? []),
+        ...(attempt.artifactPaths ?? []),
+      ]);
+      // 第四轮 P1-2：归属未核验或缺少基线时明确暂停等待人工核实，绝不当成进展或确定无变化。
+      if (attempt.artifactEvidenceStatus === 'unverified') {
+        return { verifiable: false, reason: attempt.artifactEvidenceReason || '串行写入缺少可核验的产物归属证据' };
+      }
+      if (!attempt.artifactEvidenceStatus && scopedSet.size === 0) {
+        return { verifiable: false, reason: '串行写入尝试缺少基线或可核验的产物归属证据' };
+      }
+      const dep = await captureWorkspaceDependencyDigest(rootPath);
+      if (!dep.ok) {
+        return { verifiable: false, reason: dep.reason || '无法核验工作区关键依赖配置' };
+      }
+      if (scopedSet.size > 0) {
+        const scoped = await digestScopedWorkspaceFiles(rootPath, [...scopedSet]);
+        if (!scoped.ok) {
+          return { verifiable: false, reason: scoped.reason || '无法读取归属目标产物文件' };
+        }
+        return {
+          verifiable: true,
+          digest: createHash('sha256').update(JSON.stringify({
+            kind: 'serial_write_scoped',
+            pathsDigest: scoped.digest,
+            dependencyDigest: dep.digest,
+          })).digest('hex'),
+        };
+      }
+      // 已通过执行前后完整基线对比确认无改动（confirmed_unchanged）。
+      return {
+        verifiable: true,
+        digest: createHash('sha256').update(JSON.stringify({
+          kind: 'serial_write_confirmed_unchanged',
+          dependencyDigest: dep.digest,
+        })).digest('hex'),
+      };
+    }
+    if (node.access === 'worktree_write') {
+      const task = attempt.taskId ? this.store.agentTask(attempt.taskId) : undefined;
+      const candidateTree = task?.draft?.candidateTree;
+      if (candidateTree) {
+        return {
+          verifiable: true,
+          digest: createHash('sha256').update(JSON.stringify({
+            kind: 'worktree_candidate_tree',
+            candidateTree,
+            overrides: task?.draft?.overrides ?? [],
+          })).digest('hex'),
+        };
+      }
+      const mergedCredentials = Object.values(run.state.nodes)
+        .flatMap(state => state.attempts.filter(item => !item.invalidatedAt))
+        .flatMap(item => item.mergeCredentials ?? [])
+        .filter(cred => cred.sourceNodeId === node.id && (!attempt.taskId || cred.taskId === attempt.taskId));
+      if (mergedCredentials.length) {
+        const states = mergedCredentials
+          .flatMap(cred => cred.fileStates.map(s => ({
+            path: s.path, state: s.state, size: s.size ?? null, sha256: s.sha256 ?? null,
+          })))
+          .sort((a, b) => a.path.localeCompare(b.path));
+        if (states.length > 0 && states.every(item => item.state !== 'unverified')) {
+          return {
+            verifiable: true,
+            digest: createHash('sha256').update(JSON.stringify({ kind: 'worktree_merged_states', states })).digest('hex'),
+          };
+        }
+      }
+      // 隔离工作树尚未产出任何可核验凭证或候选树时，明确视为无法核验而非空变更。
+      return {
+        verifiable: false,
+        reason: task?.files?.length
+          ? '隔离工作树任务缺少候选树与已核验合并文件状态'
+          : '隔离工作树尝试缺少可复核的文件状态或候选树证据',
+      };
+    }
+    // 只读 / 文本交付节点：比较归一化运行噪声但保留有语义空白的有效输出。
+    return {
+      verifiable: true,
+      digest: createHash('sha256').update(JSON.stringify({
+        kind: 'text_output',
+        output: this.normalizeRuntimeNoise(attempt.output ?? ''),
+      })).digest('hex'),
+    };
+  }
+
+  /** 生成自动返工进度指纹：排除时间戳、请求 ID、轮次号等噪声，只保留可验证输入、真实产物证据与验证结果。 */
+  private reworkSignature(
+    run: DagWorkflowRun,
+    ruleId: string,
+    targetId: string,
+    feedback: string,
+    artifactDigest: string,
+  ) {
+    const node = run.workflow.nodes.find(item => item.id === targetId);
+    const upstream = run.workflow.edges
+      .filter(edge => edge.to === targetId)
+      .map(edge => edge.from)
+      .sort()
+      .map(id => ({
+        id,
+        status: run.state.nodes[id]?.status ?? null,
+        output: this.normalizeRuntimeNoise(run.state.nodes[id]?.output ?? ''),
+      }));
+    const payload = {
+      ruleId,
+      targetId,
+      feedback: this.normalizeRuntimeNoise(feedback),
+      input: {
+        workflowPrompt: run.workflow.globalPrompt ?? '',
+        nodePrompt: node?.prompt ?? '',
+        modulePrompt: node?.modulePrompt ?? '',
+        upstream,
+        assignment: run.state.assignments[targetId] ?? null,
+      },
+      artifactDigest,
+      validations: run.state.validations.map(validation => ({
+        actionId: validation.actionId,
+        status: validation.status,
+        summary: this.normalizeRuntimeNoise(validation.summary ?? ''),
+        configDigest: validation.configDigest,
+        contentDigest: validation.contentDigest ?? null,
+        finalContentDigest: validation.finalContentDigest ?? null,
+      })),
+    };
+    return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
   }
 
   decide(runId: string, input: DagDecisionInput) {
@@ -2188,12 +2720,15 @@ export class DagWorkflowEngine {
     }
     run.status = 'cancelled';
     run.error = undefined;
+    this.reconcileMergedCredentialsFromEvents(run);
     this.cleanupRunResources(runId);
     this.save(run);
     this.options.onSettled?.(run.sessionId, run.status);
     // 先把不可交付的终态落盘，再等待任务真正退出。迟到的 Worker 或验证回调会重新读取状态并退出。
     await Promise.allSettled(cancellations);
-    return this.run(runId);
+    const settledRun = this.run(runId);
+    if (this.reconcileMergedCredentialsFromEvents(settledRun)) this.save(settledRun);
+    return settledRun;
   }
 
   async abortSessionRuns(sessionId: string) {
@@ -2221,8 +2756,12 @@ export class DagWorkflowEngine {
         state.error = '应用重启时该步骤尚未结束，请核对输入、工作树和合并凭证后显式重试';
         blockedNonApproval = true;
       }
+      const reconciled = this.reconcileMergedCredentialsFromEvents(run);
       // 仅停留在人工确认节点的运行不强制变为阻塞态，允许用户重启后直接继续审批。
-      if (run.status === 'awaiting_approval' && !blockedNonApproval) continue;
+      if (run.status === 'awaiting_approval' && !blockedNonApproval) {
+        if (reconciled) this.save(run);
+        continue;
+      }
       run.status = 'blocked';
       run.error = '应用重启时运行尚未结束。请核对节点和文件状态后显式重试，系统不会自动重派写入。';
       this.save(run);

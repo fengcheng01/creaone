@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isPortablePathSegment, workspacePath } from '../../platform/paths.ts';
-import { cliCandidateEntriesAsync, removePathWhenReleased, spawnCliProcess } from '../../platform/process.ts';
+import { buildIsolatedAgentEnvironment, cliCandidateEntriesAsync, removePathWhenReleased, spawnCliProcess } from '../../platform/process.ts';
 import type { ExplicitReasoningLevel, HarnessModelOption, ReasoningLevel, UpdateHarnessConfigInput } from '../../shared/contract.ts';
 import { EXPLICIT_REASONING_LEVELS, normalizeExplicitReasoningLevels } from '../../shared/reasoning-capabilities.ts';
 import { ApiError, providerFailure } from '../../shared/errors.ts';
@@ -199,12 +199,10 @@ function sharedConfig(
   reasoning?: ReasoningLevel,
 ) {
   if (route.protocol !== 'anthropic-messages') throw new ApiError(40001, 'Pi 需要 Anthropic Messages 模型连接');
-  const env: NodeJS.ProcessEnv = { CREAONE_PI_TOKEN: route.token };
-  for (const [key, value] of Object.entries(process.env)) {
-    if (/^(?:PATH|PATHEXT|HOME|USERPROFILE|SYSTEMROOT|WINDIR|COMSPEC|TEMP|TMP|TMPDIR|LANG|LC_\w+|APPDATA|LOCALAPPDATA|SHELL)$/iu.test(key)) {
-      env[key] = value;
-    }
-  }
+  // 统一复用隔离环境构建器，补齐代理与证书变量且不泄露无关宿主密钥。
+  const env = buildIsolatedAgentEnvironment(process.env, {
+    overrides: { CREAONE_PI_TOKEN: route.token },
+  });
   const explicitReasoning = Boolean(reasoning && reasoning !== 'auto');
   const model = {
     id: route.modelId,

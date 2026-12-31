@@ -9,9 +9,7 @@ import {
 } from './anthropic-chat-bridge.ts';
 import { ModelStreamTelemetry } from './model-stream-telemetry.ts';
 import type { PromptCacheDiagnosticsStore } from './prompt-cache-diagnostics.ts';
-import {
-  BudgetExhaustedError, type TaskBudgetContext, type TaskBudgetLedger, type TaskBudgetReservation,
-} from './task-budget.ts';
+import type { TaskBudgetContext, TaskBudgetLedger, TaskBudgetReservation } from './task-budget.ts';
 import type { ModelMetricEvent } from './telemetry.ts';
 
 const maxRequestBytes = 16 * 1024 * 1024;
@@ -51,8 +49,6 @@ export interface RelayGrantInput {
   authMode: AgentModelAuthMode;
   modelId: string;
   ttlMs?: number;
-  maxRequests?: number;
-  maxCountRequests?: number;
   maxConcurrent?: number;
   /** 仅在本次轮次凭据内使用的请求级遥测回调；不携带上游凭据或响应正文。 */
   onMetric?: (event: ModelMetricEvent) => void;
@@ -138,7 +134,7 @@ function anthropicErrorType(status: number) {
 
 function sendAnthropicError(
   response: ServerResponse, status: number, message: string, type = anthropicErrorType(status),
-  relayFailure?: RelayFailureCode | 'task_budget_exhausted' | 'ticket_request_limit' | 'ticket_count_limit' | 'ticket_concurrency_limit',
+  relayFailure?: RelayFailureCode | 'ticket_concurrency_limit',
   extraHeaders?: Record<string, string>,
 ) {
   if (response.headersSent) {
@@ -411,29 +407,14 @@ async function forwardAnthropicToChat(
         const retryRequestId = `${grant.lease.id}:${++grant.requestSequence}`;
         if (hasLedgerControl) {
           const estInput = Math.max(1, Math.ceil(Buffer.byteLength(JSON.stringify(parsedBody), 'utf8') / 4));
-          try {
-            activeReservation = grant.budgetLedger!.reserveRequest(
-              { ...grant.budgetContext!, connectionIdentity: grant.lease.identity },
-              {
-                requestId: retryRequestId,
-                estimatedInputTokens: estInput,
-                maxOutputTokens: extractMaxOutputTokens(parsedBody),
-              },
-            );
-          } catch (error) {
-            if (error instanceof BudgetExhaustedError) {
-              sendAnthropicError(response, 429, error.message, 'rate_limit_error', 'task_budget_exhausted');
-              return;
-            }
-            throw error;
-          }
-        }
-        // 已取消默认 120 次租约累计上限：仅在调用方显式指定 maxRequests 时才拦截。
-        if (grant.maxRequests !== undefined && grant.generationRequests >= Math.max(1, grant.maxRequests)) {
-          activeReservation?.cancel();
-          activeReservation = undefined;
-          sendAnthropicError(response, 429, '本次任务的模型生成请求次数已达上限', 'rate_limit_error', 'ticket_request_limit');
-          return;
+          activeReservation = grant.budgetLedger!.reserveRequest(
+            { ...grant.budgetContext!, connectionIdentity: grant.lease.identity },
+            {
+              requestId: retryRequestId,
+              estimatedInputTokens: estInput,
+              maxOutputTokens: extractMaxOutputTokens(parsedBody),
+            },
+          );
         }
         grant.generationRequests++;
         activeRequestId = retryRequestId;
@@ -669,47 +650,23 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
   let reservation: TaskBudgetReservation | undefined;
   let requestId: string | undefined;
   if (isCountRequest) {
-    // 已取消默认 600 次计数请求累计上限：仅在调用方显式指定 maxCountRequests 时才拦截。
-    if (grant.maxCountRequests !== undefined && grant.countRequests >= Math.max(1, grant.maxCountRequests)) {
-      sendError(response, 429, 'ticket_count_limit', '本次任务的上下文计数请求次数已达上限');
-      return;
-    }
     grant.countRequests++;
   } else {
     const hasLedgerControl = Boolean(grant.budgetLedger && grant.budgetContext);
     if (hasLedgerControl) {
       requestId = `${grant.lease.id}:${++grant.requestSequence}`;
       const estimatedInputTokens = Math.max(1, Math.ceil(body.length / 4));
-      try {
-        const rawMaxOut = parsedBody?.max_tokens ?? parsedBody?.max_completion_tokens;
-        const maxOutputTokens = typeof rawMaxOut === 'number' && Number.isFinite(rawMaxOut) && rawMaxOut > 0
-          ? Math.trunc(rawMaxOut) : undefined;
-        // 由统一任务账本按冷启动保守估算未命中输入与输出费用上限，杜绝穿透。
-        reservation = grant.budgetLedger!.reserveRequest(
-          { ...grant.budgetContext!, connectionIdentity: grant.lease.identity },
-          {
-            requestId,
-            estimatedInputTokens,
-            maxOutputTokens,
-          },
-        );
-      } catch (error) {
-        if (error instanceof BudgetExhaustedError) {
-          if (grant.protocol === 'anthropic-messages') {
-            sendAnthropicError(response, 429, error.message, 'rate_limit_error', 'task_budget_exhausted');
-          } else {
-            sendError(response, 429, 'task_budget_exhausted', error.message);
-          }
-          return;
-        }
-        throw error;
-      }
-    }
-    // 已取消默认 120 次租约累计请求上限：仅在调用方显式指定 maxRequests 时才拦截。
-    if (grant.maxRequests !== undefined && grant.generationRequests >= Math.max(1, grant.maxRequests)) {
-      reservation?.cancel();
-      sendError(response, 429, 'ticket_request_limit', '本次任务的模型生成请求次数已达上限');
-      return;
+      const rawMaxOut = parsedBody?.max_tokens ?? parsedBody?.max_completion_tokens;
+      const maxOutputTokens = typeof rawMaxOut === 'number' && Number.isFinite(rawMaxOut) && rawMaxOut > 0
+        ? Math.trunc(rawMaxOut) : undefined;
+      reservation = grant.budgetLedger!.reserveRequest(
+        { ...grant.budgetContext!, connectionIdentity: grant.lease.identity },
+        {
+          requestId,
+          estimatedInputTokens,
+          maxOutputTokens,
+        },
+      );
     }
     grant.generationRequests++;
     requestId ??= !isCountRequest && (grant.onMetric || grant.prefixDiagnostics)

@@ -29,7 +29,6 @@ export function ExecutionRules({ graph, profile, onSave, onClose, busy }: {
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const [rules, setRules] = useState(() => readRouting(graph));
-  const [rounds, setRounds] = useState(graph.nodes.find(n => n.role === "reviewer")?.maxRounds ?? profile.maxReviewRounds);
   const [mode, setMode] = useState<WorkflowRunMode>("full");
   const [trial, setTrial] = useState<Trial>("pass");
   const approval = graph.nodes.find(n => n.role === "gate")?.requireApproval ?? profile.requirePlanApproval;
@@ -37,7 +36,7 @@ export function ExecutionRules({ graph, profile, onSave, onClose, busy }: {
   const [editing, setEditing] = useState("");
   const unified = isUnifiedWorkflow(graph);
   const error = routingError(graph);
-  const routed = error ? null : applyRouting(graph, rules, rounds);
+  const routed = error ? null : applyRouting(graph, rules);
   const draft = routed && (checks.length || reviewChecks(graph).length) ? withReviewChecks(routed, checks) : routed;
   const invalid = draft && routingError(draft);
   const path = draft ? trialRoute(draft, mode, trial, profile) : [];
@@ -65,23 +64,12 @@ export function ExecutionRules({ graph, profile, onSave, onClose, busy }: {
               <Select.Option value="frontend">前端完成后再做后端</Select.Option>
             </Select>
           </label>}
-          <label>重新规划上限
-            <Select value={rules.maxRevisions} disabled={!approval}
-              onChange={event => setRules({ ...rules, maxRevisions: Number(event.target.value) })}>
-              {[0, 1, 2, 3, 4, 5].map(n => <Select.Option value={n} key={n}>{!approval ? "已跳过规划确认" : n + " 次"}</Select.Option>)}
-            </Select>
-          </label>
           {(unified ? ["frontend"] as const : ["frontend", "backend"] as const).map(role => <label key={role}>{unified ? "审查未通过" : `${role === "frontend" ? "前端" : "后端"}阻塞问题`}
             <Select value={rules[role] ? "fix" : "halt"} onChange={event => setRules({ ...rules, [role]: event.target.value === "fix" })}>
               <Select.Option value="fix">交给{unified ? "统一实现" : role === "frontend" ? "前端" : "后端"}返工</Select.Option>
               <Select.Option value="halt">停止，交由人工处理</Select.Option>
             </Select>
           </label>)}
-          <label>审测上限
-            <Select value={rounds} onChange={event => setRounds(Number(event.target.value))}>
-              {[1, 2, 3, 4, 5].map(n => <Select.Option key={n} value={n}>{n} 轮（含首次）</Select.Option>)}
-            </Select>
-          </label>
           <p>{unified
             ? "统一实现始终只派发一个写 Worker；审查问题回到同一执行节点，不产生前后端并发分支。"
             : rules.first === "independent" ? "开启隔离且项目支持 Git 工作树时可并行。" : "上游失败或合并冲突时，下游不会启动。"}</p>

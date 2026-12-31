@@ -47,7 +47,7 @@ import { ApprovalApplicants } from "../ApprovalApplicants";
 import { canAllowSessionForApproval, resolveSessionGrantLabel } from "../../utils/permissions";
 import { isWorkflowValidationPresetAvailable } from "../../utils/projectActions";
 import { GraphCanvas, type StudioSelection } from "./GraphCanvas";
-import { remainingRevisions, reviewChecks, withReviewChecks } from "../../../../common/workflow-routing";
+import { reviewChecks, withReviewChecks } from "../../../../common/workflow-routing";
 import { ExecutionRules } from "./ExecutionRules";
 import {
   NodeInspectorDrawer,
@@ -347,12 +347,12 @@ export const OrchestratorStudio: React.FC = () => {
   };
 
   const [continuingRun, setContinuingRun] = useState(false);
-  /** 从当前进度继续流水线（审测→返工→交付）；extraRounds>0 时先提高审测轮次上限 */
-  const handleContinueRun = async (extraRounds = 0) => {
+  /** 从当前进度继续流水线（审测→返工→交付），是否继续由实际审测结论决定。 */
+  const handleContinueRun = async () => {
     if (!observedRun || continuingRun) return;
     setContinuingRun(true);
     try {
-      await continueWorkflow(observedRun.id, extraRounds);
+      await continueWorkflow(observedRun.id);
     } finally {
       setContinuingRun(false);
     }
@@ -1157,7 +1157,7 @@ export const OrchestratorStudio: React.FC = () => {
               <div className="studio-rail-section-title">
                 <span>闭环运行遥测</span>
                 <span className="studio-mini-chip">
-                  Round {observedRun?.round ?? 0}/{observedRun?.maxRounds ?? 3}
+                  当前第 {observedRun?.round ?? 0} 轮
                 </span>
               </div>
 
@@ -1183,7 +1183,7 @@ export const OrchestratorStudio: React.FC = () => {
                   <div className="studio-metric-cell">
                     <label>审测轮次</label>
                     <strong>
-                      {observedRun ? `${observedRun.round} / ${observedRun.maxRounds}` : "0 / 3"}
+                      {observedRun ? `第 ${observedRun.round} 轮` : "尚未开始"}
                     </strong>
                   </div>
                   <div className="studio-metric-cell">
@@ -1319,10 +1319,10 @@ export const OrchestratorStudio: React.FC = () => {
                     <button
                       type="button"
                       className="btn btn-subtle studio-btn-sm"
-                      disabled={submittingApproval || remainingRevisions(observedRun) === 0}
+                      disabled={submittingApproval}
                       onClick={() => focusCanvasNode(displayGraph.nodes.find(node => node.role === "gate")?.id ?? "n-gate")}
                     >
-                      {remainingRevisions(observedRun) === 0 ? "修订已达上限" : "✎ 填写修改意见"}
+                      ✎ 填写修改意见
                     </button>
                     <button
                       type="button"
@@ -1423,20 +1423,10 @@ export const OrchestratorStudio: React.FC = () => {
                         type="button"
                         className="btn btn-accent studio-btn-sm"
                         disabled={continuingRun}
-                        onClick={() => void handleContinueRun(0)}
+                        onClick={() => void handleContinueRun()}
                       >
                         {continuingRun ? "继续运行中…" : "▶ 继续流水线（审测→返工→交付）"}
                       </button>
-                      {observedRun.haltReason === "max_rounds_exceeded" && (
-                        <button
-                          type="button"
-                          className="btn btn-subtle studio-btn-sm"
-                          disabled={continuingRun}
-                          onClick={() => void handleContinueRun(2)}
-                        >
-                          ＋提高轮次并继续（+2）
-                        </button>
-                      )}
                     </>
                   )}
                 </>
@@ -1448,7 +1438,7 @@ export const OrchestratorStudio: React.FC = () => {
                       observedRun.currentPhase,
                       observedRun.status
                     )}
-                    （Round {observedRun.round}/{observedRun.maxRounds}）
+                    （第 {observedRun.round} 轮）
                   </span>
                   <span style={{ fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
                     阶段数 {observedRun.stages.length}
@@ -1468,15 +1458,14 @@ export const OrchestratorStudio: React.FC = () => {
               </div>
               <div className="studio-runtime-approvals-list">
                 {studioPendingApprovals.map((appr) => {
-                  const budget = appr.budget;
                   const busy = Boolean(resolvingApprovalIds[appr.approvalId]);
                   return (
                     <div key={appr.approvalId} className="studio-runtime-approval-item">
                       <div className="studio-runtime-approval-main">
                         <div className="studio-runtime-approval-title">
-                          <span className="risk-pill">{budget ? "预算" : appr.riskLevel}</span>
+                          <span className="risk-pill">{appr.riskLevel}</span>
                           <strong>{appr.title || "操作风险审批"}</strong>
-                          {!budget && <code>{appr.toolName}</code>}
+                          <code>{appr.toolName}</code>
                         </div>
                         {appr.detail && (
                           <div className="studio-runtime-approval-detail">{appr.detail}</div>
@@ -1507,7 +1496,7 @@ export const OrchestratorStudio: React.FC = () => {
                           disabled={busy}
                           onClick={() => void resolveApproval(appr.approvalId, "allow_once")}
                         >
-                          {approvalButtonLabel("allow_once", appr.applicants, { budget })}
+                          {approvalButtonLabel("allow_once", appr.applicants)}
                         </button>
                         {canAllowSessionForApproval(appr) && (
                           <button
@@ -1527,7 +1516,7 @@ export const OrchestratorStudio: React.FC = () => {
                           disabled={busy}
                           onClick={() => void resolveApproval(appr.approvalId, "reject")}
                         >
-                          {approvalButtonLabel("reject", appr.applicants, { budget })}
+                          {approvalButtonLabel("reject", appr.applicants)}
                         </button>
                       </div>
                     </div>

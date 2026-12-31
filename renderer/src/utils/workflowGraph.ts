@@ -195,7 +195,6 @@ export function buildDefaultStandardGraphElements(
       permission: "approval",
       requireApproval: profile.requirePlanApproval,
       onFail: "loop-to:n-plan",
-      maxRounds: profile.maxReviewRounds,
       invariant: "前后端接口契约字段与错误码必须双方对齐后方可进入并行开发"
     },
     {
@@ -252,7 +251,6 @@ export function buildDefaultStandardGraphElements(
       ...roleModel("reviewer"),
       permission: "read_only",
       onFail: "loop-to:n-fe",
-      maxRounds: profile.maxReviewRounds,
       prompt:
         profile.roles.reviewer.extraPrompt ||
         "禁用写入工具，对照规格审查全部 Diff 与测试结果，输出结构化 JSON 问题单并按责任方分派返工。"
@@ -270,7 +268,6 @@ export function buildDefaultStandardGraphElements(
       permission: "read_only",
       requireApproval: false,
       onFail: "block",
-      maxRounds: profile.maxReviewRounds,
       invariant: "0 blocker 且 0 major，全量构建与单测 100% 通过"
     }
   ];
@@ -288,7 +285,7 @@ export function buildDefaultStandardGraphElements(
       from: "n-review",
       to: "n-fe",
       kind: "loop",
-      label: `审测失败回跳 · loop-to (≤${profile.maxReviewRounds} 轮)`
+      label: "审测失败回跳 · 按实际进展返工"
     },
     { id: "e9", from: "n-gate", to: "n-plan", kind: "loop", label: "门禁驳回回跳" },
     { id: "e10", from: "n-review", to: "n-be", kind: "loop", label: "审测失败回跳（后端）" }
@@ -344,7 +341,6 @@ export function buildUnifiedGraphElements(
       id: "n-review", type: "role", role: "reviewer", title: "审查验收", icon: "🔍",
       x: STANDARD_NODE_POSITIONS["n-review"].x, y: STANDARD_NODE_POSITIONS["n-review"].y,
       ...roleModel("reviewer"), permission: "read_only", onFail: "loop-to:n-unified",
-      maxRounds: profile.maxReviewRounds,
       prompt: profile.roles.reviewer.extraPrompt ||
         "只读检查统一实现的实际 Diff、接口和测试结果；未通过或必需测试失败时不得交付。"
     },
@@ -418,7 +414,7 @@ export function createFallbackWorkflowGraphsState(
       description: preset.description,
       builtin: true,
       presetId: preset.id,
-      ...(mode === "unified" ? { execution: { maxRevisions: 2, implementationMode: "unified" as const } } : {}),
+      ...(mode === "unified" ? { execution: { implementationMode: "unified" as const } } : {}),
       nodes,
       edges,
       updatedAt: ""
@@ -1313,7 +1309,7 @@ export function projectWorkflowRunVisuals(
         subtitle = "用户已拒绝规划";
       } else if (run.haltReason === "revision_limit" || run.haltReason === "plan_changed" || run.haltReason === "model_route_changed") {
         status = "failed";
-        subtitle = run.haltReason === "revision_limit" ? "修订已达上限"
+        subtitle = run.haltReason === "revision_limit" ? "历史版本修订次数已用尽"
           : run.haltReason === "plan_changed" ? "规划已更新，等待重新确认" : "模型连接已变化，等待重新确认";
       } else if (hasEnteredImplement) {
         status = "done";
@@ -2031,7 +2027,6 @@ export function createDraftGraphNode(
       permission: "approval",
       requireApproval: true,
       onFail: "block",
-      maxRounds: 3,
       invariant: "请补充门禁校验规则"
     };
   }

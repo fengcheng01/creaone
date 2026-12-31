@@ -28,7 +28,7 @@ test('P1-B：workbench 切换币种与刷新汇率后同步刷新会话统计与
   assert.match(refreshFn, /loadUsage\(currentSid\)/u);
 });
 
-test('P1-A：usagePanel 未设置预算时不展示虚假剩余额度或进度条，设置费用预算后正确展示 USD/CNY', () => {
+test('P1-A：usagePanel 纯统计模式下不再展示任何预算进度条（即使输入携带旧 maxCostUsd）', () => {
   const baseRow = {
     sessionId: 's1',
     turnId: 't1',
@@ -104,11 +104,9 @@ test('P1-A：usagePanel 未设置预算时不展示虚假剩余额度或进度�
     elapsedMs: 1200,
     costDisplay: { displayCurrency: 'USD', rates: [] },
   });
-  assert.equal(costVmUsd.limitsConfigured, true);
-  assert.equal(costVmUsd.budgetBars.length, 1);
-  assert.equal(costVmUsd.budgetBars[0].dimension, 'cost_usd');
-  assert.match(costVmUsd.budgetBars[0].limitText, /\$10\.00/u);
-  assert.match(costVmUsd.budgetBars[0].remainingText, /\$8\.50/u);
+  assert.equal(costVmUsd.limitsConfigured, false);
+  assert.equal(costVmUsd.budgetBars.length, 0);
+  assert.equal(costVmUsd.controlModeBadge?.text, '仅统计');
 
   const costVmCny = buildUsagePanelViewModel({
     ...baseRow,
@@ -122,6 +120,5 @@ test('P1-A：usagePanel 未设置预算时不展示虚假剩余额度或进度�
     elapsedMs: 1200,
     costDisplay: { displayCurrency: 'CNY', rates: [{ from: 'USD', to: 'CNY', rate: 7.2, source: 'manual' }] },
   });
-  assert.match(costVmCny.budgetBars[0].limitText, /¥72\.00/u);
-  assert.match(costVmCny.budgetBars[0].remainingText, /¥61\.20/u);
+  assert.equal(costVmCny.budgetBars.length, 0);
 });

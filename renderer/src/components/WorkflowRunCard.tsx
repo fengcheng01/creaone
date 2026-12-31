@@ -5,7 +5,6 @@
  */
 
 import { WorkflowIcon } from "./ui/WorkflowIcon";
-import { remainingRevisions } from "../../../common/workflow-routing";
 
 import React, { useEffect, useState } from "react";
 import type {
@@ -162,9 +161,9 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
             <span className="workflow-title">⚡ 多 Agent 闭环编排</span>
             <span className="source-tag">{modeLabel}</span>
             <UsageBadge turnId={run.turnId} />
-            {run.maxRounds > 0 && (
+            {run.round > 0 && (
               <span className="source-tag">
-                审测 {run.round}/{run.maxRounds} 轮
+                审测第 {run.round} 轮
               </span>
             )}
             <span className={`workflow-status-pill tone-${statusMeta.tone}`}>
@@ -319,10 +318,10 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
               <button
                 type="button"
                 className="btn btn-subtle"
-                disabled={submittingApprove || remainingRevisions(run) === 0}
+                disabled={submittingApprove}
                 onClick={() => void handleDecision("revise")}
               >
-                {remainingRevisions(run) === 0 ? "修订已达上限" : "✎ 补充要求重规划"}
+                ✎ 补充要求重规划
               </button>
               <button
                 type="button"

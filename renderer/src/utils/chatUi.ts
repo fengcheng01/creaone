@@ -345,7 +345,7 @@ export function summarizeTrace(tools: ChatEntry["toolCalls"], agents: ChatEntry[
   }
   while (toolIndex < tools.length) steps.push(tools[toolIndex++]);
   if (!steps.length) return null;
-  const counts = { running: 0, done: 0, error: 0, interrupted: 0 };
+  const counts = { running: 0, done: 0, partial: 0, error: 0, interrupted: 0 };
   let action = "";
   const timing = { count: 0, totalMs: 0, longestMs: 0, longestStep: 0 };
   for (const [index, step] of steps.entries()) {
@@ -367,18 +367,19 @@ export function summarizeTrace(tools: ChatEntry["toolCalls"], agents: ChatEntry[
     }
   }
   const state = waiting ? "waiting" : counts.running ? "running" : counts.error ? "error"
-    : counts.interrupted ? "interrupted" : "done";
+    : counts.interrupted ? "interrupted" : counts.partial ? "error" : "done";
   const label = waiting ? "等待确认" : counts.running ? action
     : state === "done" ? `已完成 ${steps.length} 步` : `共 ${steps.length} 步`;
   const details = [
     !waiting && counts.running > 1 && `${counts.running} 项进行中`,
     counts.done > 0 && steps.length > counts.done && `已完成 ${counts.done} 步`,
+    counts.partial && `${counts.partial} 项部分完成`,
     counts.error && `${counts.error} 项失败`,
     counts.interrupted && `${counts.interrupted} 项中断`,
     agents?.length && `${agents.length} 个子代理`
   ].filter(Boolean).join(" · ");
   return { state, label, details, steps, counts, timing: timing.count ? timing : null,
-    issues: counts.error + counts.interrupted, marks: steps.slice(-10).map(step => step.status) };
+    issues: counts.error + counts.interrupted + counts.partial, marks: steps.slice(-10).map(step => step.status) };
 }
 
 /**

@@ -5,7 +5,7 @@ import { FastshRuntime } from './fastsh.ts';
 import { fastshBatchOutcome, fastshReportedDurationMs } from '../tools/fastsh-protocol.ts';
 import { randomUUID } from 'node:crypto';
 import type { z } from 'zod';
-import { isLoopbackOrUnspecifiedHost } from '../platform/loopback.ts';
+import { classifyHostTarget } from '../platform/loopback.ts';
 import type { ArtifactPreviewPayload, Publish, Snapshot, ToolMcpMeta } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { DatabaseWriter } from '../storage/database-writer.ts';
@@ -201,14 +201,30 @@ export class SessionHostTools {
       .map(plugin => plugin.id));
   }
 
-  private async authorize(context: HostToolContext, toolName: string,
-    riskLevel: Risk, commandOrPath: string) {
+  private async authorize(
+    context: HostToolContext,
+    toolName: string,
+    riskLevel: Risk,
+    commandOrPath: string,
+    extra?: {
+      allowSession?: boolean;
+      guardrail?: 'force_confirm';
+      requireApproval?: boolean;
+      approvalTitle?: string;
+      approvalDetail?: string;
+    },
+  ) {
     const session = this.store.session(context.sessionId);
     const permissionMode = toolName.startsWith('browser_') && session.permissionMode !== 'full'
       ? 'standard' : session.permissionMode;
     await this.waitForApproval(context, operationFingerprint(toolName, commandOrPath), {
       sessionId: session.id, turnId: context.turnId, workspaceId: session.workspaceId,
       callId: randomUUID(), toolName, riskLevel, commandOrPath, permissionMode,
+      ...(extra?.allowSession !== undefined ? { allowSession: extra.allowSession } : {}),
+      ...(extra?.guardrail ? { guardrail: extra.guardrail } : {}),
+      ...(extra?.requireApproval !== undefined ? { requireApproval: extra.requireApproval } : {}),
+      ...(extra?.approvalTitle ? { approvalTitle: extra.approvalTitle } : {}),
+      ...(extra?.approvalDetail ? { approvalDetail: extra.approvalDetail } : {}),
     });
   }
 
@@ -268,11 +284,14 @@ export class SessionHostTools {
       const routeBlock = checkWorkBrowserToolAllowed(context.browserRoute);
       if (routeBlock) throw new ApiError(40301, routeBlock);
       const assessment = spec.assess(input);
-      if (name === 'browser_open' && !root && !plugins.has('coding-essentials')) {
+      if (name === 'browser_open') {
         const value = (input as { url: string }).url;
-        const hostname = new URL(value).hostname;
-        if (isLoopbackOrUnspecifiedHost(hostname)) {
-          throw new ApiError(40301, '个人空间未启用「编码基础」插件，禁止通过浏览器探测本机端口');
+        const targetClass = classifyHostTarget(new URL(value).hostname);
+        if (targetClass === 'metadata') {
+          throw new ApiError(40301, '禁止通过工作浏览器访问云元数据地址');
+        }
+        if (!root && !plugins.has('coding-essentials') && targetClass !== 'public') {
+          throw new ApiError(40301, '个人空间未启用「编码基础」插件，禁止通过浏览器探测本机或内网地址');
         }
       }
       const started = Date.now();
@@ -294,7 +313,7 @@ export class SessionHostTools {
         } catch { /* 工具回执以宿主动作的原结果为准。 */ }
       };
       try {
-        await this.authorize(context, name, assessment.riskLevel, assessment.commandOrPath);
+        await this.authorize(context, name, assessment.riskLevel, assessment.commandOrPath, assessment);
         const result = await spec.run(input);
         const receipt = name === 'browser_act'
           ? (result as { receipt?: { state?: string } } | null)?.receipt?.state : undefined;

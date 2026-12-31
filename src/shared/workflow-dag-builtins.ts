@@ -212,8 +212,8 @@ const team = dagWorkflowSchema.parse({
     { id: 'review-delivery', from: 'review', to: 'delivery' },
   ],
   reworkRules: [
-    { id: 'review-frontend', from: 'review', to: 'frontend', maxReturns: 2, label: '前端返工' },
-    { id: 'review-backend', from: 'review', to: 'backend', maxReturns: 2, label: '后端返工' },
+    { id: 'review-frontend', from: 'review', to: 'frontend', label: '前端返工' },
+    { id: 'review-backend', from: 'review', to: 'backend', label: '后端返工' },
   ],
 });
 

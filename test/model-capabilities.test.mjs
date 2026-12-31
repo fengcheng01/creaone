@@ -139,6 +139,36 @@ test('规格优先级为用户覆盖 > 当前连接上报 > 供应商默认 > �
   });
   assert.equal(providerDefault.source, 'provider');
   assert.ok(providerDefault.effectiveInputLimit > 272_000, '供应商默认高于官方规格，不应被官方输入上限压低');
+
+  // 验证 userMaxInputTokens / userMaxOutputTokens 在 resolveContextWindow 中的最高优先级
+  const calibrated = resolveContextWindow({
+    modelId: 'custom-deploy-model',
+    userOverride: 32_768,
+    userMaxInputTokens: 16_000,
+    userMaxOutputTokens: 4_096,
+  });
+  assert.equal(calibrated.tokens, 32_768);
+  assert.equal(calibrated.maxInputTokens, 16_000);
+  assert.equal(calibrated.maxOutputTokens, 4_096);
+  assert.equal(calibrated.effectiveInputLimit, 16_000);
+
+  // 仅覆盖 maxInputTokens（未设总窗口）也必须生效
+  const onlyInput = resolveContextWindow({
+    modelId: 'custom-deploy-model',
+    userMaxInputTokens: 16_000,
+  });
+  assert.equal(onlyInput.tokens, 128_000);
+  assert.equal(onlyInput.maxInputTokens, 16_000);
+  assert.equal(onlyInput.effectiveInputLimit, 16_000);
+
+  // 手动锁定 maxOutputTokens 覆盖官方默认值，并同步参与有效输入计算
+  const overrideOfficialOutput = resolveContextWindow({
+    modelId: 'gpt-5.4-mini',
+    userOverride: 32_768,
+    userMaxOutputTokens: 4_096,
+  });
+  assert.equal(overrideOfficialOutput.maxOutputTokens, 4_096);
+  assert.equal(overrideOfficialOutput.effectiveInputLimit, 28_672);
 });
 
 test('Magpie 真实脱敏样本：路由组、自动路由与理论最大窗口各自按有效声明解析', () => {

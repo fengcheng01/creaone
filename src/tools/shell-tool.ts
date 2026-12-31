@@ -461,7 +461,7 @@ function collectTextArgumentIndices(words: string[], executable: ReturnType<type
           i++;
           continue;
         }
-        if (/^(?:--regexp=|-Pattern[:=])/iu.test(arg)) {
+        if (/^(?:--regexp=|-Pattern[:=]|-[a-zA-Z]*e.+)/iu.test(arg)) {
           skipped.add(i);
           consumedPattern = true;
           continue;
@@ -554,6 +554,58 @@ function gitCommand(args: string[]) {
   return { name: args[index]?.toLowerCase(), args: args.slice(index + 1) };
 }
 
+/** 校验纯 POSIX 短选项组合及允许的长选项白名单（未知选项一律返回 false）。 */
+function allowOptions(
+  args: string[],
+  shortFlags: string,
+  shortValueFlags: string,
+  longFlags: Set<string>,
+  longValueFlags: Set<string>,
+  options?: { maxPositionals?: number; allowNumericDash?: boolean },
+): boolean {
+  let positionalCount = 0;
+  let endOfOptions = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (!endOfOptions && arg === '--') {
+      endOfOptions = true;
+      continue;
+    }
+    if (!endOfOptions && arg.startsWith('--')) {
+      const eq = arg.indexOf('=');
+      const flag = eq >= 0 ? arg.slice(0, eq) : arg;
+      if (longFlags.has(flag) && eq < 0) continue;
+      if (longValueFlags.has(flag)) {
+        if (eq < 0 && i + 1 >= args.length) return false;
+        if (eq < 0) i++;
+        continue;
+      }
+      return false;
+    }
+    if (!endOfOptions && arg.startsWith('-') && arg.length > 1) {
+      if (options?.allowNumericDash && /^-\d+$/u.test(arg)) continue;
+      const body = arg.slice(1);
+      for (let j = 0; j < body.length; j++) {
+        const ch = body[j];
+        if (shortValueFlags.includes(ch)) {
+          // 带值短选项：若后面还有字符则整段视为粘连值，否则消费下一个参数。
+          if (j + 1 < body.length) break;
+          if (i + 1 >= args.length) return false;
+          i++;
+          break;
+        }
+        if (!shortFlags.includes(ch)) return false;
+      }
+      continue;
+    }
+    positionalCount++;
+    if (options?.maxPositionals !== undefined && positionalCount > options.maxPositionals) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function readOnlyCommand(words: string[]) {
   const [executable = '', ...args] = words;
   const name = commandName(executable);
@@ -576,17 +628,132 @@ function readOnlyCommand(words: string[]) {
     return true;
   }
   if (!readCommands.has(name)) return false;
-  if (name === 'find') return args.every(arg => !/^-(?:delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls|L|follow)$/u.test(arg));
-  if (name === 'fd') return args.every(arg => !/^(?:-[^-]*[xX]|--(?:exec|exec-batch|follow)(?:=|$)|-[^-]*L)/u.test(arg));
-  if (name === 'rg') return args.every(arg => !/^(?:--pre(?:=|$)|--follow$|-[^-]*L)/u.test(arg));
-  if (name === 'grep') return args.every(arg => !/^(?:--dereference-recursive$|-[^-]*R)/u.test(arg));
-  if (name === 'sort') return args.every(arg => !/^-(?:o$|--(?:output|compress-program)(?:=|$)|[a-z]*o[a-z]*$)/u.test(arg));
-  if (name === 'select-object' || name === 'sort-object') return args.every(arg => !/[{}$]|@\{/u.test(arg));
-  // PowerShell 只读路径/信息命令：拒绝脚本块、变量展开、Provider 驱动器前缀/模块限定 Provider（::）与危险开关；越界路径由 inspectPath 拦截。
-  if (strictReadCmdlets.test(name)) {
-    return args.every(arg => !/[{}$`]|@\{/u.test(arg) && !providerDrivePrefix.test(arg) && !arg.includes('::') && !/^-cred/iu.test(arg));
+  // B-1：将 28 个只读命令从黑名单重构为逐命令正向白名单，未知选项一律退出只读沿用默认 L3。
+  switch (name) {
+    case 'ls':
+      return allowOptions(args, 'aAlh1rtSRdFGiknpqsuxC', 'wT',
+        new Set(['--all', '--almost-all', '--long', '--human-readable', '--si', '--reverse', '--recursive', '--directory', '--classify', '--group-directories-first', '--no-group']),
+        new Set(['--color', '--time-style', '--indicator-style', '--format', '--sort', '--width']));
+    case 'dir':
+      return args.every(arg => !arg.startsWith('/') || /^\/(?:[abcdlnpqrstwx]|[aot]:?[-\w]+)$/iu.test(arg))
+        && allowOptions(args.filter(arg => !arg.startsWith('/')), 'aAlh1rtSRdFGiknpqsuxC', 'wT',
+          new Set(['--all', '--almost-all', '--long', '--human-readable', '--si', '--reverse', '--recursive', '--directory', '--classify']),
+          new Set(['--color', '--time-style', '--format', '--sort', '--width']));
+    case 'pwd':
+      return allowOptions(args, 'LP', '', new Set(['--logical', '--physical']), new Set());
+    case 'cat':
+      return allowOptions(args, 'nbseEtTvAu', '',
+        new Set(['--number', '--number-nonblank', '--squeeze-blank', '--show-all', '--show-ends', '--show-tabs', '--show-nonprinting']),
+        new Set());
+    case 'type':
+      return args.every(arg => !arg.startsWith('-'));
+    case 'head':
+      return allowOptions(args, 'qvz', 'nc',
+        new Set(['--quiet', '--silent', '--verbose', '--zero-terminated']),
+        new Set(['--lines', '--bytes']), { allowNumericDash: true });
+    case 'tail':
+      return allowOptions(args, 'qvz', 'nc',
+        new Set(['--quiet', '--silent', '--verbose', '--zero-terminated']),
+        new Set(['--lines', '--bytes']), { allowNumericDash: true });
+    case 'wc':
+      return allowOptions(args, 'cmlwL', '',
+        new Set(['--bytes', '--chars', '--lines', '--words', '--max-line-length']),
+        new Set());
+    case 'stat':
+      return allowOptions(args, 'tL', 'fc',
+        new Set(['--terse', '--dereference']),
+        new Set(['--format', '--printf']));
+    case 'file':
+      // 严禁 -C / -m / -f 等写缓存或读魔术/清单文件选项。
+      return allowOptions(args, 'biIkLNzZ', '',
+        new Set(['--brief', '--mime', '--mime-type', '--mime-encoding', '--keep-going', '--no-pad']),
+        new Set());
+    case 'tree': {
+      // 严禁 -o / --output 及符号链接跟随 -l。
+      const winFiltered = args.filter(arg => !/^\/[fa]$/iu.test(arg));
+      return allowOptions(winFiltered, 'adfiupgsDrtvFqNQC', 'LP',
+        new Set(['--noreport', '--dirsfirst', '--filesfirst', '--full-path']),
+        new Set(['--sort', '--charset']));
+    }
+    case 'rg':
+      // 严禁 --pre / --pre-glob / --hostname-bin / -z / --search-zip / -L / --follow。
+      return allowOptions(args, 'nNisSwxFUPvcloqHIu', 'efgtTmABCd',
+        new Set(['--hidden', '--no-ignore', '--files', '--files-with-matches', '--files-without-match', '--count', '--count-matches',
+          '--line-number', '--no-line-number', '--ignore-case', '--case-sensitive', '--smart-case', '--word-regexp', '--line-regexp',
+          '--fixed-strings', '--multiline', '--pcre2', '--invert-match', '--only-matching', '--quiet', '--with-filename', '--no-filename',
+          '--no-heading', '--heading', '--json', '--vimgrep', '--trim', '--unrestricted']),
+        new Set(['--regexp', '--file', '--glob', '--iglob', '--type', '--type-not', '--max-count', '--max-depth', '--max-filesize',
+          '--after-context', '--before-context', '--context', '--color', '--sort', '--sortr', '--engine', '--encoding']));
+    case 'grep':
+      // 严禁 -R / --dereference-recursive。
+      return allowOptions(args, 'EFGPiwzvcLoqshHnbraIZl', 'efmABC',
+        new Set(['--extended-regexp', '--fixed-strings', '--basic-regexp', '--perl-regexp', '--ignore-case', '--word-regexp',
+          '--line-regexp', '--invert-match', '--count', '--files-with-matches', '--files-without-match', '--only-matching',
+          '--quiet', '--silent', '--no-messages', '--no-filename', '--with-filename', '--line-number', '--byte-offset',
+          '--recursive', '--text', '--null']),
+        new Set(['--regexp', '--file', '--max-count', '--after-context', '--before-context', '--context', '--binary-files',
+          '--color', '--include', '--exclude', '--exclude-dir']));
+    case 'find': {
+      const findValuePredicates = new Set(['-name', '-iname', '-path', '-ipath', '-regex', '-iregex', '-type', '-maxdepth', '-mindepth',
+        '-size', '-mtime', '-atime', '-ctime', '-mmin', '-amin', '-cmin', '-perm', '-newer', '-wholename', '-iwholename']);
+      const findBoolPredicates = new Set(['-empty', '-not', '-and', '-or', '-a', '-o', '-print', '-print0', '-true', '-false', '-prune', '-depth']);
+      let sawPredicate = false;
+      for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        if (!arg.startsWith('-') && !sawPredicate) continue;
+        if (findBoolPredicates.has(arg)) { sawPredicate = true; continue; }
+        if (findValuePredicates.has(arg)) {
+          sawPredicate = true;
+          if (i + 1 >= args.length) return false;
+          i++;
+          continue;
+        }
+        return false;
+      }
+      return true;
+    }
+    case 'fd':
+      // 严禁 -x / -X / --exec / --exec-batch / -L / --follow。
+      return allowOptions(args, 'HIusiFgp0al', 'teEdS',
+        new Set(['--hidden', '--no-ignore', '--unrestricted', '--case-sensitive', '--ignore-case', '--fixed-strings',
+          '--glob', '--full-path', '--absolute-path', '--list-details', '--print0']),
+        new Set(['--type', '--extension', '--exclude', '--max-depth', '--min-depth', '--color', '--size', '--max-results']));
+    case 'findstr':
+      return args.every(arg => !arg.startsWith('/') || /^\/(?:[belsrixvnmopa]+|offline|[cfgd]:.*)$/iu.test(arg))
+        && args.every(arg => !arg.startsWith('-'));
+    case 'sort':
+      // 严禁 -o / --output / --compress-program。
+      return allowOptions(args, 'bdfghiMnRrsuVzcC', 'kt',
+        new Set(['--ignore-leading-blanks', '--dictionary-order', '--ignore-case', '--general-numeric-sort',
+          '--human-numeric-sort', '--ignore-nonprinting', '--month-sort', '--numeric-sort', '--random-sort',
+          '--reverse', '--stable', '--unique', '--version-sort', '--zero-terminated', '--check']),
+        new Set(['--key', '--field-separator']));
+    case 'uniq':
+      // 严禁第 2 个位置参数（uniq 的第 2 个位置参数是输出文件！）。
+      return allowOptions(args, 'cdDiuz', 'fsw',
+        new Set(['--count', '--repeated', '--all-repeated', '--ignore-case', '--unique', '--zero-terminated']),
+        new Set(['--skip-fields', '--skip-chars', '--check-chars']), { maxPositionals: 1 });
+    case 'cut':
+      return allowOptions(args, 'szn', 'bcfd',
+        new Set(['--only-delimited', '--zero-terminated', '--complement']),
+        new Set(['--bytes', '--characters', '--fields', '--delimiter', '--output-delimiter']));
+    case 'which':
+      return allowOptions(args, 'as', '', new Set(), new Set());
+    case 'select-object':
+    case 'sort-object':
+    case 'measure-object':
+    case 'get-childitem':
+    case 'get-content':
+    case 'select-string':
+      return args.every(arg => !/[{}$`]|@\{/u.test(arg) && !providerDrivePrefix.test(arg) && !arg.includes('::') &&
+        !/^-(?:cred|outvariable|ov\b|tee)/iu.test(arg));
+    default:
+      if (strictReadCmdlets.test(name)) {
+        return args.every(arg => !/[{}$`]|@\{/u.test(arg) && !providerDrivePrefix.test(arg) && !arg.includes('::') &&
+          !/^-(?:cred|outvariable|ov\b|tee)/iu.test(arg));
+      }
+      return false;
   }
-  return !args.some(arg => /^(?:-followSymlink|-[^-]*l)$/iu.test(arg) && name === 'tree');
 }
 
 function extractPackageExecScripts(name: string, args: string[]) {
@@ -703,8 +870,24 @@ function executesProjectCode(words: string[]) {
   return !executable.args.every(arg => /^(?:-v|--version|-version|-V)$/u.test(arg)) || executable.args.length === 0;
 }
 
+/** 通用短选项与组合开关附着值提取器（如 -f/etc/passwd、-t/outside、-o/out、-nf../secret）。 */
+function extractAttachedOptionValue(word: string): string {
+  const match = /^-[a-zA-Z]*([fFtoOICm])(.+)$/u.exec(word);
+  if (!match) return '';
+  const value = match[2];
+  if (!value || /^[=:]$/u.test(value)) return '';
+  if (/[\\/]/u.test(value) || value.startsWith('.') || /^[a-z]:/iu.test(value) || value.startsWith('~')) {
+    return value;
+  }
+  return '';
+}
+
 function pathArgument(word: string) {
   if (/^(?:--?[\w.-]+[=:]|of=)/iu.test(word)) word = word.slice(word.search(/[=:]/u) + 1);
+  else if (/^-[a-zA-Z]+/u.test(word)) {
+    const attached = extractAttachedOptionValue(word);
+    if (attached) word = attached;
+  }
   if (!word || /^--?/u.test(word) || /^[a-z][\w+.-]*:\/\//iu.test(word)) return '';
   return word;
 }

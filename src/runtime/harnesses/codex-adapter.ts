@@ -1,6 +1,6 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { spawnCliProcess } from '../../platform/process.ts';
+import { buildIsolatedAgentEnvironment, spawnCliProcess } from '../../platform/process.ts';
 import type {
   ExplicitReasoningLevel, ExternalSessionMessage, ExternalSessionSummary, HarnessModelOption, UpdateHarnessConfigInput,
 } from '../../shared/contract.ts';
@@ -29,7 +29,14 @@ type Item = Record<string, unknown>;
 type ActiveTurn = {
   callbacks: HarnessTurnCallbacks;
   approvalSignal: AbortController;
-  remoteId?: string;
+  /** 仅由 turn/start RPC 返回确认的正式原生轮次 ID。 */
+  confirmedTurnId?: string;
+  /** 通知流中先行观察到、但尚未经过 turn/start RPC 确认的候选轮次 ID。 */
+  candidateTurnId?: string;
+  /** 在确认正式 ID 之前暂存的 turn/completed 通知，防止提前误判终态。 */
+  pendingCompleted?: Item;
+  /** 未确认前收到的命中 retiredTurnIds 的 turn/completed，按 turnId 暂存避免污染 candidateTurnId。 */
+  pendingRetiredCompleted?: Map<string, Item>;
   worker?: HarnessTurnRequest['worker'];
   readOnly?: boolean;
   orchestratorMcp?: boolean;
@@ -185,6 +192,8 @@ function codexSourceRevision(
 class CodexConnection {
   private readonly rpc: JsonRpcStdio;
   private readonly turns = new Map<string, ActiveTurn>();
+  /** 按线程保留的有界已退役轮次 ID（上限 64），避免迟到通知污染后续轮次。 */
+  private readonly retiredTurnIds = new Map<string, Set<string>>();
   private readonly externalRevisionSnapshots = new Map<string, Record<string, unknown>>();
   readonly ready: Promise<unknown>;
 
@@ -473,9 +482,9 @@ class CodexConnection {
     const completed = Promise.withResolvers<Item>();
     void completed.promise.catch(() => {});
     const deadline = new PausableTimeout(turnTimeoutMs, () => {
-      // 多会话共享同一连接时仅中断超时轮次，避免误杀其他活跃会话。
+      // 多会话共享同一连接时仅中断已确认的超时轮次，避免误杀其他活跃会话。
       if (this.turns.size <= 1) void this.close();
-      else if (turn.remoteId) void this.rpc.request('turn/interrupt', { threadId, turnId: turn.remoteId }, undefined, 2500).catch(() => {});
+      else if (turn.confirmedTurnId) void this.rpc.request('turn/interrupt', { threadId, turnId: turn.confirmedTurnId }, undefined, 2500).catch(() => {});
       completed.reject(new ApiError(50001, 'Codex 轮次等待响应超时，已自动中止'));
     });
     const turn: ActiveTurn = {
@@ -500,14 +509,14 @@ class CodexConnection {
     deadline.start();
     const abort = () => {
       turn.approvalSignal.abort();
-      if (!interrupt && turn.remoteId) {
-        interrupt = this.rpc.request('turn/interrupt', { threadId, turnId: turn.remoteId }, undefined, 2500)
+      if (!interrupt && turn.confirmedTurnId) {
+        interrupt = this.rpc.request('turn/interrupt', { threadId, turnId: turn.confirmedTurnId }, undefined, 2500)
           .catch(() => { if (this.turns.size <= 1) return this.close(); });
       }
       interruptDeadline ??= setTimeout(() => {
         if (this.turns.size <= 1) void this.close();
         completed.reject(signal.reason);
-      }, turn.remoteId ? 3500 : 1500);
+      }, turn.confirmedTurnId ? 3500 : 1500);
       interruptDeadline.unref();
     };
     signal.addEventListener('abort', abort, { once: true });
@@ -522,14 +531,37 @@ class CodexConnection {
         ...(request.reasoning && request.reasoning !== 'auto' ? { effort: request.reasoning as ExplicitReasoningLevel } : {}),
       }).then(value => {
         const remote = object(object(value).turn);
-        turn.remoteId = string(remote.id) || turn.remoteId;
+        const confirmedId = string(remote.id);
+        if (!confirmedId) throw new ApiError(50001, 'Codex 未返回有效的轮次标识');
+        // 本轮 RPC 正式确认了该 ID，若此前因旧轮次退役记录存在则解除屏蔽。
+        this.retiredTurnIds.get(threadId)?.delete(confirmedId);
+        turn.confirmedTurnId = confirmedId;
+        if (turn.candidateTurnId && turn.candidateTurnId !== confirmedId) {
+          // 候选通知来自其他轮次，清理暂存终态并退役误收到的候选 ID。
+          this.retireTurnId(threadId, turn.candidateTurnId);
+          turn.pendingCompleted = undefined;
+        }
+        turn.candidateTurnId = undefined;
         if (signal.aborted) abort();
-        if (!turn.remoteId) throw new ApiError(50001, 'Codex 未返回有效的轮次标识');
+        // 若确认前已暂存同一轮次的完成通知（含复用 ID 的待核对通知），此时正式释放结算。
+        if (turn.pendingCompleted) {
+          const pending = turn.pendingCompleted;
+          turn.pendingCompleted = undefined;
+          const pendingId = string(pending.id);
+          if (!pendingId || pendingId === confirmedId) {
+            turn.notify(pending);
+          }
+        } else if (turn.pendingRetiredCompleted?.has(confirmedId)) {
+          const pending = turn.pendingRetiredCompleted.get(confirmedId)!;
+          turn.pendingRetiredCompleted.clear();
+          turn.notify(pending);
+        }
+        turn.pendingRetiredCompleted?.clear();
         // RPC 成功后才代表目标轮次已接收本轮的交接与用户输入。
-        callbacks.sourceEvidence?.({ externalSessionId: threadId, nativeTurnId: turn.remoteId });
+        callbacks.sourceEvidence?.({ externalSessionId: threadId, nativeTurnId: confirmedId });
         callbacks.delivered?.();
         callbacks.setSteer?.(async content => {
-          const expectedTurnId = turn.remoteId;
+          const expectedTurnId = turn.confirmedTurnId;
           if (!expectedTurnId || !this.alive) {
             throw new ApiError(50001, 'Codex 当前轮次已结束，无法继续接收引导');
           }
@@ -580,8 +612,9 @@ class CodexConnection {
       });
       if (outcome.status !== 'completed') throw providerFailure(outcome, 'Codex 轮次未成功完成');
     } catch (error) {
+      const confirmed = Boolean(turn.confirmedTurnId);
       callbacks.reportOutcome?.({
-        confirmedStarted: Boolean(turn.remoteId),
+        confirmedStarted: confirmed,
         eventCounts: { ...turn.eventCounts },
         effectiveTextLength: turn.effectiveTextLength,
         effectiveReasoningLength: turn.effectiveReasoningLength,
@@ -590,8 +623,9 @@ class CodexConnection {
         sideEffectToolCount: turn.sideEffectToolCount,
         snapshotFilled: turn.snapshotFilled,
       });
-      // 无法确认启动结果时终止连接，避免未被追踪的轮次继续写入。
-      if (!turn.remoteId || signal.aborted && !interrupt) await this.close();
+      // 未取得正式 confirmedTurnId（含 RPC 投递未知或仅看到 candidateTurnId）时强制关闭并驱逐连接，
+      // 防止未被追踪的轮次或迟到通知污染下一轮。
+      if (!confirmed || signal.aborted && !interrupt) await this.close();
       throw error;
     } finally {
       deadline.dispose();
@@ -599,10 +633,28 @@ class CodexConnection {
       signal.removeEventListener('abort', abort);
       turn.approvalSignal.abort();
       callbacks.setSteer?.(undefined);
+      if (turn.confirmedTurnId) this.retireTurnId(threadId, turn.confirmedTurnId);
+      if (turn.candidateTurnId) this.retireTurnId(threadId, turn.candidateTurnId);
       this.turns.delete(threadId);
     }
-    if (!turn.remoteId) throw new ApiError(50001, 'Codex 未返回本轮的原生轮次标识');
-    return { externalSessionId: threadId, nativeTurnId: turn.remoteId };
+    if (!turn.confirmedTurnId) throw new ApiError(50001, 'Codex 未返回本轮的原生轮次标识');
+    return { externalSessionId: threadId, nativeTurnId: turn.confirmedTurnId };
+  }
+
+  private retireTurnId(threadId: string, turnId: string) {
+    if (!turnId) return;
+    let set = this.retiredTurnIds.get(threadId);
+    if (!set) {
+      set = new Set();
+      this.retiredTurnIds.set(threadId, set);
+    }
+    set.delete(turnId);
+    set.add(turnId);
+    while (set.size > 64) {
+      const oldest = set.values().next().value;
+      if (oldest === undefined) break;
+      set.delete(oldest);
+    }
   }
 
   private async approve(method: string, params: Item): Promise<unknown> {
@@ -613,7 +665,8 @@ class CodexConnection {
     }
     const shell = method === 'item/commandExecution/requestApproval';
     if (!shell && method !== 'item/fileChange/requestApproval') throw new Error('Codex 发出了不支持的审批请求');
-    if (!turn || params.turnId && turn.remoteId && params.turnId !== turn.remoteId) return { decision: 'decline' };
+    const activeId = turn?.confirmedTurnId ?? turn?.candidateTurnId;
+    if (!turn || params.turnId && activeId && params.turnId !== activeId) return { decision: 'decline' };
     if (turn.readOnly || turn.worker?.mode === 'read_only') return { decision: 'decline' };
     const callId = string(params.itemId);
     const item = turn.items.get(callId);
@@ -646,12 +699,25 @@ class CodexConnection {
   }
 
   private notify(method: string, params: Item) {
-    const turn = this.turns.get(string(params.threadId));
+    const threadId = string(params.threadId);
+    const turn = this.turns.get(threadId);
     if (!turn) return;
     const remote = object(params.turn);
     const turnId = string(params.turnId) || string(remote.id);
-    if (turnId && turn.remoteId && turnId !== turn.remoteId) return;
-    if (turnId && !turn.remoteId) turn.remoteId = turnId;
+    if (turn.confirmedTurnId) {
+      if (turnId && (turnId !== turn.confirmedTurnId || this.retiredTurnIds.get(threadId)?.has(turnId))) return;
+    } else if (turnId) {
+      if (this.retiredTurnIds.get(threadId)?.has(turnId)) {
+        // 命中 retiredTurnIds 的通知不写入 candidateTurnId；仅当为 turn/completed 时按 turnId 暂存待回执核对。
+        if (method === 'turn/completed') {
+          turn.pendingRetiredCompleted ??= new Map();
+          turn.pendingRetiredCompleted.set(turnId, remote);
+        }
+        return;
+      }
+      if (turn.candidateTurnId && turnId !== turn.candidateTurnId) return;
+      turn.candidateTurnId = turnId;
+    }
     // 收到活跃轮次的任何有效通知即续期空闲计时器，避免持续工作的长任务被 25 分钟上限误杀。
     turn.resetTimeout?.();
     turn.eventCounts[method] = (turn.eventCounts[method] ?? 0) + 1;
@@ -670,7 +736,14 @@ class CodexConnection {
         callbacks.nativeCompacted?.({ trigger: compactItem ? 'contextCompaction' : 'thread/compacted' });
         return;
       }
-      if (method === 'turn/completed') turn.notify(remote);
+      if (method === 'turn/completed') {
+        if (!turn.confirmedTurnId) {
+          // 尚未确认正式轮次 ID 时暂存终态通知，等待 turn/start 回执核对后再结算。
+          turn.pendingCompleted = remote;
+          return;
+        }
+        turn.notify(remote);
+      }
       if (method === 'thread/tokenUsage/updated') {
         const usage = object(params.tokenUsage);
         const last = object(usage.last);
@@ -728,7 +801,7 @@ class CodexConnection {
           callbacks.usage?.({
             ...turn.usage,
             requestUsage: {
-              requestId: `codex:${turn.remoteId || 'turn'}:${seq}`,
+              requestId: `codex:${turn.confirmedTurnId || turn.candidateTurnId || 'turn'}:${seq}`,
               source: 'codex',
               inputTokens: stepInput,
               outputTokens: stepOutput,
@@ -853,7 +926,12 @@ export class CodexAdapter implements HarnessAdapter {
   readonly externalSessions: HarnessExternalSessionSource;
 
   constructor(spawn: CodexProcessFactory = (executable, options) =>
-    spawnCliProcess(executable, [...CODEX_APP_SERVER_ARGS], options), options: CodexAdapterOptions = {}) {
+    spawnCliProcess(executable, [...CODEX_APP_SERVER_ARGS], {
+      ...options,
+      env: buildIsolatedAgentEnvironment(options?.env ?? process.env, {
+        allowPrefixes: ['OPENAI_', 'CODEX_', 'XDG_', 'AZURE_OPENAI_'],
+      }),
+    }), options: CodexAdapterOptions = {}) {
     this.spawn = spawn;
     // 默认不回收：只有部署方明确启用，并完成后台任务与原生线程恢复验证后，才允许空闲连接回收。
     this.idleTimeoutMs = Math.max(0, Math.trunc(options.idleTimeoutMs ?? 0));

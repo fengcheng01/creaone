@@ -18,7 +18,7 @@ export interface DagValidationNode {
 }
 
 interface DagValidationEdge { id: string; from: string; to: string }
-interface DagValidationRule { id: string; from: string; to: string; maxReturns: number; label: string }
+interface DagValidationRule { id: string; from: string; to: string; label: string }
 
 /**
  * 返回从 start 到 target 的既有连线路径。新增 target → start 会闭合这条路径，

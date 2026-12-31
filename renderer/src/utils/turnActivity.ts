@@ -67,7 +67,7 @@ export function activityRows(
     while (next <= end) {
       const index = next++;
       const step = steps[index];
-      if (issuesOnly && step.status !== "error" && step.status !== "interrupted") continue;
+      if (issuesOnly && step.status !== "error" && step.status !== "interrupted" && step.status !== "partial") continue;
       const id = "callId" in step ? step.callId : step.subagentId;
       rows.push({ kind: "step", key: "step-" + index, step, index,
         part: "callId" in step && results.has(id) ? "call" : "both" });
@@ -81,7 +81,7 @@ export function activityRows(
     addSteps(index);
     if (!p.result) continue;
     const step = steps[index];
-    if (issuesOnly && step.status !== "error" && step.status !== "interrupted") continue;
+    if (issuesOnly && step.status !== "error" && step.status !== "interrupted" && step.status !== "partial") continue;
     const last = rows.at(-1);
     if (last?.kind === "step" && last.index === index) last.part = "both";
     else rows.push({ kind: "step", key: "result-" + index, step, index, part: "result" });

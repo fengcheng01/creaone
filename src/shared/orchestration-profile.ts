@@ -72,7 +72,6 @@ export const DEFAULT_ORCHESTRATION_PROFILE: OrchestrationProfile = {
   roles: presetRoleConfigs(ORCHESTRATION_PRESETS[0]),
   requirePlanApproval: true,
   useWorktreeForParallel: true,
-  maxReviewRounds: 5,
   haltOnContractConflict: true,
   haltOnRepeatedError: true,
   injectIntoMasterPrompt: true,

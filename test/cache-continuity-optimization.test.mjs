@@ -281,7 +281,7 @@ test('验收D：MCP 工具 schema 确定性排序与摘要稳定，工具变更�
   assert.equal(r2.invalidationReason, 'tool_schema_changed');
 });
 
-test('验收E：压缩成本策略绝不发送保活ping；后台压缩受同一任务预算约束（暂停则跳过）', async t => {
+test('验收E：压缩成本策略绝不发送保活ping；后台压缩不再受本地任务预算暂停阻断', async t => {
   const cold = evaluateCompactionStrategy({
     contextWindow: 200_000,
     usedTokens: 170_000,
@@ -325,7 +325,7 @@ test('验收E：压缩成本策略绝不发送保活ping；后台压缩受同一
   });
   assert.equal(smallLeft.action, 'none', '剩余工作量小且未逼近上限时不额外压缩');
 
-  // 后台压缩受 TaskBudgetLedger 约束：已暂停任务跳过后台付费请求
+  // 本地任务用量限制已移除：旧账本即使写入 paused 与 maxCostUsd，加载后也自动恢复为 ok，不阻断后台压缩
   const dir = mkdtempSync(join(tmpdir(), 'creaone-bg-budget-'));
   const store = new Store(dir);
   t.after(() => {
@@ -339,17 +339,14 @@ test('验收E：压缩成本策略绝不发送保活ping；后台压缩受同一
     });
   }
   const ledger = new TaskBudgetLedger({ persistence: store });
-  ledger.bindSessionLogicalTask(sessionId, 'paused-task-1', 'paused', 'chat_standard');
-  ledger.ensureTask(
-    { logicalTaskId: 'paused-task-1', sessionId, phase: 'main', modelId: 'claude-sonnet-4-5' },
-    { maxCostUsd: 0.0005 },
-  );
-  // 强制触发用户费用预算 paused（200 输入 + 10 输出，参考单价约 $0.00075 > $0.0005）
+  ledger.bindSessionLogicalTask(sessionId, 'paused-task-1', 'active', 'chat_standard');
+  ledger.ensureTask({ logicalTaskId: 'paused-task-1', sessionId, phase: 'main', modelId: 'claude-sonnet-4-5' });
   ledger.recordObservedUsage(
     { logicalTaskId: 'paused-task-1', sessionId, phase: 'main', modelId: 'claude-sonnet-4-5' },
     { requestId: 'p1', source: 'provider', inputTokens: 200, outputTokens: 10, cacheReported: false },
   );
-  assert.equal(ledger.isPaused('paused-task-1'), true);
+  assert.equal('isPaused' in ledger, false);
+  assert.equal(ledger.snapshot('paused-task-1').status, 'ok');
 
   let modelCalled = 0;
   const mockModels = {
@@ -368,7 +365,7 @@ test('验收E：压缩成本策略绝不发送保活ping；后台压缩受同一
     budgetLedger: ledger,
   });
   await summarizer.runNow(sessionId, mockModels.utility());
-  assert.equal(modelCalled, 0, '任务预算暂停后后台压缩绝不能发起付费模型请求');
+  assert.equal(modelCalled, 1, '取消本地用量限制后后台压缩应正常执行并统计');
 });
 
 test('验收F：CodexAdapter 与 AcpAdapter 受控空闲回收与连接池复用（事件路由切换正确）', async () => {

@@ -1799,23 +1799,36 @@ export function projectEventsToChatEntries(
       const entry = ensureAssistantEntry(turnId, ev.createdAt, ev.seq);
       const subagentId = typeof p.subagentId === "string" ? p.subagentId : "";
       const ok = Boolean(p.ok);
+      const status = resolveSubagentStatus(p);
+      const incomplete = p.incomplete === true || status === "partial";
+      const incompleteReason = typeof p.incompleteReason === "string" && p.incompleteReason ? p.incompleteReason : undefined;
+      const summaryTruncated = p.summaryTruncated === true;
+      const result = typeof p.result === "string" && p.result ? p.result : undefined;
       const list = entry.subagents ?? (entry.subagents = []);
       const target = list.find((s) => s.subagentId === subagentId);
       if (target) {
-        target.status = ok ? "done" : "error";
+        target.status = status;
         target.ok = ok;
         target.summary = typeof p.summary === "string" ? p.summary : "";
         target.durationMs = typeof p.durationMs === "number" ? p.durationMs : undefined;
+        target.incomplete = incomplete || undefined;
+        target.incompleteReason = incompleteReason;
+        target.summaryTruncated = summaryTruncated || undefined;
+        target.result = result;
       } else {
         list.push({
           subagentId: subagentId || ev.id,
           precedingTools: entry.toolCalls.length,
           role: typeof p.role === "string" ? p.role : "只读子代理",
           task: "",
-          status: ok ? "done" : "error",
+          status,
           ok,
           summary: typeof p.summary === "string" ? p.summary : "",
-          durationMs: typeof p.durationMs === "number" ? p.durationMs : undefined
+          durationMs: typeof p.durationMs === "number" ? p.durationMs : undefined,
+          ...(incomplete ? { incomplete: true } : {}),
+          ...(incompleteReason ? { incompleteReason } : {}),
+          ...(summaryTruncated ? { summaryTruncated: true } : {}),
+          ...(result ? { result } : {}),
         });
       }
       continue;
@@ -1984,6 +1997,19 @@ export function projectEventsToChatEntries(
  * 用重新拉取的事件投影替换本地会话条目，但保留仍在流式输出的回合已收到的文本与思考内容：
  * 文本增量在回合结束前不落库，断线重连触发的重载若直接覆盖，已显示的内容会被清空。
  */
+/** 统一实时推送与历史回放的子代理终态映射：partial/incomplete 优先于通用 ok=true，兼容旧事件缺省字段。 */
+export function resolveSubagentStatus(payload: {
+  ok?: unknown;
+  status?: unknown;
+  incomplete?: unknown;
+}): "done" | "partial" | "error" | "interrupted" {
+  if (payload.status === "cancelled") return "interrupted";
+  if (payload.status === "failed") return "error";
+  if (payload.status === "partial" || payload.incomplete === true) return "partial";
+  if (payload.status === "completed") return "done";
+  return Boolean(payload.ok) ? "done" : "error";
+}
+
 export function preserveStreamingTurns(current: ChatEntry[], reloaded: ChatEntry[]): ChatEntry[] {
   const streaming = new Map(
     current.flatMap((entry) => entry.role === "assistant" && entry.isStreaming && entry.turnId ? [[entry.turnId, entry] as const] : [])

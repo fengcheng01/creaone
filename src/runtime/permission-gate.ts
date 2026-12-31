@@ -48,7 +48,7 @@ interface Request {
   toolName: string;
   riskLevel: Risk;
   commandOrPath: string;
-  kind?: 'mcp' | 'budget';
+  kind?: 'mcp';
   mcpServerId?: string;
   permissionMode?: PermissionMode;
   outsideWorkspace?: boolean;
@@ -94,11 +94,17 @@ type PendingEntry = {
 
 function grantScopeOf(request: Request) {
   if (request.kind === 'mcp') return request.mcpServerId ? `mcp:${request.mcpServerId}` : 'mcp';
-  if (request.toolName.startsWith('browser_')) return 'browser';
+  if (request.toolName === 'browser_open') return 'browser_open';
+  if (request.toolName.startsWith('browser_')) return 'browser_act';
   // 桌面授权始终只允许本次放行，不进入任何会话级放行范围。
   if (request.toolName.startsWith('desktop_')) return 'desktop';
   if (request.toolName === 'run_shell' && request.outsideWorkspace) return 'shell_outside';
-  return 'workspace';
+  if (request.toolName === 'run_shell') return 'shell_dev';
+  if (request.toolName === 'delete_file') return 'workspace_delete';
+  if (request.toolName.startsWith('office_')) return 'office_export';
+  if (request.toolName === 'write_file' || request.toolName === 'edit_file' ||
+      request.toolName === 'apply_patch' || request.toolName === 'create_file') return 'workspace_write';
+  return `tool:${request.toolName}`;
 }
 
 function trustedApplicant(request: Request) {
@@ -113,7 +119,7 @@ function trustedApplicant(request: Request) {
  * 有任何差异就保留独立卡片，避免一个“允许本次”意外跨动作、跨目录或提高权限。
  */
 function approvalGroupKey(request: Request) {
-  if (!trustedApplicant(request) || request.kind === 'budget') return undefined;
+  if (!trustedApplicant(request)) return undefined;
   return JSON.stringify([
     request.sessionId, request.workspaceId, request.toolName, request.riskLevel, request.commandOrPath,
     request.kind ?? '', request.mcpServerId ?? '', request.permissionMode ?? '',
@@ -124,9 +130,6 @@ function approvalGroupKey(request: Request) {
 }
 
 function approvalCopy(request: Request, allowSession: boolean) {
-  if (request.kind === 'budget') {
-    return { title: '任务已达到预算，是否继续？', detail: '追加额度仅对本任务生效，其他任务的预算保持不变。' };
-  }
   if (request.approvalTitle && request.approvalDetail) {
     return { title: request.approvalTitle, detail: request.approvalDetail };
   }
@@ -226,7 +229,7 @@ export class PermissionGate {
     const isGuardrailForced = request.guardrail === 'force_confirm';
     // MCP 与其它工具一致：完整访问下直接执行非红线操作；标准与工作区模式仍按风险等级审批。
     // 桌面作用域始终不受完整访问模式自动放行；是否允许「当前会话」由调用方显式指定（仅 L2 常规绑定）。
-    const mustApprove = request.requireApproval === true || request.kind === 'budget' || isDesktop;
+    const mustApprove = request.requireApproval === true || isDesktop;
     // 调用方已先执行不可绕过的硬拒绝与角色限制；完整访问下不再把普通非红线操作变成审批。
     if (permissionMode === 'full' && !mustApprove) return Promise.resolve('allow_once');
     const forced = isGuardrailForced || request.allowSession === false;
@@ -255,11 +258,14 @@ export class PermissionGate {
       if (permissionMode === 'standard' && (request.riskLevel === 'L1' ||
           (request.riskLevel === 'L2' && hasGrant))) return Promise.resolve('allow_once');
     }
-    if (scope === 'browser' && allowSession && !sessionGrantLabel) {
-      sessionGrantLabel = '本会话放行工作浏览器';
-    }
-    if (request.kind === 'mcp' && allowSession && !sessionGrantLabel) {
-      sessionGrantLabel = '本会话放行该 MCP';
+    if (!sessionGrantLabel && allowSession) {
+      if (scope === 'browser_open') sessionGrantLabel = '本会话放行打开网页';
+      else if (scope === 'browser_act') sessionGrantLabel = '本会话放行浏览器操作';
+      else if (scope === 'shell_dev') sessionGrantLabel = '本会话放行开发命令';
+      else if (scope === 'workspace_write') sessionGrantLabel = '本会话放行文件修改';
+      else if (scope === 'workspace_delete') sessionGrantLabel = '本会话放行删除文件';
+      else if (scope === 'office_export') sessionGrantLabel = '本会话放行文档导出';
+      else if (request.kind === 'mcp') sessionGrantLabel = '本会话放行该 MCP';
     }
     const pendingRequest: Request = {
       ...request, riskLevel, allowSession, grantDirectory: request.grantDirectory,
@@ -334,7 +340,6 @@ export class PermissionGate {
       toolName: request.toolName, riskLevel: request.riskLevel === 'L1' ? 'L3' : request.riskLevel,
       commandOrPath: request.commandOrPath, guardrailReason: request.guardrailReason,
       allowSession: Boolean(request.allowSession),
-      ...(request.kind === 'budget' ? { budget: true as const } : {}),
       title, detail, sessionGrantLabel: request.allowSession ? request.sessionGrantLabel : undefined,
       ...(applicants.length ? { applicants } : {}),
     };
@@ -410,10 +415,11 @@ export class PermissionGate {
       scopes.set(scope, workspaceId);
       this.grants.set(sessionId, scopes);
     }
-    // 同目录树或同作用域内的并行审批共享此次授权。
+    // 同目录树或同作用域内的并行审批共享此次授权；严禁自动放行强制二次确认项。
     for (const entry of [...this.pending.values()]) {
       const { request: other, record } = entry;
       if (other.sessionId !== sessionId || other.workspaceId !== workspaceId || !record.allowSession) continue;
+      if (other.requireApproval || other.guardrail === 'force_confirm') continue;
       const matches = grantDirectory
         ? other.grantDirectory && within(grantDirectory, other.grantDirectory)
         : !other.grantDirectory && grantScopeOf(other) === scope;
@@ -441,7 +447,7 @@ export class PermissionGate {
   /** 会话切到完整访问后，等待中的非红线操作立即按新权限放行（保留必审、桌面授权与预算确认）。 */
   allowPendingForFullAccess(sessionId: string) {
     for (const entry of [...this.pending.values()]) {
-      const mustApprove = entry.request.requireApproval === true || entry.request.kind === 'budget' || grantScopeOf(entry.request) === 'desktop';
+      const mustApprove = entry.request.requireApproval === true || grantScopeOf(entry.request) === 'desktop';
       if (entry.request.sessionId === sessionId && !mustApprove) this.completeEntry(entry.id, 'allow_once');
     }
   }

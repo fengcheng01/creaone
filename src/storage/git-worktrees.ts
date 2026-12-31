@@ -471,10 +471,74 @@ export class GitWorktrees {
     return files;
   }
 
+  /**
+   * 仅预览合并将写入的目标文件与预期落盘状态，绝不修改主工作区磁盘。
+   * 供合并锁内核对既有检查点（区分已回滚可复用与已落盘仅缺凭证）。
+   */
+  async inspectMergePlan(repoRoot: string, worktreePath: string, baseTree: string, force: boolean, options: {
+    scope?: string; expectedFiles?: string[];
+    candidate?: { tree: string; overrides: ReadonlyArray<{ path: string; entry: TreeEntry | null }> };
+  } = {}) {
+    if (detectGitRepo(repoRoot) !== repoRoot) throw denied();
+    const after = options.candidate
+      ? await this.currentCandidateTree(repoRoot, worktreePath, baseTree, options.candidate.overrides)
+      : await this.worktreeTree(worktreePath, baseTree);
+    if (options.candidate) {
+      if (after !== options.candidate.tree) {
+        throw new ApiError(40001, '试改在送审后又有变化，无法采纳：请重新预览并送审');
+      }
+    } else {
+      const ready = text(await git(repoRoot, ['rev-parse', '--verify', this.readyRef(worktreePath)], { allowFailure: true }));
+      if ((ready && ready !== after) || (options.expectedFiles && !ready)) throw new ApiError(40001, '工作树改动已变化，无法采纳');
+    }
+    const [beforeEntries, afterEntries] = await Promise.all([entries(repoRoot, baseTree), entries(repoRoot, after)]);
+    const files = [...new Set([...beforeEntries.keys(), ...afterEntries.keys()])].filter(path => {
+      const before = beforeEntries.get(path), next = afterEntries.get(path);
+      return before?.hash !== next?.hash || before?.mode !== next?.mode;
+    });
+    if (!files.length || (options.expectedFiles && (files.length !== options.expectedFiles.length ||
+      !options.expectedFiles.every(path => files.includes(path))))) {
+      throw new ApiError(40001, '工作树改动已变化，无法采纳');
+    }
+    const items: Array<{ key: string; path: string; old: FileState; next: FileState; expectedState: MergeFileState; matchesTarget: boolean }> = [];
+    for (const key of files) {
+      const path = target(repoRoot, key);
+      target(worktreePath, key);
+      if (!within(options.scope ?? repoRoot, path) || hostPathProtection(path, this.home)) throw denied();
+      const original = beforeEntries.get(key);
+      const worker = afterEntries.get(key);
+      if ([original, worker].some(entry => entry && !/^100(?:644|755)$/u.test(entry.mode))) throw denied();
+      const old = state(path);
+      const next: FileState = worker ? {
+        bytes: await git(repoRoot, ['cat-file', '--filters', '--path=' + key, worker.hash]),
+        mode: worker.mode === '100755' ? 0o755 : 0o644,
+      } : null;
+      const matchesTarget = next === null
+        ? old === null
+        : Boolean(old && old.bytes.equals(next.bytes) && (process.platform === 'win32' || (old.mode & 0o100) === (next.mode & 0o100)));
+      const actual = old && !force && !matchesTarget
+        ? text(await git(repoRoot, ['hash-object', '--path=' + key, '--stdin'], { input: old.bytes }))
+        : undefined;
+      const modeChanged = old && original && process.platform !== 'win32' && !matchesTarget &&
+        Boolean(old.mode & 0o100) !== (original.mode === '100755');
+      const matchesBase = !force && !matchesTarget && (actual || undefined) === original?.hash && !modeChanged;
+      const expectedState: MergeFileState = next ? {
+        path: key, state: 'file', size: next.bytes.length,
+        sha256: createHash('sha256').update(next.bytes).digest('hex'),
+        mode: matchesTarget && old ? old.mode : next.mode,
+      } : { path: key, state: 'missing' };
+      items.push({ key, path, old, next, expectedState, matchesTarget });
+      void matchesBase;
+    }
+    return { files, items, allMatchTarget: items.every(item => item.matchesTarget) };
+  }
+
   async mergeWorktree(repoRoot: string, worktreePath: string, baseTree: string, force: boolean, options: {
     prepare?: (plan: ReadonlyArray<{ path: string; old: FileState; next: FileState }>) => void;
     scope?: string; expectedFiles?: string[];
     finalize?: (files: string[], expectedStates: MergeFileState[]) => Promise<void>;
+    /** P1-2：合并异常回滚后逐项核实磁盘是否精确回到原状态并上报结果。 */
+    onRollback?: (report: { complete: boolean; items: Array<{ key: string; path: string; restored: boolean }> }) => void;
     /**
      * 试改送审后的候选：采纳只认送审时冻结的内容，被排除的试改文件不进入主工作区。
      * 登记引用仍指向 Agent 原候选，所以这里不再拿它比对当前内容。
@@ -584,6 +648,14 @@ export class GitWorktrees {
         }
       }
       cleanupCreated();
+      if (applied.length && options.onRollback) {
+        const items = applied.map(item => {
+          const path = target(repoRoot, item.key);
+          const restored = same(state(path), item.old);
+          return { key: item.key, path, restored };
+        });
+        options.onRollback({ complete: items.every(item => item.restored), items });
+      }
       if (['ENOTEMPTY', 'EEXIST', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) throw conflict();
       throw error;
     }
@@ -817,21 +889,24 @@ export class GitWorktrees {
             }
           }
         } else {
-          // 分支仍被其他工作树检出：保持原有非抛错语义，同时保留 baseRef 避免丢失归属锚点。
+          // A-4：分支仍被其他工作树检出时专属引用与基线锚点会被保留，必须显式报错而不能静默返回 cleaned。
           branchDeleteBlocked = true;
+          branchDeleteError = '分支仍被其他工作树检出';
         }
       }
-      // P07b：逐一删除专属引用并核验是否真正移除，锁冲突导致仍残留时显式抛 40901 保留重试记录。
+      // P07b/A-4：逐一以旧值 CAS 删除专属引用并核验是否残留，锁冲突或 OID 变化时显式抛 40901 保留重试记录。
       const refErrors: string[] = [];
       const deleteRefAndVerify = async (refName: string) => {
         const beforeOid = text(await git(cwd, [...gitDir, 'rev-parse', '--verify', refName], { allowFailure: true }));
         if (!beforeOid) return;
         try {
-          await git(cwd, [...gitDir, 'update-ref', '-d', refName]);
+          await git(cwd, [...gitDir, 'update-ref', '-d', refName, beforeOid]);
         } catch (err) {
           const afterOid = text(await git(cwd, [...gitDir, 'rev-parse', '--verify', refName], { allowFailure: true }));
-          if (afterOid) {
+          if (afterOid && afterOid === beforeOid) {
             refErrors.push(`${refName}: ${err instanceof Error ? err.message : String(err)}`);
+          } else if (afterOid && afterOid !== beforeOid) {
+            refErrors.push(`${refName}: 引用已指向新对象，已拒绝误删`);
           }
         }
       };

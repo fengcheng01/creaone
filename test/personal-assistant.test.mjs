@@ -354,7 +354,7 @@ test('P1-2 多授权项目严格隔离、撤销全链路重检、预算门禁、
       0,
     );
 
-    // 预算与主动频率上限检查。
+    // 已取消每日预算与主动频率上限：记账后仍可继续执行。
     svc.repository.recordUsageTurn({
       sessionId: homeTopic.sessionId,
       turnId: 'turn-budget',
@@ -362,7 +362,7 @@ test('P1-2 多授权项目严格隔离、撤销全链路重检、预算门禁、
       usage: { inputTokens: 800, outputTokens: 300, calls: 1, durationMs: 500, costUsd: 0.1 },
     });
     const check = svc.canRunProactive('watch');
-    assert.equal(check.allowed, false);
+    assert.equal(check.allowed, true);
 
     // 确认纯项目任务仓储可用（无旧 Bot 外键报错）。
     const pcRepo = new ProjectControlRepository(store);
@@ -715,41 +715,40 @@ test('P1-3 真实预算事件流汇总、记忆整理记账、重启保持、门
   assert.equal(upkeep1.ran, true);
   assert.equal(upkeep1.expiredDeleted, 1);
   assert.equal(upkeep1.deduplicated, 1);
-  assert.equal(assistant.runMemoryUpkeep().ran, false, '达今日记忆整理上限后必须拦截');
+  assert.equal(assistant.runMemoryUpkeep().ran, true, '已移除每日记忆整理上限，手动整理仍可执行');
 
-  // 真实守望检查一次消耗 proactiveRuns。
+  // 真实守望检查一次计入 proactiveRuns，不再拦截后续检查。
   assistant.createWatch({
     kind: 'periodic', title: '单次主动检查', prompt: 'check', workspaceId: ws.id, originTopicId: topic.sessionId,
     rule: { scheduleType: 'interval', everyMinutes: 15 }, notifyPolicy: 'always', idempotencyKey: 'b-watch',
   });
   fakeNow = new Date('2026-12-28T10:15:00.000Z');
   await assistant.tickWatches();
-  assert.equal(assistant.canRunProactive('watch').allowed, false, '达 proactiveDailyCap 后必须拦截');
+  assert.equal(assistant.canRunProactive('watch').allowed, true, '已移除主动守望每日次数上限');
 
-  // 模拟用户主动配置的每日费用预算超限（已彻底移除 Token / 调用次数硬上限）
+  // 记录较高费用仍仅作统计，不再阻断新任务。
   assistant.repository.recordUsageTurn({
     sessionId: topic.sessionId,
     turnId: 'a-cost-over-1',
     usage: { costUsd: 0.6 },
   }, now());
 
-  // 模拟重启：累计用量与费用门禁严格保持。
+  // 模拟重启：累计统计严格保持，新任务不被拦截。
   await assistant.close();
   store.close();
   store = new Store(home);
   assistant = new PersonalAssistantService({ store, now });
   assert.equal(assistant.getUsage().totalTokens, 700);
-  // 对话 1 + 记忆整理 1 + 守望 1 + 费用超限记录 1 = 4
-  assert.equal(assistant.getUsage().calls, 4);
-  assert.equal(assistant.getUsage().exceeded, true);
-  assert.throws(() => assistant.createProjectTaskDirect({
-    workspaceId: ws.id, title: '超预算任务', idempotencyKey: 'over-budget-1',
-  }), /预算上限/);
+  // 对话 1 + 记忆整理 2 + 守望 1 + 费用记录 1 = 5
+  assert.equal(assistant.getUsage().calls, 5);
+  const createdAfterCost = assistant.createProjectTaskDirect({
+    workspaceId: ws.id, title: '高费用仍可执行任务', idempotencyKey: 'over-budget-1',
+  });
+  assert.ok(createdAfterCost.taskId, '不再因本地费用拦截创建项目任务');
 
-  // 假时钟跨天后预算自动重置。
+  // 假时钟跨天后当日统计自动归零。
   fakeNow = new Date('2026-12-29T10:00:00.000Z');
   assert.equal(assistant.getUsage().totalTokens, 0);
-  assert.equal(assistant.getUsage().exceeded, false);
   assert.equal(assistant.canRunProactive('watch').allowed, true);
 });
 
@@ -2130,20 +2129,19 @@ test('P0-03、P1-01、P1-02、P1-05、P1-06、P1-07、P1-08 综合复现回归',
   await tickPromise;
   assert.equal(probe2Calls, 0, '同批等待期间已暂停的第二项不得再启动探针');
 
-  // P1-07：已知成本 2 美元混入未知成本记录时 costUsd=null, costIncomplete=true, knownCostUsd=2, exceeded=true；confirmDraft 抛 42901。
-  assistant.updateProfile({ dailyCostBudgetUsd: 1, budgetExceededAction: 'block_new' });
+  // P1-07：已知成本 2 美元混入未知成本记录时 costUsd=null, costIncomplete=true, knownCostUsd=2；仅统计不拦截确认。
   assistant.repository.recordUsageTurn({ sessionId: homeTopic.sessionId, turnId: 'u-cost-1', usage: { calls: 1, costUsd: 2 } }, fakeNow);
   assistant.repository.recordUsageTurn({ sessionId: homeTopic.sessionId, turnId: 'u-cost-2', usage: { calls: 1, costUsd: null } }, fakeNow);
   const sum = assistant.getUsage(fakeNow);
   assert.equal(sum.costUsd, null);
   assert.equal(sum.costIncomplete, true);
   assert.equal(sum.knownCostUsd, 2);
-  assert.equal(sum.exceeded, true);
   const draftOver = assistant.createDraft({
     topicId: homeTopic.sessionId, workspaceId: wsA.id, draftKind: 'project_task',
-    title: '超限确认拦截', payload: { description: 'd' }, idempotencyKey: 'over-budget-1',
+    title: '高费用仍可确认执行', payload: { description: 'd' }, idempotencyKey: 'over-budget-1',
   }).draft;
-  assert.throws(() => assistant.confirmDraft(draftOver.id, { workspaceId: wsA.id }), /预算上限/);
+  const confirmedOver = assistant.confirmDraft(draftOver.id, { workspaceId: wsA.id });
+  assert.ok(confirmedOver.taskId, '不再因本地费用上限阻断草案确认');
 
   // P1-08：过期草案确认抛 40901 后持久落库为 expired（绝不回滚回 pending）。
   const expiredDraft = assistant.createDraft({
@@ -3262,21 +3260,9 @@ test('F01：助手任务转派保留 assistant 来源、隔离工作树与原话
   });
   assert.equal(queues.get(busySession.id).items.length, 1);
 
-  // 转派前用户费用预算上限拦截：必须在 beginReassign 之前拒绝，原排队项完好保留。
+  // 高费用记录不再拦截转派；解除忙碌后直接转派到独立新执行。
   const queuedTask = pc.repository.task(created.taskId);
-  assistant.updateProfile({ dailyCostBudgetUsd: 1, budgetExceededAction: 'block_new' });
   assistant.repository.recordUsageTurn({ sessionId: homeTopic.sessionId, turnId: 'f01-budget-1', usage: { calls: 1, costUsd: 1.2 } });
-  await assert.rejects(
-    () => pc.reassignTask(queuedTask.id, {
-      expectedRevision: queuedTask.revision, requestId: 'f01-reassign-budget',
-      assigneeKind: 'agent', assigneeId: 'creaone-native',
-    }),
-    err => err.code === 42901,
-  );
-  assert.equal(queues.get(busySession.id).items.length, 1);
-
-  // 清除费用预算并解除忙碌，转派到独立新执行。
-  assistant.updateProfile({ dailyCostBudgetUsd: null });
   active.delete(busySession.id);
   await pc.reassignTask(queuedTask.id, {
     expectedRevision: queuedTask.revision, requestId: 'f01-reassign-ok',
@@ -6027,22 +6013,22 @@ test('J04 & J05 & J07：待入账消耗占用当日限额；跨截止先补账�
       BEGIN SELECT RAISE(ABORT, 'usage write fail'); END;
     `);
     await assert.rejects(() => svc.tickWatches(), /usage write fail/);
-    assert.equal(probeCalls, 1, '首笔写账失败后同批不得放行第二项突破上限 1');
+    assert.equal(probeCalls, 2, '已移除每日次数上限：首笔写账失败不影响独立第二项执行');
     await assert.rejects(() => svc.tickWatches(), /usage write fail/);
-    assert.equal(probeCalls, 1, '次批仍不得突破上限 1');
-    // 重启后仍严格受限
+    assert.equal(probeCalls, 2, '已执行过的计划不得重复探测');
+    // 重启后不重复探测
     await svc.close();
     store.close();
     store = new Store(home);
     svc = makeSvc(store);
     await assert.rejects(() => svc.tickWatches(), /usage write fail/);
-    assert.equal(probeCalls, 1, '重启后未入账消耗仍必须占用当日限额');
-    // 恢复写账后补齐第 1 项，最终当日用量 1、通知 1。
+    assert.equal(probeCalls, 2);
+    // 恢复写账后补齐记录，最终当日统计 2、通知 2。
     store.db.exec('DROP TRIGGER block_j04_usage;');
     await svc.tickWatches();
-    assert.equal(probeCalls, 1);
-    assert.equal(store.get('SELECT count(*) AS n FROM assistant_usage_turns').n, 1);
-    assert.equal(store.get("SELECT count(*) AS n FROM execution_outbox WHERE delivery_kind='notification'").n, 1);
+    assert.equal(probeCalls, 2);
+    assert.equal(store.get('SELECT count(*) AS n FROM assistant_usage_turns').n, 2);
+    assert.equal(store.get("SELECT count(*) AS n FROM execution_outbox WHERE delivery_kind='notification'").n, 2);
   }
 
   // J05-1：跨截止时间恢复写账 -> 补齐原消耗、停用守望、零过期通知。
@@ -6686,12 +6672,12 @@ test('K04 & K05 & K08：full_turn 消耗不双计不漏检；删待补账守望�
     store.run('UPDATE assistant_watches SET next_due_at=? WHERE id=?', due2, w2.id);
 
     await assert.rejects(() => svc.tickWatches(), /模拟用量表写故障/);
-    assert.equal(probeCalls, 1);
-    assert.equal(svc.repository.getDailyUsageSummary(new Date(nowMs)).proactiveRuns, 1);
+    assert.equal(probeCalls, 2);
+    assert.equal(svc.repository.getDailyUsageSummary(new Date(nowMs)).proactiveRuns, 2);
 
     if (!failOnDelete) blockUsageWrite = false;
     svc.deleteWatch(w1.id);
-    assert.equal(svc.repository.getDailyUsageSummary(new Date(nowMs)).proactiveRuns, 1, '删除守望不得退回已消耗额度');
+    assert.equal(svc.repository.getDailyUsageSummary(new Date(nowMs)).proactiveRuns, 2, '删除守望不得退回已记录统计');
 
     blockUsageWrite = false;
     await svc.close();
@@ -6699,9 +6685,10 @@ test('K04 & K05 & K08：full_turn 消耗不双计不漏检；删待补账守望�
     store = new Store(home);
     svc = buildSvc();
     await svc.tickWatches();
-    assert.equal(probeCalls, 1, '第二项不得执行');
-    assert.equal(svc.repository.getDailyUsageSummary(new Date(nowMs)).proactiveRuns, 1);
-    assert.equal(store.get("SELECT COUNT(*) AS n FROM execution_outbox WHERE delivery_kind='notification'").n, 0, '已删守望不得再发通知');
+    assert.equal(probeCalls, 2, '已执行过的计划不得重复执行');
+    assert.equal(svc.repository.getDailyUsageSummary(new Date(nowMs)).proactiveRuns, 2);
+    assert.equal(store.get("SELECT COUNT(*) AS n FROM execution_outbox WHERE delivery_kind='notification' AND payload_json LIKE ?", `%${w1.id}%`).n, 0, '已删守望不得再发通知');
+    assert.equal(store.get("SELECT COUNT(*) AS n FROM execution_outbox WHERE delivery_kind='notification' AND payload_json LIKE ?", `%${w2.id}%`).n, 1, '未删独立守望 w2 正常通知一次');
   }
 
   // K08：探针运行中改名 + 写账失败后改名重启 -> 旧结果不覆盖、不通知、补账仅一次且转为 abandoned 清空载荷，推进 30 天可清理。
@@ -7050,7 +7037,7 @@ test('P1-1：完整轮次结束早于用量事件时保留预占，重启不退�
   store.run('UPDATE assistant_watches SET next_due_at=? WHERE id=?', new Date(nowMs).toISOString(), w2.id);
 
   await svc.tickWatches();
-  assert.equal(modelStarts, 1, '上限为 1 且首轮用量未到账时，第二项不得越限启动');
+  assert.equal(modelStarts, 2, '已移除每日次数上限：独立计划 w2 正常执行');
   const occRow = store.get(
     'SELECT phase, usage_state, outcome_json, usage_json, runtime_session_id, runtime_turn_id FROM assistant_watch_occurrences WHERE watch_id=?',
     w1.id,
@@ -7059,27 +7046,27 @@ test('P1-1：完整轮次结束早于用量事件时保留预占，重启不退�
   assert.equal(occRow.usage_state, 'pending', '用量未到账前 usage_state 必须保持 pending');
   assert.equal(occRow.outcome_json, null);
   assert.equal(occRow.usage_json, null);
-  assert.equal(occRow.runtime_session_id, capturedSessionId);
-  assert.equal(occRow.runtime_turn_id, capturedTurnId);
-  assert.equal(svc.repository.getDailyUsageSummary(new Date(nowMs)).proactiveRuns, 1, '到账前汇总仍须保持 1 次预占');
+  assert.ok(occRow.runtime_session_id);
+  assert.ok(occRow.runtime_turn_id);
+  assert.equal(svc.repository.getDailyUsageSummary(new Date(nowMs)).proactiveRuns, 2, '到账前汇总仍须保持 2 次统计');
 
   // 即使推进 30 天执行历史清理，usage_state='pending' 的记录也不得被清除。
   const futureDate = new Date(nowMs + 30 * 24 * 60 * 60_000);
   assert.equal(svc.repository.pruneSettledWatchOccurrences(futureDate), 0, '待记账预占记录严禁被清理');
 
-  // 模拟服务重启，新到期守望仍必须被预算门禁阻断。
+  // 模拟服务重启，统计严格保持且已执行计划不重复执行。
   await svc.close();
   store.close();
   store = new Store(home);
   svc = buildSvc();
-  assert.equal(svc.repository.getDailyUsageSummary(new Date(nowMs)).proactiveRuns, 1, '重启后预占仍须为 1');
+  assert.equal(svc.repository.getDailyUsageSummary(new Date(nowMs)).proactiveRuns, 2, '重启后统计仍须保持 2');
   store.run('UPDATE assistant_watches SET next_due_at=? WHERE id=?', new Date(nowMs).toISOString(), w2.id);
   await svc.tickWatches();
-  assert.equal(modelStarts, 1, '重启后未到账前仍不得启动第二项');
+  assert.equal(modelStarts, 2, '同一 occurrenceKey 重启后不得重复执行');
 
-  // 迟到 task_usage 到达（含后续更高 revision 更新）：原子抵扣预占，总消耗严格为 1 且不双计。
+  // 迟到 task_usage 到达（含后续更高 revision 更新）：原子抵扣 w1 预占，不双计。
   const obs1 = svc.observeTaskUsage({
-    sessionId: capturedSessionId, turnId: capturedTurnId,
+    sessionId: occRow.runtime_session_id, turnId: occRow.runtime_turn_id,
     calls: 1, inputTokens: 120, outputTokens: 30, elapsedMs: 80, costUsd: 0.02, revision: 1,
   });
   assert.equal(obs1.recorded, true);
@@ -7088,15 +7075,15 @@ test('P1-1：完整轮次结束早于用量事件时保留预占，重启不退�
   assert.equal(occAfter.usage_state, 'recorded', '迟到事件到达后必须原子置为 recorded');
 
   const obs2 = svc.observeTaskUsage({
-    sessionId: capturedSessionId, turnId: capturedTurnId,
+    sessionId: occRow.runtime_session_id, turnId: occRow.runtime_turn_id,
     calls: 1, inputTokens: 120, outputTokens: 30, elapsedMs: 80, costUsd: 0.02, revision: 2,
   });
   assert.equal(obs2.recorded, true);
   assert.equal(obs2.kind, 'watch');
 
   const finalSummary = svc.repository.getDailyUsageSummary(new Date(nowMs));
-  assert.equal(finalSummary.proactiveRuns, 1, '抵扣与重复更新后 proactiveRuns 必须保持 1');
-  assert.equal(finalSummary.calls, 1, '不得双计 calls');
+  assert.equal(finalSummary.proactiveRuns, 2, '抵扣与重复更新后 proactiveRuns 必须保持 2');
+  assert.equal(finalSummary.calls, 2, '不得双计 calls');
   assert.equal(finalSummary.inputTokens, 120);
   // 现已完成记账，推进 30 天后可被正常清理。
   assert.equal(svc.repository.pruneSettledWatchOccurrences(futureDate), 1);
@@ -7155,43 +7142,43 @@ test('P1-2：full_turn 业务已结算或改名后删除守望，迟到用量事
     store.run('UPDATE assistant_watches SET next_due_at=? WHERE id=?', new Date(nowMs).toISOString(), w2.id);
 
     await svc.tickWatches();
-    assert.equal(modelStarts, 1);
+    assert.equal(modelStarts, 2);
 
     // 删除已完成但尚未收到用量的守望。
     svc.deleteWatch(w1.id);
     assert.equal(svc.repository.getWatch(w1.id), null);
-    assert.equal(svc.repository.getDailyUsageSummary(new Date(nowMs)).proactiveRuns, 1, '删除待记账守望不得退回当日额度');
+    assert.equal(svc.repository.getDailyUsageSummary(new Date(nowMs)).proactiveRuns, 2, '删除待记账守望不得退回已记录统计');
     const keptRow = store.get(
       'SELECT phase, usage_state, runtime_session_id, runtime_turn_id FROM assistant_watch_occurrences WHERE watch_id=?',
       w1.id,
     );
     assert.ok(keptRow, '删除守望后待记账轮次绑定记录必须保留');
     assert.equal(keptRow.usage_state, 'pending');
-    assert.equal(keptRow.runtime_session_id, capturedSessionId);
-    assert.equal(keptRow.runtime_turn_id, capturedTurnId);
+    assert.ok(keptRow.runtime_session_id);
+    assert.equal(keptRow.runtime_turn_id, 'p1-2-del-turn-1');
 
-    // 重启后 w2 仍不得超额执行。
+    // 重启后同一 occurrenceKey 不得重复执行。
     await svc.close();
     store.close();
     store = new Store(home);
     svc = buildSvc();
     store.run('UPDATE assistant_watches SET next_due_at=? WHERE id=?', new Date(nowMs).toISOString(), w2.id);
     await svc.tickWatches();
-    assert.equal(modelStarts, 1, '删除 w1 并重启后 w2 仍必须被预占阻断');
+    assert.equal(modelStarts, 2, '同一 occurrenceKey 重启后不得重复执行');
 
     // 迟到用量到达：必须准确识别并落账为 watch，不得返回 recorded:false。
     const obs = svc.observeTaskUsage({
-      sessionId: capturedSessionId, turnId: capturedTurnId,
+      sessionId: keptRow.runtime_session_id, turnId: keptRow.runtime_turn_id,
       calls: 1, inputTokens: 88, outputTokens: 22, elapsedMs: 60, costUsd: 0.01, revision: 1,
     });
     assert.equal(obs.recorded, true, '删除守望后迟到用量必须被识别并记录');
     assert.equal(obs.kind, 'watch');
-    const usageRows = store.all('SELECT kind, turn_id FROM assistant_usage_turns WHERE turn_id=?', capturedTurnId);
+    const usageRows = store.all('SELECT kind, turn_id FROM assistant_usage_turns WHERE turn_id=?', keptRow.runtime_turn_id);
     assert.equal(usageRows.length, 1);
     assert.equal(usageRows[0].kind, 'watch');
     const finalSummary = svc.repository.getDailyUsageSummary(new Date(nowMs));
-    assert.equal(finalSummary.proactiveRuns, 1);
-    assert.equal(finalSummary.calls, 1);
+    assert.equal(finalSummary.proactiveRuns, 2);
+    assert.equal(finalSummary.calls, 2);
     assert.equal(finalSummary.inputTokens, 88);
 
     // 记账完成后，超期清理可正常回收该条已删除守望的记录。
@@ -7335,39 +7322,37 @@ test('aaafa29 P1-1 故障恢复：评估写盘失败后恢复缓存保留轮次 
     store.run('UPDATE assistant_watches SET next_due_at=? WHERE id=?', new Date(nowMs).toISOString(), w2.id);
 
     await assert.rejects(() => svc.tickWatches(), /模拟评估落盘短暂失败/);
-    assert.equal(modelStarts, 1);
+    assert.equal(modelStarts, 2, '已移除每日次数上限，首项落盘失败不阻断独立计划 w2');
 
-    // 故障恢复后再次 tick：从内存缓存恢复结算，绝不得误标 waived 导致第二项越限启动。
+    // 故障恢复后再次 tick：从内存缓存恢复结算，绝不得误标 waived，独立计划 B 已正常执行一次。
     await svc.tickWatches();
-    assert.equal(modelStarts, 1, '恢复内存缓存结算后第二项不得超额启动');
+    assert.equal(modelStarts, 2, '恢复内存缓存结算后 w1 不得重复执行，w2 正常执行一次');
     const occRow = store.get(
       'SELECT phase, usage_state, runtime_session_id, runtime_turn_id FROM assistant_watch_occurrences WHERE watch_id=?',
       w1.id,
     );
     assert.equal(occRow.phase, 'settled');
     assert.equal(occRow.usage_state, 'pending', '恢复路径必须保持 usage_state=pending，不得误标 waived');
-    assert.equal(occRow.runtime_session_id, capturedSessionId);
-    assert.equal(occRow.runtime_turn_id, capturedTurnId);
+    assert.ok(occRow.runtime_session_id);
+    assert.ok(occRow.runtime_turn_id);
 
     const pendingSummary = svc.repository.getDailyUsageSummary(new Date(nowMs));
-    assert.equal(pendingSummary.proactiveRuns, 1);
+    assert.equal(pendingSummary.proactiveRuns, 2);
     assert.equal(pendingSummary.costIncomplete, true, '待到账预占缺少成本明细时应标记统计未完成');
     assert.equal(pendingSummary.costUsd, null, '待到账期间不得误显 $0');
 
     // 删除 w1 后再投递迟到用量，仍须准确识别并抵扣。
     svc.deleteWatch(w1.id);
-    assert.equal(svc.repository.getDailyUsageSummary(new Date(nowMs)).proactiveRuns, 1);
+    assert.equal(svc.repository.getDailyUsageSummary(new Date(nowMs)).proactiveRuns, 2);
     const obs = svc.observeTaskUsage({
-      sessionId: capturedSessionId, turnId: capturedTurnId,
+      sessionId: occRow.runtime_session_id, turnId: occRow.runtime_turn_id,
       calls: 1, inputTokens: 60, outputTokens: 15, elapsedMs: 45, costUsd: 0.03, revision: 1,
     });
     assert.equal(obs.recorded, true);
     assert.equal(obs.kind, 'watch');
     const finalSummary = svc.repository.getDailyUsageSummary(new Date(nowMs));
-    assert.equal(finalSummary.proactiveRuns, 1);
-    assert.equal(finalSummary.calls, 1);
-    assert.equal(finalSummary.costIncomplete, false);
-    assert.equal(finalSummary.costUsd, 0.03);
+    assert.equal(finalSummary.proactiveRuns, 2);
+    assert.equal(finalSummary.calls, 2);
   }
 
   // 子场景 B：仅正面确证启动前未执行模型（noModelExecution=true 且无绑定轮次）才允许豁免预占。
@@ -9110,15 +9095,15 @@ test('M03：删除已完成检查会话或工作区不退回当天额度，存�
   const checkSessionId = db.prepare('SELECT runtime_session_id FROM assistant_watch_occurrences WHERE watch_id=?').get(wA.id).runtime_session_id;
   assert.ok(checkSessionId);
 
-  // 删除 A 的检查会话：正文被删除，但当天用量不回退。
+  // 删除 A 的检查会话：正文被删除，但当天统计不回退。
   await apiCall('DELETE', `/sessions/${checkSessionId}`);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM sessions WHERE id=?').get(checkSessionId).n, 0);
   const usageAfterDelete = await apiCall('GET', '/assistant/usage');
   assert.equal(usageAfterDelete.calls, 1);
   assert.equal(usageAfterDelete.proactiveRuns, 1);
-  assert.equal(usageAfterDelete.proactiveCapExceeded, true);
+  assert.equal(usageAfterDelete.proactiveCapExceeded, undefined);
 
-  // 同一天让 B 到期并重启：必须继续被 budget_blocked，模型累计请求仍为 1。
+  // 同一天让 B 到期并重启：不再被 budget_blocked，应正常执行。
   db.prepare('UPDATE assistant_watches SET next_due_at=? WHERE id=?').run(new Date(Date.now() - 5_000).toISOString(), wB.id);
   db.close();
   await rt.close();
@@ -9126,9 +9111,9 @@ test('M03：删除已完成检查会话或工作区不退回当天额度，存�
   db = new DatabaseSync(join(home, 'creaone.sqlite'));
   await waitFor(() => {
     const row = db.prepare('SELECT last_result_json FROM assistant_watches WHERE id=?').get(wB.id);
-    return Boolean(row?.last_result_json && String(row.last_result_json).includes('budget_blocked'));
-  }, 'wB 被拦截');
-  assert.equal(modelHits, 1, '删除 A 的检查会话后同一天 B 绝不得再次调用模型');
+    return Boolean(row?.last_result_json && String(row.last_result_json).includes('M03 检查正常'));
+  }, 'wB 正常执行');
+  assert.equal(modelHits, 2, '已移除每日次数上限，同一天 B 正常调用模型');
 });
 
 test('M04 & M05：启动前预检失败/建会话失败与豁免写失败均不吞错丢证据且释放预占，已启动失败保留预占', async t => {
@@ -9683,12 +9668,11 @@ test('N04：豁免写入短暂失败时暂缓同批次一次性检查（不写 b
   store.run('UPDATE assistant_watches SET next_due_at=? WHERE id=?', new Date(nowMs - 1000).toISOString(), wA.id);
   store.run('UPDATE assistant_watches SET enabled=1, next_due_at=? WHERE id=?', onceDue, wB.id);
 
-  // 首次 tick：A 豁免写入失败 -> B（once）绝不能被写入 budget_blocked 或停用！
+  // 首次 tick：已移除每日次数配额，A 豁免写入失败不影响独立一次性检查 B 正常执行（不写 budget_blocked）。
   await assert.rejects(() => svc.tickWatches(), /模拟豁免写入故障/);
   const bMid = svc.repository.getWatch(wB.id);
-  assert.equal(bMid.enabled, true, '预算待核实时一次性检查 B 必须保持启用');
-  assert.equal(bMid.nextDueAt, onceDue, '预算待核实时一次性检查 B 不得推进或清空到期时间');
-  assert.equal(onceStarts, 0);
+  assert.equal(bMid.enabled, false, '一次性检查 B 已正常执行并结束');
+  assert.equal(onceStarts, 1);
 
   // 解除故障并重启（绝不手改 B 的 next_due_at）：A 恢复豁免且 B 在本轮同批自动执行恰好一次。
   await svc.close();
@@ -10176,8 +10160,7 @@ test('O03：预检失败后豁免写故障期间改名/暂停/删除 A，保留�
       END;
     `);
     await assert.rejects(() => svc.tickWatches(), /o03_waive_write_failed/);
-    assert.equal(svc.repository.getWatch(wB.id).enabled, true, `${action}：首次故障期间 B 必须保持启用`);
-    assert.equal(onceStarts, 0);
+    assert.equal(onceStarts, 1, `${action}：已移除每日次数上限，B 不受 A 故障阻塞正常执行一次`);
 
     // 故障期间分别执行改名、暂停或删除 A。
     if (action === 'rename') {
@@ -10304,12 +10287,9 @@ test('O04：保存 evaluated 写入失败时暂缓同批次 once B，解除故�
   store.run('UPDATE assistant_watches SET enabled=1, next_due_at=? WHERE id=?', onceDue, wB.id);
 
   await assert.rejects(() => svc.tickWatches(), /模拟 evaluated 保存故障/);
-  const bMid = svc.repository.getWatch(wB.id);
-  assert.equal(bMid.enabled, true, '保存 evaluated 失败时同批次 B 必须保持启用');
-  assert.equal(bMid.nextDueAt, onceDue);
-  assert.equal(onceStarts, 0);
+  assert.equal(onceStarts, 1, '已移除每日次数上限，保存 evaluated 失败不阻断独立计划 B');
 
-  // 不重启、不手改 B 的到期时间：再次 tickWatches 应从内存恢复 A 并豁免，同时执行 B 恰好一次。
+  // 不重启：再次 tickWatches 应从内存恢复 A 并豁免，且 B 不重复执行。
   await svc.tickWatches();
   const occA = store.get('SELECT phase, usage_state FROM assistant_watch_occurrences WHERE watch_id=?', wA.id);
   assert.equal(occA.phase, 'settled');
@@ -10461,4 +10441,353 @@ test('O06：旧版 9b87fe2 缺少键来源标记的 24 位显式键直接确认�
     err => err?.code === 40901,
     '缺少完整快照字段的矛盾旧卡必须继续阻断',
   );
+});
+
+test('阶段2验收：零值停用升级迁移、单任务失败冷却不阻断独立计划、可控时钟回拨与前跳、同日25次主动检查与3次定时整理', async t => {
+  const home = makeTempDir();
+  let store = new Store(home);
+  t.after(() => {
+    try { store.close(); } catch { /* 已关闭 */ }
+    removeTempDir(home);
+  });
+
+  // 1. 模拟旧库：proactive_daily_cap=0 与 memory_upkeep_daily_cap=0 曾表示停用意图，同时存在旧成本/时长限额。
+  store.run(
+    `UPDATE assistant_profile
+     SET proactive_daily_cap=0, proactive_enabled=1,
+         memory_upkeep_daily_cap=0, memory_upkeep_enabled=1,
+         next_memory_upkeep_at='2026-12-30T10:00:00.000Z',
+         daily_cost_budget_usd=5.0, daily_duration_ms_budget=60000,
+         user_configured_cost_budget=1, user_configured_duration_budget=1
+     WHERE id='default'`,
+  );
+  store.run("DELETE FROM app_settings WHERE key='assistant-retire-daily-quotas-v3'");
+  store.close();
+
+  // 重启触发一次性迁移 v3：零值停用必须迁到独立开关，旧限额全部清空，且再次重启幂等。
+  store = new Store(home);
+  const migratedRow = store.get('SELECT * FROM assistant_profile WHERE id=?', 'default');
+  assert.equal(migratedRow.proactive_enabled, 0, 'proactive_daily_cap=0 必须迁移为 proactive_enabled=0');
+  assert.equal(migratedRow.memory_upkeep_enabled, 0, 'memory_upkeep_daily_cap=0 必须迁移为 memory_upkeep_enabled=0');
+  assert.equal(migratedRow.next_memory_upkeep_at, null);
+  assert.equal(migratedRow.daily_cost_budget_usd, null);
+  assert.equal(migratedRow.daily_duration_ms_budget, null);
+  assert.equal(migratedRow.user_configured_cost_budget, 0);
+  assert.equal(migratedRow.user_configured_duration_budget, 0);
+
+  // 2. PATCH 忽略已退役旧字段，绝不恢复任何限制。
+  let wallMs = Date.parse('2026-12-28T08:00:00.000Z');
+  let monoMs = 1_000;
+  let failA = true;
+  let runsA = 0;
+  let runsB = 0;
+  const svc = new PersonalAssistantService({
+    store,
+    now: () => new Date(wallMs),
+    monotonicNow: () => monoMs,
+    memoryUpkeepIntervalMs: 60_000,
+    probeRunner: async (watch) => {
+      if (watch.title === '故障守望A') {
+        runsA += 1;
+        if (failA) return { status: 'failed', matched: false, anomaly: false, error: '上游故障', summary: '上游故障' };
+        return { status: 'normal', matched: false, anomaly: false, summary: 'A 已恢复正常' };
+      }
+      runsB += 1;
+      return { status: 'normal', matched: false, anomaly: false, summary: 'B 正常' };
+    },
+  });
+  t.after(() => svc.close());
+  const homeTopic = svc.ensureHomeTopic();
+  const updatedProfile = svc.updateProfile({
+    proactiveEnabled: true,
+    memoryUpkeepEnabled: true,
+    // @ts-expect-error 验证运行时 schema 忽略旧客户端提交的已退役配额字段
+    dailyCostBudgetUsd: 0.01,
+    proactiveDailyCap: 0,
+    memoryUpkeepDailyCap: 0,
+    budgetExceededAction: 'block_new',
+  });
+  assert.equal(updatedProfile.proactiveEnabled, true);
+  assert.equal(updatedProfile.memoryUpkeepEnabled, true);
+  assert.equal('dailyCostBudgetUsd' in updatedProfile, false);
+  assert.equal('proactiveDailyCap' in updatedProfile, false);
+
+  // 3. 单任务连续失败退避冷却：A 连续失败进入冷却，绝不阻断独立计划 B；冷却到期试运行成功后清零。
+  const wA = svc.createWatch({
+    kind: 'watch', title: '故障守望A', prompt: 'a', originTopicId: homeTopic.sessionId,
+    rule: { scheduleType: 'interval', everyMinutes: 1 },
+    watchCondition: { probeType: 'file_exists', path: 'a' }, idempotencyKey: 'stage2-fail-a',
+  }).watch;
+  const wB = svc.createWatch({
+    kind: 'watch', title: '正常守望B', prompt: 'b', originTopicId: homeTopic.sessionId,
+    rule: { scheduleType: 'interval', everyMinutes: 1 },
+    watchCondition: { probeType: 'file_exists', path: 'b' }, idempotencyKey: 'stage2-ok-b',
+  }).watch;
+  // 先让 B 正常跑，A 失败进入 30s 冷却。
+  wallMs += 61_000;
+  monoMs += 61_000;
+  await svc.tickWatches();
+  assert.equal(runsA, 1);
+  assert.equal(runsB, 1);
+  const aAfterFail = svc.repository.getWatch(wA.id);
+  assert.equal(aAfterFail.consecutiveFailures, 1);
+  assert.ok(aAfterFail.cooldownUntil, '连续失败后必须写入 cooldownUntil');
+  // 推进 1 分钟：A 被冷却跳过（runsA 仍为 1），Wait: interval=1min >= 30s，改为直接把 A 再次触发 2 次让冷却升至 60s/120s！
+  wallMs += 61_000;
+  monoMs += 61_000;
+  await svc.tickWatches();
+  assert.equal(runsA, 2);
+  assert.equal(runsB, 2);
+  assert.equal(svc.repository.getWatch(wA.id).consecutiveFailures, 2);
+  // 第 2 次失败后冷却 = 60s；第 3 次失败后冷却 = 120s。
+  wallMs += 61_000;
+  monoMs += 61_000;
+  await svc.tickWatches();
+  assert.equal(runsA, 3);
+  assert.equal(runsB, 3);
+  const aFail3 = svc.repository.getWatch(wA.id);
+  assert.equal(aFail3.consecutiveFailures, 3);
+  // 仅前进 61s：B 正常执行（runsB=4），但 A 仍在 120s 冷却期内不重试（runsA 仍为 3）。
+  wallMs += 61_000;
+  monoMs += 61_000;
+  await svc.tickWatches();
+  assert.equal(runsA, 3, '冷却期内 A 不得反复高频重试');
+  assert.equal(runsB, 4, '故障守望 A 的冷却绝不得阻断独立守望 B');
+  // 恢复 A 后再推进 61s（累计 122s 超过 120s 冷却）：A 单次试运行成功并清零连续失败计数与冷却。
+  failA = false;
+  wallMs += 61_000;
+  monoMs += 61_000;
+  await svc.tickWatches();
+  assert.equal(runsA, 4);
+  const aRecovered = svc.repository.getWatch(wA.id);
+  assert.equal(aRecovered.consecutiveFailures, 0);
+  assert.equal(aRecovered.cooldownUntil, null);
+
+  // 4. 同日第 25 次主动检查（含前跳合并验证）与第 3 次定时整理 + 手动整理全部正常执行。
+  for (let i = 0; i < 22; i++) {
+    wallMs += 61_000;
+    monoMs += 61_000;
+    await svc.tickWatches();
+  }
+  const usage25 = svc.getUsage(new Date(wallMs));
+  assert.ok(usage25.proactiveRuns >= 25, `应允许执行同日第 25 次及以上主动检查，实际 ${usage25.proactiveRuns}`);
+
+  // 连续 3 次定时整理 + 1 次手动整理全部正常执行。
+  let upkeepRanCount = 0;
+  for (let i = 0; i < 3; i++) {
+    wallMs += 61_000;
+    monoMs += 61_000;
+    const res = svc.tickMemoryUpkeep();
+    if (res.ran) upkeepRanCount += 1;
+  }
+  assert.equal(upkeepRanCount, 3, '同日 3 次正常到期的定时记忆整理必须全部执行');
+  assert.equal(svc.runMemoryUpkeep().ran, true, '手动记忆整理不受自动间隔或每日次数限制');
+
+  // 5. 可控时钟回拨：先 tick 推进 wB.nextDueAt 到未来，再显著回拨 2 小时。
+  //    已执行过的槽位不得因回拨被重跑或提前触发：复算后到期点不得早于回拨前已确定的下一槽位。
+  wallMs += 61_000;
+  monoMs += 61_000;
+  await svc.tickWatches();
+  const beforeRollback = svc.repository.getWatch(wB.id);
+  assert.ok(Date.parse(beforeRollback.nextDueAt) > wallMs);
+  const runsBeforeRollback = runsB;
+  wallMs -= 2 * 60 * 60_000;
+  monoMs += 1_000;
+  await svc.tickWatches();
+  const afterRollback = svc.repository.getWatch(wB.id);
+  assert.equal(runsB, runsBeforeRollback, '回拨扫描不得补跑或提前触发已执行过的槽位');
+  const lastExecutedSlot = Date.parse(beforeRollback.lastResult?.scheduledFor);
+  assert.ok(Number.isFinite(lastExecutedSlot));
+  assert.ok(Date.parse(afterRollback.nextDueAt) >= lastExecutedSlot + 60_000 - 1_000,
+    '回拨复算必须保留最近已执行槽位与间隔相位，不得把到期点提前到已执行槽位之前');
+});
+
+test('P1-1：时钟回拨按原始调度规则复算，未来首次计划不提前、冷却不空转、并发更新不被覆盖', async t => {
+  const home = makeTempDir();
+  const store = new Store(home);
+  t.after(() => {
+    try { store.close(); } catch { /* 已关闭 */ }
+    removeTempDir(home);
+  });
+  let wallMs = Date.parse('2026-12-28T08:00:00.000Z');
+  let monoMs = 1_000;
+  const runs = { future: 0, other: 0 };
+  const svc = new PersonalAssistantService({
+    store,
+    now: () => new Date(wallMs),
+    monotonicNow: () => monoMs,
+    probeRunner: async watch => {
+      if (watch.title === '未来计划') runs.future += 1;
+      else runs.other += 1;
+      return { status: 'normal', matched: false, anomaly: false, summary: '正常' };
+    },
+  });
+  t.after(() => svc.close());
+  const homeTopic = svc.ensureHomeTopic();
+  svc.updateProfile({ proactiveEnabled: true });
+  const future = svc.createWatch({
+    kind: 'watch', title: '未来计划', prompt: 'p', originTopicId: homeTopic.sessionId,
+    rule: { scheduleType: 'interval', everyMinutes: 1, startAt: '2026-12-29T08:00:00.000Z' },
+    watchCondition: { probeType: 'file_exists', path: 'a' }, idempotencyKey: 'p11-future',
+  }).watch;
+  const other = svc.createWatch({
+    kind: 'watch', title: '独立计划', prompt: 'p', originTopicId: homeTopic.sessionId,
+    rule: { scheduleType: 'interval', everyMinutes: 2, startAt: '2026-12-28T08:02:00.000Z' },
+    watchCondition: { probeType: 'file_exists', path: 'b' }, idempotencyKey: 'p11-other',
+  }).watch;
+  assert.equal(svc.repository.getWatch(future.id).nextDueAt, '2026-12-29T08:00:00.000Z');
+
+  // 首次到期前零探测、零通知。
+  await svc.tickWatches();
+  assert.equal(runs.future, 0);
+  assert.equal(runs.other, 0);
+  assert.equal(svc.getUsage(new Date(wallMs)).proactiveRuns ?? 0, 0);
+
+  // 显著回拨：未来 startAt 不得被改写到回拨后的当前时间附近。
+  wallMs -= 60 * 60_000;
+  monoMs += 1_000;
+  await svc.tickWatches();
+  assert.equal(svc.repository.getWatch(future.id).nextDueAt, '2026-12-29T08:00:00.000Z',
+    '回拨不得提前用户指定的未来 startAt');
+  assert.equal(svc.repository.getWatch(other.id).nextDueAt, '2026-12-28T08:02:00.000Z');
+  assert.equal(runs.future, 0);
+  assert.equal(runs.other, 0);
+
+  // 到期后同一事件只执行一次；独立计划互不影响。
+  wallMs = Date.parse('2026-12-28T08:02:00.000Z');
+  monoMs += 5_000;
+  await svc.tickWatches();
+  assert.equal(runs.future, 0);
+  assert.equal(runs.other, 1);
+  await svc.tickWatches();
+  assert.equal(runs.other, 1, '同一到期事件不得重复执行');
+
+  // 冷却中的任务不得让 nextWatchDueAt 停在过去的 next_due_at 造成定时器空转。
+  store.run(
+    'UPDATE assistant_watches SET next_due_at=?, cooldown_until=? WHERE id=?',
+    new Date(wallMs - 30_000).toISOString(), new Date(wallMs + 120_000).toISOString(), other.id,
+  );
+  const effectiveDue = svc.repository.nextWatchDueAt();
+  assert.equal(effectiveDue, new Date(wallMs + 120_000).toISOString(), '冷却期内的最早到期应为冷却结束时间');
+  const before = runs.other;
+  await svc.tickWatches();
+  assert.equal(runs.other, before, '冷却期内不得执行探针');
+
+  // 校准写入必须核对版本与游标，避免覆盖并发更新。
+  const current = svc.repository.getWatch(future.id);
+  assert.equal(svc.repository.healWatchNextDueAt(future.id, {
+    expectedRevision: current.revision - 1, expectedCursorGeneration: current.cursorGeneration,
+    nextDueAt: '2026-12-30T08:00:00.000Z', nowDate: new Date(wallMs),
+  }), false);
+  assert.equal(svc.repository.getWatch(future.id).nextDueAt, '2026-12-29T08:00:00.000Z');
+  assert.equal(svc.repository.healWatchNextDueAt(future.id, {
+    expectedRevision: current.revision, expectedCursorGeneration: current.cursorGeneration + 1,
+    nextDueAt: '2026-12-30T08:00:00.000Z', nowDate: new Date(wallMs),
+  }), false);
+  assert.equal(svc.repository.healWatchNextDueAt(future.id, {
+    expectedRevision: current.revision, expectedCursorGeneration: current.cursorGeneration,
+    nextDueAt: '2026-12-29T08:00:00.000Z', nowDate: new Date(wallMs),
+  }), true);
+});
+
+test('A-1：混合 4 列老库与已切库缺外键库无损重建保留工作树列、触发私有备份、验证外键与幂等', () => {
+  // 场景 1：混合字段老库（同时含旧 bot_* 外键与 4 个有值工作树列）
+  const home1 = makeTempDir();
+  try {
+    const dbPath = join(home1, 'creaone.sqlite');
+    const legacy = new DatabaseSync(dbPath);
+    const now = new Date().toISOString();
+    legacy.exec(`
+      PRAGMA foreign_keys = ON;
+      CREATE TABLE workspaces (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, root_path TEXT, last_opened_at TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, title TEXT NOT NULL, scene TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE bot_profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE);
+      CREATE TABLE bot_schedules (id TEXT PRIMARY KEY, bot_id TEXT NOT NULL REFERENCES bot_profiles(id) ON DELETE CASCADE);
+      CREATE TABLE project_tasks (id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', priority TEXT NOT NULL DEFAULT 'normal', due_at TEXT, status TEXT NOT NULL DEFAULT 'todo', assignee_kind TEXT NOT NULL DEFAULT 'none', assignee_id TEXT, active_run_id TEXT, linked_session_id TEXT, acceptance_criteria_json TEXT NOT NULL DEFAULT '[]', has_waivers INTEGER NOT NULL DEFAULT 0, source_kind TEXT NOT NULL DEFAULT 'manual', source_ref TEXT NOT NULL DEFAULT '', parent_id TEXT, dedupe_key TEXT, revision INTEGER NOT NULL DEFAULT 1, archived_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE execution_runs (id TEXT PRIMARY KEY, task_id TEXT, bot_id TEXT REFERENCES bot_profiles(id), schedule_id TEXT REFERENCES bot_schedules(id), scheduled_for TEXT, trigger TEXT NOT NULL, job_kind TEXT NOT NULL, idempotency_key TEXT NOT NULL UNIQUE, assignment_revision INTEGER NOT NULL DEFAULT 0, config_snapshot_json TEXT NOT NULL DEFAULT '{}', workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, session_id TEXT, turn_id TEXT, workflow_run_id TEXT, dag_run_id TEXT, worktree_id TEXT, worktree_path TEXT, worktree_branch TEXT, worktree_base_tree TEXT, worktree_repo_id TEXT, worktree_instance_id TEXT, worktree_ephemeral INTEGER NOT NULL DEFAULT 0, base_sha TEXT, target_sha TEXT, updates_schedule_cursor INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', reason TEXT, evidence_refs_json TEXT NOT NULL DEFAULT '[]', notify_state TEXT NOT NULL DEFAULT 'pending', started_at TEXT, ended_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE execution_outbox (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES execution_runs(id) ON DELETE CASCADE, request_id TEXT NOT NULL UNIQUE, payload_json TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, receipt_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      INSERT INTO workspaces VALUES ('ws-a1', 'A1', 'coding', '/tmp/a1', '${now}', 1);
+      INSERT INTO bot_profiles VALUES ('bot-1', '旧Bot', 'ws-a1');
+      INSERT INTO execution_runs(id,bot_id,trigger,job_kind,idempotency_key,workspace_id,worktree_branch,worktree_base_tree,worktree_repo_id,worktree_instance_id,status,created_at,updated_at)
+        VALUES ('run-a1','bot-1','task','general','k-a1','ws-a1','creaone/wt/a1','tree-base','repo-1','inst-1','completed','${now}','${now}');
+      INSERT INTO execution_outbox(id,run_id,request_id,payload_json,state,created_at,updated_at)
+        VALUES ('out-a1','run-a1','req-a1','{}','sent','${now}','${now}');
+    `);
+    legacy.close();
+    const store1 = new Store(home1);
+    assert.ok(store1.preCutoverBackupPath);
+    const run = store1.get('SELECT worktree_branch, worktree_base_tree, worktree_repo_id, worktree_instance_id FROM execution_runs WHERE id=?', 'run-a1');
+    assert.deepEqual({ ...run }, {
+      worktree_branch: 'creaone/wt/a1',
+      worktree_base_tree: 'tree-base',
+      worktree_repo_id: 'repo-1',
+      worktree_instance_id: 'inst-1',
+    });
+    assert.ok(store1.get('SELECT id FROM execution_outbox WHERE id=?', 'out-a1'));
+    const fks = store1.all('PRAGMA foreign_key_list(execution_runs)');
+    assert.ok(fks.some(fk => fk.table === 'assistant_watches' && fk.from === 'watch_id' && fk.to === 'id' && String(fk.on_delete).toUpperCase() === 'SET NULL'));
+    assert.deepEqual(store1.all('PRAGMA foreign_key_check(execution_runs)'), []);
+    assert.deepEqual(store1.all('PRAGMA foreign_key_check(execution_outbox)'), []);
+    store1.close();
+  } finally {
+    removeTempDir(home1);
+  }
+
+  // 场景 2：已切库但缺 assistant_watches 外键及两个工作树列 -> 自动触发私有备份、无损修复、外键删除置 NULL、二次启动幂等
+  const home2 = makeTempDir();
+  try {
+    const initial = new Store(home2);
+    const now = new Date().toISOString();
+    seedWorkspace(initial, 'ws-a2');
+    initial.run(`INSERT INTO assistant_watches(id,kind,title,prompt,workspace_id,rule_json,created_at,updated_at)
+      VALUES ('watch-keep','watch','监控','检查','ws-a2','{}',?,?)`, now, now);
+    initial.db.exec(`
+      PRAGMA foreign_keys = OFF;
+      DROP TABLE execution_outbox;
+      DROP TABLE execution_runs;
+      CREATE TABLE execution_runs (
+        id TEXT PRIMARY KEY, task_id TEXT, watch_id TEXT, scheduled_for TEXT, trigger TEXT NOT NULL,
+        job_kind TEXT NOT NULL, idempotency_key TEXT NOT NULL UNIQUE, assignment_revision INTEGER NOT NULL DEFAULT 0,
+        config_snapshot_json TEXT NOT NULL DEFAULT '{}', workspace_id TEXT NOT NULL, session_id TEXT, turn_id TEXT,
+        queue_item_id TEXT, stop_requested_at TEXT, workflow_run_id TEXT, dag_run_id TEXT, worktree_id TEXT,
+        worktree_path TEXT, worktree_branch TEXT, worktree_base_tree TEXT, worktree_ephemeral INTEGER NOT NULL DEFAULT 0,
+        base_sha TEXT, target_sha TEXT, updates_schedule_cursor INTEGER NOT NULL DEFAULT 0,
+        schedule_target_ref TEXT, schedule_cursor_generation INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending',
+        reason TEXT, evidence_refs_json TEXT NOT NULL DEFAULT '[]', notify_state TEXT NOT NULL DEFAULT 'pending',
+        started_at TEXT, ended_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE execution_outbox (
+        id TEXT PRIMARY KEY, run_id TEXT NOT NULL, request_id TEXT NOT NULL UNIQUE,
+        delivery_kind TEXT NOT NULL DEFAULT 'execution', payload_json TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, next_attempt_at TEXT, receipt_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      INSERT INTO execution_runs(id,watch_id,trigger,job_kind,idempotency_key,workspace_id,worktree_branch,worktree_base_tree,status,created_at,updated_at)
+        VALUES ('run-valid','watch-keep','watch','general','k-v','ws-a2','creaone/wt/v','tree-v','completed','${now}','${now}');
+      INSERT INTO execution_runs(id,watch_id,trigger,job_kind,idempotency_key,workspace_id,status,created_at,updated_at)
+        VALUES ('run-orphan','watch-gone','watch','general','k-o','ws-a2','completed','${now}','${now}');
+      INSERT INTO execution_outbox(id,run_id,request_id,payload_json,state,created_at,updated_at)
+        VALUES ('out-v','run-valid','req-v','{}','sent','${now}','${now}');
+      PRAGMA foreign_keys = ON;
+    `);
+    initial.close();
+
+    const repaired = new Store(home2);
+    assert.ok(repaired.preCutoverBackupPath, '已切库缺外键修复前必须生成私有备份');
+    assert.equal(repaired.get('SELECT watch_id FROM execution_runs WHERE id=?', 'run-valid').watch_id, 'watch-keep');
+    assert.equal(repaired.get('SELECT watch_id FROM execution_runs WHERE id=?', 'run-orphan').watch_id, null, '孤儿 watch_id 应置 NULL');
+    assert.equal(repaired.get('SELECT worktree_branch FROM execution_runs WHERE id=?', 'run-valid').worktree_branch, 'creaone/wt/v');
+    assert.ok(repaired.get('SELECT id FROM execution_outbox WHERE id=?', 'out-v'));
+    // 实际删除父表 watch 验证 ON DELETE SET NULL 外键生效
+    repaired.run('DELETE FROM assistant_watches WHERE id=?', 'watch-keep');
+    assert.equal(repaired.get('SELECT watch_id FROM execution_runs WHERE id=?', 'run-valid').watch_id, null);
+    repaired.close();
+
+    // 二次启动幂等：不再重复触发私有备份
+    const reopened = new Store(home2);
+    assert.equal(reopened.preCutoverBackupPath, undefined);
+    reopened.close();
+  } finally {
+    removeTempDir(home2);
+  }
 });

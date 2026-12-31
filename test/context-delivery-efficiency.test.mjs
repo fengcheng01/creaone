@@ -2478,17 +2478,13 @@ test('P1-A：默认无硬上限（超 1200 万输入 / 250 万未命中不误停
   assert.ok(afterContSnap.used.uncachedInputTokens > 6_000_000);
 
   const userCostSnap = reloaded.snapshot('chat:legacy-user-cost');
-  assert.equal(userCostSnap.status, 'paused', '用户明确设置的 maxCostUsd 暂停必须保留');
-  assert.equal(userCostSnap.pauseDimension, 'cost_usd');
-  assert.equal(userCostSnap.limits.maxCostUsd, 2);
+  assert.equal(userCostSnap.status, 'ok', '取消全部本地用量限制后旧 maxCostUsd 暂停必须自动解除');
+  assert.equal(userCostSnap.pauseDimension, undefined);
+  assert.equal(userCostSnap.limits.maxCostUsd, null);
   assert.equal(userCostSnap.limits.maxTotalInputTokens, null);
   assert.equal(userCostSnap.limits.maxUncachedInputTokens, null);
   assert.equal(userCostSnap.limits.maxGenerationRequests, null);
-
-  // 4. 用户通过 configureBudget 主动调高/清除费用预算后恢复正常
-  const cleared = reloaded.configureBudget('chat:legacy-user-cost', { maxCostUsd: null });
-  assert.equal(cleared.status, 'ok');
-  assert.equal(cleared.limitsConfigured, false);
+  assert.equal(userCostSnap.limitsConfigured, false);
 });
 
 test('P1-B：旧 Bot 仅改名(revision>1)升级清除历史默认 $2/1小时额度，保留用户显式设置的费用与时长预算', t => {
@@ -2521,20 +2517,20 @@ test('P1-B：旧 Bot 仅改名(revision>1)升级清除历史默认 $2/1小时额
   const repo1 = new PersonalAssistantRepository(store1);
   const p1 = repo1.getProfile();
   assert.equal(p1.name, '研发小助手', '用户改名必须保留');
-  assert.equal(p1.dailyTokenBudget, null);
-  assert.equal(p1.dailyCallBudget, null);
-  assert.equal(p1.dailyDurationMsBudget, null, 'revision>1 的历史默认 1 小时限制也必须清除');
-  assert.equal(p1.dailyCostBudgetUsd, null, 'revision>1 的历史默认 $2 限制也必须清除');
+  assert.equal(p1.dailyTokenBudget, undefined);
+  assert.equal(p1.dailyCallBudget, undefined);
+  assert.equal(p1.dailyDurationMsBudget, undefined);
+  assert.equal(p1.dailyCostBudgetUsd, undefined);
   const home1 = repo1.ensureHomeTopic();
   repo1.recordUsageTurn({
     sessionId: home1.sessionId,
     turnId: 'bot-rename-usage-1',
     usage: { costUsd: 5.0, durationMs: 7_200_000 },
   });
-  assert.equal(repo1.getDailyUsageSummary().exceeded, false, '清除历史默认额度后 $5/2小时不应触发阻断');
+  assert.equal(repo1.getDailyUsageSummary().exceeded, undefined, '已移除全部日配额字段与阻断');
   store1.close();
 
-  // 场景 2：旧 Bot 改名且用户曾显式设置非默认费用预算（$5.5）
+  // 场景 2：旧 Bot 改名且历史表含自定义费用预算（$5.5），升级迁移后全部清空且仅统计不阻断
   const dir2 = makeDir('creaone-bot-custom-cost-');
   let store2 = new Store(dir2);
   store2.run(
@@ -2545,26 +2541,26 @@ test('P1-B：旧 Bot 仅改名(revision>1)升级清除历史默认 $2/1小时额
        user_configured_cost_budget=0, user_configured_duration_budget=0
      WHERE id='default'`,
   );
-  store2.run("DELETE FROM app_settings WHERE key='assistant-remove-legacy-default-budget-v2'");
+  store2.run("DELETE FROM app_settings WHERE key='assistant-retire-daily-quotas-v3'");
   store2.close();
 
   store2 = new Store(dir2);
   const repo2 = new PersonalAssistantRepository(store2);
   const p2 = repo2.getProfile();
-  assert.equal(p2.dailyTokenBudget, null);
-  assert.equal(p2.dailyCallBudget, null);
-  assert.equal(p2.dailyDurationMsBudget, null);
-  assert.equal(p2.dailyCostBudgetUsd, 5.5, '用户显式设置的非默认费用预算必须保留');
+  assert.equal(p2.dailyTokenBudget, undefined);
+  assert.equal(p2.dailyCallBudget, undefined);
+  assert.equal(p2.dailyDurationMsBudget, undefined);
+  assert.equal(p2.dailyCostBudgetUsd, undefined);
   const home2 = repo2.ensureHomeTopic();
   repo2.recordUsageTurn({
     sessionId: home2.sessionId,
     turnId: 'bot-cost-usage-1',
     usage: { costUsd: 6.0 },
   });
-  assert.equal(repo2.getDailyUsageSummary().exceeded, true, '超过用户设置的 $5.5 仍必须触发预算判定');
+  assert.equal(repo2.getDailyUsageSummary().exceeded, undefined, '已移除全部日配额字段与阻断');
   store2.close();
 
-  // 场景 3：旧 Bot 改名且用户曾显式设置非默认时长预算（1800000）与费用预算（$1.5）
+  // 场景 3：旧 Bot 改名且历史表含时长与费用预算（1800000 / $1.5），迁移后统一清空
   const dir3 = makeDir('creaone-bot-custom-both-');
   let store3 = new Store(dir3);
   store3.run(
@@ -2575,29 +2571,22 @@ test('P1-B：旧 Bot 仅改名(revision>1)升级清除历史默认 $2/1小时额
        user_configured_cost_budget=0, user_configured_duration_budget=0
      WHERE id='default'`,
   );
-  store3.run("DELETE FROM app_settings WHERE key='assistant-remove-legacy-default-budget-v2'");
+  store3.run("DELETE FROM app_settings WHERE key='assistant-retire-daily-quotas-v3'");
   store3.close();
 
   store3 = new Store(dir3);
   const repo3 = new PersonalAssistantRepository(store3);
   const p3 = repo3.getProfile();
-  assert.equal(p3.dailyDurationMsBudget, 1_800_000, '用户显式设置的非默认时长预算必须保留');
-  assert.equal(p3.dailyCostBudgetUsd, 1.5, '用户显式设置的非默认费用预算必须保留');
+  assert.equal(p3.dailyDurationMsBudget, undefined);
+  assert.equal(p3.dailyCostBudgetUsd, undefined);
   store3.close();
 
-  // 场景 4：升级后用户主动配置恰好等于历史默认值的 dailyCostBudgetUsd=2.0，重跑迁移也必须保留
+  // 场景 4：旧客户端写入 dailyCostBudgetUsd 被 schema strip 忽略，不会重新启用限额
   const dir4 = makeDir('creaone-bot-explicit-two-');
   let store4 = new Store(dir4);
   const repo4Init = new PersonalAssistantRepository(store4);
   repo4Init.updateProfile({ dailyCostBudgetUsd: 2.0 });
-  const flagRow = store4.get('SELECT user_configured_cost_budget AS flag FROM assistant_profile WHERE id=?', 'default');
-  assert.equal(flagRow?.flag, 1, '用户主动设置 $2.0 时必须标记 user_configured_cost_budget=1');
-  store4.run("DELETE FROM app_settings WHERE key='assistant-remove-legacy-default-budget-v2'");
-  store4.close();
-
-  store4 = new Store(dir4);
-  const repo4 = new PersonalAssistantRepository(store4);
-  assert.equal(repo4.getProfile().dailyCostBudgetUsd, 2.0, '用户显式设置的 $2.0 在重跑迁移后仍必须保留');
+  assert.equal(repo4Init.getProfile().dailyCostBudgetUsd, undefined);
   store4.close();
 });
 
@@ -2877,14 +2866,12 @@ test('P1-B：真实 startRuntime 币种切换全链路同步（底栏/任务预�
   });
   tempStore.close();
 
-  // 通过 PUT /task-budgets/:id/limits 设置费用预算
+  // PUT /task-budgets/:id/limits 已下线，必须返回 404
   const setLimitRes = await api(`/task-budgets/${encodeURIComponent(logicalTaskId)}/limits`, 'PUT', {
     maxCostUsd: 10,
     reason: '用户手动设置费用预算',
   });
-  assert.equal(setLimitRes.status, 200);
-  assert.equal(setLimitRes.json.data.limitsConfigured, true);
-  assert.equal(setLimitRes.json.data.limits.maxCostUsd, 10);
+  assert.equal(setLimitRes.status, 404);
 
   // 切换为人民币并设置手动汇率 7.2
   const patchRes = await api('/app/currency/config', 'PATCH', {
@@ -2911,7 +2898,7 @@ test('P1-B：真实 startRuntime 币种切换全链路同步（底栏/任务预�
   assert.equal(reloadedConfig.config.displayCurrency, 'CNY', '重启后必须保持人民币选择');
   assert.equal(reloadedConfig.config.manualUsdToCnyRate, 7.2, '重启后必须保持手动汇率');
   const reloadedBudget = (await api(`/task-budgets/${encodeURIComponent(logicalTaskId)}`)).json.data;
-  assert.equal(reloadedBudget.limits.maxCostUsd, 10, '重启后必须保留用户设置的费用预算');
+  assert.equal(reloadedBudget.limits.maxCostUsd, null, '纯统计模式不再持久化或返回费用上限');
   assert.equal(reloadedBudget.used.costSummary?.convertedEstimate?.currency, 'CNY');
 });
 
@@ -3198,4 +3185,95 @@ test('真实 Store 投影保留失败工具结果的诊断，同时不改写原�
     events: projected, sessionId: session.id, startTurnId: 'repair',
     currentTurnId: 'continue', currentContent: '继续处理',
   }).evidence, ['失败：run_shell：退出码 1：AssertionError: expected 200 got 500 [已隐藏]']);
+});
+
+test('#1 & S3：任务意图判定两级线性扫描消除指数递归（50/100/1000 行 P50/P95 与语义边界）', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const script = `
+    import { performance } from 'node:perf_hooks';
+    import { collectTaskState } from './src/runtime/task-state-recovery.ts';
+    const makeList = n => Array.from({ length: n }, (_, i) => '核对条目 ' + i + '，检查字段；并且再确认格式').join('\\n');
+    const measure = n => {
+      const content = makeList(n);
+      const events = [
+        { id: 'u1', sessionId: 's1', seq: 1, role: 'user', type: 'user_message', payload: { turnId: 't1', content }, createdAt: '2026-12-30T00:00:00Z' },
+        { id: 'a1', sessionId: 's1', seq: 2, role: 'assistant', type: 'turn_completed', payload: { turnId: 't1', finishReason: 'stop' }, createdAt: '2026-12-30T00:00:01Z' },
+      ];
+      const samples = [];
+      for (let r = 0; r < 5; r++) {
+        const start = performance.now();
+        collectTaskState({ events, sessionId: 's1', startTurnId: 't1', currentTurnId: 't2', currentContent: '继续处理' });
+        samples.push(performance.now() - start);
+      }
+      samples.sort((a, b) => a - b);
+      return { p50: samples[2], p95: samples[4] };
+    };
+    const r50 = measure(50);
+    const r100 = measure(100);
+    const r1000 = measure(1000);
+    console.log(JSON.stringify({ r50, r100, r1000 }));
+  `;
+  const raw = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: process.cwd(),
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  const stats = JSON.parse(raw.trim());
+  assert.ok(stats.r1000.p95 < 500, `1000 行输入 P95 应远低于 500ms，实测 ${JSON.stringify(stats)}`);
+
+  // 边界语义验证
+  const runCase = (first, follow = '继续处理') => collectTaskState({
+    events: [
+      { id: 'u1', sessionId: 's1', seq: 1, role: 'user', type: 'user_message', payload: { turnId: 't1', content: '做一份周报' }, createdAt: '2026-12-30T00:00:00Z' },
+      { id: 'u2', sessionId: 's1', seq: 2, role: 'user', type: 'user_message', payload: { turnId: 't2', content: first }, createdAt: '2026-12-30T00:00:01Z' },
+    ],
+    sessionId: 's1',
+    startTurnId: 't1',
+    currentTurnId: 't3',
+    currentContent: follow,
+  });
+  // “取消当前测试任务，不再做”判为纯撤回（关闭原业务段，不进入恢复目标）
+  assert.deepEqual(runCase('取消当前测试任务，不再做').goal, []);
+  // 单独“暂停”不是撤回，保留原目标
+  assert.ok(runCase('暂停').goal.length >= 1);
+  // “取消英文报告并改做中文日报”判为替换，仅保留新目标
+  const replaced = runCase('取消英文报告，改做中文日报');
+  assert.ok(replaced.goal.some(line => line.includes('中文日报')));
+  assert.ok(replaced.goal.every(line => !line.includes('做一份周报')));
+  // “停止自动发送”是产品功能描述而非撤回
+  assert.ok(runCase('停止自动发送').goal.some(line => line.includes('停止自动发送')));
+});
+
+test('#2：默认轻量投影跳过失败 stdout/stderr 诊断提取，按需 hydrate 可无损补齐', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'creaone-lightweight-projection-'));
+  const store = new Store(dir);
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const session = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, harnessId: 'claude-code' });
+  store.append(session.id, 'user', 'user_message', {
+    sessionId: session.id, turnId: 't1', content: '执行构建并检查',
+  });
+  store.append(session.id, 'tool', 'tool_result', {
+    sessionId: session.id, turnId: 't1', toolName: 'run_shell', ok: false,
+    summary: '构建失败',
+    output: {
+      exitCode: 1,
+      stdout: 'step 1\n',
+      stderr: 'TypeError: cannot read token=super-secret-value\n    at build.mjs:12',
+    },
+  });
+
+  // 传 includeFailureDiagnostics: false 时跳过 stderr 诊断提取，但保留摘要与退出码
+  const light = store.conversationEvents(session.id, 0, { includeFailureDiagnostics: false });
+  const toolEvent = light.at(-1);
+  assert.equal(toolEvent.payload.summary, '构建失败');
+  assert.equal(toolEvent.payload.output.exitCode, 1);
+  assert.equal(toolEvent.payload.output.errorMessage, undefined);
+
+  // 按需补齐时对失败事件批量提取并脱敏
+  store.hydrateConversationFailureDiagnostics(session.id, light, { afterSeq: 0 });
+  assert.match(toolEvent.payload.output.errorMessage ?? '', /TypeError: cannot read/u);
+  assert.doesNotMatch(toolEvent.payload.output.errorMessage ?? '', /super-secret-value/u);
 });

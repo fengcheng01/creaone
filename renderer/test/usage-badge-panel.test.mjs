@@ -386,7 +386,7 @@ test("usagePanel 纯函数：紧凑格式化与口径边界（未上报 vs 真�
   assert.equal(vm.limitsConfigured, false);
   assert.equal(vm.controlModeBadge?.text, "仅统计");
 
-  // 验证显式设置费用预算时仅渲染 cost_usd 进度条
+  // 即使历史快照残留 maxCostUsd，视图模型也保持纯统计模式，不再渲染预算进度条
   const costBudgetRow = structuredClone(multi);
   costBudgetRow.budget.limitsConfigured = true;
   costBudgetRow.budget.limits.maxCostUsd = 10;
@@ -394,10 +394,9 @@ test("usagePanel 纯函数：紧凑格式化与口径边界（未上报 vs 真�
   costBudgetRow.budget.used.knownCostUsd = 2;
   costBudgetRow.budget.remaining.costUsd = 8;
   const costBudgetVm = buildUsagePanelViewModel(costBudgetRow, { elapsedMs: 382_000 });
-  assert.equal(costBudgetVm.budgetBars.length, 1);
-  assert.equal(costBudgetVm.budgetBars[0].dimension, "cost_usd");
-  assert.equal(costBudgetVm.budgetBars[0].status, "normal");
-  assert.ok(costBudgetVm.riskNotices.some(n => n.text.includes("原生直连")));
+  assert.equal(costBudgetVm.budgetBars.length, 0);
+  assert.equal(costBudgetVm.limitsConfigured, false);
+  assert.equal(costBudgetVm.controlModeBadge?.text, "仅统计");
 
   // 验证真实 0% 缓存命中与未上报缓存严格区分
   const zeroCacheRow = structuredClone(multi);
@@ -555,7 +554,7 @@ test("真实 UsageBadge 组件：累计与本轮分离、默认收起、暂停�
   assert.ok(feedback?.props.className.includes("is-error"));
   assert.match(textContent(feedback), /导出失败/u);
 
-  // 切换到费用预算暂停态并点击「追加费用预算并准备继续」 -> 立即刷新恢复
+  // 即使传入历史残留 paused 快照，组件也仅展示纯统计信息，不再显示预算暂停横幅或增额按钮
   const pausedRow = structuredClone(row);
   pausedRow.budget.status = "paused";
   pausedRow.budget.limitsConfigured = true;
@@ -570,24 +569,10 @@ test("真实 UsageBadge 组件：累计与本轮分离、默认收起、暂停�
   await flushMicrotasks();
 
   tree = expand(hooks.tree);
-  assert.match(textContent(tree), /已达到用户设置的费用预算上限/u);
-  const incBtn = findAll(tree, n => n.type === "button" && textContent(n).includes("追加费用预算并准备继续"))[0];
-  assert.ok(incBtn, "费用预算暂停态必须展示追加费用预算按钮");
-  incBtn.props.onClick();
-  await flushMicrotasks();
-
-  tree = expand(hooks.tree);
-  assert.equal(patchedSnapshots.length, 1, "应通知 UsageActionsContext 更新预算快照");
-  const incCall = apiCalls.find(c => c.method === "increaseTaskBudget");
-  assert.ok(incCall);
-  assert.equal("addedRequests" in incCall.delta, false, "追加预算不再发送 addedRequests");
-  assert.equal("addedInputTokens" in incCall.delta, false, "追加预算不再发送 addedInputTokens");
-  assert.equal("addedUncachedInputTokens" in incCall.delta, false, "追加预算不再发送 addedUncachedInputTokens");
-  assert.equal(incCall.delta.addedCostUsd, 5, "追加预算仅发送正数 addedCostUsd");
-  assert.equal(findAll(tree, n => n.type === "button" && textContent(n).includes("追加费用预算并准备继续")).length, 0, "恢复后应隐藏暂停按钮");
-  feedback = findAll(tree, n => String(n.props?.className ?? "").includes("usage-feedback"))[0];
-  assert.ok(feedback?.props.className.includes("is-success"));
-  assert.match(textContent(feedback), /已追加费用预算额度/u);
+  assert.doesNotMatch(textContent(tree), /已达到用户设置的费用预算上限/u);
+  assert.equal(findAll(tree, n => n.type === "button" && textContent(n).includes("追加费用预算")).length, 0);
+  assert.match(textContent(tree), /仅统计（不设本地用量限制）/u);
+  assert.equal(patchedSnapshots.length, 0);
 });
 
 test("usage.css 静态规范校验：dialog[open]、单一滚动区、窄窗容器查询与减少动态效果", () => {

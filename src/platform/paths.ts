@@ -127,20 +127,55 @@ export function registerProtectedRuntimeDir(dir: string) {
   if (dir && dir.trim()) extraRuntimeDirs.add(resolve(dir));
 }
 
+/** 统一的宿主凭据相对路径规则表（供 hostPathProtection 与 classifyExternalFilePath 共用）。 */
+const CREDENTIAL_HOME_RELATIVE_PATHS = [
+  '.ssh',
+  '.aws',
+  '.kube',
+  '.gnupg',
+  '.azure',
+  '.config/gh',
+  '.config/gcloud',
+  '.docker/config.json',
+  '.npmrc',
+  '.netrc',
+  '.git-credentials',
+  // 本地 Agent 凭据文件
+  '.claude/.credentials.json',
+  '.codex/auth.json',
+  '.gemini/oauth_creds.json',
+  // 系统钥匙串与浏览器 Profile
+  'Library/Keychains',
+  'Library/Application Support/Google/Chrome',
+  'Library/Application Support/Microsoft Edge',
+  'Library/Application Support/BraveSoftware',
+  'Library/Application Support/Firefox/Profiles',
+  '.config/google-chrome',
+  '.config/microsoft-edge',
+  '.config/BraveSoftware',
+  '.mozilla/firefox',
+  'AppData/Local/Google/Chrome/User Data',
+  'AppData/Local/Microsoft/Edge/User Data',
+  'AppData/Local/BraveSoftware/Brave-Browser/User Data',
+  'AppData/Roaming/Mozilla/Firefox/Profiles',
+  'AppData/Local/Microsoft/Credentials',
+  'AppData/Roaming/Microsoft/Credentials',
+  'AppData/Roaming/Microsoft/Protect',
+] as const;
+
+function credentialPathsForHome(home: string): string[] {
+  const paths = CREDENTIAL_HOME_RELATIVE_PATHS.map(rel => join(home, ...rel.split('/')));
+  if (process.platform === 'win32') {
+    paths.push(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'config'));
+  } else {
+    paths.push('/etc/shadow', '/etc/gshadow', '/etc/sudoers', '/etc/sudoers.d');
+  }
+  return paths;
+}
+
 export function hostPathProtection(target: string, protectedHome: string, worktreeRoot?: string): 'runtime' | 'credential' | undefined {
   const runtime = [protectedHome, join(homedir(), '.creaone'), ...extraRuntimeDirs];
-  const credentials = [
-    ...['.ssh', '.aws', '.kube', '.gnupg'].map(name => join(homedir(), name)),
-    join(homedir(), '.docker', 'config.json'),
-    join(homedir(), '.npmrc'),
-    join(homedir(), '.netrc'),
-    join(homedir(), '.git-credentials'),
-  ];
-  if (process.platform === 'win32') {
-    credentials.push(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'config'));
-  } else {
-    credentials.push('/etc/shadow', '/etc/gshadow', '/etc/sudoers', '/etc/sudoers.d');
-  }
+  const credentials = credentialPathsForHome(homedir());
   const canonical = (path: string) => {
     try { return realHostPath(path); } catch { return path; }
   };
@@ -251,7 +286,7 @@ export function classifyExternalFilePath(input: string, protectedHome: string): 
     || normalized.startsWith('/etc/sudoers.d/')) {
     return 'denied';
   }
-  // 跨平台检查受保护运行时目录前缀（纯字符串比较，不触发磁盘探测）。
+  // 跨平台检查受保护运行时与统一凭据规则表前缀（纯字符串比较，不触发磁盘探测）。
   const normBase = (value: string) => value.replaceAll('\\', '/').replace(/\/+$/u, '');
   const cmp = (a: string, b: string) => (isWindowsDrive || process.platform === 'win32')
     ? a.toLowerCase() === b.toLowerCase() || a.toLowerCase().startsWith(b.toLowerCase() + '/')
@@ -260,15 +295,14 @@ export function classifyExternalFilePath(input: string, protectedHome: string): 
     .filter(Boolean)
     .map(normBase);
   if (protectedRoots.some(root => cmp(normalized, root))) return 'denied';
+  const homeNorm = normBase(homedir());
+  const homeCredentialRoots = CREDENTIAL_HOME_RELATIVE_PATHS.map(rel => `${homeNorm}/${rel}`);
+  if (homeCredentialRoots.some(base => cmp(normalized, base))) return 'denied';
   // 本机路径格式再复用现有前缀检查（仍跳过任何磁盘存在性泄露）。
   if ((process.platform === 'win32' ? isWindowsDrive : normalized.startsWith('/')) && !isWindowsDrive === (process.platform !== 'win32')) {
     const resolvedInput = resolve(input);
     const credentialBases = [
-      ...['.ssh', '.aws', '.kube', '.gnupg'].map(name => join(homedir(), name)),
-      join(homedir(), '.docker', 'config.json'),
-      join(homedir(), '.npmrc'),
-      join(homedir(), '.netrc'),
-      join(homedir(), '.git-credentials'),
+      ...credentialPathsForHome(homedir()),
       ...protectedRoots,
     ];
     if (credentialBases.some(base => within(base, resolvedInput))) return 'denied';

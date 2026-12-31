@@ -4,8 +4,7 @@ import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { extname, isAbsolute, join } from 'node:path';
-import { z } from 'zod';
-import { allowOrigin, badRequest, parseByteRange, readBody, send, serveDeliverableVideo, validToken } from './http-helpers.ts';
+import { allowOrigin, badRequest, parseByteRange, send, serveDeliverableVideo, validToken } from './http-helpers.ts';
 import { handleActivityWorkspaceRoutes } from './routes/activity-workspace-routes.ts';
 import { handleStorageRoutes, handleSystemRoutes } from './routes/app-routes.ts';
 import { handleExtensionsRoutes } from './routes/extensions-routes.ts';
@@ -93,6 +92,7 @@ import { PersonalAssistantService } from './personal-assistant-service.ts';
 import { FastshRuntime } from './fastsh.ts';
 import { persistentPermissionGate } from './permission-gate.ts';
 import { SessionTitleService } from './session-title.ts';
+import { resolvePromptBudgetForBinding } from './prompt-budget.ts';
 import { SharedModelRouter } from './shared-model-router.ts';
 import { ProjectControlService } from './project-control.ts';
 import { checkUpdate } from './updater.ts';
@@ -210,6 +210,8 @@ function subdirectories(path: string): string[] {
 }
 
 /** 启动仅绑定回环地址的运行时，并在关闭前中止模型、工具和 SSE。 */
+const SESSION_RUNTIME_DIRS = ['snapshots', 'exports', 'version-content', 'pi-sessions', 'task-outputs'] as const;
+
 export async function startRuntime({
   host, home = dataHome(), port = 0, appPath = process.cwd(), version = VERSION, projectActionExecutor, islandBridgePath,
   updateFetch, requireUpdateSignature, updatePublicKeyPem, onUpdateChecked, onUpdateConfigChanged,
@@ -448,8 +450,8 @@ export async function startRuntime({
   try {
     const sessions = new Set(store.sessions().map(session => session.id));
     attachments.sweep(30, id => sessions.has(id));
-    // 删除会话时清理快照与导出目录是后来才补的：启动时清扫历史残留，只动会话已不存在的目录。
-    for (const kind of ['snapshots', 'exports', 'version-content', 'pi-sessions']) {
+    // 删除会话时清理快照、导出与长输出目录：启动时清扫历史残留，只动会话已不存在的目录。
+    for (const kind of SESSION_RUNTIME_DIRS) {
       for (const name of subdirectories(join(home, kind))) {
         if (isPortablePathSegment(name) && !sessions.has(name)) removeSessionFiles(name);
       }
@@ -744,7 +746,6 @@ export async function startRuntime({
     if ('sessionId' in data) {
       if (type === 'turn_completed' && 'finishReason' in data) {
         if (data.finishReason === 'aborted') queues.pause(data.sessionId, '上一轮已停止');
-        else if (data.stepLimitReached) queues.pause(data.sessionId, '上一轮达到步数上限');
       } else if (type === 'turn_error' && !('recoverable' in data && data.recoverable)) {
         queues.pause(data.sessionId, '上一轮执行失败');
       }
@@ -797,6 +798,7 @@ export async function startRuntime({
   const assistantTools = new AssistantToolController(() => personalAssistant);
   const loop = new AgentLoop(store, snapshots, models, publishTurn, mcp, browser, projectActionExecutor, gate, attachments, taskUsage,
     (id, turnId) => queues.takeInstruction(id, turnId), writer, desktop, undefined, assistantTools, taskBudgetLedger, promptCacheDiagnostics, contextDelivery);
+  loop.setSharedSelectionResolver((connectionId, modelId) => sharedModels.resolveSelection(connectionId, modelId));
   const native = new NativeAdapter(loop, store, models);
   const acpAdapter = ({ envCipher, ...config }: StoredAcpHarness) => new AcpAdapter({
     ...config, envKeys: Object.keys(envCipher).sort(),
@@ -909,7 +911,6 @@ export async function startRuntime({
   const orchestrator: OrchestratorEngine = new OrchestratorEngine({
     store, writer, registry, checkpoints, gate, usage: taskUsage, publish: publishAll, home, island,
     sharedModels, budgetLedger: taskBudgetLedger,
-    ...(Number(process.env.CREAONE_WORKER_TIMEOUT_MS) > 0 ? { workerTimeoutMs: Number(process.env.CREAONE_WORKER_TIMEOUT_MS) } : {}),
     ...(Number(process.env.CREAONE_WORKER_IDLE_TIMEOUT_MS) > 0 ? { workerIdleTimeoutMs: Number(process.env.CREAONE_WORKER_IDLE_TIMEOUT_MS) } : {}),
     isMasterActive: context => agent.isMasterActive(context) ||
       (context.masterHarness === NATIVE_HARNESS &&
@@ -970,6 +971,12 @@ export async function startRuntime({
   });
   dag = new DagWorkflowEngine({
     store, orchestrator, publish: publishAll, projectActionExecutor, budgetLedger: taskBudgetLedger,
+    resolvePromptBudget: ({ sessionId, harnessId, modelBinding }) => {
+      const resolved = resolvePromptBudgetForBinding({
+        sessionId, harnessId, modelBinding, store, models, sharedModels,
+      });
+      return resolved ? { maxInputTokens: resolved.maxInputTokens } : undefined;
+    },
     resolveModelBinding: (harnessId, node, sessionId, nativeModelIds) => sharedModels.resolveModelBinding(harnessId, {
       modelSource: node.modelSource,
       ...(node.sharedConnectionId ? { sharedConnectionId: node.sharedConnectionId } : {}),
@@ -1263,14 +1270,6 @@ export async function startRuntime({
             usageTrackedByRuntime: true,
           };
         }
-        if (settled.data.stepLimitReached === true) {
-          return {
-            status: 'failed', matched: false, anomaly: false,
-            error: '检查轮次达到最大步数上限，未得出结论', summary: '检查达到步数上限',
-            evidence: { sessionId: checkSession.id, turnId, harnessId },
-            usageTrackedByRuntime: true,
-          };
-        }
         const persistedMsg = store.get<{ payloadJson: string }>(
           `SELECT payload_json AS payloadJson FROM events
            WHERE session_id=? AND type='assistant_message' ORDER BY seq DESC LIMIT 1`,
@@ -1523,15 +1522,17 @@ export async function startRuntime({
     if (pipeline.hasActiveRun(id) || dag?.hasActiveRun(id)) throw new ApiError(40301, '该会话已有活跃编排');
   }
 
-  /** 仅清理运行时目录下属于该会话的快照备份与导出文件。 */
+  /** 仅清理运行时目录下属于该会话的快照备份、导出与任务长输出文件。 */
   function removeSessionFiles(id: string) {
     if (!isPortablePathSegment(id)) return;
-    for (const kind of ['snapshots', 'exports', 'version-content', 'pi-sessions']) {
+    for (const kind of SESSION_RUNTIME_DIRS) {
       try {
         const directory = workspacePath(home, join(kind, id), true);
         if (fileInfo(directory)?.isDirectory()) rmSync(directory, { recursive: true, force: true });
-      } catch {
-        // 跳过不安全或无法访问的目录，继续清理其他会话数据。
+      } catch (error) {
+        // 跳过不安全或无法访问的目录并记录中文告警，继续清理其他目录并在下次启动补清。
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn(`[creaone] 清理会话 ${id} 的运行时目录 ${kind} 失败（将在下次启动补清）：${message}`);
       }
     }
   }
@@ -1748,35 +1749,9 @@ export async function startRuntime({
 
     if (resource === 'task-budgets' && id && count === 3) {
       const logicalTaskId = decodeURIComponent(id);
-      if (action === 'limits' && method === 'PUT') {
-        const body = await readBody(req, z.strictObject({
-          maxCostUsd: z.number().min(0.0001).max(10_000).nullable().optional(),
-          reason: z.string().max(240).optional(),
-        }));
-        const costConfig = store.costDisplayConfig();
-        const rateStatus = exchangeRates.getStatus(costConfig);
-        send(res, taskBudgetLedger.configureBudget(logicalTaskId, body, {
-          targetCurrency: costConfig.displayCurrency,
-          fallbackRates: rateStatus.rates,
-        }));
-        return;
-      }
-      if (action === 'increase' && method === 'POST') {
-        const body = await readBody(req, z.strictObject({
-          addedCostUsd: z.number().min(0.0001).max(10_000).optional(),
-          reason: z.string().max(240).optional(),
-        }));
-        const costConfig = store.costDisplayConfig();
-        const rateStatus = exchangeRates.getStatus(costConfig);
-        send(res, taskBudgetLedger.increaseBudget(logicalTaskId, body, {
-          targetCurrency: costConfig.displayCurrency,
-          fallbackRates: rateStatus.rates,
-        }));
-        return;
-      }
       if (action === 'diagnostics' && method === 'GET') {
         const report = taskBudgetLedger.exportDiagnostics(logicalTaskId, version);
-        if (!report) throw new ApiError(40401, '未找到对应的任务预算诊断记录');
+        if (!report) throw new ApiError(40401, '未找到对应的任务用量诊断记录');
         send(res, report);
         return;
       }

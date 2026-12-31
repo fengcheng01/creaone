@@ -274,3 +274,26 @@ test('运行时通过 L1 工具调用搜索正文，并把结果返回给模型'
   const modelResult = fake.contexts.at(-1).messages.find(message => message.role === 'tool');
   assert.deepEqual(JSON.parse(modelResult.content).output, result.output);
 });
+
+test('E-1：search_text 跳过敏感文件并豁免 .env.example，hostPathProtection 保护 gh/Keychain 等凭据', async t => {
+  const { root, files } = fixture(t);
+  const needle = 'CREAONE_E1_MARKER';
+  writeFileSync(join(root, '.env'), `SECRET=${needle}\n`);
+  writeFileSync(join(root, '.env.local'), `SECRET=${needle}\n`);
+  writeFileSync(join(root, '.env.example'), `EXAMPLE=${needle}\n`);
+  writeFileSync(join(root, 'server.key'), `${needle}\n`);
+  writeFileSync(join(root, 'id_ed25519'), `${needle}\n`);
+  const result = await files.searchText({ query: needle });
+  assert.deepEqual(result.matches.map(item => item.path), ['.env.example']);
+
+  const { hostPathProtection, classifyExternalFilePath } = await import('../src/platform/paths.ts');
+  const { homedir } = await import('node:os');
+  const ghPath = join(homedir(), '.config', 'gh', 'hosts.yml');
+  const keychainPath = join(homedir(), 'Library', 'Keychains', 'login.keychain-db');
+  const claudeCred = join(homedir(), '.claude', '.credentials.json');
+  assert.equal(hostPathProtection(ghPath, join(homedir(), '.creaone')), 'credential');
+  assert.equal(hostPathProtection(keychainPath, join(homedir(), '.creaone')), 'credential');
+  assert.equal(hostPathProtection(claudeCred, join(homedir(), '.creaone')), 'credential');
+  assert.equal(classifyExternalFilePath(ghPath, join(homedir(), '.creaone')), 'denied');
+  assert.equal(classifyExternalFilePath(keychainPath, join(homedir(), '.creaone')), 'denied');
+});

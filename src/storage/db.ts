@@ -381,10 +381,11 @@ export type StoredAgentTask = AgentTaskRecord & {
   worktreeRepoId?: string | null;
   worktreeInstanceId?: string | null;
 };
-type AgentTaskRow = Omit<StoredAgentTask, 'files' | 'draft' | 'usage' | 'fileScope' | 'outOfScopeFiles' | 'modelSource' | 'sharedConnectionId' | 'providerName' | 'connectionName'> & {
+type AgentTaskRow = Omit<StoredAgentTask, 'files' | 'draft' | 'usage' | 'fileScope' | 'outOfScopeFiles' | 'modelSource' | 'sharedConnectionId' | 'providerName' | 'connectionName' | 'outputRef'> & {
   filesJson: string; draftJson: string | null;
   usageJson: string | null; fileScopeJson: string | null; outOfScopeFilesJson: string | null; approvalCount: number;
   modelSource: string | null; sharedConnectionId: string | null; providerName: string | null; connectionName: string | null;
+  outputRefJson: string | null;
 };
 type CreateAgentTask = Pick<StoredAgentTask, 'id' | 'sessionId' | 'parentTurnId' | 'masterHarness' | 'workerHarness' |
   'role' | 'taskPrompt' | 'mode' | 'modelId'> & Pick<StoredAgentTask, 'fileScope' | 'modelSource' | 'sharedConnectionId' | 'providerName' | 'connectionName'>;
@@ -395,14 +396,15 @@ const taskColumns = 'id, session_id AS sessionId, parent_turn_id AS parentTurnId
   'error_message AS errorMessage, files_json AS filesJson, created_at AS createdAt, started_at AS startedAt, ' +
   'finished_at AS finishedAt, merged_at AS mergedAt, draft_json AS draftJson, usage_json AS usageJson, ' +
   'file_scope_json AS fileScopeJson, out_of_scope_files_json AS outOfScopeFilesJson, approval_count AS approvalCount, denial_reason AS denialReason, ' +
-  'model_source AS modelSource, shared_connection_id AS sharedConnectionId, provider_name AS providerName, connection_name AS connectionName';
+  'model_source AS modelSource, shared_connection_id AS sharedConnectionId, provider_name AS providerName, connection_name AS connectionName, ' +
+  'output_ref_json AS outputRefJson';
 const mutableTaskColumns = {
   status: 'status', worktreePath: 'worktree_path', worktreeBranch: 'worktree_branch', baseTree: 'base_tree',
   worktreeRepoId: 'worktree_repo_id', worktreeInstanceId: 'worktree_instance_id',
   summary: 'summary', errorMessage: 'error_message', files: 'files_json', startedAt: 'started_at',
   finishedAt: 'finished_at', mergedAt: 'merged_at', draft: 'draft_json',
   usage: 'usage_json', fileScope: 'file_scope_json', outOfScopeFiles: 'out_of_scope_files_json',
-  approvalCount: 'approval_count', denialReason: 'denial_reason',
+  approvalCount: 'approval_count', denialReason: 'denial_reason', outputRef: 'output_ref_json',
 } as const;
 
 type WorkflowJsonKey = 'profileSnapshot' | 'reviews' | 'reviewAttempts' | 'stages' | 'checkpointIds' | 'recoveryRecords' | 'planApproval' | 'attachments';
@@ -460,12 +462,13 @@ function parseJsonColumn<T>(value: string | null): T | undefined {
 
 function taskValue({
   filesJson, draftJson, usageJson, fileScopeJson, outOfScopeFilesJson, approvalCount,
-  modelSource, sharedConnectionId, providerName, connectionName, ...task
+  modelSource, sharedConnectionId, providerName, connectionName, outputRefJson, ...task
 }: AgentTaskRow): StoredAgentTask {
   const draft = draftJson ? JSON.parse(draftJson) as StoredAgentTask['draft'] : undefined;
   const usage = parseJsonColumn<StoredAgentTask['usage']>(usageJson);
   const fileScope = parseJsonColumn<string[]>(fileScopeJson);
   const outOfScopeFiles = parseJsonColumn<string[]>(outOfScopeFilesJson);
+  const outputRef = parseJsonColumn<StoredAgentTask['outputRef']>(outputRefJson);
   const source = modelSource === 'native' || modelSource === 'creaone' ? modelSource : undefined;
   return {
     ...task, approvalCount: Number.isInteger(approvalCount) && approvalCount >= 0 ? approvalCount : 0,
@@ -477,6 +480,7 @@ function taskValue({
     ...(connectionName ? { connectionName } : {}),
     ...(draft ? { draft } : {}), ...(usage ? { usage } : {}), ...(fileScope ? { fileScope } : {}),
     ...(outOfScopeFiles ? { outOfScopeFiles } : {}),
+    ...(outputRef ? { outputRef } : {}),
   };
 }
 
@@ -2093,6 +2097,22 @@ export class Store extends DatabaseConnection {
     return row && checkpointValue(row);
   }
 
+  /** 返回指定会话与轮次/任务的全部检查点记录（含 after_tree 为空的未完成占位记录）。 */
+  turnCheckpoints(sessionId: string, turnId: string) {
+    return this.all<CheckpointRow>(
+      'SELECT ' + checkpointColumns + ' FROM git_checkpoints WHERE session_id=? AND turn_id=? ORDER BY created_at ASC, rowid ASC',
+      sessionId, turnId,
+    ).map(checkpointValue);
+  }
+
+  /** 返回指定会话与任务的全部检查点历史（含主记录及 __attempt_* 独立重试记录）。 */
+  taskCheckpoints(sessionId: string, taskId: string) {
+    return this.all<CheckpointRow>(
+      'SELECT ' + checkpointColumns + ' FROM git_checkpoints WHERE session_id=? AND (turn_id=? OR turn_id LIKE ?) ORDER BY created_at ASC, rowid ASC',
+      sessionId, taskId, `${taskId}__attempt_%`,
+    ).map(checkpointValue);
+  }
+
   insertCheckpoint(row: CheckpointRecord) {
     this.run(
       'INSERT INTO git_checkpoints(id, session_id, turn_id, harness_id, repo_root, repo_id, before_ref, before_tree, after_ref, after_tree, files_json, reverted, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
@@ -2147,7 +2167,7 @@ export class Store extends DatabaseConnection {
     if (keys.length) {
       const jsonKeys = new Set<string>(['usage', 'fileScope', 'outOfScopeFiles']);
       this.run('UPDATE agent_tasks SET ' + keys.map(key => mutableTaskColumns[key] + '=?').join(',') + ' WHERE id=?',
-        ...keys.map(key => key === 'draft' ? (patch.draft ? JSON.stringify(patch.draft) : null)
+        ...keys.map(key => key === 'draft' || key === 'outputRef' ? (patch[key] ? JSON.stringify(patch[key]) : null)
           : key === 'files' || jsonKeys.has(key) ? JSON.stringify(patch[key])
           : patch[key] as string | number | null), taskId);
     }
@@ -3707,9 +3727,16 @@ export class Store extends DatabaseConnection {
   /**
    * 对话与交接专用的轻量投影。只读取正文、压缩点、文件名和验证摘要，
    * 不把大段工具输出、Diff 或快照正文载入主线程。
+   * 常规调用方传 `{ includeFailureDiagnostics: false }` 跳过 SQL 层 stdout/stderr 提取，
+   * 仅在任务状态恢复需要时通过 `hydrateConversationFailureDiagnostics` 按需批量补取。
    */
-  conversationEvents(sessionId: string, afterSeq = 0): HistoryEvent[] {
+  conversationEvents(
+    sessionId: string,
+    afterSeq = 0,
+    options?: { includeFailureDiagnostics?: boolean },
+  ): HistoryEvent[] {
     this.session(sessionId);
+    const includeFailureDiagnostics = options?.includeFailureDiagnostics ?? true;
     type Row = {
       id: string; seq: number; role: Role; type: HistoryEvent['type']; createdAt: string; content: string | null; turnId: string | null;
       replyToMessageId: string | null;
@@ -3841,26 +3868,26 @@ export class Store extends DatabaseConnection {
           THEN json_extract(payload_json,'$.output.aggregatedOutput') END AS outputAggregatedOutput,
         CASE WHEN type='tool_result' AND json_type(payload_json,'$.output.errorMessage')='text'
           THEN json_extract(payload_json,'$.output.errorMessage') END AS outputErrorMessage,
-        CASE WHEN type='tool_result' AND json_type(payload_json,'$.output.stdout')='text'
+        CASE WHEN ${includeFailureDiagnostics ? 1 : 0}=1 AND type='tool_result' AND json_type(payload_json,'$.output.stdout')='text'
           AND (json_extract(payload_json,'$.ok')=0 OR json_extract(payload_json,'$.output.timedOut')=1
             OR coalesce(json_extract(payload_json,'$.output.exitCode'),json_extract(payload_json,'$.output.exit_code'),0)<>0)
           THEN CASE WHEN length(json_extract(payload_json,'$.output.stdout'))<=65536
             THEN json_extract(payload_json,'$.output.stdout')
             ELSE substr(json_extract(payload_json,'$.output.stdout'),1,49152) END
         END AS outputStdoutHead,
-        CASE WHEN type='tool_result' AND json_type(payload_json,'$.output.stdout')='text'
+        CASE WHEN ${includeFailureDiagnostics ? 1 : 0}=1 AND type='tool_result' AND json_type(payload_json,'$.output.stdout')='text'
           AND (json_extract(payload_json,'$.ok')=0 OR json_extract(payload_json,'$.output.timedOut')=1
             OR coalesce(json_extract(payload_json,'$.output.exitCode'),json_extract(payload_json,'$.output.exit_code'),0)<>0)
           AND length(json_extract(payload_json,'$.output.stdout'))>65536
           THEN substr(json_extract(payload_json,'$.output.stdout'),-16384) END AS outputStdoutTail,
-        CASE WHEN type='tool_result' AND json_type(payload_json,'$.output.stderr')='text'
+        CASE WHEN ${includeFailureDiagnostics ? 1 : 0}=1 AND type='tool_result' AND json_type(payload_json,'$.output.stderr')='text'
           AND (json_extract(payload_json,'$.ok')=0 OR json_extract(payload_json,'$.output.timedOut')=1
             OR coalesce(json_extract(payload_json,'$.output.exitCode'),json_extract(payload_json,'$.output.exit_code'),0)<>0)
           THEN CASE WHEN length(json_extract(payload_json,'$.output.stderr'))<=65536
             THEN json_extract(payload_json,'$.output.stderr')
             ELSE substr(json_extract(payload_json,'$.output.stderr'),1,49152) END
         END AS outputStderrHead,
-        CASE WHEN type='tool_result' AND json_type(payload_json,'$.output.stderr')='text'
+        CASE WHEN ${includeFailureDiagnostics ? 1 : 0}=1 AND type='tool_result' AND json_type(payload_json,'$.output.stderr')='text'
           AND (json_extract(payload_json,'$.ok')=0 OR json_extract(payload_json,'$.output.timedOut')=1
             OR coalesce(json_extract(payload_json,'$.output.exitCode'),json_extract(payload_json,'$.output.exit_code'),0)<>0)
           AND length(json_extract(payload_json,'$.output.stderr'))>65536
@@ -4020,7 +4047,7 @@ export class Store extends DatabaseConnection {
         const command = safeField(row.resultCommand, 512);
         const commandOrPath = safeField(row.resultCommandOrPath, 512);
         let derivedErrorMessage = '';
-        if (row.outputErrorMessage === null) {
+        if (includeFailureDiagnostics && row.outputErrorMessage === null) {
           const stdout = conversationFailureEvidence(row.outputStdoutHead, row.outputStdoutTail);
           const stderr = conversationFailureEvidence(row.outputStderrHead, row.outputStderrTail);
           const bestStdio = stderr.score > stdout.score || (stderr.score === stdout.score && !stdout.line && stderr.line)
@@ -4101,6 +4128,78 @@ export class Store extends DatabaseConnection {
       }
       return { id: row.id, sessionId, seq: Number(row.seq), role: row.role, type: row.type, payload, createdAt: row.createdAt };
     });
+  }
+
+  /** 按需为失败工具结果事件批量补取脱敏后的诊断摘要，仅用于任务状态恢复等按需场景。 */
+  hydrateConversationFailureDiagnostics(
+    sessionId: string,
+    events: HistoryEvent[],
+    options?: { afterSeq?: number },
+  ): void {
+    const afterSeq = options?.afterSeq ?? 0;
+    const targets = new Map<string, HistoryEvent>();
+    for (const event of events) {
+      if (event.type !== 'tool_result' || event.seq <= afterSeq) continue;
+      const output = (event.payload.output && typeof event.payload.output === 'object')
+        ? event.payload.output as Record<string, unknown>
+        : undefined;
+      if (!output || typeof output.errorMessage === 'string') continue;
+      const exitCode = typeof output.exitCode === 'number' ? output.exitCode
+        : typeof output.exit_code === 'number' ? output.exit_code : 0;
+      const failed = event.payload.ok === false || output.timedOut === true || exitCode !== 0;
+      if (failed) targets.set(event.id, event);
+    }
+    if (!targets.size) return;
+    type DiagnosticRow = {
+      id: string;
+      outputAggregatedOutput: string | null;
+      outputStdoutHead: string | null;
+      outputStdoutTail: string | null;
+      outputStderrHead: string | null;
+      outputStderrTail: string | null;
+    };
+    const ids = [...targets.keys()];
+    for (let i = 0; i < ids.length; i += 200) {
+      const batch = ids.slice(i, i + 200);
+      const placeholders = batch.map(() => '?').join(',');
+      const rows = this.all<DiagnosticRow>(`
+        SELECT id,
+          CASE WHEN json_type(payload_json,'$.output.aggregatedOutput')='text'
+            THEN json_extract(payload_json,'$.output.aggregatedOutput') END AS outputAggregatedOutput,
+          CASE WHEN json_type(payload_json,'$.output.stdout')='text'
+            THEN CASE WHEN length(json_extract(payload_json,'$.output.stdout'))<=65536
+              THEN json_extract(payload_json,'$.output.stdout')
+              ELSE substr(json_extract(payload_json,'$.output.stdout'),1,49152) END
+          END AS outputStdoutHead,
+          CASE WHEN json_type(payload_json,'$.output.stdout')='text'
+            AND length(json_extract(payload_json,'$.output.stdout'))>65536
+            THEN substr(json_extract(payload_json,'$.output.stdout'),-16384) END AS outputStdoutTail,
+          CASE WHEN json_type(payload_json,'$.output.stderr')='text'
+            THEN CASE WHEN length(json_extract(payload_json,'$.output.stderr'))<=65536
+              THEN json_extract(payload_json,'$.output.stderr')
+              ELSE substr(json_extract(payload_json,'$.output.stderr'),1,49152) END
+          END AS outputStderrHead,
+          CASE WHEN json_type(payload_json,'$.output.stderr')='text'
+            AND length(json_extract(payload_json,'$.output.stderr'))>65536
+            THEN substr(json_extract(payload_json,'$.output.stderr'),-16384) END AS outputStderrTail
+        FROM events
+        WHERE session_id=? AND type='tool_result' AND id IN (${placeholders})
+      `, sessionId, ...batch);
+      for (const row of rows) {
+        const stdout = conversationFailureEvidence(row.outputStdoutHead, row.outputStdoutTail);
+        const stderr = conversationFailureEvidence(row.outputStderrHead, row.outputStderrTail);
+        const bestStdio = stderr.score > stdout.score || (stderr.score === stdout.score && !stdout.line && stderr.line)
+          ? stderr : stdout;
+        const aggregated = conversationFailureEvidence(row.outputAggregatedOutput, null);
+        if (bestStdio.line && (!row.outputAggregatedOutput?.trim() || bestStdio.score > aggregated.score)) {
+          const event = targets.get(row.id);
+          const output = event?.payload.output as Record<string, unknown> | undefined;
+          if (output && typeof output.errorMessage !== 'string') {
+            output.errorMessage = redactSensitiveText(bestStdio.line).slice(0, 2000);
+          }
+        }
+      }
+    }
   }
 
   hasExternalTurnStarted(sessionId: string) {
@@ -4679,7 +4778,7 @@ export class Store extends DatabaseConnection {
       JSON.stringify(overrides));
   }
 
-  /** 写入或清除（tokens=0）单个模型的上下文窗口手动覆盖 */
+  /** 写入或清除（tokens=0）单个模型的上下文窗口手动覆盖，并同步更新新表 model_spec_overrides 中对应分桶避免锁死。 */
   setModelContextOverride(providerId: string, modelId: string, tokens: number) {
     return this.transaction(() => {
       const overrides = this.modelContextOverrides();
@@ -4690,6 +4789,47 @@ export class Store extends DatabaseConnection {
       if (Object.keys(models).length) overrides[providerId] = models;
       else delete overrides[providerId];
       this.saveModelContextOverrides(overrides);
+      if (modelId !== '*') {
+        const row = this.get<{ json: string }>(
+          "SELECT override_json AS json FROM model_spec_overrides WHERE provider_id=? AND connection_id='provider' AND model_id=?",
+          providerId, modelId,
+        );
+        if (row) {
+          try {
+            const current = JSON.parse(row.json) as ModelSpecOverrideRecord;
+            const locked = new Set(current.lockedFields ?? []);
+            const next: ModelSpecOverrideRecord = { ...current };
+            if (value === undefined) {
+              delete next.totalContextWindow;
+              locked.delete('totalContextWindow');
+            } else {
+              next.totalContextWindow = value;
+              locked.add('totalContextWindow');
+            }
+            next.lockedFields = [...locked];
+            const hasRemaining = next.totalContextWindow !== undefined
+              || next.maxInputTokens !== undefined
+              || next.maxOutputTokens !== undefined
+              || next.supportsVision !== undefined
+              || next.supportsTools !== undefined
+              || next.supportsStructuredOutput !== undefined
+              || next.supportsReasoning !== undefined
+              || next.reasoningLevels !== undefined
+              || next.lockedFields.length > 0;
+            if (!hasRemaining) {
+              this.run(
+                "DELETE FROM model_spec_overrides WHERE provider_id=? AND connection_id='provider' AND model_id=?",
+                providerId, modelId,
+              );
+            } else {
+              this.run(
+                "UPDATE model_spec_overrides SET override_json=?, updated_at=? WHERE provider_id=? AND connection_id='provider' AND model_id=?",
+                JSON.stringify({ ...next, updatedAt: new Date().toISOString() }), new Date().toISOString(), providerId, modelId,
+              );
+            }
+          } catch { /* 旧 JSON 无法解析时不阻塞主覆盖写入 */ }
+        }
+      }
       return overrides;
     });
   }

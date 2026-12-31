@@ -646,7 +646,7 @@ export const DagStudioOverlay: React.FC<Props> = ({
       if (!to || current.reworkRules.some(rule => rule.from === from && rule.to === to)) return current;
       return {
         ...current,
-        reworkRules: [...current.reworkRules, { id: newId("rework"), from, to, maxReturns: 2, label: "未通过时返工" }],
+        reworkRules: [...current.reworkRules, { id: newId("rework"), from, to, label: "未通过时返工" }],
       };
     });
   };
@@ -2201,10 +2201,9 @@ export const DagStudioOverlay: React.FC<Props> = ({
                 <DagField label="输出格式" wide><input value={selectedNode.outputFormat} onChange={event => patchNode(selectedNode.id, { outputFormat: event.target.value })} /></DagField>
                 <DagField label="分工目标节点 ID" wide><input value={selectedNode.assignmentTargets.join(",")} onChange={event => patchNode(selectedNode.id, { assignmentTargets: event.target.value.split(",").map(value => value.trim()).filter(Boolean) })} placeholder="用逗号分隔" /></DagField>
                 {selectedNode.outputMode === "review" && <div className="dag-rework-editor">
-                  <div className="dag-section-title"><span>未通过时允许返工</span><small>自动返工受目标与次数限制</small></div>
+                  <div className="dag-section-title"><span>未通过时允许返工</span><small>仅允许返工到已授权的上游节点</small></div>
                   {workflow.reworkRules.filter(rule => rule.from === selectedNode.id).map(rule => <div key={rule.id} className="dag-rework-row">
                     <Select aria-label="返工目标" value={rule.to} onChange={event => patchReworkRule(rule.id, { to: event.target.value })}>{validation.ancestors[selectedNode.id]?.map(nodeId => workflow.nodes.find(node => node.id === nodeId)).filter((node): node is DagNode => Boolean(node && node.kind === "agent" && node.access !== "read_only")).map(node => <Select.Option key={node.id} value={node.id}>{node.title}</Select.Option>)}</Select>
-                    <input aria-label="最大返工次数" type="number" min={1} max={10} value={rule.maxReturns} onChange={event => patchReworkRule(rule.id, { maxReturns: Math.max(1, Math.min(10, Number(event.target.value) || 1)) })} />
                     <button className="dag-icon-button is-small is-danger" type="button" aria-label={`删除返工规则 ${rule.label}`} onClick={() => setWorkflow({ ...workflow, reworkRules: workflow.reworkRules.filter(item => item.id !== rule.id) })}><X size={14} /></button>
                   </div>)}
                   {(() => {

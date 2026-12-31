@@ -1022,7 +1022,7 @@ test("P1-08 & P1-09 PersonalAssistantPage：清空项目禁用确认禁回退、
     return Boolean(btn?.props?.disabled);
   }, "清空项目后确认按钮必须禁用");
 
-  // 打开设置弹窗（轻量 hooks 运行时不自动递归子组件，需挂载返回的 AssistantSettingsDialog 元素检查）。
+  // 打开设置弹窗：确认不再渲染已退役的每日成本/时长/主动次数上限与超限策略控件。
   const settingsBtn = findElement(runtime.tree, node => node.type === "button" && textContent(node).includes("助手设置"));
   settingsBtn.props.onClick();
   await waitFor(() => Boolean(findElement(runtime.tree, node => typeof node.type === "function" && node.type.name === "AssistantSettingsDialog")), "打开设置弹窗");
@@ -1030,9 +1030,10 @@ test("P1-08 & P1-09 PersonalAssistantPage：清空项目禁用确认禁回退、
   const dialogRuntime = createHookRuntime();
   globalThis.__projectControlHooks = dialogRuntime;
   dialogRuntime.mount(dialogEl.type, dialogEl.props);
-  const costInput = findElement(dialogRuntime.tree, node => node.type === "input" && node.props?.min === 0.01);
-  assert.ok(costInput, "应渲染每日成本上限输入框");
-  assert.equal(costInput.props.step, 0.01, "成本输入框步长必须支持分位精度 0.01");
+  assert.equal(findElement(dialogRuntime.tree, node => node.type === "input" && node.props?.min === 0.01), null, "不应再渲染每日成本上限输入框");
+  assert.ok(!textContent(dialogRuntime.tree).includes("超限处理策略"), "不应再渲染超限处理策略");
+  assert.ok(!textContent(dialogRuntime.tree).includes("仅在预算充足时"), "不应再包含旧预算提示文案");
+  assert.ok(textContent(dialogRuntime.tree).includes("启用定期整理记忆"), "应保留独立的记忆整理开关");
   dialogRuntime.unmount();
   globalThis.__projectControlHooks = runtime;
 

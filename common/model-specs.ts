@@ -147,6 +147,8 @@ export interface ContextWindowResolution {
 export interface ResolveContextWindowInput {
   modelId: string;
   userOverride?: number;
+  userMaxInputTokens?: number;
+  userMaxOutputTokens?: number;
   providerDefault?: number;
   discovered?: number | ModelConnectionMetadata;
   defaultMaxOutputTokens?: number;
@@ -677,11 +679,19 @@ function effectiveInputLimit(
   official: OfficialModelSpec | undefined,
   modelsDevEntry: ModelsDevCatalogEntry | undefined,
   defaultMaxOutputTokens: number | undefined,
+  userMaxInputTokens: number | undefined,
+  userMaxOutputTokens: number | undefined,
 ) {
-  if (budgetMode === 'input') return tokens;
-  const maxOutput = metadata?.maxOutputTokens ?? official?.maxOutputTokens ?? modelsDevEntry?.maxOutputTokens ?? defaultMaxOutputTokens;
+  const maxOutput = userMaxOutputTokens ?? metadata?.maxOutputTokens ?? official?.maxOutputTokens ?? modelsDevEntry?.maxOutputTokens ?? defaultMaxOutputTokens;
+  if (budgetMode === 'input') {
+    return userMaxInputTokens !== undefined ? Math.min(tokens, userMaxInputTokens) : tokens;
+  }
   const capacity = inputCapacityForTotalWindow(tokens, maxOutput);
-  // 只有同一优先级来源声明的输入限额才能约束有效预算；用户覆盖与供应商默认不再被低级规格或旧接口值压低。
+  // 用户手动锁定的最大输入具有最高优先级；否则仅同一优先级来源声明的输入限额约束有效预算，
+  // 避免用户覆盖与供应商默认被低级规格或旧接口值压低。
+  if (userMaxInputTokens !== undefined) {
+    return Math.min(capacity, userMaxInputTokens);
+  }
   const declaredInput = source === 'discovered'
     ? metadata?.maxInputTokens
     : source === 'official'
@@ -702,16 +712,18 @@ function resolution(
   modelsDevEntry: ModelsDevCatalogEntry | undefined,
   estimated: boolean,
   defaultMaxOutputTokens: number | undefined,
+  userMaxInputTokens: number | undefined,
+  userMaxOutputTokens: number | undefined,
   extra: Partial<ContextWindowResolution> = {},
 ): ContextWindowResolution {
-  const maxOutputTokens = metadata?.maxOutputTokens ?? official?.maxOutputTokens ?? modelsDevEntry?.maxOutputTokens;
-  const declaredInput = source === 'discovered'
+  const maxOutputTokens = userMaxOutputTokens ?? metadata?.maxOutputTokens ?? official?.maxOutputTokens ?? modelsDevEntry?.maxOutputTokens;
+  const declaredInput = userMaxInputTokens ?? (source === 'discovered'
     ? metadata?.maxInputTokens
     : source === 'official'
       ? official?.maxInputTokens
       : source === 'models_dev'
         ? modelsDevEntry?.maxInputTokens
-        : undefined;
+        : undefined);
   const totalContextWindow = budgetMode === 'total' && source !== 'fallback'
     ? (source === 'discovered' ? metadata?.totalContextWindow : tokens)
     : undefined;
@@ -727,6 +739,7 @@ function resolution(
       ? { theoreticalMaxContextWindow: metadata.theoreticalMaxContextWindow } : {}),
     effectiveInputLimit: effectiveInputLimit(
       tokens, budgetMode, source, metadata, official, modelsDevEntry, defaultMaxOutputTokens,
+      userMaxInputTokens, userMaxOutputTokens,
     ),
     estimated,
     ...(official?.verifiedAt ? { updatedAt: official.verifiedAt } : {}),
@@ -747,13 +760,16 @@ function routingNote(metadata: ModelConnectionMetadata | undefined) {
 export function resolveContextWindow(input: ResolveContextWindowInput): ContextWindowResolution {
   const metadata = metadataFromInput(input.discovered);
   const defaultMaxOutputTokens = normalizeContextWindowTokens(input.defaultMaxOutputTokens);
+  const userMaxInputTokens = normalizeContextWindowTokens(input.userMaxInputTokens);
+  const userMaxOutputTokens = normalizeContextWindowTokens(input.userMaxOutputTokens);
   const normalizedId = (input.modelId ?? '').trim().toLowerCase();
   const isDynamic = normalizedId ? isDynamicRoutingModel(normalizedId, metadata) : false;
   const official = normalizedId && !isDynamic ? officialSpecFor(normalizedId, input.provider) : undefined;
   const modelsDevEntry = !isDynamic ? input.modelsDevEntry : undefined;
   const userOverride = normalizeContextWindowTokens(input.userOverride);
   if (userOverride !== undefined) {
-    return resolution(userOverride, 'user', '用户手动覆盖', 'total', metadata, official, modelsDevEntry, false, defaultMaxOutputTokens);
+    return resolution(userOverride, 'user', '用户手动覆盖', 'total', metadata, official, modelsDevEntry, false,
+      defaultMaxOutputTokens, userMaxInputTokens, userMaxOutputTokens);
   }
   if (metadata.totalContextWindow !== undefined) {
     const conflict = official?.totalContextWindow && official.totalContextWindow !== metadata.totalContextWindow
@@ -769,6 +785,8 @@ export function resolveContextWindow(input: ResolveContextWindowInput): ContextW
       modelsDevEntry,
       false,
       defaultMaxOutputTokens,
+      userMaxInputTokens,
+      userMaxOutputTokens,
       conflict ? { conflict } : {},
     );
   }
@@ -783,12 +801,15 @@ export function resolveContextWindow(input: ResolveContextWindowInput): ContextW
       modelsDevEntry,
       false,
       defaultMaxOutputTokens,
+      userMaxInputTokens,
+      userMaxOutputTokens,
     );
   }
   const providerDefault = normalizeContextWindowTokens(input.providerDefault);
   if (providerDefault !== undefined) {
     return resolution(
-      providerDefault, 'provider', '供应商默认配置', 'total', metadata, official, modelsDevEntry, false, defaultMaxOutputTokens,
+      providerDefault, 'provider', '供应商默认配置', 'total', metadata, official, modelsDevEntry, false,
+      defaultMaxOutputTokens, userMaxInputTokens, userMaxOutputTokens,
     );
   }
   const officialTokens = official?.totalContextWindow ?? official?.maxInputTokens;
@@ -803,6 +824,8 @@ export function resolveContextWindow(input: ResolveContextWindowInput): ContextW
       modelsDevEntry,
       false,
       defaultMaxOutputTokens,
+      userMaxInputTokens,
+      userMaxOutputTokens,
     );
   }
   const devTokens = modelsDevEntry?.totalContextWindow ?? modelsDevEntry?.maxInputTokens;
@@ -817,12 +840,14 @@ export function resolveContextWindow(input: ResolveContextWindowInput): ContextW
       modelsDevEntry,
       false,
       defaultMaxOutputTokens,
+      userMaxInputTokens,
+      userMaxOutputTokens,
       input.modelsDevUpdatedAt ? { updatedAt: input.modelsDevUpdatedAt } : {},
     );
   }
   return resolution(
     FALLBACK_CONTEXT_WINDOW, 'fallback', '规格未知 · 临时预算 128K', 'total', metadata, official, modelsDevEntry, true,
-    defaultMaxOutputTokens,
+    defaultMaxOutputTokens, userMaxInputTokens, userMaxOutputTokens,
   );
 }
 
@@ -1066,6 +1091,12 @@ export function resolveUnifiedModelSpec(input: ResolveUnifiedModelSpecInput): Un
       authoritative: true,
     },
     {
+      value: normalizeContextWindowTokens(input.providerDefaultContext),
+      source: 'provider_default',
+      confidence: 'medium',
+      detail: '供应商默认上下文窗口',
+    },
+    {
       value: official?.totalContextWindow,
       source: 'official_spec',
       confidence: 'high',
@@ -1080,12 +1111,6 @@ export function resolveUnifiedModelSpec(input: ResolveUnifiedModelSpecInput): Un
       updatedAt: input.modelsDevUpdatedAt,
       detail: input.modelsDevMatch?.detail,
       authoritative: true,
-    },
-    {
-      value: normalizeContextWindowTokens(input.providerDefaultContext),
-      source: 'provider_default',
-      confidence: 'medium',
-      detail: '供应商默认上下文窗口',
     },
   ]);
 
@@ -1170,25 +1195,18 @@ export function resolveUnifiedModelSpec(input: ResolveUnifiedModelSpecInput): Un
   const contextResolution = resolveContextWindow({
     modelId: identity.modelId,
     userOverride: userTotalContext,
+    userMaxInputTokens: userMaxInput,
+    userMaxOutputTokens: userMaxOutput,
     providerDefault: input.providerDefaultContext,
     discovered,
-    defaultMaxOutputTokens: maxOutputTokens.value,
+    defaultMaxOutputTokens: normalizeContextWindowTokens(input.defaultMaxOutputTokens),
     provider: input.provider,
     modelsDevEntry: devEntry,
     modelsDevUpdatedAt: input.modelsDevUpdatedAt,
   });
 
-  // 区分总上下文与最大输入，避免在纯输入限额模式下重复扣除最大输出；用户锁定的输出上限优先于官方默认。
-  let effectiveInputLimit = contextResolution.effectiveInputLimit ?? contextResolution.tokens;
-  if (userMaxInput !== undefined) {
-    effectiveInputLimit = totalContextWindow.value !== undefined
-      ? Math.min(userMaxInput, inputCapacityForTotalWindow(totalContextWindow.value, maxOutputTokens.value))
-      : userMaxInput;
-  } else if (contextResolution.budgetMode === 'input') {
-    effectiveInputLimit = contextResolution.tokens;
-  } else if (userMaxOutput !== undefined && totalContextWindow.value !== undefined) {
-    effectiveInputLimit = inputCapacityForTotalWindow(totalContextWindow.value, userMaxOutput);
-  }
+  // 直接复用统一窗口解析的 effectiveInputLimit，确保与运行时 resolveContextWindow 完全一致。
+  const effectiveInputLimit = contextResolution.effectiveInputLimit ?? contextResolution.tokens;
 
   // 视觉能力：用户锁定 > 实测/运行时反馈 > 接口声明 > 官方规格 > models.dev > 启发式 > unknown
   const baseVision = resolveModelVisionSupport({

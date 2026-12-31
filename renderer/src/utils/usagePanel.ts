@@ -457,100 +457,37 @@ export function buildUsagePanelViewModel(
   const durationCompact = formatCompactDuration(elapsedMs);
   const durationVerbose = formatVerboseDuration(elapsedMs);
 
-  // Badge 触发器文本：与面板累计口径一致
+  // Badge 触发器文本：仅统计用量，不再显示预算暂停态
   const badgeTokenText = stopping
     ? "正在停止"
-    : isPaused
-      ? "预算已暂停"
-      : totalTokens > 0
-        ? `${totalTokens < 10_000 ? totalTokens.toLocaleString() : formatCompactNumber(totalTokens)} tok`
-        : row.running
-          ? "统计中"
-          : row.partialCalls
-            ? "用量未上报"
-            : "0 tok";
-  const hasWarning = Boolean(budget && (budget.status === "warning" || budget.warningDimensions.length > 0));
-  const badgeTone: UsagePanelViewModel["badge"]["tone"] = isPaused ? "paused" : hasWarning ? "warning" : "normal";
+    : totalTokens > 0
+      ? `${totalTokens < 10_000 ? totalTokens.toLocaleString() : formatCompactNumber(totalTokens)} tok`
+      : row.running
+        ? "统计中"
+        : row.partialCalls
+          ? "用量未上报"
+          : "0 tok";
+  const badgeTone: UsagePanelViewModel["badge"]["tone"] = "normal";
   const badgeTooltip = scope === "task_ledger"
     ? `任务累计：输入 ${inputTokens.toLocaleString()} · 输出 ${outputTokens.toLocaleString()} · 总计 ${totalTokens.toLocaleString()} tok｜本轮 ${turnTotal.toLocaleString()} tok`
     : `本轮用量：输入 ${turnInput.toLocaleString()} · 输出 ${turnOutput.toLocaleString()} · 总计 ${turnTotal.toLocaleString()} tok`;
 
-  // 控制模式标签与徽章：仅用户主动设置的费用预算生效
-  const maxCostUsd = budget?.limits.maxCostUsd && budget.limits.maxCostUsd > 0 ? budget.limits.maxCostUsd : null;
-  const limitsConfigured = maxCostUsd !== null;
-  const controlModeLabel = budget
-    ? limitsConfigured
-      ? (budget.controlMode === "enforced_pre_request" ? "逐请求发送前费用保护" : "流式事后费用预警")
-      : "未设置费用预算（仅统计与预警）"
-    : null;
+  // 已彻底移除本地费用预算与限制控制：仅展示统计与异常提示
+  const maxCostUsd: number | null = null;
+  const limitsConfigured = false;
+  const controlModeLabel = budget ? "仅统计（不设本地用量限制）" : null;
   const controlModeBadge = budget
-    ? !limitsConfigured
-      ? {
-          text: "仅统计",
-          tone: "neutral" as const,
-          tooltip: "已移除任务级 Token 与请求次数上限；未设置费用预算时仅统计实际用量、缓存命中率、请求次数与异常预警，不会自动暂停任务",
-        }
-      : budget.controlMode === "enforced_pre_request"
-        ? {
-            text: budget.hardCostGuaranteed ? "费用硬保护" : "费用估算保护",
-            tone: budget.hardCostGuaranteed ? ("green" as const) : ("amber" as const),
-            tooltip: budget.hardCostGuaranteed
-              ? "已确认费率，逐请求发送前按费用上限保护"
-              : "费用按参考单价或保守估算保护，非账单级精确硬保证",
-          }
-        : {
-            text: "费用预警",
-            tone: "amber" as const,
-            tooltip: "原生直连，仅支持流式事后费用预警，不保证硬费用上限",
-          }
+    ? {
+        text: "仅统计",
+        tone: "neutral" as const,
+        tooltip: "CreaOne 仅统计实际 Token、缓存命中率、请求次数与估算费用，不设本地用量限制",
+      }
     : null;
-
-  // 预算细进度条：已彻底移除 Token / 请求次数进度条与虚假剩余额度，仅在用户主动设置费用预算且费用已知时展示
   const budgetBars: UsageBudgetBarView[] = [];
-  if (
-    budget &&
-    maxCostUsd !== null &&
-    budget.used.knownCostUsd !== null &&
-    budget.remaining.costUsd !== null
-  ) {
-    const warnRatio = budget.limits.warningRatio ?? 0.75;
-    const used = budget.used.knownCostUsd;
-    const limit = maxCostUsd;
-    const remaining = budget.remaining.costUsd;
-    const guardedConsumed = limit > 0 ? Math.max(used, Math.max(0, limit - remaining)) : used;
-    const ratio = limit > 0 ? guardedConsumed / limit : 0;
-    const percent = limit > 0 ? Math.min(100, Math.max(0, ratio * 100)) : 0;
-    const isDanger = budget.pauseDimension === "cost_usd" || (limit > 0 && (used >= limit || remaining <= 0));
-    const isWarning = !isDanger && (budget.warningDimensions.includes("cost_usd") || (limit > 0 && ratio >= warnRatio));
-    const status: UsageBudgetBarView["status"] = isDanger ? "danger" : isWarning ? "warning" : "normal";
-    const fillTone: UsageBudgetBarView["fillTone"] = isDanger ? "red" : isWarning ? "amber" : "accent";
-    const guardGapNote = guardedConsumed > used ? "（剩余已扣除保守估算或在途预留）" : "";
-    budgetBars.push({
-      dimension: "cost_usd",
-      label: costStatus === "exact" ? "已确认费用预算" : "参考费用预算",
-      usedText: formatDisplayAmount(used, "USD", costDisplay),
-      limitText: formatDisplayAmount(limit, "USD", costDisplay),
-      remainingText: formatDisplayAmount(remaining, "USD", costDisplay),
-      percent,
-      status,
-      fillTone,
-      ariaValueNow: Math.round(used),
-      ariaValueMax: Math.round(limit),
-      tooltip: `已用 ${formatDisplayAmount(used, "USD", costDisplay)} / 上限 ${formatDisplayAmount(limit, "USD", costDisplay)}，剩余 ${formatDisplayAmount(remaining, "USD", costDisplay)}${guardGapNote}`,
-    });
-  }
 
-  // 风险提示（仅实际风险才使用橙色 / 红色）
+  // 提示信息（仅真实统计缺失或异常消耗提醒，绝不提示预算暂停）
   const riskNotices: UsageRiskNoticeView[] = [];
   if (budget) {
-    if (budget.status === "paused") {
-      riskNotices.push({
-        key: "paused",
-        severity: "danger",
-        lead: "已暂停",
-        text: budget.pauseReason ?? "任务已达到预算保护上限，增加预算后可从检查点恢复执行。",
-      });
-    }
     if (budget.anomalyWarnings?.length) {
       budget.anomalyWarnings.forEach((warning, idx) => {
         riskNotices.push({
@@ -560,36 +497,12 @@ export function buildUsagePanelViewModel(
         });
       });
     }
-    if (limitsConfigured && !budget.hardCostGuaranteed) {
-      if (budget.controlMode === "advisory_stream") {
-        riskNotices.push({
-          key: "hard-cost",
-          severity: "warning",
-          ...(costStatus === "unknown"
-            ? { lead: "单价未知", text: "原生直连不保证费用硬上限。" }
-            : { text: "原生直连仅支持事后预警，不保证费用硬上限。" }),
-        });
-      } else if (costStatus === "unknown") {
-        riskNotices.push({
-          key: "hard-cost",
-          severity: "warning",
-          lead: "单价未知",
-          text: "无法精确计价，仅保证已设置的 Token 预算上限。",
-        });
-      } else {
-        riskNotices.push({
-          key: "hard-cost",
-          severity: "warning",
-          text: "费用基于参考单价或保守估算，非账单级硬费用保证。",
-        });
-      }
-    }
     if (budget.used.estimatedTokensIncluded && budget.used.estimatedTokensIncluded > 0) {
       riskNotices.push({
         key: "estimated-guard",
         severity: "warning",
-        lead: "含估算守卫",
-        text: `部分请求缺失上游 usage，已保守计入 ${formatCompactNumber(budget.used.estimatedTokensIncluded)} tok。`,
+        lead: "含估算统计",
+        text: `部分请求缺失上游 usage，已按发送前预估补充 ${formatCompactNumber(budget.used.estimatedTokensIncluded)} tok。`,
       });
     }
     if (budget.used.unreconciledInFlightRequests && budget.used.unreconciledInFlightRequests > 0) {

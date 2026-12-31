@@ -1000,7 +1000,7 @@ test('三种权限模式对比：真实桌面窗口始终需人工确认，工�
       }
       const browserApproval = rig.approvals.at(-1);
       assert.equal(browserApproval.toolName, 'browser_open');
-      assert.equal(browserApproval.sessionGrantLabel, '本会话放行工作浏览器');
+      assert.equal(browserApproval.sessionGrantLabel, '本会话放行打开网页');
       rig.gate.resolve(browserApproval.approvalId, 'allow_session');
       assert.equal(await browserWait, true);
     } else {

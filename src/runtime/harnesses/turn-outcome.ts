@@ -197,19 +197,6 @@ export function evaluateTurnSettlement(input: TurnSettlementInput): TurnSettleme
       classified.category === 'process' ||
       classified.category === 'unknown' ||
       classified.category === 'api';
-    // 本地预算耗尽属于可恢复的成本保护暂停，严禁自动重试或误报为普通失败。
-    if (classified.category === 'budget_exhausted') {
-      return {
-        lifecycle: 'failed',
-        errorCategory: 'budget_exhausted',
-        errorMessage: classified.message,
-        recoveryMode: 'resume_or_inspect',
-        sideEffectsObserved,
-        confirmedZeroExecution,
-        canAutoRetry: false,
-        settlementReason: 'task_budget_exhausted',
-      };
-    }
     if (classified.category === 'insufficient_balance') {
       return {
         lifecycle: 'failed',

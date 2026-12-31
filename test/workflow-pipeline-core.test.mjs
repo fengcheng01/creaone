@@ -27,7 +27,8 @@ test('编排预设、配置校验与持久化，预检按模式拦截并仅对�
   assert.deepEqual((await f.api('/orchestration/presets')).data?.map(p => p.id),
     ['unified-implementation', 'all-star']);
   assert.equal((await f.api('/orchestration/profile')).data.presetId, 'unified-implementation');
-  assert.equal((await f.configure({ maxReviewRounds: 6 })).code, 40001);
+  assert.equal((await f.api('/orchestration/profile', 'PATCH', { maxReviewRounds: 6 })).code, 0,
+    '旧客户端字段保留兼容，不再参与新规则校验');
   assert.equal((await f.configure({ roles: { backend: { harnessId: ' ' } } })).code, 40001);
   const overrides = { frontend: { harnessId: 'creaone-native' }, reviewer: { harnessId: 'creaone-native' } };
   const preflight = await f.api('/orchestration/preflight', 'POST', { mode: 'frontend_only', roleOverrides: overrides });
@@ -473,7 +474,7 @@ test('计划批准可仅绑定 npm build/test，不要求 Maven 信任且授权�
     .map(result => result.actionId).sort(), ['npm_build', 'npm_test']);
 });
 
-test('规划拒绝、契约冲突、重复问题与达到轮次上限均生成报告', async t => {
+test('规划拒绝、契约冲突与重复问题均生成准确报告', async t => {
   const f = await fixture(t, ({ task }) => {
     if (task.startsWith('[planning/')) return plan;
     if (!task.startsWith('[reviewing/')) return '完成修复';
@@ -491,10 +492,9 @@ test('规划拒绝、契约冲突、重复问题与达到轮次上限均生成�
   assert.match(blockedRetry.data.retryError, /尚未获得批准/u);
   assert.equal(blockedRetry.data.run.haltReason, 'user_rejected');
   assert.equal(existsSync(join(f.root, 'frontend.txt')), false);
-  for (const [prompt, maxReviewRounds, haltReason] of [
-    ['契约冲突', 3, 'contract_conflict'], ['重复问题', 3, 'repeated_error'], ['轮次上限', 1, 'max_rounds_exceeded'],
+  for (const [prompt, haltReason] of [
+    ['契约冲突', 'contract_conflict'], ['重复问题', 'repeated_error'],
   ]) {
-    await f.configure({ maxReviewRounds });
     const { data: run } = await f.launch(prompt, { mode: 'review_only' });
     const stopped = await f.latest(item => item.id === run.id && terminal(item));
     assert.equal(stopped.status, 'halted', stopped.errorMessage);
@@ -819,7 +819,7 @@ test('未认证的 ACP 通过握手仍被预检拦截，审批期间保护参与
   assert.equal((await f.api('/harnesses/acp/acp-workflow-ready', 'DELETE')).code, 0);
 });
 
-test('并行改动冲突时保留已合并的检查点并清理其余工作树', { timeout: 60_000 }, async t => {
+test('并行改动冲突时保留已合并的检查点并保留有改动的冲突工作树供查看或丢弃', { timeout: 60_000 }, async t => {
   const f = await fixture(t, ({ task }) => task.startsWith('[planning/') ? plan :
     [['write_file', { path: 'shared.txt', content: task.includes('/frontend/') ? '前端改动' : '后端改动' }]]);
   await f.configure({ requirePlanApproval: false });
@@ -834,8 +834,14 @@ test('并行改动冲突时保留已合并的检查点并清理其余工作树',
   assert.equal(stopped.mergeTotal, 2);
   assert.equal(readFileSync(join(f.root, 'shared.txt'), 'utf8'), '前端改动');
   const { data: tasks } = await f.api(f.path + '/tasks');
-  assert.equal(tasks.find(task => task.role === 'backend').status, 'discarded');
-  assert.ok(tasks.every(task => !task.worktreePath || !existsSync(task.worktreePath)));
+  const backend = tasks.find(task => task.role === 'backend');
+  assert.equal(backend.status, 'completed', '冲突未合并且有真实改动的任务不得被静默丢弃');
+  assert.ok(backend.worktreePath && existsSync(backend.worktreePath), '冲突工作树目录必须保留');
+  assert.ok(backend.files.some(file => file.filePath === 'shared.txt'), '冲突工作树改动证据必须保留');
+  // 显式手动丢弃后工作树才会被清理
+  const discarded = await f.api(f.path + '/tasks/' + backend.id + '/discard', 'POST', {});
+  assert.equal(discarded.code, 0, discarded.message);
+  assert.equal(existsSync(backend.worktreePath), false);
 });
 
 test('首个 Worktree 合并后保持合并中，全部完成后才进入已完成', { timeout: 60_000 }, async t => {
@@ -892,7 +898,8 @@ test('工作树合并遇到非冲突错误时报告真实原因', { timeout: 300
   assert.equal(stopped.status, 'failed');
   assert.equal(stopped.haltReason, null);
   assert.equal(stopped.mergeState, 'failed');
-  assert.equal(stopped.errorMessage, reason);
+  assert.match(stopped.errorMessage, /工作区正在被其他操作使用/u);
+  assert.match(stopped.errorMessage, /已保留/u);
 });
 
 test('禁用工作树时串行实现，本轮审测无有效 JSON 时带纠偏提示原地重试且不派发返工', async t => {
@@ -966,35 +973,35 @@ test('继续运行与重跑审测阶段遇到无效审测 JSON 时同样原地�
     if (key.startsWith('[planning/')) return plan;
     if (key.startsWith('[reviewing/')) {
       reviewAttempts++;
-      // 首次审测给出真实问题（触发轮次上限）；之后每次的首个输出都无效，带纠偏提示的重试才给出合法结果。
-      if (reviewAttempts === 1) return review(issue('backend'));
+      // 前两次审测给出相同问题（触发 repeated_error 停下）；之后每次的首个输出都无效，带纠偏提示的重试才给出合法结果。
+      if (reviewAttempts <= 2) return review(issue('backend'));
       return alwaysInvalid || !task.includes('以下是上次输出的开头') ? '没有结构化结果'
         : reviewWithoutChanges('frontend', 'backend');
     }
     return '完成';
   });
-  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false });
   assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
   const { data: started } = await f.launch('验证继续与重跑');
   const halted = await f.latest(item => item.id === started.id && terminal(item));
-  assert.equal(halted.haltReason, 'max_rounds_exceeded');
-  // 继续：先返工上一轮的真实问题再审测；审测格式重试发生在同一轮内，不占用提高的轮次。
-  // 返工步骤在轮次号推进前执行，任务名沿用上一轮的编号。
+  assert.equal(halted.haltReason, 'repeated_error');
+  const seqAfterHalt = sequence.length;
+  // 继续：先返工上一轮的真实问题再审测；审测格式重试发生在同一轮内。
   const continued = await f.api(f.workflow + started.id + '/continue', 'POST', { extraRounds: 1 });
   assert.equal(continued.code, 0, continued.message);
   const done = await f.latest(item => item.id === started.id && item.status === 'completed');
-  assert.deepEqual(sequence.slice(4), [
-    '[fixing/frontend/1]', '[fixing/backend/1]', '[reviewing/reviewer/2]', '[reviewing/reviewer/2]',
+  assert.deepEqual(sequence.slice(seqAfterHalt), [
+    '[fixing/frontend/2]', '[fixing/backend/2]', '[reviewing/reviewer/3]', '[reviewing/reviewer/3]',
   ]);
-  assert.deepEqual(done.reviews.map(item => item.passed), [false, true]);
+  assert.deepEqual(done.reviews.map(item => item.passed), [false, false, true]);
   // 重跑审测阶段：无效输出先原地重试，成功后追加审测记录并恢复运行状态。
   sequence.length = 0;
   const retried = await f.api(f.workflow + started.id + '/stages/reviewer/retry', 'POST', {});
   assert.equal(retried.code, 0, retried.message);
   assert.equal(retried.data.run.status, 'completed');
   assert.equal(retried.data.retryError, null);
-  assert.deepEqual(sequence, ['[reviewing/reviewer/2]', '[reviewing/reviewer/2]']);
-  assert.deepEqual(retried.data.run.reviews.map(item => item.passed), [false, true]);
+  assert.deepEqual(sequence, ['[reviewing/reviewer/3]', '[reviewing/reviewer/3]']);
+  assert.deepEqual(retried.data.run.reviews.map(item => item.passed), [false, false, true]);
   assert.equal(retried.data.run.reviewAttempts?.length, 1);
   assert.equal(retried.data.run.reviewAttempts?.[0].passed, true);
   // 连续两次无效：以明确错误结束，不追加假日志轮次，也不派发返工。
@@ -1006,9 +1013,9 @@ test('继续运行与重跑审测阶段遇到无效审测 JSON 时同样原地�
   assert.equal(failed.data.run.status, 'completed');
   assert.equal(failed.data.run.errorMessage, null);
   assert.match(failed.data.retryError, /审测代理未输出有效的审测 JSON 结果/u);
-  assert.deepEqual(failed.data.run.reviews.map(item => item.passed), [false, true]);
+  assert.deepEqual(failed.data.run.reviews.map(item => item.passed), [false, false, true]);
   assert.equal(failed.data.run.stages.filter(stage => stage.phase === 'reviewing').at(-1).status, 'failed');
-  assert.deepEqual(sequence, ['[reviewing/reviewer/2]', '[reviewing/reviewer/2]']);
+  assert.deepEqual(sequence, ['[reviewing/reviewer/3]', '[reviewing/reviewer/3]']);
 });
 
 test('重跑失败保留运行原有的终态与失败原因，重跑自身的错误单独返回', { timeout: 30000 }, async t => {
@@ -1040,4 +1047,60 @@ test('重跑失败保留运行原有的终态与失败原因，重跑自身的�
   assert.equal(recovered.data.retryError, null);
   assert.equal(recovered.data.run.status, 'halted');
   assert.equal(recovered.data.run.errorMessage, null);
+});
+
+test('第六轮 P1-1：长规划超出 64k 落盘阈值后完整保留中段约束与任务拆解，重启后再审批仍交接完整规划', { timeout: 60_000 }, async t => {
+  for (const sideLen of [30_000, 34_000]) {
+    const midConstraint = '重要约束666';
+    const expectedSpec = `${'A'.repeat(sideLen)}${midConstraint}${'B'.repeat(sideLen)}`;
+    const expectedTasks = '1. 后端实现独立接口校验\n2. 前端接入长规划审批展示';
+    const fullPlan = `# 规格书\n${expectedSpec}\n\n# 任务拆解\n${expectedTasks}`;
+    const implementPrompts = [];
+    let plannerCalls = 0;
+    await t.test(`侧长 ${sideLen}`, async st => {
+      const f = await fixture(st, ({ task }) => {
+        if (task.startsWith('[planning/')) {
+          plannerCalls += 1;
+          return fullPlan;
+        }
+        if (task.startsWith('[implementing/')) {
+          implementPrompts.push(task);
+          return [['write_file', { path: 'impl.txt', content: '已完成实现' }]];
+        }
+        if (task.startsWith('[reviewing/')) return reviewWithoutChanges('frontend', 'backend');
+        return '已完成';
+      });
+      await f.configure({ requirePlanApproval: true, useWorktreeForParallel: false });
+      assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+      const started = await f.launch(`验证长规划侧长 ${sideLen}`);
+      assert.equal(started.code, 0, started.message);
+      const awaiting = await f.latest(item => item.id === started.data.id && item.status === 'awaiting_approval');
+      assert.equal(plannerCalls, 1);
+      assert.equal(awaiting.specMd.length, sideLen * 2 + midConstraint.length,
+        `侧长 ${sideLen} 时待审批规格书不得退化为 8KB 预览`);
+      assert.ok(awaiting.specMd.includes(midConstraint), `侧长 ${sideLen} 时必须保留中段约束`);
+      assert.ok(!awaiting.specMd.includes('已完整落盘'), `侧长 ${sideLen} 时不得混入落盘预览文案`);
+      assert.ok(awaiting.tasksMd.includes('后端实现独立接口校验'), `侧长 ${sideLen} 时必须保留独立任务拆解`);
+
+      // 模拟服务重启中断后再恢复进入审批门禁，验证未重跑规划且完整保留中段约束
+      await restoreInterruptedRun(f, awaiting);
+      const recovered = await f.api(f.workflow + started.data.id + '/recover', 'POST', {});
+      assert.equal(recovered.code, 0, recovered.message);
+      const afterRestart = await f.latest(item => item.id === started.data.id && item.status === 'awaiting_approval');
+      assert.equal(plannerCalls, 1, '重启恢复后应复用完整规划，不得重跑规划');
+      assert.equal(afterRestart.specMd.length, sideLen * 2 + midConstraint.length);
+      assert.ok(afterRestart.specMd.includes(midConstraint));
+      assert.ok(afterRestart.tasksMd.includes('后端实现独立接口校验'));
+
+      const approved = await f.api(f.workflow + started.data.id + '/approve', 'POST', { decision: 'approve' });
+      assert.equal(approved.code, 0, approved.message);
+      const done = await f.latest(item => item.id === started.data.id && terminal(item));
+      assert.equal(done.status, 'completed', `${done.haltReason ?? ''} ${done.errorMessage ?? ''} ${done.finalReportMd ?? ''}`);
+      assert.ok(implementPrompts.length > 0);
+      assert.ok(
+        implementPrompts.some(text => text.includes('后端实现独立接口校验') || text.includes('前端接入长规划审批展示')),
+        `侧长 ${sideLen} 审批后下游实现应收到完整任务拆解`,
+      );
+    });
+  }
 });

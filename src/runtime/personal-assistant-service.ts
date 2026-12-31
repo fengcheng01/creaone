@@ -84,6 +84,8 @@ export interface PersonalAssistantServiceOptions {
   store: Store;
   /** 可选时钟注入（默认系统时钟），便于假时钟精准测试调度/补偿/跨日重置。 */
   now?: () => Date;
+  /** 可选单调时钟注入（默认 performance.now），用于进程内耗时与墙钟回拨检测。 */
+  monotonicNow?: () => number;
   /** 可选自动记忆整理触发间隔（毫秒，默认 6 小时）。 */
   memoryUpkeepIntervalMs?: number;
   /** 停机中止信号。 */
@@ -337,6 +339,9 @@ export class PersonalAssistantService {
   readonly store: Store;
   readonly repository: PersonalAssistantRepository;
   private readonly now: () => Date;
+  private readonly monotonicNow: () => number;
+  private lastWallMs: number | null = null;
+  private lastMonoMs: number | null = null;
   private readonly memoryUpkeepIntervalMs: number;
   private readonly signal?: AbortSignal;
   private readonly broadcast?: (payload: AssistantUpdatedPayload) => void;
@@ -368,6 +373,7 @@ export class PersonalAssistantService {
     this.store = options.store;
     this.repository = new PersonalAssistantRepository(options.store);
     this.now = options.now ?? (() => new Date());
+    this.monotonicNow = options.monotonicNow ?? (() => performance.now());
     this.memoryUpkeepIntervalMs = Math.max(1_000, options.memoryUpkeepIntervalMs ?? DEFAULT_MEMORY_UPKEEP_INTERVAL_MS);
     this.signal = options.signal;
     this.broadcast = options.broadcast;
@@ -665,21 +671,121 @@ export class PersonalAssistantService {
     return this.repository.getDailyUsageSummary(date ?? this.now());
   }
 
-  /** 判断当前预算与频率上限是否允许启动主动守望、周期检查或记忆整理。 */
+  /**
+   * 按原始调度规则复算下次到期时间：保留 startAt、间隔相位、最近已执行槽位、
+   * cooldownUntil 与截止时间；不把未来首次计划提前，也不覆盖并发更新。
+   */
+  private recomputeWatchDueAt(watch: AssistantWatch, now: Date): string | null | undefined {
+    const rule = watch.rule;
+    const nowMs = now.getTime();
+    const lastResult = watch.lastResult ?? {};
+    let anchorMs = nowMs;
+    for (const key of ['at', 'scheduledFor'] as const) {
+      const raw = lastResult[key];
+      if (typeof raw !== 'string') continue;
+      const ms = Date.parse(raw);
+      if (Number.isFinite(ms)) anchorMs = Math.max(anchorMs, ms);
+    }
+    const cooldownMs = watch.cooldownUntil ? Date.parse(watch.cooldownUntil) : NaN;
+    const untilRaw = typeof watch.watchCondition.untilAt === 'string' ? watch.watchCondition.untilAt : '';
+    const untilMs = untilRaw ? Date.parse(untilRaw) : NaN;
+    if (rule.scheduleType === 'once') {
+      const runAtMs = Date.parse(rule.runAt);
+      if (!Number.isFinite(runAtMs)) return undefined;
+      if (runAtMs > nowMs) return new Date(runAtMs).toISOString();
+      return undefined;
+    }
+    let candidateMs: number;
+    if (rule.scheduleType === 'interval') {
+      const intervalMs = Math.max(60_000, Math.round((rule.everyMinutes ?? 1) * 60_000));
+      const lastSlotMs = typeof lastResult.scheduledFor === 'string' ? Date.parse(lastResult.scheduledFor) : NaN;
+      const createdMs = Date.parse(watch.createdAt);
+      const phaseAnchorMs = rule.startAt ? Date.parse(rule.startAt)
+        : Number.isFinite(lastSlotMs) ? lastSlotMs
+          : Number.isFinite(createdMs) ? createdMs + intervalMs : NaN;
+      if (!Number.isFinite(phaseAnchorMs)) return undefined;
+      let steps = Math.floor((anchorMs - phaseAnchorMs) / intervalMs) + 1;
+      if (steps < 0) steps = 0;
+      candidateMs = phaseAnchorMs + steps * intervalMs;
+      if (Number.isFinite(cooldownMs) && cooldownMs > candidateMs) {
+        candidateMs += Math.ceil((cooldownMs - candidateMs) / intervalMs) * intervalMs;
+      }
+    } else {
+      const after = new Date(Number.isFinite(cooldownMs) && cooldownMs > anchorMs ? cooldownMs - 1 : anchorMs);
+      let next: string | null;
+      try {
+        next = nextScheduleDue(rule, watch.timezone, after);
+      } catch {
+        return undefined;
+      }
+      if (!next) return null;
+      candidateMs = Date.parse(next);
+    }
+    if (!Number.isFinite(candidateMs)) return undefined;
+    if (Number.isFinite(untilMs)) candidateMs = Math.min(candidateMs, untilMs);
+    if (candidateMs <= nowMs) return undefined;
+    return new Date(candidateMs).toISOString();
+  }
+
+  /** 检测显著墙钟回拨，按原始调度规则复算被推到未来的到期点，不破坏去重记录与冷却。 */
+  private detectAndHealClockRollback(now: Date): void {
+    const wallMs = now.getTime();
+    const monoMs = this.monotonicNow();
+    if (this.lastWallMs !== null && this.lastMonoMs !== null) {
+      const wallDelta = wallMs - this.lastWallMs;
+      const monoDelta = monoMs - this.lastMonoMs;
+      const rolledBack = wallDelta < -5_000 || (monoDelta >= 0 && wallDelta < monoDelta - 5_000);
+      if (rolledBack) {
+        try {
+          const profile = this.getProfile();
+          if (profile.memoryUpkeepEnabled && profile.nextMemoryUpkeepAt) {
+            const upkeepMs = Date.parse(profile.nextMemoryUpkeepAt);
+            if (!Number.isFinite(upkeepMs) || upkeepMs > wallMs + this.memoryUpkeepIntervalMs) {
+              const lastMs = profile.lastMemoryUpkeepAt ? Date.parse(profile.lastMemoryUpkeepAt) : NaN;
+              const anchorMs = Math.max(wallMs, Number.isFinite(lastMs) ? lastMs : wallMs);
+              const healedMs = anchorMs + this.memoryUpkeepIntervalMs;
+              if (!Number.isFinite(upkeepMs) || healedMs < upkeepMs) {
+                this.repository.healMemoryUpkeepSchedule(profile.nextMemoryUpkeepAt, new Date(healedMs).toISOString(), now);
+              }
+            }
+          }
+          for (const watch of this.repository.listWatches()) {
+            if (!watch.enabled || !watch.nextDueAt) continue;
+            const dueMs = Date.parse(watch.nextDueAt);
+            if (!Number.isFinite(dueMs) || dueMs <= wallMs) continue;
+            const healed = this.recomputeWatchDueAt(watch, now);
+            if (!healed || healed === watch.nextDueAt) continue;
+            this.repository.healWatchNextDueAt(watch.id, {
+              expectedRevision: watch.revision,
+              expectedCursorGeneration: watch.cursorGeneration,
+              nextDueAt: healed,
+              nowDate: now,
+            });
+          }
+        } catch { /* 时钟校准失败不阻断调度主循环 */ }
+      }
+    }
+    this.lastWallMs = wallMs;
+    this.lastMonoMs = monoMs;
+  }
+
+  /** 将下次到期时间做下界钳制，防止异常间隔配置形成紧密循环。 */
+  private clampNextFutureDue(watch: AssistantWatch, candidate: string | null, now: Date): string | null {
+    if (watch.rule.scheduleType === 'once') return null;
+    if (!candidate) return null;
+    const ms = Date.parse(candidate);
+    const minFutureMs = now.getTime() + 60_000;
+    if (!Number.isFinite(ms) || ms <= now.getTime()) {
+      return new Date(minFutureMs).toISOString();
+    }
+    return candidate;
+  }
+
+  /** 判断当前自动调度资格（已彻底移除每日用量与每日次数配额拦截）。 */
   canRunProactive(
-    kind: 'watch' | 'proactive' | 'memory_upkeep' = 'watch',
-    date?: Date,
+    _kind: 'watch' | 'proactive' | 'memory_upkeep' = 'watch',
+    _date?: Date,
   ): { allowed: boolean; reason?: string } {
-    const usage = this.repository.getDailyUsageSummary(date ?? this.now());
-    if (usage.exceeded) {
-      return { allowed: false, reason: usage.reasons.join('；') };
-    }
-    if ((kind === 'watch' || kind === 'proactive') && usage.proactiveCapExceeded) {
-      return { allowed: false, reason: '已达今日主动守望/检查频率上限' };
-    }
-    if (kind === 'memory_upkeep' && usage.memoryUpkeepCapExceeded) {
-      return { allowed: false, reason: '已达今日记忆整理频率上限' };
-    }
     return { allowed: true };
   }
 
@@ -737,8 +843,7 @@ export class PersonalAssistantService {
     const revision = typeof payload.revision === 'number' && Number.isFinite(payload.revision) ? payload.revision : 1;
     // P1-1/P1-2：同一事务内落盘真实用量并原子将关联守望槽位的 usage_state 置为 recorded。
     this.repository.recordRuntimeTaskUsageAtomic({ sessionId, turnId, kind, usage, revision }, this.now());
-    const summary = this.repository.getDailyUsageSummary(this.now());
-    return { recorded: true, kind, exceeded: summary.exceeded };
+    return { recorded: true, kind };
   }
 
   /**
@@ -756,6 +861,7 @@ export class PersonalAssistantService {
     const profile = this.getProfile();
     if (!profile.memoryUpkeepEnabled) return { ran: false, reason: 'disabled' };
     const now = this.now();
+    this.detectAndHealClockRollback(now);
     const nextSlot = profile.nextMemoryUpkeepAt;
     if (!nextSlot) {
       const scheduled = new Date(now.getTime() + this.memoryUpkeepIntervalMs).toISOString();
@@ -776,15 +882,10 @@ export class PersonalAssistantService {
       this.repository.setMemoryUpkeepSchedule({ nextAt: nextFutureAt }, now);
       return { ran: false, duplicate: true, reason: 'already_ran_for_slot' };
     }
-    const gate = this.canRunProactive('memory_upkeep', now);
-    if (!gate.allowed) {
-      this.repository.setMemoryUpkeepSchedule({ nextAt: nextFutureAt }, now);
-      return { ran: false, reason: gate.reason };
-    }
     return this.executeMemoryUpkeep(now, slotKey, nextFutureAt);
   }
 
-  /** 手动/即时执行一次受预算与频率上限管控的有界记忆整理。 */
+  /** 手动/即时执行一次有界记忆整理（不套用自动调度间隔、冷却或每日次数限制）。 */
   runMemoryUpkeep(): {
     ran: boolean;
     reason?: string;
@@ -796,19 +897,15 @@ export class PersonalAssistantService {
       return { ran: false, reason: '记忆自动整理已停用' };
     }
     const now = this.now();
-    const gate = this.canRunProactive('memory_upkeep', now);
-    if (!gate.allowed) {
-      return { ran: false, reason: gate.reason };
-    }
     const nextFutureAt = new Date(now.getTime() + this.memoryUpkeepIntervalMs).toISOString();
     return this.executeMemoryUpkeep(now, `upkeep:${randomUUID()}`, nextFutureAt);
   }
 
   private executeMemoryUpkeep(now: Date, turnId: string, nextAt: string) {
-    const startedAt = Date.now();
+    const startedMono = this.monotonicNow();
     const result = this.repository.runMemoryUpkeepAtomic(now, { maxBatch: 200, nextAt });
     try { this.repository.pruneSettledWatchOccurrences(now); } catch { /* 清理失败不影响记忆整理主流程 */ }
-    const durationMs = Math.max(0, Date.now() - startedAt);
+    const durationMs = Math.max(0, Math.round(this.monotonicNow() - startedMono));
     const home = this.ensureHomeTopic();
     this.repository.recordUsageTurn({
       sessionId: home.sessionId,
@@ -1484,29 +1581,6 @@ export class PersonalAssistantService {
       let budgetStateUncertain = false;
       let deferredDueToUncertainBudget = false;
       let waivedInBatch = false;
-      const hasInMemoryPendingReconcilableUsage = (day: string, fallbackTz: string): boolean => {
-        for (const entry of this.inMemoryEvaluatedOccurrences.values()) {
-          const out = entry.outcome as unknown as Record<string, unknown>;
-          const rtSessionId = entry.runtimeSessionId
-            ?? (typeof entry.outcome.evidence?.sessionId === 'string' && entry.outcome.evidence.sessionId
-              ? entry.outcome.evidence.sessionId : null);
-          const rtTurnId = entry.runtimeTurnId
-            ?? (typeof entry.outcome.evidence?.turnId === 'string' && entry.outcome.evidence.turnId
-              ? entry.outcome.evidence.turnId : null);
-          const tz = entry.usage._usageTimezone || fallbackTz;
-          const entryDay = entry.usage._usageDay || localDay(new Date(entry.observedAt), tz);
-          // P04：未落盘的预检失败结果待豁免释放额度。
-          if (isProvenPrestartNoModelOutcome(out, rtTurnId) && entryDay === day) return true;
-          // P05：跨午夜早到快照正暂占次日（day）额度，待补绑校正回领取日（entryDay）。
-          if (entry.outcome.usageTrackedByRuntime && rtTurnId && entryDay !== day) {
-            try {
-              const recordedDay = this.repository.getRecordedWatchUsageDay(rtSessionId, rtTurnId);
-              if (recordedDay === day) return true;
-            } catch { /* 查询失败时保守继续 */ }
-          }
-        }
-        return false;
-      };
       /** K05/K08/P1-2/O03/P04/P05：收口所有已删除、已改版、已暂停或已跨槽位的待恢复守望记录（按独立 usage_state 收口，优先保护未落盘缓存真相）。 */
       const reconcileStaleWatchOccurrences = () => {
         const pendingList = this.repository.listPendingWatchOccurrences();
@@ -1731,7 +1805,9 @@ export class PersonalAssistantService {
           return false;
         }
       };
-      const settleExpiredIfNeeded = (watch: AssistantWatch, occurrenceKey: string, nowDate: Date, waiveUsage: boolean): boolean => {
+      const settleExpiredIfNeeded = (
+        watch: AssistantWatch, occurrenceKey: string, nowDate: Date, waiveUsage: boolean, scheduledFor?: string,
+      ): boolean => {
         if (watch.stopPolicy !== 'until_at') return false;
         const untilRaw = typeof watch.watchCondition.untilAt === 'string' ? watch.watchCondition.untilAt : '';
         const untilMs = untilRaw ? Date.parse(untilRaw) : NaN;
@@ -1742,6 +1818,7 @@ export class PersonalAssistantService {
             enabled: false,
             nextDueAt: null,
             occurrenceKey,
+            ...(scheduledFor ? { scheduledFor } : {}),
             ...(waiveUsage ? { waiveUsage: true } : {}),
             lastResult: { at: nowDate.toISOString(), status: 'expired', summary: '已达截止时间，守望已自动停用' },
             nowDate,
@@ -1766,7 +1843,7 @@ export class PersonalAssistantService {
         }
         const settleNow = this.now();
         // I06/P1-1：无论首次结算还是重启/退避恢复，均以当前时钟重检截止线，过期只停用不发通知；已跑探针者不得 waive 用量预占。
-        if (settleExpiredIfNeeded(watch, occurrenceKey, settleNow, waiveUsage)) return;
+        if (settleExpiredIfNeeded(watch, occurrenceKey, settleNow, waiveUsage, scheduledFor)) return;
         const settleNextDue = nextScheduleDue(watch.rule, watch.timezone, settleNow);
         const enrichedEvidence: Record<string, unknown> = {
           ...(outcome.evidence ?? {}),
@@ -1834,6 +1911,7 @@ export class PersonalAssistantService {
               nextDueAt: pastUntil ? null : settleNextDue,
               newCondition: outcome.newCondition,
               occurrenceKey,
+              scheduledFor,
               lastResult: {
                 at: settleNow.toISOString(),
                 observedAt,
@@ -1947,6 +2025,7 @@ export class PersonalAssistantService {
           reconcileStaleWatchOccurrences();
           // P1-05：全局主动提醒关闭时，不启动也不推进任何计划的 next_due_at。
           if (!this.getProfile().proactiveEnabled) break;
+          this.detectAndHealClockRollback(this.now());
           const snapshotDue = this.repository.dueWatches(this.now().toISOString());
           for (const candidate of snapshotDue) {
             if (this.disposed || this.signal?.aborted) break;
@@ -1958,9 +2037,14 @@ export class PersonalAssistantService {
               skipped += 1;
               continue;
             }
+            // 单任务连续失败冷却期内跳过，绝不阻断其他独立计划。
+            if (watch.cooldownUntil && Date.parse(watch.cooldownUntil) > now.getTime()) {
+              skipped += 1;
+              continue;
+            }
             const scheduledFor = watch.nextDueAt ?? now.toISOString();
             const occurrenceKey = `watch:${watch.id}:${scheduledFor}:gen${watch.cursorGeneration}`;
-            const nextFutureDue = nextScheduleDue(watch.rule, watch.timezone, now);
+            const nextFutureDue = this.clampNextFutureDue(watch, nextScheduleDue(watch.rule, watch.timezone, now), now);
 
             // I07/J05：先检查是否已有已完成但待补账/待结算的记录；
             // 已发生的消耗必须先按原检查统计日补账，再在 settleEvaluatedOutcome 内按当前时钟重检截止线停用（绝不漏记也绝不发过期通知）。
@@ -2073,6 +2157,7 @@ export class PersonalAssistantService {
                     enabled: shouldStop ? false : watch.enabled,
                     nextDueAt: shouldStop ? null : nextFutureDue,
                     occurrenceKey,
+                    scheduledFor,
                     lastResult: { at: now.toISOString(), status: 'deduplicated' },
                     nowDate: now,
                   });
@@ -2117,7 +2202,7 @@ export class PersonalAssistantService {
             }
 
             // I06：尚未执行探针的守望，最优先实时重检截止时间，过期直接停用，既不跑探针也不记账（waiveUsage=true）。
-            if (settleExpiredIfNeeded(watch, occurrenceKey, now, true)) {
+            if (settleExpiredIfNeeded(watch, occurrenceKey, now, true, scheduledFor)) {
               this.inMemoryEvaluatedOccurrences.delete(occurrenceKey);
               continue;
             }
@@ -2131,6 +2216,7 @@ export class PersonalAssistantService {
                   enabled: false,
                   nextDueAt: null,
                   occurrenceKey,
+                  scheduledFor,
                   lastResult: { at: now.toISOString(), status: 'revoked', summary: '项目授权已撤销，已自动暂停' },
                   nowDate: now,
                   skipRun: { occurrenceKey, scheduledFor, reason: 'workspace_authorization_revoked' },
@@ -2153,6 +2239,7 @@ export class PersonalAssistantService {
                   requireEnabled: true,
                   nextDueAt: nextFutureDue,
                   occurrenceKey,
+                  scheduledFor,
                   lastResult: { at: now.toISOString(), status: 'skipped_catchup', summary: '错过多个周期，按策略跳过补跑' },
                   nowDate: now,
                   skipRun: { occurrenceKey, scheduledFor, reason: 'catch_up_skip' },
@@ -2176,6 +2263,7 @@ export class PersonalAssistantService {
                   enabled: shouldStop ? false : watch.enabled,
                   nextDueAt: shouldStop ? null : nextFutureDue,
                   occurrenceKey,
+                  scheduledFor,
                   lastResult: { at: now.toISOString(), status: 'deduplicated', runId: existingRun.id },
                   nowDate: now,
                 });
@@ -2184,38 +2272,7 @@ export class PersonalAssistantService {
               continue;
             }
 
-            // 4. 预算与频率门禁检查。
-            const gate = this.canRunProactive('watch', now);
-            if (!gate.allowed) {
-              // N04/O04：当日存在豁免或评估落盘失败、内存待恢复豁免记录或落库待豁免记录时，预算暂不可核实；暂缓而不写入终态 budget_blocked（保护 once 计划）。
-              const todayTz = this.getProfile().timezone;
-              const todayDay = localDay(now, todayTz);
-              if (
-                budgetStateUncertain
-                || hasInMemoryPendingReconcilableUsage(todayDay, todayTz)
-                || this.repository.hasPendingReconcilableRecoveryEvidence(todayDay, todayTz)
-                || this.repository.hasPendingWaivableWatchOccurrence(todayDay, todayTz)
-              ) {
-                deferredDueToUncertainBudget = true;
-                skipped += 1;
-                continue;
-              }
-              runAtomicOp(occurrenceKey, () => {
-                this.repository.advanceWatchAfterCheck(watch.id, {
-                  expectedRevision: watch.revision,
-                  requireEnabled: true,
-                  nextDueAt: nextFutureDue,
-                  occurrenceKey,
-                  lastResult: { at: now.toISOString(), status: 'budget_blocked', summary: gate.reason ?? '预算或频率受限' },
-                  nowDate: now,
-                  skipRun: { occurrenceKey, scheduledFor, reason: gate.reason ?? 'budget_blocked' },
-                });
-                return { skipped: true };
-              });
-              continue;
-            }
-
-            // 5. 先持久化领取（claimed），再执行真实探针或受限完整轮次检查。
+            // 4. 先持久化领取（claimed），再执行真实探针或受限完整轮次检查（已彻底移除每日预算/次数拦截）。
             let claimedRecord: ReturnType<PersonalAssistantRepository['getWatchOccurrence']> | null = null;
             try {
               const claimed = this.repository.claimWatchOccurrence({
@@ -2238,7 +2295,7 @@ export class PersonalAssistantService {
             const wsRow = watch.workspaceId
               ? this.store.get<{ rootPath: string | null }>('SELECT root_path AS rootPath FROM workspaces WHERE id=? LIMIT 1', watch.workspaceId)
               : undefined;
-            const startedAt = Date.now();
+            const startedMono = this.monotonicNow();
             let outcome: WatchProbeOutcome;
             this.inFlightOccurrenceKeys.add(occurrenceKey);
             try {
@@ -2266,7 +2323,7 @@ export class PersonalAssistantService {
               skipped += 1;
               break;
             }
-            const durationMs = Math.max(0, Date.now() - startedAt);
+            const durationMs = Math.max(0, Math.round(this.monotonicNow() - startedMono));
             const observedDate = this.now();
             const observedAt = observedDate.toISOString();
             // L06：单次检查的统计日与时区以领取瞬间冻结的值为唯一权威，不因跨午夜或中途改时区漂移。
