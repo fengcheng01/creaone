@@ -52,7 +52,7 @@ function evidence(value: unknown): string[] {
   if (status) lines.push('status=' + compact(status, 120));
   const summary = stringValue(root.summary) || stringValue(source.summary);
   if (summary) lines.push('summary=' + compact(summary));
-  const structured = ['stdout', 'stderr', 'aggregatedOutput'].flatMap(key => {
+  const structured = ['stderr', 'stdout', 'aggregatedOutput', 'content', 'text'].flatMap(key => {
     const text = stringValue(source[key]);
     return text ? [`${key}:\n${compact(text, 700)}`] : [];
   });
@@ -77,12 +77,13 @@ export function projectToolResultForBudget(input: {
   toolName: string;
   toolCallId: string;
   historyLookup: boolean;
+  maxEvidenceChars?: number;
 }): string | undefined {
   if (!input.toolCallId || !input.toolName) return undefined;
   const value = unwrapOutput(input.output);
   const lines = evidence(value)
     .join('\n')
-    .slice(0, maxEvidenceChars);
+    .slice(0, Math.max(0, input.maxEvidenceChars ?? maxEvidenceChars));
   const reference = input.historyLookup
     ? `回查方式：read_session_history({"toolCallId":${JSON.stringify(input.toolCallId)},"includeToolOutput":true})；长结果按返回的 nextTextOffset 继续分页。`
     : '完整原结果仍保存在既有执行记录中；当前引擎不能直接调用历史回查工具，本投影保留已识别出的失败、退出码和关键输出。';

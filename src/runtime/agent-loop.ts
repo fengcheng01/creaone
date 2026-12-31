@@ -1686,6 +1686,7 @@ export class AgentLoop {
                 Math.min(contextWindow, windowResolution?.maxInputTokens ?? contextWindow))) * 0.92);
             let usedTokens = measured?.inputTokens ?? estimateMessageTokens();
             if (step > 0 && usedTokens > threshold) {
+              const historyLookup = Boolean(stepTools?.read_session_history ?? tools.read_session_history);
               for (let i = 1; i < messages.length - 4; i++) {
                 const msg = messages[i];
                 if (msg.role !== 'tool' || !Array.isArray(msg.content)) continue;
@@ -1693,25 +1694,30 @@ export class AgentLoop {
                 const nextContent = msg.content.map(part => {
                   if (part.type === 'tool-result' && typeof part.output === 'object' && part.output !== null) {
                     if (part.toolName === 'run_shell' && turn.commandLogs?.lookup(part.toolCallId, part.output)) return part;
-                    const serialized = JSON.stringify(part.output);
-                    if (serialized.length > 600) {
-                      shrunk = true;
-                      // 若裁剪了按需加载的 load_skill 正文，同时清除对应指纹以便模型后续按需重新拉取。
-                      if (part.toolName === LOAD_SKILL_TOOL_NAME) {
-                        const out = part.output as { value?: { id?: string; fingerprint?: string; referencePath?: string } };
-                        const skillId = out.value?.id;
-                        if (skillId && out.value?.fingerprint && !out.value.referencePath) {
-                          turn.skillBudget?.forget(skillId);
-                          if (turn.loadedSkillFingerprints?.get(skillId) === out.value.fingerprint) {
-                            turn.loadedSkillFingerprints.delete(skillId);
-                            const index = turn.loadedSkills?.findIndex(skill => skill.id === skillId) ?? -1;
-                            if (index >= 0) turn.loadedSkills?.splice(index, 1);
-                          }
+                    const serialized = JSON.stringify(part.output ?? '');
+                    if (serialized.length <= 600) return part;
+                    const projected = projectToolResultForBudget({
+                      output: part.output,
+                      toolName: part.toolName,
+                      toolCallId: part.toolCallId,
+                      historyLookup,
+                    });
+                    if (!projected || projected.length + 48 >= serialized.length) return part;
+                    shrunk = true;
+                    // 正文进入可回查投影后清除技能预算占用；模型需继续读取规范时使用历史工具，不重跑原操作。
+                    if (part.toolName === LOAD_SKILL_TOOL_NAME) {
+                      const out = part.output as { value?: { id?: string; fingerprint?: string; referencePath?: string } };
+                      const skillId = out.value?.id;
+                      if (skillId && out.value?.fingerprint && !out.value.referencePath) {
+                        turn.skillBudget?.forget(skillId);
+                        if (turn.loadedSkillFingerprints?.get(skillId) === out.value.fingerprint) {
+                          turn.loadedSkillFingerprints.delete(skillId);
+                          const index = turn.loadedSkills?.findIndex(skill => skill.id === skillId) ?? -1;
+                          if (index >= 0) turn.loadedSkills?.splice(index, 1);
                         }
-                        return { ...part, output: { type: 'text' as const, value: `[较早通过 load_skill 加载的技能 ${skillId ?? ''} 正文已按上下文预算裁剪；如需继续遵循其规范请重新调用 load_skill]` } };
                       }
-                      return { ...part, output: { type: 'text' as const, value: '[较早的工具输出已按上下文预算裁剪；如需完整结果可重新读取]' } };
                     }
+                    return { ...part, output: { type: 'text' as const, value: projected } };
                   }
                   return part;
                 });
@@ -1991,40 +1997,55 @@ export class AgentLoop {
             }
             // 阶段 4：尾部单条 tool-result 自身超窗时（如长输出子代理汇总），保留 toolCallId 配对并收敛缩减正文。
             if (!stepBudget.ok) {
-              const minimalToolPlaceholder = '[工具输出已按单次输入预算裁剪]';
+              const historyLookup = Boolean(tools.read_session_history);
               for (let i = messages.length - 1; i >= 0 && !stepBudget.ok; i--) {
                 const msg = messages[i];
                 if (msg.role !== 'tool' || !Array.isArray(msg.content)) continue;
-                while (!stepBudget.ok) {
-                  signal.throwIfAborted();
-                  const current = messages[i];
-                  if (current.role !== 'tool' || !Array.isArray(current.content)) break;
+                signal.throwIfAborted();
+                let smallest: {
+                  content: typeof msg.content;
+                  footprint: ReturnType<typeof measureActual>;
+                  budget: ReturnType<typeof resolveSingleRequestBudget>;
+                } | undefined;
+                // 优先保留尽量完整的证据；仅投影自身仍超窗时逐级缩短证据，定位与回查引用始终保留。
+                for (const maxEvidenceChars of [1_200, 600, 240, 0]) {
                   let shrunk = false;
-                  const nextContent = current.content.map(part => {
+                  const nextContent = msg.content.map(part => {
                     if (part.type !== 'tool-result') return part;
                     const serialized = JSON.stringify(part.output ?? '');
                     if (serialized.length <= 128) return part;
-                    const raw = typeof part.output === 'object' && part.output !== null && 'value' in part.output
-                      ? (typeof part.output.value === 'string' ? part.output.value : JSON.stringify(part.output.value))
-                      : serialized;
-                    if (raw === minimalToolPlaceholder) return part;
+                    const projected = projectToolResultForBudget({
+                      output: part.output,
+                      toolName: part.toolName,
+                      toolCallId: part.toolCallId,
+                      historyLookup,
+                      maxEvidenceChars,
+                    });
+                    if (!projected || projected.length + 48 >= serialized.length) return part;
                     shrunk = true;
-                    const keep = Math.max(200, Math.min(2000, Math.floor(raw.length / 8)));
-                    const snippet = raw.length > keep * 2 + 64
-                      ? `${raw.slice(0, keep)}\n…（中间内容已按单次输入预算裁剪）…\n${raw.slice(-keep)}`
-                      : minimalToolPlaceholder;
-                    return { ...part, output: { type: 'text' as const, value: snippet } };
+                    return { ...part, output: { type: 'text' as const, value: projected } };
                   });
                   if (!shrunk) break;
-                  messages[i] = { ...current, content: nextContent };
+                  const current = messages[i];
+                  messages[i] = { ...msg, content: nextContent };
                   const retryFootprint = measureActual();
                   if (retryFootprint.inputTokens < stepFootprint.inputTokens) {
-                    stepFootprint = retryFootprint;
-                    stepBudget = resolveSingleRequestBudget(turn.modelSpec, stepFootprint.inputTokens);
-                  } else {
-                    messages[i] = current;
-                    break;
+                    const retryBudget = resolveSingleRequestBudget(turn.modelSpec, retryFootprint.inputTokens);
+                    if (retryBudget.ok) {
+                      stepFootprint = retryFootprint;
+                      stepBudget = retryBudget;
+                      break;
+                    }
+                    if (!smallest || retryFootprint.inputTokens < smallest.footprint.inputTokens) {
+                      smallest = { content: nextContent, footprint: retryFootprint, budget: retryBudget };
+                    }
                   }
+                  messages[i] = current;
+                }
+                if (!stepBudget.ok && smallest) {
+                  messages[i] = { ...msg, content: smallest.content };
+                  stepFootprint = smallest.footprint;
+                  stepBudget = smallest.budget;
                 }
               }
             }
