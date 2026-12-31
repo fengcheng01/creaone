@@ -13,6 +13,8 @@ function sessionIdOfWriteOp(op: DatabaseWriteOp): string | undefined {
     case 'commitUserMessage':
     case 'releaseHandoffSelections':
     case 'assignSessionTitle':
+    case 'assignProvisionalSessionTitle':
+    case 'finalizeSessionTitle':
     case 'completeAgentTask':
     case 'markHandoffDelivered':
     case 'saveHarnessBinding':

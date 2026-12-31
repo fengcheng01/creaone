@@ -47,6 +47,51 @@ test('DatabaseWriter 只在真实 busy 通知后释放锁，并返回持久化�
   assert.equal(workspace.id.length > 0, true);
 });
 
+test('DatabaseWriter 临时标题保持自动命名，最终标题或手动改名后不可再覆盖', { timeout: 10_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-writer-title-'));
+  const store = new Store(home);
+  const writer = new DatabaseWriter(home);
+  t.after(async () => {
+    await writer.close().catch(() => {});
+    store.close();
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+  const session = store.createSession({ workspaceId: 'personal', harnessId: 'native' });
+  const eventId = 'title-provisional-event';
+  const saved = await writer.run({
+    type: 'assignProvisionalSessionTitle',
+    sessionId: session.id,
+    title: 'OMP 原生适配器开发',
+    eventId,
+    createdAt: '2026-12-31T00:00:00.000Z',
+  });
+  assert.equal(saved, true);
+  assert.equal(store.session(session.id).title, 'OMP 原生适配器开发');
+  assert.equal(store.isSessionTitleAuto(session.id), true);
+  assert.equal(await writer.run({
+    type: 'assignProvisionalSessionTitle',
+    sessionId: session.id,
+    title: '第二次临时标题应被拒绝',
+  }), false);
+  const events = store.events(session.id);
+  assert.equal(events.filter(event => event.type === 'session_title_updated').length, 1);
+  assert.equal(events.find(event => event.id === eventId)?.payload.title, 'OMP 原生适配器开发');
+
+  assert.equal(await writer.run({ type: 'finalizeSessionTitle', sessionId: session.id }), true);
+  assert.equal(store.isSessionTitleAuto(session.id), false);
+  assert.equal(await writer.run({
+    type: 'assignSessionTitle', sessionId: session.id, title: '不应覆盖的模型标题',
+  }), false);
+  assert.equal(store.session(session.id).title, 'OMP 原生适配器开发');
+
+  const manual = store.createSession({ workspaceId: 'personal', harnessId: 'native' });
+  store.updateSession(manual.id, { title: '用户手动标题' });
+  assert.equal(await writer.run({
+    type: 'assignProvisionalSessionTitle', sessionId: manual.id, title: '不应覆盖的临时标题',
+  }), false);
+  assert.equal(store.session(manual.id).title, '用户手动标题');
+});
+
 test('DatabaseWriter 在关闭等待中遇到 Worker 退出会拒绝在途与排队写入并释放等待者', { timeout: 10_000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-writer-close-failure-'));
   const store = new Store(home);
@@ -341,7 +386,7 @@ test('1.5 秒外部写锁期间真实 SessionRouter 轮次不阻塞主进程、e
       },
       gate,
       publish: publishTurn,
-      titles: { schedule() {} },
+      titles: { schedule() {}, prime() {}, waitIdle: async () => {} },
     });
 
     const started = router.start(session.id, { content: '测试写锁', harnessId: 'pi' });
@@ -416,7 +461,7 @@ function testRouter(store, writer, home, adapter, gate, sseEvents) {
     snapshots: { home, watchExternal: () => () => null, settleCheckpoint: () => {} },
     gate,
     publish: (type, data, _r, eventId) => sseEvents.push({ type, data, eventId }),
-    titles: { schedule() {} },
+    titles: { schedule() {}, prime() {}, waitIdle: async () => {} },
   });
 }
 
@@ -538,7 +583,7 @@ test('单条 tool_result 瞬时写入失败经安全重试自愈后正常完成�
       snapshots: { home, watchExternal: () => () => null, settleCheckpoint: () => {} },
       gate,
       publish: (type, data, _r, eventId) => sseEvents.push({ type, data, eventId }),
-      titles: { schedule() {} },
+    titles: { schedule() {}, prime() {}, waitIdle: async () => {} },
     });
 
     const started = router.start(session.id, { content: '测试重试自愈', harnessId: 'pi' });

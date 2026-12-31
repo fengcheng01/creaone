@@ -286,7 +286,7 @@ test('内置线程从外部历史重建时，送达结果标记为已带入上�
     snapshots: { home },
     gate: {},
     publish: (type, payload) => events.push({ type, payload }),
-    titles: { schedule() {}, waitIdle: async () => {} },
+    titles: { schedule() {}, prime() {}, waitIdle: async () => {} },
   });
   t.after(async () => {
     await router.close();

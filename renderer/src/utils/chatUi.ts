@@ -381,25 +381,12 @@ export function summarizeTrace(tools: ChatEntry["toolCalls"], agents: ChatEntry[
     issues: counts.error + counts.interrupted, marks: steps.slice(-10).map(step => step.status) };
 }
 
-/** 保留原始正文。旧版仅在有多次工具调用和明确完结段时折叠短更新。 */
+/**
+ * 正文与思考、工具活动独立渲染：已展示的正文永远完整保留在回答区，
+ * 不再按 answerStart 或完成后的结束语把先前正文折叠进活动时间线。
+ */
 export function splitAssistantOutput(entry: ChatEntry) {
-  const { content } = entry;
-  const full = { progress: "", answer: content };
-  if (entry.errorMessage || entry.finishReason === "aborted") return full;
-  let start = entry.answerStart ?? 0;
-  if (!start && !entry.isStreaming && entry.finishReason === "stop" && entry.toolCalls.length >= 3) {
-    const result = /\n[ \t\r]*\n(?=(?:#{1,4} +)?(?:\*\*)?(?:已完成|已实现|已修复|已更新|已新增|已将|完成情况|最终结果|变更摘要))/gu;
-    const match = [...content.matchAll(result)].at(-1);
-    if (match) {
-      const notes = content.slice(0, match.index).split(/\n\s*\n/u);
-      if (notes.length >= 3 && notes.every(note => note.length < 240 && !/\n|^`{3}|^[-#*>]/u.test(note))) start = match.index;
-    }
-  }
-  if (!Number.isSafeInteger(start) || start <= 0 || start >= content.length) return full;
-  const progress = content.slice(0, start).trimEnd();
-  const answer = content.slice(start).replace(/^\s*\n/u, "");
-  if (!answer.trim() || !progress || (progress.match(/^ {0,3}(?:`{3,}|~{3,})/gmu)?.length ?? 0) % 2) return full;
-  return { progress, answer };
+  return { progress: "", answer: entry.content };
 }
 
 function hasRetryablePayload(entry: ChatEntry): boolean {

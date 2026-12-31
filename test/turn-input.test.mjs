@@ -794,7 +794,7 @@ async function routeFixture(t) {
     store, native: { select: (providerId, modelId) => models.select(providerId, modelId) },
     registry: { get: id => ({ id, nativeConfigRevision: () => revisions[id] ?? '' }) },
     checkpoints: {}, snapshots: {}, gate: {}, publish: () => {}, sharedModels: shared,
-    titles: { schedule() {} },
+    titles: { schedule() {}, prime() {}, waitIdle: async () => {} },
   });
   t.after(async () => {
     await relay.close();

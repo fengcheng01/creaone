@@ -769,6 +769,19 @@ export class Store extends DatabaseConnection {
     return Boolean(this.run('UPDATE sessions SET title=?, title_auto=0 WHERE id=? AND title_auto=1', title, id).changes);
   }
 
+  /** 首条消息的本地临时标题：仅当仍为默认「新会话」且未被用户锁定，写入后保持 title_auto=1 供后台提炼覆盖。 */
+  assignProvisionalTitle(id: string, title: string): boolean {
+    return Boolean(this.run(
+      'UPDATE sessions SET title=?, title_auto=1 WHERE id=? AND title_auto=1 AND title=?',
+      title, id, DEFAULT_TITLE,
+    ).changes);
+  }
+
+  /** 辅助模型不可用或未得到更优标题时锁定本地标题，避免续发/切换引擎后再次请求模型。 */
+  finalizeTitle(id: string): boolean {
+    return Boolean(this.run('UPDATE sessions SET title_auto=0 WHERE id=? AND title_auto=1', id).changes);
+  }
+
   /** 会话标题是否仍处于「自动总结」状态（用户手动重命名后置 0，自动总结不得覆盖） */
   isSessionTitleAuto(id: string): boolean {
     return this.get<{ titleAuto: number }>('SELECT title_auto AS titleAuto FROM sessions WHERE id=?', id)?.titleAuto === 1;

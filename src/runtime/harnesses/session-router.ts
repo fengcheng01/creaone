@@ -55,7 +55,7 @@ import { ExternalMeter, switchStats } from '../telemetry.ts';
 import { classifyTaskProfile } from '../execution-policy.ts';
 import type { OrchestratorMcpServer } from '../orchestrator-mcp.ts';
 import type { OrchestratorContext, OrchestratorEngine } from '../orchestrator.ts';
-import { SessionTitleService } from '../session-title.ts';
+import { formatSessionTitleContext, SessionTitleService } from '../session-title.ts';
 import { formatOrchestrationPrompt } from '../workflow-pipeline.ts';
 import { buildSessionHandoffCard, resolveHandoffSelection, selectedHandoffAttachments, selectedHandoffContext } from './handoff-card.ts';
 import type { WorkflowReportOrigin } from './handoff-card.ts';
@@ -1084,6 +1084,14 @@ export class SessionRouter {
     const effectiveContent = input.content.trim()
       ? input.content
       : (refs.length ? defaultAttachmentPrompt : input.content);
+    // 首条消息一旦确认受理就立即生成临时标题，随后后台异步提炼；不等待本轮任务完成，也不阻塞主任务。
+    const primeSessionTitle = () => {
+      void this.titles.prime(id, {
+        prompt: effectiveContent,
+        fallbackLabel: effectiveContent.trim() ? undefined : (refs.length ? '附件分析' : undefined),
+        context: formatSessionTitleContext(history, effectiveContent),
+      });
+    };
     // 在提交用户消息与启动任何 Agent（内置或外部）前统一解析持久化逻辑任务锚点并校验暂停态，
     // 堵住增额恢复后重建账本、重启后绕过暂停、编排转普通对话分账等路径。
     const resolvedTask = this.budgetLedger
@@ -1773,6 +1781,7 @@ export class SessionRouter {
               await verifyExactRunWorktreeAsync(controller.signal);
               controller.signal.throwIfAborted();
               const next = useAsyncUserCommit ? await commitUserMessageAsync() : commitUserMessage();
+              primeSessionTitle();
               if (promotedAssistantEngine) this.onAssistantTopicEnginePromoted?.(id);
               readiness.resolve();
               if (queuedMessage) this.publish('user_message', queuedMessage);
@@ -1794,6 +1803,7 @@ export class SessionRouter {
         } else {
           // 队列/停止并发送需要与 user_message 同事务回滚，或无 writer 时保留同步提交。
           const next = commitUserMessage();
+          primeSessionTitle();
           readiness.resolve();
           task = Promise.resolve().then(() => runExternalTurn(next, localTurn()));
         }
@@ -1808,6 +1818,7 @@ export class SessionRouter {
             throw error;
           }
           if (event) this.publish('harness_switched', event, turnId, selectedEventId);
+          primeSessionTitle();
           try {
             const running = this.native.run(request, {
               bind: synchronize,
@@ -1864,6 +1875,7 @@ export class SessionRouter {
               ...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
             });
             nativeCommitted = true;
+            primeSessionTitle();
             if (promotedAssistantEngine) this.onAssistantTopicEnginePromoted?.(id);
             readiness.resolve();
             if (queuedMessage) this.publish('user_message', queuedMessage);
@@ -1904,6 +1916,7 @@ export class SessionRouter {
             budgetContext: turnBudgetContext,
             ...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
           });
+        primeSessionTitle();
         readiness.resolve();
       }
     } catch (error) {
@@ -3187,13 +3200,6 @@ export class SessionRouter {
     this.publish('turn_metrics', { ...scope, stats: committedStats });
     if (failure) this.publish('turn_error', { ...scope, ...failure }, undefined, terminalEventId, terminalCreatedAt);
     else this.publish('turn_completed', terminal, undefined, terminalEventId, terminalCreatedAt);
-    if (!failure && !signal.aborted) {
-      // 外部引擎轮次成功完成后异步总结会话标题（默认「新会话」且用户未改名时），失败降级从首条需求提炼。
-      const prompt = request.input.content ?? '';
-      this.titles.schedule(sessionId, {
-        prompt, answer: text, fallbackLabel: prompt.trim() ? undefined : '附件分析',
-      });
-    }
   }
 
   private approve(session: Session, turnId: string, cwd: string, tool: HarnessToolApproval, signal: AbortSignal,

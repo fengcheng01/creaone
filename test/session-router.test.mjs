@@ -1081,6 +1081,75 @@ test('手动修改会话标题锁定 title_auto=0 防止覆盖，外部引擎无
   assert.equal((await api('/sessions')).data.find(s => s.id === s2.id).title, '手动命名会话');
 });
 
+test('首条消息在任务完成前立即生成标题，续发消息不再重复生成', { timeout: 20_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-router-title-early-'));
+  const allowFirstFinish = Promise.withResolvers();
+  let runs = 0;
+  const fake = {
+    id: 'codex', name: 'Codex',
+    async probe() { return { id: 'codex' }; },
+    async run(request, callbacks) {
+      runs += 1;
+      callbacks.bind('t-title-' + runs);
+      callbacks.delivered?.();
+      callbacks.emit('text_delta', { delta: '正在处理' });
+      if (runs === 1) {
+        await Promise.race([
+          allowFirstFinish.promise,
+          new Promise(resolve => request.signal.addEventListener('abort', resolve, { once: true })),
+        ]);
+      }
+    },
+  };
+  const runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [fake] });
+  t.after(async () => { await runtime.close(); rmSync(home, { recursive: true, force: true }); });
+  const { baseUrl, token } = runtime.config;
+  const raw = (path, method = 'GET', body) => fetch(baseUrl + path, {
+    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000),
+  });
+  const api = async (...args) => (await raw(...args)).json();
+  await api('/harnesses/codex/config', 'PATCH', { executablePath: process.execPath });
+
+  const { data: session } = await api('/sessions', 'POST', { workspaceId: PERSONAL_WORKSPACE_ID });
+  const events = stream(await raw('/sessions/' + session.id + '/stream'));
+  await api('/sessions/' + session.id + '/messages', 'POST', {
+    harnessId: 'codex', content: '# 修复底部遮挡与模型上下文窗口',
+  });
+  let firstTitle = '';
+  for await (const frame of events) {
+    if (frame.type === 'session_title_updated') {
+      firstTitle = frame.data.title;
+      break;
+    }
+  }
+  assert.equal(firstTitle, '修复底部遮挡与模型上下文窗口');
+  const beforeFinish = (await api('/sessions/' + session.id + '/events')).data;
+  assert.equal(beforeFinish.some(event => event.type === 'turn_completed'), false,
+    '临时标题必须在首轮任务完成前推送，而不是等轮次结束');
+  assert.equal((await api('/sessions')).data.find(item => item.id === session.id).title, firstTitle);
+
+  allowFirstFinish.resolve();
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const list = (await api('/sessions/' + session.id + '/events')).data;
+    if (list.some(event => event.type === 'turn_completed')) break;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  await api('/sessions/' + session.id + '/messages', 'POST', {
+    harnessId: 'codex', content: '请继续执行上面尚未完成的任务',
+  });
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const list = (await api('/sessions/' + session.id + '/events')).data;
+    if (list.filter(event => event.type === 'turn_completed').length >= 2) break;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(runs, 2);
+  const afterSecond = (await api('/sessions/' + session.id + '/events')).data;
+  assert.equal(afterSecond.filter(event => event.type === 'session_title_updated').length, 1,
+    '续发消息不应再次生成标题');
+  assert.equal((await api('/sessions')).data.find(item => item.id === session.id).title, firstTitle);
+});
+
 test('支持实时引导的外部引擎在送达后通过 turn/steer 插入当前轮，送达前明确拒绝', { timeout: 20_000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-router-steer-'));
   const allowDelivered = Promise.withResolvers();

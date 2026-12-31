@@ -74,7 +74,6 @@ import { ApprovalTimeoutError, persistentPermissionGate } from './permission-gat
 import type { PermissionGate } from './permission-gate.ts';
 import type { TaskUsageTracker } from './task-usage.ts';
 import { runSubagent, subagentInput } from './subagent-runner.ts';
-import { SessionTitleService } from './session-title.ts';
 import { readSessionHistory, sessionHistoryDescription, sessionHistorySchema } from './session-history.ts';
 import {
   collectStepStats, throughputStats, turnAverageStats, TurnDiagnosticsMeter, TurnPerformanceMeter, validTokens, type ToolTiming,
@@ -422,7 +421,6 @@ export class AgentLoop {
   private readonly active = new Map<string, ActiveTurn>();
   private readonly pendingTurnTempCleanups = new Set<Promise<void>>();
   private readonly compactions = new Map<string, Promise<CompactSessionResult>>();
-  private readonly titles: SessionTitleService;
   private readonly backgroundSummaries: BackgroundSummarizer;
   private readonly shutdown = new AbortController();
   private readonly dynamicProbeAttempts = new Map<string, { seen: Set<string>; locked: boolean }>();
@@ -462,7 +460,6 @@ export class AgentLoop {
     this.projectActionExecutor = projectActionExecutor;
     this.attachments = attachments;
     this.gate = gate ?? persistentPermissionGate(store, publish, undefined, writer);
-    this.titles = new SessionTitleService({ store, writer, models, publish, signal: this.shutdown.signal });
     this.backgroundSummaries = new BackgroundSummarizer({ store, models, signal: this.shutdown.signal, budgetLedger });
   }
 
@@ -1086,7 +1083,6 @@ export class AgentLoop {
     await Promise.allSettled(this.compactions.values());
     await this.waitForTurnTempDirectoryCleanups();
     await this.backgroundSummaries.close();
-    await this.titles.waitIdle();
   }
 
   private async run(
@@ -1979,13 +1975,6 @@ export class AgentLoop {
           (!pressure || shouldCompactHistory(inputWindow(windowSpec).capacity, systemCost + toolCost,
             fullHistory.reduce((sum, msg) => sum + estimateTokens(msg.content), estimateTokens(content) + estimateTokens(text))))) {
         this.backgroundSummaries.maybeSchedule(sessionId, selection);
-      }
-      if (!past.some(event => event.type === 'turn_completed' && event.payload.finishReason === 'stop')) {
-        // 首个成功轮次自动总结会话标题（模型优先，失败降级提炼），用户手动改名后不再覆盖。
-        this.titles.schedule(sessionId, {
-          prompt: content, answer: text, selection,
-          fallbackLabel: content.trim() ? undefined : (textBlocks.length || imageAttachments.length ? '附件分析' : undefined),
-        });
       }
     } catch (error) {
       endSetup();

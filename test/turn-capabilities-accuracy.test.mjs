@@ -322,7 +322,7 @@ test('SessionRouter 外部轮次未送达时不发布 skills_loaded，仅在 del
     snapshots: { home, watchExternal: () => ({ finish: async () => [] }) },
     gate: { rejectAll: () => {} },
     publish: (type, payload) => events.push({ type, payload }),
-    titles: { schedule() {}, waitIdle: async () => {} },
+    titles: { schedule() {}, prime() {}, waitIdle: async () => {} },
   });
   t.after(async () => {
     await router.close();

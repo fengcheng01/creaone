@@ -24,7 +24,7 @@ app.whenReady().then(async () => {
   await web.executeJavaScript('window.verifyWorkerLog()');
   await web.executeJavaScript('window.verifyLiveActivity()');
   assert.equal(result.tables, result.expectedTables);
-  assert.ok(result.mounted <= 40 && result.folded && result.collapsed);
+  assert.ok(result.mounted <= 40 && result.folded && result.activityExpanded);
 }).then(() => app.exit(0), error => {
   console.error(error);
   app.exit(1);

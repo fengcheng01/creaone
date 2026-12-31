@@ -68,6 +68,8 @@ export type DatabaseWriteOp =
     }
   | { type: 'releaseHandoffSelections'; sessionId: string; selectedIds: string[]; turnId: string }
   | { type: 'assignSessionTitle'; sessionId: string; title: string; eventId?: string; createdAt?: string }
+  | { type: 'assignProvisionalSessionTitle'; sessionId: string; title: string; eventId?: string; createdAt?: string }
+  | { type: 'finalizeSessionTitle'; sessionId: string }
   | { type: 'completeAgentTask'; taskId: string; sessionId: string; patch: Record<string, unknown>; finishedAt: string; eventId?: string; createdAt?: string }
   | { type: 'markHandoffDelivered'; sessionId: string; selectedIds: string[]; turnId: string }
   | {
@@ -207,6 +209,14 @@ function executeWrite(db: Store, op: DatabaseWriteOp): unknown {
         db.append(op.sessionId, 'system', 'session_title_updated', { sessionId: op.sessionId, title: op.title }, op.eventId, op.createdAt);
         return true;
       });
+    case 'assignProvisionalSessionTitle':
+      return db.transaction(() => {
+        if (!db.assignProvisionalTitle(op.sessionId, op.title)) return false;
+        db.append(op.sessionId, 'system', 'session_title_updated', { sessionId: op.sessionId, title: op.title }, op.eventId, op.createdAt);
+        return true;
+      });
+    case 'finalizeSessionTitle':
+      return db.finalizeTitle(op.sessionId);
     case 'completeAgentTask':
       return db.transaction(() => {
         const record = db.updateAgentTask(op.taskId, {

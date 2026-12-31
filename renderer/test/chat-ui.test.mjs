@@ -138,17 +138,18 @@ test("临时回复和审批保持在当前用户消息之后，不能用数组�
   assert.deepEqual(stamps, [first, first, first, second, second, second].map(Date.parse));
 });
 
-test("会话内查找从最新消息返回命中片段，排除系统、思考和折叠进度", () => {
-  const progress = "正在分析隐藏内容。\n\n";
+test("会话内查找从最新消息返回命中片段，保留全部正文并排除系统与思考", () => {
+  const progress = "正在分析前置说明。\n\n";
   const entries = [
     { id: "one", role: "user", content: "查找 ReadMe" },
-    { id: "two", role: "assistant", reasoning: "隐藏内容", answerStart: progress.length,
+    { id: "two", role: "assistant", reasoning: "仅思考内容", answerStart: progress.length,
       content: progress + "很长的开头".repeat(90) + "README.md 已更新。" },
     { id: "three", role: "system", content: "README 系统消息" },
-    { id: "four", role: "assistant", reasoning: "隐藏内容", content: "" }
+    { id: "four", role: "assistant", reasoning: "仅思考内容", content: "" }
   ];
   assert.deepEqual(findChatMessages(entries, "  readme ").map(item => item.id), ["two", "one"]);
-  assert.deepEqual(findChatMessages(entries, "隐藏内容"), []);
+  assert.deepEqual(findChatMessages(entries, "前置说明").map(item => item.id), ["two"]);
+  assert.deepEqual(findChatMessages(entries, "仅思考内容"), []);
   assert.deepEqual(findChatMessages(entries, "", 1).map(item => item.id), ["two"]);
   assert.match(findChatMessages(entries, "README", 1)[0].excerpt, /^….+README\.md/u);
   const [match] = findChatMessages([{ id: "doc", role: "assistant", content: "## 说明\n\n核对 **README**" }], "readme");
@@ -290,20 +291,21 @@ test("终态收敛保留成功步骤，并同时覆盖普通错误与未返回�
   assert.equal(settleEndedTurnTraces(settled), settled);
 });
 
-test("过程可折叠，历史回放保留分界，不折叠中止、代码或无明确结论的正文", async () => {
+test("正文始终完整保留在回答区，不再按 answerStart 或结束语折叠为执行进度", async () => {
   const { splitAssistantOutput } = await import("../src/utils/chatUi.ts");
   const { projectEventsToChatEntries } = await import("../src/utils/harness.ts");
   const progress = "先检查。\n\n开始修改。\n\n正在验证。";
   const answer = "已完成修改。\n\n- 文件 A\n- 文件 B";
   const content = progress + "\n\n" + answer;
   const entry = { content, finishReason: "stop", toolCalls: [{}, {}, {}] };
-  assert.deepEqual(splitAssistantOutput(entry), { progress, answer });
+  assert.deepEqual(splitAssistantOutput(entry), { progress: "", answer: content });
   assert.equal(splitAssistantOutput({ ...entry, finishReason: "aborted" }).answer, content);
-  assert.equal(splitAssistantOutput({ ...entry, content: "~~~text\n" + content, answerStart: 12 }).progress, "");
-  assert.equal(splitAssistantOutput({ ...entry, content: progress }).progress, "");
+  assert.deepEqual(splitAssistantOutput({ ...entry, content: "~~~text\n" + content, answerStart: 12 }),
+    { progress: "", answer: "~~~text\n" + content });
+  assert.deepEqual(splitAssistantOutput({ ...entry, content: progress }), { progress: "", answer: progress });
   const [restored] = projectEventsToChatEntries(["turn_started", "assistant_message", "turn_completed"].map((type, seq) =>
     ({ type, seq, payload: { turnId: "turn", content, ...(seq === 2 && { answerStart: progress.length }) } })));
-  assert.deepEqual(splitAssistantOutput(restored), { progress, answer });
+  assert.deepEqual(splitAssistantOutput(restored), { progress: "", answer: content });
 });
 
 test("外部导入消息保留来源且不会合并成正在流式回复的助手轮次", async () => {

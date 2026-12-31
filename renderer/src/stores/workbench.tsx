@@ -2486,7 +2486,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               ...e,
               isStreaming: true,
               activity: [...(e.activity ?? []), activityPoint(e, p.callId, false, p, "live")],
-              answerStart: e.content.length || undefined,
               toolCalls: [
                 ...e.toolCalls,
                 {
@@ -2889,7 +2888,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 isStreaming: false,
                 ...(endedAt ? { endedAt } : {}),
                 finishReason: p.finishReason,
-                answerStart: p.answerStart,
                 ...(p.stepLimitReached ? { stepLimitReached: true } : {}),
                 ...(awaitingWorkers ? { awaitingWorkers: true } : {})
               }, awaitingWorkers ? isWorkerApproval : undefined))

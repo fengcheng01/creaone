@@ -163,7 +163,8 @@ export const TurnActivity = memo(function TurnActivity({
   const [capOnly, setCapOnly] = useHistoryState(id + ":capOnly", false);
   const [limit, setLimit] = useHistoryState(id + ":limit", pageSize);
   const [detail, setDetail] = useHistoryState<{ callId: string; field: "args" | "output" } | null>(id + ":detail", null);
-  const [wasLive, setWasLive] = React.useState(live);
+  // 运行中的状态栏高度与展开状态在完成后保持不变，避免正文或用户阅读位置跳动。
+  const [streamed, setStreamed] = React.useState(live && !sourceCall);
   const [loadedEvents, setLoadedEvents] = React.useState<SessionEventRecord[]>([]);
   const [loadedOffset, setLoadedOffset] = React.useState(0);
   const [loadingMore, setLoadingMore] = React.useState(false);
@@ -198,10 +199,9 @@ export const TurnActivity = memo(function TurnActivity({
     const mergedCalls = projected.flatMap(entry => entry.toolCalls);
     return summarizeTrace(mergedCalls, [], approvals.pending.length > 0) ?? trace;
   }, [hasDeferred, loadedEvents, trace, approvals.pending.length]);
-  if (wasLive !== live) {
-    setWasLive(live);
-    if (!live && !sourceCall) setExpanded(false);
-  }
+  React.useEffect(() => {
+    if (live && !sourceCall && !streamed) setStreamed(true);
+  }, [live, sourceCall, streamed]);
   const waiting = approvals.pending.length > 0;
   const { rejected, timedOut, cancelled } = approvals.counts;
   const denied = rejected + timedOut + cancelled;
@@ -237,7 +237,7 @@ export const TurnActivity = memo(function TurnActivity({
   const counts = effectiveTrace?.counts;
   const displayDoneCount = counts?.done ?? (deferredActivity ? Math.max(0, deferredActivity.totalSteps - deferredActivity.failedSteps) : 0);
   const displayErrorCount = counts?.error ?? (deferredActivity?.failedSteps ?? 0);
-  const recent = live && !sourceCall;
+  const pinned = !sourceCall && (streamed || live);
   const filtering = issuesOnly && !!(effectiveTrace?.issues);
   const capabilities = useMemo(
     () => summarizeTurnCapabilities(
@@ -253,7 +253,7 @@ export const TurnActivity = memo(function TurnActivity({
     [effectiveTrace?.steps]
   );
   const filterCapOnly = capOnly && hasCapabilitySteps;
-  const preview = recent && !expanded && !waiting && !stopping
+  const preview = pinned && !expanded && !waiting && !stopping
     ? resolveLiveActivityPreview(effectiveTrace?.steps ?? [], points, reasoning, progress) : null;
   const visiblePreview = useThrottledValue(preview);
   // 仅在用户主动切换 expanded 时执行一次性 165ms 纵向高度过渡；
@@ -324,7 +324,8 @@ export const TurnActivity = memo(function TurnActivity({
     };
   }, [expanded, panelPresence.mounted]);
 
-  const grouped = panelPresence.mounted && !live && !!effectiveTrace && !!(reasoning || progress) && !points?.some(p => !p.inferred);
+  const inferredOnly = points !== undefined && points.length > 0 && points.every(p => p.inferred);
+  const grouped = panelPresence.mounted && !live && !!effectiveTrace && inferredOnly && !!(reasoning || progress);
   const rows = useMemo(() => {
     if (!panelPresence.mounted) return [];
     const base = activityRows(effectiveTrace?.steps ?? [], points, grouped ? "" : reasoning ?? "", grouped ? "" : progress, approvals.resolved, filtering);
@@ -347,7 +348,7 @@ export const TurnActivity = memo(function TurnActivity({
     <div className="activity-group">
       <div className="activity-buttons">
         {header}
-        <button type="button" className={`trace-summary ${state}${state === "done" && hasIssues ? " has-issues" : ""}${recent ? " is-status-bar" : ""}`} aria-expanded={expanded}
+        <button type="button" className={`trace-summary ${state}${state === "done" && hasIssues ? " has-issues" : ""}${pinned ? " is-status-bar" : ""}`} aria-expanded={expanded}
           aria-controls={expanded ? panelId : undefined} onClick={() => setExpanded(!expanded)}>
           <span className="activity-state">
             <span key={`${state}:${stopping ? "stopping" : ""}:${waiting ? "waiting" : ""}`} className="turn-status-swap">
@@ -361,7 +362,7 @@ export const TurnActivity = memo(function TurnActivity({
             {!!denied && <strong className="activity-warning">{denied} 项未获批</strong>}
             <Elapsed start={start} end={end} live={live} />
           </span>
-          {recent && <span className="activity-preview" aria-hidden={expanded || !preview || !visiblePreview}>
+          {pinned && <span className="activity-preview" aria-hidden={expanded || !preview || !visiblePreview}>
             {!expanded && preview && visiblePreview ? (
               visiblePreview.badgeKind === "computer_use" ? (
                 <span className="activity-preview-text">{computerUseSummary.compactLabel || "正在操作应用"}</span>
@@ -379,7 +380,7 @@ export const TurnActivity = memo(function TurnActivity({
               )
             ) : ""}
           </span>}
-          {recent ? <span className="activity-expand">
+          {pinned ? <span className="activity-expand">
             {expanded ? "收起" : "展开"}
             <ChevronDown className="activity-chevron" size={14} />
           </span> : <ChevronDown className="activity-chevron" size={14} />}
@@ -474,8 +475,8 @@ export const TurnActivity = memo(function TurnActivity({
         </div>
       )}
       {panelPresence.mounted && <div ref={panelCollapseRef} className="trace-panel-collapse" {...panelPresence.props}>
-      <ActivityPanel key={recent ? String(filtering) : "history"} id={panelId}
-        recent={recent} rows={rows} historyLimit={Math.max(limit, sourceIndex + 1, loadedEvents.length)} setLimit={setLimit} header={<>
+      <ActivityPanel key={pinned ? String(filtering) : "history"} id={panelId}
+        recent={pinned} rows={rows} historyLimit={Math.max(limit, sourceIndex + 1, loadedEvents.length)} setLimit={setLimit} header={<>
         {computerUseSummary.hasComputerUse && computerUseSummary.toolCount > 0 && (
           <div className="computer-use-summary-strip" role="region" aria-label="电脑操作执行摘要">
             <span className="cu-sum-caps">

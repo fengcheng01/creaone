@@ -36,7 +36,7 @@ import type { AttachmentStore } from './attachments.ts';
 import type { HarnessRegistry } from './harnesses/registry.ts';
 import type { OrchestratorContext, OrchestratorEngine } from './orchestrator.ts';
 import type { IslandBridge } from './island-bridge.ts';
-import { SessionTitleService } from './session-title.ts';
+import { formatSessionTitleContext, SessionTitleService } from './session-title.ts';
 import { deliverWorkflowChatResult, recoverWorkflowChatDeliveries } from './workflow-chat-delivery.ts';
 import {
   executeProjectAction, isNpmProjectAction, npmProjectActionContext, projectActionPresets,
@@ -1159,10 +1159,11 @@ export class WorkflowPipelineEngine {
       slot.execution = execution;
       this.active.set(sessionId, execution);
       this.publish(run);
-      // 默认「新会话」且用户未改名时，基于本次编排需求异步总结会话标题（失败降级提炼）。
-      this.titles.schedule(sessionId, {
+      // 默认「新会话」且用户未改名时，立即生成临时标题并异步提炼最终标题（失败保留本地标题）。
+      void this.titles.prime(sessionId, {
         prompt: run.prompt,
         fallbackLabel: run.mode === 'review_only' ? '工作区代码审测' : '协同编排任务',
+        context: formatSessionTitleContext(this.store.conversationEvents(sessionId), run.prompt),
       });
       queueMicrotask(() => {
         void this.execute(execution).then(execution.done.resolve, execution.done.reject);

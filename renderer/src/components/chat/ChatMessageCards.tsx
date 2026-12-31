@@ -895,7 +895,8 @@ export const AssistantMessageCard: React.FC<{
   const candidate = useMemo(() => showReplyFile && !sourceCall ? replyFileCandidate(answer, entry) : undefined,
     [showReplyFile, sourceCall, answer, entry]);
   const sceneLabel = entry.scene ? resolveSceneMeta(entry.scene, scenes).label : undefined;
-  const inlineHeader = hasActivity && !entry.isStreaming && !entry.instructions?.length;
+  // 头部固定在上方，不随活动区出现或轮次结束而挪位，避免正文跳动。
+  const inlineHeader = false;
   const header = (
     <div className="msg-head">
       <img className="agent-avatar" alt="" src={brandIcon} />

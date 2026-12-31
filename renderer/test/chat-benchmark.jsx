@@ -89,7 +89,7 @@ window.measureChat = async () => {
     missedFramesEstimate: intervals.reduce((n, ms) => n + Math.max(0, Math.round(ms / period) - 1), 0),
     folded: document.querySelector(".md-code-pre")?.hidden,
     tables: document.querySelectorAll(".md-table").length, expectedTables: content.length / block.length,
-    collapsed: document.querySelector(".trace-summary").getAttribute("aria-expanded") === "false"
+    activityExpanded: document.querySelector(".trace-summary").getAttribute("aria-expanded") === "true"
   };
 };
 
@@ -101,8 +101,10 @@ window.verifyChat = async () => {
   document.querySelector(".agent-task-toggle").click();
   await frame();
   check(document.querySelector(".task-body pre")?.textContent.includes("检查第 99 组文件"), "展开任务未显示输出");
-  document.querySelector(".trace-summary").click();
-  await frame();
+  if (document.querySelector(".trace-summary").getAttribute("aria-expanded") !== "true") {
+    document.querySelector(".trace-summary").click();
+    await frame();
+  }
   document.querySelector(".trace-heading button").click();
   await frame();
   check(document.querySelectorAll(".trace-step").length === 1 &&
@@ -123,9 +125,17 @@ window.verifyLiveActivity = async () => {
     render(message);
   };
   const point = (callId, reasoning) => ({ callId, reasoning, text: 0, result: true });
-  const live = { ...entry, id: "long", toolCalls: tools.slice(0, 50), reasoning: "第 50 步之后的新思考",
+  const live = { ...entry, id: "long", content: "已显示的正文第一段。\n\n", toolCalls: tools.slice(0, 50), reasoning: "第 50 步之后的新思考",
     activity: tools.slice(0, 50).map(tool => point(tool.callId, 0)) };
   show(live);
+  check(document.querySelector(".answer-prose")?.textContent.includes("已显示的正文第一段"),
+    "流式正文未完整保留在回答区");
+  flushSync(() => feed.append(new Map([["t", { text: "追加的新内容。" }]])));
+  await frame();
+  const streamedProse = document.querySelector(".answer-prose");
+  check(streamedProse?.textContent.includes("已显示的正文第一段") &&
+    streamedProse.textContent.includes("追加的新内容。") && !document.querySelector(".progress-prose"),
+    "流式新增正文未按原位置追加或被折叠进活动区");
   const toggle = document.querySelector(".trace-summary");
   check(toggle.textContent.includes(live.reasoning), "收起时看不到最新思考");
   check(toggle.classList.contains("is-status-bar"), "运行中的折叠摘要没有使用固定状态栏");
@@ -193,6 +203,8 @@ window.verifyLiveActivity = async () => {
     activity: [...live.activity, point(tools[50].callId, current.reasoning.length)] });
   await frame();
   check(previous.isConnected && Math.abs(relativeTop() - top) <= 1, "新增工具结果挤掉了正在阅读的记录");
+  check(document.querySelector(".answer-prose")?.textContent.includes("已显示的正文第一段") &&
+    !document.querySelector(".progress-prose"), "新增工具调用折叠了已展示正文");
   panel.querySelector(".trace-earlier").click();
   await frame();
   check(panel.querySelector(".trace-number").textContent === "第 1 步" &&
@@ -204,18 +216,48 @@ window.verifyLiveActivity = async () => {
   appendReasoning("\n最新一行");
   check(gap(panel) <= 1, "重新贴底后没有恢复跟随");
   check(panel.querySelector(".reasoning-text:last-child")?.textContent.includes("最新一行"), "最新一条活动未回到视口");
+  const proseTop = document.querySelector(".answer-prose").getBoundingClientRect().top;
+  const panelTop = panel.scrollTop;
+  const summaryHeight = toggle.getBoundingClientRect().height;
   show({ ...feed.current[0], isStreaming: false, finishReason: "stop" });
-  check(toggle.getAttribute("aria-expanded") === "false", "完成后未收起活动");
+  await frame();
+  check(toggle.getAttribute("aria-expanded") === "true" && document.querySelector(".trace-body") === panel,
+    "完成后活动面板被收起或重建");
+  check(Math.abs(panel.scrollTop - panelTop) <= 1, "完成后活动面板滚动锚点跳动");
+  check(Math.abs(document.querySelector(".answer-prose").getBoundingClientRect().top - proseTop) <= 1,
+    "完成后已展示正文位置跳动");
+  check(Math.abs(toggle.getBoundingClientRect().height - summaryHeight) <= 0.5, "完成后状态栏高度变化");
+  check(document.querySelector(".answer-prose")?.textContent.includes("已显示的正文第一段") &&
+    document.querySelector(".answer-prose").textContent.includes("追加的新内容。") && !document.querySelector(".progress-prose"),
+    "完成后已展示正文被折叠或改写");
 
   const history = { ...live, isStreaming: false, finishReason: "stop" };
   show({ ...history, activity: live.activity.map(p => ({ ...p, inferred: true })) });
-  toggle.click();
   await frame();
   check(document.querySelector(".trace-grouped")?.textContent.includes(live.reasoning) &&
     document.querySelectorAll(".reasoning-text").length === 1, "历史记录缺少位置时应单独汇总思考");
   show(history);
   check(!document.querySelector(".trace-grouped") && document.querySelector(".trace-number").textContent === "第 1 步",
     "有位置的已完成活动应保留顺序并从第一步展示");
+
+  // 收起状态完成：正文位置、状态栏高度与收起状态在结束后保持不变。
+  const collapsedLive = {
+    ...entry, id: "collapsed", content: "收起状态的正文。\n\n", toolCalls: tools.slice(0, 3),
+    reasoning: "收起状态思考", activity: tools.slice(0, 3).map(item => point(item.callId, 0)),
+  };
+  show(collapsedLive);
+  const collapsedToggle = document.querySelector(".trace-summary");
+  check(collapsedToggle.getAttribute("aria-expanded") === "false", "新轮活动不应默认展开");
+  const collapsedProseTop = document.querySelector(".answer-prose").getBoundingClientRect().top;
+  const collapsedHeight = collapsedToggle.getBoundingClientRect().height;
+  show({ ...collapsedLive, isStreaming: false, finishReason: "stop" });
+  await frame();
+  check(document.querySelector(".trace-summary").getAttribute("aria-expanded") === "false",
+    "收起状态完成后不应自动展开或改变活动状态");
+  check(Math.abs(document.querySelector(".answer-prose").getBoundingClientRect().top - collapsedProseTop) <= 1,
+    "收起状态完成后已展示正文位置跳动");
+  check(Math.abs(document.querySelector(".trace-summary").getBoundingClientRect().height - collapsedHeight) <= 0.5,
+    "收起状态完成后状态栏高度变化");
 };
 
 window.verifyWorkerLog = async () => {
