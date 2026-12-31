@@ -1629,6 +1629,8 @@ test('P1-1（第四轮）：主代理超窗续写绝不删除当前用户指令�
   });
   const noopMcp = {
     listPublicServers: () => [],
+    fastshProviders: () => [],
+    fastshConnectionErrors: () => [],
     releaseFastshTurn: () => {},
     upsertAndMaybeTest: () => {},
     tools: async () => [{
