@@ -1855,6 +1855,8 @@ export async function startRuntime({
     pipeline.recoverWorkflowChatDeliveries();
     dag.recoverInterrupted();
     store.recoverInterruptedApprovals();
+    // 先对账 sending 交接孤儿，再把未完成轮次记为中断，避免孤儿永久卡在 sending。
+    store.recoverSendingHandoffSelections();
     store.recoverInterruptedTurns();
     await orchestratorMcp.start();
     await idea.initialize();

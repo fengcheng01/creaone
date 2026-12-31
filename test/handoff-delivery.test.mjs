@@ -480,3 +480,55 @@ test('Claude Code → Codex → Claude Code 自动交接约束、改口、改动
   assert.equal(claudeResult.payload.contextInjected, true);
   assert.equal(claudeResult.payload.selectionEventId, backToClaude.id);
 });
+
+test('空闲时可取消 sending 交接孤儿，确认新交接 supersede 无证据孤儿', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-handoff-sending-cancel-'));
+  const store = new Store(home);
+  const session = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: 'sending 孤儿取消' });
+  store.append(session.id, 'user', 'user_message', {
+    turnId: 'history-turn', content: '需要交接的约束原文',
+  });
+  const sourceSeq = store.latestEventSeq(session.id);
+  const insertOrphan = id => store.run(`INSERT INTO session_handoff_selections
+    (id,session_id,harness_id,kind,source_seq,source_round,source_turn_id,label,preview,payload_json,
+     status,turn_id,created_at,delivered_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+  id, session.id, 'codex', 'excerpt', sourceSeq, 1, 'history-turn', '旧交接项', '需要交接的约束原文',
+  JSON.stringify({ excerpt: '需要交接的约束原文', role: 'user' }),
+  'sending', 'orphan-turn', '2026-01-01T00:00:00.000Z', null);
+  insertOrphan('orphan-cancel');
+  insertOrphan('orphan-confirm');
+  const native = {
+    id: NATIVE_HARNESS,
+    name: 'CreaOne 内置',
+    capabilities: {},
+    loop: { isActive: () => false, close: async () => {} },
+  };
+  const router = new SessionRouter({
+    store,
+    native,
+    registry: { get: () => ({ id: 'codex' }), close: async () => {} },
+    checkpoints: {},
+    snapshots: { home },
+    gate: {},
+    publish: () => {},
+    titles: { schedule() {}, prime() {}, waitIdle: async () => {} },
+  });
+  t.after(async () => {
+    await router.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const cancelled = router.cancelHandoff(session.id, { harnessId: 'codex', id: 'orphan-cancel' });
+  assert.equal(store.handoffSelection(session.id, 'codex', 'orphan-cancel').status, 'cancelled');
+  assert.deepEqual(cancelled.pending.map(item => item.id), ['orphan-confirm']);
+
+  const confirmed = router.confirmHandoff(session.id, {
+    harnessId: 'codex', kind: 'excerpt', sourceSeq, excerpt: '需要交接的约束原文',
+  });
+  assert.equal(store.handoffSelection(session.id, 'codex', 'orphan-confirm').status, 'cancelled');
+  assert.equal(confirmed.pending.length, 1);
+  assert.equal(confirmed.pending[0].status, 'pending');
+  assert.notEqual(confirmed.pending[0].id, 'orphan-confirm');
+});

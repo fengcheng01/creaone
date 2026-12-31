@@ -454,6 +454,8 @@ export class SessionRouter {
   confirmHandoff(id: string, input: Input<'handoffConfirm'>): SessionHandoffCard {
     this.store.session(id);
     this.registry.get(input.harnessId);
+    // 空闲时先对账 sending 孤儿：无证据者回 pending 后被本次确认 supersede，有证据者收敛为已送达。
+    if (!this.active.has(id)) this.store.recoverSendingHandoffSelections(id);
     const events = this.store.conversationEvents(id, 0, { includeFailureDiagnostics: false });
     const origins = this.workflowReportOrigins(id);
     const resolved = resolveHandoffSelection(events, input, origins);
@@ -470,6 +472,11 @@ export class SessionRouter {
   cancelHandoff(id: string, input: Input<'handoffCancel'>): SessionHandoffCard {
     this.store.session(id);
     this.registry.get(input.harnessId);
+    // 活跃轮次的 sending 已随本轮发出，保留 409；无活跃轮次的 sending 是孤儿，允许取消。
+    if (this.active.has(id) &&
+        this.store.handoffSelection(id, input.harnessId, input.id)?.status === 'sending') {
+      throw new ApiError(40901, '交接内容已随本轮消息发出，不能再取消');
+    }
     this.store.cancelPendingHandoffSelection(id, input.harnessId, input.id);
     return buildSessionHandoffCard(id, input.harnessId, this.store.conversationEvents(id, 0, { includeFailureDiagnostics: false }),
       this.store.pendingHandoffSelections(id, input.harnessId), this.workflowReportOrigins(id));
@@ -805,6 +812,9 @@ export class SessionRouter {
     const queueWaitMs = Number.isFinite(queuedAtMs) ? Math.max(0, Date.now() - queuedAtMs) : undefined;
     const executionStartedAt = performance.now();
     this.ensureIdle(id);
+    // 发送规划前对账本会话 sending 孤儿（含上一轮 release 尚未落库的竞态），
+    // 保证规划只看到 pending 或已收敛的终态，不重复注入已送达交接项。
+    this.store.recoverSendingHandoffSelections(id);
     const session = this.store.session(id);
     // 协同配置在受理瞬间冻结：已随队列项或“停止当前轮并发送”记录持久化的快照原样回读，运行期改设置不影响本轮。
     const assistantResolved = this.resolveAssistantEffectiveInput(session, rawInput);
@@ -1046,7 +1056,10 @@ export class SessionRouter {
       throw new ApiError(40901, '当前 CreaOne 模型连接已失效或与引擎协议不兼容，请重新选择模型来源');
     }
 
-    const pendingSelections = this.store.pendingHandoffSelections(id, target);
+    // 规划只消费 pending：sending 已随在途/上一轮发出，附件、selectedContext 与 selectedIds 都不得重复带入。
+    const pendingSelections = this.store.pendingHandoffSelections(id, target)
+      .filter(selection => selection.status === 'pending');
+    const selectedIds = pendingSelections.map(selection => selection.id);
     const selectedInputs: AttachmentInput[] = [];
     for (const selection of pendingSelections) {
       if (selection.kind !== 'attachment') continue;
@@ -1417,7 +1430,16 @@ export class SessionRouter {
 
     let queuedMessage: StreamEvents['user_message'] | undefined;
     let promotedAssistantEngine = false;
+    // 内置引擎只经 onAccept 在 agent-loop 事务内落用户消息，不走外部同步提交的 claim；
+    // 把 claim 收进 onAccept 并以 claimOnce 防双 claim，否则交接项永远 pending、附件每轮重复注入。
+    let handoffClaimed = false;
+    const claimOnce = () => {
+      if (handoffClaimed || !selectedIds.length) return;
+      this.store.claimPendingHandoffSelections(id, target, selectedIds, turnId);
+      handoffClaimed = true;
+    };
     const onAccept = (message: Omit<StreamEvents['user_message'], 'sessionId'>) => {
+      claimOnce();
       if (exactRun) {
         // H01：在写入 user_message 的同一事务内条件绑定 turnId，禁止已取消或正在转派的运行落库消息或启动旧轮次。
         const timestamp = new Date().toISOString();
@@ -1545,7 +1567,6 @@ export class SessionRouter {
       (!next.scene || next.scene === effectiveScene) &&
       (!next.reasoning || next.reasoning === effectiveReasoning) &&
       (!next.permissionMode || next.permissionMode === effectivePermissionMode);
-    const selectedIds = pendingSelections.map(selection => selection.id);
     const active: Active = {
       turnId, harnessId: target, modelId, providerId, modelSource, controller, task: Promise.resolve(),
       supportsSteering: target === NATIVE_HARNESS || adapter.capabilities?.supportsSteering === true,
@@ -1602,7 +1623,7 @@ export class SessionRouter {
           scene: input.scene ?? session.scene,
         };
         onAccept(message);
-        this.store.claimPendingHandoffSelections(id, target, selectedIds, turnId);
+        claimOnce();
         const updated = input.scene || input.permissionMode
           ? this.store.updateSession(id, { scene: input.scene, permissionMode: input.permissionMode }) : this.store.session(id);
         localUserEventId = this.store.append(id, 'user', 'user_message', message);

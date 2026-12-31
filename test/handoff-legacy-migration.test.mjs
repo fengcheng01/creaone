@@ -461,3 +461,65 @@ test('conversationEvents 先对完整字段脱敏，再按字节裁剪摘要与�
     store.close();
   }
 });
+
+test('sending 交接孤儿仅有用户消息时对账回 pending 并可重新 claim', t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-handoff-sending-orphan-'));
+  cleanupHome(t, home);
+  const store = new Store(home);
+  t.after(() => store.close());
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: 'sending 孤儿' }).id;
+  store.append(sessionId, 'user', 'user_message', { turnId: 'orphan-turn', content: '已落库但未确认送达' });
+  insertSelection(store, {
+    id: 'orphan-only-user', sessionId, kind: 'excerpt', status: 'sending', turnId: 'orphan-turn',
+    payload: { excerpt: '已落库但未确认送达', role: 'user' },
+  });
+
+  store.recoverSendingHandoffSelections(sessionId);
+  const recovered = store.handoffSelection(sessionId, 'codex', 'orphan-only-user');
+  assert.equal(recovered.status, 'pending');
+  assert.equal(recovered.turnId, null);
+
+  store.claimPendingHandoffSelections(sessionId, 'codex', ['orphan-only-user'], 'retry-turn');
+  const claimed = store.handoffSelection(sessionId, 'codex', 'orphan-only-user');
+  assert.equal(claimed.status, 'sending');
+  assert.equal(claimed.turnId, 'retry-turn');
+});
+
+test('sending 交接孤儿按完成与报错证据分级对账且重复执行幂等', t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-handoff-sending-evidence-'));
+  cleanupHome(t, home);
+  const store = new Store(home);
+  t.after(() => store.close());
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: 'sending 证据分级' }).id;
+  store.append(sessionId, 'user', 'user_message', { turnId: 'done-turn', content: '已完成轮次' });
+  store.append(sessionId, 'system', 'turn_completed', { sessionId, turnId: 'done-turn' });
+  store.append(sessionId, 'user', 'user_message', { turnId: 'assistant-turn', content: '已有助手产出' });
+  store.append(sessionId, 'assistant', 'assistant_message', { turnId: 'assistant-turn', content: '助手回复' });
+  store.append(sessionId, 'user', 'user_message', { turnId: 'error-turn', content: '报错轮次' });
+  store.append(sessionId, 'system', 'turn_error', { sessionId, turnId: 'error-turn', code: 50001, message: '失败' });
+  for (const [id, turnId] of [
+    ['orphan-done', 'done-turn'],
+    ['orphan-assistant', 'assistant-turn'],
+    ['orphan-error', 'error-turn'],
+  ]) {
+    insertSelection(store, {
+      id, sessionId, kind: 'excerpt', status: 'sending', turnId,
+      payload: { excerpt: '交接摘录', role: 'user' },
+    });
+  }
+
+  store.recoverSendingHandoffSelections();
+  const snapshot = () => Object.fromEntries(['orphan-done', 'orphan-assistant', 'orphan-error'].map(id => {
+    const row = store.handoffSelection(sessionId, 'codex', id);
+    return [id, { status: row.status, turnId: row.turnId, deliveredAt: row.deliveredAt }];
+  }));
+  const first = snapshot();
+  assert.equal(first['orphan-done'].status, 'delivered');
+  assert.ok(first['orphan-done'].deliveredAt);
+  assert.equal(first['orphan-assistant'].status, 'delivered');
+  assert.ok(first['orphan-assistant'].deliveredAt);
+  assert.deepEqual(first['orphan-error'], { status: 'pending', turnId: null, deliveredAt: null });
+
+  store.recoverSendingHandoffSelections();
+  assert.deepEqual(snapshot(), first);
+});

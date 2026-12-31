@@ -1798,8 +1798,9 @@ export class Store extends DatabaseConnection {
   }
 
   cancelPendingHandoffSelection(sessionId: string, harnessId: HarnessId, id: string) {
+    // sending 仅在会话无活跃轮次时由路由层放行（孤儿可取消）；活跃轮次的 409 由路由守卫保留。
     const result = this.run("UPDATE session_handoff_selections SET status='cancelled' " +
-      "WHERE session_id=? AND harness_id=? AND id=? AND status='pending'", sessionId, harnessId, id);
+      "WHERE session_id=? AND harness_id=? AND id=? AND status IN ('pending','sending')", sessionId, harnessId, id);
     if (Number(result.changes) === 1) return;
     const current = this.handoffSelection(sessionId, harnessId, id);
     if (!current) throw new ApiError(40401, '交接项不存在');
@@ -1828,6 +1829,30 @@ export class Store extends DatabaseConnection {
         this.run("UPDATE session_handoff_selections SET status='pending', turn_id=NULL " +
           "WHERE session_id=? AND id=? AND turn_id=? AND status='sending'", sessionId, id, turnId);
       }
+    });
+  }
+
+  /**
+   * sending 孤儿对账（进程中断、release 入队竞态后）：单事务内按该轮事件证据分级。
+   * 有 turn_completed/assistant_message 证明接收方已产出，按已送达收敛；否则回 pending
+   * 并清 turn_id，与现有 at-least-once release 语义一致，下轮可重新 claim，不引入 uncertain 态。
+   * 调用方必须保证目标会话无活跃轮次（启动全量版在恢复中断轮次之前执行）。
+   */
+  recoverSendingHandoffSelections(sessionId?: string) {
+    this.transaction(() => {
+      const scope = sessionId ? ' AND session_id=?' : '';
+      const params = sessionId ? [sessionId] : [];
+      this.run(`UPDATE session_handoff_selections SET status='delivered', delivered_at=?
+        WHERE status='sending'${scope} AND turn_id IS NOT NULL AND EXISTS (
+          SELECT 1 FROM events
+          WHERE events.session_id=session_handoff_selections.session_id
+            AND events.type IN ('turn_completed','assistant_message')
+            AND json_valid(events.payload_json)
+            AND typeof(events.payload_json ->> 'turnId')='text'
+            AND events.payload_json ->> 'turnId'=session_handoff_selections.turn_id
+        )`, now(), ...params);
+      this.run(`UPDATE session_handoff_selections SET status='pending', turn_id=NULL
+        WHERE status='sending'${scope}`, ...params);
     });
   }
 
