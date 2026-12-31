@@ -82,6 +82,14 @@ interface RecoveryBoundary {
   turnIds: ReadonlySet<string>;
   taskIds: ReadonlySet<string>;
   includesWorkflow: boolean;
+  withdrawnEventSeqs: ReadonlySet<number>;
+}
+
+type TaskInstructionKind = 'withdraw' | 'replace' | 'revise' | 'other';
+interface TaskInstructionIntent {
+  kind: TaskInstructionKind;
+  withdrawnPrefix: boolean;
+  clausesScanned: number;
 }
 
 function clip(text: unknown, max = ITEM_CHARS): string {
@@ -250,20 +258,20 @@ function explicitlyWithdrawsTask(value: string): boolean {
   return /^(?:(?:please|kindly)\s+)*(?:cancel|stop|withdraw|drop|abandon|terminate|end)(?:\s+(?:it|this|that|the\s+(?:task|request|goal|work|project|job|plan)))?[.!?。！？]*$/iu.test(value);
 }
 
-/** 纯撤回只关闭当前业务段，不应被当成新目标，也不能成为后续“继续”的回退依据。 */
-function withdrawsTask(content: string): boolean {
-  const value = content.trim();
+const HARD_CLAUSE_DELIMITER = /[，,。；;\n]+|\.(?=\s|$)/gu;
+const INNER_CLAUSE_CONNECTOR = /(?<![不别未勿])再|然后|并且?|且|接着|但(?:是)?|不过|\band then\b|\bthen\b/giu;
+const PRIOR_WITHDRAWAL_CONFIRM_TAIL =
+  /^(?:(?:请|麻烦|那|先|就|现在|暂时)\s*)*(?:不再做|不再推进|不用继续|无需继续|不推进|停一下|暂停|别继续|算了|结束|不再继续|no longer continue|don't continue|do not continue|done|stop|end)(?:了|吧|啊)?[。.!！?？]*$/iu;
+
+/** 单原子子句撤回判定（严格无递归，O(len(atom))）。 */
+function isAtomicWithdrawal(atom: string, hasPriorWithdrawal: boolean): boolean {
+  const value = atom.trim();
   if (!value || locallyRevisesTask(value)) return false;
   if (/^(?:(?:请|麻烦|那|先|现在)\s*)*(?:不要|别|不必|勿|请勿|不得)[^，,。；;\n]*(?:取消|停止|撤回|撤销|放弃|终止)/u.test(value)) {
     return false;
   }
   if (/^(?:继续|接着)(?:\s|[，,。；;!！?？]|$)/u.test(value)) return false;
-  const continuesAfterWithdrawal =
-    /(?:[，,。；;\n]+\s*(?:然后|并且?|且|(?<![不别未勿])再|但(?:是)?|不过)?|(?:然后|并且?|且|(?<![不别未勿])再)\s*)(?:继续|接着|处理|执行|恢复|改用|切换|写|做|生成|制作|创建|开始|改|换|重新)/u.test(value) ||
-    /\b(?:and|then|but)\s+(?:continue|resume|keep going|proceed|write|make|create|do|start|switch|change|redo)\b/iu.test(value);
-  if (continuesAfterWithdrawal) return false;
-  if (withdrawsRepeatedlyTask(value)) return true;
-  // 明确指代“当前/刚才的测试任务、构建任务”等元任务时，优先按撤回处理，不能被产品名词排除规则吞掉。
+  if (hasPriorWithdrawal && PRIOR_WITHDRAWAL_CONFIRM_TAIL.test(value)) return true;
   if (explicitlyWithdrawsTask(value)) return true;
   // “停止自动发送”“取消按钮禁用状态”是在描述要处理的产品能力，不是撤回当前 Agent 任务。
   if (/(?:按钮|状态|字段|接口|构建|测试|导出|导入|功能|模块|自动|发送|通知|定时|开关|禁用|启用|超时|关闭|限制|校验|日志|缓存|服务|页面|界面|配置)/u.test(value) ||
@@ -273,8 +281,6 @@ function withdrawsTask(content: string): boolean {
   if (/(?:改做|改为|改成|重做|另做|换做|换成|替换为|更新为|调整为|重新(?:做|写|生成|制作))/u.test(value)) {
     return false;
   }
-  // 未明确指代当前任务却以“任务/项目/需求”等结尾时，更像是在描述要执行的产品工作；
-  // 纯撤回只接受上面的明确引用或“停止任务”这类直接结构，避免把新产品目标整段吞掉。
   if (/(?:任务|需求|目标|工作|项目|方案|计划)(?:了|吧)?[。！!]*$/u.test(value)) return false;
   const simpleChineseWithdraw =
     /^(?:(?:请|麻烦|那|先|就|现在|暂时)\s*)*(?:算了|不(?:要|用|再)?继续(?:处理|执行)?了?|别(?:再)?继续(?:处理|执行)?了?|不(?:做|执行|处理)了?|别(?:做|执行|处理)了?|取消|停止|停掉|撤回|撤销|放弃|终止|结束)(?:掉)?(?:了|吧|啊)?[。.!！?？]*$/u;
@@ -282,52 +288,94 @@ function withdrawsTask(content: string): boolean {
   return /^(?:(?:请|麻烦|那|先|就|现在|暂时)\s*)*(?:取消|停止|停掉|撤回|撤销|放弃|终止|结束)(?:掉)?\s*(?![^，,。；;！？!?\n]*(?:自动|发送|同步|迁移|创建|执行|清理|发布|部署|定时))[^，,。；;！？!?\n]{1,64}(?:报告|文档|文章|方案|计划|草稿|稿件|邮件|日报|周报|设计)(?:了|吧)?[。.!！!?？]*$/u.test(value);
 }
 
-function taskBoundaryClauses(value: string): Array<{ prefix: string; remainder: string }> {
-  const clauses: Array<{ prefix: string; remainder: string }> = [];
-  for (const match of value.matchAll(
-    /[，,。；;\n]|\.(?=\s|$)|(?<![不别未勿])再|然后|并且?|且|接着|但(?:是)?|不过|\band then\b|\bthen\b/gu,
-  )) {
-    const index = match.index ?? 0;
-    const prefix = value.slice(0, index).trim().replace(/[，,。；;]+$/u, '').trim();
-    const remainder = value.slice(index + match[0].length).trim();
-    if (prefix && remainder) clauses.push({ prefix, remainder });
-  }
-  return clauses;
-}
+/**
+ * #1 & S3：两级流式线性扫描分类任务意图，彻底消除前后缀组合与递归导致的指数退化。
+ * 外层按硬标点切分，内层按句内连接词切分，单遍游标扫描并在撤回后出现非撤回子句时短路为 replace。
+ */
+function classifyTaskInstruction(content: string): TaskInstructionIntent {
+  const value = content.trim();
+  if (!value) return { kind: 'other', withdrawnPrefix: false, clausesScanned: 0 };
+  if (locallyRevisesTask(value)) return { kind: 'other', withdrawnPrefix: false, clausesScanned: 1 };
 
-function withdrawsRepeatedlyTask(value: string): boolean {
-  return taskBoundaryClauses(value).some(({ prefix, remainder }) =>
-    withdrawsTask(prefix) && withdrawsTask(remainder));
-}
-
-/** “停止旧任务，然后处理另一件事”既是撤回边界，也是新业务段的起点。 */
-function withdrawsThenRedirectsTask(value: string): boolean {
-  return taskBoundaryClauses(value).some(({ prefix, remainder }) =>
-    withdrawsTask(prefix) && !withdrawsTask(remainder));
-}
-
-function replacesTask(content: string): boolean {
-  if (locallyRevisesTask(content)) return false;
-  if (withdrawsThenRedirectsTask(content)) return true;
   const negatedReplacement =
     /(?:不要|别|不)(?:再)?(?:取消|停止|撤回|撤销|放弃|终止)[^，,。；;\n]*[，,。；;\n]\s*(?:改做|改为|改成|重做|另做|换做|换成)/u;
+  const hasNegatedWithdraw =
+    /^(?:(?:请|麻烦|那|先|现在)\s*)*(?:不要|别|不必|勿|请勿|不得)[^，,。；;\n]*(?:取消|停止|撤回|撤销|放弃|终止)/u.test(value);
+  const startsWithContinue = /^(?:继续|接着)(?:\s|[，,。；;!！?？]|$)/u.test(value);
+
+  let sawWithdrawal = false;
+  let sawNonWithdrawal = false;
+  let clausesScanned = 0;
+
+  if (!hasNegatedWithdraw && !startsWithContinue) {
+    HARD_CLAUSE_DELIMITER.lastIndex = 0;
+    let outerStart = 0;
+    const scanHardSegment = (segment: string): boolean => {
+      const trimmedSeg = segment.trim();
+      if (!trimmedSeg) return false;
+      INNER_CLAUSE_CONNECTOR.lastIndex = 0;
+      let innerStart = 0;
+      const visitAtom = (rawAtom: string): boolean => {
+        const atom = rawAtom.trim();
+        if (!atom) return false;
+        clausesScanned++;
+        if (isAtomicWithdrawal(atom, sawWithdrawal)) {
+          sawWithdrawal = true;
+          return false;
+        }
+        // 单独“撤回后仍接非撤回业务词”立即短路判定为 replace，避免继续扫描后续长文。
+        sawNonWithdrawal = true;
+        return sawWithdrawal;
+      };
+      let innerMatch: RegExpExecArray | null;
+      while ((innerMatch = INNER_CLAUSE_CONNECTOR.exec(trimmedSeg)) !== null) {
+        if (visitAtom(trimmedSeg.slice(innerStart, innerMatch.index))) return true;
+        innerStart = innerMatch.index + innerMatch[0].length;
+      }
+      return visitAtom(trimmedSeg.slice(innerStart));
+    };
+
+    let outerMatch: RegExpExecArray | null;
+    let shortCircuited = false;
+    while ((outerMatch = HARD_CLAUSE_DELIMITER.exec(value)) !== null) {
+      if (scanHardSegment(value.slice(outerStart, outerMatch.index))) {
+        shortCircuited = true;
+        break;
+      }
+      outerStart = outerMatch.index + outerMatch[0].length;
+    }
+    if (!shortCircuited) {
+      scanHardSegment(value.slice(outerStart));
+    }
+    if (sawWithdrawal && !sawNonWithdrawal) {
+      return { kind: 'withdraw', withdrawnPrefix: true, clausesScanned };
+    }
+    if (sawWithdrawal && sawNonWithdrawal) {
+      return { kind: 'replace', withdrawnPrefix: true, clausesScanned };
+    }
+  }
+
+  // 非“撤回前置”路径再检查显式替换与修订规则（单遍正则无递归）。
   const uiCancellation =
     /^(?:(?:请|麻烦)\s*)?(?:取消|停止|撤回|撤销|放弃|终止)[^，,。；;\n]*(?:按钮|状态|字段|接口|构建|测试|导出|导入|提交|步骤|流程|文案|样式|配置)/u;
-  if (negatedReplacement.test(content)) {
-    return false;
+  const continuesOtherFiles =
+    /^(?:(?:请|麻烦)\s*)?(?:继续|接着)(?:修复|修改|检查|核对|验证|测试|处理).{0,32}(?:其他|别的)(?:文件|测试|用例|代码)/u.test(value) &&
+    !/(?:改做|改为做|改为|改成|重做|另做|换做|换成)/u.test(value);
+  if (!negatedReplacement.test(value) && !continuesOtherFiles && !uiCancellation.test(value)) {
+    const stripped = value.replace(
+      /^(?:(?:请|麻烦)\s*)?(?:继续|接着)[^，,。；;\n]{0,24}[，,。；;\n]+\s*(?:但|但是|不过|然后)?\s*/u,
+      '',
+    );
+    const candidates = stripped && stripped !== value ? [value, stripped] : [value];
+    if (candidates.some(candidate => !negatedReplacement.test(candidate) && !uiCancellation.test(candidate) &&
+      explicitTaskReplacements.some(pattern => pattern.test(candidate)))) {
+      return { kind: 'replace', withdrawnPrefix: false, clausesScanned: Math.max(1, clausesScanned) };
+    }
   }
-  // “继续修复其他文件”是在原任务内扩大处理范围；只有同时明确改做/重做时才算替换。
-  if (/^(?:(?:请|麻烦)\s*)?(?:继续|接着)(?:修复|修改|检查|核对|验证|测试|处理).{0,32}(?:其他|别的)(?:文件|测试|用例|代码)/u.test(content) &&
-      !/(?:改做|改为做|改为|改成|重做|另做|换做|换成)/u.test(content)) {
-    return false;
+  if (revisesTask(value)) {
+    return { kind: 'revise', withdrawnPrefix: false, clausesScanned: Math.max(1, clausesScanned) };
   }
-  const stripped = content.replace(
-    /^(?:(?:请|麻烦)\s*)?(?:继续|接着)[^，,。；;\n]{0,24}[，,。；;\n]+\s*(?:但|但是|不过|然后)?\s*/u,
-    '',
-  );
-  return (stripped && stripped !== content ? [content, stripped] : [content])
-    .filter(candidate => !negatedReplacement.test(candidate) && !uiCancellation.test(candidate))
-    .some(candidate => explicitTaskReplacements.some(pattern => pattern.test(candidate)));
+  return { kind: 'other', withdrawnPrefix: false, clausesScanned: Math.max(1, clausesScanned) };
 }
 
 function revisesTask(content: string): boolean {
@@ -388,8 +436,13 @@ function targetClauseAffinity(content: string, target: string): 'positive' | 'ne
   return foundNegative ? 'negative' : undefined;
 }
 
-function continuesTask(content: string, previousInstructions: readonly string[] = []): boolean {
-  if (replacesTask(content)) return false;
+function continuesTask(
+  content: string,
+  previousInstructions: readonly string[] = [],
+  precomputedIntent?: TaskInstructionIntent,
+): boolean {
+  const intent = precomputedIntent ?? classifyTaskInstruction(content);
+  if (intent.kind === 'replace') return false;
   if (locallyRevisesTask(content)) {
     if (/(?:当前|这个|这项|本)?(?:任务|需求|目标)/u.test(content)) return previousInstructions.length > 0;
     const anchors = LOCAL_TASK_OBJECTS.filter(object => content.includes(object));
@@ -506,8 +559,12 @@ export function isTaskStateRecoverySignal(event: HistoryEvent): boolean {
 function taskBoundary(input: TaskStateInput, scoped: readonly HistoryEvent[]): RecoveryBoundary | undefined {
   const currentText = rawInstructionText(input.currentContent);
   const currentContent = currentText;
-  const withdrawalIntent = input.currentContent !== undefined && withdrawsTask(currentText);
-  const replacementIntent = input.currentContent !== undefined && replacesTask(currentText);
+  const currentIntent = input.currentContent !== undefined
+    ? classifyTaskInstruction(currentText)
+    : undefined;
+  const withdrawalIntent = currentIntent?.kind === 'withdraw';
+  const replacementIntent = currentIntent?.kind === 'replace';
+  const withdrawnEventSeqs = new Set<number>();
   const workflow = input.workflow;
   const parentByTaskId = taskParents(scoped);
   const ownedTurnId = (event: HistoryEvent): string | undefined => {
@@ -538,10 +595,10 @@ function taskBoundary(input: TaskStateInput, scoped: readonly HistoryEvent[]): R
   if (!anchor && !hasExplicitReplyTarget) {
     if (!workflow || workflow.sessionId !== input.sessionId || workflow.turnId !== input.startTurnId ||
         closesWorkflow(workflow) || withdrawalIntent || replacementIntent) return undefined;
-    if (input.currentContent !== undefined && !continuesTask(currentText)) return undefined;
+    if (input.currentContent !== undefined && !continuesTask(currentText, [], currentIntent)) return undefined;
     return {
       eventSeqs: new Set(), turnIds: new Set([workflow.turnId]), taskIds: new Set(),
-      includesWorkflow: true,
+      includesWorkflow: true, withdrawnEventSeqs,
     };
   }
   const replayStartSeq = hasExplicitReplyTarget ? Number.NEGATIVE_INFINITY : anchor!.seq;
@@ -607,16 +664,20 @@ function taskBoundary(input: TaskStateInput, scoped: readonly HistoryEvent[]): R
     const first = event === anchor;
     let instructionSegment: RecoverySegment | undefined;
     if (event.type === 'user_message' || event.type === 'turn_instruction') {
+      const eventIntent = classifyTaskInstruction(rawContent);
+      const isWithdrawEvent = eventIntent.kind === 'withdraw';
+      const isReplaceEvent = eventIntent.kind === 'replace';
+      if (isWithdrawEvent) withdrawnEventSeqs.add(event.seq);
       const replyTargetId = eventReplyTargetId(event);
       const historicalReply = replyTargetId ? byEventId.get(replyTargetId) : undefined;
       const mappedInstruction = event.type === 'turn_instruction' && turnId
         ? byTurnId.get(turnId) : undefined;
       if (mappedInstruction) {
         // steer 的 turn_instruction 可能晚于下一业务段到达；按 turnId 归回原段，不能污染当前 active。
-        if (withdrawsTask(rawContent)) {
+        if (isWithdrawEvent) {
           withdraw(mappedInstruction);
           instructionSegment = mappedInstruction;
-        } else if (replacesTask(rawContent)) {
+        } else if (isReplaceEvent) {
           // 同轮 steer 明确替换目标时切断旧目标与失败；历史轮次只建立独立段，不劫持当前 active。
           instructionSegment = mappedInstruction === active
             ? begin(event, turnId) : beginDetached(event, turnId);
@@ -630,18 +691,18 @@ function taskBoundary(input: TaskStateInput, scoped: readonly HistoryEvent[]): R
         if (foreignTurnInstruction) {
           // 投影窗口可能已越过旧轮次的起始事件；带其他 turnId 的迟到指令无法回挂时宁可不恢复。
           instructionSegment = undefined;
-        } else if (withdrawsTask(rawContent)) {
+        } else if (isWithdrawEvent) {
           instructionSegment = historicalReply ?? active ?? begin(event, turnId);
           withdraw(instructionSegment);
           attachTurn(instructionSegment, turnId);
-        } else if (replacesTask(rawContent)) {
+        } else if (isReplaceEvent) {
           instructionSegment = begin(event, turnId);
         } else if (active?.withdrawn) {
           instructionSegment = begin(event, turnId);
         } else {
           const sameTurn = Boolean(turnId && active?.lastTurnId === turnId);
           if (!first && active && !sameTurn && active.ended &&
-              !continuesTask(rawContent, active.instructionHistory)) {
+              !continuesTask(rawContent, active.instructionHistory, eventIntent)) {
             begin(event, turnId);
           } else if (!active) {
             begin(event, turnId);
@@ -657,11 +718,11 @@ function taskBoundary(input: TaskStateInput, scoped: readonly HistoryEvent[]): R
           closesWorkflow(workflow),
         );
         // 用户在当前消息中明确撤回或替换目标时，即使同时引用了旧消息，也不能接回旧任务。
-        if (withdrawsTask(rawContent)) {
+        if (isWithdrawEvent) {
           instructionSegment = historicalReply ?? active ?? begin(event, turnId);
           withdraw(instructionSegment);
           attachTurn(instructionSegment, turnId);
-        } else if (replacesTask(rawContent)) {
+        } else if (isReplaceEvent) {
           instructionSegment = begin(event, turnId);
         } else if (historicalReply && !historicalReply.withdrawn) {
           reopen(historicalReply);
@@ -677,7 +738,7 @@ function taskBoundary(input: TaskStateInput, scoped: readonly HistoryEvent[]): R
             (active.endKind === 'error' && active.retryable)) &&
             (sameInstruction(active.lastUserContent, content) ||
               sameInstruction(active.lastInstruction, content));
-          const linked = Boolean(!active?.withdrawn && continuesTask(rawContent, active?.instructionHistory)) || Boolean(retry);
+          const linked = Boolean(!active?.withdrawn && continuesTask(rawContent, active?.instructionHistory, eventIntent)) || Boolean(retry);
           if ((active && ((active.ended || !sameTurn) && !linked)) || active?.withdrawn) {
             begin(event, turnId);
           } else if (!active) {
@@ -690,12 +751,12 @@ function taskBoundary(input: TaskStateInput, scoped: readonly HistoryEvent[]): R
         }
       }
       if (instructionSegment) {
-        if (event.type === 'user_message' && !withdrawsTask(rawContent)) {
+        if (event.type === 'user_message' && !isWithdrawEvent) {
           instructionSegment.lastUserContent = rawContent;
-        } else if (event.type === 'turn_instruction' && !mappedInstruction && !withdrawsTask(rawContent)) {
+        } else if (event.type === 'turn_instruction' && !mappedInstruction && !isWithdrawEvent) {
           attachTurn(instructionSegment, turnId);
         }
-        if (!withdrawsTask(rawContent)) {
+        if (!isWithdrawEvent) {
           instructionSegment.lastInstruction = rawContent;
           if (rawContent) instructionSegment.instructionHistory.push(rawContent);
         }
@@ -742,7 +803,7 @@ function taskBoundary(input: TaskStateInput, scoped: readonly HistoryEvent[]): R
       (sameInstruction(resolved.lastUserContent, currentContent) ||
         sameInstruction(resolved.lastInstruction, currentContent));
     if (replacementIntent && !retry) return undefined;
-    if (!continuesTask(currentText, resolved.instructionHistory) && !retry) return undefined;
+    if (!continuesTask(currentText, resolved.instructionHistory, currentIntent) && !retry) return undefined;
   }
   if (replacementIntent && referenced) {
     const retry = (resolved.endKind === 'aborted' ||
@@ -756,6 +817,7 @@ function taskBoundary(input: TaskStateInput, scoped: readonly HistoryEvent[]): R
     turnIds: resolved.turnIds,
     taskIds: resolved.taskIds,
     includesWorkflow,
+    withdrawnEventSeqs,
   };
 }
 
@@ -972,7 +1034,7 @@ function collectTaskStateDetails(input: TaskStateInput): TaskStateDetails {
       case 'user_message':
       case 'turn_instruction': {
         if (typeof payload.content !== 'string') break;
-        if (withdrawsTask(rawInstructionText(payload.content))) break;
+        if (boundary.withdrawnEventSeqs.has(event.seq)) break;
         const content = instructionText(payload.content);
         const normalized = normalizeText(content);
         if (content && normalized) {

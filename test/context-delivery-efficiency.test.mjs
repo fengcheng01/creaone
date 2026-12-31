@@ -3186,3 +3186,60 @@ test('真实 Store 投影保留失败工具结果的诊断，同时不改写原�
     currentTurnId: 'continue', currentContent: '继续处理',
   }).evidence, ['失败：run_shell：退出码 1：AssertionError: expected 200 got 500 [已隐藏]']);
 });
+
+test('#1 & S3：任务意图判定两级线性扫描消除指数递归（50/100/1000 行 P50/P95 与语义边界）', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const script = `
+    import { performance } from 'node:perf_hooks';
+    import { collectTaskState } from './src/runtime/task-state-recovery.ts';
+    const makeList = n => Array.from({ length: n }, (_, i) => '核对条目 ' + i + '，检查字段；并且再确认格式').join('\\n');
+    const measure = n => {
+      const content = makeList(n);
+      const events = [
+        { id: 'u1', sessionId: 's1', seq: 1, role: 'user', type: 'user_message', payload: { turnId: 't1', content }, createdAt: '2026-12-30T00:00:00Z' },
+        { id: 'a1', sessionId: 's1', seq: 2, role: 'assistant', type: 'turn_completed', payload: { turnId: 't1', finishReason: 'stop' }, createdAt: '2026-12-30T00:00:01Z' },
+      ];
+      const samples = [];
+      for (let r = 0; r < 5; r++) {
+        const start = performance.now();
+        collectTaskState({ events, sessionId: 's1', startTurnId: 't1', currentTurnId: 't2', currentContent: '继续处理' });
+        samples.push(performance.now() - start);
+      }
+      samples.sort((a, b) => a - b);
+      return { p50: samples[2], p95: samples[4] };
+    };
+    const r50 = measure(50);
+    const r100 = measure(100);
+    const r1000 = measure(1000);
+    console.log(JSON.stringify({ r50, r100, r1000 }));
+  `;
+  const raw = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: process.cwd(),
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  const stats = JSON.parse(raw.trim());
+  assert.ok(stats.r1000.p95 < 500, `1000 行输入 P95 应远低于 500ms，实测 ${JSON.stringify(stats)}`);
+
+  // 边界语义验证
+  const runCase = (first, follow = '继续处理') => collectTaskState({
+    events: [
+      { id: 'u1', sessionId: 's1', seq: 1, role: 'user', type: 'user_message', payload: { turnId: 't1', content: '做一份周报' }, createdAt: '2026-12-30T00:00:00Z' },
+      { id: 'u2', sessionId: 's1', seq: 2, role: 'user', type: 'user_message', payload: { turnId: 't2', content: first }, createdAt: '2026-12-30T00:00:01Z' },
+    ],
+    sessionId: 's1',
+    startTurnId: 't1',
+    currentTurnId: 't3',
+    currentContent: follow,
+  });
+  // “取消当前测试任务，不再做”判为纯撤回（关闭原业务段，不进入恢复目标）
+  assert.deepEqual(runCase('取消当前测试任务，不再做').goal, []);
+  // 单独“暂停”不是撤回，保留原目标
+  assert.ok(runCase('暂停').goal.length >= 1);
+  // “取消英文报告并改做中文日报”判为替换，仅保留新目标
+  const replaced = runCase('取消英文报告，改做中文日报');
+  assert.ok(replaced.goal.some(line => line.includes('中文日报')));
+  assert.ok(replaced.goal.every(line => !line.includes('做一份周报')));
+  // “停止自动发送”是产品功能描述而非撤回
+  assert.ok(runCase('停止自动发送').goal.some(line => line.includes('停止自动发送')));
+});
