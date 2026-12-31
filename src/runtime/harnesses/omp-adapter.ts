@@ -368,7 +368,8 @@ function otherToolApproval(
   }
   if (/^(?:write|edit|delete|move|apply_patch|write_file|edit_file|create_file)$/iu.test(toolName)) {
     const lines = detail.split(/\r?\n/u).map(line => line.trim()).filter(Boolean);
-    const paths = lines.filter(line => !/^(?:Path|File|Target):/iu.test(line) || line.includes(':'));
+    const labelled = lines.filter(line => /^(?:Path|File|Target):/iu.test(line));
+    const paths = labelled.length ? labelled : lines;
     const cleaned = paths.map(line => line.replace(/^(?:Path|File|Target):\s*/iu, '').trim()).filter(Boolean);
     if (!cleaned.length || cleaned.some(path => /[\r\n\0]/u.test(path))) {
       return {

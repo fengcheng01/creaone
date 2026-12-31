@@ -2013,8 +2013,11 @@ test("个人 Bot 轻量化回归：默认回退名统一为「我的 Bot」、�
   assert.ok(!pageSrc.includes("小一"), "PersonalAssistantPage 不得再硬编码旧默认名小一");
 
   const pcCss = read("../src/styles/project-control.css");
+  assert.match(pcCss, /\.pa-chat-controls\s*\{[^}]*position:\s*relative/u, "浮层必须以控制组为定位基准");
+  assert.match(pcCss, /\.pa-popover-anchor\s*\{[^}]*position:\s*static/u, "胶囊锚点不得截断浮层定位基准");
   const narrowBlock = pcCss.match(/@media \(max-width: 980px\)\s*\{(?:(?!\n\})[\s\S])*\.pa-inline-popover\s*\{([^}]*)\}/u)?.[0] ?? "";
   assert.match(narrowBlock, /\.pa-chat-controls\s*\{[^}]*justify-content:\s*flex-end/u, "窄窗必须右对齐助手控制区");
   assert.match(narrowBlock, /\.pa-inline-popover\s*\{[^}]*right:\s*0/u, "窄窗浮层必须右对齐锚点，避免超出视口右侧");
+  assert.match(narrowBlock, /\.pa-inline-popover\s*\{[^}]*left:\s*auto/u, "窄窗浮层不得再向左展开溢出");
   assert.doesNotMatch(narrowBlock, /\.pa-inline-popover\s*\{[^}]*left:\s*0/u, "窄窗浮层不得再向左展开溢出");
 });

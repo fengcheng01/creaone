@@ -897,9 +897,10 @@ button.primary:disabled { opacity: 0.5; cursor: default; }
   gap: 6px;
   flex-wrap: wrap;
   min-width: 0;
+  position: relative;
 }
 .pa-popover-anchor {
-  position: relative;
+  position: static;
 }
 .pa-pill-btn {
   display: inline-flex;
