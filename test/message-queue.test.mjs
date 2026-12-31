@@ -1467,3 +1467,78 @@ test('重启自动启动失败按分类落暂停且不自旋', t => {
   assert.match(restartedOther.get(other.id).paused, /^等待自动继续：/u);
   assert.equal(f.attempts.filter(attempt => attempt.id === other.id).length, 1);
 });
+
+test('重启后用户消息已落库但轮次未结算时不自动启动下一条', t => {
+  const f = queueUnitFixture(t);
+  const id = f.session.id;
+  // 上一轮正常完成，随后一条用户消息已落库、turn_started 尚未落库就崩溃：
+  // 最新轮次终态仍是 turn_completed，但这条消息本身是未决任务证据。
+  f.store.append(id, 'system', 'turn_completed', { sessionId: id, turnId: 'done-turn' });
+  f.store.append(id, 'user', 'user_message', { sessionId: id, turnId: 'unsettled-turn', content: '崩溃前已落库的消息' });
+  f.queues.add(id, { content: '不得跳过未决消息自动启动' });
+  const other = f.newSession('无终态未结算');
+  f.state.busy = true;
+  f.store.append(other.id, 'user', 'user_message', { sessionId: other.id, turnId: 'first-turn', content: '首轮未结算' });
+  f.queues.add(other.id, { content: '同样不得自动启动' });
+  const restarted = restartQueues(f);
+  restarted.resumeAfterRestart();
+  assert.equal(f.attempts.length, 0, '存在未结算用户消息时不得自动继续队列');
+  assert.match(restarted.get(id).paused, /未结算|未决/u);
+  assert.match(restarted.get(other.id).paused, /未结算|未决/u);
+  assert.equal(f.pauseMeta(id).kind, 'restart');
+  assert.equal(f.pauseMeta(other.id).kind, 'restart');
+  restarted.resumeAfterRestart();
+  assert.equal(f.attempts.length, 0, '重复恢复仍不得启动');
+});
+
+test('重启后上一轮 outcome_unknown 时不自动启动下一条', t => {
+  const f = queueUnitFixture(t);
+  const id = f.session.id;
+  f.store.append(id, 'user', 'user_message', { sessionId: id, turnId: 'unknown-turn', content: '结果未知的任务' });
+  f.store.append(id, 'system', 'turn_started', { sessionId: id, turnId: 'unknown-turn' });
+  f.store.append(id, 'system', 'turn_error', {
+    sessionId: id, turnId: 'unknown-turn', code: 50001, message: '引擎断开',
+    outcomeStatus: 'outcome_unknown', errorCategory: 'outcome_unknown', sideEffectsObserved: true,
+  });
+  f.queues.add(id, { content: '不得越过结果未知轮次自动启动' });
+  const restarted = restartQueues(f);
+  restarted.resumeAfterRestart();
+  assert.equal(f.attempts.length, 0, 'outcome_unknown 可能已产生副作用，不得自动继续队列');
+  assert.match(restarted.get(id).paused, /结果.*待核对|outcome_unknown/u);
+  assert.equal(f.pauseMeta(id).kind, 'restart');
+  restarted.resumeAfterRestart();
+  assert.equal(f.attempts.length, 0, '重复恢复仍不得启动');
+});
+
+test('重启后已结算失败、后续已完成与导入历史不误拦自动继续', t => {
+  const f = queueUnitFixture(t);
+  const failed = f.newSession('明确失败已结算');
+  const proceeded = f.newSession('未知后已继续');
+  const imported = f.newSession('导入历史');
+  for (const session of [failed, proceeded, imported]) {
+    f.state.busy = true;
+    f.queues.add(session.id, { content: `${session.title}的排队消息` });
+  }
+  f.store.append(failed.id, 'user', 'user_message', { sessionId: failed.id, turnId: 'failed-turn', content: '明确失败' });
+  f.store.append(failed.id, 'system', 'turn_started', { sessionId: failed.id, turnId: 'failed-turn' });
+  f.store.append(failed.id, 'system', 'turn_error', {
+    sessionId: failed.id, turnId: 'failed-turn', code: 50001, message: '明确失败',
+    outcomeStatus: 'failed', confirmedZeroExecution: true,
+  });
+  // outcome_unknown 之后用户已手动继续并完成一轮：未决证据已被后续终态覆盖。
+  f.store.append(proceeded.id, 'system', 'turn_error', {
+    sessionId: proceeded.id, turnId: 'unknown-turn', code: 50001, message: '结果未知',
+    outcomeStatus: 'outcome_unknown',
+  });
+  f.store.append(proceeded.id, 'user', 'user_message', { sessionId: proceeded.id, turnId: 'next-turn', content: '手动继续' });
+  f.store.append(proceeded.id, 'system', 'turn_started', { sessionId: proceeded.id, turnId: 'next-turn' });
+  f.store.append(proceeded.id, 'system', 'turn_completed', { sessionId: proceeded.id, turnId: 'next-turn' });
+  // 导入历史不写轮次事件，末尾是导入的用户消息也不是未决任务。
+  f.store.append(imported.id, 'user', 'user_message', { content: '导入的历史提问', imported: true });
+  const restarted = restartQueues(f);
+  restarted.resumeAfterRestart();
+  assert.deepEqual(
+    [...f.started].sort(),
+    ['导入历史的排队消息', '明确失败已结算的排队消息', '未知后已继续的排队消息'].sort(),
+  );
+});

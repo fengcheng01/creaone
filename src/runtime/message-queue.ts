@@ -507,16 +507,41 @@ export class MessageQueues {
     if (hasPending(sessionId)) {
       return '应用已重启，需要审批，处理后请手动继续';
     }
-    const latestTurn = store.get<{ type: string; interrupted: number | string | null }>(
-      `SELECT type, json_extract(payload_json,'$.interrupted') AS interrupted FROM events
-       WHERE session_id=? AND type IN ('turn_started','turn_completed','turn_error')
+    // 以最新一条任务证据判定未决状态：用户消息落库后、turn_started 落库前崩溃时，
+    // 旧终态仍是上一轮的，不能据此跳过这条未结算消息自动启动下一条；
+    // outcome_unknown 的轮次可能已经产生副作用，同样保留现场等待核对。
+    // 导入历史不写轮次事件、不是未决任务；延迟补写的 historical 旧错误不覆盖新轮次证据。
+    const latestTurn = store.get<{
+      type: string;
+      interrupted: number | string | null;
+      outcomeStatus: string | null;
+      errorCategory: string | null;
+    }>(
+      `SELECT type, json_extract(payload_json,'$.interrupted') AS interrupted,
+              json_extract(payload_json,'$.outcomeStatus') AS outcomeStatus,
+              json_extract(payload_json,'$.errorCategory') AS errorCategory
+       FROM events
+       WHERE session_id=? AND (
+         (type='user_message' AND json_extract(payload_json,'$.imported') IS NOT 1
+           AND json_extract(payload_json,'$.imported') IS NOT 'true')
+         OR type IN ('turn_started','turn_completed')
+         OR (type='turn_error' AND json_extract(payload_json,'$.historical') IS NOT 1
+           AND json_extract(payload_json,'$.historical') IS NOT 'true')
+       )
        ORDER BY seq DESC LIMIT 1`,
       sessionId,
     );
+    if (latestTurn?.type === 'user_message') {
+      return '应用已重启，上一条消息已落库但轮次未结算，请核对后继续队列';
+    }
     if (latestTurn?.type === 'turn_started'
       || (latestTurn?.type === 'turn_error'
         && (latestTurn.interrupted === 1 || latestTurn.interrupted === 'true'))) {
       return '应用已重启，上一轮已中断，请核对后继续队列';
+    }
+    if (latestTurn?.type === 'turn_error'
+      && (latestTurn.outcomeStatus === 'outcome_unknown' || latestTurn.errorCategory === 'outcome_unknown')) {
+      return '应用已重启，上一轮结果待核对（outcome_unknown），请核对后继续队列';
     }
     if (store.agentTasks(sessionId).some(task =>
       (task.status === 'queued' || task.status === 'running') && task.mode === 'workspace_write')) {
