@@ -40,7 +40,6 @@ import {
   toggleEnabledHarness
 } from "../../utils/collaborationMode";
 
-const REVIEW_ROUND_OPTIONS = [1, 2, 3, 4, 5] as const;
 
 /** 解析引擎就绪状态文案与样式类名 */
 function resolveHarnessReadyMeta(info?: HarnessInfo): {
@@ -561,27 +560,6 @@ export const OrchestrationTab: React.FC = () => {
             <div style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-secondary)", marginTop: 2 }}>
               所有配置、规格书、审测单与流水线实例均保存在 CreaOne 本地数据库，绝不在目标业务仓库写入临时文件。
             </div>
-          </div>
-        </div>
-
-        <div className="orch-rounds-row">
-          <div>
-            <strong style={{ fontSize: "var(--ui-font-control)" }}>最大审测返工轮次（1 ~ 5）</strong>
-            <div style={{ fontSize: "var(--ui-font-detail)", color: "var(--text-secondary)" }}>
-              审测未通过时按责任方派发修复后复审；超过上限将自动触发熔断保护。
-            </div>
-          </div>
-          <div className="orch-rounds-pills" role="group" aria-label="最大审测轮次">
-            {REVIEW_ROUND_OPTIONS.map((num) => (
-              <button
-                key={num}
-                type="button"
-                className={`orch-round-pill ${draft.maxReviewRounds === num ? "active" : ""}`}
-                onClick={() => setDraft((prev) => ({ ...prev, maxReviewRounds: num }))}
-              >
-                {num} 轮
-              </button>
-            ))}
           </div>
         </div>
 

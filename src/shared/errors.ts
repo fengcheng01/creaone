@@ -327,9 +327,6 @@ function collectErrorText(error: unknown, detail?: string): string {
 
 /** 细粒度错误子分类，严格区分本地成本上限、真实厂商429限流、余额不足、认证、模型不匹配与网络异常。 */
 export type DetailedErrorKind =
-  | 'task_budget_exhausted'
-  | 'ticket_request_limit'
-  | 'ticket_count_limit'
   | 'ticket_concurrency_limit'
   | 'insufficient_balance'
   | 'rate_limited'
@@ -340,9 +337,6 @@ export type DetailedErrorKind =
   | 'network'
   | 'unknown';
 
-const localBudgetExhaustedPattern = /task_budget_exhausted|任务级.*硬上限|任务预算已耗尽/iu;
-const localTicketRequestLimitPattern = /ticket_request_limit|本次任务的模型生成请求次数已达上限|本机模型转发.*请求次数已达上限/iu;
-const localTicketCountLimitPattern = /ticket_count_limit|上下文计数请求次数已达上限/iu;
 const localTicketConcurrencyPattern = /ticket_concurrency_limit|该模型路由的并发请求已达上限/iu;
 const insufficientBalancePattern = /insufficient[_ ]?quota|insufficient[_ ]?balance|credit balance|billing|余额不足|账户余额|额度已用尽|欠费/iu;
 
@@ -371,17 +365,7 @@ export function parseRetryAfterMs(raw: unknown, maxMs = 30_000): number | undefi
 /** 对错误对象或文本执行细粒度分类，不吞掉既有 classifyProviderError 兼容语义。 */
 export function classifyDetailedErrorKind(error: unknown, detail?: string): DetailedErrorKind {
   const combined = collectErrorText(error, detail);
-  const name = error && typeof error === 'object' && 'name' in error ? String((error as { name?: unknown }).name ?? '') : '';
   const relayCode = error && typeof error === 'object' && 'relayCode' in error ? String((error as { relayCode?: unknown }).relayCode ?? '') : '';
-  if (name === 'BudgetExhaustedError' || relayCode === 'task_budget_exhausted' || localBudgetExhaustedPattern.test(combined)) {
-    return 'task_budget_exhausted';
-  }
-  if (relayCode === 'ticket_request_limit' || localTicketRequestLimitPattern.test(combined)) {
-    return 'ticket_request_limit';
-  }
-  if (relayCode === 'ticket_count_limit' || localTicketCountLimitPattern.test(combined)) {
-    return 'ticket_count_limit';
-  }
   if (relayCode === 'ticket_concurrency_limit' || localTicketConcurrencyPattern.test(combined)) {
     return 'ticket_concurrency_limit';
   }
@@ -418,27 +402,6 @@ export function classifyTurnError(
   const providerKind = classifyProviderError(error ?? detail);
   const defaultMessage = existingMessage || apiError(error ?? new Error(fallbackMessage)).message || fallbackMessage;
 
-  if (detailed === 'task_budget_exhausted') {
-    return {
-      category: 'budget_exhausted',
-      recoveryMode: 'resume_or_inspect',
-      message: existingMessage || '本次任务已达到预算保护上限，已暂停后续请求并保留当前改动与检查点；请确认增加预算后继续',
-    };
-  }
-  if (detailed === 'ticket_request_limit') {
-    return {
-      category: 'budget_exhausted',
-      recoveryMode: 'resume_or_inspect',
-      message: existingMessage || '本机模型转发票据的生成请求次数已达上限（本地保护限制，非厂商登录态问题）',
-    };
-  }
-  if (detailed === 'ticket_count_limit') {
-    return {
-      category: 'budget_exhausted',
-      recoveryMode: 'fix_config',
-      message: existingMessage || '本机模型转发票据的上下文计数请求次数已达上限（本地保护限制）',
-    };
-  }
   if (detailed === 'insufficient_balance') {
     return {
       category: 'insufficient_balance',
@@ -538,9 +501,6 @@ export function classifyWorkflowFailure(error: unknown, detail?: string): Workfl
   const combined = collectErrorText(error, detail);
   const name = error && typeof error === 'object' && 'name' in error ? String((error as { name?: unknown }).name ?? '') : '';
   const detailed = classifyDetailedErrorKind(error, detail);
-  if (detailed === 'task_budget_exhausted' || detailed === 'ticket_request_limit' || detailed === 'ticket_count_limit') {
-    return 'budget_exhausted';
-  }
   if (detailed === 'insufficient_balance') {
     return 'insufficient_balance';
   }

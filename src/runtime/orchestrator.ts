@@ -437,10 +437,6 @@ export class OrchestratorEngine {
   }) {
     this.assertMaster(ctx);
     if (ctx.collaborationMode === 'single') throw singleModeDenied();
-    const budgetLogicalId = ctx.budgetContext?.logicalTaskId;
-    if (budgetLogicalId && this.options.budgetLedger) {
-      this.options.budgetLedger.assertNotPaused(budgetLogicalId);
-    }
     const parsedDispatch = dispatchTaskSchema.parse(raw);
     let {
       workerHarness, role, taskPrompt, mode, modelId: requestedModelId, useWorktree, reasoning, fileScope, dependsOnTaskIds,
@@ -828,7 +824,7 @@ export class OrchestratorEngine {
       traceFinished = true;
       trace?.finish(status);
     };
-    const workerTimeoutMs = this.options.workerTimeoutMs ?? 45 * 60_000;
+    // 已取消累计总执行时长上限；仅保留空闲无进展超时检测（审批等待期间暂停计时）。
     const workerIdleTimeoutMs = this.options.workerIdleTimeoutMs ?? 10 * 60_000;
     const workerAbortGraceMs = this.options.workerAbortGraceMs ?? 8_000;
     const workerApprovalTimeoutMs = this.options.workerApprovalTimeoutMs ?? 0;
@@ -838,13 +834,9 @@ export class OrchestratorEngine {
       timeoutReason = reason;
       work.controller.abort(new ApiError(50001, reason));
     };
-    // 审批只暂停计时；批准后继续消耗此前剩余额度，不能反复审批重置总时限。
-    const hardTimeout = new PausableTimeout(workerTimeoutMs,
-      () => triggerTimeout('Worker 执行超时，已自动中止'));
     const idleTimeout = new PausableTimeout(workerIdleTimeoutMs,
       () => triggerTimeout('Worker 长时间无输出或工具进展，已自动中止以防卡死'));
     const disposeWatchdogs = () => {
-      hardTimeout.dispose();
       idleTimeout.dispose();
     };
     const touchActivity = () => {
@@ -852,15 +844,12 @@ export class OrchestratorEngine {
     };
     const startWatchdogs = () => {
       if (timeoutReason || signal.aborted) return;
-      hardTimeout.start();
       idleTimeout.start();
     };
     const pauseWatchdogs = () => {
-      hardTimeout.pause();
       idleTimeout.pause();
     };
     const resumeWatchdogs = () => {
-      hardTimeout.resume();
       idleTimeout.resume();
     };
     let releaseWorkspaceLock: (() => void) | undefined;
@@ -1160,7 +1149,7 @@ export class OrchestratorEngine {
           if (snapshot.requestUsage) {
             observedNativeWorkerUsage = true;
             const reqUsage = snapshot.requestUsage;
-            const res = ledger.recordObservedUsage(obsCtx, {
+            ledger.recordObservedUsage(obsCtx, {
               requestId: reqUsage.requestId ?? `${workerTurnKey}:req`,
               turnKey: workerTurnKey,
               source: 'cli',
@@ -1173,13 +1162,10 @@ export class OrchestratorEngine {
               cacheCreationReported: reqUsage.cacheCreationReported,
               outcome: 'complete',
             });
-            if (res.paused && !work.controller.signal.aborted) {
-              work.controller.abort(res.error);
-            }
           }
           if (snapshot.authoritative) {
             observedNativeWorkerUsage = true;
-            const recon = ledger.reconcileTurnUsage(obsCtx, workerTurnKey, {
+            ledger.reconcileTurnUsage(obsCtx, workerTurnKey, {
               source: 'cli',
               inputTokens: snapshot.inputTokens,
               uncachedInputTokens: snapshot.uncachedInputTokens,
@@ -1190,9 +1176,6 @@ export class OrchestratorEngine {
               cacheCreationReported: snapshot.cacheCreationReported,
               outcome: 'complete',
             });
-            if (recon.paused && !work.controller.signal.aborted) {
-              work.controller.abort(recon.error);
-            }
           }
           origUsageCallback?.(snapshot);
         };
@@ -1237,7 +1220,6 @@ export class OrchestratorEngine {
       const run = async () => {
         let modelLease: SharedModelLease | undefined;
         try {
-          this.options.budgetLedger?.assertNotPaused(workerBudgetContext.logicalTaskId);
           if (work.providerId) {
             if (!this.options.sharedModels) throw new ApiError(50001, '共享模型路由尚未初始化');
             this.options.budgetLedger?.recordAgentExecution(workerBudgetContext);

@@ -276,10 +276,10 @@ export function trialIssues(trial: Trial, active: Implementer[]): WorkflowReview
 }
 
 export function trialRoute(graph: WorkflowGraphRecord, mode: WorkflowRunMode, trial: Trial,
-  profile: { requirePlanApproval: boolean; maxReviewRounds: number; haltOnContractConflict: boolean; haltOnRepeatedError: boolean }) {
+  profile: { requirePlanApproval: boolean; maxReviewRounds?: number; haltOnContractConflict: boolean; haltOnRepeatedError: boolean }) {
   const steps: string[] = [];
   const node = (role: Role) => graph.nodes.find(item => item.role === role);
-  const rounds = node('reviewer')?.maxRounds ?? profile.maxReviewRounds;
+  const rounds = node('reviewer')?.maxRounds ?? profile.maxReviewRounds ?? 3;
   const approval = node('gate')?.requireApproval ?? profile.requirePlanApproval;
   const unified = isUnifiedWorkflow(graph);
   const names = { frontend: '前端', backend: '后端' };

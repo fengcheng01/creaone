@@ -1086,7 +1086,6 @@ export class SessionRouter {
         })
       : { logicalTaskId: `turn:${id}:${turnId}`, inherited: false, sourceKind: 'chat_standard' as const };
     const logicalTaskId = resolvedTask.logicalTaskId;
-    this.budgetLedger?.assertNotPaused(logicalTaskId);
     const turnBudgetContext: TaskBudgetContext = {
       logicalTaskId,
       kind: resolvedTask.sourceKind === 'workflow'
@@ -1924,7 +1923,7 @@ export class SessionRouter {
       releaseExternalTurn?.();
       releaseWorkspace?.();
       this.active.delete(id);
-      if (this.budgetLedger && !turnFailed && !controller.signal.aborted && !this.budgetLedger.isPaused(logicalTaskId)) {
+      if (this.budgetLedger && !turnFailed && !controller.signal.aborted) {
         const lastTurnEvent = this.store.get<{ type: string }>(
           `SELECT type FROM events WHERE session_id=? AND json_extract(payload_json, '$.turnId')=?
            AND type IN ('turn_completed','turn_error') ORDER BY seq DESC LIMIT 1`,
@@ -2726,7 +2725,6 @@ export class SessionRouter {
           try {
             if (request.providerId) {
               if (!this.sharedModels) throw new ApiError(50001, '共享模型路由尚未初始化');
-              this.budgetLedger?.assertNotPaused(logicalTaskId);
               // 用户消息落库到正式派发之间有异步准备：派发前再核对一次，期间改过地址、协议或连接版本就不发。
               options.verifyRoute?.();
               const providerWaitStartedAt = performance.now();
@@ -2744,8 +2742,7 @@ export class SessionRouter {
               meter.providerWait(performance.now() - providerWaitStartedAt);
               request.modelRoute = modelLease;
             } else {
-              // 外部原生 CLI 绕过 Relay：先校验既有预算暂停态，并按 requestUsage / authoritative 分流对账（advisory_stream）。
-              this.budgetLedger?.assertNotPaused(logicalTaskId);
+              // 外部原生 CLI 绕过 Relay：仅按 requestUsage / authoritative 分流对账统计，绝不触发中止。
               const prevUsageCb = attemptCallbacks.usage;
               const turnKey = `${scope.turnId}:native:${attempt}`;
               attemptCallbacks.usage = snapshot => {
@@ -2753,7 +2750,7 @@ export class SessionRouter {
                   const obsCtx: TaskBudgetContext = { ...baseBudgetContext, attempt, controlMode: 'advisory_stream' };
                   const reqUsage = snapshot.requestUsage;
                   if (reqUsage) {
-                    const res = this.budgetLedger.recordObservedUsage(obsCtx, {
+                    this.budgetLedger.recordObservedUsage(obsCtx, {
                       requestId: reqUsage.requestId ?? `${turnKey}:req`,
                       turnKey,
                       source: 'cli',
@@ -2766,12 +2763,9 @@ export class SessionRouter {
                       cacheCreationReported: reqUsage.cacheCreationReported,
                       outcome: 'complete',
                     });
-                    if (res.paused && !active.controller.signal.aborted) {
-                      active.controller.abort(res.error);
-                    }
                   }
                   if (snapshot.authoritative) {
-                    const recon = this.budgetLedger.reconcileTurnUsage(obsCtx, turnKey, {
+                    this.budgetLedger.reconcileTurnUsage(obsCtx, turnKey, {
                       source: 'cli',
                       inputTokens: snapshot.inputTokens,
                       uncachedInputTokens: snapshot.uncachedInputTokens,
@@ -2782,9 +2776,6 @@ export class SessionRouter {
                       cacheCreationReported: snapshot.cacheCreationReported,
                       outcome: 'complete',
                     });
-                    if (recon.paused && !active.controller.signal.aborted) {
-                      active.controller.abort(recon.error);
-                    }
                   }
                 }
                 prevUsageCb?.(snapshot);

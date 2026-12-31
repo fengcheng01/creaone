@@ -802,7 +802,7 @@ export const RightPanel: React.FC = () => {
                   badge = ` · ${workflowApprovalAttention.label}`;
                   dotTone = "waiting";
                 } else if (hasActiveWorkflow) {
-                  badge = ` · R${latestWorkflowRun.round}/${latestWorkflowRun.maxRounds}`;
+                  badge = ` · R${latestWorkflowRun.round}`;
                   dotTone = "live";
                 }
               }
@@ -1724,9 +1724,9 @@ export const RightPanel: React.FC = () => {
                           latestWorkflowRun.status
                         )}
                       </strong>
-                      {latestWorkflowRun.maxRounds > 0 && (
+                      {latestWorkflowRun.round > 0 && (
                         <span style={{ marginLeft: 6, fontFamily: "var(--font-mono)" }}>
-                          (Round {latestWorkflowRun.round}/{latestWorkflowRun.maxRounds})
+                          (第 {latestWorkflowRun.round} 轮)
                         </span>
                       )}
                     </div>

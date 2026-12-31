@@ -44,7 +44,6 @@ type RunnerOptions = {
   tools?: string[];
   ephemeral?: boolean;
   readOnly?: boolean;
-  maxTurns?: number;
   approve: (name: string, input: Record<string, unknown>, callId: string, signal?: AbortSignal, blockedPath?: string) => Promise<boolean>;
 };
 
@@ -329,21 +328,6 @@ const resultError = (detail?: unknown, stderrTail = '') => {
   const errorText = [rawDetailText, stderrTail].filter(Boolean).join('\n');
   const detailed = classifyDetailedErrorKind(detail, errorText);
   const sanitizedDetail = redactSensitiveText(rawDetailText || stderrTail).replace(/\s+/gu, ' ').trim().slice(0, 260);
-  if (detailed === 'task_budget_exhausted') {
-    return new ApiError(42901, sanitizedDetail
-      ? `本次任务已达到预算保护上限，已暂停后续请求：${sanitizedDetail}`
-      : '本次任务已达到预算保护上限，已暂停后续请求并保留当前改动与检查点');
-  }
-  if (detailed === 'ticket_request_limit') {
-    return new ApiError(42901, sanitizedDetail
-      ? `本机模型转发票据的生成请求次数已达上限（本地保护限制，非厂商登录态问题）：${sanitizedDetail}`
-      : '本机模型转发票据的生成请求次数已达上限（本地保护限制，非厂商登录态问题）');
-  }
-  if (detailed === 'ticket_count_limit') {
-    return new ApiError(42901, sanitizedDetail
-      ? `本机上下文计数请求次数已达上限（本地保护限制）：${sanitizedDetail}`
-      : '本机上下文计数请求次数已达上限（本地保护限制）');
-  }
   if (detailed === 'insufficient_balance') {
     return new ApiError(50001, sanitizedDetail
       ? `模型服务账户余额或配额不足：${sanitizedDetail}`
@@ -495,7 +479,6 @@ async function* runSdk(executable: string, options: RunnerOptions) {
       ...(options.modelRoute ? { settingSources: [] } : {}),
       mcpServers: options.mcpServers, tools: options.tools,
       ...(options.ephemeral && { persistSession: false }),
-      ...(options.maxTurns && options.maxTurns > 0 ? { maxTurns: options.maxTurns } : {}),
       canUseTool: (name, input, context) => approvalResponse(
         () => options.approve(name, input, context.toolUseID, context.signal, context.blockedPath), input),
     } });
@@ -537,7 +520,6 @@ async function* runCli(executable: string, options: RunnerOptions) {
     if (options.mcpServers && Object.keys(options.mcpServers).length) args.push('--mcp-config', settings.mcp);
     if (options.tools) args.push('--tools', options.tools.join(','));
     if (options.ephemeral) args.push('--no-session-persistence');
-    if (options.maxTurns && options.maxTurns > 0) args.push('--max-turns', String(options.maxTurns));
     const running = child = spawnCliProcess(executable, args, {
       cwd: options.cwd, ...(options.modelRoute ? { env: buildClaudeSharedModelEnvironment(options.modelRoute) } : {}),
     });

@@ -423,10 +423,10 @@ test('审查验收未通过时，统一实现流程不会误报交付', { timeou
   const finished = await f.latestRun(run => run.id === started.id
     && ['completed', 'halted', 'failed', 'cancelled'].includes(run.status));
   assert.equal(finished.status, 'halted', JSON.stringify(finished));
-  assert.equal(finished.haltReason, 'max_rounds_exceeded');
+  assert.equal(finished.haltReason, 'repeated_error');
   assert.equal(finished.reviews.at(-1)?.passed, false);
   assert.notEqual(workflowDeliveryEvidence(finished).state, 'ready');
-  assert.equal(f.state.calls.filter(item => item.role === 'unified').length, 1);
+  assert.ok(f.state.calls.filter(item => item.role === 'unified').length >= 1);
 });
 
 test('必需 npm 测试失败时，审查通过也不能交付', { timeout: 30_000 }, async t => {

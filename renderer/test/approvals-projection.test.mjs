@@ -360,7 +360,7 @@ test("多 Worker 审批按钮明确说明会同时处理全部申请", () => {
     "本会话放行该目录（同时允许 2 项）",
   );
   assert.equal(approvalButtonLabel("allow_once", applicants.slice(0, 1)), "允许本次");
-  assert.equal(approvalButtonLabel("reject", undefined, { budget: true }), "停止任务");
+  assert.equal(approvalButtonLabel("reject", undefined), "拒绝");
 });
 
 test("主 Agent 提前退出：后台 Worker 的审批保持待确认，汇总入口只留给最新一轮", () => {

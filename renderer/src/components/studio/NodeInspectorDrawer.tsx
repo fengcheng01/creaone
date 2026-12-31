@@ -1412,27 +1412,6 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                     </Select>
                   </div>}
 
-                <div className="studio-form-group">
-                  <label className="studio-form-label" htmlFor="studio-node-maxrounds">
-                    最大审测返工轮次（1 ~ 5）
-                  </label>
-                  <Select
-                    id="studio-node-maxrounds"
-                    className="studio-form-select"
-                    value={selectedNode.maxRounds ?? 3}
-                    onChange={(e) =>
-                      onUpdateNode(selectedNode.id, {
-                        maxRounds: Number(e.target.value)
-                      })
-                    }
-                  >
-                    {[1, 2, 3, 4, 5].map((num) => (
-                      <Select.Option key={num} value={num}>
-                        {num} 轮
-                      </Select.Option>
-                    ))}
-                  </Select>
-                </div>
               </>
             )}
 

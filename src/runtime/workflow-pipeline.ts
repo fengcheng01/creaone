@@ -16,7 +16,7 @@ import type {
   WorkflowTraceEntry, WorkflowWorkspaceFingerprint, WorkflowWorkspaceVerification, WorkflowAttachmentRef,
   WorkflowValidationResult, ProjectActionId,
 } from '../shared/contract.ts';
-import { ApiError, apiError, classifyDetailedErrorKind, classifyWorkflowFailure, parseRetryAfterMs } from '../shared/errors.ts';
+import { ApiError, apiError, classifyWorkflowFailure, parseRetryAfterMs } from '../shared/errors.ts';
 import {
   effectiveOrchestrationModelSource, mapOrchestrationRoles, orchestrationRoleNames, orchestrationRoles,
 } from '../shared/orchestration-profile.ts';
@@ -46,7 +46,7 @@ import { createValidationGrants, validationGrantConfigDigest } from './validatio
 import type { WorkerValidationGrant } from './worker-approval.ts';
 import { ModelRouteChangedError } from './shared-model-router.ts';
 import type { SharedModelRouter } from './shared-model-router.ts';
-import { BudgetExhaustedError, type TaskBudgetLedger } from './task-budget.ts';
+import type { TaskBudgetLedger } from './task-budget.ts';
 import { canReuseNativeSession, formatReworkMinimalContext, recordVisibleFragments, resolveIncrementalDelivery } from './task-context.ts';
 import { contextBlockDigest, type ContextDeliveryTracker } from './context-delivery.ts';
 import type { PromptCacheDiagnosticsStore } from './prompt-cache-diagnostics.ts';
@@ -759,9 +759,6 @@ class ReviewWorkspaceChangedError extends Error {
 
 function failedRunEnd(error: unknown, aborted: boolean): RunEnd {
   if (aborted) return { status: 'cancelled' };
-  if (error instanceof BudgetExhaustedError || classifyDetailedErrorKind(error) === 'task_budget_exhausted') {
-    return { status: 'halted', haltReason: 'budget_exhausted', errorMessage: apiError(error).message };
-  }
   if (error instanceof ModelRouteChangedError) {
     return { status: 'halted', haltReason: 'model_route_changed', errorMessage: error.message };
   }
@@ -793,19 +790,7 @@ function reviewDecision(run: WorkflowRun, review: WorkflowReviewRound, previous?
   }
   const roles = fixTargetsForIssues(graph, run.mode, issues);
   if (!roles || (graph?.execution && !roles.length)) return { end: { status: 'halted', haltReason: 'route_blocked' } };
-  if (run.round >= run.maxRounds) {
-    const detail = issues.slice(0, 4)
-      .map(item => item.summary.replace(/\s+/gu, ' ').trim())
-      .filter(Boolean)
-      .join('；')
-      .slice(0, 1_000);
-    return {
-      end: {
-        status: 'halted', haltReason: 'max_rounds_exceeded',
-        ...(detail && { errorMessage: '已达到审测轮次上限，仍需处理：' + detail }),
-      },
-    };
-  }
+  // 已移除按审测轮次上限截断逻辑；仅由审测通过、失败即阻断、契约冲突、重复错误无进展或用户取消结束。
   return { roles };
 }
 
@@ -1142,7 +1127,7 @@ export class WorkflowPipelineEngine {
       const run = this.store.transaction(() => {
         const created = this.store.createWorkflowRun({
           sessionId, workspaceId, turnId, mode, prompt: input.prompt, status, currentPhase: status,
-          maxRounds: profileSnapshot.maxReviewRounds, profileSnapshot, graphSnapshot, attachments,
+          maxRounds: profileSnapshot.maxReviewRounds ?? 0, profileSnapshot, graphSnapshot, attachments,
           activeEdgeIds: [], loopTriggered: false,
         });
         onRunCreated?.();
@@ -1511,15 +1496,6 @@ export class WorkflowPipelineEngine {
         });
         return { run: execution.run, retryError: haltMessage };
       }
-      if (!controller.signal.aborted && (error instanceof BudgetExhaustedError || classifyDetailedErrorKind(error) === 'task_budget_exhausted')) {
-        const retryError = apiError(error).message;
-        this.commitTerminalReport(execution, {
-          status: 'halted', currentPhase: 'halted', haltReason: 'budget_exhausted',
-          errorMessage: retryError, activeEdgeIds: [], loopTriggered: false,
-          finalReportMd: '## 终审报告\n\n' + retryError,
-        });
-        return { run: execution.run, retryError };
-      }
       if (!controller.signal.aborted && error instanceof ModelRouteChangedError) {
         const retryError = error.message;
         this.commitTerminalReport(execution, {
@@ -1576,16 +1552,10 @@ export class WorkflowPipelineEngine {
     if (!run.specMd && !run.tasksMd && run.mode !== 'review_only') {
       throw new ApiError(40001, '该运行尚无规划产物（规格书/任务拆解），无法继续');
     }
-    const extra = Math.max(0, Math.min(10, Math.floor(extraRounds) || 0));
-    const raisedRounds = extra > 0 ? Math.min(12, run.maxRounds + extra) : run.maxRounds;
-    // 继续不会执行任何阶段时明确报错，避免既不返工也不审测、却再落一份相同的终审报告。
-    if (highestReviewRound(run) >= raisedRounds) {
-      throw new ApiError(40001, raisedRounds >= 12 ? '审测轮次已达上限（12 轮），无法继续' : '审测轮次已用尽，请提高轮次后继续');
-    }
     const profile = JSON.parse(JSON.stringify(run.profileSnapshot)) as OrchestrationProfile;
     const lastReview = run.reviews.at(-1);
     let pendingIssues = lastReview?.issues.filter(unresolved) ?? [];
-    const plannedRun = extra > 0 ? { ...run, maxRounds: raisedRounds } : run;
+    const plannedRun = run;
     const workspace = this.store.workspace(plannedRun.workspaceId);
     const isolated = profile.useWorktreeForParallel && workspace.kind === 'coding' && Boolean(detectGitRepo(workspace.rootPath));
     const controller = slot.controller;
@@ -1622,14 +1592,10 @@ export class WorkflowPipelineEngine {
     if (!reviewManualChanges && pendingIssues.some(issue => issue.owner === 'contract') && profile.haltOnContractConflict) {
       throw new ApiError(40001, '上一轮审测存在前后端契约冲突，请先人工裁决并重跑审测阶段');
     }
-    if (extra > 0) {
-      run = this.store.updateWorkflowRun(run.id, { maxRounds: raisedRounds });
-      execution.run = { ...execution.run, maxRounds: run.maxRounds, revision: run.revision };
-    }
+    void extraRounds;
     slot.execution = execution;
     this.active.set(sessionId, execution);
     const mode = run.mode;
-    const maxRounds = run.maxRounds;
     let outcome: RunEnd | undefined;
     try {
       const graph = execution.run.graphSnapshot;
@@ -1648,7 +1614,7 @@ export class WorkflowPipelineEngine {
       const startRound = highestReviewRound(execution.run) + 1;
       // 每轮采用「先返工、再审测」：这样“继续/提高 N 轮”= 实打实 N 次修复机会（每轮先修上一轮遗留问题，再验证），
       // 不会把最后一轮浪费在“只测不修”上。
-      for (let round = startRound; !outcome && round <= maxRounds; round++) {
+      for (let round = startRound; !outcome; round++) {
         const r = execution.run;
         // 1) 先把上一轮遗留问题返工（每轮都有一次修复机会）
         if (pendingIssues.length) {
@@ -1716,13 +1682,7 @@ export class WorkflowPipelineEngine {
   private publish(run: WorkflowRun) {
     if (this.options.budgetLedger) {
       const logicalTaskId = `workflow:${run.id}`;
-      const isPaused = this.options.budgetLedger.isPaused(logicalTaskId) ||
-        (run.status === 'halted' && run.haltReason === 'budget_exhausted');
-      const state = isPaused
-        ? 'paused'
-        : run.status === 'completed'
-          ? 'completed'
-          : 'active';
+      const state = run.status === 'completed' ? 'completed' : 'active';
       this.options.budgetLedger.bindSessionLogicalTask(run.sessionId, logicalTaskId, state, 'workflow');
     }
     this.options.publish('workflow_updated', { sessionId: run.sessionId, turnId: run.turnId, run });
@@ -2772,7 +2732,6 @@ export class WorkflowPipelineEngine {
       return task;
     } catch (error) {
       const cancelled = execution.controller.signal.aborted || task?.status === 'cancelled';
-      const isBudgetPaused = error instanceof BudgetExhaustedError || classifyDetailedErrorKind(error) === 'task_budget_exhausted';
       const finishedAt = now();
       const preservedFiles = task?.files?.length
         ? task.files.map(({ filePath, additions, deletions, diffText }) => ({ filePath, additions, deletions, diffText }))
@@ -2789,7 +2748,7 @@ export class WorkflowPipelineEngine {
         ...(!cancelled ? { failureCategory: classifyWorkflowFailure(error, task?.errorMessage ?? undefined) } : {}),
         ...(preservedFiles?.length ? {
           files: preservedFiles,
-          changeSource: isBudgetPaused ? 'paused' as const : cancelled ? 'cancelled' as const : 'failed' as const,
+          changeSource: cancelled ? 'cancelled' as const : 'failed' as const,
           ...(!useWorktree ? { changeApplied: true } : {}),
           ...(preservedFingerprints?.length ? { fileFingerprints: preservedFingerprints } : {}),
         } : {}),
@@ -2892,10 +2851,10 @@ export class WorkflowPipelineEngine {
             { trigger: attempt > 1 ? '上次实现失败，自动重试。' + trigger : trigger });
         } catch (error) {
           execution.controller.signal.throwIfAborted();
-          if (error instanceof ModelRouteChangedError || error instanceof BudgetExhaustedError) throw error;
+          if (error instanceof ModelRouteChangedError) throw error;
           const failureKind = classifyWorkflowFailure(error);
-          // 预算耗尽、本地票据上限、余额不足、鉴权失败、模型不匹配、协议不兼容禁止自动重试。
-          if (['budget_exhausted', 'insufficient_balance', 'auth', 'model_mismatch', 'protocol_incompatible', 'connection_missing', 'route_changed'].includes(failureKind)) {
+          // 余额不足、鉴权失败、模型不匹配、协议不兼容禁止自动重试。
+          if (['insufficient_balance', 'auth', 'model_mismatch', 'protocol_incompatible', 'connection_missing', 'route_changed'].includes(failureKind)) {
             throw error;
           }
           // 若本阶段已观测到真实文件改动（可能已产生副作用），禁止盲目从头自动重试，保留证据交给核对/审测。
@@ -2925,7 +2884,7 @@ export class WorkflowPipelineEngine {
           if (task) { tasks.push(task); succeeded++; }
         } catch (error) {
           execution.controller.signal.throwIfAborted();
-          if (error instanceof ModelRouteChangedError || error instanceof BudgetExhaustedError) throw error;
+          if (error instanceof ModelRouteChangedError) throw error;
           failures.push(error);
         }
       }
@@ -2933,11 +2892,10 @@ export class WorkflowPipelineEngine {
       // 并行实现：等待全部角色各自完成（含自动重试），不做「一个失败全部中止」，保留成功角色的工作树用于合并。
       const settled = await Promise.allSettled(roles.map(role => dispatch(role)));
       execution.controller.signal.throwIfAborted();
-      const routeOrBudgetError = settled.find(
+      const routeError = settled.find(
         (result): result is PromiseRejectedResult =>
-          result.status === 'rejected' &&
-          (result.reason instanceof ModelRouteChangedError || result.reason instanceof BudgetExhaustedError));
-      if (routeOrBudgetError) throw routeOrBudgetError.reason;
+          result.status === 'rejected' && result.reason instanceof ModelRouteChangedError);
+      if (routeError) throw routeError.reason;
       for (const result of settled) {
         if (result.status === 'fulfilled' && result.value) { tasks.push(result.value); succeeded++; }
         else if (result.status === 'rejected') failures.push(result.reason);
@@ -3561,9 +3519,9 @@ export class WorkflowPipelineEngine {
         task = await this.stage(execution, phase, role, instructions, false, '', { ...meta,
           trigger: attempt > 1 ? '上次执行失败或输出无效，自动重试' : meta.trigger });
       } catch (error) {
-        if (error instanceof BudgetExhaustedError || error instanceof ModelRouteChangedError) throw error;
+        if (error instanceof ModelRouteChangedError) throw error;
         const failureKind = classifyWorkflowFailure(error);
-        if (['budget_exhausted', 'insufficient_balance', 'auth', 'model_mismatch', 'protocol_incompatible', 'connection_missing', 'route_changed'].includes(failureKind)) {
+        if (['insufficient_balance', 'auth', 'model_mismatch', 'protocol_incompatible', 'connection_missing', 'route_changed'].includes(failureKind)) {
           throw error;
         }
         // 审测/规划阶段遇超时等临时异常最多重试 1 次；真实 429 尊重 Retry-After。
@@ -3739,7 +3697,6 @@ export class WorkflowPipelineEngine {
 
   private async resumeReviewLoop(execution: Execution, interruptedPhase: string, isolated: boolean): Promise<RunEnd> {
     const graph = execution.run.graphSnapshot;
-    const maxRounds = execution.run.maxRounds;
     let nextRound = 1;
     if (interruptedPhase === 'fixing') {
       const saved = execution.run.reviews.at(-1);
@@ -3794,7 +3751,7 @@ export class WorkflowPipelineEngine {
       }
     }
 
-    for (let round = nextRound; round <= maxRounds; round++) {
+    for (let round = nextRound; ; round++) {
       const existing = execution.run.reviews.findLast(review => review.round === round);
       let review: WorkflowReviewRound;
       if (existing) {
@@ -3819,7 +3776,7 @@ export class WorkflowPipelineEngine {
   }
 
   private async runPhases(execution: Execution): Promise<RunEnd> {
-    const { mode, profileSnapshot: profile, maxRounds, workspaceId } = execution.run;
+    const { mode, profileSnapshot: profile, workspaceId } = execution.run;
     const workspace = this.store.workspace(workspaceId);
     const isolated = profile.useWorktreeForParallel && workspace.kind === 'coding' && Boolean(detectGitRepo(workspace.rootPath));
     if (mode !== 'review_only') {
@@ -3829,7 +3786,7 @@ export class WorkflowPipelineEngine {
       if (outcome) return outcome;
     }
     const graph = execution.run.graphSnapshot;
-    for (let round = 1; round <= maxRounds; round++) {
+    for (let round = 1; ; round++) {
       const run = execution.run;
       const previous = execution.run.reviews.at(-1);
       const review = await this.reviewRound(execution, round);

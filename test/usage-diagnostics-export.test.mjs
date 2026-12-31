@@ -111,7 +111,7 @@ test('P2-6b：未上报缓存与真实 0% 严格区分', () => {
   assert.equal(ledger.snapshot('zero-task').used.cacheCoverage, 'complete');
 });
 
-test('P2-6c：HTTP 路由 /task-budgets/:id/increase 与 /diagnostics 端到端返回标准响应', async t => {
+test('P2-6c：HTTP 路由 /task-budgets/:id/limits 与 /increase 已下线返回 404，/diagnostics 正常响应', async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-budget-api-'));
   const runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [] });
   t.after(async () => {
@@ -122,15 +122,21 @@ test('P2-6c：HTTP 路由 /task-budgets/:id/increase 与 /diagnostics 端到端�
     headers: { Authorization: `Bearer ${runtime.config.token}` },
   });
   assert.equal(missing.status, 404);
-  const missingInc = await fetch(`${runtime.config.baseUrl}/task-budgets/non-existent/increase`, {
+  const removedLimits = await fetch(`${runtime.config.baseUrl}/task-budgets/non-existent/limits`, {
+    method: 'PUT',
+    headers: { Authorization: `Bearer ${runtime.config.token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ maxCostUsd: 1 }),
+  });
+  assert.equal(removedLimits.status, 404);
+  const removedInc = await fetch(`${runtime.config.baseUrl}/task-budgets/non-existent/increase`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${runtime.config.token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ addedCostUsd: 1 }),
   });
-  assert.equal(missingInc.status, 404);
+  assert.equal(removedInc.status, 404);
 });
 
-test('阶段缓存计数器持久化、补报不漂移、冻结汇率透传与预算暂停恢复一致', () => {
+test('阶段缓存计数器持久化、补报不漂移、冻结汇率透传与纯统计模式一致', () => {
   const dir = mkdtempSync(join(tmpdir(), 'creaone-usage-consistency-'));
   const store = new Store(dir);
   const frozenRate = { from: 'USD', to: 'CNY', rate: 7.0, updatedAt: '2026-12-30T00:00:00Z', source: 'manual' };
@@ -260,14 +266,11 @@ test('阶段缓存计数器持久化、补报不漂移、冻结汇率透传与�
     const [usageRowAfter] = tracker.list(sessionId);
     assert.equal(usageRowAfter.budget.used.costSummary.convertedEstimate.rateBasis, 'historical_snapshot');
     assert.equal(usageRowAfter.budget.used.costSummary.convertedEstimate.total, 12.2);
-    const paused = ledger2.snapshot(logicalTaskId);
-    assert.equal(paused.status, 'paused');
-    assert.equal(paused.pauseDimension, 'cost_usd');
-    assert.equal(paused.limits.maxTotalInputTokens, null, '任务级 Token 硬上限已永久移除，暂停只来自用户费用预算');
-    const resumed = ledger2.increaseBudget(logicalTaskId, { addedCostUsd: 1, reason: '测试恢复' });
-    assert.equal(resumed.status, 'ok');
-    assert.equal(resumed.limits.maxCostUsd, 2.5);
-    assert.equal(resumed.remaining.costUsd, 0.9);
+    const ledgerSnap = ledger2.snapshot(logicalTaskId);
+    assert.equal(ledgerSnap.status, 'ok', '已移除本地费用/Token 预算暂停，账本始终保持 ok 纯统计');
+    assert.equal(ledgerSnap.limitsConfigured, false);
+    assert.equal(ledgerSnap.limits.maxCostUsd, null);
+    assert.equal(ledgerSnap.limits.maxTotalInputTokens, null);
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

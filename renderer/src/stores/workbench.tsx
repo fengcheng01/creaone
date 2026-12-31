@@ -829,11 +829,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setToasts((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
-  const { usage, updateUsage, loadUsage, patchBudgetSnapshot } = useUsageFeed(activeSessionIdRef, pushToast);
+  const { usage, updateUsage, loadUsage } = useUsageFeed(activeSessionIdRef, pushToast);
   const usageActions = useMemo(() => ({
-    patchBudgetSnapshot,
     refreshSessionUsage: loadUsage,
-  }), [patchBudgetSnapshot, loadUsage]);
+  }), [loadUsage]);
   const [queue, setQueue] = useState<MessageQueue | null>(null);
   const applyQueue = useCallback((next: MessageQueue) => {
     if (next.sessionId !== activeSessionIdRef.current) return;

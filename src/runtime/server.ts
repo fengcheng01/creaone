@@ -4,8 +4,7 @@ import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { extname, isAbsolute, join } from 'node:path';
-import { z } from 'zod';
-import { allowOrigin, badRequest, parseByteRange, readBody, send, serveDeliverableVideo, validToken } from './http-helpers.ts';
+import { allowOrigin, badRequest, parseByteRange, send, serveDeliverableVideo, validToken } from './http-helpers.ts';
 import { handleActivityWorkspaceRoutes } from './routes/activity-workspace-routes.ts';
 import { handleStorageRoutes, handleSystemRoutes } from './routes/app-routes.ts';
 import { handleExtensionsRoutes } from './routes/extensions-routes.ts';
@@ -742,7 +741,6 @@ export async function startRuntime({
     if ('sessionId' in data) {
       if (type === 'turn_completed' && 'finishReason' in data) {
         if (data.finishReason === 'aborted') queues.pause(data.sessionId, '上一轮已停止');
-        else if (data.stepLimitReached) queues.pause(data.sessionId, '上一轮达到步数上限');
       } else if (type === 'turn_error' && !('recoverable' in data && data.recoverable)) {
         queues.pause(data.sessionId, '上一轮执行失败');
       } else if (type === 'tool_result' && 'ok' in data && !data.ok) {
@@ -909,7 +907,6 @@ export async function startRuntime({
   const orchestrator: OrchestratorEngine = new OrchestratorEngine({
     store, writer, registry, checkpoints, gate, usage: taskUsage, publish: publishAll, home, island,
     sharedModels, budgetLedger: taskBudgetLedger,
-    ...(Number(process.env.CREAONE_WORKER_TIMEOUT_MS) > 0 ? { workerTimeoutMs: Number(process.env.CREAONE_WORKER_TIMEOUT_MS) } : {}),
     ...(Number(process.env.CREAONE_WORKER_IDLE_TIMEOUT_MS) > 0 ? { workerIdleTimeoutMs: Number(process.env.CREAONE_WORKER_IDLE_TIMEOUT_MS) } : {}),
     isMasterActive: context => agent.isMasterActive(context) ||
       (context.masterHarness === NATIVE_HARNESS &&
@@ -1259,14 +1256,6 @@ export async function startRuntime({
           return {
             status: 'failed', matched: false, anomaly: false,
             error: '完整轮次检查被取消', summary: '检查已取消',
-            evidence: { sessionId: checkSession.id, turnId, harnessId },
-            usageTrackedByRuntime: true,
-          };
-        }
-        if (settled.data.stepLimitReached === true) {
-          return {
-            status: 'failed', matched: false, anomaly: false,
-            error: '检查轮次达到最大步数上限，未得出结论', summary: '检查达到步数上限',
             evidence: { sessionId: checkSession.id, turnId, harnessId },
             usageTrackedByRuntime: true,
           };
@@ -1748,35 +1737,9 @@ export async function startRuntime({
 
     if (resource === 'task-budgets' && id && count === 3) {
       const logicalTaskId = decodeURIComponent(id);
-      if (action === 'limits' && method === 'PUT') {
-        const body = await readBody(req, z.strictObject({
-          maxCostUsd: z.number().min(0.0001).max(10_000).nullable().optional(),
-          reason: z.string().max(240).optional(),
-        }));
-        const costConfig = store.costDisplayConfig();
-        const rateStatus = exchangeRates.getStatus(costConfig);
-        send(res, taskBudgetLedger.configureBudget(logicalTaskId, body, {
-          targetCurrency: costConfig.displayCurrency,
-          fallbackRates: rateStatus.rates,
-        }));
-        return;
-      }
-      if (action === 'increase' && method === 'POST') {
-        const body = await readBody(req, z.strictObject({
-          addedCostUsd: z.number().min(0.0001).max(10_000).optional(),
-          reason: z.string().max(240).optional(),
-        }));
-        const costConfig = store.costDisplayConfig();
-        const rateStatus = exchangeRates.getStatus(costConfig);
-        send(res, taskBudgetLedger.increaseBudget(logicalTaskId, body, {
-          targetCurrency: costConfig.displayCurrency,
-          fallbackRates: rateStatus.rates,
-        }));
-        return;
-      }
       if (action === 'diagnostics' && method === 'GET') {
         const report = taskBudgetLedger.exportDiagnostics(logicalTaskId, version);
-        if (!report) throw new ApiError(40401, '未找到对应的任务预算诊断记录');
+        if (!report) throw new ApiError(40401, '未找到对应的任务用量诊断记录');
         send(res, report);
         return;
       }

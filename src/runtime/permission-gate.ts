@@ -48,7 +48,7 @@ interface Request {
   toolName: string;
   riskLevel: Risk;
   commandOrPath: string;
-  kind?: 'mcp' | 'budget';
+  kind?: 'mcp';
   mcpServerId?: string;
   permissionMode?: PermissionMode;
   outsideWorkspace?: boolean;
@@ -113,7 +113,7 @@ function trustedApplicant(request: Request) {
  * 有任何差异就保留独立卡片，避免一个“允许本次”意外跨动作、跨目录或提高权限。
  */
 function approvalGroupKey(request: Request) {
-  if (!trustedApplicant(request) || request.kind === 'budget') return undefined;
+  if (!trustedApplicant(request)) return undefined;
   return JSON.stringify([
     request.sessionId, request.workspaceId, request.toolName, request.riskLevel, request.commandOrPath,
     request.kind ?? '', request.mcpServerId ?? '', request.permissionMode ?? '',
@@ -124,9 +124,6 @@ function approvalGroupKey(request: Request) {
 }
 
 function approvalCopy(request: Request, allowSession: boolean) {
-  if (request.kind === 'budget') {
-    return { title: '任务已达到预算，是否继续？', detail: '追加额度仅对本任务生效，其他任务的预算保持不变。' };
-  }
   if (request.approvalTitle && request.approvalDetail) {
     return { title: request.approvalTitle, detail: request.approvalDetail };
   }
@@ -226,7 +223,7 @@ export class PermissionGate {
     const isGuardrailForced = request.guardrail === 'force_confirm';
     // MCP 与其它工具一致：完整访问下直接执行非红线操作；标准与工作区模式仍按风险等级审批。
     // 桌面作用域始终不受完整访问模式自动放行；是否允许「当前会话」由调用方显式指定（仅 L2 常规绑定）。
-    const mustApprove = request.requireApproval === true || request.kind === 'budget' || isDesktop;
+    const mustApprove = request.requireApproval === true || isDesktop;
     // 调用方已先执行不可绕过的硬拒绝与角色限制；完整访问下不再把普通非红线操作变成审批。
     if (permissionMode === 'full' && !mustApprove) return Promise.resolve('allow_once');
     const forced = isGuardrailForced || request.allowSession === false;
@@ -334,7 +331,6 @@ export class PermissionGate {
       toolName: request.toolName, riskLevel: request.riskLevel === 'L1' ? 'L3' : request.riskLevel,
       commandOrPath: request.commandOrPath, guardrailReason: request.guardrailReason,
       allowSession: Boolean(request.allowSession),
-      ...(request.kind === 'budget' ? { budget: true as const } : {}),
       title, detail, sessionGrantLabel: request.allowSession ? request.sessionGrantLabel : undefined,
       ...(applicants.length ? { applicants } : {}),
     };
@@ -441,7 +437,7 @@ export class PermissionGate {
   /** 会话切到完整访问后，等待中的非红线操作立即按新权限放行（保留必审、桌面授权与预算确认）。 */
   allowPendingForFullAccess(sessionId: string) {
     for (const entry of [...this.pending.values()]) {
-      const mustApprove = entry.request.requireApproval === true || entry.request.kind === 'budget' || grantScopeOf(entry.request) === 'desktop';
+      const mustApprove = entry.request.requireApproval === true || grantScopeOf(entry.request) === 'desktop';
       if (entry.request.sessionId === sessionId && !mustApprove) this.completeEntry(entry.id, 'allow_once');
     }
   }

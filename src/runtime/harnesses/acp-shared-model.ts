@@ -16,7 +16,6 @@ export const CREAONE_SHARED_PROVIDER_ID = 'creaone_shared';
 export const CREAONE_SHARED_TOKEN_ENV = 'CREAONE_SHARED_MODEL_TOKEN';
 
 const DEFAULT_CONTEXT_WINDOW = 128_000;
-const DEFAULT_MAX_OUTPUT_TOKENS = 8_192;
 
 /** 需要临时文件或目录的共享模型运行环境（轮次结束后必须调用 dispose 清理）。 */
 export interface AcpSharedModelRuntime {
@@ -569,7 +568,7 @@ function routeLimits(route: NonNullable<HarnessTurnRequest['modelRoute']>) {
   const maxOutputTokens =
     typeof route.maxOutputTokens === 'number' && Number.isSafeInteger(route.maxOutputTokens) && route.maxOutputTokens > 0
       ? route.maxOutputTokens
-      : DEFAULT_MAX_OUTPUT_TOKENS;
+      : contextWindow;
   return { contextWindow, maxOutputTokens };
 }
 

@@ -181,7 +181,7 @@ function parseTimeMs(iso: string | null | undefined): number {
 /** 限制最大审测轮次在 1..5 范围内 */
 export function clampMaxReviewRounds(value: number | undefined): number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
-    return DEFAULT_ORCHESTRATION_PROFILE.maxReviewRounds;
+    return DEFAULT_ORCHESTRATION_PROFILE.maxReviewRounds ?? 3;
   }
   return Math.max(1, Math.min(5, Math.round(value)));
 }
@@ -303,9 +303,10 @@ export function validateOrchestrationProfile(profile: OrchestrationProfile): {
   }
 
   if (
-    !Number.isInteger(profile.maxReviewRounds) ||
-    profile.maxReviewRounds < 1 ||
-    profile.maxReviewRounds > 5
+    profile.maxReviewRounds !== undefined &&
+    (!Number.isInteger(profile.maxReviewRounds) ||
+      profile.maxReviewRounds < 1 ||
+      profile.maxReviewRounds > 5)
   ) {
     errors.push("最大审测返工轮次必须为 1 到 5 之间的整数");
   }

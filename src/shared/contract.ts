@@ -1496,7 +1496,7 @@ export const orchestrationProfileSchema = z.strictObject({
   roles: z.record(orchestrationRoleIdSchema, orchestrationRoleConfigSchema),
   requirePlanApproval: z.boolean(),
   useWorktreeForParallel: z.boolean(),
-  maxReviewRounds: z.number().int().min(1).max(5),
+  maxReviewRounds: z.number().int().min(1).max(5).optional(),
   haltOnContractConflict: z.boolean(),
   haltOnRepeatedError: z.boolean(),
   injectIntoMasterPrompt: z.boolean(),

@@ -2,7 +2,7 @@ import { assessRemoteMcp } from './mcp-risk.ts';
 import { FastshRuntime, type FastshExecutionMetadata } from './fastsh.ts';
 import type { PromptCacheDiagnosticsStore } from './prompt-cache-diagnostics.ts';
 import type { ContextDeliveryTracker } from './context-delivery.ts';
-import { BudgetExhaustedError, type TaskBudgetContext, type TaskBudgetLedger, type TaskBudgetReservation } from './task-budget.ts';
+import type { TaskBudgetContext, TaskBudgetLedger, TaskBudgetReservation } from './task-budget.ts';
 import {
   countFastshCommands, fastshBatchOutcome, fastshReportedDurationMs, parseFastshToolCall,
 } from '../tools/fastsh-protocol.ts';
@@ -10,7 +10,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { z } from 'zod';
 import { mkdtempSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { generateText, jsonSchema, stepCountIs, streamText, tool } from 'ai';
+import { generateText, jsonSchema, streamText, tool } from 'ai';
 import type { FlexibleSchema, ModelMessage, ToolSet } from 'ai';
 import { extname, join, relative, resolve } from 'node:path';
 import { isLoopbackOrUnspecifiedHost } from '../platform/loopback.ts';
@@ -106,8 +106,6 @@ import {
 } from './assistant-tools.ts';
 
 const metricsIntervalMs = 300;
-// 仅用于防止异常模型无限调用工具，不提供用户配置。
-const agentSafetyStepLimit = 256;
 type ProviderOptionsMap = Record<string, Record<string, unknown>>;
 
 const executionTrace = Symbol('creaone.execution');
@@ -135,8 +133,6 @@ function mergeProviderOptions(...sources: Array<ProviderOptionsMap | undefined>)
   return Object.keys(merged).length ? merged : undefined;
 }
 
-const stepLimitPrompt = '已达到本轮安全执行步数上限，请立即停止继续调用工具，直接用清晰的 Markdown 结构汇总已完成的工作、当前状态、关键证据以及尚未完成的下一步建议。';
-const maxLengthContinuations = 3;
 /** 终态收口兜底：主 Agent 准备结束但本轮仍有后台 Worker 时注入的提醒，每轮最多一次。 */
 const unfinishedTasksReminder = '本轮仍有后台 Worker 在排队或运行，派单成功不等于任务完成。请先调用 orchestrator_wait_tasks 等待终态，'
   + '并用 orchestrator_get_task_output 核对每个任务的真实状态、摘要、文件差异与失败原因后再汇总；不再需要的任务请显式 orchestrator_cancel_task。';
@@ -738,7 +734,6 @@ export class AgentLoop {
       try {
         executionSignal.throwIfAborted();
         if (this.budgetLedger) {
-          this.budgetLedger.assertNotPaused(workerBudgetContext.logicalTaskId);
           this.budgetLedger.recordAgentExecution(workerBudgetContext);
         }
         const result = streamText({
@@ -826,7 +821,7 @@ export class AgentLoop {
             if (turn.releaseModelSlot === releaseModelSlot) turn.releaseModelSlot = undefined;
             releaseModelSlot();
           },
-          model, tools, abortSignal: executionSignal, stopWhen: stepCountIs(agentSafetyStepLimit),
+          model, tools, abortSignal: executionSignal, stopWhen: () => false,
           maxRetries: 0, maxOutputTokens: this.models.maxOutputTokens(selection),
           providerOptions: workerProviderOptions as Parameters<typeof streamText>[0]['providerOptions'],
           system: workerSystem,
@@ -911,7 +906,6 @@ export class AgentLoop {
     let compactReservation: TaskBudgetReservation | undefined;
     try {
       if (this.budgetLedger) {
-        this.budgetLedger.assertNotPaused(compactLogicalTaskId);
         // 中文按字符数除以 4 会低估约四倍；前后台摘要统一按 estimateTokens 计量预留，预检口径一致。
         compactReservation = this.budgetLedger.reserveRequest(
           {
@@ -927,8 +921,11 @@ export class AgentLoop {
           { requestId: `compact:${session.id}:${compactedBeforeSeq}`, estimatedInputTokens: estInput },
         );
       }
+      const compactOutputLimit = this.models.maxOutputTokens?.(utility);
       const result = await generateText({
-        model: this.models.connect(utility), maxOutputTokens: 2048, maxRetries: 0,
+        model: this.models.connect(utility),
+        ...(compactOutputLimit !== undefined ? { maxOutputTokens: compactOutputLimit } : {}),
+        maxRetries: 0,
         abortSignal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
         system: COMPACTION_SYSTEM_PROMPT,
         prompt: promptPayload,
@@ -1361,10 +1358,10 @@ export class AgentLoop {
         // 未声明上限的大窗口模型保留上游默认值；已声明上限且剩余空间充足时透传完整输出规格，
         // 避免被 0.2 比例或默认 8192 预留人为压低。
         if (budgetMode === 'total' && (originalMaxOutputTokens !== undefined || contextWindow <= 16_384)) {
-          const remainingForOutput = Math.max(0, contextWindow - mandatoryCost);
+          const safeOutput = Math.max(1, contextWindow - inputCapacity);
           maxOutputTokens = originalMaxOutputTokens !== undefined
-            ? (remainingForOutput >= originalMaxOutputTokens ? originalMaxOutputTokens : Math.max(1, remainingForOutput))
-            : outputReserve;
+            ? Math.min(originalMaxOutputTokens, safeOutput)
+            : Math.min(outputReserve, safeOutput);
         }
         const historyBudget = inputCapacity - mandatoryCost;
         history = fitHistoryToBudget(fullHistory, historyBudget);
@@ -1404,7 +1401,6 @@ export class AgentLoop {
         }
         options.onDelivered?.();
       };
-      const maxSteps = agentSafetyStepLimit;
       const emitText = (delta: string, separate: boolean) => {
         if (separate && text) turn.answerStart = text.length;
         if (separate && text && !text.endsWith('\n\n')) {
@@ -1423,8 +1419,8 @@ export class AgentLoop {
           signal.throwIfAborted();
           this.usage?.before(scope, 'main');
           signal.throwIfAborted();
-          // 仅在工具返回后的正常模型步骤接收。网络重试沿用同一份消息，步数耗尽后的汇总不接收。
-          if (afterTools && step < maxSteps) {
+          // 仅在工具返回后的正常模型步骤接收。网络重试沿用同一份消息。
+          if (afterTools) {
             afterTools = false;
             for (let pulled = 0; pulled < 32; pulled++) {
               const instruction = this.takeInstruction?.(sessionId, turnId);
@@ -1812,7 +1808,6 @@ export class AgentLoop {
             streamSucceeded = true;
             return { result, toolCount, stepText, finish };
           } catch (error) {
-            if (error instanceof BudgetExhaustedError) throw error;
             if (stepTimedOut && !signal.aborted) {
               throw new ApiError(50001, '模型响应超时，请稍后重试');
             }
@@ -1891,7 +1886,7 @@ export class AgentLoop {
       let step = 0;
       let remindedUnfinished = false;
       let completedToolCalls = 0;
-      for (; step < maxSteps; step++) {
+      for (; ; step++) {
         const { result, toolCount, stepText, finish } = await streamStep(step, tools, nextSeparate);
         this.publish('turn_metrics', { ...scope, stats });
         lastMetricsMs = performance.now();
@@ -1908,22 +1903,21 @@ export class AgentLoop {
           continue;
         }
         if (finish === 'length') {
-          if (step + 1 < maxSteps && lengthContinuations < maxLengthContinuations) {
-            lengthContinuations++;
-            retries = 0;
-            nextSeparate = false;
-            try {
-              const responseMessages = (await result.response).messages;
-              releaseProjectedFrames();
-              if (responseMessages.length > 0) messages.push(...responseMessages);
-            } catch {
-              // 若响应消息暂不可读，仍通过续写提示衔接上文。
-            }
-            messages.push({ role: 'user', content: '上一条回复因单次输出长度上限被截断，请紧接上文直接继续输出剩余内容，不要重复已输出部分。' });
-            continue;
+          retries = 0;
+          nextSeparate = false;
+          try {
+            const responseMessages = (await result.response).messages;
+            releaseProjectedFrames();
+            if (responseMessages.length > 0) messages.push(...responseMessages);
+          } catch {
+            // 若响应消息暂不可读，仍通过续写提示衔接上文。
           }
-          if (stepText.trim() || text.trim()) break;
-          throw new ApiError(50001, '模型连续多次达到输出上限且未输出有效正文');
+          if (!stepText.trim() && !text.trim() && lengthContinuations >= 2) {
+            throw new ApiError(50001, '模型连续多次达到输出上限且未输出有效正文');
+          }
+          lengthContinuations++;
+          messages.push({ role: 'user', content: '上一条回复因单次输出长度上限被截断，请紧接上文直接继续输出剩余内容，不要重复已输出部分或重复执行已完成工具。' });
+          continue;
         }
         if (stepText.trim()) {
           // 终态收口兜底：本轮仍有排队或运行的 Worker 时最多提醒一次，要求主 Agent 核对真实终态再汇总。
@@ -1943,22 +1937,15 @@ export class AgentLoop {
           }
           break;
         }
-        if (step + 1 === maxSteps) continue;
         if (retries++ >= 2) throw new ApiError(50001, '模型重试后仍未输出可用内容');
         nextSeparate = true;
         messages.push({ role: 'user', content: '上一轮模型未返回可见内容。请继续完成请求，并给出可见答复。' });
       }
-      const stepLimitReached = step === maxSteps && !turn.progressStopReason;
       if (turn.progressStopReason) {
         releaseProjectedFrames();
         messages.push({ role: 'user', content: `[执行收敛保护] ${turn.progressStopReason} 请立即停止调用工具，直接汇总已完成进展、验证结果与明确阻塞原因。` });
         const { stepText } = await streamStep(step, undefined, Boolean(text));
         if (!stepText.trim()) emitText(turn.progressStopReason, !stepText);
-      } else if (stepLimitReached) {
-        releaseProjectedFrames();
-        messages.push({ role: 'user', content: stepLimitPrompt });
-        const { stepText } = await streamStep(step, undefined, Boolean(text));
-        if (!stepText.trim()) emitText('已达到本轮步数上限，模型未返回阶段汇总。可继续执行剩余步骤。', !stepText);
       }
       stats = applyTurnThroughput('complete');
       countRoundOnce();
@@ -1974,7 +1961,7 @@ export class AgentLoop {
           ...(firstOutputAt !== undefined ? { firstOutputAt } : {}),
         }),
       };
-      if (!await this.finish(turn, text, reasoning, 'stop', stats, stepLimitReached, completedToolCalls)) return;
+      if (!await this.finish(turn, text, reasoning, 'stop', stats, false, completedToolCalls)) return;
       // 仅当上下文已接近自动压缩阈值（同一 75%）才预生成摘要：低占用时下一轮不会压缩，
       // 提前生成只会白花额度。预生成仍异步，不阻塞本轮返回。
       const scheduledInputLimit = stats.contextInputLimit ?? stats.contextWindow;

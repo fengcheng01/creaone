@@ -2372,8 +2372,6 @@ export class ProjectControlService {
     let failureReason = this.pendingFailureReasons.get(settledTurnId) ?? '执行失败（主轮次或后台协作者未成功完成）';
     if (type === 'turn_error' && typeof data.message === 'string' && data.message.trim()) {
       failureReason = data.message;
-    } else if (type === 'turn_completed' && data.stepLimitReached === true) {
-      failureReason = '模型达到最大步数上限，任务未完成';
     } else if (type === 'task_completed' && data.task && typeof data.task === 'object') {
       const taskError = (data.task as Record<string, unknown>).errorMessage;
       if (typeof taskError === 'string' && taskError.trim() && !this.pendingFailureReasons.has(settledTurnId)) {

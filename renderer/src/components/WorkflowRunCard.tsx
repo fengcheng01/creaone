@@ -162,9 +162,9 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
             <span className="workflow-title">⚡ 多 Agent 闭环编排</span>
             <span className="source-tag">{modeLabel}</span>
             <UsageBadge turnId={run.turnId} />
-            {run.maxRounds > 0 && (
+            {run.round > 0 && (
               <span className="source-tag">
-                审测 {run.round}/{run.maxRounds} 轮
+                审测第 {run.round} 轮
               </span>
             )}
             <span className={`workflow-status-pill tone-${statusMeta.tone}`}>

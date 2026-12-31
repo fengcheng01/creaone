@@ -550,12 +550,7 @@ export class DagWorkflowEngine {
     run.updatedAt = updatedAt;
     if (this.options.budgetLedger) {
       const logicalTaskId = `dag:${run.id}`;
-      const isPaused = this.options.budgetLedger.isPaused(logicalTaskId);
-      const state = isPaused
-        ? 'paused'
-        : run.status === 'completed'
-          ? 'completed'
-          : 'active';
+      const state = run.status === 'completed' ? 'completed' : 'active';
       this.options.budgetLedger.bindSessionLogicalTask(run.sessionId, logicalTaskId, state, 'dag');
     }
     if (notify) this.publishRun(run);
@@ -912,7 +907,7 @@ export class DagWorkflowEngine {
     }
     if (node.outputMode === 'review') {
       const targets = run.workflow.reworkRules.filter(rule => rule.from === node.id)
-        .map(rule => `- ${rule.to}：${run.workflow.nodes.find(item => item.id === rule.to)?.title ?? rule.to}，最多 ${rule.maxReturns} 次`)
+        .map(rule => `- ${rule.to}：${run.workflow.nodes.find(item => item.id === rule.to)?.title ?? rule.to}`)
         .join('\n');
       composed += `\n\n## 系统允许的审查结论\n只输出 JSON：` +
         '{"decision":"pass|rework|block","targetId":"仅 rework 时填写允许目标","reason":"依据"}。' +
@@ -1265,7 +1260,6 @@ export class DagWorkflowEngine {
       if (frozen.modelBinding.connectionName) attempt.connectionName = frozen.modelBinding.connectionName;
       this.save(run);
       const logicalTaskId = `dag:${run.id}`;
-      this.options.budgetLedger?.assertNotPaused(logicalTaskId);
       const dagProviderId = frozen.modelBinding.source === 'creaone' ? frozen.modelBinding.connectionId : undefined;
       const dagBudgetContext: import('./task-budget.ts').TaskBudgetContext = {
         logicalTaskId,
@@ -1420,9 +1414,9 @@ export class DagWorkflowEngine {
         if (decision === 'rework') {
           const targetId = typeof parsed.targetId === 'string' ? parsed.targetId : '';
           const rule = run.workflow.reworkRules.find(item => item.from === nodeId && item.to === targetId);
-          if (!rule || (run.state.reworkCounts[rule.id] ?? 0) >= rule.maxReturns) {
+          if (!rule) {
             attempt.status = 'failed';
-            attempt.error = rule ? '返工次数已用尽' : '审查选择了未授权或不存在的返工目标';
+            attempt.error = '审查选择了未授权或不存在的返工目标';
             attempt.finishedAt = now();
             nodeState.status = 'blocked';
             nodeState.error = attempt.error;

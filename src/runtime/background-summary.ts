@@ -286,7 +286,6 @@ export class BackgroundSummarizer {
         if (!summaryInputFits(estInput, this.models.resolveContextWindow?.(current))) return;
         if (this.budgetLedger) {
           budgetLogicalId = this.budgetLedger.getSessionAnchor(sessionId)?.logicalTaskId ?? `turn:${sessionId}:bg-compact`;
-          if (this.budgetLedger.isPaused(budgetLogicalId)) return;
           reservation = this.budgetLedger.reserveRequest(
             {
               logicalTaskId: budgetLogicalId,
@@ -301,8 +300,11 @@ export class BackgroundSummarizer {
             { requestId: `bg-compact:${sessionId}:${latestSeq}`, estimatedInputTokens: estInput },
           );
         }
+        const summaryOutputLimit = this.models.maxOutputTokens?.(current);
         const result = await generateText({
-          model: this.models.connect(current), maxOutputTokens: 2048, maxRetries: 0,
+          model: this.models.connect(current),
+          ...(summaryOutputLimit !== undefined ? { maxOutputTokens: summaryOutputLimit } : {}),
+          maxRetries: 0,
           abortSignal: AbortSignal.any([this.signal, controller.signal, AbortSignal.timeout(60_000)]),
           system: COMPACTION_SYSTEM_PROMPT,
           prompt: promptPayload,

@@ -17,11 +17,10 @@ import type {
 export function approvalButtonLabel(
   decision: "allow_once" | "allow_session" | "reject",
   applicants: readonly ApprovalApplicant[] | undefined,
-  options: { budget?: boolean; sessionGrantLabel?: string } = {}
+  options: { sessionGrantLabel?: string } = {}
 ) {
   const count = applicants?.length ?? 0;
   const shared = count > 1;
-  if (options.budget) return decision === "allow_once" ? "追加并继续" : "停止任务";
   if (decision === "reject") return shared ? `拒绝全部（${count} 项）` : "拒绝";
   if (decision === "allow_session") {
     const label = options.sessionGrantLabel || "本会话放行";

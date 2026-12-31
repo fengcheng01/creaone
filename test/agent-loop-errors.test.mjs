@@ -903,3 +903,56 @@ test('内置主轮次仅折叠已识别的测试日志，原事件完整，后�
   assert.equal(JSON.stringify(second.tools), JSON.stringify(third.tools));
   assert.equal(store.events(session.id).filter(item => item.type === 'tool_call' && item.payload.toolName === 'run_shell').length, 1);
 });
+
+test('length 连续截断第 4 次仍自动续写完成，且续写提示明确要求不重复执行已完成工具', { timeout: 15_000 }, async t => {
+  let step = 0;
+  let sawContinuationPrompt = false;
+  let capturedDoStreamError;
+  const model = new MockLanguageModelV3({
+    doStream: async ({ prompt }) => {
+      try {
+        step++;
+        if (step === 1) {
+          return { stream: simulateReadableStream({ chunks: [toolCall('c-once', 'read_file', { path: 'note.txt' }), finish('tool-calls')] }) };
+        }
+        if (step >= 2 && step <= 5) {
+          return {
+            stream: simulateReadableStream({
+              chunks: [
+                { type: 'text-start', id: `p${step}` },
+                { type: 'text-delta', id: `p${step}`, delta: `续段${step}-` },
+                { type: 'text-end', id: `p${step}` },
+                finish('length'),
+              ],
+            }),
+          };
+        }
+        sawContinuationPrompt = /不要重复已输出部分或重复执行已完成工具/u.test(JSON.stringify(prompt));
+        return {
+          stream: simulateReadableStream({
+            chunks: [
+              { type: 'text-start', id: 'final' },
+              { type: 'text-delta', id: 'final', delta: '收尾完成' },
+              { type: 'text-end', id: 'final' },
+              finish('stop'),
+            ],
+          }),
+        };
+      } catch (err) {
+        capturedDoStreamError = err;
+        throw err;
+      }
+    },
+  });
+  const fixture = setup(t, model, undefined, 'openai-compatible', true);
+  writeFileSync(join(fixture.root, 'note.txt'), '原始说明');
+  const done = once(fixture.emitter, 'terminal', { signal: AbortSignal.timeout(10_000) });
+  fixture.agent.start(fixture.session.id, { content: '生成长文档' });
+  const [terminal] = await done;
+  assert.equal(capturedDoStreamError, undefined, String(capturedDoStreamError));
+  assert.equal(terminal.type, 'turn_completed', terminal.data?.message);
+  assert.equal(sawContinuationPrompt, true, '续写提示必须包含不要重复执行已完成工具');
+  assert.equal(step, 6, '应跨过旧 3 次 length 上限完成第 4 次续写并正常收尾');
+  const toolCalls = fixture.store.events(fixture.session.id).filter(item => item.type === 'tool_call');
+  assert.equal(toolCalls.length, 1, '续写期间不得重复执行已完成工具');
+});

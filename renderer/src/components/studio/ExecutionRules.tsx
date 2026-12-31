@@ -29,7 +29,6 @@ export function ExecutionRules({ graph, profile, onSave, onClose, busy }: {
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const [rules, setRules] = useState(() => readRouting(graph));
-  const [rounds, setRounds] = useState(graph.nodes.find(n => n.role === "reviewer")?.maxRounds ?? profile.maxReviewRounds);
   const [mode, setMode] = useState<WorkflowRunMode>("full");
   const [trial, setTrial] = useState<Trial>("pass");
   const approval = graph.nodes.find(n => n.role === "gate")?.requireApproval ?? profile.requirePlanApproval;
@@ -37,7 +36,7 @@ export function ExecutionRules({ graph, profile, onSave, onClose, busy }: {
   const [editing, setEditing] = useState("");
   const unified = isUnifiedWorkflow(graph);
   const error = routingError(graph);
-  const routed = error ? null : applyRouting(graph, rules, rounds);
+  const routed = error ? null : applyRouting(graph, rules, graph.nodes.find(n => n.role === "reviewer")?.maxRounds ?? profile.maxReviewRounds ?? 3);
   const draft = routed && (checks.length || reviewChecks(graph).length) ? withReviewChecks(routed, checks) : routed;
   const invalid = draft && routingError(draft);
   const path = draft ? trialRoute(draft, mode, trial, profile) : [];
@@ -77,11 +76,6 @@ export function ExecutionRules({ graph, profile, onSave, onClose, busy }: {
               <Select.Option value="halt">停止，交由人工处理</Select.Option>
             </Select>
           </label>)}
-          <label>审测上限
-            <Select value={rounds} onChange={event => setRounds(Number(event.target.value))}>
-              {[1, 2, 3, 4, 5].map(n => <Select.Option key={n} value={n}>{n} 轮（含首次）</Select.Option>)}
-            </Select>
-          </label>
           <p>{unified
             ? "统一实现始终只派发一个写 Worker；审查问题回到同一执行节点，不产生前后端并发分支。"
             : rules.first === "independent" ? "开启隔离且项目支持 Git 工作树时可并行。" : "上游失败或合并冲突时，下游不会启动。"}</p>

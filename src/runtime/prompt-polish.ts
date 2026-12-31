@@ -572,10 +572,8 @@ export async function polishPrompt(
   }
 
   const draftTokens = estimatePolishTokens(input.draft);
-  const maxOutputTokens = Math.min(
-    modelMaxOutput ?? 4096,
-    Math.max(512, Math.min(4096, Math.ceil(draftTokens * 2.5) + 256)),
-  );
+  const desiredOutput = Math.max(512, Math.ceil(draftTokens * 2.5) + 256);
+  const maxOutputTokens = modelMaxOutput !== undefined ? Math.min(modelMaxOutput, desiredOutput) : desiredOutput;
   const hardOutputCharLimit = Math.max(input.draft.length * 4 + 2_500, 16_000);
 
   const timeoutSignal = AbortSignal.timeout(timeoutMs);

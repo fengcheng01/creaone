@@ -670,7 +670,7 @@ export const RunDiagnosisPanel: React.FC<RunDiagnosisPanelProps> = ({
       </section>
 
       <div className="diagnosis-metrics">
-        <div><span>审测轮次</span><strong>{run.round} / {run.maxRounds}</strong></div>
+        <div><span>审测轮次</span><strong>第 {run.round} 轮</strong></div>
         <div><span>记录阶段</span><strong>{run.stages.length}</strong></div>
         <div><span>运行耗时</span><strong>{formatWorkflowDuration(diagnosis.totalDurationMs)}</strong></div>
         <div><span>路径差异</span><strong>{diagnosis.deviations}</strong></div>

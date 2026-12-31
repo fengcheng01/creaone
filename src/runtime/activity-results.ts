@@ -108,7 +108,7 @@ export class TaskResultTracker {
       return this.settleTurn(
         event.sessionId,
         event.turnId,
-        event.stepLimitReached ? 'failed' : 'completed',
+        'completed',
         event.awaitingWorkers === true,
       );
     }

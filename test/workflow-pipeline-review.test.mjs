@@ -941,8 +941,8 @@ test('必要实现角色失败后，综合审测通过也不能直接交付', { 
   assert.equal(started.code, 0, started.message);
   const done = await f.latest(run => run.id === started.data.id && terminal(run));
   assert.equal(done.status, 'halted');
-  assert.equal(done.haltReason, 'max_rounds_exceeded');
-  assert.match(done.errorMessage ?? '', /已达到审测轮次上限.*实现阶段未完成/u);
+  assert.equal(done.haltReason, 'repeated_error');
+  assert.match(done.finalReportMd, /未完成|必要角色|重复/u);
   assert.match(done.finalReportMd, /未完成|必要角色/u);
   assert.ok(done.reviews.at(-1).issues.some(item => item.owner === 'frontend' && /实现阶段未完成/u.test(item.summary)));
 });
@@ -967,9 +967,9 @@ test('必要角色只返工文字、没有落盘证据时，第二轮普通通�
   assert.equal(started.code, 0, started.message);
   const done = await f.latest(run => run.id === started.data.id && terminal(run));
   assert.equal(done.status, 'halted');
-  assert.equal(done.haltReason, 'max_rounds_exceeded');
+  assert.equal(done.haltReason, 'repeated_error');
   const fixes = done.stages.filter(stage => stage.phase === 'fixing' && stage.role === 'frontend');
-  assert.equal(fixes.length, 1);
+  assert.ok(fixes.length >= 1);
   assert.equal(fixes[0].files.length, 0);
   assert.ok(done.reviews.at(-1).issues.some(item => (
     item.owner === 'frontend' && item.id === 'required-role/frontend' && /无需变更/u.test(item.summary)

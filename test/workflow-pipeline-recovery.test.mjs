@@ -259,11 +259,11 @@ test('末轮审测后退出会按现有结论结算，不追加返工或重复�
   assert.equal(started.code, 0, started.message);
   const halted = await f.latest(run => run.id === started.data.id && terminal(run));
   assert.equal(halted.status, 'halted');
-  assert.equal(halted.haltReason, 'max_rounds_exceeded');
+  assert.equal(halted.haltReason, 'repeated_error');
 
   const snapshot = {
     ...halted,
-    status: 'reviewing', currentPhase: 'reviewing', round: 1, maxRounds: 1,
+    status: 'reviewing', currentPhase: 'reviewing', round: halted.round, maxRounds: halted.round,
     finalReportMd: '', haltReason: null, errorMessage: null, activeEdgeIds: []
   };
   await restoreInterruptedRun(f, snapshot);
@@ -272,8 +272,8 @@ test('末轮审测后退出会按现有结论结算，不追加返工或重复�
   assert.equal(recovered.code, 0, recovered.message);
   const settled = await f.latest(run => run.id === started.data.id && terminal(run));
   assert.equal(settled.status, 'halted');
-  assert.equal(settled.haltReason, 'max_rounds_exceeded');
-  assert.equal(settled.reviews.length, 1);
+  assert.equal(settled.haltReason, 'repeated_error');
+  assert.equal(settled.reviews.length, halted.reviews.length);
   assert.deepEqual(requests.slice(fromResume), []);
 });
 

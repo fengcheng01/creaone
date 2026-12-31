@@ -613,7 +613,6 @@ export const PendingApprovalCard: React.FC<{
     reason?: string
   ) => Promise<void>;
 }> = ({ approval, badgeText, submitting, scopeLabel, onResolveApproval }) => {
-  const budget = approval.budget;
   const isL3 = approval.riskLevel === "L3";
   const decisionLockRef = React.useRef(false);
   const [rejectReason, setRejectReason] = useState("");
@@ -635,15 +634,13 @@ export const PendingApprovalCard: React.FC<{
   const workingDirectory = approval.applicants?.length === 1
     ? approval.applicants[0].cwd
     : scopeLabel;
-  const scopeText = budget
-    ? "预算额度调整 · 追加额度后任务继续执行"
-    : approval.allowSession
-      ? `本次决定作用于当前申请${workingDirectory ? ` · 目录 ${workingDirectory}` : ""}`
-      : `仅授权这一次操作${workingDirectory ? ` · 目录 ${workingDirectory}` : ""}`;
+  const scopeText = approval.allowSession
+    ? `本次决定作用于当前申请${workingDirectory ? ` · 目录 ${workingDirectory}` : ""}`
+    : `仅授权这一次操作${workingDirectory ? ` · 目录 ${workingDirectory}` : ""}`;
 
   return (
     <section
-      className={`approval-card approval-card-dock ${isL3 && !budget ? "risk-l3" : ""}`}
+      className={`approval-card approval-card-dock ${isL3 ? "risk-l3" : ""}`}
       id={`approval-${approval.approvalId}`}
       data-approval-id={approval.approvalId}
       tabIndex={-1}
@@ -654,9 +651,9 @@ export const PendingApprovalCard: React.FC<{
         <span className="approval-title">
           <ShieldAlert size={15} aria-hidden="true" />
           {approval.title || "操作风险审批"}
-          {!budget && <code style={{ fontFamily: "var(--font-mono)", fontSize: "var(--ui-font-detail)" }}> · {approval.toolName}</code>}
+          <code style={{ fontFamily: "var(--font-mono)", fontSize: "var(--ui-font-detail)" }}> · {approval.toolName}</code>
         </span>
-        <span className={`risk-pill ${isL3 && !budget ? "high" : ""}`}>{budget ? "预算确认" : badgeText}</span>
+        <span className={`risk-pill ${isL3 ? "high" : ""}`}>{badgeText}</span>
       </div>
 
       {approval.detail && (
@@ -686,7 +683,7 @@ export const PendingApprovalCard: React.FC<{
             {submitting && pendingDecision === "allow_once" && <LoaderCircle className="spin" size={13} />}
             {submitting && pendingDecision === "allow_once"
               ? "提交中…"
-              : approvalButtonLabel("allow_once", approval.applicants, { budget })}
+              : approvalButtonLabel("allow_once", approval.applicants)}
           </button>
           {canAllowSessionForApproval(approval) && (
             <button
@@ -710,32 +707,29 @@ export const PendingApprovalCard: React.FC<{
             {submitting && pendingDecision === "reject" && <LoaderCircle className="spin" size={13} />}
             {submitting && pendingDecision === "reject"
               ? "提交中…"
-              : approvalButtonLabel("reject", approval.applicants, { budget })}
+              : approvalButtonLabel("reject", approval.applicants)}
           </button>
-          {!budget && (
-            <button
-              type="button"
-              className="approval-reason-toggle"
-              aria-expanded={reasonOpen}
-              disabled={submitting || pendingDecision !== null}
-              onClick={() => {
-                const next = !reasonOpen;
-                setReasonOpen(next);
-                if (next) window.setTimeout(() => reasonInputRef.current?.focus(), 160);
-              }}
-            >
-              {reasonOpen ? "收起说明" : "附说明"}
-            </button>
-          )}
+          <button
+            type="button"
+            className="approval-reason-toggle"
+            aria-expanded={reasonOpen}
+            disabled={submitting || pendingDecision !== null}
+            onClick={() => {
+              const next = !reasonOpen;
+              setReasonOpen(next);
+              if (next) window.setTimeout(() => reasonInputRef.current?.focus(), 160);
+            }}
+          >
+            {reasonOpen ? "收起说明" : "附说明"}
+          </button>
         </div>
-        {!budget && (
-          <div className={`approval-reason-drawer ${reasonOpen ? "open" : ""}`}>
-            <div>
-              <input
-                ref={reasonInputRef}
-                type="text"
-                className="form-input"
-                aria-label="拒绝调整说明"
+        <div className={`approval-reason-drawer ${reasonOpen ? "open" : ""}`}>
+          <div>
+            <input
+              ref={reasonInputRef}
+              type="text"
+              className="form-input"
+              aria-label="拒绝调整说明"
                 style={{ fontSize: "var(--ui-font-sm)", padding: "5px 8px", flex: 1 }}
                 placeholder="可选：填写给 Agent 的调整说明，点击「拒绝」提交"
                 value={rejectReason}
@@ -752,7 +746,6 @@ export const PendingApprovalCard: React.FC<{
               />
             </div>
           </div>
-        )}
       </div>
     </section>
   );

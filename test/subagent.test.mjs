@@ -250,3 +250,57 @@ for (const [previousTurns, tokens, expected] of [[2, 90_000, true], [2, 89_855, 
     }
   });
 }
+
+test('C-1：子代理排队等候槽位时被取消，零残留预留且槽位仅归还一次', { timeout: 10_000 }, async t => {
+  const { runSubagent } = await import('../src/runtime/subagent-runner.ts');
+  const { TaskBudgetLedger } = await import('../src/runtime/task-budget.ts');
+  const { MockLanguageModelV3, simulateReadableStream } = await import('ai/test');
+  const ledger = new TaskBudgetLedger();
+  const logicalTaskId = 'subagent-c1-cancel';
+  ledger.ensureTask({ logicalTaskId, kind: 'chat_standard', sessionId: 's-c1' });
+  const controller = new AbortController();
+  let releaseCount = 0;
+  let modelCalls = 0;
+  const model = new MockLanguageModelV3({
+    doStream: async () => {
+      modelCalls++;
+      return {
+        stream: simulateReadableStream({
+          chunks: [
+            { type: 'text-start', id: 's1' },
+            { type: 'text-delta', id: 's1', delta: 'ok' },
+            { type: 'text-end', id: 's1' },
+            { type: 'finish', finishReason: { unified: 'stop' }, usage: { inputTokens: { total: 10 }, outputTokens: { total: 2 } } },
+          ],
+        }),
+      };
+    },
+  });
+  const ac = new AbortController();
+  // 模拟 acquireSlot 成功返回释放函数后信号已中止：不得发模型请求、不得留预留、释放函数幂等只调一次
+  await assert.rejects(
+    runSubagent(model, { role: '取消测试', task: '不应发出请求' }, {
+      sessionId: 's-c1',
+      turnId: 't-c1',
+      root: null,
+      protectedHome: tmpdir(),
+      officeEnabled: false,
+      signal: ac.signal,
+      acquireSlot: async () => {
+        ac.abort();
+        return () => { releaseCount++; };
+      },
+      started: () => {},
+      completed: () => {},
+      budgetLedger: ledger,
+      budgetContext: { logicalTaskId, sessionId: 's-c1', turnId: 't-c1', phase: 'main' },
+    }),
+    err => err?.name === 'AbortError',
+  );
+  void controller;
+  assert.equal(modelCalls, 0);
+  assert.equal(releaseCount, 1, '槽位必须且只能归还一次');
+  const snap = ledger.snapshot(logicalTaskId);
+  assert.equal(snap.used.generationRequests, 0, '取消前不得产生请求计数');
+  assert.equal(snap.used.unreconciledInFlightRequests ?? 0, 0, '不得残留未对账在途预留');
+});

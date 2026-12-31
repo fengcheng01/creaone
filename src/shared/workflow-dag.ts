@@ -58,7 +58,7 @@ export const dagReworkRuleSchema = z.strictObject({
   id,
   from: id,
   to: id,
-  maxReturns: z.number().int().min(1).max(10),
+  maxReturns: z.number().int().min(1).max(10).optional(),
   label: z.string().trim().min(1).max(160).default('返工'),
 });
 export type DagReworkRule = z.infer<typeof dagReworkRuleSchema>;

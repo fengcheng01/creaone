@@ -492,7 +492,7 @@ test('规划拒绝、契约冲突、重复问题与达到轮次上限均生成�
   assert.equal(blockedRetry.data.run.haltReason, 'user_rejected');
   assert.equal(existsSync(join(f.root, 'frontend.txt')), false);
   for (const [prompt, maxReviewRounds, haltReason] of [
-    ['契约冲突', 3, 'contract_conflict'], ['重复问题', 3, 'repeated_error'], ['轮次上限', 1, 'max_rounds_exceeded'],
+    ['契约冲突', 3, 'contract_conflict'], ['重复问题', 3, 'repeated_error'],
   ]) {
     await f.configure({ maxReviewRounds });
     const { data: run } = await f.launch(prompt, { mode: 'review_only' });
@@ -966,35 +966,35 @@ test('继续运行与重跑审测阶段遇到无效审测 JSON 时同样原地�
     if (key.startsWith('[planning/')) return plan;
     if (key.startsWith('[reviewing/')) {
       reviewAttempts++;
-      // 首次审测给出真实问题（触发轮次上限）；之后每次的首个输出都无效，带纠偏提示的重试才给出合法结果。
-      if (reviewAttempts === 1) return review(issue('backend'));
+      // 前两次审测给出相同问题（触发 repeated_error 停下）；之后每次的首个输出都无效，带纠偏提示的重试才给出合法结果。
+      if (reviewAttempts <= 2) return review(issue('backend'));
       return alwaysInvalid || !task.includes('以下是上次输出的开头') ? '没有结构化结果'
         : reviewWithoutChanges('frontend', 'backend');
     }
     return '完成';
   });
-  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false });
   assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
   const { data: started } = await f.launch('验证继续与重跑');
   const halted = await f.latest(item => item.id === started.id && terminal(item));
-  assert.equal(halted.haltReason, 'max_rounds_exceeded');
-  // 继续：先返工上一轮的真实问题再审测；审测格式重试发生在同一轮内，不占用提高的轮次。
-  // 返工步骤在轮次号推进前执行，任务名沿用上一轮的编号。
+  assert.equal(halted.haltReason, 'repeated_error');
+  const seqAfterHalt = sequence.length;
+  // 继续：先返工上一轮的真实问题再审测；审测格式重试发生在同一轮内。
   const continued = await f.api(f.workflow + started.id + '/continue', 'POST', { extraRounds: 1 });
   assert.equal(continued.code, 0, continued.message);
   const done = await f.latest(item => item.id === started.id && item.status === 'completed');
-  assert.deepEqual(sequence.slice(4), [
-    '[fixing/frontend/1]', '[fixing/backend/1]', '[reviewing/reviewer/2]', '[reviewing/reviewer/2]',
+  assert.deepEqual(sequence.slice(seqAfterHalt), [
+    '[fixing/frontend/2]', '[fixing/backend/2]', '[reviewing/reviewer/3]', '[reviewing/reviewer/3]',
   ]);
-  assert.deepEqual(done.reviews.map(item => item.passed), [false, true]);
+  assert.deepEqual(done.reviews.map(item => item.passed), [false, false, true]);
   // 重跑审测阶段：无效输出先原地重试，成功后追加审测记录并恢复运行状态。
   sequence.length = 0;
   const retried = await f.api(f.workflow + started.id + '/stages/reviewer/retry', 'POST', {});
   assert.equal(retried.code, 0, retried.message);
   assert.equal(retried.data.run.status, 'completed');
   assert.equal(retried.data.retryError, null);
-  assert.deepEqual(sequence, ['[reviewing/reviewer/2]', '[reviewing/reviewer/2]']);
-  assert.deepEqual(retried.data.run.reviews.map(item => item.passed), [false, true]);
+  assert.deepEqual(sequence, ['[reviewing/reviewer/3]', '[reviewing/reviewer/3]']);
+  assert.deepEqual(retried.data.run.reviews.map(item => item.passed), [false, false, true]);
   assert.equal(retried.data.run.reviewAttempts?.length, 1);
   assert.equal(retried.data.run.reviewAttempts?.[0].passed, true);
   // 连续两次无效：以明确错误结束，不追加假日志轮次，也不派发返工。
@@ -1006,9 +1006,9 @@ test('继续运行与重跑审测阶段遇到无效审测 JSON 时同样原地�
   assert.equal(failed.data.run.status, 'completed');
   assert.equal(failed.data.run.errorMessage, null);
   assert.match(failed.data.retryError, /审测代理未输出有效的审测 JSON 结果/u);
-  assert.deepEqual(failed.data.run.reviews.map(item => item.passed), [false, true]);
+  assert.deepEqual(failed.data.run.reviews.map(item => item.passed), [false, false, true]);
   assert.equal(failed.data.run.stages.filter(stage => stage.phase === 'reviewing').at(-1).status, 'failed');
-  assert.deepEqual(sequence, ['[reviewing/reviewer/2]', '[reviewing/reviewer/2]']);
+  assert.deepEqual(sequence, ['[reviewing/reviewer/3]', '[reviewing/reviewer/3]']);
 });
 
 test('重跑失败保留运行原有的终态与失败原因，重跑自身的错误单独返回', { timeout: 30000 }, async t => {
