@@ -576,7 +576,7 @@ test('步数上限与后台 Worker 失败/等待收尾（回归 13/14/15/16/17/1
   const ctx = fixture(t);
   const h = makeHarnessService(t, ctx);
 
-  // 1. stepLimitReached 判失败。
+  // 1. 已移除本地步数上限：旧事件携带 stepLimitReached 不再误判失败。
   const t1 = await h.service.createTask({ workspaceId: ctx.workspace.id, title: '步数上限' });
   const a1 = await h.service.assignTask(t1.id, {
     requestId: 'step-1', expectedRevision: t1.revision, assigneeKind: 'agent', assigneeId: 'creaone-native',
@@ -586,8 +586,7 @@ test('步数上限与后台 Worker 失败/等待收尾（回归 13/14/15/16/17/1
   h.activeTurnBySession.delete(a1.linkedSessionId);
   h.publish('turn_completed', { sessionId: a1.linkedSessionId, turnId: turn1, finishReason: 'stop', stepLimitReached: true });
   await flushMicrotasks();
-  assert.equal(ctx.repo.task(t1.id).status, 'failed');
-  assert.match(ctx.repo.run(a1.activeRunId).reason, /步数上限/);
+  assert.equal(ctx.repo.task(t1.id).status, 'pending_acceptance');
 
   // 2. 主轮先退出但后台 Worker 未退出前不提前取消，Worker 全部退出后才收尾。
   const t2 = await h.service.createTask({ workspaceId: ctx.workspace.id, title: '等待后台 Worker' });

@@ -3772,7 +3772,6 @@ export class WorkflowPipelineEngine {
         if (outcome) return outcome;
       }
     }
-    return { status: 'halted', haltReason: 'max_rounds_exceeded' };
   }
 
   private async runPhases(execution: Execution): Promise<RunEnd> {
@@ -3802,7 +3801,6 @@ export class WorkflowPipelineEngine {
         if (outcome) return outcome;
       }
     }
-    return { status: 'halted', haltReason: 'max_rounds_exceeded' };
   }
 
   private async execute(execution: Execution) {
