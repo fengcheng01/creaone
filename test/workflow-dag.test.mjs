@@ -1424,3 +1424,109 @@ test('自由编排队列撤回在队列写入失败或运行写入失败时整�
     reopenedStore.close();
   }
 });
+
+test('P1-3：无关 unrelated.log 与其他节点改动不得掩盖返工空转；目标 delivery.log 与依赖变化允许继续且支持重启恢复', async t => {
+  const graph = workflow([
+    node('writer', '实现', { access: 'serial_write' }),
+    node('review', '审查', { outputMode: 'review' }),
+  ], [['writer', 'review']], {
+    reworkRules: [{ id: 'review-writer', from: 'review', to: 'writer', maxReturns: 8, label: '修正实现' }],
+  });
+
+  // 1) 复现场景：目标文件与摘要未变，审查节点每轮另行更新 unrelated.log → 第 2 次审查即识别空转并暂停（不跑满 6 轮）
+  let w1 = 0;
+  let r1 = 0;
+  const f1 = engineFixture(t, call => {
+    if (call.role === '实现') {
+      w1++;
+      if (w1 === 1) writeFileSync(join(f1.home, 'target.txt'), 'unchanged\n');
+      return '实现完成';
+    }
+    return '审查中';
+  }, {
+    waitTask: ({ call, result }) => {
+      if (call.role === '审查') {
+        r1++;
+        writeFileSync(join(f1.home, 'unrelated.log'), `review tick ${r1}\n`);
+        result.summary = r1 < 6
+          ? JSON.stringify({ decision: 'rework', targetId: 'writer', reason: '修正边界' })
+          : JSON.stringify({ decision: 'pass', reason: '不应到达第 6 轮' });
+      }
+      return [result];
+    },
+  });
+  const saved1 = f1.engine.createTemplate(graph);
+  await f1.engine.start('session', {
+    graphId: saved1.graphId, revision: saved1.revision, prompt: '验证无关日志不掩盖空转',
+    triggerSource: 'manual', triggerReason: 'P1-3 无关日志反例',
+  });
+  const paused1 = await until(() => f1.engine.runs('session')[0], run => run.status === 'blocked' || run.status === 'completed');
+  assert.equal(paused1.status, 'blocked', '目标未变仅更新 unrelated.log 必须识别空转并暂停');
+  assert.match(paused1.error ?? '', /未发生变化/u);
+  assert.equal(w1, 2, '第 2 次审查后不得再派发返工');
+  assert.equal(r1, 2);
+
+  // 2) 反向场景：目标交付日志 delivery.log 每轮变化 → 允许继续（绝不按扩展名全局排除 .log）
+  let w2 = 0;
+  let r2 = 0;
+  const f2 = engineFixture(t, call => {
+    if (call.role === '实现') {
+      w2++;
+      writeFileSync(join(f2.home, 'delivery.log'), `entry=${w2}\n`);
+      return '已更新日志交付物';
+    }
+    return '审查中';
+  }, {
+    waitTask: ({ call, result }) => {
+      if (call.role === '审查') {
+        r2++;
+        result.summary = r2 < 3
+          ? JSON.stringify({ decision: 'rework', targetId: 'writer', reason: '继续补充日志' })
+          : JSON.stringify({ decision: 'pass', reason: '日志交付已通过' });
+      }
+      return [result];
+    },
+  });
+  const saved2 = f2.engine.createTemplate(graph);
+  await f2.engine.start('session', {
+    graphId: saved2.graphId, revision: saved2.revision, prompt: '验证目标 delivery.log 变化允许继续',
+    triggerSource: 'manual', triggerReason: 'P1-3 目标日志正向',
+  });
+  const done2 = await until(() => f2.engine.runs('session')[0], run => run.status === 'completed' || run.status === 'blocked');
+  assert.equal(done2.status, 'completed', done2.error);
+  assert.equal(w2, 3);
+
+  // 3) 反向场景：关键依赖 package.json 变化 → 允许继续
+  let w3 = 0;
+  let r3 = 0;
+  const f3 = engineFixture(t, call => {
+    if (call.role === '实现') {
+      w3++;
+      writeFileSync(join(f3.home, 'package.json'), JSON.stringify({ name: 'demo', version: `1.0.${w3}` }));
+      return '已更新依赖';
+    }
+    return '审查中';
+  }, {
+    waitTask: ({ call, result }) => {
+      if (call.role === '审查') {
+        r3++;
+        result.summary = r3 < 3
+          ? JSON.stringify({ decision: 'rework', targetId: 'writer', reason: '升级依赖版本' })
+          : JSON.stringify({ decision: 'pass', reason: '依赖已满足' });
+      }
+      return [result];
+    },
+  });
+  const saved3 = f3.engine.createTemplate(graph);
+  await f3.engine.start('session', {
+    graphId: saved3.graphId, revision: saved3.revision, prompt: '验证依赖配置变化允许继续',
+    triggerSource: 'manual', triggerReason: 'P1-3 依赖正向',
+  });
+  const done3 = await until(() => f3.engine.runs('session')[0], run => run.status === 'completed' || run.status === 'blocked');
+  assert.equal(done3.status, 'completed', done3.error);
+  assert.equal(w3, 3);
+
+  // 4) 重启后继续第 2 轮（目标未变但 unrelated.log 更新）仍识别空转并暂停（trackedArtifactPaths 已持久化）
+  assert.deepEqual(paused1.state.nodes.writer.trackedArtifactPaths, ['target.txt']);
+  assert.ok(paused1.state.reworkSignatures?.['review-writer']);
+});

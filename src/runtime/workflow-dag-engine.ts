@@ -30,7 +30,14 @@ import {
   createValidationGrants, validationGrantConfigDigest,
 } from './validation-grant.ts';
 import type { WorkerValidationGrant } from './worker-approval.ts';
-import { captureWorkspaceFingerprint, digestRegularFile } from './workflow-workspace-fingerprint.ts';
+import {
+  captureWorkspaceDependencyDigest,
+  captureWorkspaceFingerprint,
+  digestRegularFile,
+  digestScopedWorkspaceFiles,
+  scanWorkspaceFileStates,
+  type WorkspaceEntryState,
+} from './workflow-workspace-fingerprint.ts';
 
 const now = () => new Date().toISOString();
 const BUILTIN_TEMPLATE_IDS = ['analysis', 'cross-review', 'product-team'];
@@ -126,6 +133,8 @@ export class DagWorkflowEngine {
   private readonly pumping = new Map<string, Promise<void>>();
   private readonly pumpRequested = new Set<string>();
   private readonly watching = new Set<string>();
+  /** P1-3：串行写入尝试派发前的磁盘状态快照，用于在缺少显式文件列表时精确提取本尝试自身改动路径。 */
+  private readonly serialBeforeStates = new Map<string, Map<string, WorkspaceEntryState>>();
   private readonly mergingRuns = new Set<string>();
   private readonly controllers = new Map<string, AbortController>();
   private readonly runControllers = new Map<string, AbortController>();
@@ -1291,6 +1300,13 @@ export class DagWorkflowEngine {
         modelBinding: frozen.modelBinding,
       });
       attempt.taskId = task.id;
+      if (node.access === 'serial_write') {
+        const rootPath = this.store.workspace(run.workspaceId).rootPath;
+        if (rootPath) {
+          const before = await scanWorkspaceFileStates(rootPath, { ignoreRuntimeDb: true });
+          if (before.states) this.serialBeforeStates.set(attemptId, before.states);
+        }
+      }
       this.save(run);
       void this.watchTask(runId, nodeId, attemptId, task.id);
     } catch (error) {
@@ -1351,6 +1367,47 @@ export class DagWorkflowEngine {
       attempt.files = task.files.slice(0, 100).map(file => ({
         path: file.filePath, additions: file.additions, deletions: file.deletions,
       }));
+      const node = run.workflow.nodes.find(item => item.id === nodeId)!;
+      const beforeStates = this.serialBeforeStates.get(attemptId);
+      this.serialBeforeStates.delete(attemptId);
+      if (node.access === 'serial_write') {
+        const scopedSet = new Set<string>();
+        // 1) 合并任务完整改动路径（不截断 100）。
+        for (const file of task.files) {
+          if (file.filePath) scopedSet.add(file.filePath.replaceAll('\\', '/').replace(/^\.\/+/u, ''));
+        }
+        // 2) 若无显式 task.files，则通过执行窗口前后的状态差集精准识别本节点实际变动的文件（不含审查/外部期间的无关变化）。
+        if (!scopedSet.size && beforeStates) {
+          const rootPath = this.store.workspace(run.workspaceId).rootPath;
+          if (rootPath) {
+            const after = await scanWorkspaceFileStates(rootPath, { ignoreRuntimeDb: true });
+            if (after.states) {
+              const allKeys = new Set([...beforeStates.keys(), ...after.states.keys()]);
+              for (const key of allKeys) {
+                const prev = beforeStates.get(key);
+                const curr = after.states.get(key);
+                if (!prev || !curr || prev.kind !== curr.kind ||
+                    (prev.kind === 'file' && curr.kind === 'file' &&
+                      (prev.sha256 !== curr.sha256 || prev.size !== curr.size || prev.mode !== curr.mode)) ||
+                    (prev.kind === 'link' && curr.kind === 'link' && prev.target !== curr.target)) {
+                  scopedSet.add(key);
+                }
+              }
+            }
+          }
+        }
+        // await 后重新读取以保证乐观锁 revision 一致。
+        run = this.run(runId);
+        if (['cancelled', 'completed'].includes(run.status)) return;
+        nodeState = run.state.nodes[nodeId];
+        attempt = nodeState.attempts.find(item => item.id === attemptId);
+        if (!attempt || attempt.invalidatedAt || nodeState.status !== 'running') return;
+        attempt.artifactPaths = [...scopedSet].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+        if (attempt.artifactPaths.length) {
+          const mergedTracked = new Set([...(nodeState.trackedArtifactPaths ?? []), ...attempt.artifactPaths]);
+          nodeState.trackedArtifactPaths = [...mergedTracked].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+        }
+      }
       if (!output.trim()) {
         attempt.status = 'failed';
         attempt.error = 'Worker 已完成但没有返回可交付结果';
@@ -1362,7 +1419,6 @@ export class DagWorkflowEngine {
         this.options.onSettled?.(run.sessionId, run.status);
         return;
       }
-      const node = run.workflow.nodes.find(item => item.id === nodeId)!;
       if (node.outputMode === 'assignments') {
         const parsed = validateAssignments(node, parseStructuredJson(output));
         if (!parsed.ok) {
@@ -2081,17 +2137,39 @@ export class DagWorkflowEngine {
     if (node.access === 'serial_write') {
       const rootPath = this.store.workspace(run.workspaceId).rootPath;
       if (!rootPath) return { verifiable: false, reason: '当前工作空间未绑定目录，无法核验磁盘文件变化' };
-      const captured = await captureWorkspaceFingerprint(rootPath, { ignoreRuntimeDb: true });
-      if (!captured.fingerprint) {
-        return { verifiable: false, reason: captured.reason || '无法读取工作区真实文件快照' };
+      const nodeState = run.state.nodes[node.id];
+      const scopedSet = new Set<string>([
+        ...(nodeState?.trackedArtifactPaths ?? []),
+        ...(attempt.artifactPaths ?? []),
+      ]);
+      const dep = await captureWorkspaceDependencyDigest(rootPath);
+      if (!dep.ok) {
+        return { verifiable: false, reason: dep.reason || '无法核验工作区关键依赖配置' };
+      }
+      if (scopedSet.size > 0) {
+        const scoped = await digestScopedWorkspaceFiles(rootPath, [...scopedSet]);
+        if (!scoped.ok) {
+          return { verifiable: false, reason: scoped.reason || '无法读取归属目标产物文件' };
+        }
+        return {
+          verifiable: true,
+          digest: createHash('sha256').update(JSON.stringify({
+            kind: 'serial_write_scoped',
+            pathsDigest: scoped.digest,
+            dependencyDigest: dep.digest,
+          })).digest('hex'),
+        };
+      }
+      // 归属范围为空时仅确认工作区可读，不再拿整份无关工作区变化冒充目标进展。
+      const readable = await scanWorkspaceFileStates(rootPath, { ignoreRuntimeDb: true });
+      if (!readable.states) {
+        return { verifiable: false, reason: readable.reason || '无法读取工作区真实文件快照' };
       }
       return {
         verifiable: true,
         digest: createHash('sha256').update(JSON.stringify({
-          kind: 'serial_write_workspace',
-          rootHash: captured.fingerprint.digest,
-          files: captured.fingerprint.files,
-          bytes: captured.fingerprint.bytes,
+          kind: 'serial_write_empty_scope',
+          dependencyDigest: dep.digest,
         })).digest('hex'),
       };
     }

@@ -294,6 +294,178 @@ export async function captureGitWorkspaceFingerprint(
   };
 }
 
+export type WorkspaceEntryState =
+  | { kind: 'file'; mode: number; size: number; sha256: string }
+  | { kind: 'link'; target: string };
+
+/**
+ * P1-3：扫描工作区全部非忽略条目及其真实内容/权限/链接状态（不按扩展名排除 .log）。
+ * 仅在 ignoreRuntimeDb=true 时跳过 CreaOne 自身运行库及 WAL/SHM/Journal 文件。
+ */
+export async function scanWorkspaceFileStates(
+  rootPath: string | null,
+  options?: { ignoreRuntimeDb?: boolean },
+): Promise<{ states: Map<string, WorkspaceEntryState>; reason?: string } | { states?: undefined; reason: string }> {
+  if (!rootPath) return { reason: '未配置工作区目录' };
+  const states = new Map<string, WorkspaceEntryState>();
+  let bytes = 0;
+  const walk = async (directory: string, prefix: string): Promise<string | undefined> => {
+    let entries;
+    try {
+      entries = await readdir(directory, { withFileTypes: true });
+    } catch {
+      return '存在无法读取的工作区目录';
+    }
+    entries.sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
+    for (const entry of entries) {
+      if (workspaceFingerprintIgnored.has(entry.name) && (entry.isDirectory() || entry.isSymbolicLink() ||
+          entry.name === '.git' || entry.name === '.DS_Store' || entry.name === 'Thumbs.db')) continue;
+      if (options?.ignoreRuntimeDb && /^creaone\.sqlite(?:-(?:wal|shm|journal))?$/iu.test(entry.name)) continue;
+      const relative = prefix ? prefix + '/' + entry.name : entry.name;
+      const target = join(directory, entry.name);
+      if (entry.isDirectory()) {
+        const failure = await walk(target, relative);
+        if (failure) return failure;
+      } else if (entry.isSymbolicLink()) {
+        let link;
+        try {
+          link = await readlink(target);
+        } catch {
+          return '存在无法读取的符号链接';
+        }
+        if (states.size + 1 > workspaceFingerprintLimits.files) {
+          return `超过 ${workspaceFingerprintLimits.files} 个文件的扫描上限`;
+        }
+        states.set(relative, { kind: 'link', target: link });
+      } else if (entry.isFile()) {
+        const info = fileInfo(target);
+        if (!info || !info.isFile()) return '存在无法读取的工作区文件';
+        bytes += info.size;
+        if (states.size + 1 > workspaceFingerprintLimits.files) {
+          return `超过 ${workspaceFingerprintLimits.files} 个文件的扫描上限`;
+        }
+        if (bytes > workspaceFingerprintLimits.bytes) {
+          return `超过 ${Math.floor(workspaceFingerprintLimits.bytes / 1024 / 1024)} MiB 的扫描上限`;
+        }
+        const digest = await digestRegularFile(target, info.size);
+        if (!digest) return '存在无法读取或读取期间发生变化的工作区文件';
+        states.set(relative, {
+          kind: 'file',
+          mode: digest.mode & 0o7777,
+          size: digest.size,
+          sha256: digest.sha256,
+        });
+      } else {
+        return '工作区包含无法核验的特殊文件';
+      }
+    }
+    return undefined;
+  };
+  const failure = await walk(rootPath, '');
+  if (failure) return { reason: failure };
+  return { states };
+}
+
+/**
+ * P1-3：对指定归属路径集合逐一计算真实磁盘状态摘要（覆盖新增、删除、重命名、内容 SHA-256、权限与链接）。
+ * 绝不把范围外无关文件（如无关日志）混入比较结果。
+ */
+export async function digestScopedWorkspaceFiles(
+  rootPath: string | null,
+  paths: readonly string[],
+): Promise<{ ok: true; digest: string } | { ok: false; reason: string }> {
+  if (!rootPath) return { ok: false, reason: '未配置工作区目录' };
+  const resolvedRoot = resolve(rootPath);
+  let realRoot: string;
+  try {
+    realRoot = await realpath(resolvedRoot);
+  } catch {
+    return { ok: false, reason: '无法解析工作区根目录真实路径' };
+  }
+  const uniquePaths = [...new Set(paths.map(p => p.replaceAll('\\', '/').replace(/^\.\/+/u, '')).filter(Boolean))]
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const summary = createHash('sha256');
+  summary.update('scoped-files-v1\n');
+  for (const relPath of uniquePaths) {
+    const target = resolve(resolvedRoot, relPath);
+    if (!isWithinRoot(resolvedRoot, target)) {
+      return { ok: false, reason: `检测到越界归属路径：${relPath}` };
+    }
+    let st;
+    try {
+      st = await lstat(target, { bigint: true });
+    } catch {
+      summary.update(`missing\0${relPath}\n`);
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      let link = '';
+      let linkTarget = '';
+      try {
+        link = await readlink(target);
+        linkTarget = await realpath(target);
+      } catch {
+        return { ok: false, reason: `存在无法解析的归属符号链接：${relPath}` };
+      }
+      if (!isWithinRoot(realRoot, linkTarget)) {
+        return { ok: false, reason: `归属符号链接指向工作区外部：${relPath}` };
+      }
+      summary.update(`link\0${relPath}\0${link}\0${linkTarget}\n`);
+      continue;
+    }
+    if (!st.isFile()) {
+      return { ok: false, reason: `归属路径包含无法核验的特殊文件：${relPath}` };
+    }
+    let targetReal: string;
+    try {
+      targetReal = await realpath(target);
+    } catch {
+      return { ok: false, reason: `无法解析归属文件真实路径：${relPath}` };
+    }
+    if (!isWithinRoot(realRoot, targetReal)) {
+      return { ok: false, reason: `归属文件路径逃逸出工作区：${relPath}` };
+    }
+    const digest = await digestRegularFile(target, Number(st.size));
+    if (!digest) return { ok: false, reason: `存在无法读取或读取期间变化的归属文件：${relPath}` };
+    summary.update(`file\0${relPath}\0${(digest.mode & 0o7777).toString(8)}\0${digest.size}\0${digest.sha256}\n`);
+  }
+  return { ok: true, digest: summary.digest('hex') };
+}
+
+/**
+ * P1-3：采集工作区中关键构建/依赖配置文件的真实内容摘要（不扫描无关日志）。
+ */
+export async function captureWorkspaceDependencyDigest(
+  rootPath: string | null,
+): Promise<{ ok: true; digest: string } | { ok: false; reason: string }> {
+  if (!rootPath) return { ok: false, reason: '未配置工作区目录' };
+  const depPaths: string[] = [];
+  const walk = async (directory: string, prefix: string): Promise<string | undefined> => {
+    let entries;
+    try {
+      entries = await readdir(directory, { withFileTypes: true });
+    } catch {
+      return '存在无法读取的工作区目录';
+    }
+    entries.sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
+    for (const entry of entries) {
+      if (workspaceFingerprintIgnored.has(entry.name) && (entry.isDirectory() || entry.isSymbolicLink() ||
+          entry.name === '.git' || entry.name === '.DS_Store' || entry.name === 'Thumbs.db')) continue;
+      const relative = prefix ? prefix + '/' + entry.name : entry.name;
+      if (entry.isDirectory()) {
+        const failure = await walk(join(directory, entry.name), relative);
+        if (failure) return failure;
+      } else if ((entry.isFile() || entry.isSymbolicLink()) && gitKeyConfigBasenames.has(entry.name)) {
+        depPaths.push(relative);
+      }
+    }
+    return undefined;
+  };
+  const failure = await walk(rootPath, '');
+  if (failure) return { ok: false, reason: failure };
+  return digestScopedWorkspaceFiles(rootPath, depPaths);
+}
+
 /**
  * 汇总工作区源文件的路径、类型与内容摘要，用于判断验证和审测所对应的文件是否仍一致。
  * 跳过依赖和运行时目录；超出扫描上限或遇到无法读取的条目时返回可持久化的具体原因。

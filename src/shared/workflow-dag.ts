@@ -221,6 +221,8 @@ export interface DagAttemptRecord {
   inputDigest?: string;
   inputPreview?: string;
   files?: Array<{ path: string; additions: number; deletions: number }>;
+  /** P1-3：本尝试完整归属产物路径集合（不截断 100，用于返工进展比较）。 */
+  artifactPaths?: string[];
   startedAt: string;
   finishedAt?: string;
   output?: string;
@@ -237,6 +239,8 @@ export interface DagNodeRunRecord {
   nodeId: string;
   status: DagNodeRunStatus;
   attempts: DagAttemptRecord[];
+  /** P1-3：跨轮次与重启累计追踪的该节点真实归属产物路径（不含无关工作区变动）。 */
+  trackedArtifactPaths?: string[];
   output?: string;
   error?: string;
   approvedAt?: string;
