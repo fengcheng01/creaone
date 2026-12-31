@@ -458,7 +458,8 @@ function fitExcerptLines(excerpts: readonly UserExcerpt[], maxBytes: number, bod
 
 function renderConstraintLayer(excerpts: readonly UserExcerpt[], maxBytes: number) {
   if (!excerpts.length || maxBytes <= 0) return { text: '', keys: [] };
-  const header = '\n\n用户约束与更正摘录（原话，按时间顺序；后续用户消息优先）：';
+  const header = '\n\n用户约束与更正摘录（原话，按时间顺序；后续用户消息优先。' +
+    '若更晚原话明确撤回、取消或替换较早要求，以更晚原话为当前有效约束；较早原话仅供追溯，不得恢复为待执行要求）：';
   if (byteLength(header) >= maxBytes) return { text: clipContextText(header, maxBytes, true), keys: [] };
   const fitted = fitExcerptLines(excerpts, maxBytes - byteLength(header), maxExcerptBytes);
   return fitted.text ? { text: header + fitted.text, keys: fitted.keys } : { text: '', keys: [] };

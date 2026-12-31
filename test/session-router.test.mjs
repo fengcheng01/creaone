@@ -128,6 +128,91 @@ test('发送前停止不把未送达的用量写入结束事件或会话状态',
   assert.equal(replayed.payload.stats.totalTokens, baseline.totalTokens);
 });
 
+test('原生压缩后旧占用不再阻止续接，后续真实上报才进入新代次', { timeout: 30000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-router-context-epoch-'));
+  const requests = [];
+  const fake = {
+    id: 'codex',
+    name: 'Codex',
+    async probe(config) {
+      return {
+        id: 'codex',
+        name: 'Codex',
+        defaultModel: config.defaultModel || 'large',
+        models: [
+          { id: 'large', label: 'Large', contextWindow: 8_000 },
+          { id: 'tiny', label: 'Tiny', contextWindow: 1_500 },
+        ],
+      };
+    },
+    async run(request, callbacks) {
+      requests.push(request);
+      callbacks.bind(request.externalSessionId || 'thread-before-compact');
+      callbacks.delivered?.();
+      if (request.input.content === '先占用大量上下文') {
+        callbacks.usage({ inputTokens: 5_400, outputTokens: 50, contextTokens: 5_450, contextWindow: 8_000 });
+      }
+      if (request.input.content === '原生压缩但暂不上报新用量') {
+        callbacks.nativeCompacted?.({ trigger: 'auto', preTokens: 5_450 });
+      }
+      if (request.input.content === '压缩后报告新用量') {
+        callbacks.usage({ inputTokens: 860, outputTokens: 40, contextTokens: 900, contextWindow: 1_500 });
+      }
+      callbacks.emit('text_delta', { delta: '已完成' });
+    },
+  };
+  const runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [fake] });
+  t.after(async () => {
+    await runtime.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const { baseUrl, token } = runtime.config;
+  const api = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
+    method,
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(10000),
+  })).json();
+  assert.equal((await api('/harnesses/codex/config', 'PATCH', {
+    executablePath: process.execPath,
+    defaultModel: 'large',
+  })).code, 0);
+  assert.equal((await api('/harnesses/codex/probe', 'POST', {})).code, 0);
+  const { data: session } = await api('/sessions', 'POST', { workspaceId: PERSONAL_WORKSPACE_ID });
+  const path = '/sessions/' + session.id;
+  const runTurn = async (modelId, content) => {
+    const accepted = await api(path + '/messages', 'POST', { harnessId: 'codex', modelId, content });
+    assert.equal(accepted.code, 0, accepted.message);
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const { data: events } = await api(path + '/events');
+      const terminal = events.find(event => event.payload.turnId === accepted.data.turnId &&
+        ['turn_completed', 'turn_error'].includes(event.type));
+      if (terminal) return terminal;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.fail('轮次未结束');
+  };
+
+  assert.equal((await runTurn('large', '先占用大量上下文')).type, 'turn_completed');
+  const firstStats = (await api('/sessions')).data.find(item => item.id === session.id).stats;
+  assert.equal(firstStats.contextUsage.compactionEpoch, 0);
+  assert.equal(firstStats.contextUsage.state, 'effective');
+
+  assert.equal((await runTurn('large', '原生压缩但暂不上报新用量')).type, 'turn_completed');
+  const compactedStats = (await api('/sessions')).data.find(item => item.id === session.id).stats;
+  assert.equal(compactedStats.contextUsage.tokens, 5_450, '旧读数必须保留并标记，不能伪装成新代次的占用');
+  assert.equal(compactedStats.contextUsage.compactionEpoch, 0);
+  assert.equal(compactedStats.contextUsage.state, 'stale');
+
+  assert.equal((await runTurn('tiny', '压缩后报告新用量')).type, 'turn_completed');
+  assert.equal(requests.at(-1).externalSessionId, 'thread-before-compact',
+    '统计过期时仍应优先续接原生线程，不能据此新开会话');
+  const reportedStats = (await api('/sessions')).data.find(item => item.id === session.id).stats;
+  assert.equal(reportedStats.contextUsage.tokens, 900);
+  assert.equal(reportedStats.contextUsage.compactionEpoch, 1);
+  assert.equal(reportedStats.contextUsage.state, 'effective');
+});
+
 test('发送前断线不推进交接游标，送达确认后失败也保留绑定且不重复补发', { timeout: 30000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-router-resume-'));
   const seen = [];

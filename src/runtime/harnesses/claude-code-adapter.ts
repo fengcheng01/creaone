@@ -887,7 +887,8 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     const calls = new Map<string, { name: string; started: number }>();
     const worker = Boolean(request.worker) || (request.depth ?? 0) > 0;
     const readOnly = request.permissionCap === 'read_only' || (worker && request.worker?.mode !== 'workspace_write');
-    const mcpServers = worker || readOnly || request.disableOrchestration ? undefined : request.mcpServers;
+    // 路由只为受限轮次签发历史专用令牌；只读权限仍可挂载这份不含写工具与派单工具的 MCP。
+    const mcpServers = worker ? undefined : request.mcpServers;
     const tools = readOnly ? readTools : worker ? [...readTools, ...writeTools, ...shellTools] : undefined;
     const explicitEffort = request.reasoning && request.reasoning !== 'auto' ? request.reasoning : undefined;
     const run = this.runner(request.executablePath, {
@@ -899,7 +900,9 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       ephemeral: worker && !request.persistNativeSession, readOnly,
       messageUuid: sourceUserMessageId,
       approve: async (name, input, callId, signal, blockedPath) => {
-        if (!readOnly && mcpServers?.[ORCHESTRATOR_MCP_NAME] && name.startsWith('mcp__' + ORCHESTRATOR_MCP_NAME + '__')) return true;
+        if (mcpServers?.[ORCHESTRATOR_MCP_NAME] && name.startsWith('mcp__' + ORCHESTRATOR_MCP_NAME + '__')) {
+          if (!readOnly || name === 'mcp__' + ORCHESTRATOR_MCP_NAME + '__read_session_history') return true;
+        }
         if (tools && !tools.includes(name)) return false;
         if (readOnly && (!readTools.includes(name) || Boolean(blockedPath))) return false;
         const shell = shellTools.includes(name);

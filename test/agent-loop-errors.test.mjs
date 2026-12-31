@@ -409,6 +409,73 @@ test('切回内置小窗口模型时保留首轮约束和最近消息，裁剪�
   assert.ok(historyText.length < 20_000);
 });
 
+test('单次请求预算不足时仍将旧工具输出折叠为可定位证据投影', { timeout: 10_000 }, async t => {
+  let call = 0;
+  const model = new MockLanguageModelV3({ doStream: async () => {
+    const current = call++;
+    if (current < 3) {
+      return {
+        stream: simulateReadableStream({ chunks: [
+          toolCall('large-evidence-' + current, 'read_file', {
+            path: 'evidence-' + current + '.txt',
+          }),
+          finish('tool-calls'),
+        ] }),
+      };
+    }
+    return textResponse();
+  } });
+  const fixture = setup(t, model, undefined, 'openai-compatible', true, 8_192);
+  const { agent, session, emitter, root } = fixture;
+  for (let index = 0; index < 3; index++) {
+    writeFileSync(join(root, `evidence-${index}.txt`),
+      'preserved-continuity-evidence\n' + ('important-detail-' + 'x'.repeat(8) + '\n').repeat(900));
+  }
+  const done = once(emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  agent.start(session.id, { content: '继续处理失败' });
+  const [terminal] = await done;
+  assert.equal(terminal.type, 'turn_completed', terminal.data.message);
+  assert.equal(model.doStreamCalls.length, 4);
+  const pressurePrompt = JSON.stringify(model.doStreamCalls[3].prompt).replaceAll('\\"', '"');
+  assert.match(pressurePrompt, /\[工具结果投影\] tool=read_file callId=large-evidence-0/u);
+  assert.match(pressurePrompt, /preserved-continuity-evidence/u);
+  assert.match(pressurePrompt,
+    /read_session_history\(\{"toolCallId":"large-evidence-0","includeToolOutput":true\}\)/u);
+  assert.doesNotMatch(pressurePrompt, /较早的工具输出已按上下文预算裁剪/u);
+  assert.doesNotMatch(pressurePrompt, /重新读取/u);
+});
+
+test('尾部单条工具结果超窗时仍保留定位、证据与只读回查引用', { timeout: 10_000 }, async t => {
+  let call = 0;
+  const model = new MockLanguageModelV3({ doStream: async () => {
+    if (call++ === 0) {
+      return {
+        stream: simulateReadableStream({ chunks: [
+          toolCall('single-large-evidence', 'read_file', { path: 'evidence.txt' }),
+          finish('tool-calls'),
+        ] }),
+      };
+    }
+    return textResponse();
+  } });
+  const fixture = setup(t, model, undefined, 'openai-compatible', true, 8_192);
+  const { agent, session, emitter, root } = fixture;
+  writeFileSync(join(root, 'evidence.txt'),
+    'preserved-final-evidence\n' + ('single-result-' + 'x'.repeat(80) + '\n').repeat(1_000));
+  const done = once(emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  agent.start(session.id, { content: '保留最后一项证据' });
+  const [terminal] = await done;
+  assert.equal(terminal.type, 'turn_completed', terminal.data.message);
+  assert.equal(model.doStreamCalls.length, 2);
+  const pressurePrompt = JSON.stringify(model.doStreamCalls[1].prompt).replaceAll('\\"', '"');
+  assert.match(pressurePrompt, /\[工具结果投影\] tool=read_file callId=single-large-evidence/u);
+  assert.match(pressurePrompt, /preserved-final-evidence/u);
+  assert.match(pressurePrompt,
+    /read_session_history\(\{"toolCallId":"single-large-evidence","includeToolOutput":true\}\)/u);
+  assert.doesNotMatch(pressurePrompt, /\[工具输出已按单次输入预算裁剪\]/u);
+  assert.doesNotMatch(pressurePrompt, /如需完整结果可重新读取/u);
+});
+
 test('内置续聊只回放当前版本编排报告，旧报告仍保留在本地时间线', { timeout: 10_000 }, async t => {
   const model = new MockLanguageModelV3({ doStream: [textResponse()] });
   const fixture = setup(t, model, undefined, 'openai-compatible');

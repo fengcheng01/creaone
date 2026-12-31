@@ -1511,6 +1511,9 @@ rl.on('line', line => {
     }});
   } else if (msg.id === 99) {
     send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'pwsh-s1', update: {
+      sessionUpdate: 'tool_call_update', toolCallId: 'pw-1', status: 'failed',
+    }}});
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'pwsh-s1', update: {
       sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: msg.result?.outcome?.optionId ?? '' },
     }}});
     send({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'end_turn' } });
@@ -1574,6 +1577,10 @@ rl.on('line', line => {
       ],
     }});
   } else if (msg.id === 77) {
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'wd-s1', update: {
+      sessionUpdate: 'tool_call_update', toolCallId: 'wd-1',
+      status: msg.result?.outcome?.optionId === 'allow-once' ? 'completed' : 'failed',
+    }}});
     send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'wd-s1', update: {
       sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: msg.result?.outcome?.optionId ?? '' },
     }}});
@@ -1646,6 +1653,11 @@ const reqs = [
 let idx = 0;
 const nextReq = () => {
   if (idx >= reqs.length) {
+    for (const callId of ['call-1', 'call-2', 'call-3']) {
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'dedupe-s1', update: {
+        sessionUpdate: 'tool_call_update', toolCallId: callId, status: 'completed',
+      }}});
+    }
     send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'dedupe-s1', update: {
       sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: outcomes.join(',') },
     }}});

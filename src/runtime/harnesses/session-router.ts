@@ -9,7 +9,7 @@ import {
 import { NATIVE_HARNESS } from '../../shared/contract.ts';
 import type {
   AttachmentInput, AttachmentMeta, AutonomousTurnSnapshot, CollaborationMode, ContextDeliveryDiagnosticSummary,
-  HandoffFallbackReason, HandoffMode,
+  ContextUsageObservation, HandoffFallbackReason, HandoffMode,
   HarnessHandoffOutcome, HarnessHandoffResultPayload, HarnessId, HarnessSwitchedPayload, Input, MessageInput, ModelProvider,
   MessageReplyReference,
   Publish, ReasoningLevel, Role, ToolGroupId,
@@ -59,6 +59,7 @@ import { formatSessionTitleContext, SessionTitleService } from '../session-title
 import { formatOrchestrationPrompt } from '../workflow-pipeline.ts';
 import { buildSessionHandoffCard, resolveHandoffSelection, selectedHandoffAttachments, selectedHandoffContext } from './handoff-card.ts';
 import type { WorkflowReportOrigin } from './handoff-card.ts';
+import { contextUsageObservation, qualifyContextUsage } from './context-usage.ts';
 import { HandoffBuilder, handoffMaxBytes, resumeFitsContextWindow } from './handoff.ts';
 import type { NativeAdapter } from './native-adapter.ts';
 import { resolveHarnessExecutable, resolveHarnessExecutableAsync, resolveVerifiedPiExecutable } from './registry.ts';
@@ -1152,9 +1153,17 @@ export class SessionRouter {
       : this.registry.modelContextWindow(target, modelId || undefined, providerId);
     const contextWindow = targetModel?.tokens;
     const targetStats = session.activeHarness === target ? session.stats : session.stats.otherContexts?.[target];
+    const targetContextEpoch = this.contextDelivery?.getNativeCompactionEpoch(`chat:${id}:${target}`) ?? 0;
+    const targetContextUsage = qualifyContextUsage(targetStats?.contextUsage, {
+      externalSessionId: binding?.externalSessionId ?? undefined,
+      harnessId: target,
+      routeId,
+      compactionEpoch: targetContextEpoch,
+    });
+    const retainedContextTokens = targetContextUsage.state === 'effective' ? targetContextUsage.tokens : undefined;
     const planningSession: Session = input.scene ? { ...session, scene: input.scene } : session;
-    // 内置引擎恒有 read_session_history；外部引擎必须以本轮实际挂载的编排 MCP 为准。
-    // 只读 Codex/Pi 会保留编排 MCP，Claude Code 与 ACP 的只读轮会撤除它。
+    // 内置引擎恒有 read_session_history。历史回查独立于编排与宿主工具：
+    // 引擎只要具备受控 MCP 挂载能力，就能拿到只暴露 read_session_history 的本轮令牌。
     const readOnlyKeepsMcp = adapter.id === 'codex' || adapter.id === 'pi';
     const orchestratorMcpEligible = external && Boolean(this.orchestratorMcp) &&
       !execution?.disableOrchestration && adapter.capabilities?.canBeMaster === true &&
@@ -1164,7 +1173,12 @@ export class SessionRouter {
     // ACP 要到握手后才知道能否注入；Pi 的 MCP 能力只能在本轮探测后确认，届时挂载成功后追加指引。
     const orchestratorMcpDeferred = orchestratorMcpEligible &&
       (adapter.kind === 'acp' || adapter.id === 'pi');
-    const historyLookup = !external || orchestratorMcpAvailable;
+    const canDiscoverMcp = adapter.kind === 'acp' || adapter.id === 'pi';
+    const historyMcpEligible = external && Boolean(this.orchestratorMcp) &&
+      (adapter.capabilities?.canInjectMcp === true || canDiscoverMcp);
+    const historyMcpDeferred = historyMcpEligible && adapter.capabilities?.canInjectMcp !== true;
+    const historyMcpAvailable = historyMcpEligible && !historyMcpDeferred;
+    const historyLookup = !external || historyMcpAvailable;
     // ACP 握手与 Pi 探测发生在组装目录之后。目录不承诺工具可用，按本轮最终挂载结果追加指引。
     const usesNativeSkills = (target === 'claude-code' && !providerId) || target === 'codex';
     const skillLoadingMode: SkillLoadingMode = this.orchestratorMcp?.hasHostTools &&
@@ -1173,7 +1187,7 @@ export class SessionRouter {
     const externalPrompt = external ? this.externalSystemPrompt(planningSession, rootPath, attachedPaths,
       orchestratorMcpAvailable, 0, autonomy,
       input.skillIds ?? [], effectiveContent, turnId, effectiveBotId, permissionCap, execution?.systemAppendExtra, skillLoadingMode,
-      Boolean(adapter.capabilities?.canInjectMcp), !execution?.disableOrchestration)
+      Boolean(adapter.capabilities?.canInjectMcp), !execution?.disableOrchestration, historyMcpAvailable)
       : { text: undefined, blocks: [] as ContextBlock[], unavailable: [], loaded: [], timing: { skillMatchMs: 0, memoryQueryMs: 0 } };
     const planningSystem = externalPrompt.text ?? '';
     // 补缺只能使用实际交接剩余的空间，不能改变路由、挤占选区或给正常续发预留容量。
@@ -1186,7 +1200,7 @@ export class SessionRouter {
       ? handoffMaxBytes({
         contextWindow, systemText: planningSystem, currentInput: effectiveContent,
         extraContext: selectedContext,
-        retainedContextTokens: targetStats?.lastContextTokens ?? 0,
+        ...(retainedContextTokens !== undefined ? { retainedContextTokens } : {}),
       })
       : fullHandoffBytes;
     let actualMode = plannedMode;
@@ -1198,7 +1212,7 @@ export class SessionRouter {
       const resumeFits = plannedMode === 'resume' && modelChanged
         ? resumeFitsContextWindow({
           contextWindow, systemText: planningSystem, currentInput: effectiveContent,
-          extraContext: selectedContext, retainedContextTokens: targetStats?.lastContextTokens,
+          extraContext: selectedContext, retainedContextTokens,
         })
         : undefined;
       if ((plannedMode === 'delta_handoff' && deltaHandoffBytes === 0) || resumeFits === false) {
@@ -1243,10 +1257,10 @@ export class SessionRouter {
           isTaskStateRecoverySignal(event));
       if (!native && !fallback && !contextFallback && !interrupted && !(switched && actualMode !== 'resume')) return prefix;
       const resumed = !fallback && (actualMode === 'resume' || actualMode === 'delta_handoff');
-      const retainedContextTokens = resumed ? targetStats?.lastContextTokens : undefined;
+      const confinedContextTokens = resumed ? retainedContextTokens : undefined;
       const budget = handoffMaxBytes({
         contextWindow, systemText: planningSystem, currentInput: effectiveContent, extraContext: selectedContext,
-        retainedContextTokens,
+        ...(confinedContextTokens !== undefined ? { retainedContextTokens: confinedContextTokens } : {}),
       });
       const used = Math.max(0, Buffer.byteLength(prefix ?? '') - Buffer.byteLength(selectedContext ?? ''));
       const maxBytes = budget - used - (prefix ? 2 : 0);
@@ -1273,7 +1287,7 @@ export class SessionRouter {
       if (!toDeliver.length) return prefix;
       const result = [prefix, ...toDeliver.map(item => item.content)].filter(Boolean).join('\n\n');
       if (!handoffMaxBytes({ contextWindow, systemText: planningSystem, currentInput: effectiveContent,
-        extraContext: result, retainedContextTokens })) return prefix;
+        extraContext: result, ...(confinedContextTokens !== undefined ? { retainedContextTokens: confinedContextTokens } : {}) })) return prefix;
       meta._deliveryPlan = mergedPlan;
       return result;
     };
@@ -1500,12 +1514,20 @@ export class SessionRouter {
       ...(masterModelBinding ? { masterModelBinding } : {}),
       ...(effectiveBotId ? { botId: effectiveBotId } : {}),
       ...(botAllowed !== undefined ? { allowedHarnesses: botAllowed } : {}) };
-    // 主 Agent 的协同指引：单 Agent 模式只说明边界与会话内能力，不鼓励派单。
-    const mcpGuidanceAvailable = historyLookup || orchestratorMcpDeferred;
-    const autonomyPrompt = autonomy.guidance + '\n' +
-      (autonomy.mode === 'single'
-        ? mcpGuidanceAvailable ? singleAgentInstructions : singleAgentNativeBoundary
-        : hostToolInstructions);
+    // 主 Agent 的协同指引：历史回查只宣告回查工具，不能顺带宣告编排或宿主能力。
+    const orchestrationGuidanceAvailable = orchestratorMcpAvailable || orchestratorMcpDeferred;
+    const historyGuidanceAvailable = historyMcpAvailable || historyMcpDeferred;
+    const autonomyPrompt = orchestrationGuidanceAvailable
+      ? autonomy.guidance + '\n' + (autonomy.mode === 'single'
+        ? historyGuidanceAvailable ? singleAgentInstructions : singleAgentNativeBoundary
+        : hostToolInstructions)
+      : historyGuidanceAvailable
+        ? (autonomy.mode === 'single'
+          ? autonomy.guidance + '\n' + readSessionHistoryInstruction + singleAgentNativeBoundary
+          : readSessionHistoryInstruction)
+        : autonomy.mode === 'single'
+          ? autonomy.guidance + '\n' + singleAgentNativeBoundary
+          : '';
     const orchestration = !execution?.disableOrchestration && this.orchestrator && adapter.capabilities?.canBeMaster
       ? { engine: this.orchestrator, context, guidance: autonomyPrompt } : undefined;
     const synchronize = (externalSessionId: string, syncedSeq?: number) => this.store.saveHarnessBinding(id, target, {
@@ -1545,6 +1567,7 @@ export class SessionRouter {
         selectedIds, declaredWrites, localTurn: local, turnStartSeq, routeId, verifyRoute, contextMode: actualMode, toolGroups,
         modelSource,
         orchestratorMcpAvailable, orchestratorMcpDeferred,
+        historyMcpAvailable, historyMcpDeferred,
         onDelivered: emitHandoffResult, autonomy, autonomyPrompt,
         startedAt: executionStartedAt, systemTiming: externalPrompt.timing,
         skillUnavailable: externalPrompt.unavailable,
@@ -2054,7 +2077,8 @@ export class SessionRouter {
     permissionCap?: 'read_only', extraSystemAppend?: string,
     skillLoadingMode: SkillLoadingMode = 'manual_only',
     canInjectMcpNow = false,
-    orchestrationEnabled = true):
+    orchestrationEnabled = true,
+    historyMcpAvailable = false):
     {
       text: string | undefined;
       blocks: ContextBlock[];
@@ -2099,6 +2123,9 @@ export class SessionRouter {
             ? readSessionHistoryInstruction + hostAvailabilityNote + singleAgentNativeBoundary
             : hostAvailabilityNote)
           : orchestrationInstructions;
+      } else if (historyMcpAvailable) {
+        orchestration = (autonomy?.mode === 'single' ? autonomy.guidance + '\n' : '') +
+          readSessionHistoryInstruction + (autonomy?.mode === 'single' ? singleAgentNativeBoundary : '');
       } else if (orchestrationEnabled && autonomy?.mode === 'single') {
         // 无 MCP 时仍保留单 Agent 边界，但不宣告未挂载的宿主或回查工具。
         orchestration = autonomy.guidance + '\n' + singleAgentNativeBoundary;
@@ -2124,8 +2151,7 @@ export class SessionRouter {
     const fastshText = orchestratorMcpAvailable && depth === 0 && turnId && permissionCap !== 'read_only'
       ? (this.fastshGuidance?.({ sessionId: session.id, turnId }) ?? '') : '';
     // 标准权限保留既有的“配置注入到主提示”契约；只读且实际没有 MCP 时不能宣告不存在的派单工具。
-    const profileText = orchestrationEnabled && depth === 0 && autonomy?.mode !== 'single' &&
-      (permissionCap !== 'read_only' || orchestratorMcpAvailable)
+    const profileText = orchestratorMcpAvailable && orchestrationEnabled && depth === 0 && autonomy?.mode !== 'single'
       ? (formatOrchestrationPrompt(this.store.orchestrationProfile()) ?? '') : '';
     const hasSkillsBlock = Boolean(skillPrompt.catalogPrompt || skillPrompt.activePrompt);
     // 可直接注入 MCP 的引擎在规划阶段就把 load_skill 使用指引纳入指纹块，避免后续 enableMcp 绕过去重重复拼接。
@@ -2182,6 +2208,10 @@ export class SessionRouter {
       orchestratorMcpAvailable: boolean;
       /** 需等 ACP 握手或 Pi 探测后，才能确认本轮编排 MCP 是否可用。 */
       orchestratorMcpDeferred: boolean;
+      /** 本轮已确认可挂载只暴露 read_session_history 的受限 MCP。 */
+      historyMcpAvailable: boolean;
+      /** ACP/Pi 要在握手或探测后才能确认是否可挂载只读历史 MCP。 */
+      historyMcpDeferred: boolean;
       /** 目标适配器确认收到本轮输入后，写入实际的 Agent 交接结果。 */
       onDelivered?: (fallbackReason?: HandoffFallbackReason) => void;
       /** 调用方冻结的路由身份：向共享连接正式派发前再核对，期间改过连接就不发。 */
@@ -2236,6 +2266,7 @@ export class SessionRouter {
     const dispatchedAtIso = new Date().toISOString();
     let confirmedStartedAtIso: string | undefined;
     let firstOutputAtIso: string | undefined;
+    let lastContextUsage: ContextUsageObservation | undefined;
     let attempt = 1;
     let autoRetried = false;
     const hasUserTask = Boolean(request.input.content.trim() || (request.input.attachments?.length ?? 0) > 0 || (request.input.attachedFiles?.length ?? 0) > 0);
@@ -2399,6 +2430,20 @@ export class SessionRouter {
         }
         if (snapshot.contextWindow) skillWindow = snapshot.contextWindow;
         if (snapshot.contextTokens !== undefined) updateSkillCapacity(snapshot.contextTokens);
+        if (snapshot.contextTokens !== undefined && snapshot.contextTokens > 0) {
+          const metaRequest = request as HarnessTurnRequest & { _nativeCompactionCount?: number };
+          const observedSessionId = externalId || deliveredExternalId || request.externalSessionId || '';
+          lastContextUsage = contextUsageObservation({
+            tokens: snapshot.contextTokens,
+            externalSessionId: observedSessionId,
+            harnessId: adapter.id,
+            modelId: started.modelId || request.modelId || '',
+            modelSource: options.modelSource,
+            routeId: request.modelRoute?.identity ?? options.routeId ?? '',
+            compactionEpoch: metaRequest._nativeCompactionCount ?? 0,
+          });
+          if (!observedSessionId) lastContextUsage = undefined;
+        }
         meter.report(snapshot);
         publishMetrics(true);
       },
@@ -2447,6 +2492,7 @@ export class SessionRouter {
           _deliveryReinjectReason?: string;
         };
         metaRequest._resumeFallbackTriggered = true;
+        lastContextUsage = undefined;
         metaRequest._nativeSessionReuse = 'fallback_new';
         metaRequest._deliveryReinjectReason = 'resume_fallback';
         deferredCommitPlan = undefined;
@@ -2614,13 +2660,16 @@ export class SessionRouter {
         meter.contextAssembly(performance.now() - contextAssemblyStartedAt);
       }
       signal.throwIfAborted();
-      const mcp = options.orchestratorMcpAvailable || options.orchestratorMcpDeferred
+      const fullOrchestrationMcp = options.orchestratorMcpAvailable || options.orchestratorMcpDeferred;
+      const historyOnlyMcp = !fullOrchestrationMcp &&
+        (options.historyMcpAvailable || options.historyMcpDeferred);
+      const mcp = fullOrchestrationMcp || historyOnlyMcp
         ? this.orchestratorMcp : undefined;
       const browserRoute = this.browserRoutes.resolveAndUpdate(sessionId, {
         userText: request.input.content,
         preferWorkBrowser: session.preferWorkBrowser,
       });
-      if (request.depth === 0 && !request.disableOrchestration && adapter.capabilities?.canBeMaster && mcp) {
+      if (request.depth === 0 && mcp && (fullOrchestrationMcp || historyOnlyMcp)) {
         const { autonomy, autonomyPrompt: guidance } = options;
         const singleBoundaryDelivered = autonomy.mode === 'single' &&
           Boolean(options.contextBlocks?.some(block =>
@@ -2628,7 +2677,8 @@ export class SessionRouter {
         const enableMcp = () => {
           const metaRequest = request as HarnessTurnRequest & { _deliveryBlocks?: ContextBlock[] };
           const skillGuidanceAlreadyInBlocks = Boolean(metaRequest._deliveryBlocks?.some(block => block.key === 'host_skill_guidance'));
-          if (options.hasSkills && mcp.hasHostTools && request.permissionCap !== 'read_only' && !skillGuidanceAlreadyInBlocks) {
+          if (!historyOnlyMcp && options.hasSkills && mcp.hasHostTools &&
+              request.permissionCap !== 'read_only' && !skillGuidanceAlreadyInBlocks) {
             request.hostSkillGuidance = SKILL_TOOL_GUIDANCE;
             updateSkillCapacity(estimateTokens(turnPrompt(request)) + (request.externalSessionId ? session.stats.lastContextTokens ?? 0 : 0));
           }
@@ -2650,6 +2700,7 @@ export class SessionRouter {
             ...(request.permissionCap ? { permissionCap: request.permissionCap } : {}),
             ...(request.botId ? { botId: request.botId } : {}),
             ...(options.toolGroups.length && { toolGroups: options.toolGroups }),
+            ...(historyOnlyMcp ? { sessionHistoryOnly: true } : {}),
           });
           return { [ORCHESTRATOR_MCP_NAME]: {
             type: 'http' as const, url: mcp.url, headers: { Authorization: 'Bearer ' + token },
@@ -2668,15 +2719,17 @@ export class SessionRouter {
             block.key === 'orchestration_profile' && block.content.trim()) ?? false;
           const profileText = autonomy.mode === 'single' || profileAlreadyDelivered ? ''
             : (formatOrchestrationPrompt(this.store.orchestrationProfile()) ?? '');
-          const extraBlocks: ContextBlock[] = [
-            singleBoundaryDelivered
-              ? { key: 'orchestration_mcp_guidance', content: singleAgentMcpInstructions, reinjectAfterNativeCompaction: true }
-              : { key: 'orchestration_guidance', content: guidance, reinjectAfterNativeCompaction: true },
-            { key: 'orchestration_profile', content: profileText },
-            { key: 'browser_route', content: routeNote, reinjectAfterNativeCompaction: hasTaskBrowserRouteConstraint(browserRoute) || Boolean(session.preferWorkBrowser) },
-            { key: 'fastsh_guidance', content: allowFastsh ? (this.fastshGuidance?.({ sessionId, turnId: request.turnId }) ?? '') : '' },
-            { key: 'desktop_guidance', content: allowDesktop ? (this.desktopGuidance?.({ sessionId, turnId: request.turnId, userText: request.input.content }) ?? '') : '', reinjectAfterNativeCompaction: hasDesktopTaskIntent(request.input.content) },
-          ].filter(block => block.content.trim().length > 0);
+          const extraBlocks: ContextBlock[] = (historyOnlyMcp
+            ? [{ key: 'orchestration_guidance', content: guidance, reinjectAfterNativeCompaction: true }]
+            : [
+                singleBoundaryDelivered
+                  ? { key: 'orchestration_mcp_guidance', content: singleAgentMcpInstructions, reinjectAfterNativeCompaction: true }
+                  : { key: 'orchestration_guidance', content: guidance, reinjectAfterNativeCompaction: true },
+                { key: 'orchestration_profile', content: profileText },
+                { key: 'browser_route', content: routeNote, reinjectAfterNativeCompaction: hasTaskBrowserRouteConstraint(browserRoute) || Boolean(session.preferWorkBrowser) },
+                { key: 'fastsh_guidance', content: allowFastsh ? (this.fastshGuidance?.({ sessionId, turnId: request.turnId }) ?? '') : '' },
+                { key: 'desktop_guidance', content: allowDesktop ? (this.desktopGuidance?.({ sessionId, turnId: request.turnId, userText: request.input.content }) ?? '') : '', reinjectAfterNativeCompaction: hasDesktopTaskIntent(request.input.content) },
+              ]).filter(block => block.content.trim().length > 0);
           const metaRequest = request as HarnessTurnRequest & {
             _deliveryPlan?: ContextDeliveryPlan;
             _deliveryAdditionalBlocks?: ContextBlock[];
@@ -2698,17 +2751,17 @@ export class SessionRouter {
           }
         };
         if (adapter.kind === 'acp') {
-          if (options.orchestratorMcpDeferred) {
+          if (options.orchestratorMcpDeferred || options.historyMcpDeferred) {
             request.enableMcp = () => {
               appendHostGuidance();
               return enableMcp();
             };
           }
-        } else if (adapter.capabilities.canInjectMcp === true ||
-          (options.orchestratorMcpDeferred && adapter.id === 'pi' &&
-            (await this.registry.probe(adapter.id)).capabilities.canInjectMcp === true)) {
+        } else if (adapter.capabilities?.canInjectMcp === true ||
+          ((options.orchestratorMcpDeferred || options.historyMcpDeferred) && adapter.id === 'pi' &&
+            (await this.registry.probe(adapter.id)).capabilities?.canInjectMcp === true)) {
           // 像 pi 这样需要运行时 probe 才能确认 MCP 能力的引擎，在确认可注入后补齐统一宿主能力提示。
-          if (!adapter.capabilities.canInjectMcp) appendHostGuidance();
+          if (adapter.capabilities?.canInjectMcp !== true) appendHostGuidance();
           request.mcpServers = enableMcp();
         }
       }
@@ -3114,7 +3167,22 @@ export class SessionRouter {
     }
     meter.markSetup();
     if (signal.aborted) meter.phase('stopped');
-    const stats = meter.snapshot(session.stats, started.modelId, !failure && !signal.aborted);
+    const statsSnapshot = meter.snapshot(session.stats, started.modelId, !failure && !signal.aborted);
+    const completedExternalId = externalId || deliveredExternalId || request.externalSessionId || '';
+    const contextEpoch = (request as HarnessTurnRequest & { _nativeCompactionCount?: number })._nativeCompactionCount ??
+      this.contextDelivery?.getNativeCompactionEpoch(`chat:${sessionId}:${adapter.id}`) ?? 0;
+    const observedContext = lastContextUsage ?? statsSnapshot.contextUsage;
+    const qualifiedContext = observedContext
+      ? qualifyContextUsage(observedContext, {
+        externalSessionId: completedExternalId,
+        harnessId: adapter.id,
+        routeId: options.routeId ?? '',
+        compactionEpoch: contextEpoch,
+      })
+      : { state: 'unknown' as const };
+    const stats = observedContext
+      ? { ...statsSnapshot, contextUsage: { ...observedContext, state: qualifiedContext.state } }
+      : { ...statsSnapshot, contextUsage: undefined };
     // 发送前断线时保留旧绑定对应的模型窗口和上下文占用，下一次重试仍按旧会话重新判断预算。
     const committedStats = delivered ? stats : session.stats;
     const boundary = answerStart && answerStart < text.length ? { answerStart } : {};
@@ -3123,7 +3191,6 @@ export class SessionRouter {
     const unfinishedTaskCount = failure || signal.aborted ? 0 : this.orchestrator?.unfinishedTaskCount(sessionId, scope.turnId) ?? 0;
     const terminal = { ...scope, stats: committedStats, ...boundary, finishReason: signal.aborted ? 'aborted' as const : 'stop' as const,
       ...(unfinishedTaskCount > 0 && { unfinishedTaskCount, awaitingWorkers: true as const }) };
-    const completedExternalId = externalId || deliveredExternalId || request.externalSessionId;
     const imported = this.store.externalSessionImport(sessionId);
     const trackedHarness = importedHarness;
     const trackedExternalId = completedExternalId;

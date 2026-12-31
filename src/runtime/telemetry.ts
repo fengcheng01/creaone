@@ -669,16 +669,16 @@ export function switchStats(stats: SessionStats, from: string, to: string): Sess
   if (from === to) return stats;
   const {
     lastContextTokens, contextWindow, contextWindowSource, tokensPerSec, contextEstimated, rateEstimated,
-    windowModelId, throughput,
+    windowModelId, throughput, contextUsage,
   } = stats;
   const otherContexts = { ...stats.otherContexts, [from]: {
     lastContextTokens, contextWindow, contextWindowSource, tokensPerSec, contextEstimated, rateEstimated,
-    windowModelId, throughput,
+    windowModelId, throughput, contextUsage,
   } };
   const restored = Object.hasOwn(otherContexts, to) ? otherContexts[to] : undefined;
   delete otherContexts[to];
   return { ...stats, otherContexts, lastContextTokens: 0, contextWindow: 0, tokensPerSec: 0,
-    contextWindowSource: undefined, contextEstimated: undefined, rateEstimated: undefined, windowModelId: undefined,
+    contextWindowSource: undefined, contextEstimated: undefined, rateEstimated: undefined, windowModelId: undefined, contextUsage: undefined,
     throughput: restored?.throughput, ...restored };
 }
 

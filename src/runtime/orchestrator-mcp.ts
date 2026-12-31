@@ -66,7 +66,8 @@ function singleAgentTools(engine: Services, context: OrchestratorContext): Parti
 
 /** 按本轮冻结的协同模式决定暴露哪些编排工具。 */
 export function sessionOrchestrationTools(engine: Services, context: OrchestratorContext): Partial<OrchestratorToolSet> {
-  return context.collaborationMode === 'single' ? singleAgentTools(engine, context) : orchestratorTools(engine, context);
+  return context.sessionHistoryOnly || context.collaborationMode === 'single'
+    ? singleAgentTools(engine, context) : orchestratorTools(engine, context);
 }
 
 type Ticket = {
@@ -175,14 +176,17 @@ export class OrchestratorMcpServer {
       signal,
       parentSignal: ticket.context.signal ?? ticket.controller.signal,
     });
+    const historyOnly = ticket.context.sessionHistoryOnly === true;
     // 原样转发上游 JSON Schema，避免把嵌套对象、联合类型和必填字段降级成宽泛的 Zod 对象。
     const server = new Server({ name: ORCHESTRATOR_MCP_NAME, version: '1.0.0' }, { capabilities: { tools: {} } });
     const context = { ...ticket.context, signal,
       stillActive: () => !signal.aborted && ticket.expiresAt > Date.now() && this.isActive(ticket.context) };
-    const local = [...Object.entries(tools).map(([name, spec]) => ({ name, ...spec })),
-      ...(this.hostTools?.tools(context) ?? [])];
+    const local = [
+      ...Object.entries(tools).map(([name, spec]) => ({ name, ...spec })),
+      ...(!historyOnly ? this.hostTools?.tools(context) ?? [] : []),
+    ];
     server.setRequestHandler(ListToolsRequestSchema, async () => {
-      const remote = await this.hostTools?.sharedTools(context) ?? [];
+      const remote = !historyOnly ? await this.hostTools?.sharedTools(context) ?? [] : [];
       return { tools: [
         ...local.map(({ name, description, schema }) => ({
           name, description, inputSchema: z.toJSONSchema(schema, { io: 'input', target: 'draft-7' }),
@@ -195,7 +199,7 @@ export class OrchestratorMcpServer {
         signal.throwIfAborted();
         const input = params.arguments ?? {};
         if (params.name.startsWith('mcp__')) {
-          const remote = await this.hostTools?.sharedTools(context) ?? [];
+          const remote = !historyOnly ? await this.hostTools?.sharedTools(context) ?? [] : [];
           const tool = remote.find(item => item.name === params.name);
           if (!tool || !context.stillActive()) throw new ApiError(40301, 'MCP 工具不可用');
           return await tool.run(input) as CallToolResult;

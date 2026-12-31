@@ -1,0 +1,103 @@
+type EvidenceRecord = Record<string, unknown>;
+type EvidenceParts = { required: string[]; detail: string[] };
+
+const maxEvidenceChars = 1_200;
+
+function record(value: unknown): EvidenceRecord | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as EvidenceRecord : undefined;
+}
+
+function stringValue(value: unknown) {
+  return typeof value === 'string' ? value : '';
+}
+
+function numberValue(value: unknown) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function unwrapOutput(output: unknown): unknown {
+  const outer = record(output);
+  if (!outer) return output;
+  if ((outer.type === 'json' || outer.type === 'text') && Object.hasOwn(outer, 'value')) return outer.value;
+  return output;
+}
+
+function compact(value: unknown, limit = 360) {
+  const text = typeof value === 'string' ? value : JSON.stringify(value);
+  if (!text) return '';
+  if (text.length <= limit) return text;
+  const tail = Math.max(40, Math.min(limit / 3, 120));
+  return `${text.slice(0, limit - tail)}\n…[${text.length} 字符，中间省略]…\n${text.slice(-tail)}`;
+}
+
+function evidence(value: unknown): EvidenceParts {
+  const root = record(value);
+  if (!root) {
+    const text = stringValue(value);
+    return { required: [], detail: text.trim() ? ['result=' + compact(text)] : [] };
+  }
+  const nested = record(root.output);
+  const source = nested ?? root;
+  const lines: string[] = [];
+  if (root.ok === false || source.ok === false) lines.push('ok=false');
+  const failure = stringValue(root.failureReason) || stringValue(source.failureReason) || stringValue(source.errorMessage) ||
+    stringValue(source.error) || stringValue(root.error);
+  if (failure) lines.push('failure=' + compact(failure));
+  const code = root.code ?? source.code;
+  if (code !== undefined) lines.push('code=' + compact(code, 120));
+  if (root.timedOut === true || source.timedOut === true) lines.push('timedOut=true');
+  const exitCode = numberValue(source.exitCode) ?? numberValue(source.exit_code);
+  if (exitCode !== undefined) lines.push('exitCode=' + exitCode);
+  const status = stringValue(source.status) || stringValue(root.status);
+  if (status) lines.push('status=' + compact(status, 120));
+  const summary = stringValue(root.summary) || stringValue(source.summary);
+  if (summary) lines.push('summary=' + compact(summary));
+  const structured = ['stderr', 'stdout', 'aggregatedOutput', 'content', 'text'].flatMap(key => {
+    const text = stringValue(source[key]);
+    return text ? [`${key}:\n${compact(text, 700)}`] : [];
+  });
+  if (structured.length) return { required: lines, detail: structured };
+  if (lines.length) {
+    const serialized = JSON.stringify(value);
+    const metadata = new Set(['ok', 'code', 'timedOut', 'exitCode', 'exit_code', 'status', 'summary', 'failureReason',
+      'error', 'errorMessage', 'output']);
+    return {
+      required: lines,
+      detail: serialized && Object.keys(root).some(key => !metadata.has(key))
+        ? ['data=' + compact(value, 520)] : [],
+    };
+  }
+  const serialized = JSON.stringify(value);
+  return { required: [], detail: serialized ? ['data=' + compact(serialized, 700)] : [] };
+}
+
+/**
+ * 将因窗口压力折叠的工具结果变为可逆投影。调用 ID 是原 tool_result 的稳定定位键；
+ * 引用只查询已持久化的同会话记录，绝不执行原工具。
+ */
+export function projectToolResultForBudget(input: {
+  output: unknown;
+  toolName: string;
+  toolCallId: string;
+  historyLookup: boolean;
+  maxEvidenceChars?: number;
+}): string | undefined {
+  if (!input.toolCallId || !input.toolName) return undefined;
+  const value = unwrapOutput(input.output);
+  const parts = evidence(value);
+  const requestedLimit = Math.max(0, input.maxEvidenceChars ?? maxEvidenceChars);
+  const detailLimit = input.historyLookup ? requestedLimit : Math.max(240, requestedLimit);
+  const detail = parts.detail.join('\n').slice(0, detailLimit);
+  const lines = [...parts.required, ...(detail ? [detail] : [])].join('\n');
+  if (!input.historyLookup && !lines.trim()) return undefined;
+  const reference = input.historyLookup
+    ? `回查方式：read_session_history({"toolCallId":${JSON.stringify(input.toolCallId)},"includeToolOutput":true})；长结果按返回的 nextTextOffset 继续分页。`
+    : '完整原结果仍保存在既有执行记录中，但当前请求没有可调用的历史回查工具；本投影保留关键失败字段和关键输出。';
+  return [
+    `[工具结果投影] tool=${input.toolName} callId=${input.toolCallId}`,
+    value === undefined || value === null ? '' : `关键证据：\n${lines || '无可提取的结构化摘要'}`,
+    reference,
+    '完整结果不会通过重新执行工具获取。',
+  ].filter(Boolean).join('\n');
+}

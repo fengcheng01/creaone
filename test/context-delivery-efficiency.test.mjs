@@ -1983,7 +1983,7 @@ test('P0-2b：取消英文报告并改做中文日报后，恢复块只包含当
     '业务任务状态仍只能追加到交接末尾，不能污染稳定系统块');
 });
 
-test('只读 Claude Code 单 Agent 不提示不可用的历史回查，能力恢复后才提示', { timeout: 30_000 }, async t => {
+test('只读 Claude Code 独立挂载历史回查，不宣告编排或宿主工具', { timeout: 30_000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-ctx-readonly-taskstate-'));
   const initDb = new Store(home);
   initDb.saveHarnessConfig('claude-code', { executablePath: process.execPath });
@@ -2040,20 +2040,22 @@ test('只读 Claude Code 单 Agent 不提示不可用的历史回查，能力恢
   await send('继续处理', 'single');
   assert.equal(seen[0].permissionCap, 'read_only');
   assert.equal(seen[1].permissionCap, 'read_only');
-  assert.deepEqual(seen[0].mcpServers, [], '只读 Claude Code 默认协同不得挂载编排 MCP');
-  assert.deepEqual(seen[1].mcpServers, [], '只读 Claude Code 单 Agent 不得挂载编排 MCP');
+  assert.deepEqual(seen[0].mcpServers, ['creaone-orchestrator'],
+    '只读 Claude Code 可挂载仅暴露 read_session_history 的受限 MCP');
+  assert.deepEqual(seen[1].mcpServers, ['creaone-orchestrator']);
+  assert.match(seen[0].systemAppend, /read_session_history/u);
   assert.doesNotMatch(seen[0].systemAppend,
-    /creaone-orchestrator|dispatch_task|read_session_history|用户设置的多 Agent 编排规则|单 Agent 模式|CreaOne 宿主工具遵守|编码写入任务默认在独立 Git 工作树完成/u,
-    '只读 Claude Code 默认协同系统提示不得宣告不可用的编排能力');
+    /dispatch_task|list_agents|creaone-orchestrator|用户设置的多 Agent 编排规则|单 Agent 模式|CreaOne 宿主工具遵守|编码写入任务默认在独立 Git 工作树完成/u,
+    '只读 Claude Code 默认协同系统提示只能宣告只读历史回查，不得宣告编排或宿主能力');
   assert.match(seen[1].systemAppend, /单 Agent 模式：用户已选择单 Agent/u);
+  assert.match(seen[1].systemAppend, /read_session_history/u);
   assert.doesNotMatch(seen[1].systemAppend,
-    /creaone-orchestrator|dispatch_task|read_session_history|用户设置的多 Agent 编排规则|CreaOne 宿主工具遵守|编码写入任务默认在独立 Git 工作树完成/u,
+    /creaone-orchestrator|dispatch_task|用户设置的多 Agent 编排规则|CreaOne 宿主工具遵守|编码写入任务默认在独立 Git 工作树完成/u,
     '只读 Claude Code 单 Agent 系统提示不得宣告未挂载的 MCP 能力');
   assert.match(seen[1].handoffPrefix, /当前任务目标与最新纠正/u);
-  assert.match(seen[1].handoffPrefix, /未包含在本次交接中/u);
-  assert.doesNotMatch(seen[1].handoffPrefix, /read_session_history|请按序号回查/u,
-    'Claude Code 只读轮不挂载编排 MCP，恢复块不得提示不可用的历史回查工具');
-  assert.doesNotMatch(seen[1].systemAppend, /read_session_history/u);
+  assert.match(seen[1].handoffPrefix, /按序号回查/u,
+    '受限历史 MCP 实际可用时应保留可定位的回查方式');
+  assert.doesNotMatch(seen[1].handoffPrefix, /未包含在本次交接中/u);
   assert.doesNotMatch(seen[1].systemAppend, /当前任务目标与最新纠正/u);
 
   const readOnlyProfile = (await api('/assistant/profile')).data;

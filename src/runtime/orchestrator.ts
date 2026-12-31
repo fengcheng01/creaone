@@ -64,6 +64,8 @@ export interface OrchestratorContext {
   turnId: string;
   masterHarness: HarnessId;
   depth: number;
+  /** 仅启用当前会话的只读历史回查；编排工具与宿主工具均不得出现。 */
+  sessionHistoryOnly?: boolean;
   signal?: AbortSignal;
   /** Master 轮次生命周期。MCP 单次请求的 signal 在响应结束后会中止，不能用来取消其派生的后台 Worker。 */
   parentSignal?: AbortSignal;

@@ -557,6 +557,7 @@ export type AcpAdapterOptions = {
 
 type PooledAcpEntry = {
   key: string;
+  logicalSessionId: string;
   rpc: JsonRpcStdio;
   init: Awaited<ReturnType<AcpAdapter['initialize']>>;
   handlerRef: { current: RpcHandlers };
@@ -578,6 +579,7 @@ export class AcpAdapter implements HarnessAdapter {
   private readonly maxIdleConnections: number;
   private readonly connections = new Set<JsonRpcStdio>();
   private readonly idlePool = new Map<string, PooledAcpEntry>();
+  private readonly residentSessions = new Set<string>();
   private readonly processObservations = new WeakMap<JsonRpcStdio, CliLaunchObservation>();
   private stopped = false;
 
@@ -607,6 +609,31 @@ export class AcpAdapter implements HarnessAdapter {
 
   nativeConfigRevisionAsync(_config: UpdateHarnessConfigInput, timeoutMs?: number) {
     return this.id === 'opencode' ? nativeConfigRevisionAsync(this.id, process.env, timeoutMs) : Promise.resolve('');
+  }
+
+  private scheduleIdleDisconnect(entry: PooledAcpEntry) {
+    if (entry.idleTimer || this.idleTimeoutMs <= 0 || this.residentSessions.has(entry.logicalSessionId)) return;
+    entry.idleTimer = setTimeout(() => {
+      if (this.idlePool.get(entry.key) === entry) {
+        this.idlePool.delete(entry.key);
+        void this.disconnect(entry.rpc);
+      }
+    }, this.idleTimeoutMs);
+    entry.idleTimer.unref?.();
+  }
+
+  setAgentKeepAlive(sessionId: string, keepAlive: boolean) {
+    if (keepAlive) this.residentSessions.add(sessionId);
+    else this.residentSessions.delete(sessionId);
+    for (const entry of this.idlePool.values()) {
+      if (entry.logicalSessionId !== sessionId) continue;
+      if (keepAlive) {
+        if (entry.idleTimer) clearTimeout(entry.idleTimer);
+        entry.idleTimer = undefined;
+      } else {
+        this.scheduleIdleDisconnect(entry);
+      }
+    }
   }
 
   private connect(executable: string, cwd: string, handlers: RpcHandlers, extraArgs: string[] = [],
@@ -1075,7 +1102,8 @@ export class AcpAdapter implements HarnessAdapter {
     })());
     if (hardDeny) {
       approved = false;
-    } else if (!isReadOnly && localMcp && approval.mcpServerId === ORCHESTRATOR_MCP_NAME &&
+    } else if (localMcp && approval.mcpServerId === ORCHESTRATOR_MCP_NAME &&
+      (!isReadOnly || approval.toolName === 'read_session_history') &&
       approval.toolName !== 'run_shell' && !approval.writePaths && !requestedSandboxPermission) {
       approved = true;
     } else if (allow && !(isReadOnly &&
@@ -1104,6 +1132,7 @@ export class AcpAdapter implements HarnessAdapter {
     if (!executable) throw new ApiError(40001, '未找到 ACP 引擎程序，请检查命令和路径');
     const approvals = new AbortController();
     const approvalSignal = AbortSignal.any([signal, approvals.signal]);
+    const promptSignal = new AbortController();
     const calls = new Map<string, ToolCall>();
     const approvedCalls = new Map<string, string>();
     const depth = request.depth ?? 0;
@@ -1129,6 +1158,7 @@ export class AcpAdapter implements HarnessAdapter {
     const eventCounts: Record<string, number> = {};
     let observedAcpModelId = '';
     let promptIdleTimeout: PausableTimeout | undefined;
+    let wakeToolWait: (() => void) | undefined;
     const emitOutcome = (stopReason?: string, isError?: boolean, stderrSummary?: string) => {
       callbacks.reportOutcome?.({
         confirmedStarted: hasText || sawTool || effectiveReasoningLength > 0,
@@ -1200,6 +1230,7 @@ export class AcpAdapter implements HarnessAdapter {
             promptIdleTimeout?.reset();
             markDelivered();
             this.update(calls, trackedCallbacks, update, cwd, workerAssessmentRoot, depth > 0, approvedCalls);
+            wakeToolWait?.();
           }
         }
       },
@@ -1220,10 +1251,15 @@ export class AcpAdapter implements HarnessAdapter {
         if (!prompting || params.sessionId !== sessionId) return cancelled;
         return this.approve(params, calls, trackedCallbacks, request, localMcp, approvalSignal, approvedCalls);
       },
-      closed: () => { if (prompting) approvals.abort(); },
+      closed: error => {
+        if (!prompting) return;
+        approvals.abort();
+        promptSignal.abort(error);
+      },
     };
     let rpc: JsonRpcStdio | undefined;
     let canPool = false;
+    let safeToPool = false;
     let poolKey = '';
     let pooledInit: Awaited<ReturnType<AcpAdapter['initialize']>> | undefined;
     let handlerRef: { current: RpcHandlers } = { current: handlers };
@@ -1234,8 +1270,7 @@ export class AcpAdapter implements HarnessAdapter {
     };
     let offeredServers: HarnessTurnRequest['mcpServers'];
     const setupSession = (canInjectMcp: boolean) => {
-      const servers = !request.worker && !request.disableOrchestration && request.permissionCap !== 'read_only'
-        && request.depth === 0 && canInjectMcp
+      const servers = !request.worker && request.depth === 0 && canInjectMcp
         ? offeredServers ??= request.mcpServers ?? request.enableMcp?.() ?? {} : {};
       localMcp = Object.hasOwn(servers, ORCHESTRATOR_MCP_NAME);
       const mcpServers = Object.entries(servers).map(([name, server]) => ({
@@ -1481,7 +1516,6 @@ export class AcpAdapter implements HarnessAdapter {
       signal.throwIfAborted();
       const connection = rpc!;
       void activeRpc;
-      const promptSignal = new AbortController();
       promptIdleTimeout = new PausableTimeout(promptTimeout,
         () => promptSignal.abort(new ApiError(50001,
           `等待引擎响应超时：引擎已连续 ${Math.max(1, Math.round(promptTimeout / 60_000))} 分钟没有任何输出`)));
@@ -1546,6 +1580,34 @@ export class AcpAdapter implements HarnessAdapter {
         }
         const promptResult = object(accepted);
         signal.throwIfAborted();
+        const stopReason = string(promptResult.stopReason);
+        const normalStop = !stopReason || stopReason === 'end_turn';
+        const toolsSettled = () => [...calls.values()].every(call => call.finished === true);
+        if (normalStop && !toolsSettled()) {
+          while (!toolsSettled()) {
+            await new Promise<void>((resolve, reject) => {
+              if (promptSignal.signal.aborted) {
+                reject(promptSignal.signal.reason);
+                return;
+              }
+              const cleanup = () => {
+                promptSignal.signal.removeEventListener('abort', onAbort);
+                if (wakeToolWait === wake) wakeToolWait = undefined;
+              };
+              const wake = () => {
+                cleanup();
+                resolve();
+              };
+              const onAbort = () => {
+                cleanup();
+                reject(promptSignal.signal.reason);
+              };
+              wakeToolWait = wake;
+              promptSignal.signal.addEventListener('abort', onAbort, { once: true });
+            });
+          }
+        }
+        safeToPool = !signal.aborted && !promptSignal.signal.aborted && normalStop && toolsSettled();
         const usage = object(promptResult.usage);
         if (typeof usage.inputTokens === 'number' && typeof usage.outputTokens === 'number') {
           const cacheRead =
@@ -1568,7 +1630,6 @@ export class AcpAdapter implements HarnessAdapter {
             authoritative: true,
           });
         }
-        const stopReason = string(promptResult.stopReason);
         if (!hasText && stopReason && stopReason !== 'end_turn') {
           const diagnostic = stderrDiagnostic(await connection.closeAndCollectStderr(600));
           emitOutcome(stopReason, true, diagnostic);
@@ -1613,27 +1674,24 @@ export class AcpAdapter implements HarnessAdapter {
       try {
         if (rpc) {
           const shouldKeepPooled = canPool && !this.stopped && !signal.aborted && rpc.alive &&
-            sessionId.length > 0 && !request.worker && this.idleTimeoutMs > 0 && Boolean(pooledInit);
+            safeToPool && sessionId.length > 0 && !request.worker && this.idleTimeoutMs > 0 && Boolean(pooledInit);
           if (shouldKeepPooled) {
             handlerRef.current = { notify: () => {}, request: async () => cancelled, closed: () => {} };
             const entry: PooledAcpEntry = {
               key: poolKey,
+              logicalSessionId: request.sessionId,
               rpc,
               init: pooledInit!,
               handlerRef,
               lastIdleAt: Date.now(),
             };
-            entry.idleTimer = setTimeout(() => {
-              if (this.idlePool.get(poolKey) === entry) {
-                this.idlePool.delete(poolKey);
-                void this.disconnect(entry.rpc);
-              }
-            }, this.idleTimeoutMs);
-            entry.idleTimer.unref?.();
+            this.scheduleIdleDisconnect(entry);
             this.idlePool.set(poolKey, entry);
             // 超出空闲连接上限时仅回收最久未活动连接，保留系统资源回收边界。
             if (this.idlePool.size > this.maxIdleConnections) {
-              const oldest = [...this.idlePool.values()].sort((a, b) => a.lastIdleAt - b.lastIdleAt)[0];
+              const oldest = [...this.idlePool.values()]
+                .filter(candidate => !this.residentSessions.has(candidate.logicalSessionId))
+                .sort((a, b) => a.lastIdleAt - b.lastIdleAt)[0];
               if (oldest && oldest !== entry) {
                 if (oldest.idleTimer) clearTimeout(oldest.idleTimer);
                 this.idlePool.delete(oldest.key);
@@ -1662,6 +1720,7 @@ export class AcpAdapter implements HarnessAdapter {
       if (entry.idleTimer) clearTimeout(entry.idleTimer);
     }
     this.idlePool.clear();
+    this.residentSessions.clear();
     await Promise.allSettled([...this.connections].map(rpc => this.disconnect(rpc)));
   }
 }
