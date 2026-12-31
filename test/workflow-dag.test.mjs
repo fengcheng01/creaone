@@ -892,6 +892,9 @@ test('P1-2：serial_write 真实内容变化允许继续（同摘要/同增删�
     return '实现完成';
   }, {
     waitTask: ({ call, result }) => {
+      if (call.role === '实现') {
+        result.files = [{ filePath: 'target.txt', additions: 1, deletions: writerRound > 1 ? 1 : 0 }];
+      }
       if (call.role === '审查') {
         reviewCalls++;
         result.summary = reviewCalls < 3
@@ -928,6 +931,9 @@ test('P1-2：serial_write 真实内容变化允许继续（同摘要/同增删�
     return '实现完成';
   }, {
     waitTask: ({ call, result }) => {
+      if (call.role === '实现' && noisyRound === 1) {
+        result.files = [{ filePath: 'fixed.txt', additions: 1, deletions: 0 }];
+      }
       if (call.role === '审查') {
         noisyReviews++;
         result.summary = noisyReviews < 6
@@ -964,6 +970,13 @@ test('P1-2：serial_write 真实内容变化允许继续（同摘要/同增删�
     return '实现完成';
   }, {
     waitTask: ({ call, result }) => {
+      if (call.role === '实现') {
+        result.files = manyRound === 1
+          ? Array.from({ length: 105 }, (_, i) => ({
+            filePath: `f-${String(i + 1).padStart(3, '0')}.txt`, additions: 1, deletions: 0,
+          }))
+          : [{ filePath: 'f-105.txt', additions: 1, deletions: 1 }];
+      }
       if (call.role === '审查') {
         manyReviews++;
         result.summary = manyReviews < 3
@@ -1445,6 +1458,9 @@ test('P1-3：无关 unrelated.log 与其他节点改动不得掩盖返工空转�
     return '审查中';
   }, {
     waitTask: ({ call, result }) => {
+      if (call.role === '实现' && w1 === 1) {
+        result.files = [{ filePath: 'target.txt', additions: 1, deletions: 0 }];
+      }
       if (call.role === '审查') {
         r1++;
         writeFileSync(join(f1.home, 'unrelated.log'), `review tick ${r1}\n`);
@@ -1478,6 +1494,9 @@ test('P1-3：无关 unrelated.log 与其他节点改动不得掩盖返工空转�
     return '审查中';
   }, {
     waitTask: ({ call, result }) => {
+      if (call.role === '实现') {
+        result.files = [{ filePath: 'delivery.log', additions: 1, deletions: w2 > 1 ? 1 : 0 }];
+      }
       if (call.role === '审查') {
         r2++;
         result.summary = r2 < 3
@@ -1508,6 +1527,9 @@ test('P1-3：无关 unrelated.log 与其他节点改动不得掩盖返工空转�
     return '审查中';
   }, {
     waitTask: ({ call, result }) => {
+      if (call.role === '实现') {
+        result.files = [{ filePath: 'package.json', additions: 1, deletions: w3 > 1 ? 1 : 0 }];
+      }
       if (call.role === '审查') {
         r3++;
         result.summary = r3 < 3

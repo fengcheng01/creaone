@@ -1268,6 +1268,32 @@ export class DagWorkflowEngine {
       if (frozen.modelBinding.providerName) attempt.providerName = frozen.modelBinding.providerName;
       if (frozen.modelBinding.connectionName) attempt.connectionName = frozen.modelBinding.connectionName;
       this.save(run);
+      // 第四轮 P1-2：串行写入必须在派发 Worker 之前取得磁盘基线，避免快速写入漏拍或把派发后变化误判。
+      if (node.access === 'serial_write') {
+        const rootPath = this.store.workspace(run.workspaceId).rootPath;
+        if (rootPath) {
+          const before = await scanWorkspaceFileStates(rootPath, { ignoreRuntimeDb: true });
+          if (controller.signal.aborted) {
+            this.serialBeforeStates.delete(attemptId);
+            this.controllers.delete(attemptId);
+            return;
+          }
+          const latestRun = this.run(runId);
+          const latestNodeState = latestRun.state.nodes[nodeId];
+          const latestAttempt = latestNodeState?.attempts.find(item => item.id === attemptId);
+          if (['cancelled', 'completed'].includes(latestRun.status) || !latestAttempt ||
+              latestAttempt.invalidatedAt || latestNodeState.status !== 'running' || latestAttempt.status !== 'running') {
+            this.serialBeforeStates.delete(attemptId);
+            this.controllers.delete(attemptId);
+            return;
+          }
+          if (before.states) {
+            this.serialBeforeStates.set(attemptId, before.states);
+          } else {
+            this.serialBeforeStates.delete(attemptId);
+          }
+        }
+      }
       const logicalTaskId = `dag:${run.id}`;
       const dagProviderId = frozen.modelBinding.source === 'creaone' ? frozen.modelBinding.connectionId : undefined;
       const dagBudgetContext: import('./task-budget.ts').TaskBudgetContext = {
@@ -1299,28 +1325,32 @@ export class DagWorkflowEngine {
         ...(dagProviderId ? { modelConnectionId: dagProviderId } : {}),
         modelBinding: frozen.modelBinding,
       });
-      attempt.taskId = task.id;
-      if (node.access === 'serial_write') {
-        const rootPath = this.store.workspace(run.workspaceId).rootPath;
-        if (rootPath) {
-          const before = await scanWorkspaceFileStates(rootPath, { ignoreRuntimeDb: true });
-          if (before.states) this.serialBeforeStates.set(attemptId, before.states);
-        }
+      const afterDispatch = this.run(runId);
+      const afterNodeState = afterDispatch.state.nodes[nodeId];
+      const afterAttempt = afterNodeState?.attempts.find(item => item.id === attemptId);
+      if (afterAttempt) {
+        afterAttempt.taskId = task.id;
+        this.save(afterDispatch);
       }
-      this.save(run);
       void this.watchTask(runId, nodeId, attemptId, task.id);
     } catch (error) {
-      attempt.status = 'failed';
-      attempt.error = error instanceof Error ? error.message : String(error);
-      attempt.failureCategory = classifyWorkflowFailure(error);
-      attempt.finishedAt = now();
-      nodeState.status = 'failed';
-      nodeState.error = attempt.error;
-      run.status = 'blocked';
-      run.error = `${node.title} 无法派发：${attempt.error}`;
+      this.serialBeforeStates.delete(attemptId);
       this.controllers.delete(attemptId);
-      this.save(run);
-      this.options.onSettled?.(run.sessionId, run.status);
+      const latestRun = this.run(runId);
+      const latestNodeState = latestRun.state.nodes[nodeId];
+      const latestAttempt = latestNodeState?.attempts.find(item => item.id === attemptId);
+      if (latestAttempt && !latestAttempt.invalidatedAt && !['cancelled', 'completed'].includes(latestRun.status)) {
+        latestAttempt.status = 'failed';
+        latestAttempt.error = error instanceof Error ? error.message : String(error);
+        latestAttempt.failureCategory = classifyWorkflowFailure(error);
+        latestAttempt.finishedAt = now();
+        latestNodeState.status = 'failed';
+        latestNodeState.error = latestAttempt.error;
+        latestRun.status = 'blocked';
+        latestRun.error = `${node.title} 无法派发：${latestAttempt.error}`;
+        this.save(latestRun);
+        this.options.onSettled?.(latestRun.sessionId, latestRun.status);
+      }
     }
   }
 
@@ -1347,8 +1377,10 @@ export class DagWorkflowEngine {
       let nodeState = run.state.nodes[nodeId];
       let attempt = nodeState.attempts.find(item => item.id === attemptId);
       if (!attempt || attempt.invalidatedAt || nodeState.status !== 'running') return;
-      attempt.finishedAt = now();
+      // 第四轮 P2-1：暂存待保存字段到局部变量，在最后一次重读并验证尝试有效后统一赋值保存。
+      const finishedAt = now();
       if (task.status !== 'completed') {
+        attempt.finishedAt = finishedAt;
         attempt.status = task.status === 'cancelled' ? 'cancelled' : 'failed';
         attempt.error = task.errorMessage ?? task.summary ?? `Worker 状态：${task.status}`;
         if (attempt.status === 'failed') {
@@ -1364,50 +1396,93 @@ export class DagWorkflowEngine {
       }
       const output = task.summary ?? '';
       // 展示层仅保留前 100 项文件变更摘要；进展判定必须依赖真实可核验内容证据，绝不依赖本字段。
-      attempt.files = task.files.slice(0, 100).map(file => ({
+      const displayFiles = task.files.slice(0, 100).map(file => ({
         path: file.filePath, additions: file.additions, deletions: file.deletions,
       }));
       const node = run.workflow.nodes.find(item => item.id === nodeId)!;
       const beforeStates = this.serialBeforeStates.get(attemptId);
-      this.serialBeforeStates.delete(attemptId);
+      const attemptStartedAt = attempt.startedAt;
+      let computedArtifactPaths: string[] | undefined;
+      let computedEvidenceStatus: 'verified' | 'confirmed_unchanged' | 'unverified' | undefined;
+      let computedEvidenceReason: string | undefined;
+      let computedUnverifiedPaths: string[] | undefined;
       if (node.access === 'serial_write') {
-        const scopedSet = new Set<string>();
-        // 1) 合并任务完整改动路径（不截断 100）。
+        const verifiedPaths = new Set<string>();
+        // 1) 完整任务报告的改动路径（不截断 100）。
         for (const file of task.files) {
-          if (file.filePath) scopedSet.add(file.filePath.replaceAll('\\', '/').replace(/^\.\/+/u, ''));
+          if (file.filePath) verifiedPaths.add(file.filePath.replaceAll('\\', '/').replace(/^\.\/+/u, ''));
         }
-        // 2) 若无显式 task.files，则通过执行窗口前后的状态差集精准识别本节点实际变动的文件（不含审查/外部期间的无关变化）。
-        if (!scopedSet.size && beforeStates) {
+        // 2) 归属本尝试的真实写入日志（file_writes 中 status='applied'）。
+        try {
+          const writeRows = this.store.all<{ filePath: string }>(
+            `SELECT DISTINCT file_path AS filePath FROM file_writes
+             WHERE session_id=? AND status='applied'
+               AND (turn_id=? OR (turn_id=? AND created_at>=?))`,
+            run.sessionId, task.id, run.turnId, attemptStartedAt,
+          );
+          for (const row of writeRows) {
+            if (row.filePath) verifiedPaths.add(row.filePath.replaceAll('\\', '/').replace(/^\.\/+/u, ''));
+          }
+        } catch {
+          // 简化测试夹具无写入日志时继续走基线差集核对。
+        }
+        if (verifiedPaths.size > 0) {
+          computedEvidenceStatus = 'verified';
+          computedArtifactPaths = [...verifiedPaths].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+        } else if (!beforeStates) {
+          computedEvidenceStatus = 'unverified';
+          computedArtifactPaths = [];
+          computedEvidenceReason = '缺少串行写入执行前基线，无法核验产物归属';
+        } else {
           const rootPath = this.store.workspace(run.workspaceId).rootPath;
-          if (rootPath) {
-            const after = await scanWorkspaceFileStates(rootPath, { ignoreRuntimeDb: true });
-            if (after.states) {
-              const allKeys = new Set([...beforeStates.keys(), ...after.states.keys()]);
-              for (const key of allKeys) {
-                const prev = beforeStates.get(key);
-                const curr = after.states.get(key);
-                if (!prev || !curr || prev.kind !== curr.kind ||
-                    (prev.kind === 'file' && curr.kind === 'file' &&
-                      (prev.sha256 !== curr.sha256 || prev.size !== curr.size || prev.mode !== curr.mode)) ||
-                    (prev.kind === 'link' && curr.kind === 'link' && prev.target !== curr.target)) {
-                  scopedSet.add(key);
-                }
+          const after = rootPath ? await scanWorkspaceFileStates(rootPath, { ignoreRuntimeDb: true }) : { reason: '未配置工作区目录' };
+          if (!after.states) {
+            computedEvidenceStatus = 'unverified';
+            computedArtifactPaths = [];
+            computedEvidenceReason = after.reason || '无法读取串行写入执行后工作区快照';
+          } else {
+            const windowDiffPaths: string[] = [];
+            const allKeys = new Set([...beforeStates.keys(), ...after.states.keys()]);
+            for (const key of allKeys) {
+              const prev = beforeStates.get(key);
+              const curr = after.states.get(key);
+              if (!prev || !curr || prev.kind !== curr.kind ||
+                  (prev.kind === 'file' && curr.kind === 'file' &&
+                    (prev.sha256 !== curr.sha256 || prev.size !== curr.size || prev.mode !== curr.mode)) ||
+                  (prev.kind === 'link' && curr.kind === 'link' && prev.target !== curr.target)) {
+                windowDiffPaths.push(key);
               }
+            }
+            windowDiffPaths.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+            if (windowDiffPaths.length === 0) {
+              computedEvidenceStatus = 'confirmed_unchanged';
+              computedArtifactPaths = [];
+            } else {
+              // 仅凭同期变化无法证明归属，绝不把 windowDiffPaths 写入 trackedArtifactPaths。
+              computedEvidenceStatus = 'unverified';
+              computedArtifactPaths = [];
+              computedUnverifiedPaths = windowDiffPaths;
+              computedEvidenceReason = `任务未提供可核验的写入记录，执行期间仅检测到同期工作区变更（${windowDiffPaths.slice(0, 10).join('、')}），无法确认产物归属`;
             }
           }
         }
-        // await 后重新读取以保证乐观锁 revision 一致。
+        // await 后重新读取以保证乐观锁 revision 一致，并统一回写暂存字段。
         run = this.run(runId);
         if (['cancelled', 'completed'].includes(run.status)) return;
         nodeState = run.state.nodes[nodeId];
         attempt = nodeState.attempts.find(item => item.id === attemptId);
         if (!attempt || attempt.invalidatedAt || nodeState.status !== 'running') return;
-        attempt.artifactPaths = [...scopedSet].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-        if (attempt.artifactPaths.length) {
-          const mergedTracked = new Set([...(nodeState.trackedArtifactPaths ?? []), ...attempt.artifactPaths]);
+        attempt.artifactPaths = computedArtifactPaths;
+        attempt.artifactEvidenceStatus = computedEvidenceStatus;
+        attempt.artifactEvidenceReason = computedEvidenceReason;
+        attempt.unverifiedArtifactPaths = computedUnverifiedPaths;
+        if (computedEvidenceStatus === 'verified' && computedArtifactPaths?.length) {
+          const mergedTracked = new Set([...(nodeState.trackedArtifactPaths ?? []), ...computedArtifactPaths]);
           nodeState.trackedArtifactPaths = [...mergedTracked].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
         }
       }
+      attempt.finishedAt = finishedAt;
+      attempt.files = displayFiles;
       if (!output.trim()) {
         attempt.status = 'failed';
         attempt.error = 'Worker 已完成但没有返回可交付结果';
@@ -1563,6 +1638,7 @@ export class DagWorkflowEngine {
         this.options.onSettled?.(run.sessionId, run.status);
       }
     } finally {
+      this.serialBeforeStates.delete(attemptId);
       this.controllers.delete(attemptId);
       this.watching.delete(watchKey);
     }
@@ -2142,6 +2218,13 @@ export class DagWorkflowEngine {
         ...(nodeState?.trackedArtifactPaths ?? []),
         ...(attempt.artifactPaths ?? []),
       ]);
+      // 第四轮 P1-2：归属未核验或缺少基线时明确暂停等待人工核实，绝不当成进展或确定无变化。
+      if (attempt.artifactEvidenceStatus === 'unverified') {
+        return { verifiable: false, reason: attempt.artifactEvidenceReason || '串行写入缺少可核验的产物归属证据' };
+      }
+      if (!attempt.artifactEvidenceStatus && scopedSet.size === 0) {
+        return { verifiable: false, reason: '串行写入尝试缺少基线或可核验的产物归属证据' };
+      }
       const dep = await captureWorkspaceDependencyDigest(rootPath);
       if (!dep.ok) {
         return { verifiable: false, reason: dep.reason || '无法核验工作区关键依赖配置' };
@@ -2160,15 +2243,11 @@ export class DagWorkflowEngine {
           })).digest('hex'),
         };
       }
-      // 归属范围为空时仅确认工作区可读，不再拿整份无关工作区变化冒充目标进展。
-      const readable = await scanWorkspaceFileStates(rootPath, { ignoreRuntimeDb: true });
-      if (!readable.states) {
-        return { verifiable: false, reason: readable.reason || '无法读取工作区真实文件快照' };
-      }
+      // 已通过执行前后完整基线对比确认无改动（confirmed_unchanged）。
       return {
         verifiable: true,
         digest: createHash('sha256').update(JSON.stringify({
-          kind: 'serial_write_empty_scope',
+          kind: 'serial_write_confirmed_unchanged',
           dependencyDigest: dep.digest,
         })).digest('hex'),
       };

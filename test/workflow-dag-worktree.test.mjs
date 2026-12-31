@@ -597,3 +597,134 @@ test('P1-2：task_merged 事件写入失败回滚后可重试；部分回滚或�
   assert.equal(f.store.get("SELECT COUNT(*) AS count FROM events WHERE type='task_merged' AND json_extract(payload_json,'$.taskId')=?",
     taskA.id).count, 1);
 });
+
+test('第四轮 P1-2 + P2-1 + P2-2：串行写入前置基线、同步屏障防无关污染、回读完整字段与失败清缓存', async t => {
+  const serialGraph = () => ({
+    engine: 'dag-v1', name: '串行写入回归', description: '', globalPrompt: '',
+    trigger: { mode: 'manual', useWhen: '', examples: [], workspaceIds: [], includeGroups: [], excludePhrases: [] },
+    nodes: [
+      node('writer', '实现', { access: 'serial_write', prompt: 'WRITE_SERIAL' }),
+      node('review', '审查', { access: 'read_only', outputMode: 'review', prompt: 'REVIEW_SERIAL' }),
+    ],
+    edges: [{ id: 'e-wr', from: 'writer', to: 'review' }],
+    reworkRules: [{ id: 'r-wr', from: 'review', to: 'writer', maxReturns: 8, label: '返工' }],
+    requiredActions: [],
+    execution: { maxConcurrency: 4, requireIsolationForParallelWrites: true },
+  });
+
+  // 1) 快速写入 + 无文件报告：派发前已拍基线，执行后检测到 base.txt 同期变更但无归属记录 → 暂停提示无法核验，不误判未变化，且不污染 trackedArtifactPaths
+  let fastRound = 0;
+  const f1 = await fixture(t, async (request, callbacks) => {
+    if (request.input.content.includes('REVIEW_SERIAL')) {
+      callbacks.emit('text_delta', { delta: JSON.stringify({ decision: 'rework', targetId: 'writer', reason: '请修改' }) });
+    } else {
+      callbacks.emit('text_delta', { delta: '实现完成' });
+    }
+  });
+  const origDispatch1 = f1.orchestrator.dispatchTask.bind(f1.orchestrator);
+  f1.orchestrator.dispatchTask = (ctx, input, auth) => {
+    if (input.role === '实现') {
+      fastRound++;
+      writeFileSync(join(f1.repo, 'base.txt'), `value=${fastRound}\n`);
+    }
+    return origDispatch1(ctx, input, auth);
+  };
+  const saved1 = f1.dag.createTemplate(serialGraph());
+  await f1.dag.start(f1.session.id, {
+    graphId: saved1.graphId, revision: saved1.revision, prompt: '快速写入归属核验',
+    triggerSource: 'manual', triggerReason: 'R4 P1-2 时序1',
+  });
+  const paused1 = await until(() => f1.dag.runs(f1.session.id)[0], item => item.status === 'blocked' || item.status === 'completed');
+  assert.equal(paused1.status, 'blocked');
+  assert.match(paused1.error ?? '', /无法核验|无法确认产物归属/u);
+  assert.equal(paused1.state.nodes.writer.trackedArtifactPaths, undefined, '未核验同期变化不得写入 trackedArtifactPaths');
+  assert.equal(paused1.state.nodes.writer.attempts[0].artifactEvidenceStatus, 'unverified');
+  assert.ok(paused1.state.nodes.writer.attempts[0].finishedAt, 'P2-1：完成时间必须持久化');
+  assert.deepEqual(paused1.state.nodes.writer.attempts[0].files, [], 'P2-1：空文件摘要应保存为 []');
+  assert.equal(f1.dag.serialBeforeStates.size, 0, 'P2-2：完成后基线缓存必须清空');
+
+  // 2) 同步屏障固定：实现节点执行期间外部修改 unrelated.log（任务不报告文件）→ 第 1 次审查即暂停提示未核验，不放行 5 轮空转
+  const externalStarted = Promise.withResolvers();
+  const externalDone = Promise.withResolvers();
+  let writerCalls2 = 0;
+  let reviewCalls2 = 0;
+  const f2 = await fixture(t, async (request, callbacks) => {
+    if (request.input.content.includes('WRITE_SERIAL')) {
+      writerCalls2++;
+      externalStarted.resolve();
+      await externalDone.promise;
+      callbacks.emit('text_delta', { delta: '相同文本' });
+    } else {
+      reviewCalls2++;
+      callbacks.emit('text_delta', { delta: JSON.stringify({ decision: 'rework', targetId: 'writer', reason: '继续修改' }) });
+    }
+  });
+  const saved2 = f2.dag.createTemplate(serialGraph());
+  await f2.dag.start(f2.session.id, {
+    graphId: saved2.graphId, revision: saved2.revision, prompt: '执行期间外部写无关日志',
+    triggerSource: 'manual', triggerReason: 'R4 P1-2 时序2',
+  });
+  await externalStarted.promise;
+  writeFileSync(join(f2.repo, 'unrelated.log'), 'external noise\n');
+  externalDone.resolve();
+  const paused2 = await until(() => f2.dag.runs(f2.session.id)[0], item => item.status === 'blocked' || item.status === 'completed');
+  assert.equal(paused2.status, 'blocked');
+  assert.equal(writerCalls2, 1);
+  assert.equal(reviewCalls2, 1);
+  assert.match(paused2.error ?? '', /无法确认产物归属|无法核验/u);
+  assert.equal(paused2.state.nodes.writer.trackedArtifactPaths, undefined, '无关日志不得进入 trackedArtifactPaths');
+  assert.equal(f2.dag.serialBeforeStates.size, 0, 'P2-2：基线缓存必须清空');
+
+  // 3) P2-1 回读持久化 Store：报告 file_writes 的成功串行尝试保留 finishedAt、files 与完整 artifactPaths
+  let w3 = 0;
+  let r3 = 0;
+  const f3 = await fixture(t, async (request, callbacks) => {
+    if (request.input.content.includes('WRITE_SERIAL')) {
+      w3++;
+      writeFileSync(join(f3.repo, 'base.txt'), `ok=${w3}\n`);
+      const activeTask = f3.store.agentTasks(f3.session.id).find(task => task.role === '实现' && task.status === 'running');
+      f3.store.run(
+        `INSERT INTO file_writes(id,session_id,turn_id,file_path,source,before_hash,after_hash,status,created_at)
+         VALUES(?,?,?,'base.txt','file','b','a','applied',?)`,
+        `fw-${w3}`, f3.session.id, activeTask.id, new Date().toISOString(),
+      );
+      callbacks.emit('text_delta', { delta: '更新完成' });
+    } else {
+      r3++;
+      const decision = r3 < 3 ? 'rework' : 'pass';
+      callbacks.emit('text_delta', { delta: JSON.stringify({ decision, targetId: 'writer', reason: '再改' }) });
+    }
+  });
+  const saved3 = f3.dag.createTemplate(serialGraph());
+  await f3.dag.start(f3.session.id, {
+    graphId: saved3.graphId, revision: saved3.revision, prompt: '验证三轮成功回读完整字段',
+    triggerSource: 'manual', triggerReason: 'R4 P2-1 持久化验证',
+  });
+  const done3 = await until(() => f3.dag.runs(f3.session.id)[0], item => item.status === 'completed' || item.status === 'blocked');
+  assert.equal(done3.status, 'completed', done3.error);
+  const persisted3 = f3.dag.run(done3.id);
+  for (const att of persisted3.state.nodes.writer.attempts) {
+    assert.equal(att.status, 'completed');
+    assert.ok(att.finishedAt, '每次成功尝试必须保存 finishedAt');
+    assert.ok(Array.isArray(att.files), '每次成功尝试必须保存 files 数组');
+    assert.deepEqual(att.artifactPaths, ['base.txt']);
+    assert.equal(att.artifactEvidenceStatus, 'verified');
+  }
+  assert.equal(f3.dag.serialBeforeStates.size, 0);
+
+  // 4) P2-2 专项：串行任务失败后 serialBeforeStates 立即释放，不残留快照
+  const f4 = await fixture(t, async (request, callbacks) => {
+    if (request.input.content.includes('WRITE_SERIAL')) {
+      throw new Error('模拟串行写入失败');
+    }
+    callbacks.emit('text_delta', { delta: 'ok' });
+  });
+  const saved4 = f4.dag.createTemplate(serialGraph());
+  await f4.dag.start(f4.session.id, {
+    graphId: saved4.graphId, revision: saved4.revision, prompt: '验证失败清理快照',
+    triggerSource: 'manual', triggerReason: 'R4 P2-2 失败清理',
+  });
+  const failed4 = await until(() => f4.dag.runs(f4.session.id)[0], item => item.status === 'blocked' || item.status === 'completed');
+  assert.equal(failed4.status, 'blocked');
+  assert.equal(f4.dag.serialBeforeStates.size, 0, 'P2-2：串行任务失败后必须释放工作区基线快照');
+});

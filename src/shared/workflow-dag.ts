@@ -223,6 +223,10 @@ export interface DagAttemptRecord {
   files?: Array<{ path: string; additions: number; deletions: number }>;
   /** P1-3：本尝试完整归属产物路径集合（不截断 100，用于返工进展比较）。 */
   artifactPaths?: string[];
+  /** 第四轮 P1-2：严格区分已核验归属、已确认无改动与归属未知/基线缺失。 */
+  artifactEvidenceStatus?: 'verified' | 'confirmed_unchanged' | 'unverified';
+  artifactEvidenceReason?: string;
+  unverifiedArtifactPaths?: string[];
   startedAt: string;
   finishedAt?: string;
   output?: string;
