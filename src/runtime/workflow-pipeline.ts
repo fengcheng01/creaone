@@ -3837,8 +3837,16 @@ export class WorkflowPipelineEngine {
           await this.orchestrator.abortSessionTasks(sessionId, turnId);
           const disposable = this.store.agentTasks(sessionId).filter(task => task.parentTurnId === turnId &&
             task.worktreePath && task.status !== 'merged' && !this.orchestrator.isTaskAwaitingWorkerExit(task.id));
-          const results = await Promise.allSettled(disposable.map(async task => this.orchestrator.discardTask(sessionId, task.id)));
+          const results = await Promise.allSettled(
+            disposable.map(async task => this.orchestrator.cleanupTaskWorktreeIfEmpty(sessionId, task.id)),
+          );
           if (results.some(result => result.status === 'rejected')) throw new Error('工作树清理失败');
+          if (results.some(result => result.status === 'fulfilled' && result.value === 'kept')) {
+            outcome.errorMessage = [
+              outcome.errorMessage,
+              '未合并且含改动或无法核验的工作树已保留，可在右侧面板查看或手动丢弃',
+            ].filter(Boolean).join('；');
+          }
         } catch {
           outcome.errorMessage = [outcome.errorMessage, '部分工作树清理失败'].filter(Boolean).join('；');
         }

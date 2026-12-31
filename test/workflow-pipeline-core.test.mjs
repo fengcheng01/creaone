@@ -819,7 +819,7 @@ test('未认证的 ACP 通过握手仍被预检拦截，审批期间保护参与
   assert.equal((await f.api('/harnesses/acp/acp-workflow-ready', 'DELETE')).code, 0);
 });
 
-test('并行改动冲突时保留已合并的检查点并清理其余工作树', { timeout: 60_000 }, async t => {
+test('并行改动冲突时保留已合并的检查点并保留有改动的冲突工作树供查看或丢弃', { timeout: 60_000 }, async t => {
   const f = await fixture(t, ({ task }) => task.startsWith('[planning/') ? plan :
     [['write_file', { path: 'shared.txt', content: task.includes('/frontend/') ? '前端改动' : '后端改动' }]]);
   await f.configure({ requirePlanApproval: false });
@@ -834,8 +834,14 @@ test('并行改动冲突时保留已合并的检查点并清理其余工作树',
   assert.equal(stopped.mergeTotal, 2);
   assert.equal(readFileSync(join(f.root, 'shared.txt'), 'utf8'), '前端改动');
   const { data: tasks } = await f.api(f.path + '/tasks');
-  assert.equal(tasks.find(task => task.role === 'backend').status, 'discarded');
-  assert.ok(tasks.every(task => !task.worktreePath || !existsSync(task.worktreePath)));
+  const backend = tasks.find(task => task.role === 'backend');
+  assert.equal(backend.status, 'completed', '冲突未合并且有真实改动的任务不得被静默丢弃');
+  assert.ok(backend.worktreePath && existsSync(backend.worktreePath), '冲突工作树目录必须保留');
+  assert.ok(backend.files.some(file => file.filePath === 'shared.txt'), '冲突工作树改动证据必须保留');
+  // 显式手动丢弃后工作树才会被清理
+  const discarded = await f.api(f.path + '/tasks/' + backend.id + '/discard', 'POST', {});
+  assert.equal(discarded.code, 0, discarded.message);
+  assert.equal(existsSync(backend.worktreePath), false);
 });
 
 test('首个 Worktree 合并后保持合并中，全部完成后才进入已完成', { timeout: 60_000 }, async t => {
@@ -892,7 +898,8 @@ test('工作树合并遇到非冲突错误时报告真实原因', { timeout: 300
   assert.equal(stopped.status, 'failed');
   assert.equal(stopped.haltReason, null);
   assert.equal(stopped.mergeState, 'failed');
-  assert.equal(stopped.errorMessage, reason);
+  assert.match(stopped.errorMessage, /工作区正在被其他操作使用/u);
+  assert.match(stopped.errorMessage, /已保留/u);
 });
 
 test('禁用工作树时串行实现，本轮审测无有效 JSON 时带纠偏提示原地重试且不派发返工', async t => {

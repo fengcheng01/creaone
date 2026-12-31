@@ -706,7 +706,8 @@ export const RightPanel: React.FC = () => {
   /** 右侧「⚡ 实时编排」Tab 所需状态与投影 */
   const latestWorkflowRun = sessionWorkflows.find(run => run.sessionId === activeSession?.id) ?? null;
   const managedTasks = useMemo(() => new Set(sessionTasks
-    .filter(task => task.sessionId === activeSession?.id && task.worktreePath && task.status === "completed")
+    .filter(task => task.sessionId === activeSession?.id && Boolean(task.worktreePath) &&
+      (task.status === "completed" || task.status === "failed" || task.status === "cancelled"))
     .map(task => task.id)), [sessionTasks, activeSession?.id]);
   const worktrees = diffTimeline.groups.filter(group =>
     group.source === "worktree_task" && group.taskId && managedTasks.has(group.taskId)

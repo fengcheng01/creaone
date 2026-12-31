@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { relative } from 'node:path';
 import { z } from 'zod';
 import { hostHomeDirectory, resolveHostPath, within, workspacePath } from '../platform/paths.ts';
@@ -1366,42 +1366,75 @@ export class OrchestratorEngine {
       }
       disposeWatchdogs();
       finishTrace('error');
-      // 无论 Worker 因失败、超时、取消还是预算暂停退出，先捕获已产生的真实文件改动证据，禁止直接写死 files: [] 丢弃证据。
-      let preservedFiles: AgentTaskRecord['files'] = [];
-      try {
-        if (isolated) {
-          preservedFiles = await this.worktrees.diffWorktree(isolated.worktreePath, isolated.baseTree);
-        } else if (repo && before) {
-          const after = await captureTree(repo, cwd, { fromCurrentIndex: true });
-          preservedFiles = await changedFiles(repo, before, after, '二进制文件内容未预览');
-        }
-      } catch {
-        // 捕获改动失败不影响错误处理主路径，但绝不覆盖已成功捕获的文件列表。
-      }
       let cleanupError: unknown;
       let deferredWorktreeCleanup = false;
-      const keepWorktree = unconfirmedAdapter || (isolated && preservedFiles.length > 0);
-      // 未确认退出的适配器或存在真实未合并改动的工作树先保留，避免失败/暂停时丢失改动证据。
+      let keepWorktree = unconfirmedAdapter;
+      let keepWorktreeReason: string | undefined;
+      let preservedFiles: AgentTaskRecord['files'] = [];
+      if (isolated && !unconfirmedAdapter) {
+        const verdict = await this.classifyWorktreeForCleanup(work.task, work.repo);
+        if (verdict.action === 'keep_dirty') {
+          preservedFiles = verdict.files;
+          keepWorktree = true;
+          keepWorktreeReason = verdict.reason;
+        } else if (verdict.action === 'keep_unknown') {
+          preservedFiles = work.task.files ?? [];
+          keepWorktree = true;
+          keepWorktreeReason = verdict.reason;
+        }
+      } else {
+        // 未确认退出或非隔离仓库：只读采集当前差异证据，绝不写入 readyRef。
+        try {
+          if (isolated && work.repo) {
+            const preview = await this.worktrees.previewWorktree(work.repo, isolated.worktreePath, isolated.baseTree);
+            preservedFiles = preview.files;
+          } else if (repo && before) {
+            const after = await captureTree(repo, cwd, { fromCurrentIndex: true });
+            preservedFiles = await changedFiles(repo, before, after, '二进制文件内容未预览');
+          }
+        } catch {
+          // 捕获改动失败不影响错误处理主路径，但绝不覆盖已成功捕获的文件列表。
+          preservedFiles = work.task.files ?? [];
+        }
+      }
+      // 未确认退出的适配器、存在真实未合并改动或无法核验的工作树一律保留，避免失败/暂停时丢失改动证据。
       if (!keepWorktree) {
         try { await this.remove(work.task, work.repo); } catch (failure) { cleanupError = failure; }
       } else if (unconfirmedAdapter && work.task.worktreePath && adapterRun) {
         deferredWorktreeCleanup = true;
         const task = work.task;
-        const cleanup = () => this.remove(task, work.repo);
-        // 适配器以取消错误退出同样代表已经结束，成功和失败分支都必须回收工作树。
-        const deferred = adapterRun.then(cleanup, cleanup).then(() => {
-          this.store.updateAgentTask(task.id, clearedWorktree);
-        }).catch(() => { /* 工作树与引用保留供恢复或人工清理 */ });
+        // 适配器真正退出后必须重新做三态只读判定，确认空且归属合法才清理；有改动或不可核验时保留。
+        const cleanup = async () => {
+          const latest = this.store.agentTask(task.id) ?? task;
+          if (!latest.worktreePath || latest.status === 'merged') return;
+          const verdict = await this.classifyWorktreeForCleanup(latest, work.repo);
+          if (verdict.action === 'remove') {
+            await this.remove(latest, work.repo);
+            this.store.updateAgentTask(task.id, clearedWorktree);
+            return;
+          }
+          if (verdict.action === 'keep_dirty') {
+            this.store.updateAgentTask(task.id, { files: verdict.files });
+          }
+        };
+        const deferred = adapterRun.then(cleanup, cleanup).catch(() => { /* 工作树与引用保留供恢复或人工清理 */ });
         this.awaitingWorkerExit.set(task.id, deferred);
         void deferred.then(() => {
           if (this.awaitingWorkerExit.get(task.id) === deferred) this.awaitingWorkerExit.delete(task.id);
         });
       }
       const timedOut = Boolean(timeoutReason);
+      const failureMessage = cleanupError
+        ? apiError(cleanupError).message
+        : timedOut
+          ? timeoutReason!
+          : signal.aborted
+            ? keepWorktreeReason ?? null
+            : apiError(error).message;
       try {
         await this.complete(work, { status: !timedOut && signal.aborted ? 'cancelled' : 'failed',
           summary: outputOverflow ? null : text.trim() || null,
-          errorMessage: cleanupError ? apiError(cleanupError).message : timedOut ? timeoutReason! : signal.aborted ? null : apiError(error).message,
+          errorMessage: failureMessage,
           files: preservedFiles, ...(usageSummary() && { usage: usageSummary() }),
           ...(!deferredWorktreeCleanup && !cleanupError && !keepWorktree && clearedWorktree) });
       } catch (failure) {
@@ -1680,6 +1713,64 @@ export class OrchestratorEngine {
 
   usesHarness(id: HarnessId) {
     return [...this.active.values()].some(({ task }) => task.workerHarness === id || task.masterHarness === id);
+  }
+
+  /**
+   * A-2 共用只读三态清理判定：严禁调用有副作用写 readyRef 的 diffWorktree()。
+   * 只有目录已不存在，或归属合法且只读差异确认零改动时才允许自动删除。
+   */
+  private async classifyWorktreeForCleanup(
+    task: StoredAgentTask,
+    repo: string | null,
+  ): Promise<
+    | { action: 'remove' }
+    | { action: 'keep_dirty'; files: AgentTaskRecord['files']; reason: string }
+    | { action: 'keep_unknown'; reason: string }
+  > {
+    if (!task.worktreePath) return { action: 'remove' };
+    if (!existsSync(task.worktreePath)) return { action: 'remove' };
+    const ownership = await this.worktrees.inspectWorktreeOwnership(repo, task.worktreePath, task.worktreeBranch, {
+      expectedRepoId: task.worktreeRepoId ?? null,
+      expectedWorktreeId: task.worktreeInstanceId ?? null,
+      expectedDetached: false,
+    });
+    if (!ownership.ok) return { action: 'keep_unknown', reason: ownership.reason };
+    if (!task.baseTree) {
+      return { action: 'keep_unknown', reason: '无法核验工作树基线，已保留工作树待人工核对' };
+    }
+    // 主工作区可能已移动或删除，归属核验通过时允许直接以工作树自身读取只读差异。
+    const probeRepo = repo ?? ownership.repo ?? task.worktreePath;
+    try {
+      const preview = await this.worktrees.previewWorktree(probeRepo, task.worktreePath, task.baseTree);
+      if (preview.files.length > 0) {
+        return { action: 'keep_dirty', files: preview.files, reason: '工作树存在未合并改动，已保留供查看或手动丢弃' };
+      }
+      return { action: 'remove' };
+    } catch {
+      return { action: 'keep_unknown', reason: '读取工作树差异失败，已保留工作树待人工核对' };
+    }
+  }
+
+  /**
+   * 仅在只读判定确认工作树为空且归属合法时自动清理；
+   * 含真实未合并改动或无法核验时保留目录、分支与 files 证据，不误删也不改成 discarded。
+   */
+  async cleanupTaskWorktreeIfEmpty(sessionId: string, taskId: string): Promise<'removed' | 'kept'> {
+    const task = this.ownedTask(sessionId, taskId);
+    if (!task.worktreePath || task.status === 'merged' || this.awaitingWorkerExit.has(taskId) || this.merging.has(taskId)) {
+      return 'kept';
+    }
+    const repo = detectGitRepo(this.scope(sessionId));
+    const verdict = await this.classifyWorktreeForCleanup(task, repo);
+    if (verdict.action === 'remove') {
+      await this.remove(task, repo);
+      this.store.updateAgentTask(taskId, clearedWorktree);
+      return 'removed';
+    }
+    if (verdict.action === 'keep_dirty' && (!task.files || task.files.length === 0)) {
+      this.store.updateAgentTask(taskId, { files: verdict.files });
+    }
+    return 'kept';
   }
 
   private async remove(task: StoredAgentTask, repo: string | null) {
@@ -2321,16 +2412,53 @@ export class OrchestratorEngine {
   async recoverInterruptedTasks() {
     for (const task of this.store.interruptedAgentTasks()) {
       const repo = detectGitRepo(this.scope(task.sessionId));
+      const wasActive = task.status === 'queued' || task.status === 'running';
       let cleanupError: string | undefined;
-      try {
-        if (task.worktreePath && task.worktreeBranch) await this.remove(task, repo);
-        else await this.worktrees.removeTaskRemainder(repo, task.sessionId, task.id);
-      } catch (error) { cleanupError = apiError(error).message; }
+      let removedWorktree = false;
+      let keepReason: string | undefined;
+      let recoveredFiles: AgentTaskRecord['files'] = task.files ?? [];
+      if (task.worktreePath) {
+        const verdict = await this.classifyWorktreeForCleanup(task, repo);
+        if (verdict.action === 'remove') {
+          try {
+            await this.remove(task, repo);
+            removedWorktree = true;
+          } catch (error) {
+            cleanupError = apiError(error).message;
+          }
+        } else if (verdict.action === 'keep_dirty') {
+          recoveredFiles = verdict.files;
+          keepReason = verdict.reason;
+        } else {
+          keepReason = verdict.reason;
+        }
+      } else {
+        try {
+          await this.worktrees.removeTaskRemainder(repo, task.sessionId, task.id);
+          removedWorktree = true;
+        } catch (error) {
+          cleanupError = apiError(error).message;
+        }
+      }
       this.store.transaction(() => {
-        const record = this.store.updateAgentTask(task.id, { status: 'cancelled',
-          errorMessage: cleanupError ?? '运行时退出，派单任务已中止', finishedAt: now(), files: [],
-          ...(!cleanupError && clearedWorktree) });
-        this.store.append(task.sessionId, 'tool', 'task_completed', this.turnEvent(record));
+        if (wasActive) {
+          const message = cleanupError ?? (keepReason ? `运行时退出，派单任务已中止；${keepReason}` : '运行时退出，派单任务已中止');
+          const record = this.store.updateAgentTask(task.id, {
+            status: 'cancelled',
+            errorMessage: message,
+            finishedAt: now(),
+            files: recoveredFiles,
+            ...(removedWorktree && !cleanupError && clearedWorktree),
+          });
+          this.store.append(task.sessionId, 'tool', 'task_completed', this.turnEvent(record));
+          return;
+        }
+        // 已终态（completed/failed/cancelled）任务严禁覆写状态与已有改动证据，保证恢复幂等。
+        if (removedWorktree && !cleanupError) {
+          this.store.updateAgentTask(task.id, clearedWorktree);
+        } else if (keepReason && (!task.files || task.files.length === 0) && recoveredFiles.length > 0) {
+          this.store.updateAgentTask(task.id, { files: recoveredFiles });
+        }
       });
     }
     // R01：启动恢复时自动续做已提交删除事务但因锁冲突或崩溃遗留的工作树/检查点清理记录。

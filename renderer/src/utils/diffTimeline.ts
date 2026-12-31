@@ -57,6 +57,8 @@ export interface UnifiedDiffTurnGroup {
   taskDraft?: AgentTaskDraft;
   /** 真实 Diff 中超出声明范围的文件；非空时服务端拒绝采纳合并。 */
   taskOutOfScopeFiles?: string[];
+  /** 是否仍挂有未清理的隔离工作树。 */
+  hasWorktree?: boolean;
 }
 
 export interface MergedDiffTimeline {
@@ -170,17 +172,20 @@ export function mergeDiffTimeline(
     });
   }
 
-  // 3. 映射多 Agent Worktree 隔离任务（含变更文件且状态为 completed / merged / discarded）
+  // 3. 映射多 Agent Worktree 隔离任务（含 completed / merged / discarded / failed / cancelled）
   for (const task of tasks) {
     if (
       task.status !== "completed" &&
       task.status !== "merged" &&
-      task.status !== "discarded"
+      task.status !== "discarded" &&
+      task.status !== "failed" &&
+      task.status !== "cancelled"
     ) {
       continue;
     }
     const rawFiles = task.files ?? [];
-    if (rawFiles.length === 0) continue;
+    const hasPendingWorktree = Boolean(task.worktreePath) && (task.status === "failed" || task.status === "cancelled");
+    if (rawFiles.length === 0 && !hasPendingWorktree) continue;
 
     const workerHarness = (task.workerHarness || "creaone-native") as HarnessId;
     const isDiscarded = task.status === "discarded";
@@ -214,6 +219,7 @@ export function mergeDiffTimeline(
       worktreeBranch: task.worktreeBranch ?? undefined,
       ...(task.draft && { taskDraft: task.draft }),
       ...(Array.isArray(task.outOfScopeFiles) && task.outOfScopeFiles.length > 0 && { taskOutOfScopeFiles: task.outOfScopeFiles }),
+      hasWorktree: Boolean(task.worktreePath),
       createdAt: groupTime,
       items,
       hasActive: task.status === "completed",

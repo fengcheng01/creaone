@@ -78,8 +78,18 @@ export function DiffGroup({
         {outside > 0 && <span className="worktree-out-of-scope-pill" title={`越界文件：${group.taskOutOfScopeFiles?.join("、")}`}>
           越界 {outside} 个文件 · 已阻断采纳
         </span>}
-        {group.taskStatus === "completed" ? worktreeActions ?? <span>无可用工作树</span> :
-          <span className={`worktree-status-pill ${group.taskStatus}`}>{group.taskStatus === "merged" ? "已合并" : "已丢弃"}</span>}
+        {group.taskStatus === "completed"
+          ? worktreeActions ?? <span>无可用工作树</span>
+          : group.taskStatus === "failed" || group.taskStatus === "cancelled"
+            ? <>
+              <span className={`worktree-status-pill ${group.taskStatus}`}>
+                {group.taskStatus === "failed" ? "已失败" : "已取消"}
+              </span>
+              {worktreeActions}
+            </>
+            : <span className={`worktree-status-pill ${group.taskStatus}`}>
+              {group.taskStatus === "merged" ? "已合并" : "已丢弃"}
+            </span>}
       </div>}
       {expanded && group.items.map(item => {
         const selected = selectedKey === item.key;
