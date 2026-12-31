@@ -457,8 +457,16 @@ export class SessionRouter {
   confirmHandoff(id: string, input: Input<'handoffConfirm'>): SessionHandoffCard {
     this.store.session(id);
     this.registry.get(input.harnessId);
-    // 空闲时先对账 sending 孤儿：无证据者回 pending 后被本次确认 supersede，有证据者收敛为已送达。
+    // 空闲时先对账 sending 孤儿：按送达三态收敛（确知未送达回 pending 后被
+    // 本次确认 supersede，确认送达收敛 delivered，送达未知保留 paused）。
     if (!this.active.has(id)) this.store.recoverSendingHandoffSelections(id);
+    if (input.kind === 'reselect') {
+      // 用户明确重选送达未知项：回 pending，下一条消息注入一次；放弃走 cancel。
+      this.store.reselectPausedHandoffSelection(id, input.harnessId, input.id);
+      return buildSessionHandoffCard(id, input.harnessId,
+        this.store.conversationEvents(id, 0, { includeFailureDiagnostics: false }),
+        this.store.pendingHandoffSelections(id, input.harnessId), this.workflowReportOrigins(id));
+    }
     const events = this.store.conversationEvents(id, 0, { includeFailureDiagnostics: false });
     const origins = this.workflowReportOrigins(id);
     const resolved = resolveHandoffSelection(events, input, origins);
@@ -2259,6 +2267,10 @@ export class SessionRouter {
     let reasoning = '';
     let externalId = '';
     let delivered = false;
+    // 是否已把输入派发给适配器：派发前失败（交接组装、路由核验、模型租约等）
+    // 确知未送达，终态须带 confirmedZeroExecution 证据供交接三态判定；
+    // 派发后普通断线则送达未知。turn_started 在派发前已落，不能单独作证。
+    let adapterDispatched = false;
     let deliveredExternalId = '';
     let deferredCommitPlan: ContextDeliveryPlan | undefined;
     // delivered 游标覆盖本轮交接前缀（turnStartSeq）与用户原文（user_message seq）：
@@ -2979,6 +2991,7 @@ export class SessionRouter {
               : request;
             meter.markSetup();
             dispatched = true;
+            adapterDispatched = true;
             const completedSource = await adapter.run(adapterRequest, attemptCallbacks);
             if (completedSource) sourceEvidence = completedSource;
           } catch (error) {
@@ -3104,6 +3117,7 @@ export class SessionRouter {
       await (taskUsage ? taskUsage.track(scope, true, run) : run());
       const settledDecision = finalDecision ?? evaluateTurnSettlement({
         hasUserTask,
+        dispatched: adapterDispatched,
         cancelled: signal.aborted,
         delivered,
         effectiveTextLength: text.trim().length,
@@ -3167,6 +3181,7 @@ export class SessionRouter {
       if (!signal.aborted) {
         const decision = evaluateTurnSettlement({
           hasUserTask,
+          dispatched: adapterDispatched,
           cancelled: false,
           delivered,
           effectiveTextLength: text.trim().length,

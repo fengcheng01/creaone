@@ -1752,13 +1752,27 @@ test('交接卡按轮次区分同名附件，默认不重传，确认后在送�
   assert.equal(confirmed.data.pending.length, 1);
   assert.match(confirmed.data.pending[0].label, /第 2 轮 · 需求\.txt/u);
 
+  // 普通断线（已 bind、无送达回执、无确知未送达证据）送达未知：交接项保留
+  // paused 待核对并在卡上可见，下一条消息不自动重复注入附件。
   const failed = await send('发送前失败');
   assert.equal(failed.type, 'turn_error');
   assert.deepEqual(codexRequests.at(-1).attachments, [{ kind: 'file', id: second.data.id }]);
   assert.match(codexRequests.at(-1).systemAppend, /需求\.txt: /u);
-  assert.equal((await api(path + '/handoff-card?harnessId=codex')).data.pending.length, 1);
+  const pausedCard = (await api(path + '/handoff-card?harnessId=codex')).data;
+  assert.equal(pausedCard.pending.length, 1);
+  assert.equal(pausedCard.pending[0].status, 'paused');
 
   assert.equal((await send('继续交付')).type, 'turn_completed');
+  assert.deepEqual(codexRequests.at(-1).attachments, [], '送达未知不得自动重发附件');
+  assert.equal((await api(path + '/handoff-card?harnessId=codex')).data.pending[0].status, 'paused');
+
+  // 用户明确重选后才随下一条消息注入一次。
+  const reselected = await api(path + '/handoff-confirm', 'POST', {
+    harnessId: 'codex', kind: 'reselect', id: pausedCard.pending[0].id,
+  });
+  assert.equal(reselected.code, 0, reselected.message);
+  assert.equal(reselected.data.pending[0].status, 'pending');
+  assert.equal((await send('重选后交付')).type, 'turn_completed');
   assert.deepEqual(codexRequests.at(-1).attachments, [{ kind: 'file', id: second.data.id }]);
   assert.equal((await api(path + '/handoff-card?harnessId=codex')).data.pending.length, 0);
 

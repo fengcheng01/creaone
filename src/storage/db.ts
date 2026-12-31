@@ -277,16 +277,59 @@ export type SessionHarnessBinding = {
   receiverVersion: number;
   routeId?: string;
 };
-/** 交接项所属轮次存在 outcome_unknown 终态证据（送达与否未知）。 */
-const outcomeUnknownTurnEvidence = `EXISTS (
+/**
+ * 交接送达三态的轮次证据（release 与启动对账共用同一判定）：
+ * - 确认送达：正常完成/助手产出，或 delivered 游标已覆盖该轮用户消息；
+ * - 确知未送达：明确失败终态且确认零执行，或引擎明确拒绝（鉴权/额度/限流/
+ *   余额/上下文超限/模型/预算）且无副作用；turn_started 未落也属此类，因为
+ *   外部与内置两条派发路径都先落 turn_started 再把输入交给引擎/模型；
+ * - 送达未知：已开始轮次（turn_started 已落）但无送达回执、也无确知未送达
+ *   证据（含 outcome_unknown、无分类报错、aborted 终态、崩溃无终态）。
+ * 未知一律保留 paused 待核对：不自动重发、不静默丢失，用户在交接卡明确
+ * 重选（回 pending）或放弃（cancelled）。
+ */
+const handoffTurnEvent = (condition: string) => `EXISTS (
   SELECT 1 FROM events
   WHERE events.session_id=session_handoff_selections.session_id
-    AND events.type='turn_error'
     AND json_valid(events.payload_json)
     AND typeof(events.payload_json ->> 'turnId')='text'
     AND events.payload_json ->> 'turnId'=session_handoff_selections.turn_id
+    AND (${condition})
+)`;
+const outcomeUnknownTurnEvidence = handoffTurnEvent(
+  `events.type='turn_error'
     AND (events.payload_json ->> 'outcomeStatus'='outcome_unknown'
-      OR events.payload_json ->> 'errorCategory'='outcome_unknown')
+      OR events.payload_json ->> 'errorCategory'='outcome_unknown')`,
+);
+const startedTurnEvidence = handoffTurnEvent(`events.type='turn_started'`);
+const confirmedNotDeliveredEvidence = handoffTurnEvent(
+  `events.type='turn_error' AND (
+    json_extract(events.payload_json, '$.confirmedZeroExecution')=1
+    OR (events.payload_json ->> 'outcomeStatus'='failed'
+      AND events.payload_json ->> 'errorCategory' IN
+        ('auth','quota','rate_limited','insufficient_balance','context_overflow','model','budget_exhausted')
+      AND coalesce(json_extract(events.payload_json, '$.sideEffectsObserved'), 0) <> 1)
+  )`,
+);
+const deliveredTurnEvidence = `(
+  ${handoffTurnEvent(
+    `(events.type='turn_completed'
+        AND coalesce(events.payload_json ->> 'finishReason', 'stop') <> 'aborted')
+      OR events.type='assistant_message'`,
+  )}
+  OR EXISTS (
+    SELECT 1 FROM session_harness_bindings
+    JOIN events ON events.session_id=session_handoff_selections.session_id
+      AND events.type='user_message'
+      AND json_valid(events.payload_json)
+      AND typeof(events.payload_json ->> 'turnId')='text'
+      AND events.payload_json ->> 'turnId'=session_handoff_selections.turn_id
+    WHERE session_harness_bindings.session_id=session_handoff_selections.session_id
+      AND session_harness_bindings.harness_id=session_handoff_selections.harness_id
+      AND session_harness_bindings.external_session_id IS NOT NULL
+      AND session_harness_bindings.external_session_id <> ''
+      AND session_harness_bindings.delivered_through_seq >= events.seq
+  )
 )`;
 
 export type StoredHandoffSelection = SessionHandoffSelection & { payload: Record<string, unknown> };
@@ -1806,12 +1849,17 @@ export class Store extends DatabaseConnection {
     return { ...row, payload: JSON.parse(payloadJson) as Record<string, unknown> };
   }
 
+  /**
+   * 交接卡可见的待处置项：pending（下轮注入）、sending（在途）、paused（送达
+   * 未知待核对，用户明确重选或放弃）。发送规划只消费 status='pending'，
+   * paused 绝不自动注入。
+   */
   pendingHandoffSelections(sessionId: string, harnessId: HarnessId): StoredHandoffSelection[] {
     return this.all<HandoffSelectionRow>(
       'SELECT id, session_id AS sessionId, harness_id AS harnessId, kind, source_seq AS sourceSeq, ' +
       'source_round AS round, source_turn_id AS sourceTurnId, label, preview, payload_json AS payloadJson, ' +
       'status, turn_id AS turnId, created_at AS createdAt, delivered_at AS deliveredAt ' +
-      "FROM session_handoff_selections WHERE session_id=? AND harness_id=? AND status IN ('pending','sending') ORDER BY created_at, id",
+      "FROM session_handoff_selections WHERE session_id=? AND harness_id=? AND status IN ('pending','sending','paused') ORDER BY created_at, id",
       sessionId, harnessId,
     ).map(row => this.handoffSelectionValue(row));
   }
@@ -1853,22 +1901,43 @@ export class Store extends DatabaseConnection {
         throw new ApiError(40901, current.status === 'sending'
           ? '交接内容已随本轮消息发出，正在等待接收确认'
           : current.status === 'delivered' ? '交接内容已送达'
-            : current.status === 'paused' ? '交接内容已暂停待核对，不会再自动发送' : '交接内容已取消');
+            : current.status === 'paused' ? '交接内容送达未知已暂停待核对，请在交接卡明确重选或放弃' : '交接内容已取消');
       }
     }
   }
 
   cancelPendingHandoffSelection(sessionId: string, harnessId: HarnessId, id: string) {
     // sending 仅在会话无活跃轮次时由路由层放行（孤儿可取消）；活跃轮次的 409 由路由守卫保留。
+    // paused 是送达未知待核对项，取消即用户明确放弃，不留死状态。
     const result = this.run("UPDATE session_handoff_selections SET status='cancelled' " +
-      "WHERE session_id=? AND harness_id=? AND id=? AND status IN ('pending','sending')", sessionId, harnessId, id);
+      "WHERE session_id=? AND harness_id=? AND id=? AND status IN ('pending','sending','paused')", sessionId, harnessId, id);
     if (Number(result.changes) === 1) return;
     const current = this.handoffSelection(sessionId, harnessId, id);
     if (!current) throw new ApiError(40401, '交接项不存在');
     throw new ApiError(40901, current.status === 'sending'
       ? '交接内容已随本轮消息发出，不能再取消'
-      : current.status === 'delivered' ? '交接内容已送达，不能再取消'
-        : current.status === 'paused' ? '交接内容已暂停待核对，不会再自动发送' : '交接内容已取消');
+      : current.status === 'delivered' ? '交接内容已送达，不能再取消' : '交接内容已取消');
+  }
+
+  /**
+   * 用户明确重选送达未知（paused）交接项：回 pending 随下一条消息注入一次。
+   * 与新确认一致，同一会话+引擎只保留一个 pending，原 pending 被 supersede。
+   */
+  reselectPausedHandoffSelection(sessionId: string, harnessId: HarnessId, id: string) {
+    this.transaction(() => {
+      const current = this.handoffSelection(sessionId, harnessId, id);
+      if (!current) throw new ApiError(40401, '交接项不存在');
+      if (current.status !== 'paused') {
+        throw new ApiError(40901, current.status === 'pending'
+          ? '交接内容已在待发送中'
+          : current.status === 'sending' ? '交接内容已随本轮消息发出，正在等待接收确认'
+            : current.status === 'delivered' ? '交接内容已送达' : '交接内容已取消');
+      }
+      this.run("UPDATE session_handoff_selections SET status='cancelled' " +
+        "WHERE session_id=? AND harness_id=? AND status='pending'", sessionId, harnessId);
+      this.run("UPDATE session_handoff_selections SET status='pending', turn_id=NULL " +
+        "WHERE session_id=? AND harness_id=? AND id=? AND status='paused'", sessionId, harnessId, id);
+    });
   }
 
   markHandoffSelectionsDelivered(sessionId: string, ids: string[], turnId: string) {
@@ -1884,67 +1953,47 @@ export class Store extends DatabaseConnection {
   }
 
   /**
-   * 轮末释放 sending 交接项：确知未送达才回 pending 可重新 claim；
-   * 该轮 outcome_unknown 时送达与否未知，复用既有 paused 态保留待核对
-   * （保留 turn_id 证据、不进入发送规划），不得当未送达在下轮重复注入。
-   */
-  releaseSendingHandoffSelections(sessionId: string, ids: string[], turnId: string) {
-    if (!ids.length) return;
-    this.transaction(() => {
-      for (const id of ids) {
-        this.run(`UPDATE session_handoff_selections SET status='paused'
-          WHERE session_id=? AND id=? AND turn_id=? AND status='sending'
-            AND ${outcomeUnknownTurnEvidence}`, sessionId, id, turnId);
-        this.run("UPDATE session_handoff_selections SET status='pending', turn_id=NULL " +
-          "WHERE session_id=? AND id=? AND turn_id=? AND status='sending'", sessionId, id, turnId);
-      }
-    });
-  }
-
-  /**
-   * sending 孤儿对账（进程中断、release 入队竞态后）：单事务内按该轮送达证据分级。
-   * 有 turn_completed/assistant_message 证明接收方已产出，或同引擎 delivered 游标已覆盖
-   * 该轮 user_message（送达回执已落盘、交接状态未确认的崩溃窗口），按已送达收敛，
-   * 不得回 pending 重发附件/摘录；该轮 outcome_unknown 时送达与否未知，复用既有
-   * paused 态保留待核对（保留 turn_id、不自动重发、不回 pending），与旧版暂停项
-   * 同一契约、无需迁移；确知未送达（无送达证据且非 outcome_unknown）才回 pending
-   * 并清 turn_id，与现有 at-least-once release 语义一致，下轮可重新 claim。
+   * sending 交接项三态结算（进程内 release 与启动/发送前对账共用同一判定，
+   * 证据定义见文件上方三态说明）：确认送达→delivered；确知未送达→pending
+   * 并清 turn_id，下轮可重新 claim；送达未知（已开始无回执无确知证据，含
+   * 崩溃无终态、outcome_unknown、普通断线、aborted）→paused 保留 turn_id
+   * 待核对，不自动重发、不静默丢失。turn_started 未落的剩余项确知未发出，
+   * 回 pending。单事务内按序收敛，重复执行幂等。
    * 调用方必须保证目标会话无活跃轮次（启动全量版在恢复中断轮次之前执行），
    * 保证游标证据只可能来自该轮本身而非后续轮次。
    */
-  recoverSendingHandoffSelections(sessionId?: string) {
+  private settleSendingHandoffSelections(scope: string, params: string[]) {
     this.transaction(() => {
-      const scope = sessionId ? ' AND session_id=?' : '';
-      const params = sessionId ? [sessionId] : [];
       this.run(`UPDATE session_handoff_selections SET status='delivered', delivered_at=?
-        WHERE status='sending'${scope} AND turn_id IS NOT NULL AND (
-          EXISTS (
-            SELECT 1 FROM events
-            WHERE events.session_id=session_handoff_selections.session_id
-              AND events.type IN ('turn_completed','assistant_message')
-              AND json_valid(events.payload_json)
-              AND typeof(events.payload_json ->> 'turnId')='text'
-              AND events.payload_json ->> 'turnId'=session_handoff_selections.turn_id
-          ) OR EXISTS (
-            SELECT 1 FROM session_harness_bindings
-            JOIN events ON events.session_id=session_handoff_selections.session_id
-              AND events.type='user_message'
-              AND json_valid(events.payload_json)
-              AND typeof(events.payload_json ->> 'turnId')='text'
-              AND events.payload_json ->> 'turnId'=session_handoff_selections.turn_id
-            WHERE session_harness_bindings.session_id=session_handoff_selections.session_id
-              AND session_harness_bindings.harness_id=session_handoff_selections.harness_id
-              AND session_harness_bindings.external_session_id IS NOT NULL
-              AND session_harness_bindings.external_session_id <> ''
-              AND session_harness_bindings.delivered_through_seq >= events.seq
-          )
-        )`, now(), ...params);
+        WHERE status='sending'${scope} AND turn_id IS NOT NULL AND ${deliveredTurnEvidence}`,
+      now(), ...params);
+      this.run(`UPDATE session_handoff_selections SET status='pending', turn_id=NULL
+        WHERE status='sending'${scope} AND turn_id IS NOT NULL
+          AND ${confirmedNotDeliveredEvidence}`, ...params);
       this.run(`UPDATE session_handoff_selections SET status='paused'
         WHERE status='sending'${scope} AND turn_id IS NOT NULL
-          AND ${outcomeUnknownTurnEvidence}`, ...params);
+          AND (${startedTurnEvidence} OR ${outcomeUnknownTurnEvidence})`, ...params);
       this.run(`UPDATE session_handoff_selections SET status='pending', turn_id=NULL
         WHERE status='sending'${scope}`, ...params);
     });
+  }
+
+  /** 轮末释放本轮 sending 交接项，按三态结算（见 settleSendingHandoffSelections）。 */
+  releaseSendingHandoffSelections(sessionId: string, ids: string[], turnId: string) {
+    if (!ids.length) return;
+    const placeholders = ids.map(() => '?').join(',');
+    this.settleSendingHandoffSelections(
+      ` AND session_id=? AND turn_id=? AND id IN (${placeholders})`,
+      [sessionId, turnId, ...ids],
+    );
+  }
+
+  /** sending 孤儿对账（进程中断、release 入队竞态后），按三态结算。 */
+  recoverSendingHandoffSelections(sessionId?: string) {
+    this.settleSendingHandoffSelections(
+      sessionId ? ' AND session_id=?' : '',
+      sessionId ? [sessionId] : [],
+    );
   }
 
   pendingHarnessSwitch(

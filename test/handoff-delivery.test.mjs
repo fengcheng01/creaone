@@ -800,3 +800,94 @@ test('内置引擎送达标记同步落盘，delivered 回调返回后立即查�
   assert.equal(store.handoffSelection(session.id, NATIVE_HARNESS, 'native-selection').status, 'delivered',
     '崩溃对账不得把已同步确认的交接项回 pending 重发');
 });
+
+test('明确未发送回 pending 自动重注，普通断线保留待核对不自动重发', { timeout: 20_000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-handoff-explicit-unsent-')));
+  let runtime;
+  t.after(async () => {
+    if (runtime) await runtime.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const excerpt = '三态区分摘录原文';
+  const initial = new Store(home);
+  let sessionId;
+  let sourceSeq;
+  try {
+    sessionId = initial.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: '三态区分' }).id;
+    initial.append(sessionId, 'user', 'user_message', { content: excerpt, turnId: 'old-turn' });
+    sourceSeq = initial.latestEventSeq(sessionId);
+    initial.append(sessionId, 'assistant', 'assistant_message', { content: '旧历史回答', turnId: 'old-turn' });
+  } finally {
+    initial.close();
+  }
+  const requests = [];
+  const codex = {
+    id: 'codex', name: 'Codex',
+    async probe(config) { return { id: 'codex', defaultModel: config.defaultModel || 'small' }; },
+    async run(request, callbacks) {
+      requests.push({ content: request.input.content, handoffPrefix: request.handoffPrefix ?? '' });
+      if (request.input.content === '明确未发送') {
+        // 引擎协议明确确认零执行：确知未送达。
+        callbacks.reportOutcome?.({ engineConfirmedZeroExecution: true });
+        throw new Error('引擎确认未执行本轮');
+      }
+      if (request.input.content === '普通断线') {
+        callbacks.bind('codex-thread');
+        throw new Error('连接断开');
+      }
+      callbacks.bind('codex-thread');
+      callbacks.delivered?.();
+      callbacks.emit('text_delta', { delta: '完成' });
+    },
+  };
+  runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [codex] });
+  const { baseUrl, token } = runtime.config;
+  const api = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
+    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10_000),
+  })).json();
+  assert.equal((await api('/harnesses/codex/config', 'PATCH', { executablePath: process.execPath })).code, 0);
+  const sendAndWait = async content => {
+    const accepted = await api(`/sessions/${sessionId}/messages`, 'POST', { harnessId: 'codex', content });
+    assert.equal(accepted.code, 0, accepted.message);
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const { data: events } = await api(`/sessions/${sessionId}/events`);
+      const terminal = events.find(event => event.payload.turnId === accepted.data.turnId &&
+        ['turn_completed', 'turn_error'].includes(event.type));
+      if (terminal) return terminal;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.fail('轮次未结束');
+  };
+  const confirmExcerpt = async () => {
+    const confirmed = await api(`/sessions/${sessionId}/handoff-confirm`, 'POST',
+      { harnessId: 'codex', kind: 'excerpt', sourceSeq, excerpt });
+    assert.equal(confirmed.code, 0, confirmed.message);
+    return confirmed.data.pending.at(-1);
+  };
+  const cardPending = async () =>
+    (await api(`/sessions/${sessionId}/handoff-card?harnessId=codex`)).data.pending;
+
+  // 明确未发送：回 pending，下一条自动注入一次后收敛。
+  await confirmExcerpt();
+  assert.equal((await sendAndWait('明确未发送')).type, 'turn_error');
+  assert.match(requests.at(-1).handoffPrefix, new RegExp(excerpt, 'u'));
+  assert.deepEqual((await cardPending()).map(item => item.status), ['pending'],
+    '确知未送达应回 pending 自动恢复');
+  assert.equal((await sendAndWait('自动重注')).type, 'turn_completed');
+  assert.match(requests.at(-1).handoffPrefix, new RegExp(excerpt, 'u'));
+  assert.deepEqual(await cardPending(), []);
+
+  // 普通断线：送达未知保留 paused，下一条不注入；用户放弃后不再出现。
+  const selection = await confirmExcerpt();
+  assert.equal((await sendAndWait('普通断线')).type, 'turn_error');
+  assert.deepEqual((await cardPending()).map(item => [item.id, item.status]),
+    [[selection.id, 'paused']], '普通断线应保留待核对');
+  assert.equal((await sendAndWait('断线后继续')).type, 'turn_completed');
+  assert.doesNotMatch(requests.at(-1).handoffPrefix, new RegExp(excerpt, 'u'),
+    '送达未知不得自动重发');
+  const discarded = await api(`/sessions/${sessionId}/handoff-cancel`, 'POST',
+    { harnessId: 'codex', id: selection.id });
+  assert.equal(discarded.code, 0, discarded.message);
+  assert.deepEqual(await cardPending(), []);
+});
