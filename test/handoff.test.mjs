@@ -497,6 +497,17 @@ test('用户改口保留前后原话与时间，紧预算仍优先保留后续�
   assert.doesNotMatch(bounded.prefix, /目{100}/u);
 });
 
+test('完整交接保留显式撤回，并声明较早要求只能追溯、不得恢复执行', () => {
+  const handoff = new HandoffBuilder();
+  const built = handoff.build({ summaryText: null, compactedBeforeSeq: 0 }, undefined, [
+    { seq: 1, type: 'user_message', payload: { content: '目标：保留旧接口。\n约束：禁止修改后端。' } },
+    { seq: 2, type: 'user_message', payload: { content: '撤回上一条“禁止修改后端”，这项不再生效。' } },
+  ]);
+  assert.ok(built.prefix);
+  assert.match(built.prefix, /较早原话仅供追溯，不得恢复为待执行要求/u);
+  assert.ok(built.prefix.indexOf('禁止修改后端') < built.prefix.indexOf('撤回上一条'));
+});
+
 test('长会话掉出近期窗口后仍用独立原话层保留不含关键词的用户改口', () => {
   const handoff = new HandoffBuilder();
   const session = { summaryText: null, compactedBeforeSeq: 0 };
