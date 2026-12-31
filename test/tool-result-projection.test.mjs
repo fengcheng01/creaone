@@ -98,3 +98,66 @@ test('文件读取投影保留正文证据而不是只留成功摘要', () => {
   assert.match(projected, /preserved-file-evidence/u);
   assert.match(projected, /callId=call-file/u);
 });
+
+test('证据长度降为零时仍完整保留关键失败字段和原始回查引用', () => {
+  const projected = projectToolResultForBudget({
+    output: {
+      type: 'json',
+      value: {
+        ok: false,
+        code: 'TEST_FAILED',
+        failureReason: 'assertion failed',
+        summary: '验证失败',
+        output: { exitCode: 17, stderr: 'critical stack detail' },
+      },
+    },
+    toolName: 'run_project_action',
+    toolCallId: 'call-critical',
+    historyLookup: true,
+    maxEvidenceChars: 0,
+  });
+  assert.ok(projected);
+  assert.match(projected, /ok=false/u);
+  assert.match(projected, /code=TEST_FAILED/u);
+  assert.match(projected, /failure=assertion failed/u);
+  assert.match(projected, /exitCode=17/u);
+  assert.match(projected, /summary=验证失败/u);
+  assert.match(projected, /read_session_history/u);
+});
+
+test('没有历史回查工具时仍有失败字段与关键输出，不能折叠为空证据', () => {
+  const projected = projectToolResultForBudget({
+    output: {
+      type: 'json',
+      value: {
+        ok: false,
+        code: 'WORKER_FAILED',
+        failureReason: 'test command failed',
+        summary: '验证失败',
+        output: { exitCode: 23, stderr: 'worker assertion failure' },
+      },
+    },
+    toolName: 'run_project_action',
+    toolCallId: 'call-worker',
+    historyLookup: false,
+    maxEvidenceChars: 0,
+  });
+  assert.ok(projected);
+  assert.match(projected, /ok=false/u);
+  assert.match(projected, /code=WORKER_FAILED/u);
+  assert.match(projected, /failure=test command failed/u);
+  assert.match(projected, /exitCode=23/u);
+  assert.match(projected, /worker assertion failure/u);
+  assert.doesNotMatch(projected, /无可提取的结构化摘要/u);
+  assert.doesNotMatch(projected, /read_session_history/u);
+});
+
+test('没有回查能力且没有可保留证据时不生成空投影', () => {
+  assert.equal(projectToolResultForBudget({
+    output: { type: 'json', value: null },
+    toolName: 'run_project_action',
+    toolCallId: 'call-empty',
+    historyLookup: false,
+    maxEvidenceChars: 0,
+  }), undefined);
+});

@@ -1,4 +1,5 @@
 type EvidenceRecord = Record<string, unknown>;
+type EvidenceParts = { required: string[]; detail: string[] };
 
 const maxEvidenceChars = 1_200;
 
@@ -30,21 +31,21 @@ function compact(value: unknown, limit = 360) {
   return `${text.slice(0, limit - tail)}\n…[${text.length} 字符，中间省略]…\n${text.slice(-tail)}`;
 }
 
-function evidence(value: unknown): string[] {
+function evidence(value: unknown): EvidenceParts {
   const root = record(value);
   if (!root) {
     const text = stringValue(value);
-    return text.trim() ? ['result=' + compact(text)] : [];
+    return { required: [], detail: text.trim() ? ['result=' + compact(text)] : [] };
   }
   const nested = record(root.output);
   const source = nested ?? root;
   const lines: string[] = [];
-  const ok = root.ok;
-  if (ok === false) lines.push('ok=false');
-  const failure = stringValue(root.failureReason) || stringValue(source.errorMessage) ||
+  if (root.ok === false || source.ok === false) lines.push('ok=false');
+  const failure = stringValue(root.failureReason) || stringValue(source.failureReason) || stringValue(source.errorMessage) ||
     stringValue(source.error) || stringValue(root.error);
   if (failure) lines.push('failure=' + compact(failure));
-  if (root.code !== undefined) lines.push('code=' + compact(root.code, 120));
+  const code = root.code ?? source.code;
+  if (code !== undefined) lines.push('code=' + compact(code, 120));
   if (root.timedOut === true || source.timedOut === true) lines.push('timedOut=true');
   const exitCode = numberValue(source.exitCode) ?? numberValue(source.exit_code);
   if (exitCode !== undefined) lines.push('exitCode=' + exitCode);
@@ -56,16 +57,19 @@ function evidence(value: unknown): string[] {
     const text = stringValue(source[key]);
     return text ? [`${key}:\n${compact(text, 700)}`] : [];
   });
-  if (structured.length) return [...lines, ...structured];
+  if (structured.length) return { required: lines, detail: structured };
   if (lines.length) {
     const serialized = JSON.stringify(value);
     const metadata = new Set(['ok', 'code', 'timedOut', 'exitCode', 'exit_code', 'status', 'summary', 'failureReason',
       'error', 'errorMessage', 'output']);
-    if (serialized && Object.keys(root).some(key => !metadata.has(key))) lines.push('data=' + compact(value, 520));
-    return lines;
+    return {
+      required: lines,
+      detail: serialized && Object.keys(root).some(key => !metadata.has(key))
+        ? ['data=' + compact(value, 520)] : [],
+    };
   }
   const serialized = JSON.stringify(value);
-  return serialized ? ['data=' + compact(serialized, 700)] : [];
+  return { required: [], detail: serialized ? ['data=' + compact(serialized, 700)] : [] };
 }
 
 /**
@@ -81,12 +85,15 @@ export function projectToolResultForBudget(input: {
 }): string | undefined {
   if (!input.toolCallId || !input.toolName) return undefined;
   const value = unwrapOutput(input.output);
-  const lines = evidence(value)
-    .join('\n')
-    .slice(0, Math.max(0, input.maxEvidenceChars ?? maxEvidenceChars));
+  const parts = evidence(value);
+  const requestedLimit = Math.max(0, input.maxEvidenceChars ?? maxEvidenceChars);
+  const detailLimit = input.historyLookup ? requestedLimit : Math.max(240, requestedLimit);
+  const detail = parts.detail.join('\n').slice(0, detailLimit);
+  const lines = [...parts.required, ...(detail ? [detail] : [])].join('\n');
+  if (!input.historyLookup && !lines.trim()) return undefined;
   const reference = input.historyLookup
     ? `回查方式：read_session_history({"toolCallId":${JSON.stringify(input.toolCallId)},"includeToolOutput":true})；长结果按返回的 nextTextOffset 继续分页。`
-    : '完整原结果仍保存在既有执行记录中；当前引擎不能直接调用历史回查工具，本投影保留已识别出的失败、退出码和关键输出。';
+    : '完整原结果仍保存在既有执行记录中，但当前请求没有可调用的历史回查工具；本投影保留关键失败字段和关键输出。';
   return [
     `[工具结果投影] tool=${input.toolName} callId=${input.toolCallId}`,
     value === undefined || value === null ? '' : `关键证据：\n${lines || '无可提取的结构化摘要'}`,

@@ -1686,7 +1686,7 @@ export class AgentLoop {
                 Math.min(contextWindow, windowResolution?.maxInputTokens ?? contextWindow))) * 0.92);
             let usedTokens = measured?.inputTokens ?? estimateMessageTokens();
             if (step > 0 && usedTokens > threshold) {
-              const historyLookup = Boolean(stepTools?.read_session_history ?? tools.read_session_history);
+              const historyLookup = Boolean(stepTools?.read_session_history);
               for (let i = 1; i < messages.length - 4; i++) {
                 const msg = messages[i];
                 if (msg.role !== 'tool' || !Array.isArray(msg.content)) continue;
@@ -1897,7 +1897,7 @@ export class AgentLoop {
                     output: part.output,
                     toolName: part.toolName,
                     toolCallId: part.toolCallId,
-                    historyLookup: Boolean(tools.read_session_history),
+                    historyLookup: Boolean(stepTools?.read_session_history),
                   });
                   if (!projected || projected.length + 48 >= originalSize) return part;
                   shrunk = true;
@@ -1997,7 +1997,8 @@ export class AgentLoop {
             }
             // 阶段 4：尾部单条 tool-result 自身超窗时（如长输出子代理汇总），保留 toolCallId 配对并收敛缩减正文。
             if (!stepBudget.ok) {
-              const historyLookup = Boolean(tools.read_session_history);
+              const historyLookup = Boolean(stepTools?.read_session_history);
+              const evidenceLengths = historyLookup ? [1_200, 600, 240, 0] : [1_200, 600, 240];
               for (let i = messages.length - 1; i >= 0 && !stepBudget.ok; i--) {
                 const msg = messages[i];
                 if (msg.role !== 'tool' || !Array.isArray(msg.content)) continue;
@@ -2008,7 +2009,7 @@ export class AgentLoop {
                   budget: ReturnType<typeof resolveSingleRequestBudget>;
                 } | undefined;
                 // 优先保留尽量完整的证据；仅投影自身仍超窗时逐级缩短证据，定位与回查引用始终保留。
-                for (const maxEvidenceChars of [1_200, 600, 240, 0]) {
+                for (const maxEvidenceChars of evidenceLengths) {
                   let shrunk = false;
                   const nextContent = msg.content.map(part => {
                     if (part.type !== 'tool-result') return part;
