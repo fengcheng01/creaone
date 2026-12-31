@@ -371,3 +371,83 @@ test('C-1：子代理排队等候槽位时被取消，零残留预留且槽位�
   assert.equal(snap.used.generationRequests, 0, '取消前不得产生请求计数');
   assert.equal(snap.used.unreconciledInFlightRequests ?? 0, 0, '不得残留未对账在途预留');
 });
+
+test('P1-3：总窗口 128k / 最大输入 50k / 最大输出 25k 多轮续写不超输入上限，未知 OpenAI 兼容模型不盲填最大输出', { timeout: 20_000 }, async t => {
+  const { resolveSingleRequestBudget } = await import('../src/runtime/request-footprint.ts');
+  const { estimateTokens } = await import('../common/token-estimate.ts');
+
+  // 1) 单元测试：独立输入模式 / 共享总窗口不重复扣输出 / 超窗不填 maxOutputTokens=1 / 未知兼容模型省略输出上限
+  const inputModeOk = resolveSingleRequestBudget({
+    contextWindow: 128_000, budgetMode: 'input', maxInputTokens: 50_000, maxOutputTokens: 25_000,
+  }, 49_500);
+  assert.deepEqual(inputModeOk, { ok: true, inputLimit: 50_000, maxOutputTokens: 25_000, overflowTokens: 0 });
+  const inputModeOver = resolveSingleRequestBudget({
+    contextWindow: 128_000, budgetMode: 'input', maxInputTokens: 50_000, maxOutputTokens: 25_000,
+  }, 50_500);
+  assert.equal(inputModeOver.ok, false);
+  assert.equal(inputModeOver.maxOutputTokens, undefined);
+  assert.equal(inputModeOver.overflowTokens, 500);
+  const unknownOpenAi = resolveSingleRequestBudget({
+    contextWindow: 128_000, budgetMode: 'total', requiresMaxOutputTokens: false,
+  }, 331);
+  assert.deepEqual(unknownOpenAi, { ok: true, inputLimit: 119_808, maxOutputTokens: undefined, overflowTokens: 0 });
+  const totalOver = resolveSingleRequestBudget({
+    contextWindow: 128_000, budgetMode: 'total', maxInputTokens: 50_000, maxOutputTokens: 25_000,
+  }, 60_000);
+  assert.equal(totalOver.ok, false);
+  assert.equal(totalOver.maxOutputTokens, undefined);
+
+  // 2) 真实 HTTP 模拟上游：总窗口 128k / 最大输入 50k / 最大输出 25k，续写产生超大块时自动压缩控窗
+  let subCalls = 0;
+  const bigChunk = '甲乙丙丁戊己庚辛壬癸'.repeat(2400); // ~24k chars per chunk
+  const { fake, api, route, connect, primary } = await setup(t, async ({ body, write }) => {
+    if (isSubagent(body)) {
+      subCalls += 1;
+      if (subCalls <= 4) write({ content: `第${subCalls}段：` + bigChunk }, 'length');
+      else write({ content: '最终结论完成' }, 'stop');
+      return true;
+    }
+    if (!body.messages.some(message => message.role === 'tool')) {
+      writeToolCalls(write, spawn('调研', '长输出续写'));
+    } else {
+      write({ content: '汇总完毕' }, 'stop');
+    }
+    return true;
+  });
+  await api(`/models/${primary.id}/spec`, 'PUT', {
+    modelId: 'primary', totalContextWindow: 128_000, maxInputTokens: 50_000, maxOutputTokens: 25_000,
+  });
+  const live = await connect();
+  await api(route + '/messages', 'POST', { content: '测试独立输入上限控窗' });
+  const events = await collect(live);
+  assert.equal(events.at(-1).type, 'turn_completed');
+  const subBodies = fake.contexts.filter(isSubagent);
+  assert.ok(subBodies.length >= 4);
+  for (const [idx, body] of subBodies.entries()) {
+    const est = estimateTokens(JSON.stringify(body.messages));
+    assert.ok(est <= 50_000, `第 ${idx + 1} 次子代理请求消息输入估算 ${est} 超过 maxInputTokens 50,000`);
+    const maxOut = body.max_tokens ?? body.max_completion_tokens;
+    assert.ok(maxOut === undefined || maxOut <= 25_000, `输出上限 ${maxOut} 不得超过 25,000`);
+  }
+});
+
+test('P1-3：未知 OpenAI 兼容模型未配置最大输出时主代理与子代理均不盲填剩余总窗口', { timeout: 15_000 }, async t => {
+  const { fake, api, route, connect } = await setup(t, async ({ body, write }) => {
+    if (isSubagent(body)) {
+      write({ content: '调研完成' }, 'stop');
+    } else if (!body.messages.some(message => message.role === 'tool')) {
+      writeToolCalls(write, spawn('调研', '检查参数'));
+    } else {
+      write({ content: '主代理完成' }, 'stop');
+    }
+    return true;
+  });
+  const live = await connect();
+  await api(route + '/messages', 'POST', { content: '未知输出规格检查' });
+  const events = await collect(live);
+  assert.equal(events.at(-1).type, 'turn_completed');
+  for (const body of fake.contexts) {
+    const out = body.max_tokens ?? body.max_completion_tokens;
+    assert.equal(out, undefined, `未声明输出上限时不得盲填剩余总窗口，实际发出: ${out}`);
+  }
+});

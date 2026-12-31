@@ -12,6 +12,9 @@ import { fsInputs, isSensitiveWorkspaceFile } from '../tools/fs-tools.ts';
 import type { FileTools } from '../tools/fs-tools.ts';
 import { officeInputs, readDocument, readSpreadsheet } from '../tools/office-tools.ts';
 import { abortableStream, awaitWithAbort } from './abortable.ts';
+import {
+  estimateRequestFootprint, resolveSingleRequestBudget, type SingleRequestWindowSpec, toolDefinitionCost,
+} from './request-footprint.ts';
 import { estimateTokens } from '../../common/token-estimate.ts';
 
 export const subagentInput = z.object({
@@ -30,8 +33,8 @@ type SubagentScope = {
   files?: FileTools;
   officeEnabled: boolean;
   signal: AbortSignal;
-  /** 当前主模型与连接解析出的有效窗口规格；单次请求输出上限结合剩余空间计算。 */
-  windowSpec?: { contextWindow: number; budgetMode?: 'total' | 'input'; maxInputTokens?: number; maxOutputTokens?: number };
+  /** 当前主模型与连接解析出的原始有效窗口规格；单次请求按统一规则计算容量与输出上限。 */
+  windowSpec?: SingleRequestWindowSpec;
   acquireSlot: (signal: AbortSignal) => Promise<() => void>;
   started: (event: StreamEvents['subagent_started']) => void;
   completed: (event: StreamEvents['subagent_completed']) => void;
@@ -85,7 +88,13 @@ export async function runSubagent(model: LanguageModel, { role, task }: z.infer<
   let summary = '';
   let ok = false;
   let incomplete = false;
+  let incompleteReason = '';
   let fullText = '';
+  const subagentStatus = (): 'completed' | 'partial' | 'failed' | 'cancelled' => {
+    if (signal.aborted) return 'cancelled';
+    if (!ok) return 'failed';
+    return incomplete ? 'partial' : 'completed';
+  };
   try {
     const tools = readOnlyTools(scope);
     const messages: ModelMessage[] = [{ role: 'user', content: JSON.stringify({ role, task }) }];
@@ -101,16 +110,72 @@ export async function runSubagent(model: LanguageModel, { role, task }: z.infer<
       fullText += chunk;
       return true;
     };
-    const finishResult = (): { subagentId: string; role: string; summary: string; incomplete?: true; summaryTruncated?: true } | null => {
+    let sawLengthTruncation = false;
+    const finishResult = (): {
+      subagentId: string;
+      role: string;
+      status: 'completed' | 'partial';
+      summary: string;
+      incomplete?: true;
+      incompleteReason?: string;
+      summaryTruncated?: true;
+      result?: string;
+    } | null => {
       const text = fullText.trim();
       if (!text) return null;
+      const summaryTruncated = text.length > 8000;
       summary = text.slice(0, 8000);
       ok = true;
       return {
-        subagentId: identity.subagentId, role, summary,
-        ...(incomplete ? { incomplete: true as const } : {}),
-        ...(text.length > 8000 ? { summaryTruncated: true as const } : {}),
+        subagentId: identity.subagentId,
+        role,
+        status: incomplete ? 'partial' : 'completed',
+        summary,
+        ...(incomplete ? { incomplete: true as const, ...(incompleteReason ? { incompleteReason } : {}) } : {}),
+        ...(summaryTruncated ? { summaryTruncated: true as const, result: text } : {}),
       };
+    };
+    const systemTokens = estimateTokens(system);
+    const toolTokens = toolDefinitionCost(tools);
+    const compactMessagesForBudget = () => {
+      // 1) 先压缩较早的 tool-result 输出（保留最近两条消息完整）。
+      let changed = false;
+      for (let i = 0; i < Math.max(0, messages.length - 2); i++) {
+        const msg = messages[i];
+        if (msg.role !== 'tool') continue;
+        const nextContent = msg.content.map(part => {
+          if (part.type !== 'tool-result') return part;
+          const serialized = JSON.stringify(part.output ?? '');
+          if (serialized.length <= 256) return part;
+          changed = true;
+          return {
+            ...part,
+            output: { type: 'text' as const, value: '[较早的工具输出已按单次输入预算裁剪；关键结论已保留在后续文本]' },
+          };
+        });
+        if (changed) {
+          messages[i] = { ...msg, content: nextContent };
+          return true;
+        }
+      }
+      // 2) 若仍超窗，折叠较早的续写对话轮次，仅保留原始任务与已生成正文的紧凑摘要。
+      if (messages.length > 3) {
+        const originalTask = messages[0];
+        const keptTail = messages.slice(-2);
+        const retainedText = fullText.trim();
+        const compactedExcerpt = retainedText.length > 1600
+          ? retainedText.slice(0, 800) + '\n…（中间已生成内容已省略以控制单次输入窗口）…\n' + retainedText.slice(-800)
+          : retainedText;
+        messages.splice(
+          0,
+          messages.length,
+          originalTask,
+          ...(compactedExcerpt ? [{ role: 'assistant' as const, content: compactedExcerpt }] : []),
+          ...keptTail,
+        );
+        return true;
+      }
+      return false;
     };
     const subBudgetCtx: TaskBudgetContext | undefined = scope.budgetContext
       ? {
@@ -138,20 +203,35 @@ export async function runSubagent(model: LanguageModel, { role, task }: z.infer<
         // C-1：先取得并发槽且确认未取消，再创建统计记录，防止排队取消留下未对账在途记录。
         releaseSlot = await scope.acquireSlot(signal);
         signal.throwIfAborted();
+        const spec = scope.windowSpec;
+        const measureInput = () => estimateRequestFootprint({
+          systemTokens, toolTokens, messages,
+          contextWindow: spec?.contextWindow,
+          budgetMode: spec?.budgetMode,
+          maxInputTokens: spec?.maxInputTokens,
+          maxOutputTokens: spec?.maxOutputTokens,
+        }).inputTokens;
+        let estimatedInput = measureInput();
+        let budget = resolveSingleRequestBudget(spec, estimatedInput);
+        // P1-3：单次输入超出模型上限（含独立输入上限 maxInputTokens）时先压缩，重算后再决定继续或保留部分结果。
+        while (!budget.ok && compactMessagesForBudget()) {
+          estimatedInput = measureInput();
+          budget = resolveSingleRequestBudget(spec, estimatedInput);
+        }
+        if (!budget.ok) {
+          incomplete = true;
+          incompleteReason = `单次请求输入超出模型输入上限（预计 ${estimatedInput} tokens，上限 ${budget.inputLimit} tokens，缺口 ${budget.overflowTokens} tokens），已保留已有调研结果`;
+          const partial = finishResult();
+          if (partial) return partial;
+          throw new ApiError(40901, `子代理单次请求输入超出模型输入上限（预计 ${estimatedInput} tokens，上限 ${budget.inputLimit} tokens，缺口 ${budget.overflowTokens} tokens）`);
+        }
+        const stepMaxOutputTokens = budget.maxOutputTokens;
         if (scope.budgetLedger && subBudgetCtx) {
-          const estInput = Math.max(64, estimateTokens(JSON.stringify(messages)));
           reservation = scope.budgetLedger.reserveRequest(subBudgetCtx, {
             requestId: `${identity.subagentId}:step:${step}`,
-            estimatedInputTokens: estInput,
+            estimatedInputTokens: estimatedInput,
+            ...(stepMaxOutputTokens !== undefined ? { maxOutputTokens: stepMaxOutputTokens } : {}),
           });
-        }
-        const spec = scope.windowSpec;
-        let stepMaxOutputTokens = spec?.maxOutputTokens;
-        if (spec && spec.contextWindow > 0 && (spec.budgetMode ?? 'total') === 'total') {
-          const estimatedInput = estimateTokens(system) + estimateTokens(JSON.stringify(messages)) + 256;
-          const remaining = Math.max(1, spec.contextWindow - estimatedInput);
-          stepMaxOutputTokens = stepMaxOutputTokens === undefined
-            ? remaining : Math.min(stepMaxOutputTokens, remaining);
         }
         scope.usage?.before(scope, 'subagent');
         requestDispatched = true;
@@ -179,11 +259,13 @@ export async function runSubagent(model: LanguageModel, { role, task }: z.infer<
         if (finish === 'error' || finish === 'content-filter') throw new ApiError(50001, '子代理未能返回可用响应');
         stepSucceeded = true;
         if (finish === 'length') {
+          sawLengthTruncation = true;
           const progressed = appendChunk(text);
           idleLengthTurns = progressed ? 0 : idleLengthTurns + 1;
           if (idleLengthTurns > 2) {
             // 连续空截断或重复正文：保留已有结果并显式标记不完整。
             incomplete = true;
+            incompleteReason = '连续达到单次输出上限且未输出有效新内容，当前仅保留已生成的部分结果';
             const partial = finishResult();
             if (partial) return partial;
             throw new ApiError(50001, '子代理连续达到输出上限且未输出有效结论');
@@ -200,7 +282,12 @@ export async function runSubagent(model: LanguageModel, { role, task }: z.infer<
           messages.push(...(await awaitWithAbort(result.response, signal)).messages);
           continue;
         }
-        appendChunk(text);
+        const appended = appendChunk(text);
+        // P2-1：截断后遇到空 stop 或无新增有效正文时，严禁自动升级为完整完成。
+        if (sawLengthTruncation && !appended) {
+          incomplete = true;
+          incompleteReason = '达到单次输出上限后未续写出剩余内容，当前仅保留已生成的部分结果';
+        }
         if (fullText.trim()) {
           return finishResult()!;
         }
@@ -237,10 +324,17 @@ export async function runSubagent(model: LanguageModel, { role, task }: z.infer<
     if (signal.aborted) signal.throwIfAborted();
     throw new ApiError(50001, summary);
   } finally {
+    const trimmedResult = fullText.trim();
+    const summaryTruncated = trimmedResult.length > 8000;
     completed({
-      ...identity, ok, summary, durationMs: Date.now() - startMs,
-      ...(incomplete ? { incomplete: true } : {}),
-      ...(fullText.trim() ? { result: fullText.trim() } : {}),
+      ...identity,
+      ok,
+      status: subagentStatus(),
+      summary,
+      durationMs: Date.now() - startMs,
+      ...(incomplete ? { incomplete: true, ...(incompleteReason ? { incompleteReason } : {}) } : {}),
+      ...(summaryTruncated ? { summaryTruncated: true } : {}),
+      ...(trimmedResult ? { result: trimmedResult } : {}),
     });
   }
 }

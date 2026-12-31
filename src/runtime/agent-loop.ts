@@ -94,7 +94,8 @@ import {
 import { TurnCommandLogs } from './command-log.ts';
 import { BackgroundSummarizer } from './background-summary.ts';
 import {
-  type CommandSource, type FootprintInput, estimateRequestFootprint, footprintExperiment, inputWindow, requestFootprints, toolDefinitionCost,
+  type CommandSource, type FootprintInput, type SingleRequestWindowSpec,
+  estimateRequestFootprint, footprintExperiment, inputWindow, requestFootprints, resolveSingleRequestBudget, toolDefinitionCost,
 } from './request-footprint.ts';
 import { estimateTokens } from '../../common/token-estimate.ts';
 import { decideWorkerApproval, dynamicProbeGuidance } from './worker-approval.ts';
@@ -211,8 +212,8 @@ interface Turn {
   progressStopReason?: string;
   /** 本轮隔离临时目录（惰性创建，轮次结束后统一清理）。 */
   tempDir?: string;
-  /** 本轮解析出的有效模型窗口规格，供子代理请求复用同一模型与连接能力。 */
-  modelSpec?: { contextWindow: number; budgetMode?: 'input' | 'total'; maxInputTokens?: number; maxOutputTokens?: number };
+  /** 本轮解析出的有效模型窗口规格（原始连接能力），供子代理与 Worker 复用。 */
+  modelSpec?: SingleRequestWindowSpec;
 }
 
 type ValidationGrantExecution = {
@@ -808,7 +809,16 @@ export class AgentLoop {
       const workerToolTokens = toolDefinitionCost(tools);
       const workerFixedTokens = workerSystemTokens + workerToolTokens;
       const workerCache: FootprintInput['cache'] = experiment.enabled ? new WeakMap() : undefined;
-      const workerResolution = experiment.enabled ? this.models.resolveContextWindow?.(selection) : undefined;
+      const workerResolution = this.models.resolveContextWindow?.(selection);
+      const workerDeclaredOutput = workerResolution?.maxOutputTokens;
+      const workerModelSpec: SingleRequestWindowSpec = {
+        contextWindow: workerWindow,
+        ...(workerResolution?.budgetMode ? { budgetMode: workerResolution.budgetMode } : {}),
+        ...(workerResolution?.maxInputTokens !== undefined ? { maxInputTokens: workerResolution.maxInputTokens } : {}),
+        ...(workerDeclaredOutput !== undefined ? { maxOutputTokens: workerDeclaredOutput } : {}),
+        requiresMaxOutputTokens: selection.provider.apiType === 'anthropic',
+        defaultRequiredOutputTokens: resolveDefaultMaxOutputTokens(selection),
+      };
       let workerStepSeq = 0;
       let activeWorkerReservation: TaskBudgetReservation | undefined;
       try {
@@ -818,15 +828,46 @@ export class AgentLoop {
         }
         const result = streamText({
           prepareStep: async ({ messages: stepMessages }) => {
-            const footprint = experiment.enabled ? estimateRequestFootprint({
+            const footprint = estimateRequestFootprint({
               systemTokens: workerSystemTokens, toolTokens: workerToolTokens, messages: stepMessages, sources: turn.commandSources, cache: workerCache,
               contextWindow: workerWindow, budgetMode: workerResolution?.budgetMode,
-              maxInputTokens: workerResolution?.maxInputTokens, maxOutputTokens: this.models.maxOutputTokens(selection),
-            }) : undefined;
+              maxInputTokens: workerResolution?.maxInputTokens, maxOutputTokens: workerDeclaredOutput,
+            });
+            let budget = resolveSingleRequestBudget(workerModelSpec, footprint.inputTokens);
+            let adjustedMessages: ModelMessage[] | undefined;
+            if (!budget.ok) {
+              // 单次超窗前先裁剪较早的 tool-result 输出，重算后再决定是否报错。
+              const copy = [...stepMessages];
+              for (let i = 0; i < Math.max(0, copy.length - 2) && !budget.ok; i++) {
+                const msg = copy[i];
+                if (msg.role !== 'tool') continue;
+                copy[i] = {
+                  ...msg,
+                  content: msg.content.map(part =>
+                    part.type === 'tool-result'
+                      ? { ...part, output: { type: 'text' as const, value: '[较早的工具输出已按单次输入预算裁剪]' } }
+                      : part,
+                  ),
+                };
+                const retryEst = estimateRequestFootprint({
+                  systemTokens: workerSystemTokens, toolTokens: workerToolTokens, messages: copy,
+                  contextWindow: workerWindow, budgetMode: workerResolution?.budgetMode,
+                  maxInputTokens: workerResolution?.maxInputTokens, maxOutputTokens: workerDeclaredOutput,
+                });
+                budget = resolveSingleRequestBudget(workerModelSpec, retryEst.inputTokens);
+                adjustedMessages = copy;
+              }
+            }
+            if (!budget.ok) {
+              throw new ApiError(
+                40901,
+                `Worker 单次请求输入超出模型上限（缺口 ${budget.overflowTokens} tokens，上限 ${budget.inputLimit} tokens）`,
+              );
+            }
             const useWindow = experiment.window && footprint?.remaining !== undefined;
             const useBudget = experiment.budget && footprint && !footprint.missing;
             const legacy = (workerWindow > 0 && !useWindow) || (this.budgetLedger && !useBudget) || requestFootprints.hasSubscribers
-              ? estimateTokens(JSON.stringify(stepMessages)) : 0;
+              ? estimateTokens(JSON.stringify(adjustedMessages ?? stepMessages)) : 0;
             if (workerWindow > 0) turn.skillBudget?.reset(useWindow
               ? Math.floor(footprint.capacity! * 0.8) - footprint.inputTokens
               : workerWindow * 0.8 - workerFixedTokens - legacy);
@@ -854,12 +895,12 @@ export class AgentLoop {
                 {
                   requestId: stepReqId,
                   estimatedInputTokens: estInput,
-                  maxOutputTokens: this.models.maxOutputTokens(selection),
+                  maxOutputTokens: budget.maxOutputTokens,
                 },
               );
             }
             this.usage?.before(request, 'worker');
-            return {};
+            return adjustedMessages ? { messages: adjustedMessages } : {};
           },
           onStepFinish: ({ usage, providerMetadata }) => {
             this.usage?.record(request, 'worker', usage);
@@ -902,7 +943,10 @@ export class AgentLoop {
             releaseModelSlot();
           },
           model, tools, abortSignal: executionSignal, stopWhen: () => false,
-          maxRetries: 0, maxOutputTokens: this.models.maxOutputTokens(selection),
+          maxRetries: 0,
+          ...(resolveSingleRequestBudget(workerModelSpec, workerFixedTokens).maxOutputTokens !== undefined
+            ? { maxOutputTokens: resolveSingleRequestBudget(workerModelSpec, workerFixedTokens).maxOutputTokens }
+            : {}),
           providerOptions: workerProviderOptions as Parameters<typeof streamText>[0]['providerOptions'],
           system: workerSystem,
           prompt: request.input.content,
@@ -1373,8 +1417,9 @@ export class AgentLoop {
       }
       // 技能正文此时仅为“已准备”，待模型请求实际送达（confirmDelivered）后再落库并发布 skills_loaded。
       const model = this.models.connect(selection);
-      let maxOutputTokens = (this.models as { maxOutputTokens?: Models['maxOutputTokens'] }).maxOutputTokens?.(selection)
+      const mainDeclaredOutput = (this.models as { maxOutputTokens?: Models['maxOutputTokens'] }).maxOutputTokens?.(selection)
         ?? resolveDefaultMaxOutputTokens(selection);
+      let maxOutputTokens = mainDeclaredOutput;
       const executedCallIds = new Set<string>();
       const toolBuildStartedAt = performance.now();
       let tools = await (async () => {
@@ -1495,7 +1540,9 @@ export class AgentLoop {
         contextWindow,
         ...(windowResolution?.budgetMode ? { budgetMode: windowResolution.budgetMode } : {}),
         ...(windowResolution?.maxInputTokens !== undefined ? { maxInputTokens: windowResolution.maxInputTokens } : {}),
-        maxOutputTokens,
+        ...(mainDeclaredOutput !== undefined ? { maxOutputTokens: mainDeclaredOutput } : {}),
+        requiresMaxOutputTokens: selection.provider.apiType === 'anthropic',
+        defaultRequiredOutputTokens: resolveDefaultMaxOutputTokens(selection),
       };
       if (process.env.CREAONE_COMMAND_LOG_FOLDING === '1' && tools.run_shell && tools.read_session_history &&
           root && !options.cwd && turn.permissionCap !== 'read_only') turn.commandLogs = new TurnCommandLogs();

@@ -13,6 +13,75 @@ interface WindowSpec {
   maxOutputTokens?: number;
 }
 
+export interface SingleRequestWindowSpec extends WindowSpec {
+  /** 该协议是否必填 maxOutputTokens（例如 Anthropic Messages API）。 */
+  requiresMaxOutputTokens?: boolean;
+  /** 协议必填且用户未声明上限时使用的安全默认输出上限。 */
+  defaultRequiredOutputTokens?: number;
+}
+
+export type SingleRequestBudgetResult =
+  | { ok: true; inputLimit: number; maxOutputTokens: number | undefined; overflowTokens: 0 }
+  | { ok: false; inputLimit: number; maxOutputTokens: undefined; overflowTokens: number };
+
+/**
+ * 统一主代理、Worker 与子代理的单次请求容量与输出上限计算：
+ * - 区分独立输入窗口（input）与共享总窗口（total）；
+ * - 严格尊重 maxInputTokens，不重复扣除输出预留；
+ * - 未声明 maxOutputTokens 且协议允许省略时返回 undefined，绝不盲填剩余总窗口；
+ * - 超窗时直接返回 ok=false 与真实缺口，严禁以最小输出值 1 掩盖输入超窗。
+ */
+export function resolveSingleRequestBudget(
+  spec: SingleRequestWindowSpec | undefined,
+  estimatedInputTokens: number,
+): SingleRequestBudgetResult {
+  const inputTokens = Math.max(0, Math.ceil(estimatedInputTokens));
+  if (!spec || !spec.contextWindow || spec.contextWindow <= 0) {
+    const out = spec?.maxOutputTokens !== undefined
+      ? spec.maxOutputTokens
+      : spec?.requiresMaxOutputTokens
+        ? spec.defaultRequiredOutputTokens
+        : undefined;
+    return { ok: true, inputLimit: Number.POSITIVE_INFINITY, maxOutputTokens: out, overflowTokens: 0 };
+  }
+  const budgetMode = spec.budgetMode ?? 'total';
+  if (budgetMode === 'input') {
+    const inputLimit = spec.maxInputTokens ?? spec.contextWindow;
+    if (inputTokens > inputLimit) {
+      return { ok: false, inputLimit, maxOutputTokens: undefined, overflowTokens: inputTokens - inputLimit };
+    }
+    const maxOutputTokens = spec.maxOutputTokens !== undefined
+      ? spec.maxOutputTokens
+      : spec.requiresMaxOutputTokens
+        ? spec.defaultRequiredOutputTokens
+        : undefined;
+    return { ok: true, inputLimit, maxOutputTokens, overflowTokens: 0 };
+  }
+  // total 模式：若显式给定 maxInputTokens，直接以 min(contextWindow, maxInputTokens) 作为输入上限，不再重复扣输出预留。
+  const { capacity, outputReserve } = inputWindow(spec);
+  const inputLimit = spec.maxInputTokens !== undefined
+    ? Math.min(spec.contextWindow, spec.maxInputTokens)
+    : (capacity ?? spec.contextWindow);
+  if (inputTokens > inputLimit || spec.contextWindow - inputTokens < 1) {
+    const effectiveOverflow = Math.max(
+      1,
+      inputTokens > inputLimit ? inputTokens - inputLimit : inputTokens - (spec.contextWindow - 1),
+    );
+    return { ok: false, inputLimit, maxOutputTokens: undefined, overflowTokens: effectiveOverflow };
+  }
+  const remaining = Math.max(1, spec.contextWindow - inputTokens);
+  let maxOutputTokens: number | undefined;
+  if (spec.maxOutputTokens !== undefined) {
+    maxOutputTokens = Math.min(spec.maxOutputTokens, remaining);
+  } else if (spec.requiresMaxOutputTokens || spec.contextWindow <= 16_384) {
+    maxOutputTokens = Math.min(spec.defaultRequiredOutputTokens ?? outputReserve, remaining);
+  } else {
+    // 协议允许省略且用户未声明上限：保留 undefined，由上游使用默认上限，严禁盲填剩余总窗口。
+    maxOutputTokens = undefined;
+  }
+  return { ok: true, inputLimit, maxOutputTokens, overflowTokens: 0 };
+}
+
 export function inputWindow(spec: WindowSpec) {
   const size = spec.contextWindow;
   if (!size || size <= 0) return { capacity: undefined, outputReserve: 0 };
