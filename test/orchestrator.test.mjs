@@ -1893,7 +1893,70 @@ test('第五轮 P1-3：取消 100 万字符失败限制，支持分块落盘、e
     }
   }
 
-  // 7) 会话清理回收落盘文件
+  // 7) 会话清理回收磁盘落盘文件；持久 outputRef 仍存在时，元数据已被删除，必须严格报错而不是静默回退预览。
   removeSessionTaskOutputs(data, session.id);
-  assert.equal(engine.getTaskOutputRef(session.id, t2.id), undefined);
+  const { existsSync } = await import('node:fs');
+  assert.equal(existsSync(done2.outputRef.path), false);
+  assert.equal(existsSync(done2.outputRef.path.replace(/\.txt$/u, '.meta.json')), false);
+  assert.ok(engine.getTaskOutputRef(session.id, t2.id)?.digest);
+  assert.throws(() => engine.readTaskOutput(session.id, t2.id), /元数据已缺失/u);
+});
+
+test('第六轮 P1-2 / P2-2：编排器持久化 outputRef 重启后严禁降级预览，且内联任务分片读取正常', { timeout: 20_000 }, async t => {
+  const { unlinkSync } = await import('node:fs');
+  const home = mkdtempSync(join(tmpdir(), 'creaone-r6-orch-'));
+  const data = join(home, 'data');
+  mkdirSync(data, { recursive: true });
+  const store = new Store(data);
+  store.saveHarnessConfig('codex', { executablePath: process.execPath });
+  const workspace = store.createWorkspace({ name: '编排分片验证', kind: 'coding', rootPath: home });
+  const session = store.createSession({ workspaceId: workspace.id, permissionMode: 'workspace' });
+  const context = { sessionId: session.id, turnId: 'turn-r6-orch', masterHarness: 'codex', depth: 0 };
+  let payload = 'hello';
+  const engine = new OrchestratorEngine({
+    store, home: data, publish: () => {}, isMasterActive: () => true,
+    gate: new PermissionGate(() => {}),
+    registry: { get: () => ({ async run(_req, callbacks) {
+      callbacks.emit('text_delta', { delta: payload });
+    } }) },
+  });
+  t.after(async () => {
+    await engine.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  // 内联结果 hello -> offset=1, length=3 应返回 ell
+  const tInline = engine.dispatchTask(context, { workerHarness: 'codex', role: '内联', taskPrompt: '返回 hello', mode: 'read_only' });
+  const [doneInline] = await engine.waitTasks(context, { taskIds: [tInline.id], timeoutMs: 5_000 });
+  assert.equal(doneInline.status, 'completed');
+  assert.equal(doneInline.outputRef, undefined);
+  assert.equal(engine.readTaskOutput(session.id, tInline.id), 'hello');
+  assert.equal(engine.readTaskOutputSlice(session.id, tInline.id, 1, 3), 'ell');
+
+  // 长结果落盘并持久化 outputRef，重启后删掉元数据仍必须报错
+  payload = 'A'.repeat(65_000) + 'TAIL';
+  const tLong = engine.dispatchTask(context, { workerHarness: 'codex', role: '长结果', taskPrompt: '返回长正文', mode: 'read_only' });
+  const [doneLong] = await engine.waitTasks(context, { taskIds: [tLong.id], timeoutMs: 5_000 });
+  assert.equal(doneLong.status, 'completed');
+  assert.ok(doneLong.outputRef?.digest);
+  const storedTask = store.agentTask(tLong.id);
+  assert.deepEqual(storedTask?.outputRef, doneLong.outputRef);
+
+  const metaPath = join(data, 'task-outputs', session.id, `${tLong.id}.meta.json`);
+  unlinkSync(metaPath);
+
+  const reopenedStore = new Store(data);
+  const reopenedEngine = new OrchestratorEngine({
+    store: reopenedStore, home: data, publish: () => {}, isMasterActive: () => true,
+    gate: new PermissionGate(() => {}),
+    registry: { get: () => ({ async run() {} }) },
+  });
+  try {
+    assert.throws(() => reopenedEngine.readTaskOutput(session.id, tLong.id), /元数据已缺失/u);
+    assert.throws(() => reopenedEngine.readTaskOutputSlice(session.id, tLong.id, 0, 100), /元数据已缺失/u);
+  } finally {
+    await reopenedEngine.close();
+    reopenedStore.close();
+  }
 });

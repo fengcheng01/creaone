@@ -618,29 +618,30 @@ export class OrchestratorEngine {
     return publicAgentTask(task);
   }
 
-  /** 附加磁盘已落盘的正式输出元信息（重启后无需改表结构即可恢复 outputRef）。 */
+  /** 附加持久化的或磁盘已落盘的正式输出元信息（兼容第五轮未落库的历史记录）。 */
   private withOutputRef(task: StoredAgentTask): AgentTaskRecord {
     const record = publicAgentTask(task);
+    if (record.outputRef) return record;
     const ref = readTaskOutputMeta(this.options.home, task.sessionId, task.id);
     return ref ? { ...record, outputRef: ref } : record;
   }
 
-  /** 读取任务完整正式输出（若已落盘则读取并校验 SHA-256，否则返回内联摘要）。 */
+  /** 读取任务完整正式输出（持久引用存在时严格校验 SHA-256，损坏/缺失绝不回退预览）。 */
   readTaskOutput(sessionId: string, taskId: string): string {
     const task = this.ownedTask(sessionId, taskId);
-    return readStoredTaskOutput(this.options.home, sessionId, taskId, task.summary);
+    return readStoredTaskOutput(this.options.home, sessionId, taskId, task.summary, task.outputRef);
   }
 
-  /** 按字符偏移读取任务正式输出分片。 */
+  /** 按 UTF-16 码元偏移读取任务正式输出分片（内联与落盘统一语义，落盘按块索引按需读取）。 */
   readTaskOutputSlice(sessionId: string, taskId: string, offset: number, length: number): string {
-    this.ownedTask(sessionId, taskId);
-    return readStoredTaskOutputSlice(this.options.home, sessionId, taskId, offset, length);
+    const task = this.ownedTask(sessionId, taskId);
+    return readStoredTaskOutputSlice(this.options.home, sessionId, taskId, offset, length, task.summary, task.outputRef);
   }
 
   /** 获取任务已落盘正式输出引用（若未落盘则返回 undefined）。 */
   getTaskOutputRef(sessionId: string, taskId: string): TaskOutputRef | undefined {
-    this.ownedTask(sessionId, taskId);
-    return readTaskOutputMeta(this.options.home, sessionId, taskId);
+    const task = this.ownedTask(sessionId, taskId);
+    return task.outputRef ?? readTaskOutputMeta(this.options.home, sessionId, taskId);
   }
 
   private turnEvent(task: StoredAgentTask) {
@@ -744,6 +745,7 @@ export class OrchestratorEngine {
   }
 
   private async complete(work: Work, patch: Pick<StoredAgentTask, 'status' | 'summary' | 'errorMessage' | 'files'> &
+    Partial<Pick<StoredAgentTask, 'outputRef' | 'usage' | 'outOfScopeFiles'>> &
     Partial<typeof clearedWorktree>) {
     const finishedAt = now();
     const eventId = randomUUID();
@@ -1380,6 +1382,7 @@ export class OrchestratorEngine {
       }
       try {
         await this.complete(work, { status: 'completed', summary: finalSummary, errorMessage: null, files,
+          ...(finalizedOutput.persisted ? { outputRef: finalizedOutput.outputRef } : {}),
           ...(usage && { usage }), ...(outOfScopeFiles.length && { outOfScopeFiles }),
           ...(!files.length && clearedWorktree) });
       } catch (error) {

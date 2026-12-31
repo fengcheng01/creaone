@@ -381,10 +381,11 @@ export type StoredAgentTask = AgentTaskRecord & {
   worktreeRepoId?: string | null;
   worktreeInstanceId?: string | null;
 };
-type AgentTaskRow = Omit<StoredAgentTask, 'files' | 'draft' | 'usage' | 'fileScope' | 'outOfScopeFiles' | 'modelSource' | 'sharedConnectionId' | 'providerName' | 'connectionName'> & {
+type AgentTaskRow = Omit<StoredAgentTask, 'files' | 'draft' | 'usage' | 'fileScope' | 'outOfScopeFiles' | 'modelSource' | 'sharedConnectionId' | 'providerName' | 'connectionName' | 'outputRef'> & {
   filesJson: string; draftJson: string | null;
   usageJson: string | null; fileScopeJson: string | null; outOfScopeFilesJson: string | null; approvalCount: number;
   modelSource: string | null; sharedConnectionId: string | null; providerName: string | null; connectionName: string | null;
+  outputRefJson: string | null;
 };
 type CreateAgentTask = Pick<StoredAgentTask, 'id' | 'sessionId' | 'parentTurnId' | 'masterHarness' | 'workerHarness' |
   'role' | 'taskPrompt' | 'mode' | 'modelId'> & Pick<StoredAgentTask, 'fileScope' | 'modelSource' | 'sharedConnectionId' | 'providerName' | 'connectionName'>;
@@ -395,14 +396,15 @@ const taskColumns = 'id, session_id AS sessionId, parent_turn_id AS parentTurnId
   'error_message AS errorMessage, files_json AS filesJson, created_at AS createdAt, started_at AS startedAt, ' +
   'finished_at AS finishedAt, merged_at AS mergedAt, draft_json AS draftJson, usage_json AS usageJson, ' +
   'file_scope_json AS fileScopeJson, out_of_scope_files_json AS outOfScopeFilesJson, approval_count AS approvalCount, denial_reason AS denialReason, ' +
-  'model_source AS modelSource, shared_connection_id AS sharedConnectionId, provider_name AS providerName, connection_name AS connectionName';
+  'model_source AS modelSource, shared_connection_id AS sharedConnectionId, provider_name AS providerName, connection_name AS connectionName, ' +
+  'output_ref_json AS outputRefJson';
 const mutableTaskColumns = {
   status: 'status', worktreePath: 'worktree_path', worktreeBranch: 'worktree_branch', baseTree: 'base_tree',
   worktreeRepoId: 'worktree_repo_id', worktreeInstanceId: 'worktree_instance_id',
   summary: 'summary', errorMessage: 'error_message', files: 'files_json', startedAt: 'started_at',
   finishedAt: 'finished_at', mergedAt: 'merged_at', draft: 'draft_json',
   usage: 'usage_json', fileScope: 'file_scope_json', outOfScopeFiles: 'out_of_scope_files_json',
-  approvalCount: 'approval_count', denialReason: 'denial_reason',
+  approvalCount: 'approval_count', denialReason: 'denial_reason', outputRef: 'output_ref_json',
 } as const;
 
 type WorkflowJsonKey = 'profileSnapshot' | 'reviews' | 'reviewAttempts' | 'stages' | 'checkpointIds' | 'recoveryRecords' | 'planApproval' | 'attachments';
@@ -460,12 +462,13 @@ function parseJsonColumn<T>(value: string | null): T | undefined {
 
 function taskValue({
   filesJson, draftJson, usageJson, fileScopeJson, outOfScopeFilesJson, approvalCount,
-  modelSource, sharedConnectionId, providerName, connectionName, ...task
+  modelSource, sharedConnectionId, providerName, connectionName, outputRefJson, ...task
 }: AgentTaskRow): StoredAgentTask {
   const draft = draftJson ? JSON.parse(draftJson) as StoredAgentTask['draft'] : undefined;
   const usage = parseJsonColumn<StoredAgentTask['usage']>(usageJson);
   const fileScope = parseJsonColumn<string[]>(fileScopeJson);
   const outOfScopeFiles = parseJsonColumn<string[]>(outOfScopeFilesJson);
+  const outputRef = parseJsonColumn<StoredAgentTask['outputRef']>(outputRefJson);
   const source = modelSource === 'native' || modelSource === 'creaone' ? modelSource : undefined;
   return {
     ...task, approvalCount: Number.isInteger(approvalCount) && approvalCount >= 0 ? approvalCount : 0,
@@ -477,6 +480,7 @@ function taskValue({
     ...(connectionName ? { connectionName } : {}),
     ...(draft ? { draft } : {}), ...(usage ? { usage } : {}), ...(fileScope ? { fileScope } : {}),
     ...(outOfScopeFiles ? { outOfScopeFiles } : {}),
+    ...(outputRef ? { outputRef } : {}),
   };
 }
 
@@ -2150,7 +2154,7 @@ export class Store extends DatabaseConnection {
     if (keys.length) {
       const jsonKeys = new Set<string>(['usage', 'fileScope', 'outOfScopeFiles']);
       this.run('UPDATE agent_tasks SET ' + keys.map(key => mutableTaskColumns[key] + '=?').join(',') + ' WHERE id=?',
-        ...keys.map(key => key === 'draft' ? (patch.draft ? JSON.stringify(patch.draft) : null)
+        ...keys.map(key => key === 'draft' || key === 'outputRef' ? (patch[key] ? JSON.stringify(patch[key]) : null)
           : key === 'files' || jsonKeys.has(key) ? JSON.stringify(patch[key])
           : patch[key] as string | number | null), taskId);
     }

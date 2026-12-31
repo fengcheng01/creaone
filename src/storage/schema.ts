@@ -258,7 +258,8 @@ const schema = /* sql */ `
     started_at TEXT,
     finished_at TEXT,
     merged_at TEXT,
-    draft_json TEXT
+    draft_json TEXT,
+    output_ref_json TEXT
   );
   CREATE INDEX IF NOT EXISTS agent_tasks_active ON agent_tasks(session_id) WHERE status IN ('queued','running');
   CREATE INDEX IF NOT EXISTS agent_tasks_session ON agent_tasks(session_id, created_at DESC);
@@ -1599,6 +1600,8 @@ export function migrate(db: DatabaseSync): void {
       // 脱敏模型路由审计字段（不含 API Key 或 relay token）。
       model_source: 'TEXT', shared_connection_id: 'TEXT',
       provider_name: 'TEXT', connection_name: 'TEXT',
+      // 正式输出分块落盘引用与 SHA-256 摘要，严格区分内联结果与已落盘任务。
+      output_ref_json: 'TEXT',
     });
     addMissingColumns(db, 'workflow_runs', {
       recovery_records_json: "TEXT NOT NULL DEFAULT '[]'", graph_snapshot_json: 'TEXT', runtime_visual_json: 'TEXT',
