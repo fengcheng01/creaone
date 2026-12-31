@@ -2133,6 +2133,41 @@ function p22Trace(scope, stage) {
   if (process.env.GITHUB_ACTIONS) console.error(`[p22:${scope}] ${stage}`);
 }
 
+function waitForP22ToolStart({ session, events, emitter }, toolStarted, turnId, timeoutMs = 10_000) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer;
+    const describe = event => JSON.stringify({
+      type: event.type,
+      code: event.data?.code,
+      message: event.data?.message,
+      finishReason: event.data?.finishReason,
+      turnId: event.data?.turnId,
+    });
+    const onTerminal = event => {
+      if (event.data?.sessionId !== session.id || event.data?.turnId !== turnId) return;
+      finish(reject, new Error(`工具启动前轮次已经结束: ${describe(event)}`));
+    };
+    const finish = (callback, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      emitter.off('terminal', onTerminal);
+      callback(value);
+    };
+    timer = setTimeout(() => {
+      const observed = events.filter(event => event.data?.turnId === turnId)
+        .slice(-10).map(describe).join(' | ');
+      finish(reject, new Error(`等待工具启动超时；已观察事件: ${observed || '无'}`));
+    }, timeoutMs);
+    emitter.on('terminal', onTerminal);
+    const terminal = events.find(event =>
+      (event.type === 'turn_completed' || event.type === 'turn_error') && event.data?.turnId === turnId);
+    if (terminal) onTerminal(terminal);
+    toolStarted.promise.then(() => finish(resolve), error => finish(reject, error));
+  });
+}
+
 async function createP22GitRouterFixture(t, { onStubbornWrite, modelFactory, traceScope = 'fixture' }) {
   const [{ EventEmitter }, { MockLanguageModelV3, simulateReadableStream }, { AgentLoop },
     { resolveDefaultMaxOutputTokens }, { Store }, { Snapshots }, { GitCheckpoints },
@@ -2181,6 +2216,9 @@ async function createP22GitRouterFixture(t, { onStubbornWrite, modelFactory, tra
   const publish = (type, payload) => {
     events.push({ type, data: payload });
     emitter.emit(type, payload);
+    if (type === 'turn_error' || type === 'tool_call' || type === 'approval_required') {
+      p22Trace(traceScope, `${type}${payload?.message ? `: ${payload.message}` : ''}`);
+    }
     if (type === 'turn_completed' || type === 'turn_error') emitter.emit('terminal', { type, data: payload });
   };
   let currentTurnId = '';
@@ -2348,7 +2386,7 @@ test('P2-2：迟到写工具成功后在解锁前完成检查点结算与跟踪�
   setCurrentTurnId(first.turnId);
   await first.ready;
   p22Trace('late_ok', 'first_ready');
-  await toolStarted.promise;
+  await waitForP22ToolStart(fixture, toolStarted, first.turnId);
   p22Trace('late_ok', 'tool_started');
 
   assert.equal(await router.abort(session.id, first.turnId), true);
@@ -2444,7 +2482,7 @@ test('P2-2：迟到写工具拒绝退出后清理空检查点与跟踪并安全�
   setCurrentTurnId(first.turnId);
   await first.ready;
   p22Trace('late_fail', 'first_ready');
-  await toolStarted.promise;
+  await waitForP22ToolStart(fixture, toolStarted, first.turnId);
   p22Trace('late_fail', 'tool_started');
   await router.abort(session.id, first.turnId);
   p22Trace('late_fail', 'abort_requested');
@@ -2531,7 +2569,7 @@ test('P2-2：迟到结算写库双失败仍清理跟踪并解锁；重启 recove
   setCurrentTurnId(first.turnId);
   await first.ready;
   p22Trace('late_dbfail', 'first_ready');
-  await toolStarted.promise;
+  await waitForP22ToolStart(fixture, toolStarted, first.turnId);
   p22Trace('late_dbfail', 'tool_started');
   await router.abort(session.id, first.turnId);
   p22Trace('late_dbfail', 'abort_requested');
