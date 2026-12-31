@@ -175,10 +175,6 @@ function AssistantSettingsDialog({
     defaultProviderId: profile.defaultProviderId,
     defaultModelId: profile.defaultModelId,
     defaultModelSource: profile.defaultModelSource,
-    dailyDurationMin: profile.dailyDurationMsBudget ? String(Math.round(profile.dailyDurationMsBudget / 60_000)) : "",
-    dailyCostBudgetUsd: String(profile.dailyCostBudgetUsd ?? ""),
-    proactiveDailyCap: String(profile.proactiveDailyCap),
-    budgetExceededAction: profile.budgetExceededAction,
     ambientMemoryEnabled: profile.ambientMemoryEnabled,
     proactiveEnabled: profile.proactiveEnabled,
     memoryUpkeepEnabled: profile.memoryUpkeepEnabled,
@@ -245,12 +241,6 @@ function AssistantSettingsDialog({
       { id: "pi", label: "Pi" },
     ];
   }, [harnesses]);
-  const [dailyDurationMin, setDailyDurationMin] = useState(
-    profile.dailyDurationMsBudget ? String(Math.round(profile.dailyDurationMsBudget / 60_000)) : "",
-  );
-  const [dailyCostBudgetUsd, setDailyCostBudgetUsd] = useState(String(profile.dailyCostBudgetUsd ?? ""));
-  const [proactiveDailyCap, setProactiveDailyCap] = useState(String(profile.proactiveDailyCap));
-  const [budgetExceededAction, setBudgetExceededAction] = useState(profile.budgetExceededAction);
   const [ambientMemoryEnabled, setAmbientMemoryEnabled] = useState(profile.ambientMemoryEnabled);
   const [proactiveEnabled, setProactiveEnabled] = useState(profile.proactiveEnabled);
   const [memoryUpkeepEnabled, setMemoryUpkeepEnabled] = useState(profile.memoryUpkeepEnabled);
@@ -297,16 +287,6 @@ function AssistantSettingsDialog({
         patch.defaultModelId = chosenSpec.modelId;
         patch.defaultModelSource = chosenSpec.modelSource;
       }
-      if (dailyDurationMin.trim() !== snap.dailyDurationMin) {
-        patch.dailyDurationMsBudget = dailyDurationMin.trim() ? Number(dailyDurationMin) * 60_000 : null;
-      }
-      if (dailyCostBudgetUsd.trim() !== snap.dailyCostBudgetUsd) {
-        patch.dailyCostBudgetUsd = dailyCostBudgetUsd.trim() ? Number(dailyCostBudgetUsd) : null;
-      }
-      if (proactiveDailyCap !== snap.proactiveDailyCap) {
-        patch.proactiveDailyCap = Number(proactiveDailyCap) || 0;
-      }
-      if (budgetExceededAction !== snap.budgetExceededAction) patch.budgetExceededAction = budgetExceededAction;
       if (ambientMemoryEnabled !== snap.ambientMemoryEnabled) patch.ambientMemoryEnabled = ambientMemoryEnabled;
       if (proactiveEnabled !== snap.proactiveEnabled) patch.proactiveEnabled = proactiveEnabled;
       if (memoryUpkeepEnabled !== snap.memoryUpkeepEnabled) patch.memoryUpkeepEnabled = memoryUpkeepEnabled;
@@ -458,51 +438,6 @@ function AssistantSettingsDialog({
             </div>
 
             <div className="pa-setting-group">
-              <h4 className="pa-setting-group-title">预算与主动行为</h4>
-              <div className="pa-setting-rows">
-                <label className="pa-setting-row">
-                  <span className="pa-setting-label">
-                    <strong>每日时长上限（分钟）</strong>
-                    <small>累计单日执行时长预算</small>
-                  </span>
-                  <span className="pa-setting-control">
-                    <input className="pa-input" type="number" min={1} value={dailyDurationMin} onChange={(e) => setDailyDurationMin(e.target.value)} />
-                  </span>
-                </label>
-                <label className="pa-setting-row">
-                  <span className="pa-setting-label">
-                    <strong>每日成本上限（USD）</strong>
-                    <small>支持 0.01 精度配置</small>
-                  </span>
-                  <span className="pa-setting-control">
-                    <input className="pa-input" type="number" min={0.01} step={0.01} value={dailyCostBudgetUsd} onChange={(e) => setDailyCostBudgetUsd(e.target.value)} />
-                  </span>
-                </label>
-                <label className="pa-setting-row">
-                  <span className="pa-setting-label">
-                    <strong>主动守望每日最高次数</strong>
-                    <small>设为 0 可禁止自动主动检查</small>
-                  </span>
-                  <span className="pa-setting-control">
-                    <input className="pa-input" type="number" min={0} value={proactiveDailyCap} onChange={(e) => setProactiveDailyCap(e.target.value)} />
-                  </span>
-                </label>
-                <label className="pa-setting-row">
-                  <span className="pa-setting-label">
-                    <strong>超限处理策略</strong>
-                    <small>达到任一预算上限后的降级行为</small>
-                  </span>
-                  <span className="pa-setting-control">
-                    <select className="pa-select" value={budgetExceededAction} onChange={(e) => setBudgetExceededAction(e.target.value as "block_new" | "pause_proactive")}>
-                      <option value="pause_proactive">仅暂停主动守望与整理</option>
-                      <option value="block_new">暂停主动与新任务</option>
-                    </select>
-                  </span>
-                </label>
-              </div>
-            </div>
-
-            <div className="pa-setting-group">
               <h4 className="pa-setting-group-title">记忆与自动化</h4>
               <div className="pa-setting-rows">
                 <label className="pa-check-item">
@@ -515,7 +450,7 @@ function AssistantSettingsDialog({
                 </label>
                 <label className="pa-check-item">
                   <input type="checkbox" checked={memoryUpkeepEnabled} onChange={(e) => setMemoryUpkeepEnabled(e.target.checked)} />
-                  <span>启用定期整理记忆（仅在预算充足时生成建议）</span>
+                  <span>启用定期整理记忆（按后台调度周期自动整理过期与重复记忆）</span>
                 </label>
               </div>
             </div>
@@ -934,12 +869,11 @@ export function PersonalAssistantPage() {
         <div className="pa-usage-strip" aria-label="今日用量统计">
           <span>今日 Token：<strong>{usage.totalTokens}</strong></span>
           <span>调用：<strong>{usage.calls}</strong></span>
-          <span>主动任务：<strong>{usage.proactiveRuns}</strong>{profile ? ` / ${profile.proactiveDailyCap}` : ""}</span>
+          <span>主动任务：<strong>{usage.proactiveRuns}</strong></span>
           {hasCostSummaryData(usage.costSummary)
             ? (
               <span>
                 估算费用：<strong>{formatMultiCurrencyCostSummary(usage.costSummary, costDisplay)}</strong>
-                {profile?.dailyCostBudgetUsd ? ` / ${formatDisplayAmount(profile.dailyCostBudgetUsd, "USD", costDisplay)}` : ""}
               </span>
             )
             : usage.costIncomplete
@@ -947,17 +881,14 @@ export function PersonalAssistantPage() {
                 <span>
                   {(usage.knownCostUsd ?? 0) > 0
                     ? `已知成本：≥ ${formatDisplayAmount(usage.knownCostUsd ?? 0, "USD", costDisplay)}（部分未知）`
-                    : "成本不完整（部分调用未知）"}
-                  {profile?.dailyCostBudgetUsd ? ` / ${formatDisplayAmount(profile.dailyCostBudgetUsd, "USD", costDisplay)}` : ""}
+                    : "费用未知（部分调用未计价）"}
                 </span>
               )
               : usage.costUsd !== null && (
                 <span>
                   估算费用：<strong>{formatDisplayAmount(usage.costUsd, "USD", costDisplay)}</strong>
-                  {profile?.dailyCostBudgetUsd ? ` / ${formatDisplayAmount(profile.dailyCostBudgetUsd, "USD", costDisplay)}` : ""}
                 </span>
               )}
-          {usage.exceeded && <span className="pa-usage-alert">已达预算上限</span>}
         </div>
       )}
 

@@ -755,6 +755,10 @@ const schema = /* sql */ `
     enabled INTEGER NOT NULL DEFAULT 1,
     next_due_at TEXT,
     cursor_generation INTEGER NOT NULL DEFAULT 0,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    cooldown_until TEXT,
+    last_failure_at TEXT,
+    last_notified_occurrence_key TEXT,
     last_result_json TEXT,
     request_fingerprint TEXT,
     idempotency_key TEXT UNIQUE,
@@ -1308,6 +1312,10 @@ export function migrate(db: DatabaseSync): void {
     });
     addMissingColumns(db, 'assistant_watches', {
       request_fingerprint: 'TEXT',
+      consecutive_failures: 'INTEGER NOT NULL DEFAULT 0',
+      cooldown_until: 'TEXT',
+      last_failure_at: 'TEXT',
+      last_notified_occurrence_key: 'TEXT',
     });
     db.exec(`CREATE INDEX IF NOT EXISTS execution_runs_queue_item ON execution_runs(queue_item_id) WHERE queue_item_id IS NOT NULL;`);
     db.prepare(`INSERT OR IGNORE INTO assistant_profile(
@@ -1342,6 +1350,27 @@ export function migrate(db: DatabaseSync): void {
         SET daily_duration_ms_budget=NULL
         WHERE id='default' AND user_configured_duration_budget=0 AND daily_duration_ms_budget=3600000;`);
       db.prepare("INSERT OR REPLACE INTO app_settings(key, value_json) VALUES ('assistant-remove-legacy-default-budget-v2', '1'), ('assistant-remove-token-call-budget-v1', '1')").run();
+    }
+    const assistantRetireDailyQuotasMigration = db.prepare(
+      "SELECT 1 AS migrated FROM app_settings WHERE key='assistant-retire-daily-quotas-v3'",
+    ).get();
+    if (!assistantRetireDailyQuotasMigration) {
+      // 先将旧版“配额设为 0 代表停用”的意图迁移到独立启停开关，避免升级后静默复活后台任务；
+      // 随后清空全部历史每日 Token、调用次数、时长和成本限额，保留统计与表结构。
+      db.exec(`UPDATE assistant_profile
+        SET proactive_enabled=0
+        WHERE proactive_daily_cap=0 AND proactive_enabled=1;`);
+      db.exec(`UPDATE assistant_profile
+        SET memory_upkeep_enabled=0, next_memory_upkeep_at=NULL
+        WHERE memory_upkeep_daily_cap=0 AND memory_upkeep_enabled=1;`);
+      db.exec(`UPDATE assistant_profile
+        SET daily_token_budget=NULL,
+            daily_call_budget=NULL,
+            daily_duration_ms_budget=NULL,
+            daily_cost_budget_usd=NULL,
+            user_configured_cost_budget=0,
+            user_configured_duration_budget=0;`);
+      db.prepare("INSERT OR REPLACE INTO app_settings(key, value_json) VALUES ('assistant-retire-daily-quotas-v3', '1')").run();
     }
     const assistantDefaultNameMigration = db.prepare(
       "SELECT 1 AS migrated FROM app_settings WHERE key='assistant-default-name-v1'",

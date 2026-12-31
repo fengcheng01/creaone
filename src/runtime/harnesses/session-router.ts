@@ -816,10 +816,6 @@ export class SessionRouter {
         this.store.run('DELETE FROM session_harness_bindings WHERE session_id=?', id);
         throw new ApiError(40301, '该话题绑定的项目授权已被撤销，请重新授权或新建独立话题');
       }
-      const usage = assistantRepo.getDailyUsageSummary();
-      if (usage.exceeded && assistantProfile.budgetExceededAction === 'block_new') {
-        throw new ApiError(42901, `个人助手今日用量已达预算上限：${usage.reasons.join('；')}`);
-      }
     }
     // 按需加载的工具组在受理前核对：不可用的直接拒绝，不让轮次开始后才发现。
     const toolGroups = [...resolveToolGroups(this.store.extensions().plugins, input.toolGroups)];
@@ -854,10 +850,6 @@ export class SessionRouter {
         }
         if (profile.permissionCap === 'read_only') {
           throw new ApiError(40301, '个人助手权限已降级为只读保护，已阻断写入任务执行');
-        }
-        const usage = repo.getDailyUsageSummary();
-        if (usage.exceeded && profile.budgetExceededAction === 'block_new') {
-          throw new ApiError(42901, `个人助手今日用量已达预算上限：${usage.reasons.join('；')}`);
         }
       }
     }

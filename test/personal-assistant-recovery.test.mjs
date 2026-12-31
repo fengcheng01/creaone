@@ -528,8 +528,9 @@ test('P04：预检结果保存失败后改名/暂停/删除守望，恢复后 A 
       END;
     `);
     await assert.rejects(() => svc.tickWatches(), /p04_eval_write_failed/);
-    assert.equal(svc.repository.getWatch(wB.id).enabled, true);
-    assert.equal(onceStarts, 0);
+    // 已移除每日次数配额：独立计划 B 不受 A 的故障阻断，直接执行恰好一次并正常结束。
+    assert.equal(onceStarts, 1);
+    assert.equal(svc.repository.getWatch(wB.id).enabled, false);
 
     if (action === 'rename') {
       svc.updateWatch(wA.id, { title: 'P04-A-renamed', expectedRevision: svc.repository.getWatch(wA.id).revision });
@@ -539,15 +540,15 @@ test('P04：预检结果保存失败后改名/暂停/删除守望，恢复后 A 
       svc.deleteWatch(wA.id);
     }
 
-    // 解除故障并再次 tickWatches：A 自动收口为 abandoned/waived 并清除轮次绑定，B 自动执行恰好一次并占自身 1 次额度。
+    // 解除故障并再次 tickWatches：A 自动收口为 abandoned/waived 并清除轮次绑定，B 不重复执行。
     store.run('DROP TRIGGER fail_p04_eval');
     await svc.tickWatches();
     const occA = store.get('SELECT phase, usage_state, runtime_turn_id FROM assistant_watch_occurrences WHERE watch_id=?', wA.id);
     assert.equal(occA.phase, 'abandoned', `${action}：A 恢复后应标记 abandoned`);
-    assert.equal(occA.usage_state, 'waived', `${action}：A 恢复后必须豁免不占当日额度`);
+    assert.equal(occA.usage_state, 'waived', `${action}：A 恢复后必须豁免不占当日统计`);
     assert.equal(occA.runtime_turn_id, null, `${action}：A 豁免后应清除未启动的轮次绑定`);
-    assert.equal(onceStarts, 1, `${action}：B 必须自动执行恰好一次`);
-    assert.equal(svc.repository.getDailyUsageSummary(new Date(nowMs)).proactiveRuns, 1, `${action}：当日唯一主动额度占用必须来自 B`);
+    assert.equal(onceStarts, 1, `${action}：B 仅执行恰好一次`);
+    assert.equal(svc.repository.getDailyUsageSummary(new Date(nowMs)).proactiveRuns, 1, `${action}：当日主动统计仅来自 B`);
     assert.equal(
       store.get("SELECT count(*) AS cnt FROM assistant_watch_occurrences WHERE watch_id=? AND usage_state='pending'", wA.id).cnt,
       0,

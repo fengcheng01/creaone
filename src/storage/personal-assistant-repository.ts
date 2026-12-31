@@ -778,6 +778,10 @@ type WatchRow = {
   enabled: number;
   nextDueAt: string | null;
   cursorGeneration: number;
+  consecutiveFailures?: number;
+  cooldownUntil?: string | null;
+  lastFailureAt?: string | null;
+  lastNotifiedOccurrenceKey?: string | null;
   lastResultJson: string | null;
   requestFingerprint: string | null;
   idempotencyKey: string | null;
@@ -822,13 +826,6 @@ function mapProfile(row: ProfileRow): AssistantProfile {
     permissionCap: row.permissionCap,
     authorizedWorkspaceIds: safeJson<string[]>(row.authorizedWorkspaceIdsJson, []),
     timezone: row.timezone,
-    dailyTokenBudget: row.dailyTokenBudget,
-    dailyCallBudget: row.dailyCallBudget,
-    dailyDurationMsBudget: row.dailyDurationMsBudget,
-    dailyCostBudgetUsd: row.dailyCostBudgetUsd,
-    budgetExceededAction: row.budgetExceededAction,
-    proactiveDailyCap: row.proactiveDailyCap,
-    memoryUpkeepDailyCap: row.memoryUpkeepDailyCap,
     ambientMemoryEnabled: Boolean(row.ambientMemoryEnabled),
     proactiveEnabled: Boolean(row.proactiveEnabled),
     memoryUpkeepEnabled: Boolean(row.memoryUpkeepEnabled),
@@ -910,6 +907,10 @@ function mapWatch(row: WatchRow): AssistantWatch {
     enabled: Boolean(row.enabled),
     nextDueAt: row.nextDueAt,
     cursorGeneration: row.cursorGeneration,
+    consecutiveFailures: Number(row.consecutiveFailures ?? 0),
+    cooldownUntil: row.cooldownUntil ?? null,
+    lastFailureAt: row.lastFailureAt ?? null,
+    lastNotifiedOccurrenceKey: row.lastNotifiedOccurrenceKey ?? null,
     lastResult: row.lastResultJson ? safeJson<Record<string, unknown>>(row.lastResultJson, {}) : null,
     idempotencyKey: row.idempotencyKey,
     revision: row.revision,
@@ -985,6 +986,8 @@ const WATCH_SELECT = `SELECT
   watch_condition_json AS watchConditionJson, check_mode AS checkMode,
   notify_policy AS notifyPolicy, catch_up_policy AS catchUpPolicy,
   enabled, next_due_at AS nextDueAt, cursor_generation AS cursorGeneration,
+  consecutive_failures AS consecutiveFailures, cooldown_until AS cooldownUntil,
+  last_failure_at AS lastFailureAt, last_notified_occurrence_key AS lastNotifiedOccurrenceKey,
   last_result_json AS lastResultJson, request_fingerprint AS requestFingerprint,
   idempotency_key AS idempotencyKey,
   revision, created_at AS createdAt, updated_at AS updatedAt
@@ -1078,21 +1081,14 @@ export class PersonalAssistantRepository {
         : current.nextMemoryUpkeepAt
           ? current.nextMemoryUpkeepAt
           : new Date(nowDate.getTime() + Math.max(1_000, upkeepIntervalMs)).toISOString();
-      const nextUserConfiguredCostBudget = input.dailyCostBudgetUsd !== undefined
-        ? (input.dailyCostBudgetUsd !== null ? 1 : 0)
-        : (currentRow.userConfiguredCostBudget ? 1 : 0);
-      const nextUserConfiguredDurationBudget = input.dailyDurationMsBudget !== undefined
-        ? (input.dailyDurationMsBudget !== null ? 1 : 0)
-        : (currentRow.userConfiguredDurationBudget ? 1 : 0);
       const now = nowDate.toISOString();
       this.store.run(
         `UPDATE assistant_profile SET
           name=?, avatar=?, style_prompt=?,
           default_harness_id=?, default_provider_id=?, default_model_id=?, default_model_source=?, default_reasoning=?,
           permission_cap=?, authorized_workspace_ids_json=?, timezone=?,
-          daily_token_budget=?, daily_call_budget=?, daily_duration_ms_budget=?, daily_cost_budget_usd=?,
-          user_configured_cost_budget=?, user_configured_duration_budget=?,
-          budget_exceeded_action=?, proactive_daily_cap=?, memory_upkeep_daily_cap=?,
+          daily_token_budget=NULL, daily_call_budget=NULL, daily_duration_ms_budget=NULL, daily_cost_budget_usd=NULL,
+          user_configured_cost_budget=0, user_configured_duration_budget=0,
           ambient_memory_enabled=?, proactive_enabled=?, memory_upkeep_enabled=?,
           next_memory_upkeep_at=?,
           revision=revision+1, updated_at=?
@@ -1108,15 +1104,6 @@ export class PersonalAssistantRepository {
         nextPermissionCap,
         JSON.stringify(nextAuthorized),
         input.timezone ?? current.timezone,
-        null, // 已彻底移除 Bot 每日 Token 硬上限
-        null, // 已彻底移除 Bot 每日调用次数硬上限
-        input.dailyDurationMsBudget !== undefined ? input.dailyDurationMsBudget : current.dailyDurationMsBudget,
-        input.dailyCostBudgetUsd !== undefined ? input.dailyCostBudgetUsd : current.dailyCostBudgetUsd,
-        nextUserConfiguredCostBudget,
-        nextUserConfiguredDurationBudget,
-        input.budgetExceededAction ?? current.budgetExceededAction,
-        input.proactiveDailyCap ?? current.proactiveDailyCap,
-        input.memoryUpkeepDailyCap ?? current.memoryUpkeepDailyCap,
         (input.ambientMemoryEnabled ?? current.ambientMemoryEnabled) ? 1 : 0,
         (input.proactiveEnabled ?? current.proactiveEnabled) ? 1 : 0,
         nextUpkeepEnabled ? 1 : 0,
@@ -1630,12 +1617,16 @@ export class PersonalAssistantRepository {
       const info = this.store.run(
         `UPDATE assistant_watches SET
           enabled=?, next_due_at=?, watch_condition_json=?, last_result_json=?,
+          consecutive_failures=CASE WHEN ? THEN 0 ELSE consecutive_failures END,
+          cooldown_until=CASE WHEN ? THEN NULL ELSE cooldown_until END,
           revision=revision+1, updated_at=?
          WHERE id=? AND revision=? ${input.requireEnabled ? 'AND enabled=1' : ''}`,
         nextEnabled ? 1 : 0,
         nextEnabled ? input.nextDueAt : null,
         JSON.stringify(nextCondition),
         JSON.stringify(input.lastResult),
+        input.skipRun ? 0 : 1,
+        input.skipRun ? 0 : 1,
         now, existing.id, existing.revision,
       );
       if (Number(info.changes) !== 1) {
@@ -1716,13 +1707,27 @@ export class PersonalAssistantRepository {
         summary: input.summary ?? input.error, runId,
         evidence: input.evidence ?? null,
       };
+      // 单任务连续失败指数退避（30s 起，上限 30m），仅冷却故障任务本身，绝不阻断其他独立计划。
+      const nextFailures = (existing.consecutiveFailures ?? 0) + 1;
+      const cooldownMs = Math.min(30 * 60_000, 30_000 * Math.pow(2, Math.min(nextFailures - 1, 6)));
+      const cooldownUntilMs = nowDate.getTime() + cooldownMs;
+      const cooldownUntilIso = new Date(cooldownUntilMs).toISOString();
+      const baseNextDueMs = input.nextDueAt ? Date.parse(input.nextDueAt) : NaN;
+      const effectiveNextDueAt = (expired || existing.rule.scheduleType === 'once' || !input.nextDueAt)
+        ? null
+        : new Date(Math.max(Number.isFinite(baseNextDueMs) ? baseNextDueMs : cooldownUntilMs, cooldownUntilMs)).toISOString();
       const info = this.store.run(
         `UPDATE assistant_watches SET
-          enabled=?, next_due_at=?, last_result_json=?, revision=revision+1, updated_at=?
+          enabled=?, next_due_at=?, last_result_json=?,
+          consecutive_failures=?, cooldown_until=?, last_failure_at=?,
+          revision=revision+1, updated_at=?
          WHERE id=? AND revision=? AND enabled=1`,
         (expired || existing.rule.scheduleType === 'once' || !input.nextDueAt) ? 0 : 1,
-        (expired || existing.rule.scheduleType === 'once' || !input.nextDueAt) ? null : input.nextDueAt,
-        JSON.stringify(lastResult),
+        effectiveNextDueAt,
+        JSON.stringify({ ...lastResult, consecutiveFailures: nextFailures, cooldownUntil: cooldownUntilIso }),
+        nextFailures,
+        cooldownUntilIso,
+        now,
         now, existing.id, existing.revision,
       );
       if (Number(info.changes) !== 1) return { recorded: false, stale: true, watch: this.getWatch(watchId) };
@@ -3007,19 +3012,19 @@ export class PersonalAssistantRepository {
         }
         throw new ApiError(40301, '守望关联项目授权已被撤销，已自动暂停');
       }
-      // 幂等检查：相同 occurrenceKey 已生成过运行记录则直接跳过，不重复通知。
+      // 幂等检查：相同 occurrenceKey 已生成过运行记录或已通知过则直接跳过，不重复通知。
       const dupRun = this.store.get<{ id: string }>(
         'SELECT id FROM execution_runs WHERE idempotency_key=? LIMIT 1', input.occurrenceKey,
       );
-      if (dupRun) {
-        const dupOutbox = this.store.get<{ id: string }>(
+      if (dupRun || watch.lastNotifiedOccurrenceKey === input.occurrenceKey) {
+        const dupOutbox = dupRun ? this.store.get<{ id: string }>(
           'SELECT id FROM execution_outbox WHERE run_id=? LIMIT 1', dupRun.id,
-        );
+        ) : undefined;
         return {
           watch,
           triggered: false,
           duplicate: true,
-          runId: dupRun.id,
+          ...(dupRun ? { runId: dupRun.id } : {}),
           outboxId: dupOutbox?.id,
           stopped: !watch.enabled,
         };
@@ -3082,11 +3087,13 @@ export class PersonalAssistantRepository {
       const info = this.store.run(
         `UPDATE assistant_watches SET
           enabled=?, next_due_at=?, watch_condition_json=?, cursor_generation=cursor_generation+1,
+          consecutive_failures=0, cooldown_until=NULL, last_notified_occurrence_key=?,
           last_result_json=?, revision=revision+1, updated_at=?
          WHERE id=? AND revision=? ${isScheduled ? 'AND enabled=1' : ''}`,
         nextEnabled ? 1 : 0,
         nextDueAt,
         JSON.stringify(nextCondition),
+        input.occurrenceKey,
         JSON.stringify(lastResult),
         now, watch.id, watch.revision,
       );
@@ -3656,11 +3663,6 @@ export class PersonalAssistantRepository {
         if (profile.permissionCap === 'read_only') {
           throw new ApiError(40301, '当前助手权限上限为只读保护，无法启动项目写入任务');
         }
-        // P1-07：确认项目任务草案同样受 block_new 预算门禁约束。
-        const usage = this.getDailyUsageSummary(nowDate);
-        if (usage.exceeded && profile.budgetExceededAction === 'block_new') {
-          throw new ApiError(42901, `已达今日预算上限：${usage.reasons.join('；')}`);
-        }
         return this.insertProjectTaskEntities(draft, targetWorkspaceId, mergedPayload, profile, now);
       }
 
@@ -3895,10 +3897,6 @@ export class PersonalAssistantRepository {
       }
 
       const profile = this.getProfile();
-      const usage = this.getDailyUsageSummary(nowDate);
-      if (usage.exceeded && profile.budgetExceededAction === 'block_new') {
-        throw new ApiError(42901, `已达今日预算上限：${usage.reasons.join('；')}`);
-      }
       if (!this.isWorkspaceAuthorized(input.workspaceId, profile)) {
         throw new ApiError(40301, '目标项目未获授权，请先在授权范围中启用');
       }
@@ -4450,11 +4448,7 @@ export class PersonalAssistantRepository {
         return { status: 'awaiting_confirmation', duplicate: false, draft: this.getDraft(id)! };
       }
 
-      // 直接执行路径：同事务复核预算、授权与权限上限并写入唯一任务实体（保存不可变 _origin*）。
-      const usage = this.getDailyUsageSummary(nowDate);
-      if (usage.exceeded && profile.budgetExceededAction === 'block_new') {
-        throw new ApiError(42901, `已达今日预算上限：${usage.reasons.join('；')}`);
-      }
+      // 直接执行路径：同事务复核授权与权限上限并写入唯一任务实体（保存不可变 _origin*）。
       if (!this.isWorkspaceAuthorized(originWsId, profile)) {
         throw new ApiError(40301, '目标项目未获授权，请先在授权范围中启用');
       }
@@ -4603,21 +4597,6 @@ export class PersonalAssistantRepository {
 
     const totalTokens = inputTokens + outputTokens;
     const costIncomplete = !costKnown;
-    const reasons: string[] = [];
-    // 已彻底移除 Bot 每日 Token 与调用次数硬上限；仅保留用户主动设置的时长与成本预算。
-    if (profile.dailyDurationMsBudget !== null && durationMs >= profile.dailyDurationMsBudget) {
-      reasons.push('每日执行时长已达上限');
-    }
-    // P1-07：已知成本下界已超限时立即阻断，不被其他未知成本记录掩盖。
-    if (profile.dailyCostBudgetUsd !== null && costTotal >= profile.dailyCostBudgetUsd) {
-      reasons.push(
-        costIncomplete
-          ? `每日已知成本已达上限（≥$${costTotal.toFixed(2)}/$${profile.dailyCostBudgetUsd.toFixed(2)}）`
-          : `每日成本已达上限（$${costTotal.toFixed(2)}/$${profile.dailyCostBudgetUsd.toFixed(2)}）`,
-      );
-    }
-    const proactiveCapExceeded = proactiveRuns >= profile.proactiveDailyCap;
-    const memoryUpkeepCapExceeded = memoryUpkeepRuns >= profile.memoryUpkeepDailyCap;
     return {
       day,
       timezone: profile.timezone,
@@ -4632,10 +4611,6 @@ export class PersonalAssistantRepository {
       ...(hasCostSummary ? { costSummary: mergedCostSummary } : {}),
       proactiveRuns,
       memoryUpkeepRuns,
-      exceeded: reasons.length > 0,
-      proactiveCapExceeded,
-      memoryUpkeepCapExceeded,
-      reasons,
     };
   }
 }

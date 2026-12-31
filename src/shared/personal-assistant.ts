@@ -52,7 +52,7 @@ export const assistantEngineSpecSchema = z.object({
 });
 export type AssistantEngineSpec = z.infer<typeof assistantEngineSpecSchema>;
 
-/** 个人助手配置更新入参（带 CAS 乐观锁）。 */
+/** 个人助手配置更新入参（带 CAS 乐观锁；已退役的每日配额字段会被 schema 默认忽略，绝不恢复限制）。 */
 export const assistantProfilePatchSchema = z.object({
   expectedRevision: z.number().int().min(1).optional(),
   name: z.string().trim().min(1).max(60).optional(),
@@ -66,13 +66,6 @@ export const assistantProfilePatchSchema = z.object({
   permissionCap: assistantPermissionCapSchema.optional(),
   authorizedWorkspaceIds: z.array(z.string().trim().min(1).max(256)).max(100).optional(),
   timezone: z.string().trim().min(1).max(80).optional(),
-  dailyTokenBudget: z.number().int().min(1000).nullable().optional(),
-  dailyCallBudget: z.number().int().min(1).nullable().optional(),
-  dailyDurationMsBudget: z.number().int().min(1000).nullable().optional(),
-  dailyCostBudgetUsd: z.number().min(0.01).nullable().optional(),
-  budgetExceededAction: assistantBudgetActionSchema.optional(),
-  proactiveDailyCap: z.number().int().min(0).max(500).optional(),
-  memoryUpkeepDailyCap: z.number().int().min(0).max(100).optional(),
   ambientMemoryEnabled: z.boolean().optional(),
   proactiveEnabled: z.boolean().optional(),
   memoryUpkeepEnabled: z.boolean().optional(),
@@ -212,13 +205,6 @@ export interface AssistantProfile {
   permissionCap: AssistantPermissionCap;
   authorizedWorkspaceIds: string[];
   timezone: string;
-  dailyTokenBudget: number | null;
-  dailyCallBudget: number | null;
-  dailyDurationMsBudget: number | null;
-  dailyCostBudgetUsd: number | null;
-  budgetExceededAction: AssistantBudgetAction;
-  proactiveDailyCap: number;
-  memoryUpkeepDailyCap: number;
   ambientMemoryEnabled: boolean;
   proactiveEnabled: boolean;
   memoryUpkeepEnabled: boolean;
@@ -303,6 +289,10 @@ export interface AssistantWatch {
   enabled: boolean;
   nextDueAt: string | null;
   cursorGeneration: number;
+  consecutiveFailures?: number;
+  cooldownUntil?: string | null;
+  lastFailureAt?: string | null;
+  lastNotifiedOccurrenceKey?: string | null;
   lastResult: Record<string, unknown> | null;
   idempotencyKey: string | null;
   revision: number;
@@ -354,7 +344,7 @@ export interface AssistantWatchTriggerResult {
   stopped: boolean;
 }
 
-/** 当日预算与频率用量汇总。 */
+/** 当日纯用量统计汇总（只统计，不设本地用量限制或拦截）。 */
 export interface AssistantUsageSummary {
   day: string;
   timezone: string;
@@ -364,18 +354,14 @@ export interface AssistantUsageSummary {
   calls: number;
   durationMs: number;
   costUsd: number | null;
-  /** 已知部分累计成本下界（不含缺失价格的轮次）。 */
+  /** 已知部分累计成本（不含缺失价格的轮次）。 */
   knownCostUsd?: number;
-  /** 是否存在成本未知的轮次；为 true 时 costUsd 保持 null，但 knownCostUsd 仍参与预算超限阻断。 */
+  /** 是否存在成本未知的轮次；为 true 时 costUsd 保持 null。 */
   costIncomplete?: boolean;
   /** 来自统一 TaskBudgetLedger 的多币种费用汇总（严格分币种，绝不直接跨币种相加）。 */
   costSummary?: import('../../common/model-pricing.ts').MultiCurrencyCostSummary;
   proactiveRuns: number;
   memoryUpkeepRuns: number;
-  exceeded: boolean;
-  proactiveCapExceeded: boolean;
-  memoryUpkeepCapExceeded: boolean;
-  reasons: string[];
 }
 
 /** SSE 全局轻量通知载荷（不含正文与密钥）。 */
