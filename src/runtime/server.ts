@@ -967,6 +967,23 @@ export async function startRuntime({
   });
   dag = new DagWorkflowEngine({
     store, orchestrator, publish: publishAll, projectActionExecutor, budgetLedger: taskBudgetLedger,
+    resolvePromptBudget: ({ harnessId, modelBinding }) => {
+      try {
+        if (harnessId === NATIVE_HARNESS || modelBinding?.source === 'creaone') {
+          const providerId = modelBinding?.source === 'creaone' ? modelBinding.connectionId : undefined;
+          const selection = models.select(providerId, modelBinding?.modelId || undefined);
+          const spec = models.resolveContextWindow(selection);
+          const cap = spec.maxInputTokens ?? (spec.budgetMode === 'input' ? spec.tokens : Math.max(0, spec.tokens - (spec.maxOutputTokens ?? 8192)));
+          if (!cap || cap <= 0) return undefined;
+          // 扣除 Worker 系统提示与工具定义估算预留，未知窗口时返回 undefined 不固定截断。
+          const overhead = cap > 8192 ? 4096 : Math.floor(cap * 0.25);
+          return { maxInputTokens: Math.max(512, cap - overhead) };
+        }
+      } catch {
+        // 无法解析模型规格时返回 undefined，不以固定 64k 字符上限阻断派发。
+      }
+      return undefined;
+    },
     resolveModelBinding: (harnessId, node, sessionId, nativeModelIds) => sharedModels.resolveModelBinding(harnessId, {
       modelSource: node.modelSource,
       ...(node.sharedConnectionId ? { sharedConnectionId: node.sharedConnectionId } : {}),

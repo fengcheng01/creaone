@@ -122,6 +122,13 @@ interface Options {
   onSettled?: (sessionId: string, status: DagWorkflowRun['status']) => void;
   projectActionExecutor?: ProjectActionExecutor;
   budgetLedger?: import('./task-budget.ts').TaskBudgetLedger;
+  /** 第五轮 P1-2：按节点冻结的模型解析可用输入 token 预算（未知窗口时返回 undefined，不固定截断）。 */
+  resolvePromptBudget?: (ctx: {
+    sessionId: string;
+    harnessId: HarnessId;
+    modelBinding?: WorkflowModelBinding;
+    node: DagNode;
+  }) => { maxInputTokens?: number } | undefined;
 }
 
 /**
@@ -884,10 +891,42 @@ export class DagWorkflowEngine {
     if (run.status !== 'blocked') run.error = undefined;
   }
 
-  private prompt(run: DagWorkflowRun, node: DagNode, state: DagRunState, reworkFeedback?: string) {
+  private prompt(
+    run: DagWorkflowRun,
+    node: DagNode,
+    state: DagRunState,
+    reworkFeedback?: string,
+    frozen?: { harnessId: string; modelBinding: WorkflowModelBinding },
+  ) {
     const parents = run.workflow.edges.filter(edge => edge.to === node.id).map(edge => edge.from);
     const assignment = state.assignments[node.id];
     const assigned = assignment?.items.find(item => item.targetId === node.id);
+    // 先构建结构化协议段，在预算计量前统一并入核心段，避免裁后追加又触发超限。
+    let protocolSection: string | undefined;
+    if (node.outputMode === 'assignments') {
+      const targets = node.assignmentTargets.map(targetId => {
+        const target = run.workflow.nodes.find(item => item.id === targetId)!;
+        return `- ${targetId}：${target.title}（${target.access}）`;
+      }).join('\n');
+      protocolSection = `## 系统提供的分配目标\n只能给下列节点各生成一份任务，不能增加或改写目标 ID：\n${targets}\n\n` +
+        '只输出 JSON：{"summary":"公共方案","assignments":[{"targetId":"目标 ID","task":"任务","acceptance":["可验证标准"]}]}';
+    }
+    if (node.outputMode === 'review') {
+      const targets = run.workflow.reworkRules.filter(rule => rule.from === node.id)
+        .map(rule => `- ${rule.to}：${run.workflow.nodes.find(item => item.id === rule.to)?.title ?? rule.to}`)
+        .join('\n');
+      protocolSection = `## 系统允许的审查结论\n只输出 JSON：` +
+        '{"decision":"pass|rework|block","targetId":"仅 rework 时填写允许目标","reason":"依据"}。' +
+        (targets ? `\n可返工目标：\n${targets}` : '\n此节点没有自动返工目标；发现问题时只能 pass 或 block。');
+    }
+    const resolvedBudget = frozen && this.options.resolvePromptBudget
+      ? this.options.resolvePromptBudget({
+        sessionId: run.sessionId,
+        harnessId: frozen.harnessId as HarnessId,
+        modelBinding: frozen.modelBinding,
+        node,
+      })
+      : undefined;
     const composedResult = composeDagPrompt({
       globalPrompt: run.workflow.globalPrompt,
       modulePrompt: node.modulePrompt,
@@ -901,31 +940,13 @@ export class DagWorkflowEngine {
       }),
       reworkFeedback,
       outputFormat: node.outputFormat,
+      protocolSection,
+      ...(resolvedBudget?.maxInputTokens ? { maxTokens: resolvedBudget.maxInputTokens } : {}),
     });
     if (composedResult.overflowed) {
-      throw new Error('全局要求、节点提示词和本次任务的必要内容超过单次 Worker 输入上限，请精简节点提示词或任务后再试');
+      throw new Error('全局要求、节点提示词、结构化协议和本次任务的必要内容超过目标模型单次可用输入窗口，请精简提示词或切换更大窗口模型后再试');
     }
-    let composed = composedResult.prompt;
-    if (node.outputMode === 'assignments') {
-      const targets = node.assignmentTargets.map(targetId => {
-        const target = run.workflow.nodes.find(item => item.id === targetId)!;
-        return `- ${targetId}：${target.title}（${target.access}）`;
-      }).join('\n');
-      composed += `\n\n## 系统提供的分配目标\n只能给下列节点各生成一份任务，不能增加或改写目标 ID：\n${targets}\n\n` +
-        '只输出 JSON：{"summary":"公共方案","assignments":[{"targetId":"目标 ID","task":"任务","acceptance":["可验证标准"]}]}';
-    }
-    if (node.outputMode === 'review') {
-      const targets = run.workflow.reworkRules.filter(rule => rule.from === node.id)
-        .map(rule => `- ${rule.to}：${run.workflow.nodes.find(item => item.id === rule.to)?.title ?? rule.to}`)
-        .join('\n');
-      composed += `\n\n## 系统允许的审查结论\n只输出 JSON：` +
-        '{"decision":"pass|rework|block","targetId":"仅 rework 时填写允许目标","reason":"依据"}。' +
-        (targets ? `\n可返工目标：\n${targets}` : '\n此节点没有自动返工目标；发现问题时只能 pass 或 block。');
-    }
-    if (composed.length > 64_000) {
-      throw new Error('节点必要输入及结构化输出约定超过单次 Worker 输入上限，请精简节点提示词或任务后再试');
-    }
-    return composed;
+    return composedResult.prompt;
   }
 
   private schedule(runId: string) {
@@ -1243,12 +1264,6 @@ export class DagWorkflowEngine {
     const controller = new AbortController();
     this.controllers.set(attemptId, controller);
     try {
-      const prompt = this.prompt(run, node, run.state, nodeState.reworkFeedback);
-      attempt.inputDigest = digest(prompt);
-      const safePrompt = redactSensitiveText(prompt);
-      attempt.inputPreview = safePrompt.length <= 8000
-        ? safePrompt
-        : `${safePrompt.slice(0, 4000)}\n\n…（中间内容已省略）…\n\n${safePrompt.slice(-4000)}`;
       if (!run.state.bindings) run.state.bindings = {};
       let frozen = run.state.bindings[nodeId];
       if (!frozen) {
@@ -1259,6 +1274,12 @@ export class DagWorkflowEngine {
         const problem = this.options.validateModelBinding(frozen.harnessId, frozen.modelBinding);
         if (problem) throw new ApiError(40901, problem);
       }
+      const prompt = this.prompt(run, node, run.state, nodeState.reworkFeedback, frozen);
+      attempt.inputDigest = digest(prompt);
+      const safePrompt = redactSensitiveText(prompt);
+      attempt.inputPreview = safePrompt.length <= 8000
+        ? safePrompt
+        : `${safePrompt.slice(0, 4000)}\n\n…（中间内容已省略）…\n\n${safePrompt.slice(-4000)}`;
       attempt.harnessId = frozen.harnessId;
       attempt.modelId = frozen.modelBinding.modelId;
       attempt.modelSource = frozen.modelBinding.source;

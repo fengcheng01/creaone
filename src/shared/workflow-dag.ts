@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { estimateTokens } from '../../common/token-estimate.ts';
 import { invalidatedDagNodes, validateDagStructure, type DagValidation } from '../../common/workflow-dag.ts';
 import type { WorkflowFailureCategory, WorkflowModelBinding } from './contract.ts';
 
@@ -418,14 +419,62 @@ export interface DagPromptContext {
   userTask: string;
   assignedTask?: string;
   acceptance?: readonly string[];
-  upstream: ReadonlyArray<{ nodeId: string; title: string; output: string }>;
+  upstream: ReadonlyArray<{ nodeId: string; title: string; output: string; fullOutputRef?: string }>;
   reworkFeedback?: string;
   outputFormat?: string;
+  /** 第五轮 P1-2：系统生成的结构化审查/分工协议段，在预算计量前并入核心段防止裁后超限。 */
+  protocolSection?: string;
+  /** 第五轮 P1-2：基于目标模型真实可用输入窗口的 token 预算（未提供时不人为按固定 64,000 字符截断）。 */
+  maxTokens?: number;
   maxCharacters?: number;
+}
+
+/** 按指定计量函数（字符数或估算 token）保留上游首尾与省略范围说明，避免二次截断丢尾部。 */
+function trimMiddleToBudget(
+  text: string,
+  budget: number,
+  measure: (value: string) => number,
+  fullOutputRef?: string,
+) {
+  if (measure(text) <= budget) {
+    return { text, droppedCharacters: 0 };
+  }
+  const refNote = fullOutputRef ? `，完整结果可从 ${fullOutputRef} 读取` : '';
+  const build = (headLen: number, tailLen: number) => {
+    const start = headLen + 1;
+    const end = Math.max(start, text.length - tailLen);
+    const omitted = Math.max(0, text.length - headLen - tailLen);
+    const marker = `\n…（已省略中间第 ${start}–${end} 字符，共省略 ${omitted} 字符；完整结果共 ${text.length} 字符${refNote}）…\n`;
+    return {
+      text: `${text.slice(0, headLen)}${marker}${tailLen > 0 ? text.slice(-tailLen) : ''}`,
+      droppedCharacters: omitted,
+    };
+  };
+  let best = build(0, 0);
+  if (measure(best.text) > budget) {
+    // 预算极小时仍尽量保留最关键的短省略标记，不抛弃协议核心段。
+    const shortMarker = `…（已省略 ${text.length} 字符${refNote}）…`;
+    return { text: shortMarker, droppedCharacters: text.length };
+  }
+  let lo = 1;
+  let hi = Math.floor(text.length / 2);
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const candidate = build(mid, mid);
+    if (measure(candidate.text) <= budget) {
+      best = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
 }
 
 /** 所有派发入口共用同一组装顺序，审查、预览和实际执行不会出现不同提示词。 */
 export function composeDagPrompt(input: DagPromptContext) {
+  const upstreamBody = input.upstream.map(item =>
+    `### ${item.title} (${item.nodeId})\n${item.output}`).join('\n\n');
   const sections = [
     input.globalPrompt && `## 流程全局要求\n${input.globalPrompt}`,
     input.modulePrompt && `## 模块要求\n${input.modulePrompt}`,
@@ -433,29 +482,57 @@ export function composeDagPrompt(input: DagPromptContext) {
     `## 本次用户任务\n${input.userTask}`,
     input.assignedTask && `## 分配给你的任务\n${input.assignedTask}`,
     input.acceptance?.length && `## 验收标准\n${input.acceptance.map((item, index) => `${index + 1}. ${item}`).join('\n')}`,
-    input.upstream.length && `## 上游结果\n${input.upstream.map(item =>
-      `### ${item.title} (${item.nodeId})\n${item.output}`).join('\n\n')}`,
+    input.upstream.length && `## 上游结果\n${upstreamBody}`,
     input.reworkFeedback && `## 本次返工意见\n${input.reworkFeedback}`,
     input.outputFormat && `## 输出要求\n${input.outputFormat}`,
+    input.protocolSection && input.protocolSection,
   ].filter(Boolean) as string[];
-  const max = input.maxCharacters ?? 64_000;
   const combined = sections.join('\n\n');
-  if (combined.length <= max) return { prompt: combined, truncated: false, droppedCharacters: 0, overflowed: false };
 
-  // 只裁剪上游背景，核心任务、分工、验收与权限要求不得静默消失。
-  const core = sections.filter(section => !section.startsWith('## 上游结果')).join('\n\n');
-  if (core.length + 200 > max) {
+  // 第五轮 P1-2：未提供真实模型 token 预算或显式字符上限时，不再按固定 64,000 字符截断。
+  const useTokens = input.maxTokens !== undefined && input.maxTokens > 0;
+  const useChars = !useTokens && input.maxCharacters !== undefined && input.maxCharacters > 0;
+  if (!useTokens && !useChars) {
+    return { prompt: combined, truncated: false, droppedCharacters: 0, overflowed: false };
+  }
+  const max = useTokens ? input.maxTokens! : input.maxCharacters!;
+  const measure = useTokens ? estimateTokens : (value: string) => value.length;
+  if (measure(combined) <= max) {
+    return { prompt: combined, truncated: false, droppedCharacters: 0, overflowed: false };
+  }
+
+  // 只裁剪上游背景；核心任务、分工、验收、权限与结构化协议段绝不静默消失。
+  const coreSections = sections.filter(section => !section.startsWith('## 上游结果'));
+  const core = coreSections.join('\n\n');
+  if (measure(core) > max) {
     return { prompt: core, truncated: false, droppedCharacters: 0, overflowed: true };
   }
-  const room = Math.max(0, max - core.length - 80);
-  const excerpts = input.upstream.map(item => {
-    const share = Math.max(80, Math.floor(room / Math.max(1, input.upstream.length)));
-    return `${item.title} (${item.nodeId}): ${item.output.slice(-share)}`;
+  const header = '## 上游结果（已按目标模型窗口保留首尾）\n';
+  const separatorCost = measure('\n\n') + measure(header);
+  const availableForUpstream = max - measure(core) - separatorCost;
+  if (availableForUpstream <= 0 || !input.upstream.length) {
+    return { prompt: core, truncated: input.upstream.length > 0, droppedCharacters: upstreamBody.length, overflowed: false };
+  }
+  const perItemHeaderCost = input.upstream.reduce((sum, item) => sum + measure(`### ${item.title} (${item.nodeId})\n`), 0);
+  const betweenItemsCost = Math.max(0, input.upstream.length - 1) * measure('\n\n');
+  const bodyRoom = Math.max(0, availableForUpstream - perItemHeaderCost - betweenItemsCost);
+  const share = Math.max(1, Math.floor(bodyRoom / input.upstream.length));
+  let droppedTotal = 0;
+  const trimmedParts = input.upstream.map(item => {
+    const trimmed = trimMiddleToBudget(item.output, share, measure, item.fullOutputRef);
+    droppedTotal += trimmed.droppedCharacters;
+    return `### ${item.title} (${item.nodeId})\n${trimmed.text}`;
   });
-  const excerpt = `## 上游结果（按总长度优先级保留末尾）\n${excerpts.join('\n\n')}`.slice(0, room);
+  const assembled = [
+    ...coreSections.filter(s => s !== input.protocolSection),
+    `${header}${trimmedParts.join('\n\n')}`,
+    ...(input.protocolSection ? [input.protocolSection] : []),
+  ].join('\n\n');
   return {
-    prompt: `${core}\n\n${excerpt}`, truncated: true,
-    droppedCharacters: combined.length - core.length - excerpt.length, overflowed: false,
+    prompt: assembled,
+    truncated: droppedTotal > 0 || measure(combined) > max,
+    droppedCharacters: droppedTotal,
+    overflowed: false,
   };
 }
 

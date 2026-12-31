@@ -85,7 +85,7 @@ export interface OrchestratorContext {
 const idSchema = z.string().min(1).max(128);
 export const dispatchTaskSchema = z.strictObject({
   workerHarness: idSchema, role: z.string().trim().min(1).max(200),
-  taskPrompt: z.string().trim().min(1).max(64_000), mode: agentTaskModeSchema.default('read_only'),
+  taskPrompt: z.string().trim().min(1), mode: agentTaskModeSchema.default('read_only'),
   modelId: z.string().max(256).optional(), useWorktree: z.boolean().optional(),
   reasoning: reasoningLevelSchema.optional(),
   /** 声明允许涉及的文件或目录范围；仅为意图约束而非沙箱，服务端会结合规范化真实 Diff 核查越界。 */

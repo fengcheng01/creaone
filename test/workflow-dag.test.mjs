@@ -1552,3 +1552,69 @@ test('P1-3：无关 unrelated.log 与其他节点改动不得掩盖返工空转�
   assert.deepEqual(paused1.state.nodes.writer.trackedArtifactPaths, ['target.txt']);
   assert.ok(paused1.state.reworkSignatures?.['review-writer']);
 });
+
+test('第五轮 P1-2：消除固定 64k 字符上限，按目标模型真实窗口保留首尾标、省略说明与完整结构化协议', async t => {
+  const longOutput = '首标' + 'a'.repeat(65_000) + '尾标';
+
+  // 1) 未知窗口 / 大窗口下，65,004 字符上游完整传递给普通文本节点与结构化审查节点，不丢失首尾标也不阻断
+  const big = engineFixture(t, call => call.role === '上游' ? longOutput : 'ok', {
+    waitTask: ({ call, result }) => {
+      if (call.role === '审查') {
+        result.summary = JSON.stringify({ decision: 'pass', reason: '完整收到' });
+      }
+      return [result];
+    },
+  });
+  const graphReview = workflow([
+    node('src', '上游', { access: 'serial_write' }),
+    node('review', '审查', { access: 'read_only', outputMode: 'review' }),
+    node('text', '文本下游', { access: 'read_only', outputMode: 'text' }),
+  ], [['src', 'review'], ['src', 'text']], {
+    reworkRules: [{ id: 'rw', from: 'review', to: 'src', maxReturns: 2, label: '返工' }],
+  });
+  const savedBig = big.engine.createTemplate(graphReview);
+  await big.engine.start('session', {
+    graphId: savedBig.graphId, revision: savedBig.revision, prompt: '大窗口验证',
+    triggerSource: 'manual', triggerReason: 'R5 P1-2 大窗口',
+  });
+  const doneBig = await until(() => big.engine.runs('session')[0], r => r.status === 'completed' || r.status === 'blocked');
+  assert.equal(doneBig.status, 'completed', doneBig.error);
+  const reviewPromptBig = big.calls.find(c => c.role === '审查').taskPrompt;
+  const textPromptBig = big.calls.find(c => c.role === '文本下游').taskPrompt;
+  assert.ok(reviewPromptBig.includes('首标') && reviewPromptBig.includes('尾标'), '大窗口下审查节点必须完整收到首尾标');
+  assert.ok(reviewPromptBig.includes('可返工目标') && reviewPromptBig.includes('- src：'), '结构化审查协议与允许目标必须完整');
+  assert.ok(textPromptBig.includes('首标') && textPromptBig.includes('尾标'), '大窗口下普通文本节点必须完整收到首尾标');
+  assert.ok(textPromptBig.length > 65_000, '不再被旧 64,000 字符上限截断');
+
+  // 2) 小窗口下（maxTokens=1500），自动保留首尾标、省略范围说明与完整结构化审查/分工协议
+  const smallComposed = composeDagPrompt({
+    globalPrompt: '全局约束', modulePrompt: '', nodePrompt: '审查变更', userTask: '检查超长输出',
+    upstream: [{ nodeId: 'src', title: '上游', output: longOutput, fullOutputRef: '/tmp/full-output.txt' }],
+    protocolSection: '## 系统允许的审查结论\n只输出 JSON\n可返工目标：\n- src：上游',
+    maxTokens: 1500,
+  });
+  assert.equal(smallComposed.overflowed, false);
+  assert.equal(smallComposed.truncated, true);
+  assert.ok(smallComposed.prompt.includes('首标'), '小窗口缩减必须保留首标');
+  assert.ok(smallComposed.prompt.includes('尾标'), '小窗口缩减必须保留尾标');
+  assert.ok(smallComposed.prompt.includes('已省略中间第'), '必须注明省略范围');
+  assert.ok(smallComposed.prompt.includes('/tmp/full-output.txt'), '必须提供完整结果读取引用');
+  assert.ok(smallComposed.prompt.includes('可返工目标：\n- src：上游'), '结构化协议段绝不能被裁剪或遗失');
+
+  // 3) 分工节点同样在预算前并入协议段
+  const assignComposed = composeDagPrompt({
+    globalPrompt: '全局', modulePrompt: '', nodePrompt: '分工', userTask: '拆解任务',
+    upstream: [{ nodeId: 'src', title: '上游', output: longOutput }],
+    protocolSection: '## 系统提供的分配目标\n- a：后端\n- b：前端',
+    maxTokens: 1500,
+  });
+  assert.equal(assignComposed.overflowed, false);
+  assert.ok(assignComposed.prompt.includes('系统提供的分配目标') && assignComposed.prompt.includes('- a：后端'));
+
+  // 4) 核心内容自身超小窗口时明确返回 overflowed=true
+  const coreOverflow = composeDagPrompt({
+    globalPrompt: '核'.repeat(500), modulePrompt: '', nodePrompt: '心'.repeat(500), userTask: '任务',
+    upstream: [], protocolSection: '## 系统允许的审查结论', maxTokens: 100,
+  });
+  assert.equal(coreOverflow.overflowed, true);
+});
