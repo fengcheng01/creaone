@@ -436,11 +436,17 @@ export class MessageQueues {
     }
   }
 
-  /** 写锁释放后唤醒全部等待自动继续的队列；每队只尝试一次，仍被占用则重新落 retryable_blocker。 */
-  wakeRetryableBlocked() {
+  /**
+   * 写锁释放后唤醒等待自动继续的队列；每队只尝试一次，仍被占用则重新落 retryable_blocker。
+   * 传 sessionId 时只复核该队（阻塞项入队回执后补唤醒，避免释放通知先于入队到达时丢唤醒）；
+   * advance 的 starting/队首绑定/消费事务保证与迟到通知并发时也只启动一次。
+   */
+  wakeRetryableBlocked(sessionId?: string) {
     const rows = this.options.store.all<{ sessionId: string }>(
       `SELECT session_id AS sessionId FROM session_queues
-       WHERE pause_kind='retryable_blocker' AND paused IS NOT NULL AND item_count>0 ORDER BY session_id`,
+       WHERE pause_kind='retryable_blocker' AND paused IS NOT NULL AND item_count>0
+         AND (? IS NULL OR session_id=?) ORDER BY session_id`,
+      sessionId ?? null, sessionId ?? null,
     );
     for (const { sessionId } of rows) {
       try { this.advance(sessionId); } catch { /* 单队唤醒失败不能阻断其他会话。 */ }

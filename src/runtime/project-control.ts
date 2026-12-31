@@ -1628,6 +1628,10 @@ export class ProjectControlService {
       },
     });
     this.notifyRun(run);
+    // 锁释放通知可能先于阻塞项入队到达（当时队列尚无 retryable_blocker 项，唤醒无事可做）：
+    // 回执落盘后复核一次本队阻塞状态，阻塞已消失则立即唤醒继续，仍被占用则重新落
+    // retryable_blocker 等下一次释放通知；手动/审批等暂停不被触碰，也不会重复启动。
+    if (options?.blockedReason) this.queues.wakeRetryableBlocked(sessionId);
   }
 
   /**
@@ -1664,7 +1668,11 @@ export class ProjectControlService {
       return true;
     } catch (enqueueError) {
       if (!inserted) return false;
-      if (await this.reconcileAlreadyQueuedOutbox(claimed.id, run, sessionId)) return true;
+      if (await this.reconcileAlreadyQueuedOutbox(claimed.id, run, sessionId)) {
+        // 补齐回执后同样复核阻塞，避免释放通知先于入队时丢唤醒。
+        this.queues.wakeRetryableBlocked(sessionId);
+        return true;
+      }
       await this.recoverPreDispatchUnknown(
         claimed.id, run.id, `入队后回执写入失败：${apiError(enqueueError).message}`,
         createdWorktreeMeta, sessionId,
