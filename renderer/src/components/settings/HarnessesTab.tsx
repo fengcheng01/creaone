@@ -444,6 +444,17 @@ export const HarnessesTab: React.FC = () => {
     }
   };
 
+  const handleProtocolChange = async (h: HarnessInfo, protocol: "auto" | "rpc" | "acp") => {
+    if (savingId === h.id) return;
+    setSavingId(h.id);
+    try {
+      await updateHarnessConfig(h.id, { protocol });
+    } finally {
+      setSavingId(null);
+      setDetailSection("diagnostics");
+    }
+  };
+
   const handleProbeAll = async () => {
     if (probingAll) return;
     setProbingAll(true);
@@ -989,6 +1000,12 @@ export const HarnessesTab: React.FC = () => {
                 </div>
               )}
 
+              {selectedHarness.compatibilityNotice && (
+                <div className="harness-reason-banner" role="status">
+                  <span>ℹ {selectedHarness.compatibilityNotice}</span>
+                </div>
+              )}
+
               <div className="harness-detail-tabs" role="tablist" aria-label="引擎配置区域">
                 <button type="button" role="tab" aria-selected={detailSection === "model"}
                   onClick={() => setDetailSection("model")}>模型配置</button>
@@ -1194,6 +1211,15 @@ export const HarnessesTab: React.FC = () => {
                         <div><dt>真实版本</dt><dd><code>{selectedHarness.version ?? "未知"}</code></dd></div>
                         <div><dt>实际入口</dt><dd><code>{selectedHarness.executablePath || "未检测到可执行文件"}</code></dd></div>
                         <div><dt>手动路径</dt><dd><code>{selectedHarness.configuredPath || "未指定（自动检测）"}</code></dd></div>
+                        {selectedHarness.protocol && (
+                          <div>
+                            <dt>通信协议</dt>
+                            <dd>
+                              <code>{selectedHarness.protocol === "omp-rpc" ? "原生 RPC" : "ACP"}</code>
+                              {typeof selectedHarness.protocolVersion === "number" ? <code> v{selectedHarness.protocolVersion}</code> : null}
+                            </dd>
+                          </div>
+                        )}
                         {selectedHarness.id.startsWith("acp-") && (
                           <div><dt>启动命令</dt><dd><code>{selectedHarness.command || "-"} {(selectedHarness.args ?? []).join(" ")}</code></dd></div>
                         )}
@@ -1233,6 +1259,31 @@ export const HarnessesTab: React.FC = () => {
                       </div>
                       {selectedHarness.id === "pi" && (
                         <p className="harness-diagnostic-note">Pi 使用 RPC 模式；可先运行 pi 登录，或选择 CreaOne 共享模型。工具调用由 CreaOne 审批。</p>
+                      )}
+                      {selectedHarness.id === "omp" && (
+                        <>
+                          <p className="harness-diagnostic-note">
+                            Oh My Pi 通过同一个引擎入口连接。原生 RPC 支持流式回复、用量统计与宿主工具；若原生 RPC 不可用，会在确认任务开始前回退到 ACP。
+                          </p>
+                          <div className="harness-single-field">
+                            <label className="form-group">
+                              <span className="form-label">高级：通信协议</span>
+                              <Select
+                                className="form-select"
+                                value={selectedHarness.protocolPreference ?? "auto"}
+                                disabled={savingId === selectedHarness.id || probingHarnessId === selectedHarness.id}
+                                onChange={(event) => void handleProtocolChange(selectedHarness, event.target.value as "auto" | "rpc" | "acp")}
+                              >
+                                <Select.Option value="auto">自动（优先原生 RPC，失败时回退 ACP）</Select.Option>
+                                <Select.Option value="rpc">仅原生 RPC（不自动回退）</Select.Option>
+                                <Select.Option value="acp">兼容模式（ACP）</Select.Option>
+                              </Select>
+                              <div className="acp-env-hint">
+                                仅在排查兼容问题时修改；保存后会重新探测。不会自动切换模型或重跑已开始的任务。
+                              </div>
+                            </label>
+                          </div>
+                        </>
                       )}
                       {selectedHarness.id === "deepseek-harness" && (
                         <p className="harness-diagnostic-note">共享模式使用隔离 DSH_HOME，不复用原生凭据目录，原生 ACP 插件不会自动继承。</p>

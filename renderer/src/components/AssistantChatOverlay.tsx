@@ -389,7 +389,7 @@ export const AssistantChatHeader: React.FC<{
               </span>
             </button>
             {authOpen && (
-              <div className="pa-inline-popover" role="dialog" aria-label="授权范围与权限上限">
+              <div className="pa-inline-popover pa-auth-popover" role="dialog" aria-label="授权范围与权限上限">
                 <div className="pa-popover-head">
                   <strong>授权范围与权限上限</strong>
                   <button type="button" className="pa-icon-btn" aria-label="关闭授权浮层" onClick={() => setAuthOpen(false)}>
@@ -407,20 +407,20 @@ export const AssistantChatHeader: React.FC<{
                     <option value="read_only">只读保护（禁止项目写入与派发）</option>
                   </select>
                 </label>
-                <div className="pa-field">
+                <div className="pa-field pa-check-field">
                   <span>已授权项目工作空间</span>
                   <div className="pa-check-list">
                     {projectWorkspaces.length === 0 ? (
                       <small className="pa-muted">暂无项目工作空间</small>
                     ) : projectWorkspaces.map((ws) => (
-                      <label key={ws.id} className="pa-check-row">
+                      <label key={ws.id} className="pa-check-row" title={ws.name}>
                         <input
                           type="checkbox"
                           checked={draftAuthIds.includes(ws.id)}
                           onChange={() => setDraftAuthIds((prev) =>
                             prev.includes(ws.id) ? prev.filter((id) => id !== ws.id) : [...prev, ws.id])}
                         />
-                        <span>{ws.name}</span>
+                        <span title={ws.name}>{ws.name}</span>
                       </label>
                     ))}
                   </div>

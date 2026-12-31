@@ -118,7 +118,7 @@ export type DatabaseWriteOp =
   | { type: 'createScene'; input: SceneCreateInput }
   | { type: 'updateScene'; id: string; input: SceneUpdateInput }
   | { type: 'deleteScene'; id: string }
-  | { type: 'saveHarnessConfig'; id: HarnessId; patch: Pick<UpdateHarnessConfigInput, 'executablePath' | 'defaultModel' | 'sharedConnectionId' | 'sharedModelId'> }
+  | { type: 'saveHarnessConfig'; id: HarnessId; patch: Pick<UpdateHarnessConfigInput, 'executablePath' | 'defaultModel' | 'sharedConnectionId' | 'sharedModelId' | 'protocol'> }
   | { type: 'saveInstalledHarnessExecutable'; id: HarnessId; executablePath: string }
   | { type: 'saveSkill'; input: Input<'skill'> }
   | { type: 'setSkillEnabled'; id: string; enabled?: boolean; scene?: string; always?: boolean }

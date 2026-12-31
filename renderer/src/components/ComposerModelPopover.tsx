@@ -473,7 +473,7 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
   const enginePillLabel = (h: HarnessInfo): string =>
     h.id === "creaone-native" ? "内置" : resolveHarnessDisplayMeta(h.id, harnesses).shortLabel;
   const enginePillTitle = (h: HarnessInfo): string =>
-    `${h.name}${h.id === activeHarness ? "（当前会话）" : ""} · ${engineStatusText(h)}`;
+    `${h.name}${h.id === activeHarness ? "（当前会话）" : ""} · ${engineStatusText(h)}${h.compatibilityNotice ? ` · ${h.compatibilityNotice}` : ""}`;
 
   // 动态定位：基于纯函数约束在视口内，矮窗自动切换为居中弹层并按真实可用高度限制尺寸
   const updatePosition = useCallback(() => {
@@ -1009,6 +1009,23 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
           />
         </div>
       </div>
+
+      {browsingHarnessInfo.compatibilityNotice && (
+        <div
+          role="status"
+          style={{
+            margin: "0 12px 6px",
+            padding: "6px 8px",
+            borderRadius: 6,
+            background: "var(--bg-subtle, rgba(148, 163, 184, 0.12))",
+            color: "var(--text-secondary)",
+            fontSize: "var(--ui-font-xs, 12px)",
+            lineHeight: 1.5,
+          }}
+        >
+          {browsingHarnessInfo.compatibilityNotice}
+        </div>
+      )}
 
       {/* 主体：左分组 + 右单行模型列表 */}
       {!canBrowseModels ? (

@@ -939,6 +939,8 @@ button.primary:disabled { opacity: 0.5; cursor: default; }
   right: 0;
   z-index: 40;
   width: min(300px, calc(100vw - 32px));
+  max-height: min(480px, calc(100vh - 80px));
+  max-height: min(480px, calc(100dvh - 80px));
   padding: 12px;
   border-radius: 10px;
   border: 1px solid var(--border-hairline);
@@ -948,6 +950,25 @@ button.primary:disabled { opacity: 0.5; cursor: default; }
   display: grid;
   gap: 10px;
   box-sizing: border-box;
+  overflow: hidden;
+}
+.pa-auth-popover {
+  display: flex;
+  flex-direction: column;
+}
+.pa-auth-popover > .pa-popover-head,
+.pa-auth-popover > .pa-field:not(.pa-check-field),
+.pa-auth-popover > .pa-popover-actions {
+  flex: none;
+}
+.pa-check-field {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.pa-check-field > span {
+  flex: none;
 }
 .pa-popover-head {
   display: flex;
@@ -978,7 +999,7 @@ button.primary:disabled { opacity: 0.5; cursor: default; }
   font-size: var(--ui-font-xs);
   color: var(--text-secondary);
 }
-.pa-field input,
+.pa-field input:not([type="checkbox"]):not([type="radio"]),
 .pa-field select,
 .pa-inline-select select {
   width: 100%;
@@ -990,18 +1011,58 @@ button.primary:disabled { opacity: 0.5; cursor: default; }
   color: var(--text-primary);
   font-size: var(--ui-font-sm);
 }
+.pa-field input[type="checkbox"],
+.pa-field input[type="radio"],
+.pa-check-row input[type="checkbox"],
+.pa-check-item input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  min-width: 16px;
+  min-height: 16px;
+  margin: 0;
+  padding: 0;
+  flex: 0 0 16px;
+  box-sizing: border-box;
+  accent-color: var(--accent);
+}
 .pa-check-list {
   display: grid;
-  gap: 4px;
-  max-height: 140px;
-  overflow: auto;
+  gap: 2px;
+  max-height: 240px;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.pa-auth-popover .pa-check-list {
+  flex: 1 1 auto;
 }
 .pa-check-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  justify-content: flex-start;
+  gap: 8px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 4px;
+  border-radius: 6px;
   font-size: var(--ui-font-sm);
   color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.pa-check-row:hover {
+  background: var(--bg-hover);
+}
+.pa-check-row span {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+  line-height: 30px;
 }
 .pa-popover-actions {
   display: flex;
@@ -1561,6 +1622,7 @@ button.primary:disabled { opacity: 0.5; cursor: default; }
 .pa-dialog {
   width: min(680px, calc(100vw - 24px));
   max-height: min(740px, calc(100vh - 24px));
+  max-height: min(740px, calc(100dvh - 24px));
   display: flex;
   flex-direction: column;
   background: var(--bg-panel);
@@ -1660,21 +1722,41 @@ button.primary:disabled { opacity: 0.5; cursor: default; }
 .pa-check-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
-  gap: 6px 12px;
+  gap: 2px 12px;
+  max-height: 224px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 2px;
+  box-sizing: border-box;
+}
+.pa-check-grid .pa-check-item {
+  height: 30px;
+  min-height: 30px;
+  padding: 0 4px;
+  border-radius: 6px;
+  box-sizing: border-box;
+}
+.pa-check-grid .pa-check-item:hover {
+  background: var(--bg-hover);
 }
 .pa-check-item {
   display: flex;
   align-items: center;
-  gap: 7px;
+  justify-content: flex-start;
+  gap: 8px;
   font-size: var(--ui-font-sm);
   color: var(--text-primary);
   cursor: pointer;
   min-width: 0;
+  text-align: left;
 }
 .pa-check-item span {
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  text-align: left;
 }
 .pa-dialog-foot {
   display: flex;

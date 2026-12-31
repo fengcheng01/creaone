@@ -169,6 +169,12 @@ export function resolveSupportedReasoningLevels(input: ReasoningCapabilityInput)
     return normalizeExplicitReasoningLevels(matched?.supportedReasoningLevels);
   }
 
+  if (harnessId === 'omp') {
+    if (modelSource === 'creaone') return [];
+    const matched = findNativeModelOption(harnessModels, modelSource, modelId, harnessDefaultModel);
+    return normalizeExplicitReasoningLevels(matched?.supportedReasoningLevels);
+  }
+
   if (harnessId === 'codex') {
     if (modelSource === 'creaone') {
       const upstream = sharedUpstreamProtocol ?? sharedProtocol;

@@ -507,7 +507,7 @@ const sessionNumericStatKeys = ['rounds', 'steps', 'inputTokens', 'outputTokens'
   'lastContextTokens', 'contextWindow', 'contextInputLimit', 'tokensPerSec', 'cacheHitRate'] as const;
 
 const cacheCoverageValues = new Set(['unknown', 'complete', 'partial']);
-const cacheSourceValues = new Set(['provider', 'relay', 'claude-code', 'codex', 'acp', 'pi', 'mixed']);
+const cacheSourceValues = new Set(['provider', 'relay', 'claude-code', 'codex', 'acp', 'pi', 'omp', 'mixed']);
 
 /** 校验并还原持久化保存的缓存明细，避免旧数据或损坏字段污染遥测统计。 */
 function normalizeSavedCacheBreakdown(raw: unknown): SessionStats['cache'] | undefined {
@@ -1909,7 +1909,7 @@ export class Store extends DatabaseConnection {
   }
 
   saveHarnessConfig(id: HarnessId, patch: Pick<UpdateHarnessConfigInput,
-    'executablePath' | 'defaultModel' | 'sharedConnectionId' | 'sharedModelId'>) {
+    'executablePath' | 'defaultModel' | 'sharedConnectionId' | 'sharedModelId' | 'protocol'>) {
     const configs = this.harnessConfigs();
     const config = { ...configs[id], ...patch };
     if (config.sharedConnectionId === '') delete config.sharedConnectionId;

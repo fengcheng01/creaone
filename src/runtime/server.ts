@@ -73,6 +73,7 @@ import { ExternalSessions } from './external-sessions.ts';
 import { AcpAdapter, createBuiltinAcpHarnesses } from './harnesses/acp-adapter.ts';
 import { ClaudeCodeAdapter } from './harnesses/claude-code-adapter.ts';
 import { PiAdapter } from './harnesses/pi-adapter.ts';
+import { OmpAdapter } from './harnesses/omp-adapter.ts';
 import { CodexAdapter } from './harnesses/codex-adapter.ts';
 import { NativeAdapter } from './harnesses/native-adapter.ts';
 import { HarnessRegistry } from './harnesses/registry.ts';
@@ -216,13 +217,14 @@ export async function startRuntime({
 }: RuntimeOptions): Promise<Runtime> {
   mkdirSync(home, { recursive: true, mode: 0o700 });
   home = realpathSync.native(home);
+  const store = new Store(home);
   externalHarnesses ??= [
     new ClaudeCodeAdapter(),
     new CodexAdapter(undefined, { idleTimeoutMs: 5 * 60_000, maxIdleConnections: 4 }),
     new PiAdapter(home),
-    ...createBuiltinAcpHarnesses(home),
+    ...createBuiltinAcpHarnesses(home).filter(adapter => adapter.id !== 'omp'),
+    new OmpAdapter(home, { protocol: () => (store.harnessConfig('omp') as { protocol?: 'auto' | 'rpc' | 'acp' } | undefined)?.protocol ?? 'auto' }),
   ];
-  const store = new Store(home);
   const modelRelay = await startLocalModelRelay();
   const promptCacheDiagnostics = new PromptCacheDiagnosticsStore();
   const contextDelivery = new ContextDeliveryTracker(store);

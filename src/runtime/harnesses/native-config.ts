@@ -62,6 +62,12 @@ function openCodeConfigFiles(env: NodeJS.ProcessEnv) {
   ];
 }
 
+function ompConfigDirectory(env: NodeJS.ProcessEnv) {
+  return resolve(env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), '.omp', 'agent'));
+}
+
+const ompConfigFiles = ['settings.json', 'models.json', 'models.yml', 'config.yml', 'auth.json'] as const;
+
 function referencedCodexModelFiles(configPath: string, configDirectory: string) {
   const source = readSmallText(configPath);
   if (!source) return [];
@@ -110,6 +116,14 @@ export function nativeConfigRevision(id: HarnessId, env: NodeJS.ProcessEnv = pro
     return digest([
       'opencode',
       ...files.flatMap(path => [path, stamp(path)]),
+    ]);
+  }
+  if (id === 'omp') {
+    const directory = ompConfigDirectory(env);
+    return digest([
+      'omp',
+      directory,
+      ...ompConfigFiles.flatMap(file => [join(directory, file), stamp(join(directory, file))]),
     ]);
   }
   return '';
@@ -188,6 +202,14 @@ export async function nativeConfigRevisionAsync(
     const files = openCodeConfigFiles(env);
     const pairs = await Promise.all(files.map(async path => [path, await stampAsync(path, timeoutMs)] as const));
     return digest(['opencode', ...pairs.flat()]);
+  }
+  if (id === 'omp') {
+    const directory = ompConfigDirectory(env);
+    const pairs = await Promise.all(ompConfigFiles.map(async file => {
+      const path = join(directory, file);
+      return [path, await stampAsync(path, timeoutMs)] as const;
+    }));
+    return digest(['omp', directory, ...pairs.flat()]);
   }
   return '';
 }

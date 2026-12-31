@@ -907,6 +907,14 @@ export interface HarnessInfo {
   args?: string[];
   presetId?: string;
   envKeys?: string[];
+  /** 引擎实际使用的原生协议（OMP 原生 RPC 或兼容 ACP）。 */
+  protocol?: 'omp-rpc' | 'omp-acp';
+  /** OMP 原生 RPC 协商后的协议版本；仅原生协议探测成功后填充。 */
+  protocolVersion?: number;
+  /** 高级设置中的协议偏好（自动/仅原生 RPC/兼容 ACP）；仅 OMP 使用。 */
+  protocolPreference?: 'auto' | 'rpc' | 'acp';
+  /** 原生协议不可用时展示的兼容提示，绝不静默替换 Agent 或模型。 */
+  compatibilityNotice?: string;
 }
 
 /** 任务执行生命周期阶段，供服务端裁决、前端展示与脱敏诊断共用。 */
@@ -1153,6 +1161,8 @@ export const updateHarnessConfigSchema = z.strictObject({
   command: acpCommand.optional(),
   args: acpArgs.optional(),
   env: acpEnv.optional(),
+  /** 仅用于高级诊断/回退：OMP 协议模式，默认 auto（原生 RPC，握手失败时安全回退 ACP）。 */
+  protocol: z.enum(['auto', 'rpc', 'acp']).optional(),
 });
 export const createAcpHarnessSchema = z.strictObject({
   id: acpHarnessIdSchema.optional(),
@@ -2527,6 +2537,7 @@ export type CacheMetricsSource =
   | 'codex'
   | 'acp'
   | 'pi'
+  | 'omp'
   | 'mixed';
 
 /** 结构化缓存用量明细：严格区分总输入、已上报分母、缓存读取、缓存创建与普通输入。 */
