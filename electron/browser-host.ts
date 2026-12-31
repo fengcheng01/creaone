@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { app, BrowserWindow, session } from 'electron';
 import type { Session } from 'electron';
+import { classifyHostTarget, inspectBrowserUrlTarget } from '../src/platform/loopback.ts';
 import { browserActSchema, emptyBrowserState, isHttpUrl } from '../src/shared/contract.ts';
 import type {
   BrowserActionReceipt, BrowserHostBridge, BrowserMode, BrowserSessionState, BrowserWaitCondition,
@@ -37,32 +38,62 @@ type BrowserEntry = {
   /** 隐藏窗口打开或动作后的短暂免节流宽限期截止时间戳，保证异步表格与虚拟列表完成渲染。 */
   unthrottledUntil?: number;
   throttleTimer?: ReturnType<typeof setTimeout>;
+  /** 本次会话中经显式 browser_open 授权访问的非公网 origin 集合（防公网页重定向越权探测内网）。 */
+  allowedLocalOrigins?: Set<string>;
 };
 
 const blockedWindowMessage = '新窗口已拦截，请改用当前窗口链接，或复制目标地址后调用 browser_open。';
+const blockedPrivateRedirectMessage = '已拦截跳转到未授权的本机、内网或云元数据地址。';
 const readSnapshotTtlMs = 10 * 60_000;
 const defaultHiddenWindowIdleMs = DEFAULT_HIDDEN_WINDOW_IDLE_MS;
 
-const cloudMetadataHosts = new Set([
-  '169.254.169.254', '[fd00:ec2::254]', 'fd00:ec2::254', 'metadata.google.internal', 'metadata.goog',
-]);
-
 function isMetadataUrl(raw: string): boolean {
   try {
-    const host = new URL(raw).hostname.toLowerCase();
-    return cloudMetadataHosts.has(host) || host.startsWith('169.254.');
+    return classifyHostTarget(new URL(raw).hostname) === 'metadata';
   } catch {
     return false;
   }
 }
 
-function configurePartition(partition: Session) {
+function isNonPublicUrl(raw: string): boolean {
+  try {
+    return classifyHostTarget(new URL(raw).hostname) !== 'public';
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedTargetForEntry(entry: BrowserEntry, rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const kind = classifyHostTarget(parsed.hostname);
+    if (kind === 'metadata') return false;
+    if (kind === 'public') return true;
+    return Boolean(entry.allowedLocalOrigins?.has(parsed.origin));
+  } catch {
+    return false;
+  }
+}
+
+function configurePartition(partition: Session, entryLookup?: () => BrowserEntry | undefined) {
   partition.setPermissionCheckHandler(() => false);
   partition.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
   partition.on('will-download', event => event.preventDefault());
   partition.webRequest.onBeforeRequest(({ url, resourceType }, callback) => {
     const frame = resourceType === 'mainFrame' || resourceType === 'subFrame';
-    callback({ cancel: (frame && !isHttpUrl(url)) || isMetadataUrl(url) });
+    if ((frame && !isHttpUrl(url)) || isMetadataUrl(url)) {
+      callback({ cancel: true });
+      return;
+    }
+    // 公网页发起的对未授权内网/回环子资源请求静默拦截，绝不逐资源弹窗。
+    if (!frame && isNonPublicUrl(url)) {
+      const owner = entryLookup?.();
+      if (!owner || !isAllowedTargetForEntry(owner, url)) {
+        callback({ cancel: true });
+        return;
+      }
+    }
+    callback({ cancel: false });
   });
 }
 
@@ -279,7 +310,8 @@ export function createBrowserHost(options: {
       return existing;
     }
     const partition = mode === 'work' ? work : session.fromPartition('ephemeral:creaone-' + id + '-' + randomUUID(), { cache: false });
-    if (mode === 'ephemeral') configurePartition(partition);
+    let createdEntry: BrowserEntry | undefined;
+    if (mode === 'ephemeral') configurePartition(partition, () => createdEntry);
     const window = new BrowserWindow({
       width: 1100, height: 800, minWidth: 420, minHeight: 320, title: 'CreaOne 工作浏览器', show: false, autoHideMenuBar: true,
       webPreferences: { session: partition, contextIsolation: true, sandbox: true, nodeIntegration: false,
@@ -287,8 +319,9 @@ export function createBrowserHost(options: {
     });
     const entry: BrowserEntry = {
       id, mode, partition, window, revision: 0, reason: null, error: null, interaction: 0, windowBlocked: false,
-      handoffPending: false, lastActiveAt: Date.now(),
+      handoffPending: false, lastActiveAt: Date.now(), allowedLocalOrigins: new Set(),
     };
+    createdEntry = entry;
     const contents = window.webContents;
     contexts.set(mode, entry);
     windows.set(id, contexts);
@@ -298,9 +331,21 @@ export function createBrowserHost(options: {
       if (!entry.interaction) emit(entry);
       return { action: 'deny' };
     });
+    const guardNavigation = (event: { url: string; preventDefault: () => void }) => {
+      if (!isHttpUrl(event.url)) {
+        event.preventDefault();
+        return;
+      }
+      if (!isAllowedTargetForEntry(entry, event.url)) {
+        event.preventDefault();
+        entry.error = blockedPrivateRedirectMessage;
+        if (!entry.interaction) emit(entry);
+      }
+    };
     contents.on('will-attach-webview', event => event.preventDefault());
-    contents.on('will-frame-navigate', event => { if (!isHttpUrl(event.url)) event.preventDefault(); });
-    contents.on('will-redirect', event => { if (!isHttpUrl(event.url)) event.preventDefault(); });
+    contents.on('will-navigate', guardNavigation);
+    contents.on('will-frame-navigate', guardNavigation);
+    contents.on('will-redirect', guardNavigation);
     contents.on('did-start-navigation', event => {
       invalidate(entry);
       clearReadSnapshot(entry);
@@ -506,9 +551,17 @@ export function createBrowserHost(options: {
   const bridge: BrowserHostBridge & { close(): Promise<void> } = {
     async open(id, mode, url, openOptions) {
       if (!isHttpUrl(url)) throw new ApiError(40001, '工作浏览器仅允许 HTTP 或 HTTPS 地址');
+      const inspected = await inspectBrowserUrlTarget(url);
+      if (inspected.classification === 'metadata') {
+        throw new ApiError(40301, '禁止通过工作浏览器访问云元数据地址');
+      }
       if (mode === 'work' && clearing) await clearing;
       switchMode(id, mode);
       const entry = entryFor(id, mode);
+      if (inspected.classification !== 'public') {
+        entry.allowedLocalOrigins ??= new Set();
+        entry.allowedLocalOrigins.add(inspected.origin);
+      }
       return operate(entry, async () => {
         invalidate(entry);
         clearReadSnapshot(entry);
@@ -521,6 +574,11 @@ export function createBrowserHost(options: {
         const timeout = setTimeout(() => { if (!contents.isDestroyed()) contents.stop(); }, 15_000);
         try {
           await contents.loadURL(new URL(url).href);
+          const landed = pageUrl(entry);
+          if (landed && !isAllowedTargetForEntry(entry, landed)) {
+            entry.error = blockedPrivateRedirectMessage;
+            return state(id, mode, entry);
+          }
           if (openOptions?.waitFor) {
             await waitForCondition(entry, openOptions.waitFor, '');
           } else {

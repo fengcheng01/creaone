@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { generateText, jsonSchema, streamText, tool } from 'ai';
 import type { FlexibleSchema, ModelMessage, ToolSet } from 'ai';
 import { extname, join, relative, resolve } from 'node:path';
-import { isLoopbackOrUnspecifiedHost } from '../platform/loopback.ts';
+import { classifyHostTarget } from '../platform/loopback.ts';
 import { fileInfo, hostHomeDirectory, resolveHostPath, within, workspacePath } from '../platform/paths.ts';
 import { emptyBodySchema, mcpUpsertSchema, NATIVE_HARNESS, projectActionInputSchema } from '../shared/contract.ts';
 import { botScheduleResultReportSchema } from '../shared/bot-schedule-result.ts';
@@ -2424,10 +2424,13 @@ export class AgentLoop {
           }
           const uncertainBlock = !worker ? turn.progressGuard?.checkBeforeExecute(name, input) : undefined;
           if (uncertainBlock) throw new ApiError(40901, uncertainBlock);
-          if (name === 'browser_open' && !root && !enabledPlugins.has('coding-essentials')) {
-            const hostname = new URL(request.commandOrPath).hostname;
-            if (isLoopbackOrUnspecifiedHost(hostname)) {
-              throw new ApiError(40301, '个人空间未启用「编码基础」插件，禁止通过浏览器探测本机端口');
+          if (name === 'browser_open') {
+            const targetClass = classifyHostTarget(new URL(request.commandOrPath).hostname);
+            if (targetClass === 'metadata') {
+              throw new ApiError(40301, '禁止通过工作浏览器访问云元数据地址');
+            }
+            if (!root && !enabledPlugins.has('coding-essentials') && targetClass !== 'public') {
+              throw new ApiError(40301, '个人空间未启用「编码基础」插件，禁止通过浏览器探测本机或内网地址');
             }
           }
           const persistentGuardrail = guardrail === 'force_confirm' ? 'force_confirm' as const : undefined;

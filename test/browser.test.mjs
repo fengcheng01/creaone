@@ -737,3 +737,40 @@ test('browser_act 支持 observeAfter 链式执行；unknown 或人工接管时�
   assert.equal(step3.receipt.state, 'not_dispatched');
   assert.equal(step3.observation, undefined);
 });
+
+test('B-4 & B-5：主机目标分类覆盖内网/云元数据/IPv4-mapped IPv6，表单值读取与内网打开强制确认', async () => {
+  const { classifyHostTarget } = await import('../src/platform/loopback.ts');
+  assert.equal(classifyHostTarget('example.com'), 'public');
+  assert.equal(classifyHostTarget('localhost'), 'loopback');
+  assert.equal(classifyHostTarget('127.0.0.1'), 'loopback');
+  assert.equal(classifyHostTarget('::ffff:127.0.0.1'), 'loopback');
+  assert.equal(classifyHostTarget('::ffff:7f00:1'), 'loopback');
+  assert.equal(classifyHostTarget('10.0.0.5'), 'private');
+  assert.equal(classifyHostTarget('172.16.1.2'), 'private');
+  assert.equal(classifyHostTarget('192.168.1.1'), 'private');
+  assert.equal(classifyHostTarget('100.64.0.1'), 'private');
+  assert.equal(classifyHostTarget('169.254.10.20'), 'private');
+  assert.equal(classifyHostTarget('fe80::1'), 'private');
+  assert.equal(classifyHostTarget('fd12:3456::1'), 'private');
+  assert.equal(classifyHostTarget('::ffff:192.168.1.9'), 'private');
+  assert.equal(classifyHostTarget('169.254.169.254'), 'metadata');
+  assert.equal(classifyHostTarget('metadata.google.internal'), 'metadata');
+  assert.equal(classifyHostTarget('api.internal'), 'internal_name');
+  assert.equal(classifyHostTarget('printer.local'), 'internal_name');
+
+  const { browserToolSpecs } = await import('../src/tools/browser-tools.ts');
+  const specs = browserToolSpecs({}, { sessionId: 's-b4', turnId: 't-b4', workspaceId: 'w-b4' });
+  const readPlain = specs.browser_read.assess({});
+  assert.equal(readPlain.riskLevel, 'L1');
+  const readValues = specs.browser_read.assess({ includeValues: true });
+  assert.equal(readValues.riskLevel, 'L2');
+  assert.equal(readValues.allowSession, false);
+  assert.equal(readValues.guardrail, 'force_confirm');
+  assert.equal(readValues.requireApproval, true);
+  const openLocal = specs.browser_open.assess({ url: 'http://192.168.1.2:8080/admin' });
+  assert.equal(openLocal.allowSession, false);
+  assert.equal(openLocal.guardrail, 'force_confirm');
+  assert.equal(openLocal.requireApproval, true);
+  const openPublic = specs.browser_open.assess({ url: 'https://example.com/' });
+  assert.equal(openPublic.requireApproval, undefined);
+});
