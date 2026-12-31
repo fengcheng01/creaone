@@ -2129,7 +2129,11 @@ test('C-6：ContextDelivery planDelivery 支持只读预览、唯一 attempt tok
   assert.equal(afterDrift.toDeliver.length, 1);
 });
 
-async function createP22GitRouterFixture(t, { onStubbornWrite, modelFactory }) {
+function p22Trace(scope, stage) {
+  if (process.env.GITHUB_ACTIONS) console.error(`[p22:${scope}] ${stage}`);
+}
+
+async function createP22GitRouterFixture(t, { onStubbornWrite, modelFactory, traceScope = 'fixture' }) {
   const [{ EventEmitter }, { MockLanguageModelV3, simulateReadableStream }, { AgentLoop },
     { resolveDefaultMaxOutputTokens }, { Store }, { Snapshots }, { GitCheckpoints },
     { PermissionGate }, { NativeAdapter }, { HarnessRegistry }] = await Promise.all([
@@ -2144,6 +2148,7 @@ async function createP22GitRouterFixture(t, { onStubbornWrite, modelFactory }) {
     import('../src/runtime/harnesses/native-adapter.ts'),
     import('../src/runtime/harnesses/registry.ts'),
   ]);
+  p22Trace(traceScope, 'modules_loaded');
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-p22-router-')));
   const data = join(home, 'data');
   const repo = join(home, 'repo');
@@ -2156,6 +2161,7 @@ async function createP22GitRouterFixture(t, { onStubbornWrite, modelFactory }) {
   writeFileSync(join(repo, 'note.txt'), '原始正文\n', 'utf8');
   gitRun('add', 'note.txt');
   gitRun('commit', '-m', '初始提交');
+  p22Trace(traceScope, 'git_initialized');
 
   const store = new Store(data);
   const snapshots = new Snapshots(store, data);
@@ -2219,6 +2225,7 @@ async function createP22GitRouterFixture(t, { onStubbornWrite, modelFactory }) {
   const native = new NativeAdapter(loop, store, models);
   const registry = new HarnessRegistry([native], id => store.harnessConfig(id) ?? {});
   const router = new SessionRouter({ store, native, registry, checkpoints, snapshots, gate, publish });
+  p22Trace(traceScope, 'fixture_ready');
 
   const waitForTurnTerminal = (sessionId, turnId, timeoutMs = 4000) => new Promise((resolve, reject) => {
     const existing = events.find(e => (e.type === 'turn_completed' || e.type === 'turn_error') &&
@@ -2238,10 +2245,14 @@ async function createP22GitRouterFixture(t, { onStubbornWrite, modelFactory }) {
   });
 
   t.after(async () => {
+    p22Trace(traceScope, 'after_router_close_start');
     await router.close?.();
+    p22Trace(traceScope, 'after_router_close_done');
     await loop.close();
+    p22Trace(traceScope, 'after_loop_close_done');
     store.close();
     rmSync(home, { recursive: true, force: true });
+    p22Trace(traceScope, 'after_cleanup_done');
   });
 
   return {
@@ -2296,6 +2307,7 @@ test('P2-2：迟到写工具成功后在解锁前完成检查点结算与跟踪�
   let writer2Entered = false;
   let stepIndex = 0;
   const fixture = await createP22GitRouterFixture(t, {
+    traceScope: 'late_ok',
     modelFactory: ({ MockLanguageModelV3, simulateReadableStream }) => new MockLanguageModelV3({
       doStream: async options => {
         const promptText = JSON.stringify(options.prompt ?? []);
@@ -2331,13 +2343,18 @@ test('P2-2：迟到写工具成功后在解锁前完成检查点结算与跟踪�
     if (data.sessionId === session.id) timeline.push('checkpoint_settled');
   });
 
+  p22Trace('late_ok', 'start_first');
   const first = router.start(session.id, { content: '触发顽固写工具' });
   setCurrentTurnId(first.turnId);
   await first.ready;
+  p22Trace('late_ok', 'first_ready');
   await toolStarted.promise;
+  p22Trace('late_ok', 'tool_started');
 
   assert.equal(await router.abort(session.id, first.turnId), true);
+  p22Trace('late_ok', 'abort_requested');
   const firstTerminal = await waitForTurnTerminal(session.id, first.turnId, 2000);
+  p22Trace('late_ok', 'first_terminal');
   assert.equal(firstTerminal.type, 'turn_completed');
   assert.equal(firstTerminal.data.finishReason, 'aborted');
   assert.equal(snapshots.checkpointPaths.has(first.turnId), true, '迟到写工具未退出前必须保留跟踪');
@@ -2345,7 +2362,9 @@ test('P2-2：迟到写工具成功后在解锁前完成检查点结算与跟踪�
   // 写工具尚未退出时，同工作区只读任务不得被写锁阻塞
   const ro = router.start(sessionReadOnly.id, { content: '只读并行检查' }, undefined, undefined, undefined, { forceReadOnly: true });
   await ro.ready;
+  p22Trace('late_ok', 'ro_ready');
   const roTerminal = await waitForTurnTerminal(sessionReadOnly.id, ro.turnId, 3000);
+  p22Trace('late_ok', 'ro_terminal');
   assert.equal(roTerminal.type, 'turn_completed');
   assert.equal(roTerminal.data.finishReason, 'stop');
 
@@ -2359,11 +2378,15 @@ test('P2-2：迟到写工具成功后在解锁前完成检查点结算与跟踪�
 
   // 释放迟到写工具退出：应在解锁（writer2 可被受理）之前完成检查点结算与跟踪清理
   releaseTool.resolve();
+  p22Trace('late_ok', 'release_tool');
   const writer2 = await startWhenWorkspaceUnlocked(router, sessionWriter2.id, { content: '后续写入验证' });
+  p22Trace('late_ok', 'writer2_started');
   assert.equal(snapshots.checkpointPaths.has(first.turnId), false, '解锁瞬间必须已完成 checkpointPaths 跟踪清理');
   assert.ok(store.turnCheckpoint(session.id, first.turnId)?.afterTree, '解锁瞬间必须已完成检查点结算');
   await writer2.ready;
+  p22Trace('late_ok', 'writer2_ready');
   const w2Terminal = await waitForTurnTerminal(sessionWriter2.id, writer2.turnId, 4000);
+  p22Trace('late_ok', 'writer2_terminal');
   assert.equal(w2Terminal.type, 'turn_completed');
   assert.deepEqual(timeline, ['checkpoint_settled', 'writer2_entered'], '解锁前必须已完成检查点结算');
 
@@ -2382,6 +2405,7 @@ test('P2-2：迟到写工具成功后在解锁前完成检查点结算与跟踪�
   assert.equal(readFileSync(join(repo, 'note.txt'), 'utf8'), '迟到写入内容\n');
   await checkpoints.revertTurn(session.id, first.turnId, false);
   assert.equal(readFileSync(join(repo, 'note.txt'), 'utf8'), '原始正文\n');
+  p22Trace('late_ok', 'body_done');
 });
 
 test('P2-2：迟到写工具拒绝退出后清理空检查点与跟踪并安全解锁', { timeout: 30_000 }, async t => {
@@ -2390,6 +2414,7 @@ test('P2-2：迟到写工具拒绝退出后清理空检查点与跟踪并安全�
   let writer2Entered = false;
   let stepIndex = 0;
   const fixture = await createP22GitRouterFixture(t, {
+    traceScope: 'late_fail',
     modelFactory: ({ MockLanguageModelV3, simulateReadableStream }) => new MockLanguageModelV3({
       doStream: async options => {
         if (JSON.stringify(options.prompt ?? []).includes('拒绝后续写')) {
@@ -2414,12 +2439,17 @@ test('P2-2：迟到写工具拒绝退出后清理空检查点与跟踪并安全�
     },
   });
   const { store, snapshots, router, session, sessionWriter2, events, setCurrentTurnId, waitForTurnTerminal } = fixture;
+  p22Trace('late_fail', 'start_first');
   const first = router.start(session.id, { content: '触发会失败的写工具' });
   setCurrentTurnId(first.turnId);
   await first.ready;
+  p22Trace('late_fail', 'first_ready');
   await toolStarted.promise;
+  p22Trace('late_fail', 'tool_started');
   await router.abort(session.id, first.turnId);
+  p22Trace('late_fail', 'abort_requested');
   const firstTerminal = await waitForTurnTerminal(session.id, first.turnId, 2000);
+  p22Trace('late_fail', 'first_terminal');
   assert.equal(firstTerminal.data.finishReason, 'aborted');
 
   assert.throws(
@@ -2429,14 +2459,19 @@ test('P2-2：迟到写工具拒绝退出后清理空检查点与跟踪并安全�
   assert.equal(writer2Entered, false);
 
   releaseTool.resolve();
+  p22Trace('late_fail', 'release_tool');
   const writer2 = await startWhenWorkspaceUnlocked(router, sessionWriter2.id, { content: '拒绝后续写' });
+  p22Trace('late_fail', 'writer2_started');
   assert.equal(snapshots.checkpointPaths.has(first.turnId), false, '解锁瞬间必须已完成跟踪清理');
   assert.equal(store.turnCheckpoint(session.id, first.turnId), undefined, '无变更的 before 检查点应被清理');
   await writer2.ready;
+  p22Trace('late_fail', 'writer2_ready');
   const w2Terminal = await waitForTurnTerminal(sessionWriter2.id, writer2.turnId, 4000);
+  p22Trace('late_fail', 'writer2_terminal');
   assert.equal(w2Terminal.type, 'turn_completed');
   assert.equal(events.filter(e =>
     (e.type === 'turn_completed' || e.type === 'turn_error') && e.data?.turnId === first.turnId).length, 1);
+  p22Trace('late_fail', 'body_done');
 });
 
 test('P2-2：迟到结算写库双失败仍清理跟踪并解锁；重启 recover 不覆盖用户后续编辑', { timeout: 30_000 }, async t => {
@@ -2444,6 +2479,7 @@ test('P2-2：迟到结算写库双失败仍清理跟踪并解锁；重启 recove
   const releaseTool = Promise.withResolvers();
   let stepIndex = 0;
   const fixture = await createP22GitRouterFixture(t, {
+    traceScope: 'late_dbfail',
     modelFactory: ({ MockLanguageModelV3, simulateReadableStream }) => new MockLanguageModelV3({
       doStream: async options => {
         if (JSON.stringify(options.prompt ?? []).includes('故障后续写')) {
@@ -2490,12 +2526,17 @@ test('P2-2：迟到结算写库双失败仍清理跟踪并解锁；重启 recove
     return origSettle(sid, tid, completed);
   };
 
+  p22Trace('late_dbfail', 'start_first');
   const first = router.start(session.id, { content: '触发结算故障写工具' });
   setCurrentTurnId(first.turnId);
   await first.ready;
+  p22Trace('late_dbfail', 'first_ready');
   await toolStarted.promise;
+  p22Trace('late_dbfail', 'tool_started');
   await router.abort(session.id, first.turnId);
+  p22Trace('late_dbfail', 'abort_requested');
   const firstTerminal = await waitForTurnTerminal(session.id, first.turnId, 2000);
+  p22Trace('late_dbfail', 'first_terminal');
   assert.equal(firstTerminal.data.finishReason, 'aborted');
 
   assert.throws(
@@ -2503,10 +2544,14 @@ test('P2-2：迟到结算写库双失败仍清理跟踪并解锁；重启 recove
     err => err?.code === 40301,
   );
   releaseTool.resolve();
+  p22Trace('late_dbfail', 'release_tool');
   const writer2 = await startWhenWorkspaceUnlocked(router, sessionWriter2.id, { content: '故障后续写' });
+  p22Trace('late_dbfail', 'writer2_started');
   assert.equal(snapshots.checkpointPaths.has(first.turnId), false, '即使结算失败解锁前也必须清理跟踪');
   await writer2.ready;
+  p22Trace('late_dbfail', 'writer2_ready');
   const w2Terminal = await waitForTurnTerminal(sessionWriter2.id, writer2.turnId, 4000);
+  p22Trace('late_dbfail', 'writer2_terminal');
   assert.equal(w2Terminal.type, 'turn_completed', '结算失败不得阻塞工作区锁释放');
   assert.equal(events.filter(e =>
     (e.type === 'turn_completed' || e.type === 'turn_error') && e.data?.turnId === first.turnId).length, 1);
@@ -2524,4 +2569,5 @@ test('P2-2：迟到结算写库双失败仍清理跟踪并解锁；重启 recove
   assert.equal(list.length, 1, '重启 recover() 应将保留的 checkpoint 日志恢复为普通快照');
   assert.throws(() => recovered.revert(list[0].id, false), err => err?.code === 40901, '回滚不得覆盖用户后续编辑');
   assert.equal(readFileSync(join(repo, 'note.txt'), 'utf8'), '用户后续编辑\n');
+  p22Trace('late_dbfail', 'body_done');
 });
