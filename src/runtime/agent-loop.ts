@@ -1549,12 +1549,12 @@ export class AgentLoop {
       let imageFallbackApplied = false;
       let desktopImageFallbackUsed = false;
       const imageParts = buildImageParts(imageAttachments);
-      const currentUserMessageIndex = messages.length;
-      messages.push(
-        imageParts.length > 0
-          ? { role: 'user', content: [{ type: 'text', text: promptText }, ...imageParts] }
-          : { role: 'user', content: promptText },
-      );
+      const protectedMessages = new Set<ModelMessage>();
+      let currentUserMessage: ModelMessage = imageParts.length > 0
+        ? { role: 'user', content: [{ type: 'text', text: promptText }, ...imageParts] }
+        : { role: 'user', content: promptText };
+      protectedMessages.add(currentUserMessage);
+      messages.push(currentUserMessage);
       diagnostics.recordContextAssembly(performance.now() - contextAssemblyStartedAt);
       endSetup();
       let retries = 0;
@@ -1602,7 +1602,9 @@ export class AgentLoop {
               const instruction = this.takeInstruction?.(sessionId, turnId);
               if (!instruction) break;
               turn.progressGuard?.noteProgress();
-              messages.push({ role: 'user', content: instruction });
+              const supplementMsg: ModelMessage = { role: 'user', content: instruction };
+              protectedMessages.add(supplementMsg);
+              messages.push(supplementMsg);
             }
             if (turn.pendingProgressNotices?.length) {
               for (const notice of turn.pendingProgressNotices.splice(0)) {
@@ -1793,9 +1795,7 @@ export class AgentLoop {
                 : undefined;
             const providerOptions = mergeProviderOptions(looseSchemaOptions, reasoningOptions, anthropicCacheOptions) as
               Parameters<typeof streamText>[0]['providerOptions'];
-            // start-step 要等上游响应头到达后才出现；请求起点必须落在取得模型名额、
-            // 即将调用 streamText 发起 HTTP 请求的位置，否则长首字等待会被漏掉。
-            beginModelRequest();
+            // P1-1（第四轮）：严格分优先级压缩，绝不删除 currentUserMessage 或任何补充指令。
             const stepToolTokens = stepTools ? (stepTools === tools ? toolCost : toolDefinitionCost(stepTools)) : 0;
             const measureActual = () => estimateRequestFootprint({
               ...windowSpec, systemTokens: systemCost, toolTokens: stepToolTokens,
@@ -1803,8 +1803,31 @@ export class AgentLoop {
             });
             let stepFootprint = measureActual();
             let stepBudget = resolveSingleRequestBudget(turn.modelSpec, stepFootprint.inputTokens);
+            // 阶段 1：仅移除位于 currentUserMessage 之前且未受保护的旧轮次历史（保持 tool-call/tool-result 配对完整）。
             if (!stepBudget.ok) {
-              // 单次超窗前先裁剪较早大 tool-result，仅接受严格缩小占用的候选。
+              while (!stepBudget.ok) {
+                const taskIdx = messages.indexOf(currentUserMessage);
+                if (taskIdx <= 0) break;
+                const first = messages[0];
+                if (protectedMessages.has(first)) break;
+                const pairTool = first.role === 'assistant' && Array.isArray(first.content) &&
+                  first.content.some(part => part.type === 'tool-call') && messages[1]?.role === 'tool';
+                const removeCount = pairTool ? 2 : 1;
+                if (removeCount > taskIdx) break;
+                if (pairTool && protectedMessages.has(messages[1])) break;
+                const removed = messages.splice(0, removeCount);
+                const retryFootprint = measureActual();
+                if (retryFootprint.inputTokens < stepFootprint.inputTokens) {
+                  stepFootprint = retryFootprint;
+                  stepBudget = resolveSingleRequestBudget(turn.modelSpec, stepFootprint.inputTokens);
+                } else {
+                  messages.unshift(...removed);
+                  break;
+                }
+              }
+            }
+            // 阶段 2：裁剪较早大 tool-result，保留 toolCallId 配对，仅接受严格缩小。
+            if (!stepBudget.ok) {
               for (let i = 0; i < Math.max(0, messages.length - 2) && !stepBudget.ok; i++) {
                 const msg = messages[i];
                 if (msg.role !== 'tool' || !Array.isArray(msg.content)) continue;
@@ -1827,26 +1850,92 @@ export class AgentLoop {
                 }
               }
             }
+            // 阶段 3a：在 currentUserMessage 之后，折叠较早的纯文本续写轮次（保留所有受保护消息、tool 配对及尾部最近两条）。
             if (!stepBudget.ok) {
-              // 仍超窗时安全删除最早期历史消息（保持 tool-call / tool-result 配对完整），仅接受严格缩小。
-              while (!stepBudget.ok && messages.length > 2) {
-                const first = messages[0];
-                const removeCount = first.role === 'assistant' && Array.isArray(first.content) &&
-                  first.content.some(part => part.type === 'tool-call') && messages[1]?.role === 'tool' ? 2 : 1;
-                if (messages.length - removeCount < 1) break;
-                const removed = messages.splice(0, removeCount);
-                const retryFootprint = measureActual();
-                if (retryFootprint.inputTokens < stepFootprint.inputTokens) {
-                  stepFootprint = retryFootprint;
-                  stepBudget = resolveSingleRequestBudget(turn.modelSpec, stepFootprint.inputTokens);
-                } else {
-                  messages.unshift(...removed);
-                  break;
+              const taskIdx = messages.indexOf(currentUserMessage);
+              const startIdx = taskIdx >= 0 ? taskIdx + 1 : 0;
+              let tailStart = Math.max(startIdx, messages.length - 2);
+              if (messages[tailStart]?.role === 'tool' && tailStart > startIdx && messages[tailStart - 1]?.role === 'assistant') {
+                tailStart -= 1;
+              }
+              if (tailStart - startIdx > 1) {
+                const middle = messages.slice(startIdx, tailStart);
+                const canFold = middle.every(msg =>
+                  !protectedMessages.has(msg) &&
+                  msg.role !== 'tool' &&
+                  !(msg.role === 'assistant' && Array.isArray(msg.content) && msg.content.some(part => part.type === 'tool-call')),
+                );
+                if (canFold) {
+                  const retained = text.trim();
+                  for (const maxExcerpt of [1600, 600, 200]) {
+                    const half = Math.floor(maxExcerpt / 2);
+                    const excerpt = retained.length > maxExcerpt
+                      ? `${retained.slice(0, half)}\n…（中间已生成内容已省略以控制单次输入窗口）…\n${retained.slice(-half)}`
+                      : retained;
+                    if (!excerpt) continue;
+                    const summaryMsg: ModelMessage = { role: 'assistant', content: excerpt };
+                    messages.splice(startIdx, tailStart - startIdx, summaryMsg);
+                    const retryFootprint = measureActual();
+                    if (retryFootprint.inputTokens < stepFootprint.inputTokens) {
+                      stepFootprint = retryFootprint;
+                      stepBudget = resolveSingleRequestBudget(turn.modelSpec, stepFootprint.inputTokens);
+                      break;
+                    }
+                    messages.splice(startIdx, 1, ...middle);
+                  }
                 }
               }
             }
+            // 阶段 3b：若仍超窗，缩短剩余过长的纯文本 assistant 续写段（仅缩短请求副本，内存 text 完整保留）。
             if (!stepBudget.ok) {
-              // 尾部单条 tool-result 自身超窗时（如长输出子代理汇总），保留 toolCallId 配对并按头尾比例缩减。
+              for (let i = 0; i < messages.length && !stepBudget.ok; i++) {
+                const msg = messages[i];
+                if (msg.role !== 'assistant' || protectedMessages.has(msg)) continue;
+                if (typeof msg.content === 'string' && msg.content.length > 320) {
+                  let currentText = msg.content;
+                  while (!stepBudget.ok && currentText.length > 320) {
+                    const keep = Math.max(160, Math.floor(currentText.length / 2));
+                    const prefix = '…（前段已省略）…\n';
+                    if (prefix.length + keep >= currentText.length) break;
+                    const prev = messages[i];
+                    const shortened = prefix + currentText.slice(-keep);
+                    messages[i] = { ...msg, content: shortened };
+                    const retryFootprint = measureActual();
+                    if (retryFootprint.inputTokens < stepFootprint.inputTokens) {
+                      stepFootprint = retryFootprint;
+                      stepBudget = resolveSingleRequestBudget(turn.modelSpec, stepFootprint.inputTokens);
+                      currentText = shortened;
+                    } else {
+                      messages[i] = prev;
+                      break;
+                    }
+                  }
+                } else if (Array.isArray(msg.content) && !msg.content.some(part => part.type === 'tool-call')) {
+                  let shrunk = false;
+                  const nextContent = msg.content.map(part => {
+                    if (part.type !== 'text' || part.text.length <= 320) return part;
+                    const keep = Math.max(160, Math.floor(part.text.length / 2));
+                    const prefix = '…（前段已省略）…\n';
+                    if (prefix.length + keep >= part.text.length) return part;
+                    shrunk = true;
+                    return { ...part, text: prefix + part.text.slice(-keep) };
+                  });
+                  if (shrunk) {
+                    const prev = messages[i];
+                    messages[i] = { ...msg, content: nextContent };
+                    const retryFootprint = measureActual();
+                    if (retryFootprint.inputTokens < stepFootprint.inputTokens) {
+                      stepFootprint = retryFootprint;
+                      stepBudget = resolveSingleRequestBudget(turn.modelSpec, stepFootprint.inputTokens);
+                    } else {
+                      messages[i] = prev;
+                    }
+                  }
+                }
+              }
+            }
+            // 阶段 4：尾部单条 tool-result 自身超窗时（如长输出子代理汇总），保留 toolCallId 配对并缩减正文。
+            if (!stepBudget.ok) {
               for (let i = messages.length - 1; i >= 0 && !stepBudget.ok; i--) {
                 const msg = messages[i];
                 if (msg.role !== 'tool' || !Array.isArray(msg.content)) continue;
@@ -1854,7 +1943,7 @@ export class AgentLoop {
                 const nextContent = msg.content.map(part => {
                   if (part.type !== 'tool-result') return part;
                   const serialized = JSON.stringify(part.output ?? '');
-                  if (serialized.length <= 512) return part;
+                  if (serialized.length <= 128) return part;
                   shrunk = true;
                   const raw = typeof part.output === 'object' && part.output !== null && 'value' in part.output
                     ? (typeof part.output.value === 'string' ? part.output.value : JSON.stringify(part.output.value))
@@ -1878,11 +1967,15 @@ export class AgentLoop {
               }
             }
             if (!stepBudget.ok) {
-              throw new ApiError(
-                40901,
-                `目标模型单次输入预算不足（预计 ${stepFootprint.inputTokens} tokens，上限 ${stepBudget.inputLimit} tokens，缺口 ${stepBudget.overflowTokens} tokens）`,
-              );
+              const budgetReason = `目标模型单次输入预算不足（预计 ${stepFootprint.inputTokens} tokens，上限 ${stepBudget.inputLimit} tokens，缺口 ${stepBudget.overflowTokens} tokens）`;
+              if (text.trim().length > 0) {
+                return { budgetExhausted: true as const, budgetReason, toolCount: 0, stepText: '', finish: 'stop' as const, result: undefined };
+              }
+              throw new ApiError(40901, budgetReason);
             }
+            // start-step 要等上游响应头到达后才出现；请求起点必须落在取得模型名额、
+            // 即将调用 streamText 发起 HTTP 请求的位置，否则长首字等待会被漏掉。
+            beginModelRequest();
             const stepMaxOutputTokens = stepBudget.maxOutputTokens;
             const footprint = experiment.enabled ? stepFootprint : undefined;
             const useBudget = experiment.budget && footprint && !footprint.missing;
@@ -2082,11 +2175,17 @@ export class AgentLoop {
               this.models.markVisionSupport?.(selection.provider.id, selection.id, false, selection);
               retryRequest = true;
               imageFallbackApplied = true;
-              messages[currentUserMessageIndex] = {
+              const fallbackMessage: ModelMessage = {
                 role: 'user',
                 content: buildPromptText(modelContent, textBlocks, imageAttachments.map(({ meta }) => ({ meta }))) +
                   '\n\n（注：' + unsupportedImagePrompt + '）',
               };
+              const idx = messages.indexOf(currentUserMessage);
+              protectedMessages.delete(currentUserMessage);
+              currentUserMessage = fallbackMessage;
+              protectedMessages.add(currentUserMessage);
+              if (idx >= 0) messages[idx] = fallbackMessage;
+              else messages.push(fallbackMessage);
               emitText('> ' + unsupportedImagePrompt + '\n\n', false);
               separateOnStart = true;
               nextSeparate = true;
@@ -2152,7 +2251,13 @@ export class AgentLoop {
       let remindedUnfinished = false;
       let completedToolCalls = 0;
       for (; ; step++) {
-        const { result, toolCount, stepText, finish } = await streamStep(step, tools, nextSeparate);
+        const outcome = await streamStep(step, tools, nextSeparate);
+        if ('budgetExhausted' in outcome && outcome.budgetExhausted) {
+          emitText(`\n\n（输出未完成：${outcome.budgetReason}，已保留以上已有内容。）`, false);
+          break;
+        }
+        const { result, toolCount, stepText, finish } = outcome;
+        if (!result) break;
         this.publish('turn_metrics', { ...scope, stats });
         lastMetricsMs = performance.now();
         if (toolCount) {
@@ -2217,8 +2322,12 @@ export class AgentLoop {
       if (turn.progressStopReason) {
         releaseProjectedFrames();
         messages.push({ role: 'user', content: `[执行收敛保护] ${turn.progressStopReason} 请立即停止调用工具，直接汇总已完成进展、验证结果与明确阻塞原因。` });
-        const { stepText } = await streamStep(step, undefined, Boolean(text));
-        if (!stepText.trim()) emitText(turn.progressStopReason, !stepText);
+        const convergenceOutcome = await streamStep(step, undefined, Boolean(text));
+        if ('budgetExhausted' in convergenceOutcome && convergenceOutcome.budgetExhausted) {
+          emitText(`\n\n（输出未完成：${convergenceOutcome.budgetReason}，已保留以上已有内容。）`, false);
+        } else if (!convergenceOutcome.stepText.trim()) {
+          emitText(turn.progressStopReason, !convergenceOutcome.stepText);
+        }
       }
       stats = applyTurnThroughput('complete');
       countRoundOnce();

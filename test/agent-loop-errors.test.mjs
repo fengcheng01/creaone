@@ -1511,3 +1511,181 @@ test('P1-1：主代理与 Worker 按每步实际出站内容计算并向 doStrea
   assert.equal((await antDone)[0].type, 'turn_completed');
   assert.ok(typeof antCalls[0].maxOutputTokens === 'number' && antCalls[0].maxOutputTokens > 0);
 });
+
+test('P1-1（第四轮）：主代理超窗续写绝不删除当前用户指令与补充约束；保留已生成正文并在极限时安全收口', { timeout: 20_000 }, async t => {
+  const createLoop = (model, { spec, takeInstruction, mcp }) => {
+    const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-r4-p11-')));
+    const store = new Store(home);
+    const root = join(home, 'workspace');
+    mkdirSync(root);
+    const workspaceId = store.createWorkspace({ name: 'R4 P1-1', kind: 'coding', rootPath: root }).id;
+    const session = store.createSession({ workspaceId, title: 'R4 P1-1', permissionMode: 'workspace' });
+    const events = [];
+    const emitter = new EventEmitter();
+    const selection = {
+      id: model.modelId,
+      provider: { id: 'provider-r4', name: 'R4', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1', models: [model.modelId] },
+    };
+    const agent = new AgentLoop(store, new Snapshots(store, home), {
+      select: () => selection,
+      contextWindow: () => spec.contextWindow,
+      resolveContextWindow: () => ({
+        contextWindow: spec.contextWindow,
+        budgetMode: spec.budgetMode ?? 'total',
+        ...(spec.maxInputTokens !== undefined ? { maxInputTokens: spec.maxInputTokens } : {}),
+        ...(spec.maxOutputTokens !== undefined ? { maxOutputTokens: spec.maxOutputTokens } : {}),
+        source: 'user',
+      }),
+      maxOutputTokens: sel => spec.maxOutputTokens !== undefined ? spec.maxOutputTokens : resolveDefaultMaxOutputTokens(sel),
+      utility: () => selection,
+      resolveUtility: () => ({ selection, availability: 'ready', detail: '已配置' }),
+      connect: () => model,
+    }, (type, data) => {
+      events.push({ type, data });
+      emitter.emit(type, data);
+      if (type === 'turn_error' || type === 'turn_completed') emitter.emit('terminal', { type, data });
+    }, mcp, undefined, undefined, undefined, undefined, undefined, takeInstruction);
+    t.after(async () => {
+      await agent.close();
+      store.close();
+      rmSync(home, { recursive: true, force: true });
+    });
+    return { agent, store, session, emitter, events };
+  };
+
+  // 1) 审查报告原始复现：无历史、128k/115k/50k、“短问题”+ 连续 3 次 35,000 个“甲”截断 + 第 4 次 stop
+  const seenPrompts = [];
+  let callIndex = 0;
+  const reproModel = new MockLanguageModelV3({
+    doStream: async options => {
+      callIndex++;
+      seenPrompts.push({
+        promptText: JSON.stringify(options.prompt ?? []),
+        maxOutputTokens: options.maxOutputTokens,
+      });
+      if (callIndex <= 3) {
+        return {
+          stream: simulateReadableStream({
+            chunks: [
+              { type: 'text-start', id: `p${callIndex}` },
+              { type: 'text-delta', id: `p${callIndex}`, delta: `第${callIndex}段：` + '甲'.repeat(35_000) },
+              { type: 'text-end', id: `p${callIndex}` },
+              finish('length'),
+            ],
+          }),
+        };
+      }
+      return textResponse('续写收口完成');
+    },
+  });
+  const repro = createLoop(reproModel, {
+    spec: { contextWindow: 128_000, budgetMode: 'total', maxInputTokens: 115_000, maxOutputTokens: 50_000 },
+  });
+  const done1 = once(repro.emitter, 'terminal', { signal: AbortSignal.timeout(10_000) });
+  repro.agent.start(repro.session.id, { content: '短问题' });
+  const [term1] = await done1;
+  assert.equal(term1.type, 'turn_completed');
+  assert.equal(seenPrompts.length, 4);
+  for (const [idx, call] of seenPrompts.entries()) {
+    assert.ok(call.promptText.includes('短问题'), `第 ${idx + 1} 次 doStream 请求丢失了当前用户指令“短问题”`);
+    assert.ok(call.maxOutputTokens > 0 && call.maxOutputTokens <= 50_000);
+  }
+  const assistantText = repro.events.filter(e => e.type === 'text_delta').map(e => e.data.delta).join('');
+  assert.equal((assistantText.match(/甲/gu) ?? []).length, 3 * 35_000, '内存中完整保留全部已生成正文');
+  assert.match(assistantText, /已完成/u);
+
+  // 2) 带多轮历史 + 实时补充指令：超窗时先删旧历史，当前用户指令与补充约束全程保留
+  const multiPrompts = [];
+  let multiCalls = 0;
+  let injected = false;
+  const multiModel = new MockLanguageModelV3({
+    doStream: async options => {
+      multiCalls++;
+      multiPrompts.push(JSON.stringify(options.prompt ?? []));
+      if (multiCalls === 1) {
+        return {
+          stream: simulateReadableStream({
+            chunks: [toolCall('c-r4', 'mcp__r4__noop', {}), finish('tool-calls')],
+          }),
+        };
+      }
+      if (multiCalls <= 3) {
+        return {
+          stream: simulateReadableStream({
+            chunks: [
+              { type: 'text-start', id: `m${multiCalls}` },
+              { type: 'text-delta', id: `m${multiCalls}`, delta: '乙'.repeat(28_000) },
+              { type: 'text-end', id: `m${multiCalls}` },
+              finish('length'),
+            ],
+          }),
+        };
+      }
+      return textResponse('保留补充约束完成');
+    },
+  });
+  const noopMcp = {
+    listPublicServers: () => [],
+    releaseFastshTurn: () => {},
+    upsertAndMaybeTest: () => {},
+    tools: async () => [{
+      name: 'mcp__r4__noop',
+      description: '返回简单结果',
+      inputSchema: { type: 'object' },
+      riskLevel: 'L1',
+      execute: async () => ({ content: [{ type: 'text', text: 'ok' }] }),
+    }],
+  };
+  const multi = createLoop(multiModel, {
+    spec: { contextWindow: 64_000, budgetMode: 'total', maxInputTokens: 50_000, maxOutputTokens: 16_000 },
+    mcp: noopMcp,
+    takeInstruction: () => {
+      if (!injected) {
+        injected = true;
+        return '补充禁止事项：严禁修改 config.json';
+      }
+      return undefined;
+    },
+  });
+  multi.store.append(multi.session.id, 'user', 'user_message', { turnId: 'old-1', content: '可丢弃历史问题：' + '旧'.repeat(2_000) });
+  multi.store.append(multi.session.id, 'assistant', 'assistant_message', { turnId: 'old-1', content: '可丢弃历史答复' });
+  const done2 = once(multi.emitter, 'terminal', { signal: AbortSignal.timeout(10_000) });
+  multi.agent.start(multi.session.id, { content: '当前唯一指令：核查登录边界' });
+  const [term2] = await done2;
+  assert.equal(term2.type, 'turn_completed');
+  for (const [idx, prompt] of multiPrompts.entries()) {
+    assert.ok(prompt.includes('当前唯一指令：核查登录边界'), `第 ${idx + 1} 次请求丢失当前指令`);
+    if (idx >= 1) {
+      assert.ok(prompt.includes('补充禁止事项：严禁修改 config.json'), `第 ${idx + 1} 次请求丢失补充指令`);
+    }
+  }
+
+  // 3) 无法再压缩且已有正文：停止发超窗请求、正常收口并保留已生成正文与原因提示
+  let partialCalls = 0;
+  const partialModel = new MockLanguageModelV3({
+    doStream: async () => {
+      partialCalls++;
+      if (partialCalls === 1) {
+        return {
+          stream: simulateReadableStream({
+            chunks: [
+              { type: 'text-start', id: 'pc1' },
+              { type: 'text-delta', id: 'pc1', delta: '丙'.repeat(50) },
+              { type: 'text-end', id: 'pc1' },
+              finish('length'),
+            ],
+          }),
+        };
+      }
+      return textResponse('不应发出超窗第 2 次请求');
+    },
+  });
+  const partial = createLoop(partialModel, {
+    spec: { contextWindow: 16_000, budgetMode: 'total', maxInputTokens: 3_000, maxOutputTokens: 4_000 },
+  });
+  const done3 = once(partial.emitter, 'terminal', { signal: AbortSignal.timeout(5_000) });
+  partial.agent.start(partial.session.id, { content: '需'.repeat(500) });
+  const [term3] = await done3;
+  assert.equal(term3.type, 'turn_completed');
+  assert.match(partial.events.filter(e => e.type === 'text_delta').map(e => e.data.delta).join(''), /丙{50}/u);
+});
