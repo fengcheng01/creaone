@@ -10595,3 +10595,105 @@ test('阶段2验收：零值停用升级迁移、单任务失败冷却不阻断�
   const afterRollback = svc.repository.getWatch(wB.id);
   assert.ok(Date.parse(afterRollback.nextDueAt) <= wallMs + 60_000 + 1_000, '回拨后应校准被推到远未来的 interval 守望');
 });
+
+test('A-1：混合 4 列老库与已切库缺外键库无损重建保留工作树列、触发私有备份、验证外键与幂等', () => {
+  // 场景 1：混合字段老库（同时含旧 bot_* 外键与 4 个有值工作树列）
+  const home1 = makeTempDir();
+  try {
+    const dbPath = join(home1, 'creaone.sqlite');
+    const legacy = new DatabaseSync(dbPath);
+    const now = new Date().toISOString();
+    legacy.exec(`
+      PRAGMA foreign_keys = ON;
+      CREATE TABLE workspaces (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, root_path TEXT, last_opened_at TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, title TEXT NOT NULL, scene TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE bot_profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE);
+      CREATE TABLE bot_schedules (id TEXT PRIMARY KEY, bot_id TEXT NOT NULL REFERENCES bot_profiles(id) ON DELETE CASCADE);
+      CREATE TABLE project_tasks (id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', priority TEXT NOT NULL DEFAULT 'normal', due_at TEXT, status TEXT NOT NULL DEFAULT 'todo', assignee_kind TEXT NOT NULL DEFAULT 'none', assignee_id TEXT, active_run_id TEXT, linked_session_id TEXT, acceptance_criteria_json TEXT NOT NULL DEFAULT '[]', has_waivers INTEGER NOT NULL DEFAULT 0, source_kind TEXT NOT NULL DEFAULT 'manual', source_ref TEXT NOT NULL DEFAULT '', parent_id TEXT, dedupe_key TEXT, revision INTEGER NOT NULL DEFAULT 1, archived_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE execution_runs (id TEXT PRIMARY KEY, task_id TEXT, bot_id TEXT REFERENCES bot_profiles(id), schedule_id TEXT REFERENCES bot_schedules(id), scheduled_for TEXT, trigger TEXT NOT NULL, job_kind TEXT NOT NULL, idempotency_key TEXT NOT NULL UNIQUE, assignment_revision INTEGER NOT NULL DEFAULT 0, config_snapshot_json TEXT NOT NULL DEFAULT '{}', workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, session_id TEXT, turn_id TEXT, workflow_run_id TEXT, dag_run_id TEXT, worktree_id TEXT, worktree_path TEXT, worktree_branch TEXT, worktree_base_tree TEXT, worktree_repo_id TEXT, worktree_instance_id TEXT, worktree_ephemeral INTEGER NOT NULL DEFAULT 0, base_sha TEXT, target_sha TEXT, updates_schedule_cursor INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', reason TEXT, evidence_refs_json TEXT NOT NULL DEFAULT '[]', notify_state TEXT NOT NULL DEFAULT 'pending', started_at TEXT, ended_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE execution_outbox (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES execution_runs(id) ON DELETE CASCADE, request_id TEXT NOT NULL UNIQUE, payload_json TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, receipt_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      INSERT INTO workspaces VALUES ('ws-a1', 'A1', 'coding', '/tmp/a1', '${now}', 1);
+      INSERT INTO bot_profiles VALUES ('bot-1', '旧Bot', 'ws-a1');
+      INSERT INTO execution_runs(id,bot_id,trigger,job_kind,idempotency_key,workspace_id,worktree_branch,worktree_base_tree,worktree_repo_id,worktree_instance_id,status,created_at,updated_at)
+        VALUES ('run-a1','bot-1','task','general','k-a1','ws-a1','creaone/wt/a1','tree-base','repo-1','inst-1','completed','${now}','${now}');
+      INSERT INTO execution_outbox(id,run_id,request_id,payload_json,state,created_at,updated_at)
+        VALUES ('out-a1','run-a1','req-a1','{}','sent','${now}','${now}');
+    `);
+    legacy.close();
+    const store1 = new Store(home1);
+    assert.ok(store1.preCutoverBackupPath);
+    const run = store1.get('SELECT worktree_branch, worktree_base_tree, worktree_repo_id, worktree_instance_id FROM execution_runs WHERE id=?', 'run-a1');
+    assert.deepEqual({ ...run }, {
+      worktree_branch: 'creaone/wt/a1',
+      worktree_base_tree: 'tree-base',
+      worktree_repo_id: 'repo-1',
+      worktree_instance_id: 'inst-1',
+    });
+    assert.ok(store1.get('SELECT id FROM execution_outbox WHERE id=?', 'out-a1'));
+    const fks = store1.all('PRAGMA foreign_key_list(execution_runs)');
+    assert.ok(fks.some(fk => fk.table === 'assistant_watches' && fk.from === 'watch_id' && fk.to === 'id' && String(fk.on_delete).toUpperCase() === 'SET NULL'));
+    assert.deepEqual(store1.all('PRAGMA foreign_key_check(execution_runs)'), []);
+    assert.deepEqual(store1.all('PRAGMA foreign_key_check(execution_outbox)'), []);
+    store1.close();
+  } finally {
+    removeTempDir(home1);
+  }
+
+  // 场景 2：已切库但缺 assistant_watches 外键及两个工作树列 -> 自动触发私有备份、无损修复、外键删除置 NULL、二次启动幂等
+  const home2 = makeTempDir();
+  try {
+    const initial = new Store(home2);
+    const now = new Date().toISOString();
+    seedWorkspace(initial, 'ws-a2');
+    initial.run(`INSERT INTO assistant_watches(id,kind,title,prompt,workspace_id,rule_json,created_at,updated_at)
+      VALUES ('watch-keep','watch','监控','检查','ws-a2','{}',?,?)`, now, now);
+    initial.db.exec(`
+      PRAGMA foreign_keys = OFF;
+      DROP TABLE execution_outbox;
+      DROP TABLE execution_runs;
+      CREATE TABLE execution_runs (
+        id TEXT PRIMARY KEY, task_id TEXT, watch_id TEXT, scheduled_for TEXT, trigger TEXT NOT NULL,
+        job_kind TEXT NOT NULL, idempotency_key TEXT NOT NULL UNIQUE, assignment_revision INTEGER NOT NULL DEFAULT 0,
+        config_snapshot_json TEXT NOT NULL DEFAULT '{}', workspace_id TEXT NOT NULL, session_id TEXT, turn_id TEXT,
+        queue_item_id TEXT, stop_requested_at TEXT, workflow_run_id TEXT, dag_run_id TEXT, worktree_id TEXT,
+        worktree_path TEXT, worktree_branch TEXT, worktree_base_tree TEXT, worktree_ephemeral INTEGER NOT NULL DEFAULT 0,
+        base_sha TEXT, target_sha TEXT, updates_schedule_cursor INTEGER NOT NULL DEFAULT 0,
+        schedule_target_ref TEXT, schedule_cursor_generation INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending',
+        reason TEXT, evidence_refs_json TEXT NOT NULL DEFAULT '[]', notify_state TEXT NOT NULL DEFAULT 'pending',
+        started_at TEXT, ended_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE execution_outbox (
+        id TEXT PRIMARY KEY, run_id TEXT NOT NULL, request_id TEXT NOT NULL UNIQUE,
+        delivery_kind TEXT NOT NULL DEFAULT 'execution', payload_json TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, next_attempt_at TEXT, receipt_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      INSERT INTO execution_runs(id,watch_id,trigger,job_kind,idempotency_key,workspace_id,worktree_branch,worktree_base_tree,status,created_at,updated_at)
+        VALUES ('run-valid','watch-keep','watch','general','k-v','ws-a2','creaone/wt/v','tree-v','completed','${now}','${now}');
+      INSERT INTO execution_runs(id,watch_id,trigger,job_kind,idempotency_key,workspace_id,status,created_at,updated_at)
+        VALUES ('run-orphan','watch-gone','watch','general','k-o','ws-a2','completed','${now}','${now}');
+      INSERT INTO execution_outbox(id,run_id,request_id,payload_json,state,created_at,updated_at)
+        VALUES ('out-v','run-valid','req-v','{}','sent','${now}','${now}');
+      PRAGMA foreign_keys = ON;
+    `);
+    initial.close();
+
+    const repaired = new Store(home2);
+    assert.ok(repaired.preCutoverBackupPath, '已切库缺外键修复前必须生成私有备份');
+    assert.equal(repaired.get('SELECT watch_id FROM execution_runs WHERE id=?', 'run-valid').watch_id, 'watch-keep');
+    assert.equal(repaired.get('SELECT watch_id FROM execution_runs WHERE id=?', 'run-orphan').watch_id, null, '孤儿 watch_id 应置 NULL');
+    assert.equal(repaired.get('SELECT worktree_branch FROM execution_runs WHERE id=?', 'run-valid').worktree_branch, 'creaone/wt/v');
+    assert.ok(repaired.get('SELECT id FROM execution_outbox WHERE id=?', 'out-v'));
+    // 实际删除父表 watch 验证 ON DELETE SET NULL 外键生效
+    repaired.run('DELETE FROM assistant_watches WHERE id=?', 'watch-keep');
+    assert.equal(repaired.get('SELECT watch_id FROM execution_runs WHERE id=?', 'run-valid').watch_id, null);
+    repaired.close();
+
+    // 二次启动幂等：不再重复触发私有备份
+    const reopened = new Store(home2);
+    assert.equal(reopened.preCutoverBackupPath, undefined);
+    reopened.close();
+  } finally {
+    removeTempDir(home2);
+  }
+});

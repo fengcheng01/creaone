@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
-import { needsAssistantV2Cutover } from './schema.ts';
+import { needsAssistantV2Cutover, needsExecutionRunsSchemaRepair } from './schema.ts';
 
 export interface DatabaseConnectionOptions {
   /** SQLite 内部忙等待毫秒数；专用写入 Worker 可设短超时并配合异步退避，避免长时阻塞。 */
@@ -149,7 +149,7 @@ export class DatabaseConnection {
       if (!migrate) {
         this.db.exec(`PRAGMA foreign_keys=ON; PRAGMA busy_timeout=${busyTimeoutMs}; PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=8388608`);
       } else {
-        if (needsAssistantV2Cutover(this.db)) {
+        if (needsAssistantV2Cutover(this.db) || needsExecutionRunsSchemaRepair(this.db)) {
           this.preCutoverBackupPath = createPrivatePreCutoverBackup(this.db, home);
         }
         try {

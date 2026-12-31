@@ -43,9 +43,15 @@ type Request = {
 /** 超过 16 MiB 的日志或 Diff 预览改用单路，避免两份顺序扫描同时持有大量临时窗口。 */
 export const LARGE_PREVIEW_BYTES = 16 * 1024 * 1024;
 
-const WRITE_JOB_TYPES = new Set<DatabaseJob['type']>([
+/** 权威声明写任务集合（供调度互斥与 Worker 重试规则共用）。 */
+export const WRITE_JOB_TYPES = new Set<DatabaseJob['type']>([
   'index', 'sourceIndex', 'compact', 'storageDelete', 'storageDeleteBatch',
   'storageRetention', 'storageReminderRecord', 'versionStorage', 'versionMove',
+]);
+
+/** 严禁在 SQLITE_BUSY 时整作业盲重放的写任务集合（内部自行做三阶段幂等重试）。 */
+export const NON_REPLAYABLE_WRITE_JOB_TYPES = new Set<DatabaseJob['type']>([
+  'versionStorage',
 ]);
 
 function isWriteJob(job: DatabaseJob): boolean {
@@ -121,12 +127,24 @@ class Lane {
   async close() {
     clearTimeout(this.idle);
     const worker = this.worker;
-    if (!worker) return;
+    if (!worker) {
+      if (this.current) {
+        const current = this.current;
+        this.current = undefined;
+        current.reject(new Error('数据库工作线程已停止'));
+      }
+      return;
+    }
     this.worker = undefined;
     await new Promise<void>(resolve => {
       worker.once('exit', () => resolve());
       worker.postMessage(null);
     });
+    if (this.current) {
+      const current = this.current;
+      this.current = undefined;
+      current.reject(new Error('数据库工作线程已停止'));
+    }
   }
 }
 
@@ -136,6 +154,8 @@ export class DatabaseJobs {
   // 两个预览槽和一个后台槽共享已启动的线程。搜索始终保留独立线程。
   private readonly pool = [new Lane(), new Lane(), new Lane()];
   private index?: Lane;
+  /** 当前持有写槽的 Lane 与请求，确保同一时刻最多执行一个声明写任务。 */
+  private activeWrite?: { lane: Lane; request: Request };
   private readonly pending: Request[] = [];
   private readonly outstanding = new Set<Promise<unknown>>();
   private closed = false;
@@ -162,17 +182,15 @@ export class DatabaseJobs {
   private dispatch() {
     if (this.search.current?.job.type === 'compact') return;
     let waiting = 0;
-    const writeBusy = Boolean(
-      (this.search.current && isWriteJob(this.search.current.job)) ||
-      this.pool.some(p => p.current && isWriteJob(p.current.job)),
-    );
     for (let i = 0; i < this.pending.length;) {
       const request = this.pending[i];
-      if (writeBusy && isWriteJob(request.job)) { i++; continue; }
+      const writing = isWriteJob(request.job);
+      // 每次派发前实时检查写槽，防止同一轮循环把 index 与 sourceIndex 同时发往两个线程。
+      if (writing && this.activeWrite) { i++; continue; }
       let lane: Lane | undefined;
       if (request.job.type === 'compact') {
         // 整理之前等旧任务结束，整理之后才能开始新的查询和缓存写入。
-        if (i || this.pool.some(p => p.current) || this.search.current) return;
+        if (i || this.pool.some(p => p.current) || this.search.current || this.activeWrite) return;
         lane = this.search;
       } else if (request.job.type === 'prepare') {
         lane = this.available();
@@ -199,6 +217,8 @@ export class DatabaseJobs {
       } else if (!this.search.current) lane = this.search;
       if (!lane) { i++; continue; }
       this.pending.splice(i, 1);
+      // 同步调用 lane.run 之前先占位写槽，兼容同步抛错触发 finish() 释放。
+      if (writing) this.activeWrite = { lane, request };
       lane.run(this.home, request, deferred => this.finish(lane, deferred));
       if (request.job.type === 'compact') return;
     }
@@ -206,6 +226,9 @@ export class DatabaseJobs {
 
   private finish(lane: Lane, deferred?: boolean) {
     const request = lane.current!;
+    if (this.activeWrite?.lane === lane) {
+      this.activeWrite = undefined;
+    }
     if (!deferred && request.key && request.job.type === 'page' && new URLSearchParams(request.job.query).get('page') === 'last') {
       lane.tailKeys.delete(request.key);
       if (lane.tailKeys.size >= 4) lane.tailKeys.delete(lane.tailKeys.values().next().value!);
@@ -268,5 +291,6 @@ export class DatabaseJobs {
     this.closed = true;
     await Promise.allSettled(this.outstanding);
     await Promise.all([this.search, ...this.pool].map(lane => lane.close()));
+    this.activeWrite = undefined;
   }
 }

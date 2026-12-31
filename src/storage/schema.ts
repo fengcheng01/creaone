@@ -1107,6 +1107,205 @@ export const LEGACY_ASSISTANT_TABLES = [
   'bot_profiles',
 ] as const;
 
+const ASSISTANT_WATCHES_DDL = `
+  CREATE TABLE IF NOT EXISTS assistant_watches (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK(kind IN ('watch','periodic')),
+    title TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    workspace_id TEXT REFERENCES workspaces(id) ON DELETE SET NULL,
+    origin_topic_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    rule_json TEXT NOT NULL,
+    timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+    stop_policy TEXT NOT NULL DEFAULT 'manual' CHECK(stop_policy IN ('manual','once_on_trigger','until_at')),
+    watch_condition_json TEXT NOT NULL DEFAULT '{}',
+    check_mode TEXT NOT NULL DEFAULT 'lightweight_probe' CHECK(check_mode IN ('lightweight_probe','full_turn')),
+    notify_policy TEXT NOT NULL DEFAULT 'on_anomaly' CHECK(notify_policy IN ('always','on_anomaly')),
+    catch_up_policy TEXT NOT NULL DEFAULT 'latest',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    next_due_at TEXT,
+    cursor_generation INTEGER NOT NULL DEFAULT 0,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    cooldown_until TEXT,
+    last_failure_at TEXT,
+    last_notified_occurrence_key TEXT,
+    last_result_json TEXT,
+    request_fingerprint TEXT,
+    idempotency_key TEXT UNIQUE,
+    revision INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+`;
+
+const REQUIRED_EXECUTION_RUN_WORKTREE_COLUMNS = [
+  'worktree_branch',
+  'worktree_base_tree',
+  'worktree_repo_id',
+  'worktree_instance_id',
+] as const;
+
+/** 检测 execution_runs 是否存在旧外键、缺少 assistant_watches 外键或缺少工作树身份列。 */
+export function needsExecutionRunsSchemaRepair(db: DatabaseSync): boolean {
+  const tableRow = db.prepare(
+    "SELECT sql FROM sqlite_master WHERE type='table' AND name='execution_runs'",
+  ).get() as { sql?: string } | undefined;
+  if (!tableRow) return false;
+  if (tableRow.sql && /bot_profiles|bot_schedules/iu.test(tableRow.sql)) return true;
+  const cols = new Set(db.prepare('PRAGMA table_info(execution_runs)').all().map(c => String(c.name)));
+  for (const col of REQUIRED_EXECUTION_RUN_WORKTREE_COLUMNS) {
+    if (!cols.has(col)) return true;
+  }
+  const fks = db.prepare('PRAGMA foreign_key_list(execution_runs)').all() as Array<{
+    table?: string; from?: string; to?: string; on_delete?: string;
+  }>;
+  const hasWatchFk = fks.some(fk =>
+    String(fk.table) === 'assistant_watches' &&
+    String(fk.from) === 'watch_id' &&
+    String(fk.to) === 'id' &&
+    String(fk.on_delete).toUpperCase() === 'SET NULL',
+  );
+  return !hasWatchFk;
+}
+
+/**
+ * A-1：统一无损重建 execution_runs，确保与主 schema 的 watch_id 外键和全部 4 个工作树列完全一致；
+ * 同时暂存并恢复 execution_outbox，防止 DROP execution_runs 级联清空历史投递记录。
+ */
+function rebuildExecutionRunsTable(db: DatabaseSync): void {
+  const hasExecOutbox = Boolean(db.prepare(
+    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_outbox'",
+  ).get());
+  // 先确保父表 assistant_watches 已存在（主 schema 定义一致）。
+  db.exec(ASSISTANT_WATCHES_DDL);
+  if (hasExecOutbox) {
+    const outCols = new Set(db.prepare('PRAGMA table_info(execution_outbox)').all().map(c => String(c.name)));
+    const outColOr = (col: string, fallback: string) => outCols.has(col) ? col : fallback;
+    db.exec(`
+      DROP TABLE IF EXISTS temp._outbox_v2_stash;
+      CREATE TEMP TABLE _outbox_v2_stash AS
+      SELECT
+        id,run_id,request_id,${outColOr('delivery_kind', "'execution'")} AS delivery_kind,
+        payload_json,state,attempts,last_error,
+        ${outColOr('next_attempt_at', 'NULL')} AS next_attempt_at,receipt_json,created_at,updated_at
+      FROM execution_outbox;
+      DROP INDEX IF EXISTS execution_outbox_dispatch;
+      DROP TABLE execution_outbox;
+    `);
+  }
+  const execCols = new Set(db.prepare('PRAGMA table_info(execution_runs)').all().map(c => String(c.name)));
+  const colOr = (col: string, fallback: string) => execCols.has(col) ? col : fallback;
+  const watchExpr = execCols.has('watch_id')
+    ? 'CASE WHEN watch_id IN (SELECT id FROM assistant_watches) THEN watch_id ELSE NULL END'
+    : 'NULL';
+  db.exec(`
+    DROP INDEX IF EXISTS execution_runs_one_active_task;
+    DROP INDEX IF EXISTS execution_runs_one_active_schedule;
+    DROP INDEX IF EXISTS execution_runs_schedule_slot;
+    DROP INDEX IF EXISTS execution_runs_task;
+    DROP INDEX IF EXISTS execution_runs_bot;
+    DROP INDEX IF EXISTS execution_runs_watch;
+    DROP INDEX IF EXISTS execution_runs_watch_slot;
+    DROP INDEX IF EXISTS execution_runs_session;
+    DROP INDEX IF EXISTS execution_runs_turn;
+    DROP INDEX IF EXISTS execution_runs_status;
+    DROP INDEX IF EXISTS execution_runs_queue_item;
+    DROP TABLE IF EXISTS execution_runs_v2;
+    CREATE TABLE execution_runs_v2 (
+      id TEXT PRIMARY KEY,
+      task_id TEXT REFERENCES project_tasks(id) ON DELETE SET NULL,
+      watch_id TEXT REFERENCES assistant_watches(id) ON DELETE SET NULL,
+      scheduled_for TEXT,
+      trigger TEXT NOT NULL,
+      job_kind TEXT NOT NULL,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      assignment_revision INTEGER NOT NULL DEFAULT 0,
+      config_snapshot_json TEXT NOT NULL DEFAULT '{}',
+      workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+      turn_id TEXT,
+      queue_item_id TEXT,
+      stop_requested_at TEXT,
+      workflow_run_id TEXT,
+      dag_run_id TEXT,
+      worktree_id TEXT,
+      worktree_path TEXT,
+      worktree_branch TEXT,
+      worktree_base_tree TEXT,
+      worktree_repo_id TEXT,
+      worktree_instance_id TEXT,
+      worktree_ephemeral INTEGER NOT NULL DEFAULT 0,
+      base_sha TEXT,
+      target_sha TEXT,
+      updates_schedule_cursor INTEGER NOT NULL DEFAULT 0,
+      schedule_target_ref TEXT,
+      schedule_cursor_generation INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'pending',
+      reason TEXT,
+      evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+      notify_state TEXT NOT NULL DEFAULT 'pending',
+      started_at TEXT,
+      ended_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    INSERT INTO execution_runs_v2(
+      id,task_id,watch_id,scheduled_for,trigger,job_kind,idempotency_key,assignment_revision,
+      config_snapshot_json,workspace_id,session_id,turn_id,queue_item_id,stop_requested_at,
+      workflow_run_id,dag_run_id,worktree_id,worktree_path,worktree_branch,worktree_base_tree,
+      worktree_repo_id,worktree_instance_id,worktree_ephemeral,base_sha,target_sha,
+      updates_schedule_cursor,schedule_target_ref,schedule_cursor_generation,status,reason,
+      evidence_refs_json,notify_state,started_at,ended_at,created_at,updated_at
+    )
+    SELECT
+      id,task_id,${watchExpr},${colOr('scheduled_for', 'NULL')},trigger,job_kind,idempotency_key,assignment_revision,
+      config_snapshot_json,workspace_id,session_id,turn_id,
+      ${colOr('queue_item_id', 'NULL')},${colOr('stop_requested_at', 'NULL')},
+      workflow_run_id,dag_run_id,worktree_id,worktree_path,
+      ${colOr('worktree_branch', 'NULL')},${colOr('worktree_base_tree', 'NULL')},
+      ${colOr('worktree_repo_id', 'NULL')},${colOr('worktree_instance_id', 'NULL')},
+      worktree_ephemeral,base_sha,target_sha,
+      updates_schedule_cursor,${colOr('schedule_target_ref', 'NULL')},${colOr('schedule_cursor_generation', '0')},
+      status,reason,evidence_refs_json,notify_state,started_at,ended_at,created_at,updated_at
+    FROM execution_runs;
+    DROP TABLE execution_runs;
+    ALTER TABLE execution_runs_v2 RENAME TO execution_runs;
+  `);
+  if (hasExecOutbox) {
+    db.exec(`
+      CREATE TABLE execution_outbox (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES execution_runs(id) ON DELETE CASCADE,
+        request_id TEXT NOT NULL UNIQUE,
+        delivery_kind TEXT NOT NULL DEFAULT 'execution',
+        payload_json TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        next_attempt_at TEXT,
+        receipt_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO execution_outbox(
+        id,run_id,request_id,delivery_kind,payload_json,state,attempts,last_error,next_attempt_at,receipt_json,created_at,updated_at
+      )
+      SELECT
+        id,run_id,request_id,delivery_kind,payload_json,state,attempts,last_error,
+        next_attempt_at,receipt_json,created_at,updated_at
+      FROM temp._outbox_v2_stash;
+      DROP TABLE temp._outbox_v2_stash;
+    `);
+  }
+  const fkErrors = [
+    ...db.prepare('PRAGMA foreign_key_check(execution_runs)').all(),
+    ...(hasExecOutbox ? db.prepare('PRAGMA foreign_key_check(execution_outbox)').all() : []),
+  ];
+  if (fkErrors.length > 0) {
+    throw new Error(`execution_runs 外键校验失败：${JSON.stringify(fkErrors)}`);
+  }
+}
+
 /** 统一判定数据库是否仍包含旧版多 Bot/圆桌表且尚未完成 V2.1 切库（供备份与迁移共用）。 */
 export function needsAssistantV2Cutover(db: DatabaseSync): boolean {
   const names = LEGACY_ASSISTANT_TABLES.map(name => `'${name}'`).join(',');
@@ -1193,121 +1392,9 @@ export function migrate(db: DatabaseSync): void {
       if (hasBotSessions) {
         db.exec("CREATE TEMP TABLE _v2_roundtable_sessions AS SELECT DISTINCT session_id FROM bot_sessions WHERE kind='roundtable'");
       }
-      // 4. 若旧 execution_runs 带有对 bot_profiles/bot_schedules 的外键，无损重建去掉旧 FK 并增加 watch_id。
-      if (hasExecRuns) {
-        const execSqlRow = db.prepare(
-          "SELECT sql FROM sqlite_master WHERE type='table' AND name='execution_runs'",
-        ).get() as { sql?: string } | undefined;
-        if (execSqlRow?.sql && /bot_profiles|bot_schedules/iu.test(execSqlRow.sql)) {
-          const execCols = new Set(db.prepare('PRAGMA table_info(execution_runs)').all().map(c => String(c.name)));
-          const colOr = (col: string, fallback: string) => execCols.has(col) ? col : fallback;
-          // 先暂存 execution_outbox 到临时表再重建两张表，防止 DROP execution_runs 触发 ON DELETE CASCADE 清空历史 outbox。
-          if (hasExecOutbox) {
-            const outCols = new Set(db.prepare('PRAGMA table_info(execution_outbox)').all().map(c => String(c.name)));
-            const outColOr = (col: string, fallback: string) => outCols.has(col) ? col : fallback;
-            db.exec(`
-              DROP TABLE IF EXISTS temp._outbox_v2_stash;
-              CREATE TEMP TABLE _outbox_v2_stash AS
-              SELECT
-                id,run_id,request_id,${outColOr('delivery_kind', "'execution'")} AS delivery_kind,
-                payload_json,state,attempts,last_error,
-                ${outColOr('next_attempt_at', 'NULL')} AS next_attempt_at,receipt_json,created_at,updated_at
-              FROM execution_outbox;
-              DROP INDEX IF EXISTS execution_outbox_dispatch;
-              DROP TABLE execution_outbox;
-            `);
-          }
-          db.exec(`
-            DROP INDEX IF EXISTS execution_runs_one_active_task;
-            DROP INDEX IF EXISTS execution_runs_one_active_schedule;
-            DROP INDEX IF EXISTS execution_runs_schedule_slot;
-            DROP INDEX IF EXISTS execution_runs_task;
-            DROP INDEX IF EXISTS execution_runs_bot;
-            DROP INDEX IF EXISTS execution_runs_session;
-            DROP INDEX IF EXISTS execution_runs_turn;
-            DROP INDEX IF EXISTS execution_runs_status;
-            DROP INDEX IF EXISTS execution_runs_queue_item;
-            CREATE TABLE execution_runs_v2 (
-              id TEXT PRIMARY KEY,
-              task_id TEXT REFERENCES project_tasks(id) ON DELETE SET NULL,
-              watch_id TEXT,
-              scheduled_for TEXT,
-              trigger TEXT NOT NULL,
-              job_kind TEXT NOT NULL,
-              idempotency_key TEXT NOT NULL UNIQUE,
-              assignment_revision INTEGER NOT NULL DEFAULT 0,
-              config_snapshot_json TEXT NOT NULL DEFAULT '{}',
-              workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-              session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
-              turn_id TEXT,
-              queue_item_id TEXT,
-              stop_requested_at TEXT,
-              workflow_run_id TEXT,
-              dag_run_id TEXT,
-              worktree_id TEXT,
-              worktree_path TEXT,
-              worktree_branch TEXT,
-              worktree_base_tree TEXT,
-              worktree_ephemeral INTEGER NOT NULL DEFAULT 0,
-              base_sha TEXT,
-              target_sha TEXT,
-              updates_schedule_cursor INTEGER NOT NULL DEFAULT 0,
-              schedule_target_ref TEXT,
-              schedule_cursor_generation INTEGER NOT NULL DEFAULT 0,
-              status TEXT NOT NULL DEFAULT 'pending',
-              reason TEXT,
-              evidence_refs_json TEXT NOT NULL DEFAULT '[]',
-              notify_state TEXT NOT NULL DEFAULT 'pending',
-              started_at TEXT,
-              ended_at TEXT,
-              created_at TEXT NOT NULL,
-              updated_at TEXT NOT NULL
-            );
-            INSERT INTO execution_runs_v2(
-              id,task_id,watch_id,scheduled_for,trigger,job_kind,idempotency_key,assignment_revision,
-              config_snapshot_json,workspace_id,session_id,turn_id,queue_item_id,stop_requested_at,
-              workflow_run_id,dag_run_id,worktree_id,worktree_path,worktree_ephemeral,base_sha,target_sha,
-              updates_schedule_cursor,schedule_target_ref,schedule_cursor_generation,status,reason,
-              evidence_refs_json,notify_state,started_at,ended_at,created_at,updated_at
-            )
-            SELECT
-              id,task_id,NULL,${colOr('scheduled_for', 'NULL')},trigger,job_kind,idempotency_key,assignment_revision,
-              config_snapshot_json,workspace_id,session_id,turn_id,
-              ${colOr('queue_item_id', 'NULL')},${colOr('stop_requested_at', 'NULL')},
-              workflow_run_id,dag_run_id,worktree_id,worktree_path,worktree_ephemeral,base_sha,target_sha,
-              updates_schedule_cursor,${colOr('schedule_target_ref', 'NULL')},${colOr('schedule_cursor_generation', '0')},
-              status,reason,evidence_refs_json,notify_state,started_at,ended_at,created_at,updated_at
-            FROM execution_runs;
-            DROP TABLE execution_runs;
-            ALTER TABLE execution_runs_v2 RENAME TO execution_runs;
-          `);
-          if (hasExecOutbox) {
-            db.exec(`
-              CREATE TABLE execution_outbox (
-                id TEXT PRIMARY KEY,
-                run_id TEXT NOT NULL REFERENCES execution_runs(id) ON DELETE CASCADE,
-                request_id TEXT NOT NULL UNIQUE,
-                delivery_kind TEXT NOT NULL DEFAULT 'execution',
-                payload_json TEXT NOT NULL,
-                state TEXT NOT NULL DEFAULT 'pending',
-                attempts INTEGER NOT NULL DEFAULT 0,
-                last_error TEXT,
-                next_attempt_at TEXT,
-                receipt_json TEXT NOT NULL DEFAULT '{}',
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-              );
-              INSERT INTO execution_outbox(
-                id,run_id,request_id,delivery_kind,payload_json,state,attempts,last_error,next_attempt_at,receipt_json,created_at,updated_at
-              )
-              SELECT
-                id,run_id,request_id,delivery_kind,payload_json,state,attempts,last_error,
-                next_attempt_at,receipt_json,created_at,updated_at
-              FROM temp._outbox_v2_stash;
-              DROP TABLE temp._outbox_v2_stash;
-            `);
-          }
-        }
+      // 4. 若旧 execution_runs 带有旧 FK、缺 watch 外键或缺工作树列，统一无损重建。
+      if (hasExecRuns && needsExecutionRunsSchemaRepair(db)) {
+        rebuildExecutionRunsTable(db);
       }
       // 5. 按外键逆序彻底删除全部旧圆桌与多 Bot 表，随后清理已暂存的专属圆桌会话。
       for (const table of LEGACY_ASSISTANT_TABLES) {
@@ -1318,12 +1405,17 @@ export function migrate(db: DatabaseSync): void {
       }
       db.exec('DROP TABLE IF EXISTS temp._v2_roundtable_sessions');
     }
+    // 非切库路径：已切库但 execution_runs 缺外键或缺 4 个工作树列时同样触发无损重建。
+    if (!shouldCutover && needsExecutionRunsSchemaRepair(db)) {
+      rebuildExecutionRunsTable(db);
+    }
     // 已有库若缺 watch_id 或新增列，先补齐再执行 schema 索引创建。
     if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_runs'").get()) {
       addMissingColumns(db, 'execution_runs', {
         watch_id: 'TEXT',
         queue_item_id: 'TEXT', stop_requested_at: 'TEXT',
         worktree_branch: 'TEXT', worktree_base_tree: 'TEXT',
+        worktree_repo_id: 'TEXT', worktree_instance_id: 'TEXT',
         schedule_target_ref: 'TEXT', schedule_cursor_generation: 'INTEGER NOT NULL DEFAULT 0',
       });
     }

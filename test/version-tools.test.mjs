@@ -826,10 +826,12 @@ test('A-6：版本清理三阶段幂等（SQLITE_BUSY 续做、路径替换保�
   const { versionStorageAsync } = await import('../src/storage/version-storage.ts');
   const { root, home, store, id, write, stats } = fixture(t);
 
-  // 1. 确认 database-worker.ts 不再对 versionStorage 做整作业忙重放
+  // 1. 确认 database-jobs 权威标记 versionStorage 为不可整作业盲重放，且 database-worker.ts 遵循该集合
+  const { WRITE_JOB_TYPES, NON_REPLAYABLE_WRITE_JOB_TYPES } = await import('../src/storage/database-jobs.ts');
+  assert.equal(WRITE_JOB_TYPES.has('versionStorage'), true, '调度器仍必须将 versionStorage 视为写任务互斥');
+  assert.equal(NON_REPLAYABLE_WRITE_JOB_TYPES.has('versionStorage'), true, 'versionStorage 不得做整作业忙重放');
   const workerSrc = readText(new URL('../src/storage/database-worker.ts', import.meta.url), 'utf8');
-  const writeSetBlock = workerSrc.match(/const WRITE_JOB_TYPES = new Set<[^>]+>\(\[([\s\S]*?)\]\);/u)?.[1] ?? '';
-  assert.equal(writeSetBlock.includes("'versionStorage'"), false, 'versionStorage 不得出现在整作业忙重放集合中');
+  assert.match(workerSrc, /!NON_REPLAYABLE_WRITE_JOB_TYPES\.has\(job\.type\)/u);
 
   // 2. 删完文件后汇总落账前遇 SQLITE_BUSY：重试续做不误报 40901、不重复记账
   const first = write('a6-busy.bin', Buffer.from('payload-1'));

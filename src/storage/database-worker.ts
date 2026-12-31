@@ -9,6 +9,7 @@ import {
   databaseStats, compactDatabase, deleteStorageEntries, deleteStorageEntry, manageStorageRetention,
   storageOverview,
 } from './maintenance.ts';
+import { NON_REPLAYABLE_WRITE_JOB_TYPES, WRITE_JOB_TYPES } from './database-jobs.ts';
 import type { DatabaseJob } from './database-jobs.ts';
 
 const port = parentPort!;
@@ -123,11 +124,6 @@ async function execute(job: DatabaseJob, check: () => void, yieldIndex: () => bo
   }
 }
 
-const WRITE_JOB_TYPES = new Set<DatabaseJob['type']>([
-  'index', 'sourceIndex', 'compact', 'storageDelete', 'storageDeleteBatch',
-  'storageRetention', 'storageReminderRecord', 'versionMove',
-]);
-
 port.on('message', async (request: { job: DatabaseJob; flag?: Int32Array; progressive?: boolean } | null) => {
   if (!request) {
     connection?.close();
@@ -147,7 +143,8 @@ port.on('message', async (request: { job: DatabaseJob; flag?: Int32Array; progre
       if (waiting) throw defer;
     } : undefined;
     const runJob = () => execute(job, check, () => !!flag && Atomics.load(flag, 1) !== 0, preview);
-    const result = WRITE_JOB_TYPES.has(job.type) ? await runWithBusyRetry(runJob, { maxWaitMs: 10_000 }) : await runJob();
+    const shouldBusyRetry = WRITE_JOB_TYPES.has(job.type) && !NON_REPLAYABLE_WRITE_JOB_TYPES.has(job.type);
+    const result = shouldBusyRetry ? await runWithBusyRetry(runJob, { maxWaitMs: 10_000 }) : await runJob();
     port.postMessage({ result });
   } catch (cause) {
     if (cause === defer) return port.postMessage({ deferred: true });
