@@ -941,11 +941,25 @@ export class DagWorkflowEngine {
         const taskId = latestAttempt?.taskId;
         const outputRef = taskId ? this.options.orchestrator.getTaskOutputRef?.(run.sessionId, taskId) : undefined;
         let fullOutput = parent.output;
-        if (taskId && outputRef) {
-          try {
-            fullOutput = this.options.orchestrator.readTaskOutput?.(run.sessionId, taskId) ?? parent.output;
-          } catch {
-            fullOutput = parent.output;
+        if (taskId && typeof this.options.orchestrator.readTaskOutput === 'function') {
+          if (outputRef) {
+            // 第六轮 P1-2：已落盘上游读取或校验失败必须立即阻断依赖节点，严禁静默降级为预览摘要。
+            try {
+              fullOutput = this.options.orchestrator.readTaskOutput(run.sessionId, taskId);
+            } catch (error) {
+              const message = error instanceof Error ? error.message : String(error);
+              throw new ApiError(50001, `上游节点「${workflowNode.title}」(${nodeId}) 正式输出读取或校验失败，已阻止派发：${message}`);
+            }
+          } else {
+            try {
+              fullOutput = this.options.orchestrator.readTaskOutput(run.sessionId, taskId);
+            } catch (error) {
+              // 仅在简化单测未在 store 创建任务记录（40401）时回退 parent.output；任何完整性错误必须抛错。
+              if (!(error instanceof ApiError && error.code === 40401)) {
+                const message = error instanceof Error ? error.message : String(error);
+                throw new ApiError(50001, `上游节点「${workflowNode.title}」(${nodeId}) 正式输出读取或校验失败，已阻止派发：${message}`);
+              }
+            }
           }
         }
         return [{
@@ -1432,7 +1446,23 @@ export class DagWorkflowEngine {
         this.options.onSettled?.(run.sessionId, run.status);
         return;
       }
-      const output = this.options.orchestrator.readTaskOutput?.(run.sessionId, task.id) ?? (task.summary ?? '');
+      let output: string;
+      try {
+        output = this.options.orchestrator.readTaskOutput?.(run.sessionId, task.id) ?? (task.summary ?? '');
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        attempt.finishedAt = finishedAt;
+        attempt.status = 'failed';
+        attempt.error = `正式输出读取或校验失败：${message}`;
+        attempt.failureCategory = classifyWorkflowFailure(error);
+        nodeState.status = 'failed';
+        nodeState.error = attempt.error;
+        run.status = 'blocked';
+        run.error = `${run.workflow.nodes.find(node => node.id === nodeId)?.title ?? nodeId}：${attempt.error}`;
+        this.save(run);
+        this.options.onSettled?.(run.sessionId, run.status);
+        return;
+      }
       // 若任务正式输出已分块落盘，DAG 状态仅保留有界预览摘要，下游派发时通过 outputRef 校验回读完整正文。
       const persistedOutput = task.summary ?? output;
       // 展示层仅保留前 100 项文件变更摘要；进展判定必须依赖真实可核验内容证据，绝不依赖本字段。

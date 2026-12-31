@@ -858,3 +858,91 @@ test('第五轮 P2-1：审查节点设为 serial_write 时 rework（允许/无�
   assert.deepEqual(latestRev3.artifactPaths, ['proof.txt']);
   assert.deepEqual(latestRev3.files, []);
 });
+
+test('第六轮 P1-2：上游长正文损坏、元数据缺失或无效 JSON 时阻断依赖节点，下游模型调用为 0，恢复后显式继续不重跑上游', { timeout: 30_000 }, async t => {
+  const { readFileSync, unlinkSync, writeFileSync: writeSyncFile } = await import('node:fs');
+  const midMarker = '中段关键标记999';
+  const fullUpstream = 'A'.repeat(33_000) + midMarker + 'B'.repeat(33_000);
+  const scenarios = [
+    { name: '正文损坏', corrupt: (txtPath) => writeSyncFile(txtPath, 'tampered-' + 'X'.repeat(fullUpstream.length - 9), 'utf8') },
+    { name: '元数据缺失', corrupt: (_txtPath, metaPath) => unlinkSync(metaPath) },
+    { name: '元数据无效 JSON', corrupt: (_txtPath, metaPath) => writeSyncFile(metaPath, '{broken-json', 'utf8') },
+  ];
+
+  for (const scenario of scenarios) {
+    await t.test(scenario.name, async st => {
+      let writerCalls = 0;
+      let reviewCalls = 0;
+      let reviewSawMidMarker = false;
+      const f = await fixture(st, async (request, callbacks) => {
+        if (request.input.content.includes('WRITER_NODE')) {
+          writerCalls += 1;
+          callbacks.emit('text_delta', { delta: fullUpstream });
+        } else if (request.input.content.includes('REVIEW_NODE')) {
+          reviewCalls += 1;
+          reviewSawMidMarker = request.input.content.includes(midMarker);
+          callbacks.emit('text_delta', { delta: JSON.stringify({ decision: 'pass', reason: '完整审查通过' }) });
+        }
+      });
+      const graph = {
+        engine: 'dag-v1',
+        name: `P1-2-${scenario.name}`,
+        description: '验证上游读取失败绝不降级为预览',
+        globalPrompt: '',
+        trigger: { mode: 'manual', useWhen: '', examples: [], workspaceIds: [], includeGroups: [], excludePhrases: [] },
+        nodes: [
+          node('writer', '写入节点', { access: 'read_only', prompt: 'WRITER_NODE' }),
+          node('review', '审查节点', { access: 'read_only', outputMode: 'review', prompt: 'REVIEW_NODE' }),
+        ],
+        edges: [{ id: 'e1', from: 'writer', to: 'review' }],
+        reworkRules: [],
+        requiredActions: [],
+        execution: { maxConcurrency: 4, requireIsolationForParallelWrites: true },
+      };
+      // 在派发审查节点前注入故障：包裹 orchestrator.dispatchTask 对审查节点首次派发前篡改上游产物。
+      const origGetRef = f.orchestrator.getTaskOutputRef.bind(f.orchestrator);
+      const origReadOutput = f.orchestrator.readTaskOutput.bind(f.orchestrator);
+      let injected = false;
+      let savedTxt;
+      let savedMeta;
+      let txtPath;
+      let metaPath;
+      f.orchestrator.getTaskOutputRef = (sessionId, taskId) => {
+        const ref = origGetRef(sessionId, taskId);
+        if (ref && !injected) {
+          injected = true;
+          txtPath = ref.path;
+          metaPath = ref.path.replace(/\.txt$/u, '.meta.json');
+          savedTxt = readFileSync(txtPath);
+          savedMeta = readFileSync(metaPath);
+          scenario.corrupt(txtPath, metaPath);
+        }
+        return ref;
+      };
+      f.orchestrator.readTaskOutput = (sessionId, taskId) => origReadOutput(sessionId, taskId);
+
+      const saved = f.dag.createTemplate(graph);
+      await f.dag.start(f.session.id, {
+        graphId: saved.graphId, revision: saved.revision, prompt: '验证上游完整性校验',
+        triggerSource: 'manual', triggerReason: `R6 P1-2 ${scenario.name}`,
+      });
+      const blocked = await until(() => f.dag.runs(f.session.id)[0], item => item.status === 'blocked' || item.status === 'completed');
+      assert.equal(blocked.status, 'blocked', `${scenario.name} 必须阻断依赖节点，绝不得完成`);
+      assert.equal(writerCalls, 1);
+      assert.equal(reviewCalls, 0, `${scenario.name} 下游模型调用次数必须为 0`);
+      assert.equal(blocked.state.nodes.review.status, 'failed');
+      assert.match(blocked.state.nodes.review.error ?? '', /读取或校验失败/u);
+      assert.equal(blocked.state.nodes.writer.status, 'completed');
+
+      // 恢复正确数据后显式重试依赖节点：审查通过且上游写入不重跑
+      writeSyncFile(txtPath, savedTxt);
+      writeSyncFile(metaPath, savedMeta);
+      await f.dag.retry(blocked.id, 'review', blocked.revision, '已恢复上游正式输出，继续审查');
+      const done = await until(() => f.dag.run(blocked.id), item => item.status === 'completed' || item.status === 'blocked');
+      assert.equal(done.status, 'completed', done.error);
+      assert.equal(writerCalls, 1, '显式重试下游节点不得重跑已完成的上游写入节点');
+      assert.equal(reviewCalls, 1);
+      assert.equal(reviewSawMidMarker, true, '恢复后审查节点必须收到包含中段关键标记的完整正文');
+    });
+  }
+});
