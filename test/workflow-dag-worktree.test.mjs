@@ -164,12 +164,15 @@ test('P0-1：真实合并链写库失败时保留检查点、原始错误与用�
   // 用户后续修改与重开 Store 后核对：记录仍可查，且不会被自动重放覆盖。
   writeFileSync(join(f.repo, 'a-only.txt'), '用户后续修改\n');
   const reopened = new Store(f.data);
-  t.after(() => reopened.close());
-  assert.ok(reopened.checkpoint(record.id), '重开 Store 后检查点记录仍可查');
-  const again = execFileSync('git', ['-C', f.repo, 'rev-parse', '--verify', record.beforeRef], { encoding: 'utf8' }).trim();
-  assert.equal(again, record.beforeTree);
-  assert.equal(readFileSync(join(f.repo, 'a-only.txt'), 'utf8'), '用户后续修改\n',
-    '失败后不得自动再次合并覆盖用户修改');
+  try {
+    assert.ok(reopened.checkpoint(record.id), '重开 Store 后检查点记录仍可查');
+    const again = execFileSync('git', ['-C', f.repo, 'rev-parse', '--verify', record.beforeRef], { encoding: 'utf8' }).trim();
+    assert.equal(again, record.beforeTree);
+    assert.equal(readFileSync(join(f.repo, 'a-only.txt'), 'utf8'), '用户后续修改\n',
+      '失败后不得自动再次合并覆盖用户修改');
+  } finally {
+    reopened.close();
+  }
 });
 
 test('真实合并冲突暂停并保留首个结果，人工处理后重试不重复应用已完成分支', async t => {

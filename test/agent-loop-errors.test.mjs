@@ -1652,7 +1652,7 @@ test('P1-1（第四轮）：主代理超窗续写绝不删除当前用户指令�
   const done2 = once(multi.emitter, 'terminal', { signal: AbortSignal.timeout(10_000) });
   multi.agent.start(multi.session.id, { content: '当前唯一指令：核查登录边界' });
   const [term2] = await done2;
-  assert.equal(term2.type, 'turn_completed');
+  assert.equal(term2.type, 'turn_completed', JSON.stringify(term2.data));
   for (const [idx, prompt] of multiPrompts.entries()) {
     assert.ok(prompt.includes('当前唯一指令：核查登录边界'), `第 ${idx + 1} 次请求丢失当前指令`);
     if (idx >= 1) {

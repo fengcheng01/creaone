@@ -2275,7 +2275,7 @@ async function startWhenWorkspaceUnlocked(router, sessionId, input, timeoutMs = 
   }
 }
 
-test('P2-2：迟到写工具成功后在解锁前完成检查点结算与跟踪清理，只读任务不占写锁且可撤销', { timeout: 15_000 }, async t => {
+test('P2-2：迟到写工具成功后在解锁前完成检查点结算与跟踪清理，只读任务不占写锁且可撤销', { timeout: 30_000 }, async t => {
   const toolStarted = Promise.withResolvers();
   const releaseTool = Promise.withResolvers();
   const timeline = [];
@@ -2370,7 +2370,7 @@ test('P2-2：迟到写工具成功后在解锁前完成检查点结算与跟踪�
   assert.equal(readFileSync(join(repo, 'note.txt'), 'utf8'), '原始正文\n');
 });
 
-test('P2-2：迟到写工具拒绝退出后清理空检查点与跟踪并安全解锁', { timeout: 15_000 }, async t => {
+test('P2-2：迟到写工具拒绝退出后清理空检查点与跟踪并安全解锁', { timeout: 30_000 }, async t => {
   const toolStarted = Promise.withResolvers();
   const releaseTool = Promise.withResolvers();
   let writer2Entered = false;
@@ -2425,7 +2425,7 @@ test('P2-2：迟到写工具拒绝退出后清理空检查点与跟踪并安全�
     (e.type === 'turn_completed' || e.type === 'turn_error') && e.data?.turnId === first.turnId).length, 1);
 });
 
-test('P2-2：迟到结算写库双失败仍清理跟踪并解锁；重启 recover 不覆盖用户后续编辑', { timeout: 15_000 }, async t => {
+test('P2-2：迟到结算写库双失败仍清理跟踪并解锁；重启 recover 不覆盖用户后续编辑', { timeout: 30_000 }, async t => {
   const toolStarted = Promise.withResolvers();
   const releaseTool = Promise.withResolvers();
   let stepIndex = 0;

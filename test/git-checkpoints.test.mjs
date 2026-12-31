@@ -566,7 +566,6 @@ test('A-4：检查点新建 CAS、异常保留 beforeRef 且不覆原始错误�
   const { GitCheckpoints } = await import('../src/storage/git-checkpoints.ts');
   const { Store } = await import('../src/storage/db.ts');
   const home = mkdtempSync(join(tmpdir(), 'creaone-a4-cp-'));
-  t.after(() => rmSync(home, { force: true, recursive: true }));
   const root = join(home, 'repo');
   const data = join(home, 'data');
   mkdirSync(root);
@@ -575,6 +574,7 @@ test('A-4：检查点新建 CAS、异常保留 beforeRef 且不覆原始错误�
   writeFileSync(join(root, 'a.txt'), '初始');
   const store = new Store(data);
   t.after(() => store.close());
+  t.after(() => rmSync(home, { force: true, recursive: true }));
   const sessionId = store.createSession({ workspaceId: store.workspaces()[0].id }).id;
   const cp = new GitCheckpoints(store, data);
 
@@ -614,7 +614,6 @@ test('P0-1：无差异清理仅在引用删除成功后删库；releaseUnchanged
   const { GitCheckpoints } = await import('../src/storage/git-checkpoints.ts');
   const { Store } = await import('../src/storage/db.ts');
   const home = mkdtempSync(join(tmpdir(), 'creaone-p01-cp-'));
-  t.after(() => rmSync(home, { force: true, recursive: true }));
   const root = join(home, 'repo');
   const data = join(home, 'data');
   mkdirSync(root);
@@ -623,6 +622,7 @@ test('P0-1：无差异清理仅在引用删除成功后删库；releaseUnchanged
   writeFileSync(join(root, 'a.txt'), '初始');
   const store = new Store(data);
   t.after(() => store.close());
+  t.after(() => rmSync(home, { force: true, recursive: true }));
   const sessionId = store.createSession({ workspaceId: store.workspaces()[0].id }).id;
   const cp = new GitCheckpoints(store, data);
 
@@ -677,7 +677,6 @@ test('P1-1：inspectMergeCheckpoint 区分 fresh、reuse、reconcile_only、引�
   const { GitCheckpoints } = await import('../src/storage/git-checkpoints.ts');
   const { Store } = await import('../src/storage/db.ts');
   const home = mkdtempSync(join(tmpdir(), 'creaone-p11-cp-'));
-  t.after(() => rmSync(home, { force: true, recursive: true }));
   const root = join(home, 'repo');
   const data = join(home, 'data');
   mkdirSync(root);
@@ -703,6 +702,7 @@ test('P1-1：inspectMergeCheckpoint 区分 fresh、reuse、reconcile_only、引�
   store.close();
   const reopened = new Store(data);
   t.after(() => reopened.close());
+  t.after(() => rmSync(home, { force: true, recursive: true }));
   cp = new GitCheckpoints(reopened, data);
   writeFileSync(join(root, 'a.txt'), 'merged\n');
   assert.equal((await cp.inspectMergeCheckpoint({
