@@ -1545,7 +1545,7 @@ export class OmpAdapter implements HarnessAdapter {
         throw new ApiError(50001, `Oh My Pi 未接受这条引导：${sanitizeDiagnostic(errorText(error, '请求被拒绝'))}`);
       }
       if (steers.get(id) !== pending) {
-        return { receipt: 'unknown', settled: pending.settled.promise };
+        return { receipt: 'accepted', settled: pending.settled.promise };
       }
       return { receipt: 'accepted', settled: pending.settled.promise };
     };

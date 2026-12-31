@@ -187,10 +187,15 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     return;
   }
   if (frame.type === 'steer') {
-    send({ type: 'response', id: frame.id, type: 'response', command: 'steer', success: true, data: { queued: true } });
+    const response = { type: 'response', id: frame.id, type: 'response', command: 'steer', success: true, data: { queued: true } };
     if (mode === 'steer-deliver' && !steerSeen) {
       steerSeen = true;
-      send({ type: 'message_end', messageId: 'user-steer-1', message: { role: 'user', content: frame.message, steering: true } });
+      sendTogether([response, {
+        type: 'message_end', messageId: 'user-steer-1',
+        message: { role: 'user', content: frame.message, steering: true },
+      }]);
+    } else {
+      send(response);
     }
     return;
   }
