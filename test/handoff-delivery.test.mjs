@@ -19,7 +19,7 @@ test('交接结果只在目标送达后产生，并区分新线程、续接与�
   const fake = id => ({
     id,
     name: id,
-    ...(id === 'pi' ? { resumeFallbackHandoff: true } : {}),
+    ...(id === 'pi' || id === 'claude-code' ? { resumeFallbackHandoff: true } : {}),
     async probe(config) { return { id, defaultModel: config.defaultModel || 'fake-model' }; },
     async run(request, callbacks) {
       received.push({
@@ -161,12 +161,18 @@ test('交接结果只在目标送达后产生，并区分新线程、续接与�
   assert.equal(fallbackResult.payload.handoffMode, 'delta_handoff');
   assert.equal(fallbackResult.payload.selectionEventId, resumeAttempt.id);
   assert.equal(received.at(-1).externalSessionId, 'claude-code-thread');
+  // Claude 已声明 resumeFallbackHandoff：续接轮必须预备含完整历史的回退前缀（不只是增量）。
+  assert.match(received.at(-1).resumeFallbackPrefix, /原始上下文/u);
+  assert.match(received.at(-1).resumeFallbackPrefix, /回到原线程/u);
+  assert.match(received.at(-1).resumeFallbackPrefix, /再转一次/u);
 
   await switchTo('codex');
   await send({ content: '为失败重试做准备' });
   const retrySelection = await switchTo('claude-code');
   const unsent = await send({ content: '未送达' });
   assert.equal(unsent.terminal.type, 'turn_error');
+  // 回退后绑定已换新：下一轮续接的是 fallback 线程，失效旧 ID 不再出现。
+  assert.equal(received.at(-1).externalSessionId, 'claude-code-fallback-thread');
   assert.deepEqual(await resultsFor(payload => payload.turnId === unsent.turnId), []);
   const retried = await send({ content: '未送达后重试成功' });
   assert.equal(retried.terminal.type, 'turn_completed');
@@ -626,4 +632,82 @@ test('delivered 游标送达即持久化，失败不推进 completed 且下轮 d
   const completedBinding = store.harnessBinding(session.id, 'codex');
   assert.ok(completedBinding.lastSyncedSeq >= completedBinding.deliveredThroughSeq);
   assert.ok(completedBinding.deliveredThroughSeq > deliveredBinding.deliveredThroughSeq);
+});
+
+test('续接回退后未绑定新 ID 时终态不把失效旧 ID 绑回、不推进游标', { timeout: 10_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-resume-fallback-binding-'));
+  const store = new Store(home);
+  const events = [];
+  const fakeExternal = {
+    id: 'claude-code',
+    name: 'Claude Code',
+    kind: 'cli',
+    resumeFallbackHandoff: true,
+    capabilities: { canBeMaster: false },
+    async run(request, callbacks) {
+      if (request.input.content === '回退不绑定') {
+        // 原会话失效回退后已送达，但引擎始终没给出新会话 ID。
+        callbacks.resumeFallback?.();
+        callbacks.delivered?.();
+        callbacks.emit('text_delta', { delta: '已完成' });
+        return;
+      }
+      callbacks.bind(request.externalSessionId ?? 'stale-thread');
+      callbacks.delivered?.();
+      callbacks.emit('text_delta', { delta: '已完成' });
+    },
+  };
+  const router = new SessionRouter({
+    store,
+    native: {
+      id: NATIVE_HARNESS, name: '内置', capabilities: {},
+      loop: { isActive: () => false, close: async () => {} },
+    },
+    registry: {
+      get: id => (id === 'claude-code' ? fakeExternal : undefined),
+      resolveExecutable: () => process.execPath,
+      resolveExecutableAsync: async () => process.execPath,
+      modelContextWindow: () => undefined,
+      rememberContextWindow: () => {},
+      close: async () => {},
+    },
+    checkpoints: { hasRepo: async () => false, create: async () => undefined },
+    snapshots: { home, watchExternal: () => ({ finish: async () => [] }) },
+    gate: { rejectAll: () => {} },
+    publish: (type, payload) => events.push({ type, payload }),
+    titles: { schedule() {}, prime() {}, waitIdle: async () => {} },
+  });
+  t.after(async () => {
+    await router.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const session = store.createSession({
+    workspaceId: PERSONAL_WORKSPACE_ID, harnessId: 'claude-code', title: '回退绑定硬化',
+  });
+  const waitTerminal = async turnId => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      const terminal = events.find(event => event.payload.turnId === turnId &&
+        (event.type === 'turn_completed' || event.type === 'turn_error'));
+      if (terminal) return terminal;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.fail('轮次未结束');
+  };
+
+  const first = router.start(session.id, { harnessId: 'claude-code', content: '建立原线程' });
+  await first.ready;
+  assert.equal((await waitTerminal(first.turnId)).type, 'turn_completed');
+  const before = store.harnessBinding(session.id, 'claude-code');
+  assert.equal(before.externalSessionId, 'stale-thread');
+  assert.ok(before.lastSyncedSeq > 0);
+
+  const second = router.start(session.id, { harnessId: 'claude-code', content: '回退不绑定' });
+  await second.ready;
+  assert.equal((await waitTerminal(second.turnId)).type, 'turn_completed');
+  const after = store.harnessBinding(session.id, 'claude-code');
+  // 失效旧 ID 不得被终态回落重新绑定并推进 completed/delivered 游标，
+  // 否则下轮会误以为历史已同步进失效线程。binding 行本身保留待下轮回退再处理。
+  assert.equal(after.lastSyncedSeq, before.lastSyncedSeq);
+  assert.equal(after.deliveredThroughSeq, before.deliveredThroughSeq);
 });

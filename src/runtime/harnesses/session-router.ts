@@ -3225,7 +3225,14 @@ export class SessionRouter {
     meter.markSetup();
     if (signal.aborted) meter.phase('stopped');
     const statsSnapshot = meter.snapshot(session.stats, started.modelId, !failure && !signal.aborted);
-    const completedExternalId = externalId || deliveredExternalId || request.externalSessionId || '';
+    // 已触发续接回退时原会话 ID 已确认失效：终态绑定只认回退后新绑定的 ID，
+    // 绝不回落 request.externalSessionId 把失效旧 ID 绑回并推进游标。
+    const resumeFallbackTriggered = (request as HarnessTurnRequest & {
+      _resumeFallbackTriggered?: boolean;
+    })._resumeFallbackTriggered === true;
+    const completedExternalId = resumeFallbackTriggered
+      ? externalId || deliveredExternalId
+      : externalId || deliveredExternalId || request.externalSessionId || '';
     const contextEpoch = (request as HarnessTurnRequest & { _nativeCompactionCount?: number })._nativeCompactionCount ??
       this.contextDelivery?.getNativeCompactionEpoch(`chat:${sessionId}:${adapter.id}`) ?? 0;
     const observedContext = lastContextUsage ?? statsSnapshot.contextUsage;
@@ -3296,7 +3303,7 @@ export class SessionRouter {
             isAssistantMessage: true,
           });
         }
-        const boundId = delivered ? (externalId || deliveredExternalId || request.externalSessionId) : undefined;
+        const boundId = delivered ? completedExternalId : undefined;
         const externalSync: CommitTurnExternalSync | undefined = shouldCheckImportedTurn
           ? {
               turnId: scope.turnId,
@@ -3364,7 +3371,7 @@ export class SessionRouter {
         // 只有目标引擎确认接收本轮输入后才推进同步游标；发送前断线时下轮继续补发。
         // 成功 completed 推到 latest；失败/中止保持既有 completed，delivered 不回退。
         if (delivered) {
-          const boundId = externalId || deliveredExternalId || request.externalSessionId;
+          const boundId = completedExternalId;
           if (boundId) {
             synchronize(boundId,
               failure || signal.aborted

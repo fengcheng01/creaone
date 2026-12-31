@@ -322,6 +322,23 @@ function createClaudeExternalSessions(reader: () => Promise<ClaudeSessionReader>
     },
   };
 }
+
+// 原会话失效的窄匹配：只认 session/conversation 名词与「不存在」族措辞。
+// 真实报错形态未经实测（SDK 包文案仅为旁证），模式不命中时 fail-safe 等于现状（不回退、原样报错）。
+const claudeSessionUnavailablePattern =
+  /\b(?:session|conversation)\b[^\n]{0,80}?\b(?:not found|does not exist|doesn't exist|no longer exists)\b|\bno (?:such )?(?:session|conversation)\b|\b(?:could not|couldn't|failed to|unable to) (?:find|locate|load|resume)[^\n]{0,40}?\b(?:session|conversation)\b|会话不存在|找不到(?:该|此)?会话|对话不存在/iu;
+
+/**
+ * 判断错误是否为 Claude Code 原会话已失效。
+ * resultError 会用原始文本判定并打非枚举标记（改写后的 message 可能已丢失 session 措辞）；
+ * 原样重抛的 Error 则靠 message 窄匹配兜底。
+ */
+export function isClaudeSessionUnavailable(error: unknown): boolean {
+  if (error && typeof error === 'object' &&
+      (error as { claudeSessionUnavailable?: unknown }).claudeSessionUnavailable === true) return true;
+  return error instanceof Error && claudeSessionUnavailablePattern.test(error.message);
+}
+
 // 引擎返回的失败按统一细粒度分类给出原因（本地预算上限、转发票据上限、余额不足、限流、鉴权、模型不匹配、协议不兼容、上下文超限、进程/网络等）。
 // 严禁再将未知或非认证错误兜底误报为「请检查登录态或会话配置」。
 const resultError = (detail?: unknown, stderrTail = '') => {
@@ -338,10 +355,18 @@ const resultError = (detail?: unknown, stderrTail = '') => {
   const errorText = [rawDetailText, stderrTail].filter(Boolean).join('\n');
   const detailed = classifyDetailedErrorKind(detail, errorText);
   const sanitizedDetail = redactSensitiveText(rawDetailText || stderrTail).replace(/\s+/gu, ' ').trim().slice(0, 260);
+  // 原始文本命中会话失效窄匹配且无已知分类（鉴权/限流/模型等）时打非枚举标记：
+  // 下方分类可能把「Session x does not exist」改写成模型不可用，只匹配抛出 message 会漏检。
+  const tag = (error: ApiError) => {
+    if (detailed === 'unknown' && claudeSessionUnavailablePattern.test(errorText)) {
+      Object.defineProperty(error, 'claudeSessionUnavailable', { value: true });
+    }
+    return error;
+  };
   if (detailed === 'insufficient_balance') {
-    return new ApiError(50001, sanitizedDetail
+    return tag(new ApiError(50001, sanitizedDetail
       ? `模型服务账户余额或配额不足：${sanitizedDetail}`
-      : '模型服务账户余额或配额不足，请检查计费状态后重试');
+      : '模型服务账户余额或配额不足，请检查计费状态后重试'));
   }
   const fallback = sanitizedDetail
     ? `Claude Code 未成功完成请求：${sanitizedDetail}`
@@ -352,15 +377,15 @@ const resultError = (detail?: unknown, stderrTail = '') => {
       ?? errorText.match(/supported API model names[^"\r\n]{0,220}/iu);
     if (mismatchMatch && /模型与当前请求渠道不匹配/u.test(providerErr.message)) {
       const sanitizedSnippet = redactSensitiveText(mismatchMatch[0]).trim().slice(0, 200);
-      return new ApiError(50001, `${providerErr.message}（上游提示：${sanitizedSnippet}）`);
+      return tag(new ApiError(50001, `${providerErr.message}（上游提示：${sanitizedSnippet}）`));
     }
-    return providerErr;
+    return tag(providerErr);
   }
   const classified = classifyTurnError(undefined, errorText, fallback);
   if (classified.category !== 'unknown') {
-    return new ApiError(50001, classified.message);
+    return tag(new ApiError(50001, classified.message));
   }
-  return new ApiError(50001, fallback);
+  return tag(new ApiError(50001, fallback));
 };
 
 /** 收集有界 stderr 尾部（最多 8KB），绝不阻塞子进程输出或无限增长内存。 */
@@ -631,7 +656,7 @@ async function* runCli(executable: string, options: RunnerOptions) {
       watchdog.reset();
       const event = object(parsed);
       if (event.type === 'control_response' && object(event.response).request_id === 'creaone-init') {
-        if (object(event.response).subtype !== 'success') throw resultError(event.response);
+        if (object(event.response).subtype !== 'success') throw resultError(event.response, stderrTail.sanitized());
         if (!sent) send(userMessage(options.prompt, options.messageUuid));
         sent = true;
       } else if (event.type === 'control_request') {
@@ -678,8 +703,9 @@ async function* defaultRunner(executable: string, options: RunnerOptions) {
       yield event;
     }
   } catch (error) {
-    // SDK 空闲超时严禁回退到 CLI 重放整轮（即使发生在首帧前也可能已发出上游请求）。
-    if (started || options.signal.aborted || isClaudeIdleTimeoutError(error)) throw error;
+    // SDK 空闲超时严禁回退到 CLI 重放整轮（即使发生在首帧前也可能已发出上游请求）；
+    // 原会话已失效是确定性失败：不再拿同一失效 ID 去 CLI 通道重试，交给 run() 一次性回退新会话。
+    if (started || options.signal.aborted || isClaudeIdleTimeoutError(error) || isClaudeSessionUnavailable(error)) throw error;
     yield* runCli(executable, options);
   }
 }
@@ -687,6 +713,7 @@ async function* defaultRunner(executable: string, options: RunnerOptions) {
 export class ClaudeCodeAdapter implements HarnessAdapter {
   readonly id = 'claude-code';
   readonly name = 'Claude Code';
+  readonly resumeFallbackHandoff = true;
   readonly capabilities = {
     ...externalCapabilities,
     canInjectMcp: true,
@@ -777,7 +804,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     }
   }
 
-  async run(request: HarnessTurnRequest, callbacks: HarnessTurnCallbacks) {
+  async run(request: HarnessTurnRequest, callbacks: HarnessTurnCallbacks): Promise<HarnessTurnSourceEvidence | void> {
     if (!request.executablePath) throw new ApiError(40001, '未找到 Claude Code 可执行文件，请检查引擎设置');
     let sessionId = '';
     let succeeded = false;
@@ -835,6 +862,17 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
         ...(lastErrorSummary ? { stderrSummary: lastErrorSummary } : {}),
       });
     };
+    // 原会话失效的一次性回退判定（照 Codex 保守模型）：仅在路由层已 opt-in 预备交接
+    // （fallbackRequiresHandoff 已声明或已给完整 resumeFallbackPrefix）、本轮零送达/零输出/
+    // 零工具且未取消时，才允许丢弃失效 ID 新开会话；其余情况一律原样报错。
+    const canResumeFallback = (error: unknown) => Boolean(
+      request.externalSessionId && !delivered && !request.signal.aborted &&
+      toolCallCount === 0 && merger.effectiveTextLength === 0 && merger.effectiveReasoningLength === 0 &&
+      !(resultNumTurns !== undefined && resultNumTurns > 0) &&
+      (request.fallbackRequiresHandoff !== undefined || request.resumeFallbackPrefix?.trim()) &&
+      isClaudeSessionUnavailable(error),
+    );
+    let resumeFallbackPending = false;
     const messageUsageSnapshots = new Map<string, NormalizedUsageSnapshot>();
     const metricRequests = new Set<string>();
     const metricUsage = new Map<string, number>();
@@ -976,6 +1014,12 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
         resultHasTurns;
       if (!delivered && acceptanceEvidence) {
         delivered = true;
+        // 已知会话 ID 时先 bind 再 delivered（与 Codex/Pi 一致），让路由层送达处理直接拿到
+        // 本轮实际会话（尤其回退后的新会话），而不是先以空/旧 ID 记账再靠 bind 补记。
+        if (pendingSessionId && sessionId !== pendingSessionId) {
+          callbacks.bind(pendingSessionId);
+          sessionId = pendingSessionId;
+        }
         callbacks.delivered?.();
         reportSource();
       }
@@ -1148,8 +1192,11 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
               ? event.result
               : JSON.stringify(event.errors ?? event.subtype ?? 'result_error'),
           ).slice(0, 300);
-          emitOutcome();
-          throw resultError(event);
+          const error = resultError(event);
+          // 可回退的失效错误不预发终态证据，避免回退成功后旧尝试的失败证据污染本轮裁决；
+          // 40901 阻断时由 catch 补发，不可回退时保持原有预发行为。
+          if (!canResumeFallback(error)) emitOutcome();
+          throw error;
         }
         // 成功终态 result 仅在没有完整正文时补充发射，绝不覆盖已知完整正文。
         const fallback = merger.applyResult(event);
@@ -1166,8 +1213,17 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     }
     } catch (error) {
       if (error instanceof Error) lastErrorSummary ??= redactSensitiveText(error.message).slice(0, 300);
-      emitOutcome();
-      throw error;
+      if (!canResumeFallback(error)) {
+        emitOutcome();
+        throw error;
+      }
+      // 必须带历史新开会话但完整交接前缀缺失（预算不足）：回调前阻断，绝不静默新建空会话。
+      if (request.fallbackRequiresHandoff && !request.resumeFallbackPrefix?.trim()) {
+        emitOutcome();
+        throw new ApiError(40901, 'Claude Code 原会话已失效，且目标模型上下文不足以建立带历史的新会话');
+      }
+      // 回退路径跳过 emitOutcome：本轮终态证据由第二次尝试统一上报。
+      resumeFallbackPending = true;
     } finally {
       const outcome = request.signal.aborted ? 'cancelled' : succeeded ? 'complete' : 'error';
       if (!request.modelRoute) {
@@ -1175,6 +1231,18 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
           if (!metricFinished.has(requestId)) finishMetric(requestId, outcome);
         }
       }
+    }
+    if (resumeFallbackPending) {
+      // 先回调让路由/编排层作废旧作用域并恢复完整 systemAppend，再以完整交接前缀新开会话；
+      // 第二次尝试 externalSessionId 为 undefined，结构性只回退一次，不会循环。
+      callbacks.resumeFallback?.();
+      return this.run({
+        ...request,
+        externalSessionId: undefined,
+        handoffPrefix: request.resumeFallbackPrefix ?? request.handoffPrefix,
+        resumeFallbackPrefix: undefined,
+        fallbackRequiresHandoff: false,
+      }, callbacks);
     }
     request.signal.throwIfAborted();
     if (!succeeded) {
