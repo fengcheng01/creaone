@@ -204,7 +204,7 @@ test('交接结果只在目标送达后产生，并区分新线程、续接与�
   await send({ content: '切到 Codex 后再回 Pi' });
   const piFallbackSelection = await switchTo('pi');
   const piFallback = await send({ content: 'Pi 续接失败' });
-  assert.equal(piFallback.terminal.type, 'turn_completed');
+  assert.equal(piFallback.terminal.type, 'turn_completed', piFallback.terminal.payload.message);
   const [piFallbackResult] = await resultsFor(payload => payload.turnId === piFallback.turnId);
   assert.equal(piFallbackResult.payload.outcome, 'new_thread');
   assert.equal(piFallbackResult.payload.fallbackReason, 'resume_failed');

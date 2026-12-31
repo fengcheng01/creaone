@@ -2757,11 +2757,11 @@ export class SessionRouter {
               return enableMcp();
             };
           }
-        } else if (adapter.capabilities.canInjectMcp === true ||
+        } else if (adapter.capabilities?.canInjectMcp === true ||
           ((options.orchestratorMcpDeferred || options.historyMcpDeferred) && adapter.id === 'pi' &&
-            (await this.registry.probe(adapter.id)).capabilities.canInjectMcp === true)) {
+            (await this.registry.probe(adapter.id)).capabilities?.canInjectMcp === true)) {
           // 像 pi 这样需要运行时 probe 才能确认 MCP 能力的引擎，在确认可注入后补齐统一宿主能力提示。
-          if (!adapter.capabilities.canInjectMcp) appendHostGuidance();
+          if (adapter.capabilities?.canInjectMcp !== true) appendHostGuidance();
           request.mcpServers = enableMcp();
         }
       }
