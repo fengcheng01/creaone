@@ -104,4 +104,12 @@ test('OMP Usage：get_session_stats 校准只并入差值，会话变化/回退�
   });
   assert.equal(reset.comparable, false);
   assert.equal(reset.inputTokens, 100);
+
+  const reasoningRegressed = diffOmpSessionStats(
+    { sessionId: 's1', tokens: { input: 100, output: 20, reasoning: 50 }, cost: 0.1 },
+    { sessionId: 's1', tokens: { input: 100, output: 20, reasoning: 10 }, cost: 0.1 },
+  );
+  assert.equal(reasoningRegressed.comparable, false);
+  assert.equal(reasoningRegressed.reasoningTokens, 10);
+  assert.equal(reasoningRegressed.cost, 0.1);
 });

@@ -227,7 +227,7 @@ export function diffOmpSessionStats(
   const after = pick(current);
   const sessionChanged = Boolean(previous?.sessionId && current.sessionId && previous.sessionId !== current.sessionId);
   const regressed = after.input < before.input || after.output < before.output ||
-    after.cacheRead < before.cacheRead || after.cacheWrite < before.cacheWrite ||
+    after.reasoning < before.reasoning || after.cacheRead < before.cacheRead || after.cacheWrite < before.cacheWrite ||
     after.missing < before.missing || after.cost < before.cost;
   if (!previous || sessionChanged || regressed) {
     // 首次采样、会话切换或累计值回退（重置/滚动）：按当前累计值给出完整快照，并标明不可比较。

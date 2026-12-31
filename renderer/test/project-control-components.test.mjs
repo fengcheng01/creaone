@@ -2011,4 +2011,10 @@ test("个人 Bot 轻量化回归：默认回退名统一为「我的 Bot」、�
   }
   assert.doesNotMatch(pageSrc, /\bfontSize\s*:\s*["']?\d/u, "PersonalAssistantPage 不得硬编码数字 fontSize");
   assert.ok(!pageSrc.includes("小一"), "PersonalAssistantPage 不得再硬编码旧默认名小一");
+
+  const pcCss = read("../src/styles/project-control.css");
+  const narrowBlock = pcCss.match(/@media \(max-width: 980px\)\s*\{(?:(?!\n\})[\s\S])*\.pa-inline-popover\s*\{([^}]*)\}/u)?.[0] ?? "";
+  assert.match(narrowBlock, /\.pa-chat-controls\s*\{[^}]*justify-content:\s*flex-end/u, "窄窗必须右对齐助手控制区");
+  assert.match(narrowBlock, /\.pa-inline-popover\s*\{[^}]*right:\s*0/u, "窄窗浮层必须右对齐锚点，避免超出视口右侧");
+  assert.doesNotMatch(narrowBlock, /\.pa-inline-popover\s*\{[^}]*left:\s*0/u, "窄窗浮层不得再向左展开溢出");
 });

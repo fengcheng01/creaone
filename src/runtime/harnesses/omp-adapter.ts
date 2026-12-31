@@ -341,7 +341,7 @@ function otherToolApproval(
     ((request.depth ?? 0) > 0 && (request.worker?.mode ?? 'read_only') === 'read_only');
   const worktreeRoot = request.worker?.worktreeRoot ?? (isReadOnly ? request.cwd : undefined);
   if (READ_ONLY_TOOL_NAMES.has(toolName)) {
-    const path = detail.trim() || '.';
+    const path = detail.trim().replace(/^(?:Path|File|Target):\s*/iu, '').trim() || '.';
     if (/[\r\n\0]/u.test(path)) {
       return {
         hardDeny: true,
@@ -351,9 +351,19 @@ function otherToolApproval(
         },
       };
     }
+    const workspaceReal = safeRealPath(resolve(request.cwd)) ?? resolve(request.cwd);
+    const worktreeReal = worktreeRoot ? (safeRealPath(resolve(worktreeRoot)) ?? resolve(worktreeRoot)) : undefined;
+    const candidate = resolve(workspaceReal, expandHostPath(path));
+    const resolvedPath = safeRealPath(candidate) ?? candidate;
+    const outsideWorkspace = !within(workspaceReal, resolvedPath) ||
+      Boolean(hostPathProtection(resolvedPath, dataHome(), worktreeReal));
     return {
       hardDeny: false,
-      approval: { callId, toolName: toolNameRaw, riskLevel: 'L1', commandOrPath: path, ...(rawCwd ? { cwd: rawCwd } : {}) },
+      approval: {
+        callId, toolName: toolNameRaw, riskLevel: outsideWorkspace ? 'L2' : 'L1', commandOrPath: path,
+        ...(rawCwd ? { cwd: rawCwd } : {}),
+        ...(outsideWorkspace ? { outsideWorkspace: true, allowSession: false } : {}),
+      },
     };
   }
   if (/^(?:write|edit|delete|move|apply_patch|write_file|edit_file|create_file)$/iu.test(toolName)) {
@@ -376,7 +386,8 @@ function otherToolApproval(
     for (const path of cleaned) {
       const candidate = resolve(workspaceReal, expandHostPath(path));
       const existing = safeRealPath(candidate);
-      if (hostPathProtection(existing ?? candidate, dataHome(), worktreeReal)) {
+      const resolvedPath = existing ?? candidate;
+      if (hostPathProtection(resolvedPath, dataHome(), worktreeReal)) {
         return {
           hardDeny: true,
           approval: {
@@ -386,7 +397,7 @@ function otherToolApproval(
           },
         };
       }
-      if (existing && !within(workspaceReal, existing)) outsideWorkspace = true;
+      if (!within(workspaceReal, resolvedPath)) outsideWorkspace = true;
     }
     return {
       hardDeny: false,
@@ -861,6 +872,7 @@ export class OmpAdapter implements HarnessAdapter {
     const hostToolBindings = new Map<string, { client: Client; toolName: string; serverName: string }>();
     const activeHostCalls = new Map<string, { controller: AbortController; toolCallId: string; cancelSent: boolean }>();
     const handledUiResponses = new Map<string, Record<string, unknown>>();
+    const handledHostCalls = new Map<string, Record<string, unknown>>();
     const approvalControllers = new Map<string, AbortController>();
     const approvalDecisions = new Map<string, { fingerprint: string; approved: boolean }>();
     let usageInput = 0;
@@ -992,6 +1004,12 @@ export class OmpAdapter implements HarnessAdapter {
       const toolName = string(event.toolName);
       const toolArgs = object(event.arguments);
       if (!callId) return;
+      const cachedHost = handledHostCalls.get(callId);
+      if (cachedHost) {
+        await sendFrame(cachedHost);
+        return;
+      }
+      if (activeHostCalls.has(callId)) return;
       const binding = hostToolBindings.get(toolName);
       const controller = new AbortController();
       const active = { controller, toolCallId, cancelSent: false };
@@ -1009,10 +1027,13 @@ export class OmpAdapter implements HarnessAdapter {
       signal.addEventListener('abort', onTurnAbort, { once: true });
       const sendHostResult = async (result: Record<string, unknown>, isError: boolean) => {
         if (controller.signal.aborted || signal.aborted) return;
-        await sendFrame({
+        const frame = {
           type: 'host_tool_result', id: callId, result,
           ...(isError ? { isError: true } : {}),
-        });
+        };
+        if (handledHostCalls.size > 500) handledHostCalls.clear();
+        handledHostCalls.set(callId, frame);
+        await sendFrame(frame);
       };
       try {
         if (!binding) {

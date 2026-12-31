@@ -1774,9 +1774,13 @@ button.primary:disabled { opacity: 0.5; cursor: default; }
   .pa-inline-cards {
     width: calc(100% - 16px);
   }
+  .pa-chat-controls {
+    justify-content: flex-end;
+    margin-left: auto;
+  }
   .pa-inline-popover {
-    left: 0;
-    right: auto;
+    left: auto;
+    right: 0;
     width: min(280px, calc(100vw - 24px));
   }
   .pa-inline-select select {

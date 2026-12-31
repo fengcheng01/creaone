@@ -151,3 +151,18 @@ test('OMP RPC：进程崩溃拒绝待响应请求并保留完整 stderr 尾部',
   assert.match(client.stderrSummary(), /tail-marker/);
   assert.equal(client.alive, false);
 });
+
+test('OMP RPC：未启动即 close 不产生未处理拒绝；已中止 signal 立即拒绝且不破坏后续请求', async t => {
+  const idle = new OmpRpcClient({ executable: 'no-such-omp', cwd: process.cwd() });
+  await idle.close();
+  await delay(20);
+
+  const { client } = setup(t, 'normal');
+  await client.start();
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(client.request('echo', { value: 1 }, { id: 'aborted', signal: controller.signal }), error =>
+    error instanceof OmpRpcError && error.kind === 'aborted');
+  assert.deepEqual(await client.request('echo', { value: 2 }, { id: 'after-abort' }), { value: 2 });
+  await client.close();
+});

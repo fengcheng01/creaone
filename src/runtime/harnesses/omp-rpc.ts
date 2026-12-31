@@ -182,6 +182,8 @@ export class OmpRpcClient {
       .filter(secret => secret.length >= 6);
     this.onEvent = options.onEvent;
     this.onDisconnect = options.onDisconnect;
+    // start() 可能因同步启动失败而尚未把 ready promise 交给调用方；先挂兜底避免 unhandledRejection。
+    void this.readyDeferred.promise.catch(() => {});
   }
 
   get readyInfo() {
@@ -409,6 +411,7 @@ export class OmpRpcClient {
       }
       if (options.signal) {
         if (options.signal.aborted) {
+          cleanup();
           reject(new OmpRpcError('aborted', `OMP RPC 命令 ${command} 已中止`, { command, cause: options.signal.reason }));
           return;
         }

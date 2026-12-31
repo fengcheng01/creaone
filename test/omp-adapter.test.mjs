@@ -156,7 +156,14 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
         options: ['Approve', 'Approve bash for this session', 'Deny'], approval: true, toolCallId: 'tool-ui-1' });
       return;
     }
-    if (mode === 'host-tool') {
+    if (mode === 'approval-readonly-outside') {
+      pendingUiId = 'ui-1';
+      send({ type: 'extension_ui_request', id: pendingUiId, method: 'select',
+        title: 'Allow tool: read\nPath: ../outside-secret.txt',
+        options: ['Approve', 'Deny'], approval: true, toolCallId: 'tool-read-1' });
+      return;
+    }
+    if (mode === 'host-tool' || mode === 'host-tool-dup') {
       pendingHostId = 'host-call-1';
       send({ type: 'host_tool_call', id: pendingHostId, toolCallId: 'tool-host-1', toolName: 'echo', arguments: { text: 'hi' } });
       return;
@@ -195,7 +202,13 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   }
   if (frame.type === 'host_tool_result') {
     log({ kind: 'host-result', id: frame.id, isError: frame.isError === true, result: frame.result });
-    if (frame.id === pendingHostId) { pendingHostId = null; setTimeout(finishPrompt, 10); }
+    if (frame.id === pendingHostId) {
+      pendingHostId = null;
+      if (mode === 'host-tool-dup') {
+        send({ type: 'host_tool_call', id: 'host-call-1', toolCallId: 'tool-host-1', toolName: 'echo', arguments: { text: 'hi' } });
+        setTimeout(finishPrompt, 30);
+      } else setTimeout(finishPrompt, 10);
+    }
     return;
   }
   send({ type: 'response', id: frame.id, type: 'response', command: frame.type, success: true, data: {} });
@@ -448,10 +461,19 @@ test('OMP 批准弹窗：仅选择精确 Approve/Deny，绝不选择会话级放
   }, readOnly.callbacks);
   assert.equal(readonly.readRecord().find(item => item.kind === 'ui-response-value').value, 'Deny');
   assert.equal(readOnlyEvents.length, 0);
+
+  const outside = setup(t, 'approval-readonly-outside');
+  const outsideEvents = [];
+  const outsideCallbacks = callbacksFor({ approve: tool => { outsideEvents.push(tool); return true; } });
+  await outside.adapter.run({
+    sessionId: 's', turnId: 't', cwd: process.cwd(), executablePath: outside.executable,
+    signal: AbortSignal.timeout(10000), input: { content: 'read' }, permissionCap: 'read_only',
+  }, outsideCallbacks.callbacks);
+  assert.equal(outside.readRecord().find(item => item.kind === 'ui-response-value').value, 'Deny');
+  assert.equal(outsideEvents.length, 0);
 });
 
-test('OMP 宿主工具：非编排 MCP 调用走现有审批门，结果按 host_tool_result 回传', async t => {
-  const { adapter, executable, readRecord } = setup(t, 'host-tool');
+async function startEchoMcp(t) {
   const calls = [];
   const server = new McpServer({ name: 'OMP host test', version: '1.0.0' });
   server.registerTool('echo', { description: 'echo input', inputSchema: { text: z.string() } }, ({ text }) => {
@@ -475,13 +497,19 @@ test('OMP 宿主工具：非编排 MCP 调用走现有审批门，结果按 host
     await server.close().catch(() => {});
     await new Promise(resolve => { http.close(resolve); http.closeAllConnections?.(); });
   });
+  return { calls, url: `http://127.0.0.1:${http.address().port}/mcp` };
+}
+
+test('OMP 宿主工具：非编排 MCP 调用走现有审批门，结果按 host_tool_result 回传', async t => {
+  const { adapter, executable, readRecord } = setup(t, 'host-tool');
+  const { calls, url } = await startEchoMcp(t);
   const { events, callbacks } = callbacksFor();
   const approvals = [];
   callbacks.approve = tool => { approvals.push(tool); return true; };
   await adapter.run({
     sessionId: 's', turnId: 't', cwd: process.cwd(), executablePath: executable,
     signal: AbortSignal.timeout(15000), input: { content: 'use host tool' },
-    mcpServers: { 'test-mcp': { type: 'http', url: `http://127.0.0.1:${http.address().port}/mcp`, headers: { Authorization: 'Bearer test' } } },
+    mcpServers: { 'test-mcp': { type: 'http', url, headers: { Authorization: 'Bearer test' } } },
     hostSkillGuidance: 'SHOULD_BE_DROPPED_WITHOUT_LOAD_SKILL',
   }, callbacks);
   assert.equal(approvals.length, 1);
@@ -497,6 +525,22 @@ test('OMP 宿主工具：非编排 MCP 调用走现有审批门，结果按 host
   assert.doesNotMatch(prompt, /SHOULD_BE_DROPPED_WITHOUT_LOAD_SKILL/);
   const hostTool = readRecord().find(item => item.kind === 'frame' && item.frame.type === 'set_host_tools');
   assert.equal(hostTool.frame.tools[0].name, 'echo');
+});
+
+test('OMP 宿主工具：重复 host_tool_call 不重复执行且重发已缓存结果', async t => {
+  const duplicateSetup = setup(t, 'host-tool-dup');
+  const { calls, url } = await startEchoMcp(t);
+  const duplicateApprovals = [];
+  const duplicateCallbacks = callbacksFor();
+  duplicateCallbacks.callbacks.approve = tool => { duplicateApprovals.push(tool); return true; };
+  await duplicateSetup.adapter.run({
+    sessionId: 's', turnId: 't', cwd: process.cwd(), executablePath: duplicateSetup.executable,
+    signal: AbortSignal.timeout(15000), input: { content: 'use host tool twice' },
+    mcpServers: { 'test-mcp': { type: 'http', url, headers: { Authorization: 'Bearer test' } } },
+  }, duplicateCallbacks.callbacks);
+  assert.equal(duplicateApprovals.length, 1);
+  assert.deepEqual(calls, ['hi']);
+  assert.equal(duplicateSetup.readRecord().filter(item => item.kind === 'host-result').length, 2);
 });
 
 test('OMP 引导：accepted 后按 user message_end 标记 delivered；本轮结束未送达为 missed', async t => {
