@@ -446,14 +446,14 @@ export class SessionRouter {
   handoffCard(id: string, harnessId: HarnessId): SessionHandoffCard {
     this.store.session(id);
     this.registry.get(harnessId);
-    return buildSessionHandoffCard(id, harnessId, this.store.conversationEvents(id),
+    return buildSessionHandoffCard(id, harnessId, this.store.conversationEvents(id, 0, { includeFailureDiagnostics: false }),
       this.store.pendingHandoffSelections(id, harnessId), this.workflowReportOrigins(id));
   }
 
   confirmHandoff(id: string, input: Input<'handoffConfirm'>): SessionHandoffCard {
     this.store.session(id);
     this.registry.get(input.harnessId);
-    const events = this.store.conversationEvents(id);
+    const events = this.store.conversationEvents(id, 0, { includeFailureDiagnostics: false });
     const origins = this.workflowReportOrigins(id);
     const resolved = resolveHandoffSelection(events, input, origins);
     const selection: StoredHandoffSelection = {
@@ -470,7 +470,7 @@ export class SessionRouter {
     this.store.session(id);
     this.registry.get(input.harnessId);
     this.store.cancelPendingHandoffSelection(id, input.harnessId, input.id);
-    return buildSessionHandoffCard(id, input.harnessId, this.store.conversationEvents(id),
+    return buildSessionHandoffCard(id, input.harnessId, this.store.conversationEvents(id, 0, { includeFailureDiagnostics: false }),
       this.store.pendingHandoffSelections(id, input.harnessId), this.workflowReportOrigins(id));
   }
 
@@ -601,7 +601,7 @@ export class SessionRouter {
 
   handoffOptions(id: string): SessionHandoffOption[] {
     const session = this.store.session(id);
-    const history = this.store.conversationEvents(id);
+    const history = this.store.conversationEvents(id, 0, { includeFailureDiagnostics: false });
     return this.registry.ids().map(harnessId => {
       const routeId = harnessId === (session.activeHarness ?? NATIVE_HARNESS) && harnessId !== NATIVE_HARNESS
         ? this.harnessRouteIdentity(harnessId, this.store.sessionProvider(id), session.activeModel || '')
@@ -644,7 +644,7 @@ export class SessionRouter {
         throw new ApiError(40301, cachedTarget.reason || '该引擎当前启动参数绕过审批约束，已保留原配置');
       }
     }
-    const history = this.store.conversationEvents(id);
+    const history = this.store.conversationEvents(id, 0, { includeFailureDiagnostics: false });
     const routeId = this.harnessRouteIdentity(input.harnessId, providerId, modelId);
     const binding = this.binding(id, input.harnessId, history, routeId);
     const receiverChanged = input.harnessId === (session.activeHarness ?? NATIVE_HARNESS) &&
@@ -1001,7 +1001,7 @@ export class SessionRouter {
       throw new ApiError(40901, '仍有可写后台任务在执行，请等待完成或停止后再发送新消息');
     }
     const external = target !== NATIVE_HARNESS;
-    const history = this.store.conversationEvents(id);
+    const history = this.store.conversationEvents(id, 0, { includeFailureDiagnostics: false });
     let replyTo: MessageReplyReference | undefined;
     if (input.replyToMessageId) {
       const referenced = history.find(event => event.id === input.replyToMessageId &&
@@ -1248,11 +1248,13 @@ export class SessionRouter {
       const startTurnId = workflow?.turnId ?? (logicalTaskId.startsWith('turn:' + id + ':')
         ? logicalTaskId.slice(('turn:' + id + ':').length) : undefined);
       if (!startTurnId || (workflow && workflow.workspaceId !== session.workspaceId)) return prefix;
+      const compactedBeforeSeq = Math.max(session.compactedBeforeSeq ?? 0,
+        resumed && !native ? binding?.lastSyncedSeq ?? 0 : 0);
+      this.store.hydrateConversationFailureDiagnostics(id, history, { afterSeq: compactedBeforeSeq });
       const blocks = buildTaskStateBlocks({
         sessionId: id, events: history, startTurnId, currentTurnId: turnId,
         currentContent: effectiveContent, replyToEventId: replyTo?.messageId, workflow,
-        compactedBeforeSeq: Math.max(session.compactedBeforeSeq ?? 0,
-          resumed && !native ? binding?.lastSyncedSeq ?? 0 : 0),
+        compactedBeforeSeq,
         pending: this.gate.listPending(id), visible: [prefix ?? '', effectiveContent], historyLookup, maxBytes,
       });
       if (!blocks.length) return prefix;

@@ -248,7 +248,7 @@ export class BackgroundSummarizer {
       if (this.isStale(sessionId, controller, enforceEnabled, gen, globalGen)) return;
       const session = this.store.session(sessionId);
       const projected = filterCurrentWorkflowReports(
-        this.store.conversationEvents(sessionId), this.store.workflowReportOrigins(sessionId));
+        this.store.conversationEvents(sessionId, 0, { includeFailureDiagnostics: false }), this.store.workflowReportOrigins(sessionId));
       const cursor = session.compactedBeforeSeq ?? 0;
       const history = uncompressedMessages(projected, cursor);
       if (history.length < this.minHistory) return;

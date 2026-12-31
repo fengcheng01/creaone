@@ -3694,9 +3694,16 @@ export class Store extends DatabaseConnection {
   /**
    * 对话与交接专用的轻量投影。只读取正文、压缩点、文件名和验证摘要，
    * 不把大段工具输出、Diff 或快照正文载入主线程。
+   * 常规调用方传 `{ includeFailureDiagnostics: false }` 跳过 SQL 层 stdout/stderr 提取，
+   * 仅在任务状态恢复需要时通过 `hydrateConversationFailureDiagnostics` 按需批量补取。
    */
-  conversationEvents(sessionId: string, afterSeq = 0): HistoryEvent[] {
+  conversationEvents(
+    sessionId: string,
+    afterSeq = 0,
+    options?: { includeFailureDiagnostics?: boolean },
+  ): HistoryEvent[] {
     this.session(sessionId);
+    const includeFailureDiagnostics = options?.includeFailureDiagnostics ?? true;
     type Row = {
       id: string; seq: number; role: Role; type: HistoryEvent['type']; createdAt: string; content: string | null; turnId: string | null;
       replyToMessageId: string | null;
@@ -3828,26 +3835,26 @@ export class Store extends DatabaseConnection {
           THEN json_extract(payload_json,'$.output.aggregatedOutput') END AS outputAggregatedOutput,
         CASE WHEN type='tool_result' AND json_type(payload_json,'$.output.errorMessage')='text'
           THEN json_extract(payload_json,'$.output.errorMessage') END AS outputErrorMessage,
-        CASE WHEN type='tool_result' AND json_type(payload_json,'$.output.stdout')='text'
+        CASE WHEN ${includeFailureDiagnostics ? 1 : 0}=1 AND type='tool_result' AND json_type(payload_json,'$.output.stdout')='text'
           AND (json_extract(payload_json,'$.ok')=0 OR json_extract(payload_json,'$.output.timedOut')=1
             OR coalesce(json_extract(payload_json,'$.output.exitCode'),json_extract(payload_json,'$.output.exit_code'),0)<>0)
           THEN CASE WHEN length(json_extract(payload_json,'$.output.stdout'))<=65536
             THEN json_extract(payload_json,'$.output.stdout')
             ELSE substr(json_extract(payload_json,'$.output.stdout'),1,49152) END
         END AS outputStdoutHead,
-        CASE WHEN type='tool_result' AND json_type(payload_json,'$.output.stdout')='text'
+        CASE WHEN ${includeFailureDiagnostics ? 1 : 0}=1 AND type='tool_result' AND json_type(payload_json,'$.output.stdout')='text'
           AND (json_extract(payload_json,'$.ok')=0 OR json_extract(payload_json,'$.output.timedOut')=1
             OR coalesce(json_extract(payload_json,'$.output.exitCode'),json_extract(payload_json,'$.output.exit_code'),0)<>0)
           AND length(json_extract(payload_json,'$.output.stdout'))>65536
           THEN substr(json_extract(payload_json,'$.output.stdout'),-16384) END AS outputStdoutTail,
-        CASE WHEN type='tool_result' AND json_type(payload_json,'$.output.stderr')='text'
+        CASE WHEN ${includeFailureDiagnostics ? 1 : 0}=1 AND type='tool_result' AND json_type(payload_json,'$.output.stderr')='text'
           AND (json_extract(payload_json,'$.ok')=0 OR json_extract(payload_json,'$.output.timedOut')=1
             OR coalesce(json_extract(payload_json,'$.output.exitCode'),json_extract(payload_json,'$.output.exit_code'),0)<>0)
           THEN CASE WHEN length(json_extract(payload_json,'$.output.stderr'))<=65536
             THEN json_extract(payload_json,'$.output.stderr')
             ELSE substr(json_extract(payload_json,'$.output.stderr'),1,49152) END
         END AS outputStderrHead,
-        CASE WHEN type='tool_result' AND json_type(payload_json,'$.output.stderr')='text'
+        CASE WHEN ${includeFailureDiagnostics ? 1 : 0}=1 AND type='tool_result' AND json_type(payload_json,'$.output.stderr')='text'
           AND (json_extract(payload_json,'$.ok')=0 OR json_extract(payload_json,'$.output.timedOut')=1
             OR coalesce(json_extract(payload_json,'$.output.exitCode'),json_extract(payload_json,'$.output.exit_code'),0)<>0)
           AND length(json_extract(payload_json,'$.output.stderr'))>65536
@@ -4007,7 +4014,7 @@ export class Store extends DatabaseConnection {
         const command = safeField(row.resultCommand, 512);
         const commandOrPath = safeField(row.resultCommandOrPath, 512);
         let derivedErrorMessage = '';
-        if (row.outputErrorMessage === null) {
+        if (includeFailureDiagnostics && row.outputErrorMessage === null) {
           const stdout = conversationFailureEvidence(row.outputStdoutHead, row.outputStdoutTail);
           const stderr = conversationFailureEvidence(row.outputStderrHead, row.outputStderrTail);
           const bestStdio = stderr.score > stdout.score || (stderr.score === stdout.score && !stdout.line && stderr.line)
@@ -4088,6 +4095,78 @@ export class Store extends DatabaseConnection {
       }
       return { id: row.id, sessionId, seq: Number(row.seq), role: row.role, type: row.type, payload, createdAt: row.createdAt };
     });
+  }
+
+  /** 按需为失败工具结果事件批量补取脱敏后的诊断摘要，仅用于任务状态恢复等按需场景。 */
+  hydrateConversationFailureDiagnostics(
+    sessionId: string,
+    events: HistoryEvent[],
+    options?: { afterSeq?: number },
+  ): void {
+    const afterSeq = options?.afterSeq ?? 0;
+    const targets = new Map<string, HistoryEvent>();
+    for (const event of events) {
+      if (event.type !== 'tool_result' || event.seq <= afterSeq) continue;
+      const output = (event.payload.output && typeof event.payload.output === 'object')
+        ? event.payload.output as Record<string, unknown>
+        : undefined;
+      if (!output || typeof output.errorMessage === 'string') continue;
+      const exitCode = typeof output.exitCode === 'number' ? output.exitCode
+        : typeof output.exit_code === 'number' ? output.exit_code : 0;
+      const failed = event.payload.ok === false || output.timedOut === true || exitCode !== 0;
+      if (failed) targets.set(event.id, event);
+    }
+    if (!targets.size) return;
+    type DiagnosticRow = {
+      id: string;
+      outputAggregatedOutput: string | null;
+      outputStdoutHead: string | null;
+      outputStdoutTail: string | null;
+      outputStderrHead: string | null;
+      outputStderrTail: string | null;
+    };
+    const ids = [...targets.keys()];
+    for (let i = 0; i < ids.length; i += 200) {
+      const batch = ids.slice(i, i + 200);
+      const placeholders = batch.map(() => '?').join(',');
+      const rows = this.all<DiagnosticRow>(`
+        SELECT id,
+          CASE WHEN json_type(payload_json,'$.output.aggregatedOutput')='text'
+            THEN json_extract(payload_json,'$.output.aggregatedOutput') END AS outputAggregatedOutput,
+          CASE WHEN json_type(payload_json,'$.output.stdout')='text'
+            THEN CASE WHEN length(json_extract(payload_json,'$.output.stdout'))<=65536
+              THEN json_extract(payload_json,'$.output.stdout')
+              ELSE substr(json_extract(payload_json,'$.output.stdout'),1,49152) END
+          END AS outputStdoutHead,
+          CASE WHEN json_type(payload_json,'$.output.stdout')='text'
+            AND length(json_extract(payload_json,'$.output.stdout'))>65536
+            THEN substr(json_extract(payload_json,'$.output.stdout'),-16384) END AS outputStdoutTail,
+          CASE WHEN json_type(payload_json,'$.output.stderr')='text'
+            THEN CASE WHEN length(json_extract(payload_json,'$.output.stderr'))<=65536
+              THEN json_extract(payload_json,'$.output.stderr')
+              ELSE substr(json_extract(payload_json,'$.output.stderr'),1,49152) END
+          END AS outputStderrHead,
+          CASE WHEN json_type(payload_json,'$.output.stderr')='text'
+            AND length(json_extract(payload_json,'$.output.stderr'))>65536
+            THEN substr(json_extract(payload_json,'$.output.stderr'),-16384) END AS outputStderrTail
+        FROM events
+        WHERE session_id=? AND type='tool_result' AND id IN (${placeholders})
+      `, sessionId, ...batch);
+      for (const row of rows) {
+        const stdout = conversationFailureEvidence(row.outputStdoutHead, row.outputStdoutTail);
+        const stderr = conversationFailureEvidence(row.outputStderrHead, row.outputStderrTail);
+        const bestStdio = stderr.score > stdout.score || (stderr.score === stdout.score && !stdout.line && stderr.line)
+          ? stderr : stdout;
+        const aggregated = conversationFailureEvidence(row.outputAggregatedOutput, null);
+        if (bestStdio.line && (!row.outputAggregatedOutput?.trim() || bestStdio.score > aggregated.score)) {
+          const event = targets.get(row.id);
+          const output = event?.payload.output as Record<string, unknown> | undefined;
+          if (output && typeof output.errorMessage !== 'string') {
+            output.errorMessage = redactSensitiveText(bestStdio.line).slice(0, 2000);
+          }
+        }
+      }
+    }
   }
 
   hasExternalTurnStarted(sessionId: string) {

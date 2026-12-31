@@ -3243,3 +3243,37 @@ test('#1 & S3：任务意图判定两级线性扫描消除指数递归（50/100/
   // “停止自动发送”是产品功能描述而非撤回
   assert.ok(runCase('停止自动发送').goal.some(line => line.includes('停止自动发送')));
 });
+
+test('#2：默认轻量投影跳过失败 stdout/stderr 诊断提取，按需 hydrate 可无损补齐', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'creaone-lightweight-projection-'));
+  const store = new Store(dir);
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const session = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, harnessId: 'claude-code' });
+  store.append(session.id, 'user', 'user_message', {
+    sessionId: session.id, turnId: 't1', content: '执行构建并检查',
+  });
+  store.append(session.id, 'tool', 'tool_result', {
+    sessionId: session.id, turnId: 't1', toolName: 'run_shell', ok: false,
+    summary: '构建失败',
+    output: {
+      exitCode: 1,
+      stdout: 'step 1\n',
+      stderr: 'TypeError: cannot read token=super-secret-value\n    at build.mjs:12',
+    },
+  });
+
+  // 传 includeFailureDiagnostics: false 时跳过 stderr 诊断提取，但保留摘要与退出码
+  const light = store.conversationEvents(session.id, 0, { includeFailureDiagnostics: false });
+  const toolEvent = light.at(-1);
+  assert.equal(toolEvent.payload.summary, '构建失败');
+  assert.equal(toolEvent.payload.output.exitCode, 1);
+  assert.equal(toolEvent.payload.output.errorMessage, undefined);
+
+  // 按需补齐时对失败事件批量提取并脱敏
+  store.hydrateConversationFailureDiagnostics(session.id, light, { afterSeq: 0 });
+  assert.match(toolEvent.payload.output.errorMessage ?? '', /TypeError: cannot read/u);
+  assert.doesNotMatch(toolEvent.payload.output.errorMessage ?? '', /super-secret-value/u);
+});

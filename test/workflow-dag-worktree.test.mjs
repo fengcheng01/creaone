@@ -359,3 +359,61 @@ test('同一路径以最后补丁为准，交付前变化只暂停且不覆盖�
   assert.equal(f.store.get("SELECT COUNT(*) AS count FROM events WHERE type='assistant_message' AND json_extract(payload_json,'$.dagRunId')=?",
     completed.id).count, 1);
 });
+
+test('A-5：合并落盘后遭遇取消或已失效尝试时仍幂等补证且不复活终态', async t => {
+  const f = await fixture(t, (request, callbacks) => {
+    if (request.input.content.includes('WRITE_A5')) {
+      writeFileSync(join(request.cwd, 'a5.txt'), 'a5\n');
+    }
+    callbacks.emit('text_delta', { delta: '写入完成' });
+  });
+  const saved = f.dag.createTemplate(mergeWorkflow({
+    nodes: [
+      node('w1', '写入', { access: 'worktree_write', prompt: 'WRITE_A5' }),
+      { ...node('m1', '合并', { prompt: '' }), kind: 'merge', access: 'control' },
+    ],
+    edges: [{ id: 'e-w1-m1', from: 'w1', to: 'm1' }],
+  }));
+  await f.dag.start(f.session.id, {
+    graphId: saved.graphId, revision: saved.revision, prompt: '验证取消与失效尝试补证',
+    triggerSource: 'manual', triggerReason: 'A-5 回归',
+  });
+  const done = await until(() => f.dag.runs(f.session.id)[0], r => r.status === 'completed' || r.status === 'blocked');
+  const mergedTaskId = done.state.nodes.w1.attempts.filter(a => a.status === 'completed').at(-1)?.taskId;
+  assert.ok(mergedTaskId, '应存在已完成写入任务');
+
+  // 模拟合并器已落盘产生 task_merged 事件，但凭证尚未写入原 attempt（且该 attempt 已失效）
+  const invalidatedAttempt = {
+    id: 'attempt-invalidated-a5',
+    number: 99,
+    status: 'cancelled',
+    startedAt: new Date(Date.now() - 60_000).toISOString(),
+    finishedAt: new Date().toISOString(),
+    invalidatedAt: new Date().toISOString(),
+  };
+  const mutated = f.dag.run(done.id);
+  mutated.status = 'running';
+  mutated.state.nodes.m1.status = 'running';
+  mutated.state.nodes.m1.attempts = [invalidatedAttempt];
+  f.store.run(
+    'UPDATE dag_workflow_runs SET status=?,state_json=? WHERE id=?',
+    mutated.status, JSON.stringify(mutated.state), mutated.id,
+  );
+  f.store.append(f.session.id, 'system', 'task_merged', {
+    taskId: mergedTaskId,
+    mergedFiles: ['a5.txt'],
+    mergedFileStates: [{ path: 'a5.txt', state: 'missing' }],
+  });
+
+  // 触发 abort() 应补证到原 attempt，保持终态 cancelled，且重复恢复不新增重复凭证
+  const aborted = await f.dag.abort(done.id);
+  assert.equal(aborted.status, 'cancelled');
+  const creds1 = aborted.state.nodes.m1.attempts.find(a => a.id === invalidatedAttempt.id)?.mergeCredentials ?? [];
+  assert.equal(creds1.filter(c => c.taskId === mergedTaskId && c.sourceNodeId === 'w1').length, 1);
+
+  // 再次执行恢复扫描应保持幂等不重复追加
+  f.dag.recoverInterrupted();
+  const afterRecover = f.dag.run(done.id);
+  const creds2 = afterRecover.state.nodes.m1.attempts.find(a => a.id === invalidatedAttempt.id)?.mergeCredentials ?? [];
+  assert.equal(creds2.filter(c => c.taskId === mergedTaskId && c.sourceNodeId === 'w1').length, 1);
+});

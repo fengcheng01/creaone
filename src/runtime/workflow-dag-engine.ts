@@ -1543,8 +1543,6 @@ export class DagWorkflowEngine {
         run = this.run(runId);
         currentState = run.state.nodes[nodeId];
         currentAttempt = currentState?.attempts.find(item => item.id === attempt.id);
-        if (['cancelled', 'completed'].includes(run.status) || !currentAttempt ||
-          currentAttempt.invalidatedAt) return;
         const credential = {
           taskId, sourceNodeId: source, files: [...new Set(result.mergedFiles)],
           fileStates: this.normalizeMergeFileStates(run,
@@ -1554,7 +1552,26 @@ export class DagWorkflowEngine {
             }))),
           mergedAt: result.task.mergedAt ?? now(),
         };
-        this.recordMergeCredential(run, nodeId, attempt.id, credential);
+        if (currentAttempt) {
+          // 即使运行已取消/已完成或当前尝试已失效，也要先将真实合入结果补证在原尝试下作审计，
+          // 绝不复活终态，也不记功到新尝试。若遇并发 abort()/retry() 乐观锁冲突则重读重试一次。
+          try {
+            this.recordMergeCredential(run, nodeId, attempt.id, credential, { allowInvalidated: true });
+          } catch (error) {
+            if (error instanceof ApiError && error.code === 40901) {
+              run = this.run(runId);
+              currentState = run.state.nodes[nodeId];
+              currentAttempt = currentState?.attempts.find(item => item.id === attempt.id);
+              if (currentAttempt) {
+                this.recordMergeCredential(run, nodeId, attempt.id, credential, { allowInvalidated: true });
+              }
+            } else {
+              throw error;
+            }
+          }
+        }
+        if (['cancelled', 'completed'].includes(run.status) || !currentAttempt ||
+          currentAttempt.invalidatedAt) return;
         for (const file of credential.files) merged.add(file);
       }
       run = this.run(runId);
@@ -1628,10 +1645,20 @@ export class DagWorkflowEngine {
     nodeId: string,
     attemptId: string,
     credential: Omit<DagMergeCredential, 'sequence'>,
-  ) {
+    options?: { allowInvalidated?: boolean; skipSave?: boolean },
+  ): boolean {
     const attempt = run.state.nodes[nodeId]?.attempts.find(item => item.id === attemptId);
-    if (!attempt || attempt.invalidatedAt) return;
-    if (this.findMergeCredential(run, nodeId, credential.sourceNodeId, credential.taskId)) return;
+    if (!attempt) return false;
+    if (attempt.invalidatedAt && !options?.allowInvalidated) return false;
+    // 以 (run.id, nodeId, attemptId, sourceNodeId, taskId) 作为幂等去重键；
+    // 对有效尝试还沿用既有跨有效尝试查重，防止同一补丁重复记账。
+    const duplicateInAttempt = (attempt.mergeCredentials ?? []).some(
+      item => item.sourceNodeId === credential.sourceNodeId && item.taskId === credential.taskId,
+    );
+    if (duplicateInAttempt) return false;
+    if (!attempt.invalidatedAt && this.findMergeCredential(run, nodeId, credential.sourceNodeId, credential.taskId)) {
+      return false;
+    }
     const existingSequence = Math.max(0, ...Object.values(run.state.nodes).flatMap(nodeState =>
       nodeState.attempts.flatMap(item => (item.mergeCredentials ?? []).map(value => value.sequence ?? 0))));
     const sequence = Math.max(run.state.nextMergeSequence ?? 1, existingSequence + 1);
@@ -1645,7 +1672,82 @@ export class DagWorkflowEngine {
     attempt.mergeCredentials = [...(attempt.mergeCredentials ?? []), {
       ...credential, files: [...new Set(credential.files)], fileStates, sequence,
     }];
-    this.save(run);
+    if (!options?.skipSave) this.save(run);
+    return true;
+  }
+
+  /** 按 task_merged 事件扫描并补齐尚未落盘的合并凭证，仅记在原合并尝试下作审计。 */
+  private reconcileMergedCredentialsFromEvents(run: DagWorkflowRun): boolean {
+    let changed = false;
+    for (const node of run.workflow.nodes) {
+      if (node.kind !== 'merge') continue;
+      const mergeState = run.state.nodes[node.id];
+      const attempts = mergeState?.attempts ?? [];
+      if (!attempts.length) continue;
+      const sources = run.workflow.edges.filter(edge => edge.to === node.id).map(edge => edge.from);
+      for (const source of sources) {
+        const sourceNode = run.workflow.nodes.find(item => item.id === source);
+        if (sourceNode?.access !== 'worktree_write') continue;
+        const sourceTaskId = run.state.nodes[source]?.attempts.filter(item => item.status === 'completed').at(-1)?.taskId;
+        if (!sourceTaskId) continue;
+        // 查重覆盖全部尝试（含已失效尝试），避免对同一 (source, sourceTaskId) 重复补证。
+        const alreadyRecorded = attempts.some(attempt =>
+          (attempt.mergeCredentials ?? []).some(
+            credential => credential.sourceNodeId === source && credential.taskId === sourceTaskId,
+          ));
+        if (alreadyRecorded) continue;
+        const row = this.store.get<{ payloadJson: string; createdAt: string }>(
+          `SELECT payload_json AS payloadJson, created_at AS createdAt FROM events
+           WHERE session_id=? AND type='task_merged' AND json_extract(payload_json,'$.taskId')=?
+           ORDER BY seq DESC LIMIT 1`, run.sessionId, sourceTaskId);
+        if (!row) continue;
+        const task = this.store.agentTask(sourceTaskId);
+        let mergedFiles = task?.files.map(file => file.filePath) ?? [];
+        let mergedAt = task?.mergedAt ?? row.createdAt ?? now();
+        try {
+          const payload = JSON.parse(row.payloadJson) as { mergedFiles?: unknown; task?: { mergedAt?: unknown } };
+          if (Array.isArray(payload.mergedFiles)) {
+            const files = payload.mergedFiles.filter((value): value is string => typeof value === 'string');
+            if (files.length) mergedFiles = files;
+          }
+          if (typeof payload.task?.mergedAt === 'string') mergedAt = payload.task.mergedAt;
+        } catch {
+          // 忽略损坏的附加字段，回退到任务记录。
+        }
+        // 按 mergedAt 匹配归属的原尝试：绝不记功到 startedAt > mergedAt 的新尝试。
+        const mergedMs = Date.parse(mergedAt);
+        let targetAttempt = undefined;
+        if (Number.isFinite(mergedMs)) {
+          for (let i = attempts.length - 1; i >= 0; i--) {
+            const startedMs = Date.parse(attempts[i].startedAt ?? '');
+            if (Number.isFinite(startedMs) && startedMs <= mergedMs) {
+              targetAttempt = attempts[i];
+              break;
+            }
+          }
+          // 若所有候选尝试的 startedAt 都晚于 mergedAt（均为后续新尝试），跳过补证以免张冠李戴。
+          if (!targetAttempt && attempts.every(item => Number.isFinite(Date.parse(item.startedAt ?? '')))) {
+            continue;
+          }
+        }
+        if (!targetAttempt) {
+          targetAttempt = attempts.find(item => item.status === 'running') ?? attempts[0];
+        }
+        const storedStates = this.taskMergedFileStates(run, sourceTaskId);
+        const recorded = this.recordMergeCredential(run, node.id, targetAttempt.id, {
+          taskId: sourceTaskId,
+          sourceNodeId: source,
+          files: mergedFiles,
+          fileStates: storedStates ?? mergedFiles.map(path => ({
+            path, state: 'unverified' as const,
+            reason: '恢复补证时缺少完整合并文件状态，无法证明产物未被修改',
+          })),
+          mergedAt,
+        }, { allowInvalidated: true, skipSave: true });
+        if (recorded) changed = true;
+      }
+    }
+    return changed;
   }
 
   private normalizeMergeFileStates(
@@ -2182,12 +2284,15 @@ export class DagWorkflowEngine {
     }
     run.status = 'cancelled';
     run.error = undefined;
+    this.reconcileMergedCredentialsFromEvents(run);
     this.cleanupRunResources(runId);
     this.save(run);
     this.options.onSettled?.(run.sessionId, run.status);
     // 先把不可交付的终态落盘，再等待任务真正退出。迟到的 Worker 或验证回调会重新读取状态并退出。
     await Promise.allSettled(cancellations);
-    return this.run(runId);
+    const settledRun = this.run(runId);
+    if (this.reconcileMergedCredentialsFromEvents(settledRun)) this.save(settledRun);
+    return settledRun;
   }
 
   async abortSessionRuns(sessionId: string) {
@@ -2215,8 +2320,12 @@ export class DagWorkflowEngine {
         state.error = '应用重启时该步骤尚未结束，请核对输入、工作树和合并凭证后显式重试';
         blockedNonApproval = true;
       }
+      const reconciled = this.reconcileMergedCredentialsFromEvents(run);
       // 仅停留在人工确认节点的运行不强制变为阻塞态，允许用户重启后直接继续审批。
-      if (run.status === 'awaiting_approval' && !blockedNonApproval) continue;
+      if (run.status === 'awaiting_approval' && !blockedNonApproval) {
+        if (reconciled) this.save(run);
+        continue;
+      }
       run.status = 'blocked';
       run.error = '应用重启时运行尚未结束。请核对节点和文件状态后显式重试，系统不会自动重派写入。';
       this.save(run);

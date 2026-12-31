@@ -520,7 +520,7 @@ export class AgentLoop {
     if (this.active.has(sessionId)) throw new ApiError(40301, '请先结束当前轮次');
     let session = this.store.session(sessionId);
     const model = this.models.select(input.providerId, input.modelId);
-    const projectedHistory = options.history ?? this.store.conversationEvents(sessionId);
+    const projectedHistory = options.history ?? this.store.conversationEvents(sessionId, 0, { includeFailureDiagnostics: false });
     const past = filterCurrentWorkflowReports(projectedHistory, this.store.workflowReportOrigins(sessionId));
     const turnId = options.turnId ?? randomUUID();
     const controller = options.controller ?? new AbortController();
