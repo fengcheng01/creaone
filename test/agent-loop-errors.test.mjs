@@ -489,7 +489,9 @@ test('小窗口请求输出上限服从实际预算，不按模型默认上限�
   const [terminal] = await done;
   assert.equal(terminal.type, 'turn_completed');
   assert.equal(model.doStreamCalls.length, 1);
-  assert.equal(model.doStreamCalls[0].maxOutputTokens, 819);
+  // 预留比例仅用于上下文规划；按实际剩余总窗口传递上限，严禁按默认 8,192 超发。
+  assert.ok(model.doStreamCalls[0].maxOutputTokens > 0 && model.doStreamCalls[0].maxOutputTokens < 4_096);
+  assert.ok(model.doStreamCalls[0].maxOutputTokens < 8_192);
 });
 
 test('核心工具定义本身超过小窗口时在发送前返回可操作提示', { timeout: 10_000 }, async t => {
@@ -1223,4 +1225,289 @@ test('S2：AgentLoop 暴露只读压缩观测统计快照', t => {
   });
   stats.historyTrimmedMessages = 99;
   assert.equal(fixture.agent.getCompactionObservationStats().historyTrimmedMessages, 0, '返回快照应不可回写内部计数');
+});
+
+test('P1-1：主代理与 Worker 按每步实际出站内容计算并向 doStream 传递 maxOutputTokens（含复现 128k/115k/50k、多步增长、input 模式、未知省略与 Anthropic）', { timeout: 20_000 }, async t => {
+  const { requestFootprints } = await import('../src/runtime/request-footprint.ts');
+  const seenFootprints = [];
+  const onFootprint = msg => seenFootprints.push(msg);
+  requestFootprints.subscribe(onFootprint);
+  t.after(() => requestFootprints.unsubscribe(onFootprint));
+
+  const createConfiguredFixture = (model, { apiType = 'openai-compatible', spec, mcp }) => {
+    const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-p11-')));
+    const store = new Store(home);
+    const root = join(home, 'workspace');
+    mkdirSync(root);
+    const workspaceId = store.createWorkspace({ name: 'P1-1 测试', kind: 'coding', rootPath: root }).id;
+    const session = store.createSession({ workspaceId, title: 'P1-1 会话', permissionMode: 'workspace' });
+    const events = [];
+    const emitter = new EventEmitter();
+    const selection = {
+      id: model.modelId,
+      provider: { id: 'provider-p11', name: 'P11', apiType, baseUrl: 'http://127.0.0.1', models: [model.modelId] },
+    };
+    const agent = new AgentLoop(store, new Snapshots(store, home), {
+      select: () => selection,
+      contextWindow: () => spec.contextWindow ?? 128_000,
+      resolveContextWindow: () => ({
+        contextWindow: spec.contextWindow ?? 128_000,
+        budgetMode: spec.budgetMode ?? 'total',
+        ...(spec.maxInputTokens !== undefined ? { maxInputTokens: spec.maxInputTokens } : {}),
+        ...(spec.maxOutputTokens !== undefined ? { maxOutputTokens: spec.maxOutputTokens } : {}),
+        source: 'user',
+      }),
+      maxOutputTokens: sel => spec.maxOutputTokens !== undefined ? spec.maxOutputTokens : resolveDefaultMaxOutputTokens(sel),
+      utility: () => selection,
+      resolveUtility: () => ({ selection, availability: 'ready', detail: '已配置' }),
+      connect: () => model,
+    }, (type, data) => {
+      events.push({ type, data });
+      emitter.emit(type, data);
+      if (type === 'turn_error' || type === 'turn_completed') emitter.emit('terminal', { type, data });
+    }, mcp);
+    t.after(async () => {
+      await agent.close();
+      store.close();
+      rmSync(home, { recursive: true, force: true });
+    });
+    return { agent, store, session, emitter, root };
+  };
+
+  // 1) 主代理复现场景：128k 总窗口 / 115k 最大输入 / 50k 最大输出
+  const mainCalls = [];
+  const mainModel = new MockLanguageModelV3({
+    doStream: async options => {
+      mainCalls.push({ maxOutputTokens: options.maxOutputTokens });
+      return textResponse('ok');
+    },
+  });
+  const mainShort = createConfiguredFixture(mainModel, {
+    spec: { contextWindow: 128_000, budgetMode: 'total', maxInputTokens: 115_000, maxOutputTokens: 50_000 },
+  });
+  const shortDone = once(mainShort.emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  mainShort.agent.start(mainShort.session.id, { content: '短请求测试' });
+  const [shortTerm] = await shortDone;
+  assert.equal(shortTerm.type, 'turn_completed');
+  assert.equal(mainCalls[0].maxOutputTokens, 50_000, '主代理短请求不得被 20% 预留压低到 25,600');
+
+  // 2) 主代理长请求：输入接近 99k 时，maxOutputTokens 必须收敛至剩余总窗口（远小于 50,000）
+  seenFootprints.length = 0;
+  const mainLongCalls = [];
+  const mainLongModel = new MockLanguageModelV3({
+    doStream: async options => {
+      mainLongCalls.push({ maxOutputTokens: options.maxOutputTokens });
+      return textResponse('ok');
+    },
+  });
+  const mainLong = createConfiguredFixture(mainLongModel, {
+    spec: { contextWindow: 128_000, budgetMode: 'total', maxInputTokens: 115_000, maxOutputTokens: 50_000 },
+  });
+  const longDone = once(mainLong.emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  mainLong.agent.start(mainLong.session.id, { content: '长'.repeat(75_000) });
+  const [longTerm] = await longDone;
+  assert.equal(longTerm.type, 'turn_completed');
+  const mainLongFp = seenFootprints.find(item => item.scope === 'main');
+  assert.ok(mainLongFp && mainLongFp.inputTokens > 90_000, `实际估算输入=${mainLongFp?.inputTokens}`);
+  assert.equal(
+    mainLongCalls[0].maxOutputTokens,
+    128_000 - mainLongFp.inputTokens,
+    '主代理长请求 maxOutputTokens 必须等于剩余总窗口',
+  );
+
+  // 3) Worker 长请求与短请求：prepareStep 计算出的 maxOutputTokens 必须真实抵达 doStream
+  seenFootprints.length = 0;
+  const workerShortCalls = [];
+  const workerShortModel = new MockLanguageModelV3({
+    doStream: async options => {
+      workerShortCalls.push({ maxOutputTokens: options.maxOutputTokens });
+      return textResponse('worker short ok');
+    },
+  });
+  const workerShort = createConfiguredFixture(workerShortModel, {
+    spec: { contextWindow: 128_000, budgetMode: 'total', maxInputTokens: 115_000, maxOutputTokens: 50_000 },
+  });
+  await workerShort.agent.runWorker({
+    sessionId: workerShort.session.id,
+    turnId: 'w-short-1',
+    depth: 1,
+    cwd: workerShort.root,
+    worker: { taskId: 'task-w-short', role: '调研', mode: 'read_only', hasWorkspace: true },
+    input: { content: 'Worker 短请求测试' },
+    signal: new AbortController().signal,
+  }, { bind: () => {}, usage: () => {}, approve: async () => true, emit: () => {} });
+  assert.equal(workerShortCalls[0].maxOutputTokens, 50_000, 'Worker 短请求应透传 50,000');
+
+  seenFootprints.length = 0;
+  const workerLongCalls = [];
+  const workerLongModel = new MockLanguageModelV3({
+    doStream: async options => {
+      workerLongCalls.push({ maxOutputTokens: options.maxOutputTokens });
+      return textResponse('worker long ok');
+    },
+  });
+  const workerLong = createConfiguredFixture(workerLongModel, {
+    spec: { contextWindow: 128_000, budgetMode: 'total', maxInputTokens: 115_000, maxOutputTokens: 50_000 },
+  });
+  await workerLong.agent.runWorker({
+    sessionId: workerLong.session.id,
+    turnId: 'w-long-1',
+    depth: 1,
+    cwd: workerLong.root,
+    worker: { taskId: 'task-w-long', role: '调研', mode: 'read_only', hasWorkspace: true },
+    input: { content: '字'.repeat(94_000) },
+    signal: new AbortController().signal,
+  }, { bind: () => {}, usage: () => {}, approve: async () => true, emit: () => {} });
+  const workerLongFp = seenFootprints.find(item => item.scope === 'worker');
+  assert.ok(workerLongFp && workerLongFp.inputTokens > 90_000, `Worker 估算输入=${workerLongFp?.inputTokens}`);
+  assert.equal(
+    workerLongCalls[0].maxOutputTokens,
+    128_000 - workerLongFp.inputTokens,
+    'Worker 长请求 doStream 参数不得停留在初始值 50,000',
+  );
+  assert.ok(workerLongCalls[0].maxOutputTokens < 50_000, 'Worker 长请求输出上限必须被动态收窄');
+
+  // 3b) Worker 多步工具结果增长：第 1 步 50,000，第 2 步大工具结果入站后动态收窄
+  seenFootprints.length = 0;
+  const workerMultiCalls = [];
+  let workerStep = 0;
+  const workerMultiModel = new MockLanguageModelV3({
+    doStream: async options => {
+      workerStep++;
+      workerMultiCalls.push({ maxOutputTokens: options.maxOutputTokens });
+      if (workerStep === 1) {
+        return {
+          stream: simulateReadableStream({
+            chunks: [toolCall('w-big-read', 'mcp__mock__huge_read', {}), finish('tool-calls')],
+          }),
+        };
+      }
+      return textResponse('worker multi ok');
+    },
+  });
+  const hugeMcp = {
+    listPublicServers: () => [],
+    releaseFastshTurn: () => {},
+    upsertAndMaybeTest: () => {},
+    tools: async () => [{
+      name: 'mcp__mock__huge_read',
+      description: '返回大块文本以验证 Worker 多步动态收窄',
+      inputSchema: { type: 'object' },
+      riskLevel: 'L1',
+      execute: async () => ({ content: [{ type: 'text', text: '数'.repeat(92_000) }] }),
+    }],
+  };
+  const workerMulti = createConfiguredFixture(workerMultiModel, {
+    spec: { contextWindow: 128_000, budgetMode: 'total', maxInputTokens: 115_000, maxOutputTokens: 50_000 },
+    mcp: hugeMcp,
+  });
+  await workerMulti.agent.runWorker({
+    sessionId: workerMulti.session.id,
+    turnId: 'w-multi-1',
+    depth: 1,
+    cwd: workerMulti.root,
+    worker: { taskId: 'task-w-multi', role: '调研', mode: 'read_only', hasWorkspace: true },
+    input: { content: '引'.repeat(78_000) + ' 读取大结果后汇总' },
+    signal: new AbortController().signal,
+  }, { bind: () => {}, usage: () => {}, approve: async () => true, emit: () => {} });
+  assert.equal(workerMultiCalls.length, 2);
+  const workerStepFps = seenFootprints.filter(item => item.scope === 'worker');
+  assert.equal(workerStepFps.length, 2);
+  assert.equal(workerMultiCalls[0].maxOutputTokens, Math.min(50_000, 128_000 - workerStepFps[0].inputTokens));
+  assert.equal(workerMultiCalls[1].maxOutputTokens, Math.min(50_000, 128_000 - workerStepFps[1].inputTokens));
+  assert.ok(
+    workerStepFps[1].inputTokens > workerStepFps[0].inputTokens &&
+    workerMultiCalls[1].maxOutputTokens < workerMultiCalls[0].maxOutputTokens,
+    `第 2 步携带工具结果后必须动态收窄输出上限，step1=${workerStepFps[0].inputTokens}/${workerMultiCalls[0].maxOutputTokens}, step2=${workerStepFps[1].inputTokens}/${workerMultiCalls[1].maxOutputTokens}`,
+  );
+
+  // 3c) 不同连接同名模型互不串用规格，且手动校准与清除后实发参数立即生效
+  const { Models } = await import('../src/runtime/models.ts');
+  const { createKeychain } = await import('../electron/keychain.ts');
+  const dualHome = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-p11-dual-')));
+  const dualStore = new Store(dualHome);
+  t.after(() => {
+    dualStore.close();
+    rmSync(dualHome, { recursive: true, force: true });
+  });
+  const host = createKeychain();
+  const connA = dualStore.saveProvider({
+    name: 'ConnA', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1:1', apiKey: 'k1', models: ['shared-model'], isDefault: true,
+  }, host);
+  const connB = dualStore.saveProvider({
+    name: 'ConnB', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1:2', apiKey: 'k2', models: ['shared-model'],
+  }, host);
+  const dualModels = new Models(dualStore, host);
+  dualModels.updateModelSpec(connA.id, {
+    modelId: 'shared-model', totalContextWindow: 128_000, maxInputTokens: 115_000, maxOutputTokens: 50_000,
+  });
+  dualModels.updateModelSpec(connB.id, {
+    modelId: 'shared-model', totalContextWindow: 64_000, maxInputTokens: 48_000, maxOutputTokens: 16_000,
+  });
+  assert.equal(dualModels.resolveContextWindow(dualModels.select(connA.id, 'shared-model')).maxOutputTokens, 50_000);
+  assert.equal(dualModels.resolveContextWindow(dualModels.select(connB.id, 'shared-model')).maxOutputTokens, 16_000);
+  dualModels.updateModelSpec(connA.id, {
+    modelId: 'shared-model', totalContextWindow: null, maxInputTokens: null, maxOutputTokens: null,
+  });
+  assert.equal(dualModels.resolveContextWindow(dualModels.select(connA.id, 'shared-model')).maxOutputTokens, undefined);
+  assert.equal(dualModels.resolveContextWindow(dualModels.select(connB.id, 'shared-model')).maxOutputTokens, 16_000);
+
+  // 4) 独立输入模式（input）：不重复扣除输出预留
+  const inputCalls = [];
+  const inputModel = new MockLanguageModelV3({
+    doStream: async options => {
+      inputCalls.push({ maxOutputTokens: options.maxOutputTokens });
+      return textResponse('ok');
+    },
+  });
+  const inputFix = createConfiguredFixture(inputModel, {
+    spec: { contextWindow: 128_000, budgetMode: 'input', maxInputTokens: 50_000, maxOutputTokens: 25_000 },
+  });
+  const inputDone = once(inputFix.emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  inputFix.agent.start(inputFix.session.id, { content: '文'.repeat(20_000) });
+  assert.equal((await inputDone)[0].type, 'turn_completed');
+  assert.equal(inputCalls[0].maxOutputTokens, 25_000);
+
+  // 5) 未知 OpenAI 兼容模型：主代理与 Worker 均省略 maxOutputTokens
+  const unknownCalls = [];
+  const unknownModel = new MockLanguageModelV3({
+    doStream: async options => {
+      unknownCalls.push({ maxOutputTokens: options.maxOutputTokens });
+      return textResponse('ok');
+    },
+  });
+  const unknownFix = createConfiguredFixture(unknownModel, {
+    apiType: 'openai-compatible',
+    spec: { contextWindow: 128_000, budgetMode: 'total' },
+  });
+  const unknownDone = once(unknownFix.emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  unknownFix.agent.start(unknownFix.session.id, { content: '未知模型短请求' });
+  assert.equal((await unknownDone)[0].type, 'turn_completed');
+  await unknownFix.agent.runWorker({
+    sessionId: unknownFix.session.id,
+    turnId: 'w-unknown-1',
+    depth: 1,
+    cwd: unknownFix.root,
+    worker: { taskId: 'task-w-unknown', role: '调研', mode: 'read_only', hasWorkspace: true },
+    input: { content: '未知模型 Worker 请求' },
+    signal: new AbortController().signal,
+  }, { bind: () => {}, usage: () => {}, approve: async () => true, emit: () => {} });
+  assert.deepEqual(unknownCalls.map(c => c.maxOutputTokens), [undefined, undefined]);
+
+  // 6) Anthropic 协议未声明输出上限时保留默认安全上限且不超过剩余总窗口
+  const antCalls = [];
+  const antModel = new MockLanguageModelV3({
+    doStream: async options => {
+      antCalls.push({ maxOutputTokens: options.maxOutputTokens });
+      return textResponse('ok');
+    },
+  });
+  const antFix = createConfiguredFixture(antModel, {
+    apiType: 'anthropic',
+    spec: { contextWindow: 128_000, budgetMode: 'total' },
+  });
+  const antDone = once(antFix.emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  antFix.agent.start(antFix.session.id, { content: 'Anthropic 短请求' });
+  assert.equal((await antDone)[0].type, 'turn_completed');
+  assert.ok(typeof antCalls[0].maxOutputTokens === 'number' && antCalls[0].maxOutputTokens > 0);
 });

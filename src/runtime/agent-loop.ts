@@ -810,7 +810,8 @@ export class AgentLoop {
       const workerFixedTokens = workerSystemTokens + workerToolTokens;
       const workerCache: FootprintInput['cache'] = experiment.enabled ? new WeakMap() : undefined;
       const workerResolution = this.models.resolveContextWindow?.(selection);
-      const workerDeclaredOutput = workerResolution?.maxOutputTokens;
+      const workerDeclaredOutput = workerResolution?.maxOutputTokens
+        ?? (this.models as { maxOutputTokens?: Models['maxOutputTokens'] }).maxOutputTokens?.(selection);
       const workerModelSpec: SingleRequestWindowSpec = {
         contextWindow: workerWindow,
         ...(workerResolution?.budgetMode ? { budgetMode: workerResolution.budgetMode } : {}),
@@ -828,34 +829,34 @@ export class AgentLoop {
         }
         const result = streamText({
           prepareStep: async ({ messages: stepMessages }) => {
-            const footprint = estimateRequestFootprint({
-              systemTokens: workerSystemTokens, toolTokens: workerToolTokens, messages: stepMessages, sources: turn.commandSources, cache: workerCache,
+            const measureWorker = (candidate: readonly ModelMessage[]) => estimateRequestFootprint({
+              systemTokens: workerSystemTokens, toolTokens: workerToolTokens, messages: candidate, sources: turn.commandSources, cache: workerCache,
               contextWindow: workerWindow, budgetMode: workerResolution?.budgetMode,
               maxInputTokens: workerResolution?.maxInputTokens, maxOutputTokens: workerDeclaredOutput,
             });
+            let footprint = measureWorker(stepMessages);
             let budget = resolveSingleRequestBudget(workerModelSpec, footprint.inputTokens);
             let adjustedMessages: ModelMessage[] | undefined;
             if (!budget.ok) {
-              // 单次超窗前先裁剪较早的 tool-result 输出，重算后再决定是否报错。
+              // 单次超窗前先裁剪较早的 tool-result 输出，仅接受严格缩小占用的候选。
               const copy = [...stepMessages];
               for (let i = 0; i < Math.max(0, copy.length - 2) && !budget.ok; i++) {
                 const msg = copy[i];
                 if (msg.role !== 'tool') continue;
-                copy[i] = {
-                  ...msg,
-                  content: msg.content.map(part =>
-                    part.type === 'tool-result'
-                      ? { ...part, output: { type: 'text' as const, value: '[较早的工具输出已按单次输入预算裁剪]' } }
-                      : part,
-                  ),
-                };
-                const retryEst = estimateRequestFootprint({
-                  systemTokens: workerSystemTokens, toolTokens: workerToolTokens, messages: copy,
-                  contextWindow: workerWindow, budgetMode: workerResolution?.budgetMode,
-                  maxInputTokens: workerResolution?.maxInputTokens, maxOutputTokens: workerDeclaredOutput,
-                });
-                budget = resolveSingleRequestBudget(workerModelSpec, retryEst.inputTokens);
-                adjustedMessages = copy;
+                const nextContent = msg.content.map(part =>
+                  part.type === 'tool-result' && JSON.stringify(part.output ?? '').length > 64
+                    ? { ...part, output: { type: 'text' as const, value: '[较早的工具输出已按单次输入预算裁剪]' } }
+                    : part,
+                );
+                const candidate = copy.slice();
+                candidate[i] = { ...msg, content: nextContent };
+                const retryEst = measureWorker(candidate);
+                if (retryEst.inputTokens < footprint.inputTokens) {
+                  copy[i] = candidate[i];
+                  footprint = retryEst;
+                  budget = resolveSingleRequestBudget(workerModelSpec, footprint.inputTokens);
+                  adjustedMessages = copy;
+                }
               }
             }
             if (!budget.ok) {
@@ -895,12 +896,16 @@ export class AgentLoop {
                 {
                   requestId: stepReqId,
                   estimatedInputTokens: estInput,
-                  maxOutputTokens: budget.maxOutputTokens,
+                  ...(budget.maxOutputTokens !== undefined ? { maxOutputTokens: budget.maxOutputTokens } : {}),
                 },
               );
             }
             this.usage?.before(request, 'worker');
-            return adjustedMessages ? { messages: adjustedMessages } : {};
+            // P1-1：按本步实际出站内容计算出的 maxOutputTokens 必须随 prepareStep 真实传给模型调用。
+            return {
+              ...(adjustedMessages ? { messages: adjustedMessages } : {}),
+              ...(budget.maxOutputTokens !== undefined ? { maxOutputTokens: budget.maxOutputTokens } : {}),
+            };
           },
           onStepFinish: ({ usage, providerMetadata }) => {
             this.usage?.record(request, 'worker', usage);
@@ -944,9 +949,6 @@ export class AgentLoop {
           },
           model, tools, abortSignal: executionSignal, stopWhen: () => false,
           maxRetries: 0,
-          ...(resolveSingleRequestBudget(workerModelSpec, workerFixedTokens).maxOutputTokens !== undefined
-            ? { maxOutputTokens: resolveSingleRequestBudget(workerModelSpec, workerFixedTokens).maxOutputTokens }
-            : {}),
           providerOptions: workerProviderOptions as Parameters<typeof streamText>[0]['providerOptions'],
           system: workerSystem,
           prompt: request.input.content,
@@ -1419,7 +1421,7 @@ export class AgentLoop {
       const model = this.models.connect(selection);
       const mainDeclaredOutput = (this.models as { maxOutputTokens?: Models['maxOutputTokens'] }).maxOutputTokens?.(selection)
         ?? resolveDefaultMaxOutputTokens(selection);
-      let maxOutputTokens = mainDeclaredOutput;
+      const maxOutputTokens = mainDeclaredOutput;
       const executedCallIds = new Set<string>();
       const toolBuildStartedAt = performance.now();
       let tools = await (async () => {
@@ -1500,9 +1502,10 @@ export class AgentLoop {
         const budgetMode = windowResolution?.budgetMode ?? 'total';
         const currentCost = estimateTokens(promptText) + imageAttachments.length * 1024;
         const handoffCost = handoffPrefix ? estimateTokens(handoffPrefix) : 0;
-        const originalMaxOutputTokens = maxOutputTokens;
-        const { capacity, outputReserve } = inputWindow(windowSpec);
-        const inputCapacity = !experiment.window && budgetMode === 'input' ? contextWindow : capacity ?? contextWindow;
+        const { capacity } = inputWindow(windowSpec);
+        const inputCapacity = !experiment.window && budgetMode === 'input'
+          ? (windowResolution?.maxInputTokens ?? contextWindow)
+          : capacity ?? contextWindow;
         const summaryCost = summary ? estimateTokens(summaryPrefix + summary) : 0;
         const toolBudget = inputCapacity - systemCost - currentCost - handoffCost - summaryCost;
         const originalTools = tools;
@@ -1515,14 +1518,7 @@ export class AgentLoop {
           turnCompactionObs.mandatoryBudgetExceeded++;
           throw new ApiError(40901, `目标模型输入预算不足：系统提示、核心工具定义、摘要与本轮输入预计占用 ${mandatoryCost} tokens，输入上限为 ${inputCapacity}。请缩短本轮消息、附件、减少同时启用的插件或切换更大窗口模型`);
         }
-        // 未声明上限的大窗口模型保留上游默认值；已声明上限且剩余空间充足时透传完整输出规格，
-        // 避免被 0.2 比例或默认 8192 预留人为压低。
-        if (budgetMode === 'total' && (originalMaxOutputTokens !== undefined || contextWindow <= 16_384)) {
-          const safeOutput = Math.max(1, contextWindow - inputCapacity);
-          maxOutputTokens = originalMaxOutputTokens !== undefined
-            ? Math.min(originalMaxOutputTokens, safeOutput)
-            : Math.min(outputReserve, safeOutput);
-        }
+        // P1-1：预留比例仅用于上下文规划，实际 maxOutputTokens 在每次出站请求前按真实输入重新计算。
         const historyBudget = inputCapacity - mandatoryCost;
         history = fitHistoryToBudget(fullHistory, historyBudget);
         const trimmedMessages = Math.max(0, fullHistory.length - history.length);
@@ -1800,7 +1796,95 @@ export class AgentLoop {
             // start-step 要等上游响应头到达后才出现；请求起点必须落在取得模型名额、
             // 即将调用 streamText 发起 HTTP 请求的位置，否则长首字等待会被漏掉。
             beginModelRequest();
-            const footprint = experiment.enabled ? measure() : undefined;
+            const stepToolTokens = stepTools ? (stepTools === tools ? toolCost : toolDefinitionCost(stepTools)) : 0;
+            const measureActual = () => estimateRequestFootprint({
+              ...windowSpec, systemTokens: systemCost, toolTokens: stepToolTokens,
+              messages, frames: projectedFrames, cache: messageCache, sources: turn.commandSources,
+            });
+            let stepFootprint = measureActual();
+            let stepBudget = resolveSingleRequestBudget(turn.modelSpec, stepFootprint.inputTokens);
+            if (!stepBudget.ok) {
+              // 单次超窗前先裁剪较早大 tool-result，仅接受严格缩小占用的候选。
+              for (let i = 0; i < Math.max(0, messages.length - 2) && !stepBudget.ok; i++) {
+                const msg = messages[i];
+                if (msg.role !== 'tool' || !Array.isArray(msg.content)) continue;
+                let shrunk = false;
+                const nextContent = msg.content.map(part => {
+                  if (part.type !== 'tool-result') return part;
+                  if (JSON.stringify(part.output ?? '').length <= 128) return part;
+                  shrunk = true;
+                  return { ...part, output: { type: 'text' as const, value: '[较早的工具输出已按单次输入预算裁剪]' } };
+                });
+                if (!shrunk) continue;
+                const prev = messages[i];
+                messages[i] = { ...msg, content: nextContent };
+                const retryFootprint = measureActual();
+                if (retryFootprint.inputTokens < stepFootprint.inputTokens) {
+                  stepFootprint = retryFootprint;
+                  stepBudget = resolveSingleRequestBudget(turn.modelSpec, stepFootprint.inputTokens);
+                } else {
+                  messages[i] = prev;
+                }
+              }
+            }
+            if (!stepBudget.ok) {
+              // 仍超窗时安全删除最早期历史消息（保持 tool-call / tool-result 配对完整），仅接受严格缩小。
+              while (!stepBudget.ok && messages.length > 2) {
+                const first = messages[0];
+                const removeCount = first.role === 'assistant' && Array.isArray(first.content) &&
+                  first.content.some(part => part.type === 'tool-call') && messages[1]?.role === 'tool' ? 2 : 1;
+                if (messages.length - removeCount < 1) break;
+                const removed = messages.splice(0, removeCount);
+                const retryFootprint = measureActual();
+                if (retryFootprint.inputTokens < stepFootprint.inputTokens) {
+                  stepFootprint = retryFootprint;
+                  stepBudget = resolveSingleRequestBudget(turn.modelSpec, stepFootprint.inputTokens);
+                } else {
+                  messages.unshift(...removed);
+                  break;
+                }
+              }
+            }
+            if (!stepBudget.ok) {
+              // 尾部单条 tool-result 自身超窗时（如长输出子代理汇总），保留 toolCallId 配对并按头尾比例缩减。
+              for (let i = messages.length - 1; i >= 0 && !stepBudget.ok; i--) {
+                const msg = messages[i];
+                if (msg.role !== 'tool' || !Array.isArray(msg.content)) continue;
+                let shrunk = false;
+                const nextContent = msg.content.map(part => {
+                  if (part.type !== 'tool-result') return part;
+                  const serialized = JSON.stringify(part.output ?? '');
+                  if (serialized.length <= 512) return part;
+                  shrunk = true;
+                  const raw = typeof part.output === 'object' && part.output !== null && 'value' in part.output
+                    ? (typeof part.output.value === 'string' ? part.output.value : JSON.stringify(part.output.value))
+                    : serialized;
+                  const keep = Math.max(200, Math.min(2000, Math.floor(raw.length / 8)));
+                  const snippet = raw.length > keep * 2 + 64
+                    ? `${raw.slice(0, keep)}\n…（中间内容已按单次输入预算裁剪）…\n${raw.slice(-keep)}`
+                    : '[工具输出已按单次输入预算裁剪]';
+                  return { ...part, output: { type: 'text' as const, value: snippet } };
+                });
+                if (!shrunk) continue;
+                const prev = messages[i];
+                messages[i] = { ...msg, content: nextContent };
+                const retryFootprint = measureActual();
+                if (retryFootprint.inputTokens < stepFootprint.inputTokens) {
+                  stepFootprint = retryFootprint;
+                  stepBudget = resolveSingleRequestBudget(turn.modelSpec, stepFootprint.inputTokens);
+                } else {
+                  messages[i] = prev;
+                }
+              }
+            }
+            if (!stepBudget.ok) {
+              throw new ApiError(
+                40901,
+                `目标模型单次输入预算不足（预计 ${stepFootprint.inputTokens} tokens，上限 ${stepBudget.inputLimit} tokens，缺口 ${stepBudget.overflowTokens} tokens）`,
+              );
+            }
+            const stepMaxOutputTokens = stepBudget.maxOutputTokens;
+            const footprint = experiment.enabled ? stepFootprint : undefined;
             const useBudget = experiment.budget && footprint && !footprint.missing;
             const legacy = requestFootprints.hasSubscribers || (this.budgetLedger && !useBudget) ? legacyInput() : undefined;
             if (footprint && requestFootprints.hasSubscribers) {
@@ -1813,7 +1897,7 @@ export class AgentLoop {
                 {
                   requestId: modelRequestId,
                   estimatedInputTokens: estInput,
-                  maxOutputTokens,
+                  ...(stepMaxOutputTokens !== undefined ? { maxOutputTokens: stepMaxOutputTokens } : {}),
                 },
               );
             }
@@ -1836,7 +1920,8 @@ export class AgentLoop {
             const result = streamText({
               onStepFinish: ({ usage }) => this.usage?.record(scope, 'main', usage),
               model, tools: stepTools, system, messages: [...messages, ...projectedFrames], abortSignal: stepSignal,
-              maxRetries: 0, maxOutputTokens,
+              maxRetries: 0,
+              ...(stepMaxOutputTokens !== undefined ? { maxOutputTokens: stepMaxOutputTokens } : {}),
               providerOptions,
               onError: () => { /* 原始供应商错误可能包含请求头，统一由运行时处理。 */ },
             });
