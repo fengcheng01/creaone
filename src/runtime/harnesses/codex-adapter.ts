@@ -35,6 +35,8 @@ type ActiveTurn = {
   candidateTurnId?: string;
   /** 在确认正式 ID 之前暂存的 turn/completed 通知，防止提前误判终态。 */
   pendingCompleted?: Item;
+  /** 未确认前收到的命中 retiredTurnIds 的 turn/completed，按 turnId 暂存避免污染 candidateTurnId。 */
+  pendingRetiredCompleted?: Map<string, Item>;
   worker?: HarnessTurnRequest['worker'];
   readOnly?: boolean;
   orchestratorMcp?: boolean;
@@ -541,7 +543,7 @@ class CodexConnection {
         }
         turn.candidateTurnId = undefined;
         if (signal.aborted) abort();
-        // 若确认前已暂存同一轮次的完成通知，此时正式释放结算。
+        // 若确认前已暂存同一轮次的完成通知（含复用 ID 的待核对通知），此时正式释放结算。
         if (turn.pendingCompleted) {
           const pending = turn.pendingCompleted;
           turn.pendingCompleted = undefined;
@@ -549,7 +551,12 @@ class CodexConnection {
           if (!pendingId || pendingId === confirmedId) {
             turn.notify(pending);
           }
+        } else if (turn.pendingRetiredCompleted?.has(confirmedId)) {
+          const pending = turn.pendingRetiredCompleted.get(confirmedId)!;
+          turn.pendingRetiredCompleted.clear();
+          turn.notify(pending);
         }
+        turn.pendingRetiredCompleted?.clear();
         // RPC 成功后才代表目标轮次已接收本轮的交接与用户输入。
         callbacks.sourceEvidence?.({ externalSessionId: threadId, nativeTurnId: confirmedId });
         callbacks.delivered?.();
@@ -697,11 +704,17 @@ class CodexConnection {
     if (!turn) return;
     const remote = object(params.turn);
     const turnId = string(params.turnId) || string(remote.id);
-    if (turnId && this.retiredTurnIds.get(threadId)?.has(turnId)) return;
     if (turn.confirmedTurnId) {
-      if (turnId && turnId !== turn.confirmedTurnId) return;
+      if (turnId && (turnId !== turn.confirmedTurnId || this.retiredTurnIds.get(threadId)?.has(turnId))) return;
     } else if (turnId) {
-      // 未收到 turn/start RPC 确认前仅记为候选 ID，绝不冒充已确认 ID。
+      if (this.retiredTurnIds.get(threadId)?.has(turnId)) {
+        // 命中 retiredTurnIds 的通知不写入 candidateTurnId；仅当为 turn/completed 时按 turnId 暂存待回执核对。
+        if (method === 'turn/completed') {
+          turn.pendingRetiredCompleted ??= new Map();
+          turn.pendingRetiredCompleted.set(turnId, remote);
+        }
+        return;
+      }
       if (turn.candidateTurnId && turnId !== turn.candidateTurnId) return;
       turn.candidateTurnId = turnId;
     }
