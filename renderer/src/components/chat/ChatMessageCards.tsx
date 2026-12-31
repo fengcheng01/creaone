@@ -635,7 +635,7 @@ export const PendingApprovalCard: React.FC<{
     ? approval.applicants[0].cwd
     : scopeLabel;
   const scopeText = approval.allowSession
-    ? `本次决定作用于当前申请${workingDirectory ? ` · 目录 ${workingDirectory}` : ""}`
+    ? `本次决定作用于当前申请${approval.sessionGrantLabel ? `（${approval.sessionGrantLabel}）` : ""}${workingDirectory ? ` · 目录 ${workingDirectory}` : ""}`
     : `仅授权这一次操作${workingDirectory ? ` · 目录 ${workingDirectory}` : ""}`;
 
   return (
