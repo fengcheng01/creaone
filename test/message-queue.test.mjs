@@ -7,6 +7,8 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createKeychain } from '../electron/keychain.ts';
 import { MessageQueues } from '../src/runtime/message-queue.ts';
+import { WorkspaceWriteLock } from '../src/runtime/workspace-write-lock.ts';
+import { ApiError, retryableBlockerError } from '../src/shared/errors.ts';
 import { GuidanceTracker } from '../src/runtime/turn-input.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { Store } from '../src/storage/db.ts';
@@ -1021,4 +1023,227 @@ test('等待外部引导时另有暂停原因，确认送达也不能恢复旧�
   await delay(0);
   assert.equal(f.queues.get(id).paused, '已登记停止并发送');
   assert.equal(f.started.length, 0);
+});
+
+/** 真实 MessageQueues + 可编程启动结果，验证临时阻塞分类与自愈（不靠文案猜测）。 */
+function queueUnitFixture(t) {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-queue-unit-')));
+  const store = new Store(dir);
+  const session = store.createSession({ workspaceId: 'personal', title: '队列单元', permissionMode: 'workspace' });
+  const state = { busy: true, pending: false, guidanceBlock: null, priorityPending: false };
+  const attempts = [];
+  const started = [];
+  const outcomes = [];
+  const agent = {
+    activeTurnId: () => undefined,
+    supportsSteering: () => false,
+    acceptsInstruction: () => true,
+    canSteer: () => false,
+    usesStepSteering: () => false,
+    start(id, input, accept, reject, _route, execution) {
+      attempts.push({ id, content: input.content, execution });
+      const outcome = outcomes.shift();
+      if (typeof outcome === 'function') outcome();
+      if (outcome instanceof Error) throw outcome;
+      if (outcome?.asyncReject) {
+        queueMicrotask(() => reject(outcome.asyncReject));
+        return { turnId: 'turn-async', ready: Promise.reject(outcome.asyncReject) };
+      }
+      started.push(input.content);
+      accept?.(`turn-${attempts.length}`);
+      return { turnId: `turn-${attempts.length}`, ready: Promise.resolve() };
+    },
+  };
+  const makeQueues = () => new MessageQueues({
+    store,
+    publish() {},
+    agent,
+    hasPending: () => state.pending,
+    acceptsInstruction: () => true,
+    checkAvailable() {},
+    isBusy: () => state.busy,
+    async startWorkflow() {},
+    async startDag() {},
+    priority: { pending: () => state.priorityPending, settle() {} },
+    guidance: { queueBlock: () => state.guidanceBlock, receiptState: () => undefined },
+  });
+  const queues = makeQueues();
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return {
+    store, session, queues, makeQueues, state, attempts, started, outcomes,
+    pauseMeta: id => ({ ...store.get(
+      'SELECT pause_kind AS kind, pause_item_id AS itemId FROM session_queues WHERE session_id=?', id) }),
+    newSession: title => store.createSession({ workspaceId: 'personal', title, permissionMode: 'workspace' }),
+  };
+}
+
+const blockerError = () => retryableBlockerError(40301, '该工作区已有进行中的写入', 'workspace_write_busy');
+
+test('临时阻塞队首先失败后自愈恰好启动一次，暂停文案保留原错误信息', t => {
+  const f = queueUnitFixture(t);
+  const id = f.session.id;
+  const queued = f.queues.add(id, { content: '等锁释放' });
+  f.state.busy = false;
+  f.outcomes.push(blockerError());
+  f.queues.advance(id);
+  const paused = f.queues.get(id);
+  assert.equal(paused.paused, '等待自动继续：该工作区已有进行中的写入');
+  assert.deepEqual(f.pauseMeta(id), { kind: 'retryable_blocker', itemId: queued.items[0].id });
+  assert.equal(f.attempts.length, 1);
+  // 唤醒扫描自愈：清暂停后走原闸门启动，重复唤醒不重复启动。
+  f.queues.wakeRetryableBlocked();
+  assert.deepEqual(f.started, ['等锁释放']);
+  assert.equal(f.queues.get(id).items.length, 0);
+  assert.equal(f.queues.get(id).paused, null);
+  f.queues.wakeRetryableBlocked();
+  f.queues.advance(id);
+  assert.equal(f.attempts.length, 2);
+});
+
+test('异步预检撞临时阻塞同样落 retryable_blocker，唤醒后启动一次', async t => {
+  const f = queueUnitFixture(t);
+  const id = f.session.id;
+  f.queues.add(id, { content: '异步等锁' });
+  f.state.busy = false;
+  f.outcomes.push({ asyncReject: retryableBlockerError(40901, '仍有可写后台任务在执行', 'background_write_active') });
+  f.queues.advance(id);
+  await delay(0);
+  assert.match(f.queues.get(id).paused, /^等待自动继续：仍有可写后台任务/u);
+  assert.equal(f.pauseMeta(id).kind, 'retryable_blocker');
+  f.queues.wakeRetryableBlocked();
+  assert.deepEqual(f.started, ['异步等锁']);
+  assert.equal(f.attempts.length, 2);
+});
+
+test('无结构化标记的同文案失败仍是 head_failure，唤醒不重试', t => {
+  const f = queueUnitFixture(t);
+  const id = f.session.id;
+  const queued = f.queues.add(id, { content: '文案相同但无标记' });
+  f.state.busy = false;
+  f.outcomes.push(new ApiError(40301, '该工作区已有进行中的写入'));
+  f.queues.advance(id);
+  assert.equal(f.queues.get(id).paused, '该工作区已有进行中的写入');
+  assert.deepEqual(f.pauseMeta(id), { kind: 'head_failure', itemId: queued.items[0].id });
+  f.queues.wakeRetryableBlocked();
+  f.queues.advance(id);
+  assert.equal(f.attempts.length, 1, 'head_failure 不得自动重试');
+});
+
+test('手动与审批暂停覆盖临时阻塞后不再自愈', t => {
+  const f = queueUnitFixture(t);
+  const id = f.session.id;
+  f.queues.add(id, { content: '先等锁' });
+  f.state.busy = false;
+  f.outcomes.push(blockerError());
+  f.queues.advance(id);
+  assert.equal(f.pauseMeta(id).kind, 'retryable_blocker');
+  const manual = f.queues.edit(id, { revision: f.queues.get(id).revision, op: 'pause' });
+  assert.equal(manual.paused, '已手动暂停');
+  assert.equal(f.pauseMeta(id).kind, 'manual');
+  f.queues.wakeRetryableBlocked();
+  f.queues.advance(id);
+  assert.equal(f.attempts.length, 1, '手动暂停覆盖后唤醒不得启动');
+  f.queues.edit(id, { revision: f.queues.get(id).revision, op: 'resume' });
+  assert.deepEqual(f.started, ['先等锁']);
+
+  const other = f.newSession('审批覆盖');
+  f.state.busy = true;
+  f.queues.add(other.id, { content: '审批前等锁' });
+  f.state.busy = false;
+  f.outcomes.push(blockerError());
+  f.queues.advance(other.id);
+  assert.equal(f.pauseMeta(other.id).kind, 'retryable_blocker');
+  f.state.pending = true;
+  f.queues.add(other.id, { content: '审批期间追加' });
+  assert.equal(f.pauseMeta(other.id).kind, 'approval');
+  f.state.pending = false;
+  f.queues.wakeRetryableBlocked();
+  f.queues.advance(other.id);
+  assert.equal(f.attempts.filter(attempt => attempt.id === other.id).length, 1, '审批暂停覆盖后不得自愈');
+});
+
+test('移除或移走被临时阻塞的队首后清除暂停并推进新队首', async t => {
+  const f = queueUnitFixture(t);
+  const id = f.session.id;
+  const first = f.queues.add(id, { content: '被阻塞的队首' });
+  f.queues.add(id, { content: '下一条' });
+  f.state.busy = false;
+  f.outcomes.push(blockerError());
+  f.queues.advance(id);
+  assert.equal(f.pauseMeta(id).kind, 'retryable_blocker');
+  f.queues.edit(id, { revision: f.queues.get(id).revision, op: 'remove', id: first.items[0].id });
+  await delay(0);
+  assert.deepEqual(f.started, ['下一条']);
+  assert.equal(f.queues.get(id).paused, null);
+
+  const other = f.newSession('移动队首');
+  f.state.busy = true;
+  const moved = f.queues.add(other.id, { content: '原队首' });
+  f.queues.add(other.id, { content: '新队首' });
+  f.state.busy = false;
+  f.outcomes.push(blockerError());
+  f.queues.advance(other.id);
+  assert.equal(f.pauseMeta(other.id).kind, 'retryable_blocker');
+  f.queues.edit(other.id, {
+    revision: f.queues.get(other.id).revision, op: 'move', id: moved.items[0].id, direction: 'down',
+  });
+  await delay(0);
+  assert.deepEqual(f.started, ['下一条', '新队首']);
+  assert.deepEqual(f.queues.get(other.id).items.map(item => item.input.content), ['原队首']);
+  assert.equal(f.queues.get(other.id).paused, null);
+});
+
+test('跨会话持锁时 B 撞锁等待，A 释放后 B 自动启动恰好一次', async t => {
+  const f = queueUnitFixture(t);
+  const id = f.session.id;
+  let queues;
+  const lock = new WorkspaceWriteLock({ onRelease: () => queues.wakeRetryableBlocked() });
+  queues = f.queues;
+  const releaseA = lock.acquireSession('/repo', 'session-a', 'turn-a');
+  // B 每次启动先抢同一把写锁：A 持有时抛带标记的 busy，A 释放后成功并立即释放。
+  const acquireB = () => { const release = lock.acquireSession('/repo', id, `turn-b-${f.attempts.length}`); release(); };
+  f.outcomes.push(acquireB, acquireB);
+  f.queues.add(id, { content: 'B 等 A 释放' });
+  f.state.busy = false;
+  f.queues.advance(id);
+  assert.equal(f.pauseMeta(id).kind, 'retryable_blocker');
+  assert.equal(f.attempts.length, 1);
+  releaseA();
+  await delay(0);
+  assert.deepEqual(f.started, ['B 等 A 释放']);
+  assert.equal(f.attempts.length, 2);
+  await delay(0);
+  assert.equal(f.attempts.length, 2, '释放唤醒只启动一次');
+});
+
+test('add blockedReason 空闲入队落 retryable_blocker，已有手动暂停保留，容量满抛错不落盘', t => {
+  const f = queueUnitFixture(t);
+  const id = f.session.id;
+  f.state.busy = false;
+  const queued = f.queues.add(id, { content: '直启改入队' }, { executionRunId: 'run-1', blockedReason: '写锁被占' });
+  assert.equal(queued.paused, '等待自动继续：写锁被占');
+  assert.deepEqual(f.pauseMeta(id), { kind: 'retryable_blocker', itemId: queued.items[0].id });
+  f.queues.wakeRetryableBlocked();
+  assert.deepEqual(f.started, ['直启改入队']);
+
+  const other = f.newSession('手动暂停保留');
+  f.state.busy = true;
+  f.queues.add(other.id, { content: '已有项' });
+  f.queues.edit(other.id, { revision: f.queues.get(other.id).revision, op: 'pause' });
+  const kept = f.queues.add(other.id, { content: '阻塞改入队' }, { blockedReason: '写锁被占' });
+  assert.equal(kept.paused, '已手动暂停');
+  assert.equal(f.pauseMeta(other.id).kind, 'manual');
+
+  const full = f.newSession('容量满');
+  f.state.busy = true;
+  for (let i = 0; i < 20; i++) f.queues.add(full.id, { content: `占位${i}` });
+  assert.throws(
+    () => f.queues.add(full.id, { content: '超额' }, { blockedReason: '写锁被占' }),
+    error => error.code === 40001,
+  );
+  assert.equal(f.queues.get(full.id).items.length, 20);
+  assert.equal(f.pauseMeta(full.id).kind, null);
 });

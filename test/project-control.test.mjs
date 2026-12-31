@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -10,7 +10,7 @@ import { PersonalAssistantRepository } from '../src/storage/personal-assistant-r
 import { ProjectControlService } from '../src/runtime/project-control.ts';
 import { MessageQueues } from '../src/runtime/message-queue.ts';
 import { TaskResultTracker } from '../src/runtime/activity-results.ts';
-import { ApiError } from '../src/shared/errors.ts';
+import { ApiError, retryableBlockerError } from '../src/shared/errors.ts';
 
 function gitInit(root) {
   execFileSync('git', ['init', '-b', 'main'], { cwd: root, stdio: 'ignore' });
@@ -727,4 +727,66 @@ test('普通项目任务与个人助手话题会话双向隔离', t => {
   assert.throws(() => repo.createProjectTask('bad-link', {
     workspaceId: workspace.id, title: '误绑助手会话', linkedSessionId: topic.sessionId,
   }), /个人助手专属话题会话/);
+});
+
+test('直启撞临时阻塞改入队 queued 而非 failed，工作树保留且唤醒后转 running', async t => {
+  const ctx = fixture(t, { git: true });
+  let h;
+  let starts = 0;
+  h = makeHarnessService(t, ctx, {
+    onStart: (sessionId, _input, execution) => {
+      starts += 1;
+      // 首次直启模拟同工作区写锁被其他会话占用。
+      if (starts === 1) {
+        throw retryableBlockerError(40301, '该工作区已有进行中的写入', 'workspace_write_busy');
+      }
+      const turnId = `turn-${starts}`;
+      h.activeSessions.add(sessionId);
+      h.activeTurnBySession.set(sessionId, turnId);
+      if (execution?.executionRunId) {
+        ctx.repo.bindRunTurn(execution.executionRunId, turnId, sessionId, execution.queueItemId ?? null);
+      }
+      return { turnId, ready: Promise.resolve() };
+    },
+  });
+  const session = ctx.store.createSession({ workspaceId: ctx.workspace.id, title: '阻塞执行会话' });
+  const worktreePath = join(ctx.home, 'blocked-worktree');
+  mkdirSync(worktreePath);
+  writeFileSync(join(worktreePath, 'keep.txt'), 'keep\n');
+  const task = ctx.repo.createProjectTask('t-blocked', { workspaceId: ctx.workspace.id, title: '撞锁任务' });
+  const run = ctx.repo.createExecution({
+    type: 'createExecution',
+    run: makeRun(ctx.workspace.id, task.id, {
+      id: 'run-blocked', sessionId: session.id, worktreePath, worktreeEphemeral: true,
+    }),
+    outboxRequestId: 'out-blocked',
+    payload: { prompt: '执行撞锁任务', harnessId: 'creaone-native' },
+    expectedTaskRevision: task.revision,
+    taskStatus: 'queued',
+    taskActiveRunId: 'run-blocked',
+  });
+  await h.service.deliverPending();
+  const queuedRun = ctx.repo.run(run.id);
+  assert.equal(queuedRun.status, 'queued', '临时阻塞不得把运行置 failed');
+  assert.notEqual(ctx.repo.task(task.id).status, 'failed');
+  assert.equal(queuedRun.worktreePath, worktreePath);
+  assert.ok(existsSync(join(worktreePath, 'keep.txt')), '阻塞入队不得清理隔离工作树');
+  assert.ok(queuedRun.queueItemId, '应保存入队项标识');
+  assert.equal(ctx.repo.outboxByRequest('out-blocked').state, 'dispatched');
+  const queue = h.queues.get(session.id);
+  assert.equal(queue.items.length, 1);
+  assert.equal(queue.items[0].executionRunId, run.id);
+  assert.match(queue.paused, /^等待自动继续：该工作区已有进行中的写入/u);
+  const meta = ctx.store.get(
+    'SELECT pause_kind AS kind, pause_item_id AS itemId FROM session_queues WHERE session_id=?',
+    session.id,
+  );
+  assert.deepEqual({ ...meta }, { kind: 'retryable_blocker', itemId: queue.items[0].id });
+
+  // 写锁释放唤醒：同一队列项启动，运行转 running 且不重复派发。
+  h.queues.wakeRetryableBlocked();
+  await flushMicrotasks();
+  assert.equal(starts, 2);
+  assert.equal(ctx.repo.run(run.id).status, 'running');
+  assert.ok(existsSync(join(worktreePath, 'keep.txt')), '唤醒启动后工作树仍保留');
 });

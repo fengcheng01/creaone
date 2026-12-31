@@ -19,7 +19,7 @@ import type {
 import { resolveToolMcpMeta } from '../../shared/mcp-tool-meta.ts';
 import { freezeAutonomousSnapshot, resolveAutonomousConfig } from '../../shared/orchestration-profile.ts';
 import { normalizeReasoningForTarget, resolveSupportedReasoningLevels } from '../../shared/reasoning-capabilities.ts';
-import { ApiError, apiError, routeChanged } from '../../shared/errors.ts';
+import { ApiError, apiError, retryableBlockerError, routeChanged } from '../../shared/errors.ts';
 import {
   resolveAssistantAuthoritativeEngine,
   type AssistantProfile,
@@ -254,7 +254,7 @@ export class SessionRouter {
   private readonly active = new Map<string, Active>();
   private readonly exclusive = new Set<string>();
   private readonly activeExternalMeters = new Map<string, ExternalMeter>();
-  private readonly workspaceWrites = new WorkspaceWriteLock();
+  private readonly workspaceWrites: WorkspaceWriteLock;
   private readonly shutdown = new AbortController();
   private readonly orchestrator?: OrchestratorEngine;
   private readonly orchestratorMcp?: OrchestratorMcpServer;
@@ -290,6 +290,8 @@ export class SessionRouter {
     titles?: SessionTitleService; onSettled?: (id: string) => void;
     onBackgroundStop?: (id: string, masterRunning: boolean, turnId?: string) => void;
     onAssistantTopicEnginePromoted?: (sessionId: string) => void;
+    /** 工作区写锁释放后通知队列唤醒等待自动继续的会话；等待中的 Worker 已先获锁。 */
+    onWorkspaceWriteReleased?: () => void;
     sharedModels?: SharedModelRouter;
     externalSessionContinuity?: ExternalSessionContinuity;
     diagnostics?: RuntimeDiagnosticsStore;
@@ -312,6 +314,7 @@ export class SessionRouter {
     this.checkpoints = options.checkpoints;
     this.snapshots = options.snapshots;
     this.publish = options.publish;
+    this.workspaceWrites = new WorkspaceWriteLock({ onRelease: options.onWorkspaceWriteReleased });
     this.gate = options.gate;
     this.orchestrator = options.orchestrator;
     this.orchestrator?.setCheckpointCleaner((sessionId, repoRoot, opts) => this.checkpoints.cleanupSessionRepo(sessionId, repoRoot, opts));
@@ -1009,7 +1012,7 @@ export class SessionRouter {
     const pendingWorkspaceWrites = this.store.agentTasks(id).filter(task =>
       (task.status === 'queued' || task.status === 'running') && task.mode === 'workspace_write');
     if (pendingWorkspaceWrites.length) {
-      throw new ApiError(40901, '仍有可写后台任务在执行，请等待完成或停止后再发送新消息');
+      throw retryableBlockerError(40901, '仍有可写后台任务在执行，请等待完成或停止后再发送新消息', 'background_write_active');
     }
     const external = target !== NATIVE_HARNESS;
     const history = this.store.conversationEvents(id, 0, { includeFailureDiagnostics: false });

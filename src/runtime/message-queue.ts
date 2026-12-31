@@ -4,7 +4,7 @@ import type {
   Publish, WorkflowStartInput,
 } from '../shared/contract.ts';
 import { freezeAutonomousSnapshot, resolveAutonomousConfig } from '../shared/orchestration-profile.ts';
-import { ApiError, apiError, rpcDeliveryUnknown } from '../shared/errors.ts';
+import { ApiError, apiError, retryableBlockerOf, rpcDeliveryUnknown } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 import { ProjectControlRepository } from '../storage/project-control-repository.ts';
 import type { TurnInputOperationPatch } from '../storage/turn-input-operations.ts';
@@ -69,6 +69,7 @@ export type QueuePauseKind =
   | 'missed'
   | 'restart'
   | 'head_failure'
+  | 'retryable_blocker'
   | 'config_changed'
   | 'wait_confirm'
   | 'external';
@@ -150,7 +151,8 @@ export class MessageQueues {
       nextItemId = null;
     } else if (pauseMeta !== undefined) {
       nextKind = pauseMeta.kind;
-      nextItemId = pauseMeta.kind === 'head_failure' ? (pauseMeta.itemId ?? null) : null;
+      nextItemId = pauseMeta.kind === 'head_failure' || pauseMeta.kind === 'retryable_blocker'
+        ? (pauseMeta.itemId ?? null) : null;
     } else {
       const existing = this.options.store.get<{ pauseKind: QueuePauseKind | null; pauseItemId: string | null }>(
         'SELECT pause_kind AS pauseKind, pause_item_id AS pauseItemId FROM session_queues WHERE session_id=?',
@@ -215,6 +217,11 @@ export class MessageQueues {
   add(id: string, input: MessageInput, options?: {
     executionRunId?: string;
     executionSource?: MessageQueueMessageItem['executionSource'];
+    /**
+     * 直启撞上临时阻塞后改入队时传入原始阻塞文案：空闲队列不能落 wait_confirm，
+     * 必须以 retryable_blocker 暂停等待占用方释放后自动继续；已有暂停（手动/审批等）原样保留。
+     */
+    blockedReason?: string;
   }) {
     const { queue: q, pauseMeta } = this.getWithPauseMeta(id);
     // I04：同一 executionRunId 严禁重复入队，防止回执失败恢复产生两条消息阻塞后续队列。
@@ -224,7 +231,18 @@ export class MessageQueues {
     }
     const { store, hasPending } = this.options;
     let nextPauseMeta = pauseMeta;
-    if (hasPending(id)) {
+    const itemId = randomUUID();
+    if (options?.blockedReason) {
+      if (!q.paused && hasPending(id)) {
+        q.paused = approval;
+        nextPauseMeta = { kind: 'approval', itemId: null };
+      } else if (!q.paused) {
+        q.paused = `等待自动继续：${options.blockedReason}`;
+        // 暂停绑定当前队首（空队列时即新入队项），唤醒时只对同一队首自愈。
+        nextPauseMeta = { kind: 'retryable_blocker', itemId: q.items[0]?.id ?? itemId };
+      }
+      // 已有暂停（手动/审批/retryable_blocker 等）保留原暂停与绑定队首，新项排在队尾等待同一唤醒。
+    } else if (hasPending(id)) {
       q.paused = approval;
       nextPauseMeta = { kind: 'approval', itemId: null };
     } else if (!this.isBusy(id) && !q.paused) {
@@ -232,7 +250,7 @@ export class MessageQueues {
       nextPauseMeta = { kind: 'wait_confirm', itemId: null };
     }
     q.items.push({
-      id: randomUUID(), kind: 'message', queuedAt: new Date().toISOString(),
+      id: itemId, kind: 'message', queuedAt: new Date().toISOString(),
       ...(options?.executionRunId ? { executionRunId: options.executionRunId } : {}),
       ...(options?.executionSource ? { executionSource: options.executionSource } : {}),
       // 入队瞬间冻结协同快照：之后改设置只影响后续新提交的消息；队列文本编辑只改正文，不替换快照。
@@ -392,13 +410,41 @@ export class MessageQueues {
   }
 
   pause(id: string, reason: string, options?: { kind?: QueuePauseKind; itemId?: string | null }): boolean {
-    const q = this.get(id);
-    // 停止并发送、手动暂停、审批等持久暂停优先于临时等待，后到的失败或 delivered 不得覆盖它们。
-    if (!q.items.length || (q.paused && q.paused !== guidancePendingPause)) return false;
+    const { queue: q, pauseMeta } = this.getWithPauseMeta(id);
+    // 停止并发送、手动暂停、审批等持久暂停优先于临时等待，后到的失败或 delivered 不得覆盖它们；
+    // retryable_blocker 是最弱的临时暂停，后到的手动/审批/失败暂停可以覆盖它，覆盖后不再自动唤醒。
+    if (!q.items.length
+      || (q.paused && q.paused !== guidancePendingPause && pauseMeta.kind !== 'retryable_blocker')) return false;
     q.paused = reason;
     const kind = options?.kind ?? 'external';
-    this.save(q, true, { kind, itemId: kind === 'head_failure' ? (options?.itemId ?? null) : null });
+    this.save(q, true, {
+      kind,
+      itemId: kind === 'head_failure' || kind === 'retryable_blocker' ? (options?.itemId ?? null) : null,
+    });
     return true;
+  }
+
+  /** 队首启动失败分类：审批 > 临时阻塞（等待自动继续）> 队首永久失败；阻塞只认结构化标记。 */
+  private pauseHeadFailure(id: string, headId: string, error: unknown) {
+    const message = apiError(error).message;
+    if (message === approval) {
+      this.pause(id, message, { kind: 'approval' });
+    } else if (retryableBlockerOf(error)) {
+      this.pause(id, `等待自动继续：${message}`, { kind: 'retryable_blocker', itemId: headId });
+    } else {
+      this.pause(id, message, { kind: 'head_failure', itemId: headId });
+    }
+  }
+
+  /** 写锁释放后唤醒全部等待自动继续的队列；每队只尝试一次，仍被占用则重新落 retryable_blocker。 */
+  wakeRetryableBlocked() {
+    const rows = this.options.store.all<{ sessionId: string }>(
+      `SELECT session_id AS sessionId FROM session_queues
+       WHERE pause_kind='retryable_blocker' AND paused IS NOT NULL AND item_count>0 ORDER BY session_id`,
+    );
+    for (const { sessionId } of rows) {
+      try { this.advance(sessionId); } catch { /* 单队唤醒失败不能阻断其他会话。 */ }
+    }
   }
 
   /** 本轮已经结束却仍未注入的引导：了结它们的记录。队列条保留，由用户转为排队或撤回。 */
@@ -446,7 +492,7 @@ export class MessageQueues {
     return input.content;
   }
 
-  /** K02：只有本次队首失败实际设置了当前暂停，且移除时暂停来源与队首仍严格匹配，才允许自动恢复。 */
+  /** K02：只有本次队首失败/临时阻塞实际设置了当前暂停，且队首变化时暂停来源与旧队首仍严格匹配，才允许自动恢复。 */
   private reconcilePauseAfterHeadRemoved(
     sessionId: string,
     q: MessageQueue,
@@ -458,7 +504,7 @@ export class MessageQueues {
       || !q.items.length
       || q.items[0]?.id === prevHeadId
       || !q.paused
-      || pauseMeta.kind !== 'head_failure'
+      || (pauseMeta.kind !== 'head_failure' && pauseMeta.kind !== 'retryable_blocker')
       || pauseMeta.itemId !== prevHeadId
     ) {
       return { cleared: false, nextPauseMeta: pauseMeta };
@@ -564,7 +610,7 @@ export class MessageQueues {
     // 先完成容量预检，再让队列、DAG 需求/取消、入队历史及关联执行取消在同一事务里一起生效。
     this.checkCapacity(q);
     let clearedFailurePause = false;
-    if (change.op === 'remove') {
+    if (change.op === 'remove' || change.op === 'move') {
       const reconciled = this.reconcilePauseAfterHeadRemoved(id, q, prevHeadId, nextPauseMeta);
       clearedFailurePause = reconciled.cleared;
       nextPauseMeta = reconciled.nextPauseMeta;
@@ -616,7 +662,7 @@ export class MessageQueues {
   // 仅在上一轮释放会话与仓库锁后，或用户主动继续时尝试一次。
   advance(id: string, manual = false) {
     if (this.options.priority?.pending(id)) return void this.options.priority.settle(id);
-    const q = this.get(id);
+    const { queue: q, pauseMeta } = this.getWithPauseMeta(id);
     this.missInstructions(id, q);
     const guidance = this.options.guidance?.queueBlock(id);
     const waiting = this.waitingGuidance.get(id);
@@ -627,7 +673,14 @@ export class MessageQueues {
       q.paused = result === 'delivered' ? null : guidanceUnconfirmedPause;
       this.save(q, true, { kind: result === 'delivered' ? null : 'guidance_unconfirmed', itemId: null });
     }
-    if (q.paused || !q.items.length) return;
+    if (q.paused) {
+      // 临时阻塞自愈：暂停绑定队首未变才先持久化清除，再走下方全部原闸门
+      // （guidance/targetTurn/isBusy/权限/审批）；队首不匹配或已被手动/审批覆盖则保持暂停。
+      if (pauseMeta.kind !== 'retryable_blocker' || !q.items.length || pauseMeta.itemId !== q.items[0]?.id) return;
+      q.paused = null;
+      this.save(q, true, { kind: null, itemId: null });
+    }
+    if (!q.items.length) return;
     if (guidance) {
       const key = `${id}:${guidance.requestId}:${guidance.revision}`;
       if (guidance.state === 'pending' || guidance.state === 'accepted') {
@@ -682,11 +735,7 @@ export class MessageQueues {
         }
         // 外部会话续接的最终核对在启动微任务内完成；未落用户消息时暂停同一队首，
         // 避免本轮结束后自动推进又把必然失败的请求连续重试。
-        if (current.items[0]?.id === head.id) {
-          const message = apiError(error).message;
-          const isApproval = message === approval;
-          this.pause(id, message, isApproval ? { kind: 'approval' } : { kind: 'head_failure', itemId: head.id });
-        }
+        if (current.items[0]?.id === head.id) this.pauseHeadFailure(id, head.id, error);
       }, undefined, {
         ...(head.executionRunId ? { executionRunId: head.executionRunId, queueItemId: head.id } : {}),
         ...(head.queuedAt ? { queuedAt: head.queuedAt } : {}),
@@ -718,9 +767,7 @@ export class MessageQueues {
       this.notify(this.get(id));
     } catch (error) {
       this.starting.delete(id);
-      const message = apiError(error).message;
-      const isApproval = message === approval;
-      this.pause(id, message, isApproval ? { kind: 'approval' } : { kind: 'head_failure', itemId: head.id });
+      this.pauseHeadFailure(id, head.id, error);
     }
   }
 

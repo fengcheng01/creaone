@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { canonicalDirectory } from '../platform/paths.ts';
 import type { Input, Publish, Session, StreamEvents } from '../shared/contract.ts';
-import { ApiError, apiError } from '../shared/errors.ts';
+import { ApiError, apiError, retryableBlockerOf } from '../shared/errors.ts';
 import type {
   AcceptProjectTaskInput,
   AssignProjectTaskInput,
@@ -1593,6 +1593,86 @@ export class ProjectControlService {
     }
   }
 
+  /**
+   * 入队并写 dispatched/queued 回执（忙时排队与直启撞临时阻塞共用）。
+   * onInserted 在回执写入前报告已落盘的队列项，回执失败时调用方据此补回执而不是删除或重放。
+   */
+  private async enqueueExecutionRun(
+    claimed: ExecutionOutboxItem,
+    run: ExecutionRun,
+    sessionId: string,
+    message: Input<'message'>,
+    options?: { blockedReason?: string; onInserted?: (queueItemId: string | null) => void },
+  ) {
+    const queue = this.queues.add(sessionId, message, {
+      executionRunId: run.id,
+      ...(options?.blockedReason ? { blockedReason: options.blockedReason } : {}),
+    });
+    const queueItem = queue.items?.find(item => item.kind === 'message' && item.executionRunId === run.id);
+    options?.onInserted?.(queueItem?.id ?? null);
+    await this.write({
+      type: 'finishOutbox',
+      id: claimed.id,
+      state: 'dispatched',
+      receipt: {
+        mode: 'queued',
+        sessionId,
+        queueRevision: queue.revision,
+        ...(queueItem ? { queueItemId: queueItem.id } : {}),
+      },
+      run: {
+        sessionId,
+        status: 'queued',
+        ...(queueItem ? { queueItemId: queueItem.id } : {}),
+        reason: queue.paused ?? undefined,
+      },
+    });
+    this.notifyRun(run);
+  }
+
+  /**
+   * 直启撞上临时阻塞（写锁被占/可写后台任务）时改入队等待自动继续，而不是失败收尾清理工作树。
+   * 仅当 outbox 仍 active、无已入队项、未 ready 时成立；入队本身失败（如队列容量满）返回 false，
+   * 由调用方回落原 failOutbox；已入队但回执失败则补回执/登记恢复，绝不删队列项。
+   */
+  private async enqueueBlockedExecutionRun(
+    claimed: ExecutionOutboxItem,
+    run: ExecutionRun,
+    sessionId: string,
+    message: Input<'message'>,
+    error: unknown,
+    insertedQueueItemId: string | null,
+    setInsertedQueueItemId: (queueItemId: string | null) => void,
+    createdWorktreeMeta: {
+      worktreePath: string;
+      worktreeBranch?: string | null;
+      worktreeRepoId?: string | null;
+      worktreeInstanceId?: string | null;
+      baseSha?: string | null;
+      initialHeadSha?: string | null;
+      initialStatusSnapshot?: string | null;
+    } | undefined,
+  ): Promise<boolean> {
+    if (!retryableBlockerOf(error) || insertedQueueItemId
+      || this.queues.findExecutionRun(sessionId, run.id)) return false;
+    let inserted: string | null = null;
+    try {
+      await this.enqueueExecutionRun(claimed, run, sessionId, message, {
+        blockedReason: apiError(error).message,
+        onInserted: queueItemId => { inserted = queueItemId; setInsertedQueueItemId(queueItemId); },
+      });
+      return true;
+    } catch (enqueueError) {
+      if (!inserted) return false;
+      if (await this.reconcileAlreadyQueuedOutbox(claimed.id, run, sessionId)) return true;
+      await this.recoverPreDispatchUnknown(
+        claimed.id, run.id, `入队后回执写入失败：${apiError(enqueueError).message}`,
+        createdWorktreeMeta, sessionId,
+      );
+      return true;
+    }
+  }
+
   private async failOutbox(outboxId: string, runId: string, reason: string) {
     this.runBaselineSeqs.delete(runId);
     try {
@@ -1997,27 +2077,9 @@ export class ProjectControlService {
         return;
       }
       if (this.isBusy(sessionId) || this.queues.get(sessionId).items.length > 0 || this.agent.isActive(sessionId)) {
-        const queue = this.queues.add(sessionId, message, { executionRunId: run.id });
-        const queueItem = queue.items?.find(item => item.kind === 'message' && item.executionRunId === run.id);
-        insertedQueueItemId = queueItem?.id ?? null;
-        await this.write({
-          type: 'finishOutbox',
-          id: claimed.id,
-          state: 'dispatched',
-          receipt: {
-            mode: 'queued',
-            sessionId,
-            queueRevision: queue.revision,
-            ...(queueItem ? { queueItemId: queueItem.id } : {}),
-          },
-          run: {
-            sessionId,
-            status: 'queued',
-            ...(queueItem ? { queueItemId: queueItem.id } : {}),
-            reason: queue.paused ?? undefined,
-          },
+        await this.enqueueExecutionRun(claimed, run, sessionId, message, {
+          onInserted: queueItemId => { insertedQueueItemId = queueItemId; },
         });
-        this.notifyRun(run);
         return;
       }
       // F05/G09：仅为存在发起话题、需要结果回流的助手运行记录启动前事件序号（带 FIFO 上限），避免无话题任务泄漏缓存。
@@ -2166,6 +2228,11 @@ export class ProjectControlService {
         await this.agent.abort(sessionId, startedTurnId).catch(() => {});
         this.runBaselineSeqs.delete(run.id);
         this.clearActiveStartedRunForTask(run.taskId, run.id, startedTurnId);
+        // 临时阻塞改入队等待自动继续，保留工作树；入队失败（如容量满）回落失败收尾。
+        if (latest.kind === 'active' && await this.enqueueBlockedExecutionRun(
+          claimed, run, sessionId, message, error, insertedQueueItemId,
+          queueItemId => { insertedQueueItemId = queueItemId; }, createdWorktreeMeta,
+        )) return;
         await this.failOutbox(claimed.id, runId, `执行启动失败：${failure.message}`);
         await cleanupCreatedWorktree();
         return;
@@ -2199,6 +2266,12 @@ export class ProjectControlService {
         try { this.notifyRun(this.repository.run(runId)); } catch { /* 忽略通知读取异常 */ }
         return;
       }
+      // 临时阻塞（写锁被占/可写后台任务）在启动引擎前被拒：改入队等待自动继续，
+      // run 置 queued 且不清理工作树；入队失败（如容量满）回落下方失败收尾。
+      if (latest.kind === 'active' && !readySettled && await this.enqueueBlockedExecutionRun(
+        claimed, run, sessionId, message, error, insertedQueueItemId,
+        queueItemId => { insertedQueueItemId = queueItemId; }, createdWorktreeMeta,
+      )) return;
       // F08：明确在启动引擎前失败（无 turnId 且 outbox 未 dispatched），先失败收尾释放占用，再安全清理空工作树及分支。
       const failure = apiError(error);
       await this.failOutbox(claimed.id, runId, `执行启动失败：${failure.message}`);
