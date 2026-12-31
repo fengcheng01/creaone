@@ -2310,6 +2310,10 @@ export const ChatStage: React.FC = () => {
         `界面动作 ${lastTelemetry.desktopActions} 次 · 审批 ${lastTelemetry.approvals ?? 0} 次` +
           ` · 截图 ${lastTelemetry.desktopScreenshots ?? 0} 次`
       ]),
+      ...(lastTelemetry.compactionObservation?.historyTrimmedMessages ? [
+        `最近一轮有 ${lastTelemetry.compactionObservation.historyTrimmedMessages} 条历史消息被节选或省略，` +
+        `约减少 ${lastTelemetry.compactionObservation.historyTrimmedTokens.toLocaleString()} 个输入 Token。原消息仍可回看。`
+      ] : []),
       ...(cacheDisplay.turnLine ? [cacheDisplay.turnLine] : []),
       `最近一轮推理 Token：${lastTelemetry.tokens.reasoningTokens !== null ? lastTelemetry.tokens.reasoningTokens.toLocaleString() : "未知"}` +
         `（末次上下文 ${lastTelemetry.tokens.lastContextTokens.toLocaleString()}）`

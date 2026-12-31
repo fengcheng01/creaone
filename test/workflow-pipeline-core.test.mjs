@@ -789,7 +789,9 @@ test('Master 注入配置，关闭同步后移除编排分工', async t => {
     return f.fake.contexts.filter(body => body.stream).at(-1).messages.find(item => item.role === 'system').content;
   };
   assert.match(await message(), /检查后端约束/);
-  assert.match(await message('codex'), /检查后端约束/);
+  const withoutMcp = await message('codex');
+  assert.match(withoutMcp, /检查后端约束/);
+  assert.doesNotMatch(withoutMcp, /dispatch_task|workerHarness=/u);
   await f.api('/orchestration/profile', 'PATCH', { injectIntoMasterPrompt: false });
   assert.doesNotMatch(await message('codex'), /检查后端约束/);
   assert.doesNotMatch(await message(), /检查后端约束/);

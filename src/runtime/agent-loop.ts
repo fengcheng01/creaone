@@ -92,6 +92,7 @@ import {
 } from './history-messages.ts';
 import { TurnCommandLogs } from './command-log.ts';
 import { projectToolResultForBudget } from './tool-result-projection.ts';
+import { taskBoundary } from './task-state-recovery.ts';
 import { BackgroundSummarizer } from './background-summary.ts';
 import {
   type CommandSource, type FootprintInput, type SingleRequestWindowSpec,
@@ -172,6 +173,8 @@ interface Turn {
   abortedAt?: number;
   commandSources?: Map<string, CommandSource>;
   commandLogs?: TurnCommandLogs;
+  resultEvents?: Map<string, string>;
+  resultWrites?: Map<string, Promise<string>>;
   answerStart?: number;
   outputPosition?: () => { textOffset: number; reasoningOffset: number } | undefined;
   session: Session;
@@ -346,37 +349,46 @@ function fitToolsToBudget(tools: ToolSet, budget: number): ToolSet {
   return fitted;
 }
 
-/** 目标窗口不足时保留首轮约束和最近对话，并给出被省略消息的序号范围。 */
-function fitHistoryToBudget(history: ReturnType<typeof uncompressedMessages>, budget: number) {
-  if (estimateTokens(history.map(item => item.content).join('\n')) <= budget) return history;
-  if (!history.length || budget < 48) return [];
-  const first = history[0];
-  const preservedFirst = first.role === 'user'
-    ? { ...first, content: truncateForTokens(first.content, Math.max(24, Math.floor(budget * 0.25))) } : undefined;
-  let remaining = budget - (preservedFirst ? estimateTokens(preservedFirst.content) + 36 : 36);
-  const recent: typeof history = [];
-  for (let index = history.length - 1; index >= (preservedFirst ? 1 : 0); index--) {
-    const item = history[index];
-    const cost = estimateTokens(item.content);
-    if (cost <= remaining) {
-      recent.unshift(item);
-      remaining -= cost;
-    } else if (!recent.length && remaining > 12) {
-      recent.unshift({ ...item, content: truncateForTokens(item.content, remaining) });
-      remaining = 0;
-      break;
-    } else break;
+function fitHistoryToBudget(history: ReturnType<typeof uncompressedMessages>, budget: number,
+  active: ReadonlySet<number>) {
+  const selected = new Map<number, typeof history[number]>();
+  const goals = history.filter(item => item.role === 'user' && active.has(item.seq));
+  const marker = '[系统说明] 历史有省略，按需用 read_session_history 回查 #' +
+    history[0].seq + '–#' + history.at(-1)!.seq + '。';
+  let remaining = budget - estimateTokens(marker);
+  if (remaining < 0) return [];
+  const keep = (item: typeof history[number], allowance: number) => {
+    if (selected.has(item.seq) || allowance < 1) return;
+    let content = item.content;
+    if (estimateTokens(content) > allowance) {
+      const tag = '…[节选 #' + item.seq + ']…';
+      const room = allowance - estimateTokens(tag) - 2;
+      if (room < 8) return;
+      const front = truncateForTokens(content, Math.floor(room / 2));
+      const tail = Array.from(content).slice(-Math.floor(room / 2)).join('');
+      content = front + tag + tail;
+    }
+    const cost = estimateTokens(content);
+    if (cost > remaining) return;
+    selected.set(item.seq, { ...item, content });
+    remaining -= cost;
+  };
+  if (goals.length) {
+    const latest = goals.at(-1)!;
+    if (goals.length > 1) keep(latest, Math.max(Math.floor(remaining / 3),
+      remaining - estimateTokens(goals[0].content) - 24));
+    keep(goals[0], Math.max(Math.floor(remaining / 4), Math.min(estimateTokens(goals[0].content), remaining - 24)));
+    for (const goal of goals.slice(1, -1).reverse()) keep(goal, remaining - 24);
   }
-  const omittedSlice = history.slice(preservedFirst ? 1 : 0, history.length - recent.length);
-  const omitted = omittedSlice.length;
-  const omittedStart = omittedSlice[0]?.seq ?? first.seq;
-  const omittedEnd = omittedSlice.at(-1)?.seq ?? omittedStart;
-  const marker = omitted > 0
-    ? `[系统说明] 目标模型上下文不足，已省略序号 ${omittedStart}–${omittedEnd} 之间的 ${omitted} 条历史消息。已保留首轮约束和最近对话；需要细节时调用 read_session_history 按序号回查。`
-    : '[系统说明] 旧历史已按目标模型窗口裁剪，需要细节时可调用 read_session_history 回查。';
-  const notice = { role: 'user' as const, content: marker, turnId: first.turnId, seq: first.seq };
-  return preservedFirst ? [{ ...preservedFirst, role: 'user' as const }, notice, ...recent] : [notice, ...recent];
+  for (let index = history.length - 1; index >= 0 && remaining > 0; index--) {
+    const item = history[index];
+    if (item.role === 'user' && !active.has(item.seq)) continue;
+    keep(item, remaining);
+  }
+  const notice = { role: 'user' as const, content: marker, turnId: history[0].turnId, seq: 0 };
+  return [notice, ...Array.from(selected.values()).sort((left, right) => left.seq - right.seq)];
 }
+
 
 /** 仅将已过期的桌面控件树观察结果折叠为紧凑摘要，完整保留 desktop_read 的多页结构化业务数据。 */
 export function collapseStaleDesktopObservations(messages: ModelMessage[]): void {
@@ -516,6 +528,15 @@ export class AgentLoop {
   private appendEvent(sessionId: string, role: Role, type: string, payload: object): string {
     if (this.writer) return this.writer.enqueueAppend(sessionId, role, type, payload).eventId;
     return this.store.append(sessionId, role, type, payload);
+  }
+
+  private appendToolResult(turn: Turn, result: { callId: string }) {
+    const sessionId = turn.session.id;
+    const write = this.writer?.enqueueAppend(sessionId, 'tool', 'tool_result', result);
+    const eventId = write?.eventId ?? this.store.append(sessionId, 'tool', 'tool_result', result);
+    if (write) (turn.resultWrites ??= new Map()).set(eventId, write.persisted);
+    (turn.resultEvents ??= new Map()).set(result.callId, eventId);
+    return eventId;
   }
 
   private acquireModelRequestSlot(providerId: string, kind: ModelRequestSlotKind, signal: AbortSignal) {
@@ -895,11 +916,12 @@ export class AgentLoop {
               for (let i = 0; i < Math.max(0, copy.length - 2) && !budget.ok; i++) {
                 const msg = copy[i];
                 if (msg.role !== 'tool') continue;
-                const nextContent = msg.content.map(part =>
-                  part.type === 'tool-result' && JSON.stringify(part.output ?? '').length > 64
-                    ? { ...part, output: { type: 'text' as const, value: '[较早的工具输出已按单次输入预算裁剪]' } }
-                    : part,
-                );
+                const nextContent = msg.content.map(part => {
+                  if (part.type !== 'tool-result') return part;
+                  const projected = projectToolResultForBudget({ ...part, historyLookup: false, maxEvidenceChars: 240 });
+                  return projected && projected.length < JSON.stringify(part.output ?? '').length
+                    ? { ...part, output: { type: 'text' as const, value: projected } } : part;
+                });
                 const candidate = copy.slice();
                 candidate[i] = { ...msg, content: nextContent };
                 const retryEst = measureWorker(candidate);
@@ -1545,6 +1567,17 @@ export class AgentLoop {
       }
       const fullHistory = cursor === (session.compactedBeforeSeq ?? 0) ? retainedHistory : uncompressedMessages(past, cursor);
       let history = fullHistory;
+      let activeSeqs: Set<number> | undefined;
+      const activeHistory = () => {
+        if (activeSeqs) return activeSeqs;
+        const boundary = input.newTask ? undefined : taskBoundary({
+          sessionId, currentContent: content, currentTurnId: turnId, replyToEventId: input.replyToMessageId,
+          events: past,
+        }, past);
+        activeSeqs = new Set(boundary?.eventSeqs);
+        for (const seq of boundary?.withdrawnEventSeqs ?? []) activeSeqs.delete(seq);
+        return activeSeqs;
+      };
       const system = baseSystem + (summary ? summaryNote : '');
       const systemCost = estimateTokens(system);
       let toolCost = 0;
@@ -1571,16 +1604,8 @@ export class AgentLoop {
         }
         // P1-1：预留比例仅用于上下文规划，实际 maxOutputTokens 在每次出站请求前按真实输入重新计算。
         const historyBudget = inputCapacity - mandatoryCost;
-        history = fitHistoryToBudget(fullHistory, historyBudget);
-        const trimmedMessages = Math.max(0, fullHistory.length - history.length);
-        if (trimmedMessages > 0) {
-          const trimmedTokens = fullHistory
-            .slice(0, trimmedMessages)
-            .reduce((sum, msg) => sum + estimateTokens(msg.content), 0);
-          this.compactionObservation.historyTrimmedMessages += trimmedMessages;
-          this.compactionObservation.historyTrimmedTokens += trimmedTokens;
-          turnCompactionObs.historyTrimmedMessages += trimmedMessages;
-          turnCompactionObs.historyTrimmedTokens += trimmedTokens;
+        if (fullHistory.reduce((sum, item) => sum + estimateTokens(item.content), 0) > historyBudget) {
+          history = fitHistoryToBudget(fullHistory, historyBudget, activeHistory());
         }
       }
       turn.modelSpec = {
@@ -1595,7 +1620,33 @@ export class AgentLoop {
           root && !options.cwd && turn.permissionCap !== 'read_only') turn.commandLogs = new TurnCommandLogs();
       if (experiment.enabled && !contextWindow) toolCost = toolDefinitionCost(tools);
       if (summary) messages.push({ role: 'user', content: summaryPrefix + summary });
-      for (const { role, content } of history) messages.push({ role, content });
+      const historySources = new Map<ModelMessage, number>();
+      for (const item of history) {
+        const message = { role: item.role, content: item.content };
+        historySources.set(message, item.seq);
+        messages.push(message);
+      }
+      let historyChanged = history !== fullHistory;
+      const recordHistory = () => {
+        historyChanged = false;
+        const retained = new Map<number, string>();
+        for (const message of messages) {
+          const seq = historySources.get(message);
+          if (seq && typeof message.content === 'string') retained.set(seq, message.content);
+        }
+        let count = 0;
+        let tokens = 0;
+        for (const item of fullHistory) {
+          const visible = retained.get(item.seq) ?? '';
+          if (visible === item.content) continue;
+          count++;
+          tokens += Math.max(0, estimateTokens(item.content) - estimateTokens(visible));
+        }
+        this.compactionObservation.historyTrimmedMessages += count - turnCompactionObs.historyTrimmedMessages;
+        this.compactionObservation.historyTrimmedTokens += tokens - turnCompactionObs.historyTrimmedTokens;
+        turnCompactionObs.historyTrimmedMessages = count;
+        turnCompactionObs.historyTrimmedTokens = tokens;
+      };
       if (handoffPrefix) messages.push({ role: 'user', content: handoffPrefix });
       let imageFallbackApplied = false;
       let desktopImageFallbackUsed = false;
@@ -1637,6 +1688,22 @@ export class AgentLoop {
         }
         text += delta;
         this.publish('text_delta', { ...scope, delta });
+      };
+      const projectionOrigins = new WeakMap<object, unknown>();
+      const projectPart = (part: { toolName: string; toolCallId: string; output: object },
+        historyLookup: boolean, maxEvidenceChars?: number) => {
+        const output = projectionOrigins.get(part.output) ?? part.output;
+        const eventId = turn.resultEvents?.get(part.toolCallId);
+        const projected = projectToolResultForBudget({
+          output, toolName: part.toolName, toolCallId: part.toolCallId, eventId,
+          historyLookup: historyLookup && (Boolean(eventId) || part.toolName === 'read_session_history' ||
+            part.toolName === LOAD_SKILL_TOOL_NAME),
+          maxEvidenceChars,
+        });
+        if (!projected || projected.length + 48 >= JSON.stringify(part.output).length) return undefined;
+        const result = { type: 'text' as const, value: projected };
+        projectionOrigins.set(result, output);
+        return result;
       };
       let afterTools = false;
       const streamStep = async (step: number, stepTools: ToolSet | undefined, separateOnStart: boolean) => {
@@ -1694,30 +1761,11 @@ export class AgentLoop {
                 const nextContent = msg.content.map(part => {
                   if (part.type === 'tool-result' && typeof part.output === 'object' && part.output !== null) {
                     if (part.toolName === 'run_shell' && turn.commandLogs?.lookup(part.toolCallId, part.output)) return part;
-                    const serialized = JSON.stringify(part.output ?? '');
-                    if (serialized.length <= 600) return part;
-                    const projected = projectToolResultForBudget({
-                      output: part.output,
-                      toolName: part.toolName,
-                      toolCallId: part.toolCallId,
-                      historyLookup,
-                    });
-                    if (!projected || projected.length + 48 >= serialized.length) return part;
+                    if (JSON.stringify(part.output).length <= 600) return part;
+                    const output = projectPart(part, historyLookup);
+                    if (!output) return part;
                     shrunk = true;
-                    // 正文进入可回查投影后清除技能预算占用；模型需继续读取规范时使用历史工具，不重跑原操作。
-                    if (part.toolName === LOAD_SKILL_TOOL_NAME) {
-                      const out = part.output as { value?: { id?: string; fingerprint?: string; referencePath?: string } };
-                      const skillId = out.value?.id;
-                      if (skillId && out.value?.fingerprint && !out.value.referencePath) {
-                        turn.skillBudget?.forget(skillId);
-                        if (turn.loadedSkillFingerprints?.get(skillId) === out.value.fingerprint) {
-                          turn.loadedSkillFingerprints.delete(skillId);
-                          const index = turn.loadedSkills?.findIndex(skill => skill.id === skillId) ?? -1;
-                          if (index >= 0) turn.loadedSkills?.splice(index, 1);
-                        }
-                      }
-                    }
-                    return { ...part, output: { type: 'text' as const, value: projected } };
+                    return { ...part, output };
                   }
                   return part;
                 });
@@ -1865,20 +1913,20 @@ export class AgentLoop {
               while (!stepBudget.ok) {
                 const taskIdx = messages.indexOf(currentUserMessage);
                 if (taskIdx <= 0) break;
-                const first = messages[0];
-                if (protectedMessages.has(first)) break;
-                const pairTool = first.role === 'assistant' && Array.isArray(first.content) &&
-                  first.content.some(part => part.type === 'tool-call') && messages[1]?.role === 'tool';
-                const removeCount = pairTool ? 2 : 1;
-                if (removeCount > taskIdx) break;
-                if (pairTool && protectedMessages.has(messages[1])) break;
-                const removed = messages.splice(0, removeCount);
+                const index = messages.findIndex((message, position) => {
+                  if (position >= taskIdx || protectedMessages.has(message)) return false;
+                  const seq = historySources.get(message);
+                  return seq !== undefined && seq !== 0 && (message.role !== 'user' || !activeHistory().has(seq));
+                });
+                if (index < 0) break;
+                const removed = messages.splice(index, 1);
+                historyChanged = true;
                 const retryFootprint = measureActual();
                 if (retryFootprint.inputTokens < stepFootprint.inputTokens) {
                   stepFootprint = retryFootprint;
                   stepBudget = resolveSingleRequestBudget(turn.modelSpec, stepFootprint.inputTokens);
                 } else {
-                  messages.unshift(...removed);
+                  messages.splice(index, 0, ...removed);
                   break;
                 }
               }
@@ -1891,17 +1939,10 @@ export class AgentLoop {
                 let shrunk = false;
                 const nextContent = msg.content.map(part => {
                   if (part.type !== 'tool-result') return part;
-                  const originalSize = JSON.stringify(part.output ?? '').length;
-                  if (originalSize <= 128) return part;
-                  const projected = projectToolResultForBudget({
-                    output: part.output,
-                    toolName: part.toolName,
-                    toolCallId: part.toolCallId,
-                    historyLookup: Boolean(stepTools?.read_session_history),
-                  });
-                  if (!projected || projected.length + 48 >= originalSize) return part;
+                  const output = projectPart(part, Boolean(stepTools?.read_session_history));
+                  if (!output) return part;
                   shrunk = true;
-                  return { ...part, output: { type: 'text' as const, value: projected } };
+                  return { ...part, output };
                 });
                 if (!shrunk) continue;
                 const prev = messages[i];
@@ -2013,20 +2054,12 @@ export class AgentLoop {
                   let shrunk = false;
                   const nextContent = msg.content.map(part => {
                     if (part.type !== 'tool-result') return part;
-                    const serialized = JSON.stringify(part.output ?? '');
-                    if (serialized.length <= 128) return part;
-                    const projected = projectToolResultForBudget({
-                      output: part.output,
-                      toolName: part.toolName,
-                      toolCallId: part.toolCallId,
-                      historyLookup,
-                      maxEvidenceChars,
-                    });
-                    if (!projected || projected.length + 48 >= serialized.length) return part;
+                    const output = projectPart(part, historyLookup, maxEvidenceChars);
+                    if (!output) return part;
                     shrunk = true;
-                    return { ...part, output: { type: 'text' as const, value: projected } };
+                    return { ...part, output };
                   });
-                  if (!shrunk) break;
+                  if (!shrunk) continue;
                   const current = messages[i];
                   messages[i] = { ...msg, content: nextContent };
                   const retryFootprint = measureActual();
@@ -2061,6 +2094,23 @@ export class AgentLoop {
             // 即将调用 streamText 发起 HTTP 请求的位置，否则长首字等待会被漏掉。
             beginModelRequest();
             const stepMaxOutputTokens = stepBudget.maxOutputTokens;
+            if (historyChanged) recordHistory();
+            if (turn.loadedSkillFingerprints?.size) {
+              for (const message of messages) {
+                if (message.role !== 'tool') continue;
+                for (const part of message.content) {
+                  if (part.type !== 'tool-result' || part.toolName !== LOAD_SKILL_TOOL_NAME) continue;
+                  const original = projectionOrigins.get(part.output) as { value?: { id?: string; fingerprint?: string } } | undefined;
+                  const skill = original?.value;
+                  if (!skill?.id || !skill.fingerprint || turn.loadedSkillFingerprints.get(skill.id) !== skill.fingerprint) continue;
+                  turn.skillBudget?.forget(skill.id);
+                  turn.loadedSkillFingerprints.delete(skill.id);
+                  const index = turn.loadedSkills?.findIndex(item => item.id === skill.id) ?? -1;
+                  if (index >= 0) turn.loadedSkills?.splice(index, 1);
+                  projectionOrigins.delete(part.output);
+                }
+              }
+            }
             const footprint = experiment.enabled ? stepFootprint : undefined;
             const useBudget = experiment.budget && footprint && !footprint.missing;
             const legacy = requestFootprints.hasSubscribers || (this.budgetLedger && !useBudget) ? legacyInput() : undefined;
@@ -3189,7 +3239,7 @@ export class AgentLoop {
             ...(execution ? { execution } : {}), ...(mcpMeta ? { mcp: mcpMeta } : {}), durationMs: timing?.elapsedMs() ?? Date.now() - started };
           if (worker) worker.callbacks.emit('tool_result', result);
           else {
-            const resultEventId = this.appendEvent(session.id, 'tool', 'tool_result', result);
+            const resultEventId = this.appendToolResult(turn, result);
             this.publish('tool_result', result, undefined, resultEventId);
           }
         }
@@ -3280,6 +3330,12 @@ export class AgentLoop {
             if (current.workspaceId !== session.workspaceId || current.permissionMode !== session.permissionMode ||
                 this.store.workspace(session.workspaceId).rootPath !== root) throw new ApiError(40301, '工作区或授权已发生变化');
             return turn.commandLogs.read(input.query);
+          }
+          const eventId = input.eventId ?? (input.toolCallId && turn.resultEvents?.get(input.toolCallId));
+          const write = eventId && turn.resultWrites?.get(eventId);
+          if (write) {
+            await awaitWithAbort(write, signal);
+            signal.throwIfAborted();
           }
           return readSessionHistory(this.store, session.id, input, signal);
         }),
@@ -3792,7 +3848,7 @@ export class AgentLoop {
       const event = { ...common, ...turn.outputPosition?.(), ...response, durationMs: timing?.elapsedMs() ?? Date.now() - started };
       if (worker) worker.callbacks.emit('tool_result', event);
       else {
-        const resultEventId = this.appendEvent(sessionId, 'tool', 'tool_result', event);
+        const resultEventId = this.appendToolResult(turn, event);
         this.publish('tool_result', event, undefined, resultEventId);
       }
     }

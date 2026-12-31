@@ -568,6 +568,7 @@ type PooledAcpEntry = {
 export class AcpAdapter implements HarnessAdapter {
   readonly kind = 'acp' as const;
   readonly resumeFallbackHandoff = true;
+  readonly deferredResumeFallback = true;
   readonly id: string;
   readonly name: string;
   capabilities = { ...externalCapabilities, supportsResume: false };
@@ -1436,6 +1437,7 @@ export class AcpAdapter implements HarnessAdapter {
         }
       }
       if (!resumed) {
+        if (externalSessionId) await request.prepareResumeFallback?.();
         if (externalSessionId && request.fallbackRequiresHandoff && !request.resumeFallbackPrefix) {
           throw new ApiError(50001, '原会话无法续接，且目标模型上下文不足以建立带历史的新会话');
         }

@@ -466,6 +466,7 @@ export class OmpAdapter implements HarnessAdapter {
   // 延续现有 OMP 卡片与预设立场（设置中仍只显示一个 Oh My Pi 入口）；协议细节由 protocol 字段暴露。
   readonly kind = 'acp' as const;
   readonly resumeFallbackHandoff = true;
+  readonly deferredResumeFallback = true;
   readonly capabilities = {
     ...externalCapabilities,
     supportsResume: true,
@@ -1773,6 +1774,7 @@ export class OmpAdapter implements HarnessAdapter {
           resumeNeedsFresh = true;
         }
         if (!sessionResumed) {
+          await request.prepareResumeFallback?.();
           if (request.fallbackRequiresHandoff && !request.resumeFallbackPrefix) {
             throw new ApiError(40901, '原 Oh My Pi 会话无法续接，且目标模型上下文不足以建立带历史的新会话');
           }

@@ -19,9 +19,15 @@ test('交接结果只在目标送达后产生，并区分新线程、续接与�
   const fake = id => ({
     id,
     name: id,
-    ...(id === 'pi' ? { resumeFallbackHandoff: true } : {}),
+    ...(id === 'pi' ? { resumeFallbackHandoff: true, deferredResumeFallback: true } : {}),
     async probe(config) { return { id, defaultModel: config.defaultModel || 'fake-model' }; },
     async run(request, callbacks) {
+      if (request.input.content === '原线程缺失') {
+        assert.equal(request.resumeFallbackPrefix, undefined);
+        await request.prepareResumeFallback();
+        assert.equal(request.prepareResumeFallback, undefined);
+        callbacks.resumeFallback();
+      }
       received.push({
         harnessId: id,
         modelId: request.modelId,
@@ -224,7 +230,11 @@ test('交接结果只在目标送达后产生，并区分新线程、续接与�
   assert.equal(plainResumeResult.payload.selectionEventId, plainResumeSelection.id);
   assert.equal(received.at(-1).externalSessionId, 'pi-fallback-thread');
   assert.equal(received.at(-1).handoffPrefix, '');
+  assert.equal(received.at(-1).resumeFallbackPrefix, '');
+  const deferred = await send({ content: '原线程缺失' });
+  assert.equal(deferred.terminal.type, 'turn_completed', deferred.terminal.payload.message);
   assert.match(received.at(-1).resumeFallbackPrefix, /Pi 续接失败/u);
+  assert.match(received.at(-1).resumeFallbackPrefix, /只续接，不注入备用上下文/u);
 });
 
 test('内置线程从外部历史重建时，送达结果标记为已带入上下文', { timeout: 10_000 }, async t => {

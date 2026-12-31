@@ -45,6 +45,21 @@ test('无历史回查工具时仍不静默丢弃失败与结构化证据', () =>
   assert.match(projected, /完整原结果仍保存在既有执行记录中/u);
 });
 
+test('技能与历史查询使用来源定位，工具摘要不会升级为完整输出', () => {
+  const skill = projectToolResultForBudget({
+    toolName: 'load_skill', toolCallId: 'skill-read', historyLookup: true,
+    output: { id: 'writing', fingerprint: 'current-version', content: '规范'.repeat(500) },
+  });
+  assert.match(skill, /load_skill\(\{"skill":"writing"\}\).*current-version/u);
+  assert.doesNotMatch(skill, /read_session_history/u);
+  const page = projectToolResultForBudget({
+    toolName: 'read_session_history', toolCallId: 'lookup', historyLookup: true,
+    output: { entries: [{ eventId: 'original', seq: 12, type: 'tool_result', textOffset: 0 }] },
+  });
+  assert.match(page, /"eventId":"original".*"includeToolOutput":false/u);
+  assert.doesNotMatch(page, /"toolCallId"/u);
+});
+
 test('缺少稳定调用 ID 时不生成无法定位的投影', () => {
   assert.equal(projectToolResultForBudget({
     output: { type: 'text', value: 'x'.repeat(1_000) },

@@ -91,6 +91,55 @@ function promptText(call) {
       : item.content.filter(part => part.type === 'text').map(part => part.text)).join('\n');
 }
 
+test('长回复后继续核验时最终请求保留原目标、轮中纠正和末尾进展', async t => {
+  for (const size of [4096, 8192, 16384]) for (const length of [20000, 40000]) {
+    const model = new MockLanguageModelV3({ doStream: [textResponse()] });
+    const { agent, session, store } = setup(t, model, undefined, undefined, false, size);
+    const turnId = 'past';
+    store.append(session.id, 'user', 'user_message', { turnId, content: '修复导出逻辑。' });
+    store.append(session.id, 'user', 'turn_instruction', { turnId, content: '更正，仅改 CSV，禁止修改 PDF。' });
+    store.append(session.id, 'assistant', 'assistant_message', { turnId, content: '文'.repeat(length) + '下一步核对空列。' });
+    agent.start(session.id, { content: '继续核验' });
+    await agent.waitForTurn(session.id);
+    const prompt = promptText(model.doStreamCalls[0]);
+    for (const mark of ['修复导出逻辑。', '仅改 CSV，禁止修改 PDF。', '下一步核对空列。', '继续核验', 'read_session_history']) {
+      assert.ok(prompt.includes(mark), size + ' 缺少 ' + mark);
+    }
+    assert.equal(agent.getCompactionObservationStats().historyTrimmedMessages, 1);
+  }
+});
+
+test('长历史查询折叠后保留原事件引用，不引用查询自身', async t => {
+  const model = new MockLanguageModelV3({ doStream: [
+    { stream: simulateReadableStream({ chunks: [toolCall('my-lookup', 'read_session_history', { limit: 10 }), finish('tool-calls')] }) },
+    textResponse(),
+  ] });
+  const { agent, store, session } = setup(t, model, undefined, undefined, false, 8192);
+  const ids = Array.from({ length: 10 }, (_, index) => store.append(session.id, 'assistant', 'assistant_message',
+    { turnId: 'prior', content: '记录' + index + '文'.repeat(1900) }));
+  agent.start(session.id, { content: '回查记录' });
+  await agent.waitForTurn(session.id);
+  const value = model.doStreamCalls[1].prompt.find(item => item.role === 'tool').content[0].output.value;
+  assert.doesNotMatch(value, /my-lookup/u);
+  for (const id of ids) assert.ok(value.includes(id));
+});
+
+test('历史裁剪隔离已替换目标与迟到的旧引导，明确新任务不继承用户要求', async t => {
+  for (const newTask of [false, true]) {
+    const model = new MockLanguageModelV3({ doStream: [textResponse()] });
+    const { agent, session, store } = setup(t, model, undefined, undefined, false, 4096);
+    store.append(session.id, 'user', 'user_message', { turnId: 'old', content: '写英文季度报告' });
+    store.append(session.id, 'user', 'user_message', { turnId: 'fresh', content: '取消英文报告，改做中文日报' });
+    store.append(session.id, 'user', 'turn_instruction', { turnId: 'old', content: '旧版限制' });
+    store.append(session.id, 'assistant', 'assistant_message', { turnId: 'fresh', content: '文'.repeat(10000) });
+    agent.start(session.id, { content: '继续', newTask });
+    await agent.waitForTurn(session.id);
+    const prompt = promptText(model.doStreamCalls[0]);
+    assert.doesNotMatch(prompt, /英文季度报告|旧版限制/u);
+    assert.equal(prompt.includes('中文日报'), !newTask);
+  }
+});
+
 function seedVersionedWorkflowReports(store, session) {
   const turnId = 'workflow-report-history';
   store.append(session.id, 'user', 'user_message', { turnId, content: '实现需求' });
@@ -439,8 +488,11 @@ test('单次请求预算不足时仍将旧工具输出折叠为可定位证据�
   const pressurePrompt = JSON.stringify(model.doStreamCalls[3].prompt).replaceAll('\\"', '"');
   assert.match(pressurePrompt, /\[工具结果投影\] tool=read_file callId=large-evidence-0/u);
   assert.match(pressurePrompt, /preserved-continuity-evidence/u);
-  assert.match(pressurePrompt,
-    /read_session_history\(\{"toolCallId":"large-evidence-0","includeToolOutput":true\}\)/u);
+  const result = fixture.store.events(session.id).find(event =>
+    event.type === 'tool_result' && event.payload.callId === 'large-evidence-0');
+  assert.ok(result);
+  assert.ok(pressurePrompt.includes('read_session_history(' +
+    JSON.stringify({ eventId: result.id, includeToolOutput: true }) + ')'));
   assert.doesNotMatch(pressurePrompt, /较早的工具输出已按上下文预算裁剪/u);
   assert.doesNotMatch(pressurePrompt, /重新读取/u);
 });
@@ -470,8 +522,11 @@ test('尾部单条工具结果超窗时仍保留定位、证据与只读回查�
   const pressurePrompt = JSON.stringify(model.doStreamCalls[1].prompt).replaceAll('\\"', '"');
   assert.match(pressurePrompt, /\[工具结果投影\] tool=read_file callId=single-large-evidence/u);
   assert.match(pressurePrompt, /preserved-final-evidence/u);
-  assert.match(pressurePrompt,
-    /read_session_history\(\{"toolCallId":"single-large-evidence","includeToolOutput":true\}\)/u);
+  const result = fixture.store.events(session.id).find(event =>
+    event.type === 'tool_result' && event.payload.callId === 'single-large-evidence');
+  assert.ok(result);
+  assert.ok(pressurePrompt.includes('read_session_history(' +
+    JSON.stringify({ eventId: result.id, includeToolOutput: true }) + ')'));
   assert.doesNotMatch(pressurePrompt, /\[工具输出已按单次输入预算裁剪\]/u);
   assert.doesNotMatch(pressurePrompt, /如需完整结果可重新读取/u);
 });

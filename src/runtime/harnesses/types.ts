@@ -154,6 +154,7 @@ export interface HarnessTurnRequest {
   externalSessionId?: string;
   handoffPrefix?: string;
   resumeFallbackPrefix?: string;
+  prepareResumeFallback?: () => Promise<void>;
   /** 原会话续接失败时必须能携带交接上下文；若预算不足则拒绝静默新建空会话。 */
   fallbackRequiresHandoff?: boolean;
   systemAppend?: string;
@@ -231,6 +232,7 @@ export interface HarnessAdapter {
   kind?: HarnessInfo['kind'];
   /** 原线程失效后会立即新开线程，因此路由层必须预先准备完整交接上下文。 */
   resumeFallbackHandoff?: boolean;
+  deferredResumeFallback?: boolean;
   capabilities: HarnessCapabilities;
   /** 只返回原生配置元数据的摘要，用于判断是否需要重新探测，不包含配置正文或密钥。 */
   nativeConfigRevision?(config: UpdateHarnessConfigInput): string;

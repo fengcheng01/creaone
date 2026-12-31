@@ -3,7 +3,7 @@ import { ApiError } from '../shared/errors.ts';
 import { redactSensitiveText } from '../shared/redaction.ts';
 import type { Store } from '../storage/db.ts';
 
-export const sessionHistoryDescription = '只读回查当前会话历史：可按序号范围、事件 ID、关键词或工具调用 ID 定位；可选读取脱敏工具摘要，或按 toolCallId/eventId 分页读取原工具结果。使用 nextFromSeq 翻页，长文本用 textOffset/nextTextOffset 继续读取。历史查询不会重新执行原工具。';
+export const sessionHistoryDescription = '只读回查当前会话历史：可按序号范围、事件 ID、关键词或工具调用 ID 定位；可选读取脱敏工具摘要，或按 toolCallId/eventId 分页读取原工具结果。使用 nextFromSeq 翻页，长文本直接传条目的 nextPage，或指定 fromSeq=toSeq=该条序号、textOffset=nextTextOffset 且不带 query。历史查询不会重新执行原工具。';
 
 export const sessionHistorySchema = z.strictObject({
   sessionId: z.string().min(1).max(256).optional(),
@@ -34,7 +34,8 @@ export function readSessionHistory(store: Store, sessionId: string, raw: unknown
   const query = input.query?.toLowerCase();
   const entries: {
     eventId: string; seq: number; type: string; text: string; toolName?: string; toolCallId?: string;
-    textOffset: number; nextTextOffset: number | null;
+    textOffset: number; nextTextOffset: number | null; includeToolOutput?: true;
+    nextPage?: { eventId: string; fromSeq: number; toSeq: number; textOffset: number; includeToolOutput: boolean };
   }[] = [];
   for (const row of store.sessionHistoryRows(sessionId, fromSeq, toSeq, includeToolSummaries, {
     ...(input.eventId ? { eventId: input.eventId } : {}),
@@ -54,9 +55,12 @@ export function readSessionHistory(store: Store, sessionId: string, raw: unknown
     const start = textOffset ?? (match > 1_800 ? Array.from(text.slice(0, match)).length : 0);
     const end = start + 2_000;
     entries.push({ eventId: row.eventId, seq: row.seq, type: row.type, text: characters.slice(start, end).join(''),
+      ...(row.type === 'tool_result' && input.includeToolOutput ? { includeToolOutput: true as const } : {}),
       toolName: row.toolName && redactSensitiveText(row.toolName),
       ...(row.toolCallId ? { toolCallId: row.toolCallId } : {}), textOffset: start,
-      nextTextOffset: end < characters.length ? end : null });
+      nextTextOffset: end < characters.length ? end : null,
+      ...(end < characters.length ? { nextPage: { eventId: row.eventId, fromSeq: row.seq, toSeq: row.seq,
+        textOffset: end, includeToolOutput: input.includeToolOutput === true } } : {}) });
   }
   return { sessionId, entries, nextFromSeq };
 }

@@ -82,17 +82,37 @@ export function projectToolResultForBudget(input: {
   toolCallId: string;
   historyLookup: boolean;
   maxEvidenceChars?: number;
+  eventId?: string;
 }): string | undefined {
   if (!input.toolCallId || !input.toolName) return undefined;
   const value = unwrapOutput(input.output);
+  const source = record(value);
+  if (input.toolName === 'read_session_history') {
+    if (!input.historyLookup || !Array.isArray(source?.entries)) return undefined;
+    const refs = source.entries.flatMap(entry => {
+      const item = record(entry);
+      if (!item || !Number.isSafeInteger(item.seq) || !item.eventId) return [];
+      return [JSON.stringify({ eventId: item.eventId, fromSeq: item.seq, toSeq: item.seq,
+        textOffset: item.textOffset, includeToolOutput: item.includeToolOutput === true })];
+    });
+    if (!refs.length) return undefined;
+    return ['[历史查询结果已折叠] 按需使用 read_session_history 回查原事件，续页直接传 nextPage。',
+      ...refs, source.nextFromSeq ? 'nextFromSeq=' + source.nextFromSeq : ''].join('\n');
+  }
+  if (input.toolName === 'load_skill') {
+    if (!input.historyLookup || !source?.id || !source.fingerprint || !source.content || source.referencePath) return undefined;
+    return '[技能正文已折叠] 需要时重新调用 load_skill(' + JSON.stringify({ skill: source.id }) +
+      ')，核对当前权限与版本。原版本 ' + source.fingerprint;
+  }
   const parts = evidence(value);
   const requestedLimit = Math.max(0, input.maxEvidenceChars ?? maxEvidenceChars);
   const detailLimit = input.historyLookup ? requestedLimit : Math.max(240, requestedLimit);
   const detail = parts.detail.join('\n').slice(0, detailLimit);
   const lines = [...parts.required, ...(detail ? [detail] : [])].join('\n');
   if (!input.historyLookup && !lines.trim()) return undefined;
+  const locator = input.eventId ? { eventId: input.eventId } : { toolCallId: input.toolCallId };
   const reference = input.historyLookup
-    ? `回查方式：read_session_history({"toolCallId":${JSON.stringify(input.toolCallId)},"includeToolOutput":true})；长结果按返回的 nextTextOffset 继续分页。`
+    ? '回查方式：read_session_history(' + JSON.stringify({ ...locator, includeToolOutput: true }) + ')；长结果直接传 nextPage 续页。'
     : '完整原结果仍保存在既有执行记录中，但当前请求没有可调用的历史回查工具；本投影保留关键失败字段和关键输出。';
   return [
     `[工具结果投影] tool=${input.toolName} callId=${input.toolCallId}`,

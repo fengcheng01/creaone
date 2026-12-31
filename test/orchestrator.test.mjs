@@ -369,6 +369,17 @@ test('历史回查限定当前会话、按序分页，只返回对话与脱敏�
   const byTool = engine.readSessionHistory(context, { toolCallId: 'call-verify', includeToolOutput: true });
   assert.equal(byTool.entries[0].eventId, toolEventId);
   assert.equal(byTool.entries[0].toolCallId, 'call-verify');
+  const output = '长文🚀'.repeat(3100);
+  const duplicate = store.append(sessionId, 'tool', 'tool_result', { callId: 'call-verify', output });
+  let page = engine.readSessionHistory(context, { eventId: duplicate, includeToolOutput: true }).entries[0];
+  let complete = page.text;
+  while (page.nextPage) {
+    assert.equal(page.nextPage.eventId, duplicate);
+    assert.equal(engine.readSessionHistory({ ...context, sessionId: other }, page.nextPage).entries.length, 0);
+    page = engine.readSessionHistory(context, page.nextPage).entries[0];
+    complete += page.text;
+  }
+  assert.equal(complete, output);
   assert.match(byTool.entries[0].text, /原始输出/u, '精确工具引用应能读取已保存的原结果');
   assert.match(byTool.entries[0].text, /ok=false/u);
   assert.match(byTool.entries[0].text, /code=TEST_FAILED/u);
