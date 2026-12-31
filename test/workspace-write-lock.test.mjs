@@ -195,3 +195,87 @@ test('R00 SessionRouter 路由层：withCheckpointLock 交接给末位等待 Wor
   });
   assert.equal(cEntered, 1, 'Worker B 释放后检查点 C 可正常进入一次');
 });
+
+test('写锁 busy 带内部临时阻塞标记且不进枚举序列化，释放回调恰好一次且 Worker 等待者优先', async () => {
+  const order = [];
+  let releases = 0;
+  const lock = new WorkspaceWriteLock({
+    onRelease: () => {
+      releases += 1;
+      order.push('onRelease');
+      // 回调执行时等待者应已获锁，第三方会话仍被拒绝。
+      assert.throws(() => lock.acquireSession('/repo', 'session-c', 'turn-c'),
+        error => error.blocker === 'workspace_write_busy');
+    },
+  });
+  const releaseA = lock.acquireSession('/repo', 'session-a', 'turn-a');
+  let busyError;
+  try {
+    lock.acquireSession('/repo', 'session-b', 'turn-b');
+  } catch (error) {
+    busyError = error;
+  }
+  assert.equal(busyError.code, 40301);
+  assert.equal(busyError.blocker, 'workspace_write_busy');
+  assert.equal(Object.keys(busyError).includes('blocker'), false, '内部标记不得进入枚举序列化');
+  const waitingWorker = lock.acquireWorker('/repo', 'session-b', 'worker-b').then(release => {
+    order.push('worker');
+    return release;
+  });
+  releaseA();
+  releaseA();
+  const releaseWorker = await waitingWorker;
+  await tick();
+  assert.equal(releases, 1, '重复释放不得重复触发回调');
+  assert.deepEqual(order, ['worker', 'onRelease'], 'Worker 等待者必须先于唤醒回调获锁');
+  releaseWorker();
+  await tick();
+  assert.equal(releases, 2);
+});
+
+test('SessionRouter 透传写锁释放回调，后台可写任务带 background_write_active 标记', async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-router-blocker-')));
+  const repoDir = join(home, 'repo');
+  mkdirSync(repoDir);
+  const store = new Store(home);
+  t.after(() => {
+    store.close();
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+  const ws = store.createWorkspace({ name: '阻塞标记空间', kind: 'coding', rootPath: repoDir });
+  const session = store.createSession({ workspaceId: ws.id, title: '后台任务会话' });
+  let released = 0;
+  const router = new SessionRouter({
+    store,
+    native: {
+      loop: { active: () => false, isActive: () => false, forget() {} },
+      select: () => ({ id: 'model-1', provider: { id: 'provider-1' } }),
+    },
+    registry: {
+      has: () => true,
+      ids: () => [],
+      get: () => ({ id: 'creaone-native', capabilities: {} }),
+      cachedInfo: () => undefined,
+    },
+    checkpoints: {},
+    snapshots: { home },
+    gate: { hasPending: () => false },
+    publish() {},
+    onWorkspaceWriteReleased: () => { released += 1; },
+  });
+  await router.withCheckpointLock(session.id, repoDir, async () => {});
+  await tick();
+  assert.equal(released, 1, '检查点锁释放应透传唤醒回调恰好一次');
+
+  store.createAgentTask({
+    id: 'bg-write-1', sessionId: session.id, parentTurnId: 'turn-0',
+    masterHarness: 'creaone-native', workerHarness: 'creaone-native', role: 'worker',
+    taskPrompt: '后台写入', mode: 'workspace_write', modelId: 'model-1',
+    fileScope: null, modelSource: null, sharedConnectionId: null, providerName: null, connectionName: null,
+  });
+  assert.throws(
+    () => router.start(session.id, { content: '等后台任务完成' }),
+    error => error.code === 40901 && error.blocker === 'background_write_active'
+      && /仍有可写后台任务/u.test(error.message),
+  );
+});

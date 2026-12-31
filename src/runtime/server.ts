@@ -943,6 +943,9 @@ export async function startRuntime({
     sharedModels,
     externalSessionContinuity: externalSessions,
     onCapabilitiesChanged: (id, turnId) => turnInput.capabilitiesChanged(id, turnId),
+    // 写锁释放（Worker 等待者已先获锁）后唤醒等待自动继续的队列；queues 在下方构造，
+    // 闭包只会在首轮释放时调用，那时已完成初始化。关机期间不唤醒，避免把临时阻塞落成永久失败。
+    onWorkspaceWriteReleased: () => { if (!shutdown.signal.aborted) queues.wakeRetryableBlocked(); },
     onSettled: id => advanceSession(id),
     onAssistantTopicEnginePromoted: sessionId => personalAssistant?.notifyTopicRuntimeChanged(sessionId),
     // 停止后台 Worker 前先登记停止意图：落定后不发完成通知。主 Agent 仍在运行时，队列由它的
@@ -1855,9 +1858,14 @@ export async function startRuntime({
     pipeline.recoverWorkflowChatDeliveries();
     dag.recoverInterrupted();
     store.recoverInterruptedApprovals();
+    // 先对账 sending 交接孤儿，再把未完成轮次记为中断，避免孤儿永久卡在 sending。
+    store.recoverSendingHandoffSelections();
     store.recoverInterruptedTurns();
     await orchestratorMcp.start();
     await idea.initialize();
+    // 全部恢复（中断轮次/审批/交接对账）完成后、listen 前分级恢复队列：
+    // 只有无中断证据的普通消息队列自动继续，其余保持 restart 人工确认。
+    queues.resumeAfterRestart();
     await listenLoopback(server, port);
     listeningPort = (server.address() as AddressInfo).port;
     scheduleIndex();

@@ -2312,6 +2312,8 @@ export const schemas = {
       sourceSeq: z.number().int().positive(),
       referenceId: z.string().trim().min(1).max(320),
     }),
+    // 送达未知（paused）交接项由用户明确重选：回 pending 随下一条消息注入一次。
+    z.strictObject({ harnessId: id, kind: z.literal('reselect'), id }),
   ]),
   handoffCancel: z.strictObject({ harnessId: id, id }),
   attachmentUpload: z.object({

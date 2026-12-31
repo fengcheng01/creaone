@@ -145,6 +145,7 @@ const schema = /* sql */ `
   CREATE TABLE IF NOT EXISTS session_harness_bindings (
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     harness_id TEXT NOT NULL, external_session_id TEXT, last_synced_seq INTEGER NOT NULL DEFAULT 0,
+    delivered_through_seq INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL, receiver_version INTEGER NOT NULL DEFAULT 0, route_id TEXT NOT NULL DEFAULT '',
     PRIMARY KEY(session_id, harness_id)
   );
@@ -1617,7 +1618,11 @@ export function migrate(db: DatabaseSync): void {
     addMissingColumns(db, 'session_harness_bindings', {
       receiver_version: 'INTEGER NOT NULL DEFAULT 0',
       route_id: "TEXT NOT NULL DEFAULT ''",
+      delivered_through_seq: 'INTEGER NOT NULL DEFAULT 0',
     });
+    // 双游标回填：旧库只有 completed（last_synced_seq），已完成即已送达；幂等，重复启动不回退。
+    db.exec(`UPDATE session_harness_bindings SET delivered_through_seq=last_synced_seq
+      WHERE delivered_through_seq<last_synced_seq`);
     addMissingColumns(db, 'context_delivery_fingerprints', {
       permission_mode: "TEXT NOT NULL DEFAULT ''",
       native_compaction_epoch: 'INTEGER NOT NULL DEFAULT 0',

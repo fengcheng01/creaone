@@ -5,29 +5,55 @@ const statuses = {
   40910: 409, 40911: 409, 42201: 422, 42901: 429, 50001: 500, 50201: 502, 50401: 504,
 } as const;
 
+/**
+ * 进程内临时阻塞分类：占用方结束后同一请求可原样重试。只供队列与派发层做结构化判定，
+ * 不是 API 原因码，绝不序列化给界面；分类只能由标记源显式写入，不能按错误文案猜测。
+ */
+export type RetryableBlocker = 'workspace_write_busy' | 'background_write_active';
+
 export class ApiError extends Error {
   readonly code: keyof typeof statuses;
   /** 轮次输入与提示词润色等接口的稳定原因码，界面据此给出可执行的下一步；其他接口保持缺省。 */
   readonly reason?: TurnInputReasonCode | PromptPolishReasonCode;
   /** 可选的结构化错误附带载荷（如 40911 回退确认时的候选模型信息），绝不包含密钥或草稿原文。 */
   readonly data?: unknown;
+  /** 内部临时阻塞标记（非枚举属性，不进 API 序列化）；缺省表示失败不能自动重试。 */
+  readonly blocker?: RetryableBlocker;
 
   constructor(
     code: keyof typeof statuses,
     message: string,
     reason?: TurnInputReasonCode | PromptPolishReasonCode,
     data?: unknown,
+    blocker?: RetryableBlocker,
   ) {
     super(message);
     this.name = 'ApiError';
     this.code = code;
     this.reason = reason;
     if (data !== undefined) this.data = data;
+    if (blocker !== undefined) {
+      Object.defineProperty(this, 'blocker', { value: blocker, enumerable: false });
+    }
   }
 
   get status(): number {
     return statuses[this.code];
   }
+}
+
+/** 构造带内部临时阻塞标记的错误；错误码与文案与未标记时完全一致。 */
+export function retryableBlockerError(
+  code: keyof typeof statuses,
+  message: string,
+  blocker: RetryableBlocker,
+): ApiError {
+  return new ApiError(code, message, undefined, undefined, blocker);
+}
+
+/** 读取错误上的结构化临时阻塞标记；普通错误、伪造字段或文案相似都返回 undefined。 */
+export function retryableBlockerOf(error: unknown): RetryableBlocker | undefined {
+  return error instanceof ApiError ? error.blocker : undefined;
 }
 
 /**

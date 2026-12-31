@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -10,7 +10,7 @@ import { PersonalAssistantRepository } from '../src/storage/personal-assistant-r
 import { ProjectControlService } from '../src/runtime/project-control.ts';
 import { MessageQueues } from '../src/runtime/message-queue.ts';
 import { TaskResultTracker } from '../src/runtime/activity-results.ts';
-import { ApiError } from '../src/shared/errors.ts';
+import { ApiError, retryableBlockerError } from '../src/shared/errors.ts';
 
 function gitInit(root) {
   execFileSync('git', ['init', '-b', 'main'], { cwd: root, stdio: 'ignore' });
@@ -117,9 +117,9 @@ function makeHarnessService(t, ctx, overrides = {}) {
       activeTurnBySession.delete(id);
       return true;
     },
-    start: (sessionId, input, _accept, _reject, _route, execution) => {
+    start: (sessionId, input, accept, reject, _route, execution) => {
       startCalls.push({ sessionId, input, execution });
-      if (overrides.onStart) return overrides.onStart(sessionId, input, execution);
+      if (overrides.onStart) return overrides.onStart(sessionId, input, execution, accept, reject);
       const turnId = `turn-${startCalls.length}`;
       activeSessions.add(sessionId);
       activeTurnBySession.set(sessionId, turnId);
@@ -727,4 +727,120 @@ test('普通项目任务与个人助手话题会话双向隔离', t => {
   assert.throws(() => repo.createProjectTask('bad-link', {
     workspaceId: workspace.id, title: '误绑助手会话', linkedSessionId: topic.sessionId,
   }), /个人助手专属话题会话/);
+});
+
+test('直启撞临时阻塞改入队 queued 而非 failed，工作树保留且唤醒后转 running', async t => {
+  const ctx = fixture(t, { git: true });
+  let h;
+  let starts = 0;
+  let locked = true;
+  h = makeHarnessService(t, ctx, {
+    onStart: (sessionId, _input, execution) => {
+      starts += 1;
+      // 写锁被其他会话占用期间每次启动都撞阻塞，释放后才可启动。
+      if (locked) {
+        throw retryableBlockerError(40301, '该工作区已有进行中的写入', 'workspace_write_busy');
+      }
+      const turnId = `turn-${starts}`;
+      h.activeSessions.add(sessionId);
+      h.activeTurnBySession.set(sessionId, turnId);
+      if (execution?.executionRunId) {
+        ctx.repo.bindRunTurn(execution.executionRunId, turnId, sessionId, execution.queueItemId ?? null);
+      }
+      return { turnId, ready: Promise.resolve() };
+    },
+  });
+  const session = ctx.store.createSession({ workspaceId: ctx.workspace.id, title: '阻塞执行会话' });
+  const worktreePath = join(ctx.home, 'blocked-worktree');
+  mkdirSync(worktreePath);
+  writeFileSync(join(worktreePath, 'keep.txt'), 'keep\n');
+  const task = ctx.repo.createProjectTask('t-blocked', { workspaceId: ctx.workspace.id, title: '撞锁任务' });
+  const run = ctx.repo.createExecution({
+    type: 'createExecution',
+    run: makeRun(ctx.workspace.id, task.id, {
+      id: 'run-blocked', sessionId: session.id, worktreePath, worktreeEphemeral: true,
+    }),
+    outboxRequestId: 'out-blocked',
+    payload: { prompt: '执行撞锁任务', harnessId: 'creaone-native' },
+    expectedTaskRevision: task.revision,
+    taskStatus: 'queued',
+    taskActiveRunId: 'run-blocked',
+  });
+  await h.service.deliverPending();
+  const queuedRun = ctx.repo.run(run.id);
+  assert.equal(queuedRun.status, 'queued', '临时阻塞不得把运行置 failed');
+  assert.notEqual(ctx.repo.task(task.id).status, 'failed');
+  assert.equal(queuedRun.worktreePath, worktreePath);
+  assert.ok(existsSync(join(worktreePath, 'keep.txt')), '阻塞入队不得清理隔离工作树');
+  assert.ok(queuedRun.queueItemId, '应保存入队项标识');
+  assert.equal(ctx.repo.outboxByRequest('out-blocked').state, 'dispatched');
+  const queue = h.queues.get(session.id);
+  assert.equal(queue.items.length, 1);
+  assert.equal(queue.items[0].executionRunId, run.id);
+  assert.match(queue.paused, /^等待自动继续：该工作区已有进行中的写入/u);
+  const meta = ctx.store.get(
+    'SELECT pause_kind AS kind, pause_item_id AS itemId FROM session_queues WHERE session_id=?',
+    session.id,
+  );
+  assert.deepEqual({ ...meta }, { kind: 'retryable_blocker', itemId: queue.items[0].id });
+
+  // 写锁释放唤醒：同一队列项启动，运行转 running 且不重复派发。
+  locked = false;
+  h.queues.wakeRetryableBlocked();
+  await flushMicrotasks();
+  assert.equal(ctx.repo.run(run.id).status, 'running');
+  const startsAfterWake = starts;
+  h.queues.wakeRetryableBlocked();
+  await flushMicrotasks();
+  assert.equal(starts, startsAfterWake, '重复唤醒不得重复启动');
+  assert.ok(existsSync(join(worktreePath, 'keep.txt')), '唤醒启动后工作树仍保留');
+});
+
+test('锁释放通知先于阻塞项入队时，入队回执后复核唤醒且只启动一次', async t => {
+  const ctx = fixture(t, { git: true });
+  let h;
+  let starts = 0;
+  let locked = true;
+  h = makeHarnessService(t, ctx, {
+    onStart: (sessionId, _input, execution, accept) => {
+      starts += 1;
+      if (locked) {
+        // 直启撞锁后、阻塞项入队前写锁已释放且通知已到达：此时队列里还没有
+        // retryable_blocker 项，唤醒扫描无事可做；若入队后不再复核，队列会永久停在等待自动继续。
+        locked = false;
+        h.queues.wakeRetryableBlocked();
+        throw retryableBlockerError(40301, '该工作区已有进行中的写入', 'workspace_write_busy');
+      }
+      const turnId = `turn-${starts}`;
+      h.activeSessions.add(sessionId);
+      h.activeTurnBySession.set(sessionId, turnId);
+      if (execution?.executionRunId) {
+        ctx.repo.bindRunTurn(execution.executionRunId, turnId, sessionId, execution.queueItemId ?? null);
+      }
+      accept?.(turnId);
+      return { turnId, ready: Promise.resolve() };
+    },
+  });
+  const session = ctx.store.createSession({ workspaceId: ctx.workspace.id, title: '丢唤醒执行会话' });
+  const task = ctx.repo.createProjectTask('t-lost-wake', { workspaceId: ctx.workspace.id, title: '丢唤醒任务' });
+  const run = ctx.repo.createExecution({
+    type: 'createExecution',
+    run: makeRun(ctx.workspace.id, task.id, { id: 'run-lost-wake', sessionId: session.id }),
+    outboxRequestId: 'out-lost-wake',
+    payload: { prompt: '执行丢唤醒任务', harnessId: 'creaone-native' },
+    expectedTaskRevision: task.revision,
+    taskStatus: 'queued',
+    taskActiveRunId: 'run-lost-wake',
+  });
+  await h.service.deliverPending();
+  await flushMicrotasks();
+  assert.equal(starts, 2, '入队回执后应复核阻塞并唤醒启动');
+  assert.equal(ctx.repo.run(run.id).status, 'running');
+  assert.equal(ctx.repo.outboxByRequest('out-lost-wake').state, 'dispatched');
+  assert.equal(h.queues.get(session.id).items.length, 0, '启动后队列项应被消费');
+  assert.equal(h.queues.get(session.id).paused, null);
+  // 迟到的释放通知与重复唤醒都不得重复启动。
+  h.queues.wakeRetryableBlocked();
+  await flushMicrotasks();
+  assert.equal(starts, 2, '不得重复启动');
 });
