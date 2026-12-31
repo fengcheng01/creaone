@@ -98,6 +98,7 @@ export type DatabaseWriteOp =
       events: CommitTurnEventItem[];
       stats?: SessionStats;
       markHandoffDelivered?: { selectedIds: string[]; turnId: string };
+      releaseHandoffSelections?: { selectedIds: string[]; turnId: string };
       harnessBinding?: {
         harnessId: HarnessId;
         externalSessionId: string;
@@ -113,6 +114,7 @@ export type DatabaseWriteOp =
       sessionId: string;
       output: CommitTurnEventItem[];
       failure: StreamEvents['turn_error'];
+      releaseHandoffSelections?: { selectedIds: string[]; turnId: string };
       eventId: string;
       createdAt: string;
     }
@@ -262,6 +264,13 @@ function executeWrite(db: Store, op: DatabaseWriteOp): unknown {
         db.run("UPDATE events SET type='turn_error', payload_json=? WHERE id=? AND session_id=? AND type='turn_completed'",
           JSON.stringify(payload), op.eventId, op.sessionId);
         db.append(op.sessionId, 'system', 'turn_error', payload, op.eventId, op.createdAt);
+        if (op.releaseHandoffSelections?.selectedIds.length) {
+          db.releaseSendingHandoffSelections(
+            op.sessionId,
+            op.releaseHandoffSelections.selectedIds,
+            op.releaseHandoffSelections.turnId,
+          );
+        }
         if (historical) db.run('UPDATE sessions SET updated_at=? WHERE id=?', session.updatedAt, op.sessionId);
       });
     case 'commitTurnEvents':
@@ -288,6 +297,13 @@ function executeWrite(db: Store, op: DatabaseWriteOp): unknown {
             op.sessionId,
             op.markHandoffDelivered.selectedIds,
             op.markHandoffDelivered.turnId,
+          );
+        }
+        if (op.releaseHandoffSelections?.selectedIds.length) {
+          db.releaseSendingHandoffSelections(
+            op.sessionId,
+            op.releaseHandoffSelections.selectedIds,
+            op.releaseHandoffSelections.turnId,
           );
         }
         const ext = op.externalSync;

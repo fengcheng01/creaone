@@ -188,6 +188,10 @@ interface Turn {
   subagentController: AbortController;
   projectActions: Set<Promise<unknown>>;
   orchestration?: NativeTurnOptions['orchestration'];
+  /** 路由层本轮 claim 的交接项；确认送达前结束时须随终态原子释放。 */
+  handoffSelectionIds?: string[];
+  /** 模型输入已确认送达：后续终态不得把已送达交接项释放回待核对。 */
+  deliveredConfirmed?: boolean;
   permissionCap?: 'read_only';
   botId?: string;
   worker?: NonNullable<HarnessTurnRequest['worker']> & { callbacks: HarnessTurnCallbacks };
@@ -291,6 +295,8 @@ export interface NativeTurnOptions {
   replyContext?: string;
   /** 本轮所属逻辑任务预算上下文，由 SessionRouter 统一解析并注入。 */
   budgetContext?: TaskBudgetContext;
+  /** 路由层本轮 claim 的交接项 ID；未确认送达时由终态事务负责三态结算。 */
+  handoffSelectionIds?: string[];
 }
 
 type ToolAssessment = {
@@ -706,6 +712,7 @@ export class AgentLoop {
       executionSignal: AbortSignal.any([controller.signal, executionController.signal]),
       inFlightTools: new Set(), subagents: new Set(), subagentController: new AbortController(), projectActions: new Set(),
       orchestration: options.orchestration,
+      handoffSelectionIds: options.handoffSelectionIds,
       permissionCap: options.permissionCap,
       botId: options.botId,
       budgetContext: options.budgetContext,
@@ -714,8 +721,26 @@ export class AgentLoop {
     const run = () => this.run(turn, input, model, past, root, workspaceFiles, { content, textBlocks, imageAttachments }, options);
     const task = Promise.resolve().then(() =>
       this.usage ? this.usage.track({ sessionId, turnId }, false, run) : run())
-      .catch(() => this.publish('turn_error', { sessionId, turnId, code: 50001, message: '无法保存轮次事件' },
-        undefined, undefined, new Date().toISOString()))
+      .catch(async () => {
+        // 初始化阶段在轮次事务前失败时，同样先结算未送达交接项，再广播错误终态。
+        const release = this.undeliveredHandoffRelease(turn);
+        if (release) {
+          try {
+            if (this.writer) {
+              await this.writer.run({
+                type: 'releaseHandoffSelections',
+                sessionId, selectedIds: release.selectedIds, turnId,
+              });
+            } else {
+              this.store.releaseSendingHandoffSelections(sessionId, release.selectedIds, turnId);
+            }
+          } catch {
+            // 保留原始失败；后续恢复对账会按持久化证据收敛交接状态。
+          }
+        }
+        this.publish('turn_error', { sessionId, turnId, code: 50001, message: '无法保存轮次事件' },
+          undefined, undefined, new Date().toISOString());
+      })
       .finally(() => {
         this.mcp?.releaseFastshTurn(sessionId, turnId);
         this.active.delete(sessionId);
@@ -1738,6 +1763,7 @@ export class AgentLoop {
       const confirmDelivered = () => {
         if (deliveredConfirmed) return;
         deliveredConfirmed = true;
+        turn.deliveredConfirmed = true;
         if (skillPrompt.included.length) {
           const loaded = {
             ...scope,
@@ -2688,12 +2714,14 @@ export class AgentLoop {
           : { ...scope, code, message };
         let terminalEventId: string | undefined;
         let terminalCreatedAt: string | undefined;
+        const handoffRelease = this.undeliveredHandoffRelease(turn);
         if (this.writer) {
           // 尽力补写可恢复的中间事件后再提交 turn_error。
           await this.writer.verifyTurnWrites(sessionId, turnId).catch(() => {});
           try {
             const result = await this.writer.commitTurn(this.store, event, {
               events: this.outputEvents(turn, text, reasoning), stats,
+              ...(handoffRelease ? { releaseHandoffSelections: handoffRelease } : {}),
             });
             terminalEventId = result.eventId;
             terminalCreatedAt = result.createdAt;
@@ -2705,8 +2733,12 @@ export class AgentLoop {
             this.persistOutput(turn, text, reasoning);
             this.store.updateSessionStats(sessionId, stats);
             terminalCreatedAt = new Date().toISOString();
-            return this.store.append(sessionId, 'system', 'turn_error',
+            const eventId = this.store.append(sessionId, 'system', 'turn_error',
               { ...event, createdAt: terminalCreatedAt }, undefined, terminalCreatedAt);
+            if (handoffRelease) {
+              this.store.releaseSendingHandoffSelections(sessionId, handoffRelease.selectedIds, turnId);
+            }
+            return eventId;
           });
         }
         this.publish('turn_metrics', { ...scope, stats });
@@ -2728,6 +2760,12 @@ export class AgentLoop {
     const orchestration = turn.orchestration;
     return Boolean(orchestration && orchestration.context.depth === 0
       && orchestration.engine.unfinishedTaskCount(turn.session.id, turn.turnId));
+  }
+
+  /** 未确认送达的轮次结束时，返回须与终态同事务结算的交接项；送达后不再释放。 */
+  private undeliveredHandoffRelease(turn: Turn) {
+    if (turn.deliveredConfirmed || !turn.handoffSelectionIds?.length) return undefined;
+    return { selectedIds: turn.handoffSelectionIds, turnId: turn.turnId };
   }
 
   private outputEvents({ turnId }: Turn, text: string, reasoning: string, stepLimitReached = false): CommitTurnEventItem[] {
@@ -2757,6 +2795,7 @@ export class AgentLoop {
     stepLimitReached = false, completedToolCalls = 0,
   ) {
     const metrics = { sessionId: turn.session.id, turnId: turn.turnId, stats };
+    const handoffRelease = this.undeliveredHandoffRelease(turn);
     // 主 Agent 结束时仍有后台 Worker：终态载荷如实透出未完成数，之后的终态与队列推进以服务端任务记录为准。
     const unfinishedTaskCount = finishReason === 'stop' ? turn.orchestration?.engine.unfinishedTaskCount(turn.session.id, turn.turnId) ?? 0 : 0;
     // 内置 Agent 终态防御：普通非空任务若出现零正文、零工具且无后台任务，不得静默写 turn_completed。
@@ -2792,6 +2831,7 @@ export class AgentLoop {
             await this.writer.verifyTurnWrites(turn.session.id, turn.turnId).catch(() => {});
             const result = await this.writer.commitTurn(this.store, failure, {
               events: this.outputEvents(turn, text, reasoning, stepLimitReached), stats,
+              ...(handoffRelease ? { releaseHandoffSelections: handoffRelease } : {}),
             });
             terminalEventId = result.eventId;
             terminalCreatedAt = result.createdAt;
@@ -2803,8 +2843,13 @@ export class AgentLoop {
             this.persistOutput(turn, text, reasoning, stepLimitReached);
             this.store.updateSessionStats(turn.session.id, stats);
             terminalCreatedAt = new Date().toISOString();
-            return this.store.append(turn.session.id, 'system', 'turn_error',
+            const eventId = this.store.append(turn.session.id, 'system', 'turn_error',
               { ...failure, createdAt: terminalCreatedAt }, undefined, terminalCreatedAt);
+            if (handoffRelease) {
+              this.store.releaseSendingHandoffSelections(
+                turn.session.id, handoffRelease.selectedIds, turn.turnId);
+            }
+            return eventId;
           });
         }
         this.publish('turn_metrics', metrics);
@@ -2827,6 +2872,7 @@ export class AgentLoop {
         }
         const result = await this.writer.commitTurn(this.store, failure ?? event, {
           events: this.outputEvents(turn, text, reasoning, stepLimitReached), stats,
+          ...(handoffRelease ? { releaseHandoffSelections: handoffRelease } : {}),
         });
         terminalEventId = result.eventId;
         terminalCreatedAt = result.createdAt;
@@ -2843,8 +2889,13 @@ export class AgentLoop {
         this.persistOutput(turn, text, reasoning, stepLimitReached);
         this.store.updateSessionStats(turn.session.id, stats);
         terminalCreatedAt = new Date().toISOString();
-        return this.store.append(turn.session.id, 'system', 'turn_completed',
+        const eventId = this.store.append(turn.session.id, 'system', 'turn_completed',
           { ...event, createdAt: terminalCreatedAt }, undefined, terminalCreatedAt);
+        if (handoffRelease) {
+          this.store.releaseSendingHandoffSelections(
+            turn.session.id, handoffRelease.selectedIds, turn.turnId);
+        }
+        return eventId;
       });
     }
     this.publish('turn_metrics', metrics);

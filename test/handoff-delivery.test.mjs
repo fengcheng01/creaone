@@ -812,6 +812,84 @@ test('内置引擎送达标记同步落盘，delivered 回调返回后立即查�
     '崩溃对账不得把已同步确认的交接项回 pending 重发');
 });
 
+test('外部轮次未送达即失败时，交接项随终态同一事务结算，turn_error 发布瞬间不再 sending', { timeout: 10_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-external-undelivered-terminal-'));
+  const store = new Store(home);
+  const writer = new DatabaseWriter(home);
+  const events = [];
+  let session;
+  let currentTurnId;
+  let statusAtTerminal;
+  const fakeExternal = {
+    id: 'codex',
+    name: 'Codex',
+    kind: 'cli',
+    capabilities: { canBeMaster: false },
+    async probe(config) { return { id: 'codex', defaultModel: config.defaultModel || 'fake-model' }; },
+    async run(_request, callbacks) {
+      callbacks.bind('unsent-thread');
+      throw new Error('发送前断线');
+    },
+  };
+  const router = new SessionRouter({
+    store,
+    writer,
+    native: {
+      id: NATIVE_HARNESS, name: '内置', capabilities: {},
+      loop: { isActive: () => false, close: async () => {} },
+    },
+    registry: {
+      get: id => (id === 'codex' ? fakeExternal : undefined),
+      resolveExecutable: () => process.execPath,
+      resolveExecutableAsync: async () => process.execPath,
+      modelContextWindow: () => undefined,
+      rememberContextWindow: () => {},
+      close: async () => {},
+    },
+    checkpoints: { hasRepo: async () => false, create: async () => undefined },
+    snapshots: { home, watchExternal: () => ({ finish: async () => [] }) },
+    gate: { rejectAll: () => {} },
+    publish: (type, payload) => {
+      events.push({ type, payload });
+      if (type === 'turn_error' && payload.sessionId === session.id && payload.turnId === currentTurnId) {
+        // 终态回调就是界面刷新交接卡的信号；此刻仍为 sending 会让待核对提示消失。
+        statusAtTerminal = store.handoffSelection(session.id, 'codex', 'terminal-release-selection')?.status;
+      }
+    },
+    titles: { schedule() {}, prime() {}, waitIdle: async () => {} },
+  });
+  t.after(async () => {
+    await router.close();
+    await writer.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  session = store.createSession({
+    workspaceId: PERSONAL_WORKSPACE_ID, harnessId: 'codex', title: '终态交接原子结算',
+  });
+  store.append(session.id, 'user', 'user_message', {
+    turnId: 'history-turn', content: '需要保留的约束',
+  });
+  const sourceSeq = store.latestEventSeq(session.id);
+  store.replacePendingHandoffSelection({
+    id: 'terminal-release-selection', sessionId: session.id, harnessId: 'codex',
+    kind: 'excerpt', sourceSeq, round: 1, sourceTurnId: 'history-turn',
+    label: '交接摘录', preview: '需要保留的约束',
+    payload: { excerpt: '需要保留的约束', role: 'user' },
+    status: 'pending', createdAt: new Date().toISOString(),
+  });
+  const started = router.start(session.id, { harnessId: 'codex', content: '继续处理' });
+  currentTurnId = started.turnId;
+  await started.ready;
+  for (let attempt = 0; attempt < 200 && statusAtTerminal === undefined; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(statusAtTerminal, 'paused',
+    'turn_error 发布时交接项必须已原子结算为待核对，不能仍停留在 sending');
+  assert.equal(store.handoffSelection(session.id, 'codex', 'terminal-release-selection')?.status, 'paused');
+});
+
 test('明确未发送回 pending 自动重注，普通断线保留待核对不自动重发', { timeout: 20_000 }, async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-handoff-explicit-unsent-')));
   let runtime;

@@ -1948,6 +1948,7 @@ export class SessionRouter {
               emit: () => {},
             }, {
               controller, beforeTurn, afterTurn, history,
+              handoffSelectionIds: selectedIds,
               startedAt: executionStartedAt,
               ...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
               precommitted: { session: next, userEventId: localUserEventId },
@@ -1976,6 +1977,7 @@ export class SessionRouter {
               emit: () => {},
             }, {
               controller, onAccept, beforeTurn, afterTurn, history, orchestration,
+              handoffSelectionIds: selectedIds,
               startedAt: executionStartedAt,
               ...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
             });
@@ -2007,6 +2009,7 @@ export class SessionRouter {
         },
           {
             controller, onAccept, beforeTurn, afterTurn, history, orchestration,
+            handoffSelectionIds: selectedIds,
             startedAt: executionStartedAt,
             budgetContext: turnBudgetContext,
             ...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
@@ -2024,18 +2027,24 @@ export class SessionRouter {
       throw error;
     }
     let turnFailed = false;
-    const completion = task.catch(error => {
+    const completion = task.catch(async error => {
       turnFailed = true;
+      // 异常在终态提交前逃逸时，先释放本轮未送达交接项再广播错误；
+      // 正常终态路径已把释放与 turn_completed/turn_error 写在同一事务，不会走到这里。
+      if (selectedIds.length && !active.delivered) {
+        try {
+          if (this.writer) {
+            await this.writer.run({ type: 'releaseHandoffSelections', sessionId: id, selectedIds, turnId });
+          } else {
+            this.store.releaseSendingHandoffSelections(id, selectedIds, turnId);
+          }
+        } catch {
+          // 保留原始轮次错误；待核对项仍可按已持久化的轮次证据恢复。
+        }
+      }
       const failure = { sessionId: id, turnId, ...this.errorPayload(error) };
       this.publish('turn_error', failure, undefined, undefined, new Date().toISOString());
     }).finally(() => {
-      if (selectedIds.length && !active.delivered) {
-        if (this.writer) {
-          this.writer.enqueue({ type: 'releaseHandoffSelections', sessionId: id, selectedIds, turnId });
-        } else {
-          this.store.releaseSendingHandoffSelections(id, selectedIds, turnId);
-        }
-      }
       release?.();
       releaseExternalTurn?.();
       const beforeRelease = deferredCheckpointPending
@@ -3364,6 +3373,8 @@ export class SessionRouter {
           ...(delivered ? { stats } : {}),
           ...(delivered && options.selectedIds.length ? {
             markHandoffDelivered: { selectedIds: options.selectedIds, turnId: scope.turnId },
+          } : !delivered && options.selectedIds.length ? {
+            releaseHandoffSelections: { selectedIds: options.selectedIds, turnId: scope.turnId },
           } : {}),
           ...(boundId ? {
             harnessBinding: {
@@ -3416,6 +3427,9 @@ export class SessionRouter {
               deliveredThroughSeq());
           }
           this.store.markHandoffSelectionsDelivered(sessionId, options.selectedIds, scope.turnId);
+        } else if (options.selectedIds.length) {
+          // 与终态同一事务释放未送达交接项，终态对外可见时交接卡不会再停留在 sending。
+          this.store.releaseSendingHandoffSelections(sessionId, options.selectedIds, scope.turnId);
         }
         let recordedIncomplete = false;
         if (completedSource && !sourceCheckDeferred) {

@@ -8,7 +8,7 @@ import { MockLanguageModelV3, simulateReadableStream } from 'ai/test';
 import { AgentLoop } from '../src/runtime/agent-loop.ts';
 import { resolveDefaultMaxOutputTokens } from '../src/runtime/models.ts';
 import { summarizeToolAction } from '../src/runtime/orchestrator.ts';
-import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
+import { NATIVE_HARNESS, PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { Store } from '../src/storage/db.ts';
 import { DatabaseWriter } from '../src/storage/database-writer.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
@@ -90,6 +90,40 @@ function promptText(call) {
     .flatMap(item => typeof item.content === 'string' ? [item.content]
       : item.content.filter(part => part.type === 'text').map(part => part.text)).join('\n');
 }
+
+test('内置轮次在确认送达前失败时，交接项随 turn_error 同一事务结算', { timeout: 20_000 }, async t => {
+  const model = new MockLanguageModelV3({
+    doStream: async () => { throw new Error('模型调用失败'); },
+  });
+  const { agent, store, session, emitter } = setup(
+    t, model, undefined, undefined, false, 128_000, true,
+  );
+  const turnId = 'native-undelivered-turn';
+  const selectionId = 'native-undelivered-selection';
+  store.append(session.id, 'user', 'user_message', {
+    turnId: 'history-turn', content: '需要继续核对的约束',
+  });
+  const sourceSeq = store.latestEventSeq(session.id);
+  store.replacePendingHandoffSelection({
+    id: selectionId, sessionId: session.id, harnessId: NATIVE_HARNESS,
+    kind: 'excerpt', sourceSeq, round: 1, sourceTurnId: 'history-turn',
+    label: '交接摘录', preview: '需要继续核对的约束',
+    payload: { excerpt: '需要继续核对的约束', role: 'user' },
+    status: 'pending', createdAt: new Date().toISOString(),
+  });
+  store.claimPendingHandoffSelections(session.id, NATIVE_HARNESS, [selectionId], turnId);
+  let statusAtTerminal;
+  emitter.on('terminal', event => {
+    if (event.type === 'turn_error' && event.data?.turnId === turnId) {
+      statusAtTerminal = store.handoffSelection(session.id, NATIVE_HARNESS, selectionId)?.status;
+    }
+  });
+  agent.start(session.id, { content: '继续处理' }, { turnId, handoffSelectionIds: [selectionId] });
+  await agent.waitForTurn(session.id);
+  assert.equal(statusAtTerminal, 'paused',
+    'turn_error 发布时交接项必须已与终态一同结算为待核对，不能停留在 sending');
+  assert.equal(store.handoffSelection(session.id, NATIVE_HARNESS, selectionId)?.status, 'paused');
+});
 
 test('长回复后继续核验时最终请求保留原目标、轮中纠正和末尾进展', async t => {
   for (const size of [4096, 8192, 16384]) for (const length of [20000, 40000]) {

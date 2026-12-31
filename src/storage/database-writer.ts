@@ -389,7 +389,9 @@ export class DatabaseWriter {
       const pending = { turnId, createdAt, message: failure.message };
       store.pendingTurnErrors.set(sessionId, pending);
       await this.saveTurnError({
-        type: 'recoverTurnError', sessionId, output, failure, eventId, createdAt,
+        type: 'recoverTurnError', sessionId, output, failure,
+        ...(batch.releaseHandoffSelections ? { releaseHandoffSelections: batch.releaseHandoffSelections } : {}),
+        eventId, createdAt,
       }, () => {
         if (store.pendingTurnErrors.get(sessionId) === pending) store.pendingTurnErrors.delete(sessionId);
       });

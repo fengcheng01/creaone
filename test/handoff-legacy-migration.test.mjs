@@ -25,8 +25,12 @@ function insertSelection(store, {
   JSON.stringify(payload), status, turnId, '2026-01-01T00:00:00.000Z', deliveredAt);
 }
 
-function cleanupHome(t, home) {
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+function cleanupHome(t, home, ...closers) {
+  t.after(async () => {
+    // Windows 上未关闭的 SQLite 会持有目录句柄，必须先释放连接再删除临时目录。
+    for (const close of closers.reverse()) await close();
+    rmSync(home, { recursive: true, force: true });
+  });
 }
 
 test('升级一次性暂停旧待发送交接项，保留终态和历史，二次启动不暂停新项', t => {
@@ -471,9 +475,8 @@ test('conversationEvents 先对完整字段脱敏，再按字节裁剪摘要与�
 
 test('sending 交接孤儿仅有用户消息时对账回 pending 并可重新 claim', t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-handoff-sending-orphan-'));
-  cleanupHome(t, home);
   const store = new Store(home);
-  t.after(() => store.close());
+  cleanupHome(t, home, () => store.close());
   const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: 'sending 孤儿' }).id;
   store.append(sessionId, 'user', 'user_message', { turnId: 'orphan-turn', content: '已落库但未确认送达' });
   insertSelection(store, {
@@ -494,9 +497,8 @@ test('sending 交接孤儿仅有用户消息时对账回 pending 并可重新 cl
 
 test('sending 交接孤儿按完成与报错证据分级对账且重复执行幂等', t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-handoff-sending-evidence-'));
-  cleanupHome(t, home);
   const store = new Store(home);
-  t.after(() => store.close());
+  cleanupHome(t, home, () => store.close());
   const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: 'sending 证据分级' }).id;
   store.append(sessionId, 'user', 'user_message', { turnId: 'done-turn', content: '已完成轮次' });
   store.append(sessionId, 'system', 'turn_completed', { sessionId, turnId: 'done-turn' });
@@ -533,7 +535,6 @@ test('sending 交接孤儿按完成与报错证据分级对账且重复执行幂
 
 test('旧库 delivered 游标按 completed 回填，save 传小值不回退且换线程收敛 completed', t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-delivered-cursor-migration-'));
-  cleanupHome(t, home);
   const initial = new Store(home);
   const sessionId = initial.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: '双游标迁移' }).id;
   initial.saveHarnessBinding(sessionId, 'codex', {
@@ -544,7 +545,7 @@ test('旧库 delivered 游标按 completed 回填，save 传小值不回退且�
   initial.close();
 
   const store = new Store(home);
-  t.after(() => store.close());
+  cleanupHome(t, home, () => store.close());
   assert.deepEqual(
     (({ externalSessionId, lastSyncedSeq, deliveredThroughSeq }) =>
       ({ externalSessionId, lastSyncedSeq, deliveredThroughSeq }))(store.harnessBinding(sessionId, 'codex')),
@@ -579,9 +580,8 @@ test('旧库 delivered 游标按 completed 回填，save 传小值不回退且�
 
 test('送达游标已落盘但交接状态未确认时对账收敛为已送达，不回 pending 重发', t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-handoff-delivered-crash-'));
-  cleanupHome(t, home);
   const store = new Store(home);
-  t.after(() => store.close());
+  cleanupHome(t, home, () => store.close());
   const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: '送达崩溃窗口' }).id;
   store.append(sessionId, 'user', 'user_message', { turnId: 'delivered-turn', content: '已送达轮次原文' });
   const deliveredUserSeq = store.latestEventSeq(sessionId);
@@ -617,9 +617,8 @@ test('送达游标已落盘但交接状态未确认时对账收敛为已送达�
 
 test('送达回执与交接状态同一事务提交，交接写入失败时游标不落盘', t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-handoff-delivery-atomic-'));
-  cleanupHome(t, home);
   const store = new Store(home);
-  t.after(() => store.close());
+  cleanupHome(t, home, () => store.close());
   const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: '送达原子提交' }).id;
   store.append(sessionId, 'user', 'user_message', { turnId: 'atomic-turn', content: '原子送达轮次' });
   const userSeq = store.latestEventSeq(sessionId);
@@ -651,9 +650,8 @@ test('送达回执与交接状态同一事务提交，交接写入失败时游�
 
 test('outcome_unknown 交接项对账与释放均保留待核对，确知未送达才回 pending', t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-handoff-unknown-'));
-  cleanupHome(t, home);
   const store = new Store(home);
-  t.after(() => store.close());
+  cleanupHome(t, home, () => store.close());
   const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: '送达未知' }).id;
   const unknownError = turnId => store.append(sessionId, 'system', 'turn_error', {
     sessionId, turnId, code: 50001, message: '引擎断开，结果未知',
@@ -803,9 +801,8 @@ test('重启对账后 outcome_unknown 交接摘录不随下一条消息重复注
 
 test('交接送达三态：已开始无回执无终态待核对，确知未送达回 pending，确认送达不重发', t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-handoff-three-state-'));
-  cleanupHome(t, home);
   const store = new Store(home);
-  t.after(() => store.close());
+  cleanupHome(t, home, () => store.close());
   const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: '交接三态' }).id;
   const seed = (id, turnId, events) => {
     store.append(sessionId, 'user', 'user_message', { turnId, content: id });
