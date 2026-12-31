@@ -33,6 +33,7 @@ import {
   workflowPlanDigest as planDigest,
   workflowPlanIsApproved as planIsApproved,
   workflowReviewDecision,
+  workflowReviewEvidenceIsCurrent,
 } from '../../common/workflow-review-decision.ts';
 import { validateWorkflowGraph, workflowControlNode, workflowRoleNode } from '../shared/workflow-graph.ts';
 import type { Store, WorkflowRunPatch } from '../storage/db.ts';
@@ -3124,8 +3125,7 @@ export class WorkflowPipelineEngine {
 
   // 将专项结果与综合审测合为一轮。任一节点未完成都不产生可交付的审测记录。
   private async reviewReuseState(execution: Execution, review?: WorkflowReviewRound): Promise<ReviewReuseState> {
-    if (!review?.workspaceFingerprint || review.workspaceVerification?.status === 'changed' ||
-        review.workspaceVerification?.status === 'unverified') return 'unverified';
+    if (!review || !workflowReviewEvidenceIsCurrent(execution.run, review)) return 'unverified';
     if (!await this.reviewHasReusableEvidence(execution.run, review)) return 'unverified';
     const rootPath = this.store.workspace(execution.run.workspaceId).rootPath;
     const scope = review.workspaceVerification?.scope ?? 'workspace';
@@ -3652,7 +3652,8 @@ export class WorkflowPipelineEngine {
       // 返工已经修改工作区时，待返工审测的工作区摘要必然与审测当时不同。
       // 这里只核验旧结论是否属于当前契约与当前审测节点，证据有效就保留问题清单；
       // 不能把这个正常变化误判成审测失效，否则恢复后会重新审测当前半成品并丢掉待修项。
-      const evidenceCurrent = await this.reviewHasReusableEvidence(execution.run, saved, false);
+      const evidenceCurrent = workflowReviewEvidenceIsCurrent(execution.run, saved) &&
+        await this.reviewHasReusableEvidence(execution.run, saved, false);
       const last = evidenceCurrent ? saved : await this.currentReviewForRecovery(execution, saved);
       if (evidenceCurrent) {
         this.noteRecoveryCheck(execution, {
