@@ -1358,9 +1358,13 @@ export class AgentLoop {
         if (mandatoryCost > inputCapacity) {
           throw new ApiError(40901, `目标模型输入预算不足：系统提示、核心工具定义、摘要与本轮输入预计占用 ${mandatoryCost} tokens，输入上限为 ${inputCapacity}。请缩短本轮消息、附件、减少同时启用的插件或切换更大窗口模型`);
         }
-        // 未声明上限的大窗口模型保留上游默认值，避免硬截断至 2048；已声明上限或窗口吃紧时限制在预留额度内。
+        // 未声明上限的大窗口模型保留上游默认值；已声明上限且剩余空间充足时透传完整输出规格，
+        // 避免被 0.2 比例或默认 8192 预留人为压低。
         if (budgetMode === 'total' && (originalMaxOutputTokens !== undefined || contextWindow <= 16_384)) {
-          maxOutputTokens = outputReserve;
+          const remainingForOutput = Math.max(0, contextWindow - mandatoryCost);
+          maxOutputTokens = originalMaxOutputTokens !== undefined
+            ? (remainingForOutput >= originalMaxOutputTokens ? originalMaxOutputTokens : Math.max(1, remainingForOutput))
+            : outputReserve;
         }
         const historyBudget = inputCapacity - mandatoryCost;
         history = fitHistoryToBudget(fullHistory, historyBudget);

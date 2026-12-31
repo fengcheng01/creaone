@@ -931,10 +931,12 @@ export class Models {
     return resolveContextWindowResolution({
       modelId: id,
       userOverride: specOverride?.totalContextWindow ?? overrides[id],
+      userMaxInputTokens: specOverride?.maxInputTokens,
+      userMaxOutputTokens: specOverride?.maxOutputTokens,
       providerDefault: overrides['*'],
       discovered: this.discoveredMetadata(selection),
       provider: { name: provider.name, baseUrl: effectiveBaseUrl },
-      defaultMaxOutputTokens: specOverride?.maxOutputTokens ?? resolveDefaultMaxOutputTokens({
+      defaultMaxOutputTokens: resolveDefaultMaxOutputTokens({
         ...selection,
         protocol: selection.transport?.protocol,
       }),
@@ -1148,7 +1150,18 @@ export class Models {
     }
     const latestProvider = this.store.provider(providerId);
     const lifecycle = this.store.modelLifecycleStates(providerId)[modelId] ?? { availability: 'available' as const, hidden: false };
-    const selection: ModelSelection = { id: modelId, provider: latestProvider };
+    const selection: ModelSelection = {
+      id: modelId,
+      provider: latestProvider,
+      ...(input.connectionId ? {
+        transport: {
+          baseUrl: latestProvider.baseUrl,
+          protocol: providerWireProtocol(latestProvider.apiType),
+          authMode: this.defaultAuthMode(latestProvider.apiType),
+          connectionId: input.connectionId,
+        },
+      } : {}),
+    };
     return {
       identity: { providerId, ...(input.connectionId ? { connectionId: input.connectionId } : {}), modelId },
       providerName: latestProvider.name,
@@ -1188,7 +1201,18 @@ export class Models {
       this.store.saveModelPricingConfig(providerId, modelId, next, connectionId);
     }
     const lifecycle = this.store.modelLifecycleStates(providerId)[modelId] ?? { availability: 'available' as const, hidden: false };
-    const selection: ModelSelection = { id: modelId, provider };
+    const selection: ModelSelection = {
+      id: modelId,
+      provider,
+      ...(input.connectionId ? {
+        transport: {
+          baseUrl: provider.baseUrl,
+          protocol: providerWireProtocol(provider.apiType),
+          authMode: this.defaultAuthMode(provider.apiType),
+          connectionId: input.connectionId,
+        },
+      } : {}),
+    };
     return {
       identity: { providerId, ...(input.connectionId ? { connectionId: input.connectionId } : {}), modelId },
       providerName: provider.name,

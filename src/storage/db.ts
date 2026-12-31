@@ -4666,7 +4666,7 @@ export class Store extends DatabaseConnection {
       JSON.stringify(overrides));
   }
 
-  /** 写入或清除（tokens=0）单个模型的上下文窗口手动覆盖 */
+  /** 写入或清除（tokens=0）单个模型的上下文窗口手动覆盖，并同步更新新表 model_spec_overrides 中对应分桶避免锁死。 */
   setModelContextOverride(providerId: string, modelId: string, tokens: number) {
     return this.transaction(() => {
       const overrides = this.modelContextOverrides();
@@ -4677,6 +4677,47 @@ export class Store extends DatabaseConnection {
       if (Object.keys(models).length) overrides[providerId] = models;
       else delete overrides[providerId];
       this.saveModelContextOverrides(overrides);
+      if (modelId !== '*') {
+        const row = this.get<{ json: string }>(
+          "SELECT override_json AS json FROM model_spec_overrides WHERE provider_id=? AND connection_id='provider' AND model_id=?",
+          providerId, modelId,
+        );
+        if (row) {
+          try {
+            const current = JSON.parse(row.json) as ModelSpecOverrideRecord;
+            const locked = new Set(current.lockedFields ?? []);
+            const next: ModelSpecOverrideRecord = { ...current };
+            if (value === undefined) {
+              delete next.totalContextWindow;
+              locked.delete('totalContextWindow');
+            } else {
+              next.totalContextWindow = value;
+              locked.add('totalContextWindow');
+            }
+            next.lockedFields = [...locked];
+            const hasRemaining = next.totalContextWindow !== undefined
+              || next.maxInputTokens !== undefined
+              || next.maxOutputTokens !== undefined
+              || next.supportsVision !== undefined
+              || next.supportsTools !== undefined
+              || next.supportsStructuredOutput !== undefined
+              || next.supportsReasoning !== undefined
+              || next.reasoningLevels !== undefined
+              || next.lockedFields.length > 0;
+            if (!hasRemaining) {
+              this.run(
+                "DELETE FROM model_spec_overrides WHERE provider_id=? AND connection_id='provider' AND model_id=?",
+                providerId, modelId,
+              );
+            } else {
+              this.run(
+                "UPDATE model_spec_overrides SET override_json=?, updated_at=? WHERE provider_id=? AND connection_id='provider' AND model_id=?",
+                JSON.stringify({ ...next, updatedAt: new Date().toISOString() }), new Date().toISOString(), providerId, modelId,
+              );
+            }
+          } catch { /* 旧 JSON 无法解析时不阻塞主覆盖写入 */ }
+        }
+      }
       return overrides;
     });
   }
