@@ -8,6 +8,7 @@ import { stream } from '../scripts/verify-smoke.mjs';
 import { SessionRouter } from '../src/runtime/harnesses/session-router.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { Store } from '../src/storage/db.ts';
+import { DatabaseWriter } from '../src/storage/database-writer.ts';
 import { NATIVE_HARNESS, PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 
 test('交接结果只在目标送达后产生，并区分新线程、续接与回退', { timeout: 40_000 }, async t => {
@@ -710,4 +711,92 @@ test('续接回退后未绑定新 ID 时终态不把失效旧 ID 绑回、不推
   // 否则下轮会误以为历史已同步进失效线程。binding 行本身保留待下轮回退再处理。
   assert.equal(after.lastSyncedSeq, before.lastSyncedSeq);
   assert.equal(after.deliveredThroughSeq, before.deliveredThroughSeq);
+});
+
+test('内置引擎送达标记同步落盘，delivered 回调返回后立即查库已确认', { timeout: 10_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-native-handoff-sync-'));
+  const store = new Store(home);
+  const writer = new DatabaseWriter(home);
+  const events = [];
+  let statusAtDelivered;
+  const session = store.createSession({
+    workspaceId: PERSONAL_WORKSPACE_ID,
+    harnessId: 'codex',
+    title: '内置送达同步标记',
+  });
+  store.append(session.id, 'user', 'user_message', { turnId: 'external-turn', content: '外部历史问题' });
+  store.append(session.id, 'assistant', 'assistant_message', { turnId: 'external-turn', content: '外部历史回答' });
+  const native = {
+    id: NATIVE_HARNESS,
+    name: 'CreaOne 内置',
+    capabilities: {},
+    loop: { isActive: () => false, close: async () => {} },
+    select: () => ({
+      id: 'native-model',
+      provider: {
+        id: 'native-provider', name: '本地模型', apiType: 'openai-compatible',
+        baseUrl: 'http://127.0.0.1/v1', models: ['native-model'],
+      },
+    }),
+    async run(request, callbacks, options) {
+      await options?.beforeTurn?.();
+      options?.onAccept?.({
+        turnId: request.turnId, content: request.input.content, attachedFiles: [], attachments: [],
+      });
+      store.append(session.id, 'user', 'user_message', {
+        turnId: request.turnId, content: request.input.content,
+      });
+      callbacks.delivered?.();
+      // 崩溃窗口断言：delivered 返回的同一同步点查库，标记必须已落盘，
+      // 不能仍停留在 writer 异步队列里等进程中断后被对账回 pending 重发。
+      statusAtDelivered = store.handoffSelection(session.id, NATIVE_HARNESS, 'native-selection')?.status;
+      callbacks.bind?.(session.id);
+    },
+  };
+  const router = new SessionRouter({
+    store,
+    writer,
+    native,
+    registry: {
+      get: () => native,
+      modelContextWindow: () => undefined,
+      close: async () => {},
+    },
+    checkpoints: {},
+    snapshots: { home },
+    gate: {},
+    publish: (type, payload) => events.push({ type, payload }),
+    titles: { schedule() {}, prime() {}, waitIdle: async () => {} },
+  });
+  t.after(async () => {
+    await router.close();
+    await writer.close().catch(() => {});
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  router.switchHarness(session.id, {
+    harnessId: NATIVE_HARNESS, modelId: 'native-model',
+    providerId: 'native-provider', modelSource: 'native',
+  });
+  store.replacePendingHandoffSelection({
+    id: 'native-selection', sessionId: session.id, harnessId: NATIVE_HARNESS,
+    kind: 'excerpt', sourceSeq: 1, round: 1, sourceTurnId: 'external-turn',
+    label: '交接摘录', preview: '外部历史问题',
+    payload: { excerpt: '外部历史问题', role: 'user' },
+    status: 'pending', createdAt: new Date().toISOString(),
+  });
+  const started = router.start(session.id, { content: '在内置线程继续' });
+  await started.ready;
+  for (let attempt = 0; attempt < 100 && statusAtDelivered === undefined; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(statusAtDelivered, 'delivered',
+    '内置引擎 delivered 标记必须同步落盘，不得经 writer 异步队列');
+  const delivered = store.handoffSelection(session.id, NATIVE_HARNESS, 'native-selection');
+  assert.equal(delivered.status, 'delivered');
+  assert.ok(delivered.deliveredAt);
+  store.recoverSendingHandoffSelections(session.id);
+  assert.equal(store.handoffSelection(session.id, NATIVE_HARNESS, 'native-selection').status, 'delivered',
+    '崩溃对账不得把已同步确认的交接项回 pending 重发');
 });

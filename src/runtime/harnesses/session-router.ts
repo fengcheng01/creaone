@@ -1578,6 +1578,20 @@ export class SessionRouter {
       delivered: false, steerQueue: Promise.resolve(),
       ...(external ? { acceptsInstruction: acceptsExternalInstruction } : {}),
     };
+    // 内置引擎送达标记与外部引擎同等语义：delivered 回调内同步直写主连接落盘，
+    // 不经 writer 异步队列，避免标记未落盘时崩溃被对账回 pending 重复注入；
+    // 直写失败才退回 writer 队列兜底，不打断轮次。
+    const markNativeDelivered = () => {
+      active.delivered = true;
+      if (selectedIds.length) {
+        try {
+          this.store.markHandoffSelectionsDelivered(id, selectedIds, turnId);
+        } catch {
+          this.writer?.enqueue({ type: 'markHandoffDelivered', sessionId: id, selectedIds, turnId });
+        }
+      }
+      emitHandoffResult();
+    };
     let task: Promise<void>;
     let release: (() => void) | undefined;
     let releaseWorkspace: (() => void) | undefined;
@@ -1894,13 +1908,7 @@ export class SessionRouter {
           try {
             const running = this.native.run(request, {
               bind: synchronize,
-              delivered: () => {
-                active.delivered = true;
-                if (selectedIds.length) {
-                  this.writer!.enqueue({ type: 'markHandoffDelivered', sessionId: id, selectedIds, turnId });
-                }
-                emitHandoffResult();
-              },
+              delivered: markNativeDelivered,
               approve: () => false,
               emit: () => {},
             }, {
@@ -1928,17 +1936,7 @@ export class SessionRouter {
             controller.signal.throwIfAborted();
             const running = this.native.run(request, {
               bind: synchronize,
-              delivered: () => {
-                active.delivered = true;
-                if (selectedIds.length) {
-                  if (this.writer) {
-                    this.writer.enqueue({ type: 'markHandoffDelivered', sessionId: id, selectedIds, turnId });
-                  } else {
-                    this.store.markHandoffSelectionsDelivered(id, selectedIds, turnId);
-                  }
-                }
-                emitHandoffResult();
-              },
+              delivered: markNativeDelivered,
               approve: () => false,
               emit: () => {},
             }, {
@@ -1968,17 +1966,7 @@ export class SessionRouter {
       } else {
         task = this.native.run(request, {
           bind: synchronize,
-          delivered: () => {
-            active.delivered = true;
-            if (selectedIds.length) {
-              if (this.writer) {
-                this.writer.enqueue({ type: 'markHandoffDelivered', sessionId: id, selectedIds, turnId });
-              } else {
-                this.store.markHandoffSelectionsDelivered(id, selectedIds, turnId);
-              }
-            }
-            emitHandoffResult();
-          },
+          delivered: markNativeDelivered,
           approve: () => false,
           emit: () => {},
         },

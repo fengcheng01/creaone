@@ -641,3 +641,147 @@ test('送达回执与交接状态同一事务提交，交接写入失败时游�
   assert.equal(delivered.status, 'delivered');
   assert.ok(delivered.deliveredAt);
 });
+
+test('outcome_unknown 交接项对账与释放均保留待核对，确知未送达才回 pending', t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-handoff-unknown-'));
+  cleanupHome(t, home);
+  const store = new Store(home);
+  t.after(() => store.close());
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: '送达未知' }).id;
+  const unknownError = turnId => store.append(sessionId, 'system', 'turn_error', {
+    sessionId, turnId, code: 50001, message: '引擎断开，结果未知',
+    outcomeStatus: 'outcome_unknown', errorCategory: 'outcome_unknown', sideEffectsObserved: true,
+  });
+  // 对账路径：sending + outcome_unknown，无送达证据也不得回 pending 重发。
+  store.append(sessionId, 'user', 'user_message', { turnId: 'unknown-turn', content: '结果未知轮次' });
+  unknownError('unknown-turn');
+  // 进程内释放路径：轮末 finally release 同样不得把送达未知当未送达。
+  store.append(sessionId, 'user', 'user_message', { turnId: 'unknown-release-turn', content: '释放时结果未知' });
+  unknownError('unknown-release-turn');
+  // 确知未送达：明确失败且确认零执行，仍回 pending 可重新 claim。
+  store.append(sessionId, 'user', 'user_message', { turnId: 'failed-turn', content: '明确失败轮次' });
+  store.append(sessionId, 'system', 'turn_error', {
+    sessionId, turnId: 'failed-turn', code: 50001, message: '发送前断开',
+    outcomeStatus: 'failed', confirmedZeroExecution: true,
+  });
+  store.append(sessionId, 'user', 'user_message', { turnId: 'failed-release-turn', content: '释放时明确失败' });
+  store.append(sessionId, 'system', 'turn_error', {
+    sessionId, turnId: 'failed-release-turn', code: 50001, message: '发送前断开',
+    outcomeStatus: 'failed', confirmedZeroExecution: true,
+  });
+  // 已有助手产出证明送达时，送达证据优先于 outcome_unknown 收敛为 delivered。
+  store.append(sessionId, 'user', 'user_message', { turnId: 'unknown-delivered-turn', content: '已有产出轮次' });
+  store.append(sessionId, 'assistant', 'assistant_message', { turnId: 'unknown-delivered-turn', content: '助手回复' });
+  unknownError('unknown-delivered-turn');
+  for (const [id, turnId] of [
+    ['unknown-orphan', 'unknown-turn'],
+    ['unknown-release', 'unknown-release-turn'],
+    ['failed-orphan', 'failed-turn'],
+    ['failed-release', 'failed-release-turn'],
+    ['unknown-delivered', 'unknown-delivered-turn'],
+  ]) {
+    insertSelection(store, {
+      id, sessionId, kind: 'excerpt', status: 'sending', turnId,
+      payload: { excerpt: '交接摘录', role: 'user' },
+    });
+  }
+
+  store.releaseSendingHandoffSelections(sessionId, ['unknown-release', 'failed-release'], 'unknown-release-turn');
+  store.releaseSendingHandoffSelections(sessionId, ['failed-release'], 'failed-release-turn');
+  store.recoverSendingHandoffSelections(sessionId);
+
+  const unknown = store.handoffSelection(sessionId, 'codex', 'unknown-orphan');
+  assert.equal(unknown.status, 'paused', 'outcome_unknown 对账后保留待核对，不得回 pending');
+  assert.equal(unknown.turnId, 'unknown-turn', '保留轮次证据供核对');
+  assert.equal(unknown.deliveredAt, null);
+  assert.equal(store.handoffSelection(sessionId, 'codex', 'unknown-release').status, 'paused',
+    'outcome_unknown 释放后保留待核对，不得回 pending');
+  assert.deepEqual(
+    (({ status, turnId }) => ({ status, turnId }))(store.handoffSelection(sessionId, 'codex', 'failed-orphan')),
+    { status: 'pending', turnId: null },
+  );
+  assert.deepEqual(
+    (({ status, turnId }) => ({ status, turnId }))(store.handoffSelection(sessionId, 'codex', 'failed-release')),
+    { status: 'pending', turnId: null },
+  );
+  assert.equal(store.handoffSelection(sessionId, 'codex', 'unknown-delivered').status, 'delivered');
+  // 待核对项不进入下次发送规划（只消费 pending），也不能被重新 claim 重复注入。
+  assert.deepEqual(
+    store.pendingHandoffSelections(sessionId, 'codex').map(item => item.id).sort(),
+    ['failed-orphan', 'failed-release'],
+  );
+  assert.throws(
+    () => store.claimPendingHandoffSelections(sessionId, 'codex', ['unknown-orphan'], 'next-turn'),
+    /暂停|待核对/u,
+  );
+  store.recoverSendingHandoffSelections(sessionId);
+  assert.equal(store.handoffSelection(sessionId, 'codex', 'unknown-orphan').status, 'paused', '重复对账幂等');
+});
+
+test('重启对账后 outcome_unknown 交接摘录不随下一条消息重复注入', { timeout: 20_000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-handoff-unknown-no-send-')));
+  let runtime;
+  t.after(async () => {
+    if (runtime) await runtime.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const excerpt = '送达未知摘录不得重复注入';
+  const initial = new Store(home);
+  let sessionId;
+  try {
+    sessionId = initial.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: '送达未知不重发' }).id;
+    initial.append(sessionId, 'user', 'user_message', { content: '旧历史问题', turnId: 'old-turn' });
+    initial.append(sessionId, 'assistant', 'assistant_message', { content: '旧历史回答', turnId: 'old-turn' });
+    initial.append(sessionId, 'user', 'user_message', { content: '结果未知的问题', turnId: 'unknown-turn' });
+    initial.append(sessionId, 'system', 'turn_started', { sessionId, turnId: 'unknown-turn' });
+    initial.append(sessionId, 'system', 'turn_error', {
+      sessionId, turnId: 'unknown-turn', code: 50001, message: '引擎断开，结果未知',
+      outcomeStatus: 'outcome_unknown', errorCategory: 'outcome_unknown', sideEffectsObserved: true,
+    });
+    insertSelection(initial, {
+      id: 'unknown-excerpt', sessionId, kind: 'excerpt', status: 'sending', turnId: 'unknown-turn',
+      payload: { excerpt, role: 'user' },
+    });
+  } finally {
+    initial.close();
+  }
+
+  const requests = [];
+  const codex = {
+    id: 'codex', name: 'Codex',
+    async probe(config) { return { id: 'codex', defaultModel: config.defaultModel || 'small' }; },
+    async run(request, callbacks) {
+      requests.push({
+        content: request.input.content,
+        attachments: request.input.attachments ?? [],
+        handoffPrefix: request.handoffPrefix ?? '',
+        systemAppend: request.systemAppend ?? '',
+      });
+      callbacks.bind('codex-thread');
+      callbacks.delivered?.();
+      callbacks.emit('text_delta', { delta: '完成' });
+    },
+  };
+  runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [codex] });
+  const { baseUrl, token } = runtime.config;
+  const api = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
+    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10_000),
+  })).json();
+  assert.equal((await api('/harnesses/codex/config', 'PATCH', { executablePath: process.execPath })).code, 0);
+  const accepted = await api(`/sessions/${sessionId}/messages`, 'POST', { harnessId: 'codex', content: '新消息' });
+  assert.equal(accepted.code, 0, accepted.message);
+  let terminal;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const { data: events } = await api(`/sessions/${sessionId}/events`);
+    terminal = events.find(event => event.payload.turnId === accepted.data.turnId &&
+      ['turn_completed', 'turn_error'].includes(event.type));
+    if (terminal) break;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(terminal?.type, 'turn_completed');
+  assert.equal(requests.length, 1);
+  assert.doesNotMatch(requests[0].handoffPrefix, new RegExp(excerpt, 'u'));
+  assert.doesNotMatch(requests[0].systemAppend, new RegExp(excerpt, 'u'));
+  assert.equal((await api(`/sessions/${sessionId}/handoff-card?harnessId=codex`)).data.pending.length, 0);
+});

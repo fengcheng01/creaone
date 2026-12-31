@@ -277,6 +277,18 @@ export type SessionHarnessBinding = {
   receiverVersion: number;
   routeId?: string;
 };
+/** 交接项所属轮次存在 outcome_unknown 终态证据（送达与否未知）。 */
+const outcomeUnknownTurnEvidence = `EXISTS (
+  SELECT 1 FROM events
+  WHERE events.session_id=session_handoff_selections.session_id
+    AND events.type='turn_error'
+    AND json_valid(events.payload_json)
+    AND typeof(events.payload_json ->> 'turnId')='text'
+    AND events.payload_json ->> 'turnId'=session_handoff_selections.turn_id
+    AND (events.payload_json ->> 'outcomeStatus'='outcome_unknown'
+      OR events.payload_json ->> 'errorCategory'='outcome_unknown')
+)`;
+
 export type StoredHandoffSelection = SessionHandoffSelection & { payload: Record<string, unknown> };
 type HandoffSelectionRow = Omit<StoredHandoffSelection, 'payload'> & { payloadJson: string };
 /** 按连接隔离的 /models 元数据持久化记录。 */
@@ -1841,7 +1853,7 @@ export class Store extends DatabaseConnection {
         throw new ApiError(40901, current.status === 'sending'
           ? '交接内容已随本轮消息发出，正在等待接收确认'
           : current.status === 'delivered' ? '交接内容已送达'
-            : current.status === 'paused' ? '旧版待交接内容已暂停，不会再自动发送' : '交接内容已取消');
+            : current.status === 'paused' ? '交接内容已暂停待核对，不会再自动发送' : '交接内容已取消');
       }
     }
   }
@@ -1856,7 +1868,7 @@ export class Store extends DatabaseConnection {
     throw new ApiError(40901, current.status === 'sending'
       ? '交接内容已随本轮消息发出，不能再取消'
       : current.status === 'delivered' ? '交接内容已送达，不能再取消'
-        : current.status === 'paused' ? '旧版待交接内容已暂停，不会再自动发送' : '交接内容已取消');
+        : current.status === 'paused' ? '交接内容已暂停待核对，不会再自动发送' : '交接内容已取消');
   }
 
   markHandoffSelectionsDelivered(sessionId: string, ids: string[], turnId: string) {
@@ -1871,10 +1883,18 @@ export class Store extends DatabaseConnection {
     });
   }
 
+  /**
+   * 轮末释放 sending 交接项：确知未送达才回 pending 可重新 claim；
+   * 该轮 outcome_unknown 时送达与否未知，复用既有 paused 态保留待核对
+   * （保留 turn_id 证据、不进入发送规划），不得当未送达在下轮重复注入。
+   */
   releaseSendingHandoffSelections(sessionId: string, ids: string[], turnId: string) {
     if (!ids.length) return;
     this.transaction(() => {
       for (const id of ids) {
+        this.run(`UPDATE session_handoff_selections SET status='paused'
+          WHERE session_id=? AND id=? AND turn_id=? AND status='sending'
+            AND ${outcomeUnknownTurnEvidence}`, sessionId, id, turnId);
         this.run("UPDATE session_handoff_selections SET status='pending', turn_id=NULL " +
           "WHERE session_id=? AND id=? AND turn_id=? AND status='sending'", sessionId, id, turnId);
       }
@@ -1885,8 +1905,10 @@ export class Store extends DatabaseConnection {
    * sending 孤儿对账（进程中断、release 入队竞态后）：单事务内按该轮送达证据分级。
    * 有 turn_completed/assistant_message 证明接收方已产出，或同引擎 delivered 游标已覆盖
    * 该轮 user_message（送达回执已落盘、交接状态未确认的崩溃窗口），按已送达收敛，
-   * 不得回 pending 重发附件/摘录；无任何送达证据才回 pending 并清 turn_id，与现有
-   * at-least-once release 语义一致，下轮可重新 claim，不引入 uncertain 态。
+   * 不得回 pending 重发附件/摘录；该轮 outcome_unknown 时送达与否未知，复用既有
+   * paused 态保留待核对（保留 turn_id、不自动重发、不回 pending），与旧版暂停项
+   * 同一契约、无需迁移；确知未送达（无送达证据且非 outcome_unknown）才回 pending
+   * 并清 turn_id，与现有 at-least-once release 语义一致，下轮可重新 claim。
    * 调用方必须保证目标会话无活跃轮次（启动全量版在恢复中断轮次之前执行），
    * 保证游标证据只可能来自该轮本身而非后续轮次。
    */
@@ -1917,6 +1939,9 @@ export class Store extends DatabaseConnection {
               AND session_harness_bindings.delivered_through_seq >= events.seq
           )
         )`, now(), ...params);
+      this.run(`UPDATE session_handoff_selections SET status='paused'
+        WHERE status='sending'${scope} AND turn_id IS NOT NULL
+          AND ${outcomeUnknownTurnEvidence}`, ...params);
       this.run(`UPDATE session_handoff_selections SET status='pending', turn_id=NULL
         WHERE status='sending'${scope}`, ...params);
     });
