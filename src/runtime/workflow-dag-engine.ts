@@ -1347,6 +1347,7 @@ export class DagWorkflowEngine {
         return;
       }
       const output = task.summary ?? '';
+      // 展示层仅保留前 100 项文件变更摘要；进展判定必须依赖真实可核验内容证据，绝不依赖本字段。
       attempt.files = task.files.slice(0, 100).map(file => ({
         path: file.filePath, additions: file.additions, deletions: file.deletions,
       }));
@@ -1427,10 +1428,35 @@ export class DagWorkflowEngine {
             return;
           }
           const feedback = typeof parsed.reason === 'string' && parsed.reason.trim() ? parsed.reason.trim() : '审查要求修改';
-          const signature = this.reworkSignature(run, rule.id, targetId, feedback);
+          const targetNode = run.workflow.nodes.find(item => item.id === targetId);
+          const targetState = run.state.nodes[targetId];
+          const targetAttempt = [...(targetState?.attempts ?? [])].reverse().find(item => !item.invalidatedAt);
+          const evidence = await this.collectReworkArtifactEvidence(run, targetNode, targetAttempt);
+          // await 期间 run 状态可能已变更，重新读取以保持乐观锁 revision 一致。
+          run = this.run(runId);
+          if (['cancelled', 'completed'].includes(run.status)) return;
+          nodeState = run.state.nodes[nodeId];
+          attempt = nodeState.attempts.find(item => item.id === attemptId);
+          if (!attempt || attempt.invalidatedAt || nodeState.status !== 'running') return;
+          attempt.reviewDecision = decision;
+          attempt.finishedAt = now();
+          if (!evidence.verifiable) {
+            // 证据缺失时明确暂停待核对，禁止据此宣称“未变化”或自动通过。
+            attempt.status = 'completed';
+            attempt.output = output;
+            attempt.reworkTargetId = targetId;
+            nodeState.status = 'blocked';
+            nodeState.error = `产物证据缺失或无法核验，已暂停等待人工处理：${evidence.reason}`;
+            run.status = 'blocked';
+            run.error = `${node.title}：${nodeState.error}`;
+            this.save(run);
+            this.options.onSettled?.(run.sessionId, run.status);
+            return;
+          }
+          const signature = this.reworkSignature(run, rule.id, targetId, feedback, evidence.digest);
           const previousSignature = run.state.reworkSignatures?.[rule.id];
           if (previousSignature === signature) {
-            // 相同目标、意见、有效输入、产物与验证结果：无实际进展，保留证据并暂停等待人工处理。
+            // 相同目标、意见、有效输入、真实产物证据与验证结果：无实际进展，保留证据并暂停等待人工处理。
             attempt.status = 'completed';
             attempt.output = output;
             attempt.reworkTargetId = targetId;
@@ -2025,11 +2051,107 @@ export class DagWorkflowEngine {
     return run;
   }
 
-  /** 生成自动返工进度指纹：排除时间戳、请求 ID、轮次号等噪声，只保留可验证输入、产物与验证结果。 */
-  private reworkSignature(run: DagWorkflowRun, ruleId: string, targetId: string, feedback: string) {
+  /**
+   * 仅归一化明显运行噪声（轮次号、UUID、ISO 时间戳、毫秒耗时），保留代码与结构化内容中有语义的空白。
+   */
+  private normalizeRuntimeNoise(text: string): string {
+    return text
+      .replace(/第\s*\d+\s*轮/gu, '第 N 轮')
+      .replace(/\bround\s*[:#]?\s*\d+\b/giu, 'round N')
+      .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/giu, '<uuid>')
+      .replace(/\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\b/gu, '<ts>')
+      .replace(/\b\d+(?:\.\d+)?\s*ms\b/giu, '<ms>')
+      .trim();
+  }
+
+  /**
+   * P1-2：按节点类型收集真实可核验的产物内容证据。
+   * - serial_write：全工作区真实文件内容摘要（不截断 100 文件，不纳入自由文本摘要）；
+   * - worktree_write：任务候选树或已核验合并文件状态（不纳入自由文本摘要）；
+   * - read_only / 文本交付节点：归一化运行噪声但保留语义空白的有效输出。
+   */
+  private async collectReworkArtifactEvidence(
+    run: DagWorkflowRun,
+    node: DagNode | undefined,
+    attempt: DagRunState['nodes'][string]['attempts'][number] | undefined,
+  ): Promise<{ verifiable: true; digest: string } | { verifiable: false; reason: string }> {
+    if (!node || !attempt) {
+      return { verifiable: false, reason: '缺少目标节点或有效执行尝试记录' };
+    }
+    if (node.access === 'serial_write') {
+      const rootPath = this.store.workspace(run.workspaceId).rootPath;
+      if (!rootPath) return { verifiable: false, reason: '当前工作空间未绑定目录，无法核验磁盘文件变化' };
+      const captured = await captureWorkspaceFingerprint(rootPath, { ignoreRuntimeDb: true });
+      if (!captured.fingerprint) {
+        return { verifiable: false, reason: captured.reason || '无法读取工作区真实文件快照' };
+      }
+      return {
+        verifiable: true,
+        digest: createHash('sha256').update(JSON.stringify({
+          kind: 'serial_write_workspace',
+          rootHash: captured.fingerprint.digest,
+          files: captured.fingerprint.files,
+          bytes: captured.fingerprint.bytes,
+        })).digest('hex'),
+      };
+    }
+    if (node.access === 'worktree_write') {
+      const task = attempt.taskId ? this.store.agentTask(attempt.taskId) : undefined;
+      const candidateTree = task?.draft?.candidateTree;
+      if (candidateTree) {
+        return {
+          verifiable: true,
+          digest: createHash('sha256').update(JSON.stringify({
+            kind: 'worktree_candidate_tree',
+            candidateTree,
+            overrides: task?.draft?.overrides ?? [],
+          })).digest('hex'),
+        };
+      }
+      const mergedCredentials = Object.values(run.state.nodes)
+        .flatMap(state => state.attempts.filter(item => !item.invalidatedAt))
+        .flatMap(item => item.mergeCredentials ?? [])
+        .filter(cred => cred.sourceNodeId === node.id && (!attempt.taskId || cred.taskId === attempt.taskId));
+      if (mergedCredentials.length) {
+        const states = mergedCredentials
+          .flatMap(cred => cred.fileStates.map(s => ({
+            path: s.path, state: s.state, size: s.size ?? null, sha256: s.sha256 ?? null,
+          })))
+          .sort((a, b) => a.path.localeCompare(b.path));
+        if (states.length > 0 && states.every(item => item.state !== 'unverified')) {
+          return {
+            verifiable: true,
+            digest: createHash('sha256').update(JSON.stringify({ kind: 'worktree_merged_states', states })).digest('hex'),
+          };
+        }
+      }
+      // 隔离工作树尚未产出任何可核验凭证或候选树时，明确视为无法核验而非空变更。
+      return {
+        verifiable: false,
+        reason: task?.files?.length
+          ? '隔离工作树任务缺少候选树与已核验合并文件状态'
+          : '隔离工作树尝试缺少可复核的文件状态或候选树证据',
+      };
+    }
+    // 只读 / 文本交付节点：比较归一化运行噪声但保留有语义空白的有效输出。
+    return {
+      verifiable: true,
+      digest: createHash('sha256').update(JSON.stringify({
+        kind: 'text_output',
+        output: this.normalizeRuntimeNoise(attempt.output ?? ''),
+      })).digest('hex'),
+    };
+  }
+
+  /** 生成自动返工进度指纹：排除时间戳、请求 ID、轮次号等噪声，只保留可验证输入、真实产物证据与验证结果。 */
+  private reworkSignature(
+    run: DagWorkflowRun,
+    ruleId: string,
+    targetId: string,
+    feedback: string,
+    artifactDigest: string,
+  ) {
     const node = run.workflow.nodes.find(item => item.id === targetId);
-    const targetState = run.state.nodes[targetId];
-    const lastAttempt = [...(targetState?.attempts ?? [])].reverse().find(item => !item.invalidatedAt);
     const upstream = run.workflow.edges
       .filter(edge => edge.to === targetId)
       .map(edge => edge.from)
@@ -2037,12 +2159,12 @@ export class DagWorkflowEngine {
       .map(id => ({
         id,
         status: run.state.nodes[id]?.status ?? null,
-        output: run.state.nodes[id]?.output ?? null,
+        output: this.normalizeRuntimeNoise(run.state.nodes[id]?.output ?? ''),
       }));
     const payload = {
       ruleId,
       targetId,
-      feedback: feedback.replace(/\s+/gu, ''),
+      feedback: this.normalizeRuntimeNoise(feedback),
       input: {
         workflowPrompt: run.workflow.globalPrompt ?? '',
         nodePrompt: node?.prompt ?? '',
@@ -2050,18 +2172,11 @@ export class DagWorkflowEngine {
         upstream,
         assignment: run.state.assignments[targetId] ?? null,
       },
-      artifacts: lastAttempt ? {
-        output: lastAttempt.output ?? null,
-        files: lastAttempt.files ?? [],
-        mergeCredentials: lastAttempt.mergeCredentials?.map(credential => ({
-          files: credential.files,
-          fileStates: credential.fileStates,
-        })) ?? [],
-      } : null,
+      artifactDigest,
       validations: run.state.validations.map(validation => ({
         actionId: validation.actionId,
         status: validation.status,
-        summary: validation.summary,
+        summary: this.normalizeRuntimeNoise(validation.summary ?? ''),
         configDigest: validation.configDigest,
         contentDigest: validation.contentDigest ?? null,
         finalContentDigest: validation.finalContentDigest ?? null,

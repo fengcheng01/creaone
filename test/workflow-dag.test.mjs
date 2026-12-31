@@ -879,6 +879,137 @@ test('P1-4：相同审查意见且产物与输入均无变化时暂停，不再�
   assert.equal(blocked.state.nodes.writer.output, '实现完成', '保留已有产物证据');
 });
 
+test('P1-2：serial_write 真实内容变化允许继续（同摘要/同增删行数/超100文件），无磁盘变化仅改轮次号必须暂停', async t => {
+  // 1) 同路径 value=1 -> value=2，摘要始终为“更新完成”，审查第 3 轮通过
+  let writerRound = 0;
+  let reviewCalls = 0;
+  const changed = engineFixture(t, call => {
+    if (call.role === '实现') {
+      writerRound++;
+      writeFileSync(join(changed.home, 'target.txt'), `value=${writerRound}\n`);
+      return '更新完成';
+    }
+    return '实现完成';
+  }, {
+    waitTask: ({ call, result }) => {
+      if (call.role === '审查') {
+        reviewCalls++;
+        result.summary = reviewCalls < 3
+          ? JSON.stringify({ decision: 'rework', targetId: 'writer', reason: '修正边界' })
+          : JSON.stringify({ decision: 'pass', reason: '已修复' });
+      }
+      return [result];
+    },
+  });
+  const graph = workflow([
+    node('writer', '实现', { access: 'serial_write' }),
+    node('review', '审查', { outputMode: 'review' }),
+  ], [['writer', 'review']], {
+    reworkRules: [{ id: 'review-writer', from: 'review', to: 'writer', maxReturns: 8, label: '修正实现' }],
+  });
+  const saved1 = changed.engine.createTemplate(graph);
+  await changed.engine.start('session', {
+    graphId: saved1.graphId, revision: saved1.revision, prompt: '同摘要真实改内容',
+    triggerSource: 'manual', triggerReason: 'P1-2 双向验证-正向',
+  });
+  const done = await until(() => changed.engine.runs('session')[0], run => run.status === 'completed' || run.status === 'blocked');
+  assert.equal(done.status, 'completed', done.error);
+  assert.equal(writerRound, 3, '真实内容每次变化（同摘要、同增删行数）必须允许继续返工');
+
+  // 2) 磁盘内容完全不变，摘要每轮改为“第 N 轮”，必须第 2 次审查即暂停且不再派单
+  let noisyRound = 0;
+  let noisyReviews = 0;
+  const noisy = engineFixture(t, call => {
+    if (call.role === '实现') {
+      noisyRound++;
+      if (noisyRound === 1) writeFileSync(join(noisy.home, 'fixed.txt'), 'unchanged\n');
+      return `第 ${noisyRound} 轮执行完成`;
+    }
+    return '实现完成';
+  }, {
+    waitTask: ({ call, result }) => {
+      if (call.role === '审查') {
+        noisyReviews++;
+        result.summary = noisyReviews < 6
+          ? JSON.stringify({ decision: 'rework', targetId: 'writer', reason: '修正边界' })
+          : JSON.stringify({ decision: 'pass', reason: '不应到达第 6 轮' });
+      }
+      return [result];
+    },
+  });
+  const saved2 = noisy.engine.createTemplate(graph);
+  await noisy.engine.start('session', {
+    graphId: saved2.graphId, revision: saved2.revision, prompt: '磁盘不变仅改摘要轮次号',
+    triggerSource: 'manual', triggerReason: 'P1-2 双向验证-反向',
+  });
+  const paused = await until(() => noisy.engine.runs('session')[0], run => run.status === 'blocked' || run.status === 'completed');
+  assert.equal(paused.status, 'blocked', '磁盘未变仅改轮次号必须识别为无实质变化并暂停');
+  assert.match(paused.error ?? '', /未发生变化/u);
+  assert.equal(noisyRound, 2, '暂停后不得继续派单');
+  assert.equal(noisyReviews, 2);
+
+  // 3) 超过展示 100 项限制的第 105 个文件变化仍能被识别
+  let manyRound = 0;
+  let manyReviews = 0;
+  const many = engineFixture(t, call => {
+    if (call.role === '实现') {
+      manyRound++;
+      if (manyRound === 1) {
+        for (let i = 1; i <= 105; i++) writeFileSync(join(many.home, `f-${String(i).padStart(3, '0')}.txt`), `v1-${i}\n`);
+      } else {
+        writeFileSync(join(many.home, 'f-105.txt'), `v${manyRound}-105\n`);
+      }
+      return '批量更新完成';
+    }
+    return '实现完成';
+  }, {
+    waitTask: ({ call, result }) => {
+      if (call.role === '审查') {
+        manyReviews++;
+        result.summary = manyReviews < 3
+          ? JSON.stringify({ decision: 'rework', targetId: 'writer', reason: '检查尾文件' })
+          : JSON.stringify({ decision: 'pass', reason: '已修复' });
+      }
+      return [result];
+    },
+  });
+  const saved3 = many.engine.createTemplate(graph);
+  await many.engine.start('session', {
+    graphId: saved3.graphId, revision: saved3.revision, prompt: '超过100文件变化检测',
+    triggerSource: 'manual', triggerReason: 'P1-2 超限文件',
+  });
+  const manyDone = await until(() => many.engine.runs('session')[0], run => run.status === 'completed' || run.status === 'blocked');
+  assert.equal(manyDone.status, 'completed', manyDone.error);
+  assert.equal(manyRound, 3);
+});
+
+test('P1-2：worktree_write 证据缺失时暂停并提示无法核验，不误报未变化也不自动通过', async t => {
+  const { engine, calls } = engineFixture(t, () => '写入完成', {
+    waitTask: ({ call, result }) => {
+      if (call.role === '审查') {
+        result.summary = JSON.stringify({ decision: 'rework', targetId: 'writer', reason: '修正边界' });
+      }
+      return [result];
+    },
+  });
+  const graph = workflow([
+    node('writer', '实现', { access: 'worktree_write' }),
+    { ...node('merge', '合并', { prompt: '' }), kind: 'merge', access: 'control' },
+    node('review', '审查', { outputMode: 'review' }),
+  ], [['writer', 'merge'], ['merge', 'review']], {
+    reworkRules: [{ id: 'review-writer', from: 'review', to: 'writer', maxReturns: 8, label: '修正实现' }],
+  });
+  const saved = engine.createTemplate(graph);
+  await engine.start('session', {
+    graphId: saved.graphId, revision: saved.revision, prompt: '缺少候选树证据',
+    triggerSource: 'manual', triggerReason: 'P1-2 证据缺失',
+  });
+  const blocked = await until(() => engine.runs('session')[0], run => run.status === 'blocked');
+  assert.match(blocked.error ?? '', /证据缺失|无法核验|缺少已完成/u);
+  assert.doesNotMatch(blocked.error ?? '', /未发生变化/u);
+  assert.equal(calls.filter(call => call.role === '实现').length, 1, '证据缺失时不得盲目继续派发返工');
+});
+
 test('审查返回普通文字时标记节点失败，显式重试只重跑审查节点', async t => {
   let first = true;
   const { engine, calls } = engineFixture(t, call => {

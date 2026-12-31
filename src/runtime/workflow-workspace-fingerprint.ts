@@ -298,7 +298,10 @@ export async function captureGitWorkspaceFingerprint(
  * 汇总工作区源文件的路径、类型与内容摘要，用于判断验证和审测所对应的文件是否仍一致。
  * 跳过依赖和运行时目录；超出扫描上限或遇到无法读取的条目时返回可持久化的具体原因。
  */
-export async function captureWorkspaceFingerprint(rootPath: string | null): Promise<WorkspaceFingerprintCapture> {
+export async function captureWorkspaceFingerprint(
+  rootPath: string | null,
+  options?: { ignoreRuntimeDb?: boolean },
+): Promise<WorkspaceFingerprintCapture> {
   if (!rootPath) return { reason: '未配置工作区目录' };
   const summary = createHash('sha256');
   let files = 0;
@@ -314,6 +317,8 @@ export async function captureWorkspaceFingerprint(rootPath: string | null): Prom
     for (const entry of entries) {
       if (workspaceFingerprintIgnored.has(entry.name) && (entry.isDirectory() || entry.isSymbolicLink() ||
           entry.name === '.git' || entry.name === '.DS_Store' || entry.name === 'Thumbs.db')) continue;
+      // 仅跳过 CreaOne 自身运行库及 WAL/SHM/Journal 文件，不漏检用户业务数据库文件。
+      if (options?.ignoreRuntimeDb && /^creaone\.sqlite(?:-(?:wal|shm|journal))?$/iu.test(entry.name)) continue;
       const relative = prefix ? prefix + '/' + entry.name : entry.name;
       const target = join(directory, entry.name);
       if (entry.isDirectory()) {
