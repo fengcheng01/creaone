@@ -1,0 +1,55 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { projectToolResultForBudget } from '../src/runtime/tool-result-projection.ts';
+
+test('窗口压力投影保留工具身份、失败证据和精确只读回查方式', () => {
+  const output = {
+    type: 'json',
+    value: {
+      ok: false,
+      summary: '项目测试失败',
+      output: {
+        exitCode: 7,
+        stderr: 'AssertionError: missing continuity evidence\n' + 'detail\n'.repeat(400),
+        stdout: 'test started\n' + 'passing output\n'.repeat(500),
+      },
+    },
+  };
+  const projected = projectToolResultForBudget({
+    output,
+    toolName: 'run_project_action',
+    toolCallId: 'call-verify-7',
+    historyLookup: true,
+  });
+  assert.ok(projected && projected.length < JSON.stringify(output).length);
+  assert.match(projected, /tool=run_project_action/u);
+  assert.match(projected, /callId=call-verify-7/u);
+  assert.match(projected, /exitCode=7/u);
+  assert.match(projected, /missing continuity evidence/u);
+  assert.match(projected, /read_session_history\(\{"toolCallId":"call-verify-7","includeToolOutput":true\}\)/u);
+  assert.match(projected, /不会通过重新执行工具获取/u);
+});
+
+test('无历史回查工具时仍不静默丢弃失败与结构化证据', () => {
+  const projected = projectToolResultForBudget({
+    output: { type: 'json', value: { ok: false, code: 'ENOENT', data: { missing: 'artifact' } } },
+    toolName: 'read_file',
+    toolCallId: 'call-read-1',
+    historyLookup: false,
+  });
+  assert.ok(projected);
+  assert.match(projected, /ok=false/u);
+  assert.match(projected, /code=ENOENT/u);
+  assert.match(projected, /artifact/u);
+  assert.doesNotMatch(projected, /read_session_history/u);
+  assert.match(projected, /完整原结果仍保存在既有执行记录中/u);
+});
+
+test('缺少稳定调用 ID 时不生成无法定位的投影', () => {
+  assert.equal(projectToolResultForBudget({
+    output: { type: 'text', value: 'x'.repeat(1_000) },
+    toolName: 'run_shell',
+    toolCallId: '',
+    historyLookup: true,
+  }), undefined);
+});

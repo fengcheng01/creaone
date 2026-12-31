@@ -91,6 +91,7 @@ import {
   supplementSummaryText, uncompressedMessages,
 } from './history-messages.ts';
 import { TurnCommandLogs } from './command-log.ts';
+import { projectToolResultForBudget } from './tool-result-projection.ts';
 import { BackgroundSummarizer } from './background-summary.ts';
 import {
   type CommandSource, type FootprintInput, type SingleRequestWindowSpec,
@@ -1884,9 +1885,17 @@ export class AgentLoop {
                 let shrunk = false;
                 const nextContent = msg.content.map(part => {
                   if (part.type !== 'tool-result') return part;
-                  if (JSON.stringify(part.output ?? '').length <= 128) return part;
+                  const originalSize = JSON.stringify(part.output ?? '').length;
+                  if (originalSize <= 128) return part;
+                  const projected = projectToolResultForBudget({
+                    output: part.output,
+                    toolName: part.toolName,
+                    toolCallId: part.toolCallId,
+                    historyLookup: Boolean(tools.read_session_history),
+                  });
+                  if (!projected || projected.length + 48 >= originalSize) return part;
                   shrunk = true;
-                  return { ...part, output: { type: 'text' as const, value: '[较早的工具输出已按单次输入预算裁剪]' } };
+                  return { ...part, output: { type: 'text' as const, value: projected } };
                 });
                 if (!shrunk) continue;
                 const prev = messages[i];
