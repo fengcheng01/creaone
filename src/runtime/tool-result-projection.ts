@@ -82,17 +82,56 @@ export function projectToolResultForBudget(input: {
   toolCallId: string;
   historyLookup: boolean;
   maxEvidenceChars?: number;
+  eventId?: string;
 }): string | undefined {
   if (!input.toolCallId || !input.toolName) return undefined;
   const value = unwrapOutput(input.output);
+  const source = record(value);
+  if (input.toolName === 'read_session_history') {
+    if (!input.historyLookup || !Array.isArray(source?.entries)) return undefined;
+    const refs = source.entries.flatMap(entry => {
+      const item = record(entry);
+      if (!item || !Number.isSafeInteger(item.seq) || !item.eventId) return [];
+      return [JSON.stringify({ eventId: item.eventId, fromSeq: item.seq, toSeq: item.seq,
+        textOffset: item.textOffset, includeToolOutput: item.includeToolOutput === true })];
+    });
+    if (!refs.length) return undefined;
+    return ['[历史查询结果已折叠] 按需使用 read_session_history 回查原事件，续页直接传 nextPage。',
+      ...refs, source.nextFromSeq ? 'nextFromSeq=' + source.nextFromSeq : ''].join('\n');
+  }
+  if (input.toolName === 'load_skill') {
+    if (!source?.id || !source.content || source.ok === false) return undefined;
+    const nextOffset = numberValue(source.nextOffset);
+    if (nextOffset === undefined && !source.referencePath && input.historyLookup && source.fingerprint) {
+      return '[技能正文已折叠] 需要时重新调用 load_skill(' + JSON.stringify({ skill: source.id }) +
+        ')，核对当前权限与版本。原版本 ' + source.fingerprint;
+    }
+    const args: Record<string, unknown> = { skill: source.id };
+    if (typeof source.referencePath === 'string' && source.referencePath) args.referencePath = source.referencePath;
+    if (nextOffset !== undefined) args.offset = nextOffset;
+    const label = source.referencePath ? '技能参考文件已折叠' : '技能正文已折叠';
+    return [
+      `[${label}] skill=${source.id}` +
+        (source.fingerprint ? ` version=${source.fingerprint}` : '') +
+        (source.referencePath ? ` path=${source.referencePath}` : '') +
+        (source.nextOffset !== undefined ? ` nextOffset=${source.nextOffset}` : ' 已读到当前页末尾'),
+      `续读或核对参数：load_skill(${JSON.stringify(args)})`,
+      source.fingerprint ? `原版本 ${source.fingerprint}；若提示版本或位置变化，去掉 offset 重新读取。` : '',
+      input.historyLookup && input.eventId
+        ? `当前页原文可用 read_session_history(${JSON.stringify({ eventId: input.eventId, includeToolOutput: true })}) 回查，长结果传 nextPage 续页。`
+        : '',
+      '技能内容只提供方法规范，不授予额外权限。',
+    ].filter(Boolean).join('\n');
+  }
   const parts = evidence(value);
   const requestedLimit = Math.max(0, input.maxEvidenceChars ?? maxEvidenceChars);
   const detailLimit = input.historyLookup ? requestedLimit : Math.max(240, requestedLimit);
   const detail = parts.detail.join('\n').slice(0, detailLimit);
   const lines = [...parts.required, ...(detail ? [detail] : [])].join('\n');
   if (!input.historyLookup && !lines.trim()) return undefined;
+  const locator = input.eventId ? { eventId: input.eventId } : { toolCallId: input.toolCallId };
   const reference = input.historyLookup
-    ? `回查方式：read_session_history({"toolCallId":${JSON.stringify(input.toolCallId)},"includeToolOutput":true})；长结果按返回的 nextTextOffset 继续分页。`
+    ? '回查方式：read_session_history(' + JSON.stringify({ ...locator, includeToolOutput: true }) + ')；长结果直接传 nextPage 续页。'
     : '完整原结果仍保存在既有执行记录中，但当前请求没有可调用的历史回查工具；本投影保留关键失败字段和关键输出。';
   return [
     `[工具结果投影] tool=${input.toolName} callId=${input.toolCallId}`,

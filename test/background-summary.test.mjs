@@ -540,6 +540,10 @@ test('摘要逐字核对同前缀纠正，长消息尾部不丢，已覆盖最�
   assert.ok(merged.includes(instruction));
   assert.equal(supplementSummaryText(merged, [{ ...messages[0], instruction: true, content: instruction }]), merged);
   const multiline = '请修复重复扣款\n' + '不要改变公开接口，保持现有调用方式'.repeat(12) + '\n最后不要推送';
+  const formatted = '验收：\n  - PDF  保留\n  - CSV  验证';
+  assert.ok(supplementSummaryText('验收： - PDF 保留 - CSV 验证', [{
+    role: 'user', instruction: true, content: formatted, turnId: 't', seq: 1,
+  }]).includes(formatted));
   const multilineSummary = '摘要如下：\n' + multiline + '\n其余略。';
   assert.equal(supplementSummaryText(multilineSummary, [{
     role: 'user', instruction: true, content: multiline, turnId: 't', seq: 1,

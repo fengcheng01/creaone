@@ -91,6 +91,55 @@ function promptText(call) {
       : item.content.filter(part => part.type === 'text').map(part => part.text)).join('\n');
 }
 
+test('长回复后继续核验时最终请求保留原目标、轮中纠正和末尾进展', async t => {
+  for (const size of [4096, 8192, 16384]) for (const length of [20000, 40000]) {
+    const model = new MockLanguageModelV3({ doStream: [textResponse()] });
+    const { agent, session, store } = setup(t, model, undefined, undefined, false, size);
+    const turnId = 'past';
+    store.append(session.id, 'user', 'user_message', { turnId, content: '修复导出逻辑。' });
+    store.append(session.id, 'user', 'turn_instruction', { turnId, content: '更正，仅改 CSV，禁止修改 PDF。' });
+    store.append(session.id, 'assistant', 'assistant_message', { turnId, content: '文'.repeat(length) + '下一步核对空列。' });
+    agent.start(session.id, { content: '继续核验' });
+    await agent.waitForTurn(session.id);
+    const prompt = promptText(model.doStreamCalls[0]);
+    for (const mark of ['修复导出逻辑。', '仅改 CSV，禁止修改 PDF。', '下一步核对空列。', '继续核验', 'read_session_history']) {
+      assert.ok(prompt.includes(mark), size + ' 缺少 ' + mark);
+    }
+    assert.equal(agent.getCompactionObservationStats().historyTrimmedMessages, 1);
+  }
+});
+
+test('长历史查询折叠后保留原事件引用，不引用查询自身', async t => {
+  const model = new MockLanguageModelV3({ doStream: [
+    { stream: simulateReadableStream({ chunks: [toolCall('my-lookup', 'read_session_history', { limit: 10 }), finish('tool-calls')] }) },
+    textResponse(),
+  ] });
+  const { agent, store, session } = setup(t, model, undefined, undefined, false, 8192);
+  const ids = Array.from({ length: 10 }, (_, index) => store.append(session.id, 'assistant', 'assistant_message',
+    { turnId: 'prior', content: '记录' + index + '文'.repeat(1900) }));
+  agent.start(session.id, { content: '回查记录' });
+  await agent.waitForTurn(session.id);
+  const value = model.doStreamCalls[1].prompt.find(item => item.role === 'tool').content[0].output.value;
+  assert.doesNotMatch(value, /my-lookup/u);
+  for (const id of ids) assert.ok(value.includes(id));
+});
+
+test('历史裁剪隔离已替换目标与迟到的旧引导，明确新任务不继承用户要求', async t => {
+  for (const newTask of [false, true]) {
+    const model = new MockLanguageModelV3({ doStream: [textResponse()] });
+    const { agent, session, store } = setup(t, model, undefined, undefined, false, 4096);
+    store.append(session.id, 'user', 'user_message', { turnId: 'old', content: '写英文季度报告' });
+    store.append(session.id, 'user', 'user_message', { turnId: 'fresh', content: '取消英文报告，改做中文日报' });
+    store.append(session.id, 'user', 'turn_instruction', { turnId: 'old', content: '旧版限制' });
+    store.append(session.id, 'assistant', 'assistant_message', { turnId: 'fresh', content: '文'.repeat(10000) });
+    agent.start(session.id, { content: '继续', newTask });
+    await agent.waitForTurn(session.id);
+    const prompt = promptText(model.doStreamCalls[0]);
+    assert.doesNotMatch(prompt, /英文季度报告|旧版限制/u);
+    assert.equal(prompt.includes('中文日报'), !newTask);
+  }
+});
+
 function seedVersionedWorkflowReports(store, session) {
   const turnId = 'workflow-report-history';
   store.append(session.id, 'user', 'user_message', { turnId, content: '实现需求' });
@@ -439,8 +488,11 @@ test('单次请求预算不足时仍将旧工具输出折叠为可定位证据�
   const pressurePrompt = JSON.stringify(model.doStreamCalls[3].prompt).replaceAll('\\"', '"');
   assert.match(pressurePrompt, /\[工具结果投影\] tool=read_file callId=large-evidence-0/u);
   assert.match(pressurePrompt, /preserved-continuity-evidence/u);
-  assert.match(pressurePrompt,
-    /read_session_history\(\{"toolCallId":"large-evidence-0","includeToolOutput":true\}\)/u);
+  const result = fixture.store.events(session.id).find(event =>
+    event.type === 'tool_result' && event.payload.callId === 'large-evidence-0');
+  assert.ok(result);
+  assert.ok(pressurePrompt.includes('read_session_history(' +
+    JSON.stringify({ eventId: result.id, includeToolOutput: true }) + ')'));
   assert.doesNotMatch(pressurePrompt, /较早的工具输出已按上下文预算裁剪/u);
   assert.doesNotMatch(pressurePrompt, /重新读取/u);
 });
@@ -470,8 +522,11 @@ test('尾部单条工具结果超窗时仍保留定位、证据与只读回查�
   const pressurePrompt = JSON.stringify(model.doStreamCalls[1].prompt).replaceAll('\\"', '"');
   assert.match(pressurePrompt, /\[工具结果投影\] tool=read_file callId=single-large-evidence/u);
   assert.match(pressurePrompt, /preserved-final-evidence/u);
-  assert.match(pressurePrompt,
-    /read_session_history\(\{"toolCallId":"single-large-evidence","includeToolOutput":true\}\)/u);
+  const result = fixture.store.events(session.id).find(event =>
+    event.type === 'tool_result' && event.payload.callId === 'single-large-evidence');
+  assert.ok(result);
+  assert.ok(pressurePrompt.includes('read_session_history(' +
+    JSON.stringify({ eventId: result.id, includeToolOutput: true }) + ')'));
   assert.doesNotMatch(pressurePrompt, /\[工具输出已按单次输入预算裁剪\]/u);
   assert.doesNotMatch(pressurePrompt, /如需完整结果可重新读取/u);
 });
@@ -2036,5 +2091,173 @@ test('第六轮 P1-3：共享连接手动覆盖解析、同名模型不同连接
   if (lastOut !== undefined) {
     assert.ok(lastOut <= 50_000);
     assert.ok(wFps.at(-1).inputTokens + lastOut <= 128_000);
+  }
+});
+
+test('P1 回归：多步出站共享任务保留集，查询后仍保留目标、纠正与待办，二次裁剪给出精确回查参数', async t => {
+  for (const size of [4_096, 8_192]) {
+    const model = new MockLanguageModelV3({ doStream: [
+      { stream: simulateReadableStream({ chunks: [
+        toolCall('lookup-step-1', 'read_session_history', { limit: 5 }), finish('tool-calls'),
+      ] }) },
+      { stream: simulateReadableStream({ chunks: [
+        toolCall('lookup-step-2', 'read_session_history', { limit: 5 }), finish('tool-calls'),
+      ] }) },
+      textResponse(),
+    ] });
+    const { agent, store, session } = setup(t, model, undefined, undefined, false, size);
+    const turnId = 'past';
+    store.append(session.id, 'user', 'user_message', { turnId, content: '修复导出逻辑。' });
+    store.append(session.id, 'user', 'turn_instruction', { turnId, content: '仅改 CSV，禁止修改 PDF。' });
+    store.append(session.id, 'assistant', 'assistant_message', { turnId, content: '已核对格式。下一步核对空列。' });
+    for (let i = 0; i < 4; i++) {
+      store.append(session.id, 'assistant', 'assistant_message', { turnId: 'noise-' + i, content: '无关记录' + i + '水'.repeat(2_400) });
+    }
+    agent.start(session.id, { content: '继续核验' });
+    await agent.waitForTurn(session.id);
+    assert.equal(model.doStreamCalls.length, 3);
+    for (let step = 0; step < 3; step++) {
+      const text = JSON.stringify(model.doStreamCalls[step].prompt);
+      for (const mark of ['修复导出逻辑。', '仅改 CSV，禁止修改 PDF。', '下一步核对空列。', '继续核验']) {
+        assert.ok(text.includes(mark), `窗口 ${size} 第 ${step + 1} 次请求缺少 ${mark}`);
+      }
+      if (step > 0) assert.match(text, /read_session_history/u);
+    }
+  }
+
+  // 初次完整容纳（无省略提示），后续长工具输出触发裁剪时，必须动态出现可定位的回查提示。
+  const model = new MockLanguageModelV3({ doStream: [
+    { stream: simulateReadableStream({ chunks: [toolCall('huge-read', 'read_file', { path: 'big.csv' }), finish('tool-calls')] }) },
+    textResponse(),
+  ] });
+  const mcp = {
+    listPublicServers: () => [], fastshProviders: () => [], fastshConnectionErrors: () => [],
+    releaseFastshTurn: () => {}, upsertAndMaybeTest: () => {},
+    tools: async () => [{
+      name: 'read_file', description: '读取文件', inputSchema: { type: 'object' }, riskLevel: 'L1',
+      execute: async () => ({ content: [{ type: 'text', text: '压'.repeat(12_000) }] }),
+    }],
+  };
+  const fixture = setup(t, model, mcp, undefined, true, 8_192);
+  fixture.store.append(fixture.session.id, 'user', 'user_message', { turnId: 'goal', content: '仅导出有效行。' });
+  fixture.store.append(fixture.session.id, 'assistant', 'assistant_message', { turnId: 'goal', content: '已完成映射。' });
+  fixture.agent.start(fixture.session.id, { content: '继续执行下一步' });
+  await fixture.agent.waitForTurn(fixture.session.id);
+  assert.equal(model.doStreamCalls.length, 2);
+  assert.doesNotMatch(JSON.stringify(model.doStreamCalls[0].prompt), /部分历史未完整包含/u);
+  const secondPrompt = JSON.stringify(model.doStreamCalls[1].prompt);
+  assert.match(secondPrompt, /read_session_history/u);
+  assert.ok(secondPrompt.includes('仅导出有效行。'));
+
+  // 被折叠的大工具结果必须带可回查 eventId，并通过真实 readSessionHistory 取回原文。
+  const { readSessionHistory } = await import('../src/runtime/session-history.ts');
+  const events = fixture.store.sessionHistoryRows(fixture.session.id, 1, Number.MAX_SAFE_INTEGER, false, { includeToolOutput: true });
+  const bigRow = [...events].find(row => row.text.includes('压'.repeat(200)));
+  assert.ok(bigRow, '大工具结果已持久化');
+  const restored = readSessionHistory(fixture.store, fixture.session.id, { eventId: bigRow.eventId, includeToolOutput: true });
+  assert.ok(restored.entries[0].text.includes('压'.repeat(200)));
+
+  // 真正发生历史消息省略时，省略提示里的序号范围必须能在当前会话查到被省略的原文。
+  const trimModel = new MockLanguageModelV3({ doStream: [textResponse()] });
+  const trimFixture = setup(t, trimModel, undefined, undefined, false, 4_096);
+  for (let i = 0; i < 8; i++) {
+    trimFixture.store.append(trimFixture.session.id, 'assistant', 'assistant_message', { turnId: 't' + i, content: '第' + i + '段' + '杂'.repeat(900) });
+  }
+  trimFixture.agent.start(trimFixture.session.id, { content: '继续' });
+  await trimFixture.agent.waitForTurn(trimFixture.session.id);
+  const trimText = promptText(trimModel.doStreamCalls[0]);
+  assert.match(trimText, /read_session_history 回查序号 #\d+/u);
+  const seqMatch = /回查序号 #?(\d+)/u.exec(trimText);
+  const recovered = readSessionHistory(trimFixture.store, trimFixture.session.id, { fromSeq: Number(seqMatch[1]), toSeq: Number(seqMatch[1]) });
+  assert.ok(recovered.entries.length >= 1);
+});
+
+test('P2 回归：真实 AgentLoop 中大 Skill 正文与参考文件折叠后保留 nextOffset 并可按续读参数继续', async t => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-skill-paging-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const installPath = join(dir, 'SKILL.md');
+  writeFileSync(installPath, '# 技能');
+  const refContent = '表头与编码规范。\n' + '规则细节：UTF-8 无 BOM，禁止覆盖原文件。\n'.repeat(3_000);
+  writeFileSync(join(dir, 'references-utf8.md'), refContent);
+
+  for (const mode of ['body', 'reference']) {
+    const argsSeen = [];
+    let call = 0;
+    let continued = false;
+    let continueResult;
+    const model = new MockLanguageModelV3({ doStream: async options => {
+      const current = call++;
+      const textOutputs = options.prompt.filter(item => item.role === 'tool')
+        .flatMap(item => item.content)
+        .map(part => part.output?.value ?? part.output?.value?.text)
+        .filter(value => typeof value === 'string');
+      if (continued && continueResult === undefined) {
+        const part = options.prompt.filter(item => item.role === 'tool').flatMap(item => item.content).find(item => item.toolCallId === 'skill-continue');
+        continueResult = part?.output?.value ?? part?.output;
+      }
+      const foldedText = textOutputs.filter(value => value.includes('续读或核对参数：load_skill(')).at(-1);
+      if (foldedText) {
+        const match = /load_skill\((\{.*?\})\)/u.exec(foldedText);
+        assert.ok(match, '折叠结果必须给出 load_skill JSON 参数');
+        argsSeen.push(JSON.parse(match[1]));
+      }
+      if (argsSeen.length && !continued) {
+        continued = true;
+        return { stream: simulateReadableStream({ chunks: [
+          toolCall('skill-continue', 'load_skill', argsSeen[0]),
+          finish('tool-calls'),
+        ] }) };
+      }
+      if (current < 2) {
+        return { stream: simulateReadableStream({ chunks: [
+          toolCall('skill-load-' + current, 'load_skill', {
+            skill: 'paging-skill',
+            ...(mode === 'reference' ? { referencePath: 'references-utf8.md' } : {}),
+          }),
+          finish('tool-calls'),
+        ] }) };
+      }
+      if (current < 5) {
+        return { stream: simulateReadableStream({ chunks: [
+          toolCall('flood-' + current, 'read_file', { path: 'data.csv' }),
+          finish('tool-calls'),
+        ] }) };
+      }
+      return textResponse();
+    } });
+    const mcp = {
+      listPublicServers: () => [], fastshProviders: () => [], fastshConnectionErrors: () => [],
+      releaseFastshTurn: () => {}, upsertAndMaybeTest: () => {},
+      tools: async () => [{
+        name: 'read_file', description: '读取文件', inputSchema: { type: 'object' }, riskLevel: 'L1',
+        execute: async () => ({ content: [{ type: 'text', text: '填充数据行\n'.repeat(3_000) }] }),
+      }],
+    };
+    const fixture = setup(t, model, mcp, undefined, true, 8_000);
+    fixture.agent.models.maxOutputTokens = () => 2_048;
+    fixture.store.upsertDiscoveredSkills([{
+      id: 'paging-skill', source: 'discovered', scene: 'coding', name: '分页技能',
+      description: '测试分页', installPath, contentMd: '# 技能正文\n' + '正文约束：不得修改原始文件。\n'.repeat(4_000),
+    }]);
+    fixture.store.setSkillEnabled('paging-skill', true);
+    fixture.agent.start(fixture.session.id, { content: '按分页技能处理表格' });
+    await fixture.agent.waitForTurn(fixture.session.id);
+    assert.equal(argsSeen.length >= 1, true, mode + ' 折叠后必须解析出续读参数');
+    const nextArgs = argsSeen[0];
+    assert.equal(nextArgs.skill, 'paging-skill');
+    assert.equal(typeof nextArgs.offset, 'number');
+    assert.ok(nextArgs.offset > 0);
+    if (mode === 'reference') assert.equal(nextArgs.referencePath, 'references-utf8.md');
+    assert.equal(continued, true, '模型必须能按折叠投影给出的参数发起续读');
+    assert.ok(continueResult && typeof continueResult === 'object', '续读原始结果必须送达下一次模型上下文，不能被立即折叠');
+    assert.equal(continueResult.ok, true, mode + ' 续读必须成功: ' + JSON.stringify(continueResult));
+    assert.ok(continueResult.content.length > 0, mode + ' 续读必须返回非空下一页内容');
+    if (mode === 'reference') {
+      assert.ok(Buffer.byteLength(continueResult.content) > 0);
+      assert.equal(continueResult.referencePath, 'references-utf8.md');
+      if (continueResult.truncated) assert.ok(continueResult.nextOffset > nextArgs.offset, '参考文件续读偏移必须前进');
+    } else {
+      assert.ok(continueResult.nextOffset > nextArgs.offset, '正文续读 nextOffset 必须前进');
+    }
   }
 });

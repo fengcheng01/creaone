@@ -28,7 +28,7 @@ import {
 import type { CheckpointRecord, Store, StoredHandoffSelection } from '../../storage/db.ts';
 import type { CommitTurnEventItem, CommitTurnExternalSync } from '../../storage/database-write-worker.ts';
 import type { DatabaseWriter } from '../../storage/database-writer.ts';
-import { detectGitRepo, ensureRepoIdentity, gitStatus, hasSessionCheckpointRefs, resolveGitCommonDir } from '../../storage/git-checkpoints.ts';
+import { detectGitRepo, ensureRepoIdentity, git, gitStatus, hasSessionCheckpointRefs, resolveGitCommonDir } from '../../storage/git-checkpoints.ts';
 import type { GitCheckpoints } from '../../storage/git-checkpoints.ts';
 import type { Snapshots } from '../../storage/snapshots.ts';
 import { payloadDigest } from '../../storage/turn-input-operations.ts';
@@ -1211,7 +1211,7 @@ export class SessionRouter {
     const externalPrompt = external ? this.externalSystemPrompt(planningSession, rootPath, attachedPaths,
       orchestratorMcpAvailable, 0, autonomy,
       input.skillIds ?? [], effectiveContent, turnId, effectiveBotId, permissionCap, execution?.systemAppendExtra, skillLoadingMode,
-      Boolean(adapter.capabilities?.canInjectMcp), !execution?.disableOrchestration, historyMcpAvailable)
+      Boolean(adapter.capabilities?.canInjectMcp), !execution?.disableOrchestration, historyMcpAvailable, orchestratorMcpDeferred)
       : { text: undefined, blocks: [] as ContextBlock[], unavailable: [], loaded: [], timing: { skillMatchMs: 0, memoryQueryMs: 0 } };
     const planningSystem = externalPrompt.text ?? '';
     // 补缺只能使用实际交接剩余的空间，不能改变路由、挤占选区或给正常续发预留容量。
@@ -1331,18 +1331,44 @@ export class SessionRouter {
       }
       controller.signal.throwIfAborted();
       const preparationStart = external && handoffMeasurements.hasSubscribers ? performance.now() : undefined;
-      const status = repo && (actualMode === 'delta_handoff' || actualMode === 'full_handoff' || needsFallbackHandoff)
-        ? await gitStatus(cwd).catch(() => undefined) : undefined;
+      const deferFallback = needsFallbackHandoff && adapter.deferredResumeFallback && actualMode === 'resume' &&
+        !request.replyContext && !fallbackRequiresHandoff && process.env.CREAONE_DEFER_RESUME_HANDOFF !== '0';
+      const readStatus = async () => (await git(cwd, ['--no-optional-locks', 'status', '--short', '--branch',
+        '--untracked-files=all', '--', '.'], { preview: true })).toString('utf8').trimEnd();
+      const frozenStatus = repo && deferFallback ? await readStatus().catch(() => undefined) : undefined;
+      const status = frozenStatus !== undefined ? frozenStatus.split('\n').slice(1).join('\n')
+        : repo && (actualMode === 'delta_handoff' || actualMode === 'full_handoff' || needsFallbackHandoff)
+          ? await gitStatus(cwd).catch(() => undefined) : undefined;
       const backgroundTasks = this.store.agentTasks(id);
       if (needsFallbackHandoff) {
-        const fallback = fullHandoffBytes > 0
-          ? this.handoff.build(session, undefined, history, status, fullHandoffBytes, historyLookup, origins(),
-            backgroundTasks).prefix
-          : undefined;
-        request.resumeFallbackPrefix = fallback
-          ? [fallback, selectedContext].filter(Boolean).join('\n\n') || undefined
-          : undefined;
+        const frozenOrigins = origins();
+        const prepare = () => {
+          controller.signal.throwIfAborted();
+          const fallback = fullHandoffBytes > 0
+            ? this.handoff.build(session, undefined, history, status, fullHandoffBytes, historyLookup, frozenOrigins,
+              backgroundTasks).prefix
+            : undefined;
+          request.resumeFallbackPrefix = fallback
+            ? [fallback, selectedContext].filter(Boolean).join('\n\n') || undefined
+            : undefined;
+        };
         request.fallbackRequiresHandoff = fallbackRequiresHandoff;
+        if (deferFallback && (!repo || frozenStatus !== undefined)) {
+          request.prepareResumeFallback = async () => {
+            controller.signal.throwIfAborted();
+            if (repo && frozenStatus !== await readStatus()) {
+              throw new ApiError(40901, '工作区状态已变更，请重新确认后续接');
+            }
+            controller.signal.throwIfAborted();
+            if (this.store.session(id).permissionMode !== effectivePermissionMode ||
+                this.store.workspace(session.workspaceId).rootPath !== workspaceRoot ||
+                JSON.stringify(this.workflowReportOrigins(id)) !== JSON.stringify(frozenOrigins)) {
+              throw new ApiError(40901, '会话权限、目录或工作流已变更，请重新确认后续接');
+            }
+            prepare();
+            request.prepareResumeFallback = undefined;
+          };
+        } else prepare();
       }
       if (preparationStart !== undefined) {
         handoffMeasurements.publish({
@@ -1562,7 +1588,8 @@ export class SessionRouter {
           ? autonomy.guidance + '\n' + singleAgentNativeBoundary
           : '';
     const orchestration = !execution?.disableOrchestration && this.orchestrator && adapter.capabilities?.canBeMaster
-      ? { engine: this.orchestrator, context, guidance: autonomyPrompt } : undefined;
+      ? { engine: this.orchestrator, context,
+        guidance: !external && autonomy.mode !== 'single' ? autonomy.guidance : autonomyPrompt } : undefined;
     const synchronize = (externalSessionId: string, syncedSeq?: number, deliveredThroughSeq?: number) =>
       this.store.saveHarnessBinding(id, target, {
         externalSessionId, lastSyncedSeq: syncedSeq ?? this.store.latestEventSeq(id),
@@ -2100,7 +2127,7 @@ export class SessionRouter {
     skillLoadingMode: SkillLoadingMode = 'manual_only',
     canInjectMcpNow = false,
     orchestrationEnabled = true,
-    historyMcpAvailable = false):
+    historyMcpAvailable = false, orchestratorMcpDeferred = false):
     {
       text: string | undefined;
       blocks: ContextBlock[];
@@ -2173,8 +2200,14 @@ export class SessionRouter {
     const fastshText = orchestratorMcpAvailable && depth === 0 && turnId && permissionCap !== 'read_only'
       ? (this.fastshGuidance?.({ sessionId: session.id, turnId }) ?? '') : '';
     // 标准权限保留既有的“配置注入到主提示”契约；只读且实际没有 MCP 时不能宣告不存在的派单工具。
-    const profileText = orchestratorMcpAvailable && orchestrationEnabled && depth === 0 && autonomy?.mode !== 'single'
-      ? (formatOrchestrationPrompt(this.store.orchestrationProfile()) ?? '') : '';
+    const profile = orchestrationEnabled && depth === 0 && autonomy?.mode !== 'single'
+      ? this.store.orchestrationProfile() : undefined;
+    const profileText = profile?.injectIntoMasterPrompt
+      ? orchestratorMcpAvailable ? formatOrchestrationPrompt(profile)
+        : orchestratorMcpDeferred || permissionCap === 'read_only' ? ''
+          : Object.entries(profile.roles).flatMap(([role, rule]) =>
+            rule.extraPrompt?.trim() ? ['用户补充要求（' + role + '）' + rule.extraPrompt] : []).join('\n')
+      : '';
     const hasSkillsBlock = Boolean(skillPrompt.catalogPrompt || skillPrompt.activePrompt);
     // 可直接注入 MCP 的引擎在规划阶段就把 load_skill 使用指引纳入指纹块，避免后续 enableMcp 绕过去重重复拼接。
     const hostSkillGuidanceText = orchestratorMcpAvailable && depth === 0 && permissionCap !== 'read_only'

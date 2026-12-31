@@ -239,6 +239,7 @@ export class PiAdapter implements HarnessAdapter {
   readonly id = 'pi';
   readonly name = 'Pi Agent';
   readonly resumeFallbackHandoff = true;
+  readonly deferredResumeFallback = true;
   readonly capabilities = { ...externalCapabilities, supportsSteering: true };
   private readonly home: string;
 
@@ -380,6 +381,7 @@ export class PiAdapter implements HarnessAdapter {
           const file = readdirSync(sessions).find(name => name.endsWith('_' + resume + '.jsonl'));
           if (file) args.push('--session', workspacePath(sessions, file));
           else {
+            await request.prepareResumeFallback?.();
             if (request.fallbackRequiresHandoff && !request.resumeFallbackPrefix) {
               throw new ApiError(40901, 'Pi 会话文件已丢失，当前模型无法容纳交接上下文');
             }

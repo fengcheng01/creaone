@@ -465,6 +465,7 @@ class CodexConnection {
     } catch (error) {
       if (!externalSessionId || method !== 'thread/resume' || signal.aborted || !this.alive ||
           !codexThreadUnavailable(error)) throw error;
+      await request.prepareResumeFallback?.();
       if (request.fallbackRequiresHandoff && !request.resumeFallbackPrefix?.trim()) {
         throw new ApiError(40901, 'Codex 原线程已失效，且目标模型上下文不足以建立带历史的新线程');
       }
@@ -909,6 +910,7 @@ export class CodexAdapter implements HarnessAdapter {
   readonly id = 'codex';
   readonly name = 'Codex';
   readonly resumeFallbackHandoff = true;
+  readonly deferredResumeFallback = true;
   readonly capabilities = {
     ...externalCapabilities, canInjectMcp: true, supportsOfficeAndBrowser: true, supportsSteering: true,
     enforcedReadOnly: true,
@@ -1180,7 +1182,10 @@ export class CodexAdapter implements HarnessAdapter {
     if (!modelId) {
       throw new ApiError(40901, '无法确认 Codex 当前默认模型，请先在模型菜单选择模型再继续原线程');
     }
-    return { ...request, modelId };
+    return { ...request, modelId,
+      get resumeFallbackPrefix() { return request.resumeFallbackPrefix; },
+      get systemAppend() { return request.systemAppend; },
+    };
   }
 
   async probe(config: UpdateHarnessConfigInput, signal: AbortSignal) {

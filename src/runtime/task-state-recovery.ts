@@ -141,6 +141,7 @@ const explicitTaskReplacements = [
   /^(?:(?:please|kindly)\s+)*(?:switch to|do (?:a )?different task|start (?:a )?new task|new task:)/iu,
 ];
 const explicitTaskContinuations = [
+  /^(?:请)?(?:继续|接着)核验[。！!]?$/u,
   /^(?:(?:请|麻烦|那|先|现在)\s*)*(?:继续|接着)(?:吧)?\s*(?:刚才|上面|上述|之前|前面|当前|原来?|同一个?|原任务|现有任务)/u,
   /^(?:(?:请|麻烦|那|先|现在)\s*)*(?:继续|接着)(?:处理|执行|完成|检查|修复|修改|核对|验证|测试|重跑|重试|整理|汇总|补充|追加|完善)(?:一下)?\s*(?:刚才|上面|上述|之前|前面)/u,
   /^(?:(?:请|麻烦|那|先|现在)\s*)*(?:继续|接着)(?:吧)?\s*(?:(?:处理|执行|完成|检查|修复|修改|核对|验证|测试|重跑|重试|整理|汇总|补充|追加|完善|写完|写下去|做|改)(?:一下|吧)?)?\s*(?:[，,。；;!！?？]|并|且|但|然后|$)/u,
@@ -556,7 +557,7 @@ export function isTaskStateRecoverySignal(event: HistoryEvent): boolean {
   return false;
 }
 
-function taskBoundary(input: TaskStateInput, scoped: readonly HistoryEvent[]): RecoveryBoundary | undefined {
+export function taskBoundary(input: TaskStateInput, scoped: readonly HistoryEvent[]): RecoveryBoundary | undefined {
   const currentText = rawInstructionText(input.currentContent);
   const currentContent = currentText;
   const currentIntent = input.currentContent !== undefined

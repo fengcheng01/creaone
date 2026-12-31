@@ -60,7 +60,7 @@ export function buildSummarySupplement(
   history: readonly UncompressedMessage[],
   { maxBytes = SUMMARY_SUPPLEMENT_MAX_BYTES, limit = SUMMARY_SUPPLEMENT_LIMIT }: { maxBytes?: number; limit?: number } = {},
 ): string {
-  const normalize = (text: string) => text.trim().replace(/\s+/gu, ' ');
+  const normalize = (text: string) => text.trim().replace(/\r\n?/gu, '\n');
   const normalizedSummary = normalize(summaryText);
   const items: string[] = [];
   const seen = new Set<string>();
@@ -84,7 +84,7 @@ export function buildSummarySupplement(
 export function supplementSummaryText(summaryText: string, history: readonly UncompressedMessage[]): string {
   // 最新明确纠正可能位于长指令中间，不能用首尾摘录替代。能否完整容纳由提交前的窗口检查决定。
   const latest = history.findLast(message => message.role === 'user');
-  const normalize = (text: string) => text.trim().replace(/\s+/gu, ' ');
+  const normalize = (text: string) => text.trim().replace(/\r\n?/gu, '\n');
   const instruction = latest?.instruction
     ? normalize(redactSensitiveText(latest.content)) : '';
   if (instruction.length > 200 && !normalize(summaryText).includes(instruction))
