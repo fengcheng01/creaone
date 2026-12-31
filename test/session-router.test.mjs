@@ -2025,14 +2025,13 @@ test('C-6：ContextDelivery planDelivery 支持只读预览、唯一 attempt tok
   const blocks = [{ key: 'k1', content: 'hello context' }];
   const plan1 = manager.planDelivery(scope, blocks);
   const preview = manager.planDelivery(scope, blocks, { preview: true });
+  assert.notEqual(preview.attempt.token, plan1.attempt.token);
+  // 先提交 plan1 建立基线（ext-a），后续增量计划（rebuilt=false）若回报漂移 ID 必须拒绝提交并失效作用域。
+  manager.commitDelivery(plan1, 'ext-a');
   const plan2 = manager.planDelivery(scope, blocks);
+  assert.equal(plan2.rebuilt, false);
   assert.notEqual(plan1.attempt, plan2.attempt, '两次真实发送必须分配独立 attempt 引用');
   assert.notEqual(plan1.attempt.token, plan2.attempt.token, '两次真实发送必须分配唯一 attempt token');
-  assert.notEqual(preview.attempt.token, plan2.attempt.token);
-
-  // 旧 plan1 无法再提交
-  manager.commitDelivery(plan1, 'ext-a');
-  // plan2 若回报的 externalSessionId 发生漂移，应拒绝提交并失效作用域
   manager.commitDelivery(plan2, 'ext-drifted');
   const afterDrift = manager.planDelivery(scope, blocks);
   assert.equal(afterDrift.rebuilt, true, '漂移拦截后下次计划必须重建并重投');

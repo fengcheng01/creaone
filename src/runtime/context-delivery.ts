@@ -474,8 +474,9 @@ export class ContextDeliveryTracker {
     const existing = plan.rebuilt ? undefined : current;
     const plannedExt = plan.scope.externalSessionId ?? '';
     const actualExt = actualExternalSessionId ?? '';
-    // 计划与实际回报的原生会话 ID 若同时非空且发生漂移，拒绝提交并失效该作用域。
-    if (plannedExt && actualExt && plannedExt !== actualExt) {
+    // 仅对增量复用计划（!plan.rebuilt，存在跳过块）拦截原生会话 ID 漂移；
+    // 全量重建计划已完整投递所有活跃块，允许按实际回报的新线程 ID 绑定落盘。
+    if (!plan.rebuilt && plannedExt && actualExt && plannedExt !== actualExt) {
       this.invalidateScope(plan.scope.scopeKey);
       return;
     }
