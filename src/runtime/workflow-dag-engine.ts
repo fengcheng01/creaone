@@ -936,7 +936,24 @@ export class DagWorkflowEngine {
       acceptance: assigned?.acceptance,
       upstream: parents.flatMap(nodeId => {
         const parent = state.nodes[nodeId], workflowNode = run.workflow.nodes.find(item => item.id === nodeId);
-        return workflowNode && parent?.output ? [{ nodeId, title: workflowNode.title, output: parent.output }] : [];
+        if (!workflowNode || !parent?.output) return [];
+        const latestAttempt = [...parent.attempts].reverse().find(item => item.status === 'completed' && !item.invalidatedAt);
+        const taskId = latestAttempt?.taskId;
+        const outputRef = taskId ? this.options.orchestrator.getTaskOutputRef?.(run.sessionId, taskId) : undefined;
+        let fullOutput = parent.output;
+        if (taskId && outputRef) {
+          try {
+            fullOutput = this.options.orchestrator.readTaskOutput?.(run.sessionId, taskId) ?? parent.output;
+          } catch {
+            fullOutput = parent.output;
+          }
+        }
+        return [{
+          nodeId,
+          title: workflowNode.title,
+          output: fullOutput,
+          ...(outputRef ? { fullOutputRef: outputRef.path } : {}),
+        }];
       }),
       reworkFeedback,
       outputFormat: node.outputFormat,
@@ -1415,7 +1432,9 @@ export class DagWorkflowEngine {
         this.options.onSettled?.(run.sessionId, run.status);
         return;
       }
-      const output = task.summary ?? '';
+      const output = this.options.orchestrator.readTaskOutput?.(run.sessionId, task.id) ?? (task.summary ?? '');
+      // 若任务正式输出已分块落盘，DAG 状态仅保留有界预览摘要，下游派发时通过 outputRef 校验回读完整正文。
+      const persistedOutput = task.summary ?? output;
       // 展示层仅保留前 100 项文件变更摘要；进展判定必须依赖真实可核验内容证据，绝不依赖本字段。
       const displayFiles = task.files.slice(0, 100).map(file => ({
         path: file.filePath, additions: file.additions, deletions: file.deletions,
@@ -1634,8 +1653,8 @@ export class DagWorkflowEngine {
         }
       }
       attempt.status = 'completed';
-      attempt.output = output;
-      nodeState.output = output;
+      attempt.output = persistedOutput;
+      nodeState.output = persistedOutput;
       nodeState.status = 'completed';
       nodeState.error = undefined;
       this.markContinuable(run);

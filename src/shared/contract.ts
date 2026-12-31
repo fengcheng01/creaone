@@ -1304,6 +1304,13 @@ export interface AgentTaskRecord {
   approvalCount?: number;
   /** 区分用户明确拒绝导致的终态，防止通过降级改派或主 Agent 自行执行规避拒绝。 */
   denialReason?: 'user_denied';
+  /** 第五轮 P1-3：正式输出超出内联阈值时分块落盘的文件引用与 SHA-256 校验信息。 */
+  outputRef?: {
+    path: string;
+    totalChars: number;
+    totalBytes: number;
+    digest: string;
+  };
 }
 
 export interface AgentTaskUsageSummary {

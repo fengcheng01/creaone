@@ -28,6 +28,14 @@ import {
 import type { GitCheckpoints } from '../storage/git-checkpoints.ts';
 import { WriteJournal } from '../storage/write-journal.ts';
 import { GitWorktrees } from '../storage/git-worktrees.ts';
+import {
+  createTaskOutputWriter,
+  readTaskOutput as readStoredTaskOutput,
+  readTaskOutputMeta,
+  readTaskOutputSlice as readStoredTaskOutputSlice,
+  removeSessionTaskOutputs,
+  type TaskOutputRef,
+} from '../storage/task-output-store.ts';
 import { assessShellCommand } from '../tools/shell-tool.ts';
 import {
   hasPiExecutableCandidate, resolveHarnessExecutable, resolveHarnessExecutableAsync, resolveVerifiedPiExecutable,
@@ -101,9 +109,7 @@ export const taskIdSchema = z.strictObject({ taskId: idSchema });
 type DispatchInput = z.input<typeof dispatchTaskSchema>;
 type WaitInput = z.input<typeof waitTasksSchema>;
 
-// 正式任务结果不再复用实时预览的截断缓冲。保留完整结果，超过安全上限时明确失败，
-// 避免把缺少开头的片段交给审批或下游阶段。
-const maxTaskOutputCharacters = 1_000_000;
+// 第五轮 P1-3：正式任务结果不再按 1,000,000 字符截断或判失败，超内联阈值自动分块落盘并支持校验回读。
 const pending = (task: AgentTaskRecord) => task.status === 'queued' || task.status === 'running';
 const now = () => new Date().toISOString();
 const notFound = () => new ApiError(40401, '派单任务不存在');
@@ -612,8 +618,33 @@ export class OrchestratorEngine {
     return publicAgentTask(task);
   }
 
+  /** 附加磁盘已落盘的正式输出元信息（重启后无需改表结构即可恢复 outputRef）。 */
+  private withOutputRef(task: StoredAgentTask): AgentTaskRecord {
+    const record = publicAgentTask(task);
+    const ref = readTaskOutputMeta(this.options.home, task.sessionId, task.id);
+    return ref ? { ...record, outputRef: ref } : record;
+  }
+
+  /** 读取任务完整正式输出（若已落盘则读取并校验 SHA-256，否则返回内联摘要）。 */
+  readTaskOutput(sessionId: string, taskId: string): string {
+    const task = this.ownedTask(sessionId, taskId);
+    return readStoredTaskOutput(this.options.home, sessionId, taskId, task.summary);
+  }
+
+  /** 按字符偏移读取任务正式输出分片。 */
+  readTaskOutputSlice(sessionId: string, taskId: string, offset: number, length: number): string {
+    this.ownedTask(sessionId, taskId);
+    return readStoredTaskOutputSlice(this.options.home, sessionId, taskId, offset, length);
+  }
+
+  /** 获取任务已落盘正式输出引用（若未落盘则返回 undefined）。 */
+  getTaskOutputRef(sessionId: string, taskId: string): TaskOutputRef | undefined {
+    this.ownedTask(sessionId, taskId);
+    return readTaskOutputMeta(this.options.home, sessionId, taskId);
+  }
+
   private turnEvent(task: StoredAgentTask) {
-    return { sessionId: task.sessionId, turnId: task.parentTurnId, task: publicAgentTask(task) };
+    return { sessionId: task.sessionId, turnId: task.parentTurnId, task: this.withOutputRef(task) };
   }
 
   /**
@@ -762,8 +793,8 @@ export class OrchestratorEngine {
       if (existingIndex >= 0) work.validationResults[existingIndex] = result;
       else work.validationResults.push(result);
     };
-    let text = '', progress = '', lastProgress = 0, liveOutput = '';
-    let outputOverflow = false;
+    const outputWriter = createTaskOutputWriter(this.options.home, sessionId, id);
+    let progress = '', lastProgress = 0, liveOutput = '';
     const reportedUsage: HarnessUsage = {};
     // 走共享模型 Relay 时，以按 requestId 去重后的 Relay 汇总为权威值，绝不与 Adapter callbacks.usage 重复相加。
     const relayUsageByRequestId = new Map<string, { inputTokens?: number; outputTokens?: number; cachedInputTokens?: number }>();
@@ -980,14 +1011,8 @@ export class OrchestratorEngine {
         emit: (type, data) => {
           if (signal.aborted) return;
           touchActivity();
-          if (type === 'text_delta' && 'delta' in data) {
-            if (!outputOverflow) {
-              text += data.delta;
-              if (text.length > maxTaskOutputCharacters) {
-                outputOverflow = true;
-                text = text.slice(0, maxTaskOutputCharacters);
-              }
-            }
+          if (type === 'text_delta' && 'delta' in data && typeof data.delta === 'string') {
+            outputWriter.append(data.delta);
             liveOutput = (liveOutput + data.delta).slice(-24_000);
             progress = (progress + data.delta).slice(-500);
             report(progress, '正在生成任务回复');
@@ -1326,9 +1351,10 @@ export class OrchestratorEngine {
       }
       signal.throwIfAborted();
       finishTrace('ok');
-      if (outputOverflow) {
-        throw new ApiError(40901, '任务正式输出超过 1,000,000 字符，已拒绝提交不完整结果。请按章节拆分成更小的任务后重试');
-      }
+      const finalizedOutput = outputWriter.finalize();
+      const finalSummary = finalizedOutput.persisted
+        ? finalizedOutput.previewSummary
+        : finalizedOutput.inlineText.trim() || null;
       const files = isolated ? await this.worktrees.diffWorktree(isolated.worktreePath, isolated.baseTree) : repo && before
         ? await captureTree(repo, cwd, { fromCurrentIndex: true }).then(after =>
           changedFiles(repo!, before!, after, '二进制文件内容未预览')) : [];
@@ -1353,7 +1379,7 @@ export class OrchestratorEngine {
         this.options.publish('task_out_of_scope', { sessionId, turnId, taskId: id, workerHarness, role, files: outOfScopeFiles });
       }
       try {
-        await this.complete(work, { status: 'completed', summary: text.trim() || null, errorMessage: null, files,
+        await this.complete(work, { status: 'completed', summary: finalSummary, errorMessage: null, files,
           ...(usage && { usage }), ...(outOfScopeFiles.length && { outOfScopeFiles }),
           ...(!files.length && clearedWorktree) });
       } catch (error) {
@@ -1432,8 +1458,11 @@ export class OrchestratorEngine {
             ? keepWorktreeReason ?? null
             : apiError(error).message;
       try {
+        const failedSummary = outputWriter.partialSummary();
+        // 取消或写盘失败时不得留下已完成的元信息文件，防止后续误判为完整输出。
+        outputWriter.cleanup();
         await this.complete(work, { status: !timedOut && signal.aborted ? 'cancelled' : 'failed',
-          summary: outputOverflow ? null : text.trim() || null,
+          summary: failedSummary,
           errorMessage: failureMessage,
           files: preservedFiles, ...(usageSummary() && { usage: usageSummary() }),
           ...(!deferredWorktreeCleanup && !cleanupError && !keepWorktree && clearedWorktree) });
@@ -1656,12 +1685,12 @@ export class OrchestratorEngine {
       throw new ApiError(50001, 'Worker 终态未能写入存储，已停止继续等待并暂停自动推进：' +
         stranded.map(task => task.id).join('、') + '。请检查存储可用性后重试。');
     }
-    return current.map(publicAgentTask);
+    return current.map(task => this.withOutputRef(task));
   }
 
   getTaskOutput(ctx: OrchestratorContext, taskId: string) {
     this.assertMaster(ctx);
-    return publicAgentTask(this.ownedTask(ctx.sessionId, taskId));
+    return this.withOutputRef(this.ownedTask(ctx.sessionId, taskId));
   }
 
   readSessionHistory(ctx: OrchestratorContext, input: unknown) {
@@ -2298,6 +2327,7 @@ export class OrchestratorEngine {
           }]
         : []);
     await this.worktrees.cleanupSession(sessionId, trees, repo);
+    removeSessionTaskOutputs(this.options.home, sessionId);
 
     // P02/Q01：仅当底层明确返回 'cleaned' 或 'already_absent' 时才清空复验记录路径，绝不将 'unverifiable' 误判为已清理。
     const runRows = this.store.all<{

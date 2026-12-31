@@ -1767,3 +1767,133 @@ test('工作区自动与只读模式下编排子任务执行 Test-Path node_modu
   }
   assert.equal(approvals.length, 0);
 });
+
+test('第五轮 P1-3：取消 100 万字符失败限制，支持分块落盘、emoji 完整回读、先写文件不失败、重启回读与取消/损坏校验', { timeout: 20_000 }, async t => {
+  const { chmodSync, readFileSync, writeFileSync } = await import('node:fs');
+  const { readTaskOutput, readTaskOutputSlice, removeSessionTaskOutputs } = await import('../src/storage/task-output-store.ts');
+  const home = mkdtempSync(join(tmpdir(), 'creaone-r5-p13-'));
+  const data = join(home, 'data');
+  const root = join(home, 'repo');
+  mkdirSync(root);
+  mkdirSync(data);
+  const store = new Store(data);
+  store.saveHarnessConfig('codex', { executablePath: process.execPath });
+  const workspace = store.createWorkspace({ name: '长输出仓库', kind: 'coding', rootPath: root });
+  const session = store.createSession({ workspaceId: workspace.id, permissionMode: 'workspace' });
+  const context = { sessionId: session.id, turnId: 'turn-r5-p13', masterHarness: 'codex', depth: 0 };
+  const published = [];
+  let mode = 'over_million_with_write';
+  const engine = new OrchestratorEngine({
+    store, home: data,
+    publish: (type, dataPayload) => published.push({ type, data: dataPayload }),
+    isMasterActive: () => true,
+    gate: new PermissionGate(() => {}),
+    withRepoLock: (_id, _repo, work) => work(),
+    registry: { get: () => ({ async run(_req, callbacks) {
+      if (mode === 'exact_million') {
+        for (let i = 0; i < 20; i++) callbacks.emit('text_delta', { delta: '文'.repeat(50_000) });
+      } else if (mode === 'over_million_with_write') {
+        writeFileSync(join(root, 'written-before-long.txt'), '已落盘修改\n', 'utf8');
+        for (let i = 0; i < 20; i++) callbacks.emit('text_delta', { delta: '文'.repeat(50_000) });
+        callbacks.emit('text_delta', { delta: '尾🚀🎉' });
+      } else if (mode === 'cancel') {
+        callbacks.emit('text_delta', { delta: '甲'.repeat(80_000) });
+        await new Promise((_, reject) => _req.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
+      }
+    } }) },
+  });
+  t.after(async () => {
+    await engine.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  // 1) 恰好 1,000,000 字符：成功并可完整回读
+  mode = 'exact_million';
+  const t1 = engine.dispatchTask(context, { workerHarness: 'codex', role: '长写', taskPrompt: '恰好百万字', mode: 'read_only' });
+  const [done1] = await engine.waitTasks(context, { taskIds: [t1.id], timeoutMs: 10_000 });
+  assert.equal(done1.status, 'completed', done1.errorMessage);
+  assert.ok(done1.outputRef, '超过内联阈值的正式输出应返回 outputRef');
+  assert.equal(done1.outputRef.totalChars, 1_000_000);
+  assert.ok(done1.summary.length < 20_000, '事件摘要必须保持有界，避免复制百万字');
+  assert.equal(engine.readTaskOutput(session.id, t1.id).length, 1_000_000);
+
+  // 2) 先写文件再输出 1,000,005 字符（含中文 + 尾标 + emoji）：直接完成、尾标不丢、文件改动保留
+  mode = 'over_million_with_write';
+  const t2 = engine.dispatchTask(context, { workerHarness: 'codex', role: '长写', taskPrompt: '超过百万字且先写文件', mode: 'workspace_write', useWorktree: false });
+  const [done2] = await engine.waitTasks(context, { taskIds: [t2.id], timeoutMs: 10_000 });
+  assert.equal(done2.status, 'completed', done2.errorMessage);
+  assert.equal(readFileSync(join(root, 'written-before-long.txt'), 'utf8'), '已落盘修改\n');
+  assert.ok(done2.outputRef && done2.outputRef.totalChars === 1_000_005);
+  const full2 = engine.readTaskOutput(session.id, t2.id);
+  assert.equal(full2.length, 1_000_005);
+  assert.ok(full2.endsWith('尾🚀🎉'), '超百万字正式输出不得丢失尾部与 emoji');
+  assert.equal(readTaskOutputSlice(data, session.id, t2.id, 1_000_000, 10), '尾🚀🎉');
+
+  // 3) 重启回读（新建 Store + OrchestratorEngine）仍可校验并还原完整正文
+  const reopenedStore = new Store(data);
+  const reopenedEngine = new OrchestratorEngine({
+    store: reopenedStore, home: data, publish: () => {}, isMasterActive: () => true,
+    gate: new PermissionGate(() => {}),
+    registry: { get: () => ({ async run() {} }) },
+  });
+  try {
+    assert.equal(reopenedEngine.getTaskOutputRef(session.id, t2.id)?.totalChars, 1_000_005);
+    assert.equal(reopenedEngine.readTaskOutput(session.id, t2.id), full2);
+  } finally {
+    await reopenedEngine.close();
+    reopenedStore.close();
+  }
+
+  // 4) 取消超过内联阈值的任务：标 cancelled 且不得留下已完成元信息
+  mode = 'cancel';
+  const t3 = engine.dispatchTask(context, { workerHarness: 'codex', role: '长写取消', taskPrompt: '取消测试', mode: 'read_only' });
+  await new Promise(resolve => setTimeout(resolve, 60));
+  const cancelled = await engine.cancelSessionTask(session.id, t3.id);
+  assert.equal(cancelled.task.status, 'cancelled');
+  assert.equal(engine.getTaskOutputRef(session.id, t3.id), undefined, '取消任务不得留下已完成的 outputRef');
+
+  // 5) 落盘文件被篡改时显式报校验错误，绝不静默返回残缺文本
+  writeFileSync(done1.outputRef.path, 'tampered', 'utf8');
+  assert.throws(() => readTaskOutput(data, session.id, t1.id), /校验失败/u);
+
+  // 6) 写入目录只读失败（非 root）：任务必须明确失败而非标为完成
+  if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+    const roHome = mkdtempSync(join(tmpdir(), 'creaone-r5-p13-ro-'));
+    const roData = join(roHome, 'data');
+    mkdirSync(join(roData, 'task-outputs'), { recursive: true });
+    chmodSync(join(roData, 'task-outputs'), 0o500);
+    const roStore = new Store(roData);
+    roStore.saveHarnessConfig('codex', { executablePath: process.execPath });
+    const roWs = roStore.createWorkspace({ name: 'ro', kind: 'coding', rootPath: root });
+    const roSession = roStore.createSession({ workspaceId: roWs.id, permissionMode: 'workspace' });
+    const roEngine = new OrchestratorEngine({
+      store: roStore, home: roData, publish: () => {}, isMasterActive: () => true,
+      gate: new PermissionGate(() => {}),
+      registry: { get: () => ({ async run(_req, callbacks) {
+        callbacks.emit('text_delta', { delta: '写'.repeat(80_000) });
+      } }) },
+    });
+    try {
+      const tFail = roEngine.dispatchTask(
+        { sessionId: roSession.id, turnId: 'ro-turn', masterHarness: 'codex', depth: 0 },
+        { workerHarness: 'codex', role: '落盘失败', taskPrompt: '触发写盘失败', mode: 'read_only' },
+      );
+      const [failed] = await roEngine.waitTasks(
+        { sessionId: roSession.id, turnId: 'ro-turn', masterHarness: 'codex', depth: 0 },
+        { taskIds: [tFail.id], timeoutMs: 5_000 },
+      );
+      assert.equal(failed.status, 'failed', '写盘失败不得标为 completed');
+      assert.match(failed.errorMessage ?? '', /落盘失败/u);
+    } finally {
+      await roEngine.close();
+      roStore.close();
+      chmodSync(join(roData, 'task-outputs'), 0o700);
+      rmSync(roHome, { recursive: true, force: true });
+    }
+  }
+
+  // 7) 会话清理回收落盘文件
+  removeSessionTaskOutputs(data, session.id);
+  assert.equal(engine.getTaskOutputRef(session.id, t2.id), undefined);
+});
