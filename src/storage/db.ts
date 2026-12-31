@@ -3721,18 +3721,54 @@ export class Store extends DatabaseConnection {
     });
   }
 
-  *sessionHistoryRows(id: string, fromSeq: number, toSeq: number, includeToolSummaries: boolean) {
+  *sessionHistoryRows(id: string, fromSeq: number, toSeq: number, includeToolSummaries: boolean,
+    options: { eventId?: string; toolCallId?: string; includeToolOutput?: boolean } = {}) {
     this.session(id);
-    const rows = this.db.prepare(`SELECT seq, type,
-      CASE type WHEN 'tool_result' THEN json_extract(payload_json, '$.summary')
-        ELSE json_extract(payload_json, '$.content') END AS text,
-      CASE WHEN type = 'tool_result' THEN json_extract(payload_json, '$.toolName') END AS toolName
+    const includeToolOutput = options.includeToolOutput === true;
+    const exactEvent = options.eventId !== undefined;
+    const rows = this.db.prepare(`SELECT id, seq, type,
+      CASE type
+        WHEN 'tool_result' THEN json_extract(payload_json, '$.summary')
+        WHEN 'tool_call' THEN json_extract(payload_json, '$.args')
+        ELSE json_extract(payload_json, '$.content')
+      END AS text,
+      CASE WHEN type = 'tool_result' THEN json_extract(payload_json, '$.toolName') END AS toolName,
+      CASE WHEN type = 'tool_result' THEN json_extract(payload_json, '$.callId') END AS toolCallId
+      ${includeToolOutput ? ", CASE WHEN type='tool_result' THEN payload_json END AS payloadJson" : ', NULL AS payloadJson'}
       FROM events WHERE session_id = ? AND seq BETWEEN ? AND ? AND json_valid(payload_json)
-        AND (type IN ('user_message', 'turn_instruction', 'assistant_message') OR (? = 1 AND type = 'tool_result'))
+        ${exactEvent ? 'AND id = ?' : ''}
+        ${options.toolCallId ? "AND type = 'tool_result' AND json_extract(payload_json, '$.callId') = ?" : ''}
+        AND (
+          type IN ('user_message', 'turn_instruction', 'assistant_message')
+          OR (${includeToolSummaries ? 1 : 0} = 1 AND type = 'tool_result')
+          OR (${includeToolOutput || options.toolCallId ? 1 : 0} = 1 AND type = 'tool_result')
+          OR (${exactEvent ? 1 : 0} = 1)
+        )
       ORDER BY seq LIMIT 101`);
-    for (const row of rows.iterate(id, fromSeq, toSeq, Number(includeToolSummaries))) {
-      yield { seq: Number(row.seq), type: String(row.type), text: typeof row.text === 'string' ? row.text : '',
-        toolName: typeof row.toolName === 'string' ? row.toolName : undefined };
+    const parameters: Array<string | number> = [id, fromSeq, toSeq];
+    if (options.eventId) parameters.push(options.eventId);
+    if (options.toolCallId) parameters.push(options.toolCallId);
+    for (const row of rows.iterate(...parameters)) {
+      let text = typeof row.text === 'string' ? row.text : '';
+      if (includeToolOutput && row.type === 'tool_result' && typeof row.payloadJson === 'string') {
+        try {
+          const payload = JSON.parse(row.payloadJson) as { summary?: unknown; output?: unknown };
+          const summary = typeof payload.summary === 'string' ? payload.summary : '';
+          const output = payload.output === undefined
+            ? ''
+            : typeof payload.output === 'string'
+              ? payload.output
+              : JSON.stringify(payload.output);
+          text = [summary, output].filter(Boolean).join('\n');
+        } catch {
+          text = '';
+        }
+      }
+      yield {
+        eventId: String(row.id), seq: Number(row.seq), type: String(row.type), text,
+        toolName: typeof row.toolName === 'string' ? row.toolName : undefined,
+        ...(typeof row.toolCallId === 'string' ? { toolCallId: row.toolCallId } : {}),
+      };
     }
   }
 

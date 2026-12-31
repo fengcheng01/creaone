@@ -66,7 +66,8 @@ function singleAgentTools(engine: Services, context: OrchestratorContext): Parti
 
 /** 按本轮冻结的协同模式决定暴露哪些编排工具。 */
 export function sessionOrchestrationTools(engine: Services, context: OrchestratorContext): Partial<OrchestratorToolSet> {
-  return context.collaborationMode === 'single' ? singleAgentTools(engine, context) : orchestratorTools(engine, context);
+  return context.sessionHistoryOnly || context.collaborationMode === 'single'
+    ? singleAgentTools(engine, context) : orchestratorTools(engine, context);
 }
 
 type Ticket = {

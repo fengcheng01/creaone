@@ -1075,7 +1075,8 @@ export class AcpAdapter implements HarnessAdapter {
     })());
     if (hardDeny) {
       approved = false;
-    } else if (!isReadOnly && localMcp && approval.mcpServerId === ORCHESTRATOR_MCP_NAME &&
+    } else if (localMcp && approval.mcpServerId === ORCHESTRATOR_MCP_NAME &&
+      (!isReadOnly || approval.toolName === 'read_session_history') &&
       approval.toolName !== 'run_shell' && !approval.writePaths && !requestedSandboxPermission) {
       approved = true;
     } else if (allow && !(isReadOnly &&
@@ -1234,8 +1235,7 @@ export class AcpAdapter implements HarnessAdapter {
     };
     let offeredServers: HarnessTurnRequest['mcpServers'];
     const setupSession = (canInjectMcp: boolean) => {
-      const servers = !request.worker && !request.disableOrchestration && request.permissionCap !== 'read_only'
-        && request.depth === 0 && canInjectMcp
+      const servers = !request.worker && request.depth === 0 && canInjectMcp
         ? offeredServers ??= request.mcpServers ?? request.enableMcp?.() ?? {} : {};
       localMcp = Object.hasOwn(servers, ORCHESTRATOR_MCP_NAME);
       const mcpServers = Object.entries(servers).map(([name, server]) => ({

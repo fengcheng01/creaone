@@ -24,6 +24,12 @@ test('编排 MCP 支持标准握手、工具调用、会话鉴权和吊销', asy
   assert.equal((await post('notifications/initialized', {}, token, undefined)).status, 202);
   const listed = await (await post('tools/list', {})).json();
   assert.deepEqual(listed.result.tools.map(tool => tool.name), ['list_agents', 'dispatch_task', 'wait_tasks', 'get_task_output', 'cancel_task', 'read_session_history']);
+  const historyToken = server.issueSessionToken({ ...context, sessionHistoryOnly: true });
+  const historyOnly = await (await post('tools/list', {}, historyToken, 2)).json();
+  assert.deepEqual(historyOnly.result.tools.map(tool => tool.name), ['read_session_history'],
+    '只读历史令牌不得暴露派单、编排或宿主工具');
+  const deniedAgent = await (await post('tools/call', { name: 'list_agents', arguments: {} }, historyToken, 3)).json();
+  assert.equal(deniedAgent.result.isError, true);
   const invalid = await (await post('tools/call', { name: 'list_agents', arguments: { extra: true } })).json();
   assert.equal(invalid.result.isError, true);
   const called = await (await post('tools/call', { name: 'list_agents', arguments: {} })).json();
@@ -32,6 +38,7 @@ test('编排 MCP 支持标准握手、工具调用、会话鉴权和吊销', asy
   const history = await (await post('tools/call', { name: 'read_session_history', arguments: { fromSeq: 2 } })).json();
   assert.equal(history.result.structuredContent.result.sessionId, 'session');
   assert.equal(history.result.structuredContent.result.query.fromSeq, 2);
+  server.revokeSessionToken(historyToken);
   active = false;
   assert.equal((await post('tools/list', {})).status, 401);
   active = true;

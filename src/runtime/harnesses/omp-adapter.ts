@@ -1045,10 +1045,9 @@ export class OmpAdapter implements HarnessAdapter {
           return;
         }
         const combined = AbortSignal.any([signal, controller.signal]);
-        let approved = !isReadOnlyTurn && localMcp && binding.serverName === ORCHESTRATOR_MCP_NAME;
-        if (isReadOnlyTurn) {
-          approved = false;
-        } else if (!approved) {
+        let approved = localMcp && binding.serverName === ORCHESTRATOR_MCP_NAME &&
+          (!isReadOnlyTurn || binding.toolName === 'read_session_history');
+        if (!approved) {
           if (request.worker) callbacks.approvalPending?.();
           try {
             approved = await callbacks.approve({
@@ -1599,7 +1598,7 @@ export class OmpAdapter implements HarnessAdapter {
       observedModel = { ...object(state.model) };
 
       // 宿主工具桥接：先完成连接与登记，确认 OMP 原生版本支持后才会发送提示。
-      const servers = !request.worker && !request.disableOrchestration && request.permissionCap !== 'read_only' && depth === 0
+      const servers = !request.worker && depth === 0
         ? (request.mcpServers ?? request.enableMcp?.() ?? {}) : {};
       if (request.enableMcp || Object.keys(servers).length) request.mcpServers = servers;
       localMcp = Object.hasOwn(servers, ORCHESTRATOR_MCP_NAME);

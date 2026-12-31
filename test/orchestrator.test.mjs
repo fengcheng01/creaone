@@ -348,9 +348,12 @@ test('历史回查限定当前会话、按序分页，只返回对话与脱敏�
   const other = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
   const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0 };
   store.append(other, 'user', 'user_message', { content: '其他会话' });
-  store.append(sessionId, 'user', 'user_message', { content: '开始验证' });
-  store.append(sessionId, 'tool', 'tool_call', { args: { secret: 'argument' } });
-  store.append(sessionId, 'tool', 'tool_result', { toolName: 'run_project_action', ok: true, summary: '验证通过 token=example-value', output: '原始输出' });
+  const userEventId = store.append(sessionId, 'user', 'user_message', { content: '开始验证' });
+  store.append(sessionId, 'tool', 'tool_call', { callId: 'call-verify', args: { secret: 'argument' } });
+  const toolEventId = store.append(sessionId, 'tool', 'tool_result', {
+    callId: 'call-verify', toolName: 'run_project_action', ok: true,
+    summary: '验证通过 token=example-value', output: '原始输出',
+  });
   store.append(sessionId, 'assistant', 'assistant_message', { content: '验证完成' });
   assert.throws(() => engine.readSessionHistory(context, { sessionId: other }), { code: 40301 });
   const first = engine.readSessionHistory(context, { query: '验证', includeToolSummaries: true, limit: 1 });
@@ -360,6 +363,14 @@ test('历史回查限定当前会话、按序分页，只返回对话与脱敏�
   assert.deepEqual(next.entries.map(entry => entry.seq), [3, 4]);
   assert.match(next.entries[0].text, /验证通过/u);
   assert.doesNotMatch(JSON.stringify(next), /example-value|原始输出|argument|其他会话/u);
+  const byEvent = engine.readSessionHistory(context, { eventId: userEventId });
+  assert.deepEqual(byEvent.entries.map(entry => [entry.eventId, entry.text]), [[userEventId, '开始验证']]);
+  const byTool = engine.readSessionHistory(context, { toolCallId: 'call-verify', includeToolOutput: true });
+  assert.equal(byTool.entries[0].eventId, toolEventId);
+  assert.equal(byTool.entries[0].toolCallId, 'call-verify');
+  assert.match(byTool.entries[0].text, /原始输出/u, '精确工具引用应能读取已保存的原结果');
+  assert.doesNotMatch(byTool.entries[0].text, /example-value/u, '回查仍须脱敏');
+  assert.throws(() => engine.readSessionHistory(context, { includeToolOutput: true }), { code: 40001 });
 });
 
 test('Worktree 自动放行静态只读复合命令，完整访问自动放行非红线命令', async t => {
