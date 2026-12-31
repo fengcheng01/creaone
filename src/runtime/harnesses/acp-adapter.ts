@@ -5,13 +5,14 @@ import { homedir, tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { dataHome, expandHostPath, hostPathProtection, realHostPath, within } from '../../platform/paths.ts';
 import {
-  agentCliEnvironment, agentCliEnvironmentAsync, removePathWhenReleased, resolveCliExecutable, runProcess, spawnCliProcess,
+  agentCliEnvironment, agentCliEnvironmentAsync, buildIsolatedAgentEnvironment, removePathWhenReleased, resolveCliExecutable, runProcess, spawnCliProcess,
 } from '../../platform/process.ts';
 import { VERSION } from '../../shared/contract.ts';
 import type {
   AcpHarnessPreset, HarnessInfo, HarnessModelOption, HarnessProbeStatus, HarnessRuntimeConfig, UpdateHarnessConfigInput,
 } from '../../shared/contract.ts';
 import { ApiError, providerErrorKind } from '../../shared/errors.ts';
+import { redactSensitiveText } from '../../shared/redaction.ts';
 import { assessShellCommand } from '../../tools/shell-tool.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { PausableTimeout } from '../pausable-timeout.ts';
@@ -134,13 +135,9 @@ function qoderLogin(presetId?: string) {
     : { command: 'qoder login', token: 'QODER_PERSONAL_ACCESS_TOKEN' };
 }
 
-/** 标准错误流只作限长、脱敏后的诊断：不展示密钥，也不作为主要错误来源。 */
+/** 标准错误流只作限长、脱敏后的诊断：复用共享脱敏规则，不展示密钥也不作为主要错误来源。 */
 function stderrDiagnostic(text: string, limit = 300) {
-  const cleaned = text
-    .replace(/\b(Bearer)\s+[^\s"']+/giu, '$1 [已脱敏]')
-    .replace(/\b(api[-_ ]?key|access[-_ ]?token|authorization|password|secret)\b(\s*[:=]\s*)[^\s,;]+/giu,
-      '$1$2[已脱敏]')
-    .replace(/\b(?:sk|pk)-[A-Za-z0-9_-]{8,}\b/giu, '[已脱敏]');
+  const cleaned = redactSensitiveText(text).replaceAll('[已隐藏]', '[已脱敏]');
   const trimmed = cleaned.trim();
   return trimmed.length > limit ? trimmed.slice(0, limit) + '…' : trimmed;
 }
@@ -151,12 +148,9 @@ function sanitizeProbeError(error: unknown) {
   const message = typeof rpcDetail === 'string' && rpcDetail
     ? rpcDetail
     : error instanceof Error ? error.message : typeof error === 'string' ? error : '未知错误';
-  return message
-    .replace(/\b(Bearer)\s+[^\s"']+/giu, '$1 [已脱敏]')
-    .replace(/\b(api[-_ ]?key|access[-_ ]?token|authorization|password|secret)\b(\s*[:=]\s*)[^\s,;]+/giu,
-      '$1$2[已脱敏]')
-    .replace(/\b[A-Za-z0-9_-]{32,}\b/gu, '[已脱敏]')
-    .replace(/\b(?:sk|pk)-[A-Za-z0-9_-]{8,}\b/giu, '[已脱敏]')
+  return redactSensitiveText(message)
+    .replace(/\b(?!(?:ticket_expired|auth_failed|rate_limited|invalid_request|permission_denied)\b)[A-Za-z0-9_-]{32,}\b/gu, '[已脱敏]')
+    .replaceAll('[已隐藏]', '[已脱敏]')
     .slice(0, 300);
 }
 
@@ -519,17 +513,27 @@ function toolDetails(tool: Record<string, unknown>, defaultCwd?: string, worktre
   };
 }
 
+const ACP_ALLOWED_ENV_PREFIXES = [
+  'XDG_', 'GEMINI_', 'QODER', 'QODERCN_', 'OPENCODE_', 'MIMO', 'MIMOCODE_', 'XIAOMI_',
+  'OMP_', 'PI_', 'DSH_', 'ZCODE_', 'OPENAI_', 'ANTHROPIC_', 'GOOGLE_', 'DASHSCOPE_',
+  'MOONSHOT_', 'DEEPSEEK_', 'ZHIPU_', 'MINIMAX_', 'VOLC_', 'CREAONE_',
+];
+
 function environment(overrides: Record<string, string>): NodeJS.ProcessEnv {
-  if (process.platform !== 'win32') return agentCliEnvironment({ ...process.env, ...overrides });
-  const entries = [...Object.entries(process.env), ...Object.entries(overrides)];
-  return Object.fromEntries(new Map(entries.map(entry => [entry[0].toUpperCase(), entry])).values());
+  const isolated = buildIsolatedAgentEnvironment(process.env, {
+    allowPrefixes: ACP_ALLOWED_ENV_PREFIXES,
+    overrides,
+  });
+  return process.platform !== 'win32' ? agentCliEnvironment(isolated) : isolated;
 }
 
 /** 异步构造子进程环境，供后台探测路径避免同步扫描 PATH 与 npm 前缀。 */
 async function environmentAsync(overrides: Record<string, string>): Promise<NodeJS.ProcessEnv> {
-  if (process.platform !== 'win32') return agentCliEnvironmentAsync({ ...process.env, ...overrides });
-  const entries = [...Object.entries(process.env), ...Object.entries(overrides)];
-  return Object.fromEntries(new Map(entries.map(entry => [entry[0].toUpperCase(), entry])).values());
+  const isolated = buildIsolatedAgentEnvironment(process.env, {
+    allowPrefixes: ACP_ALLOWED_ENV_PREFIXES,
+    overrides,
+  });
+  return process.platform !== 'win32' ? agentCliEnvironmentAsync(isolated) : isolated;
 }
 
 function prepareGeminiNotificationIsolation(baseEnv: NodeJS.ProcessEnv) {

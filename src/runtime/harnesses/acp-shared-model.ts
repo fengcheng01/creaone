@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from '
 import { open, readdir, rm, stat } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { buildIsolatedAgentEnvironment } from '../../platform/process.ts';
 import { promisify } from 'node:util';
 import { zstdDecompress } from 'node:zlib';
 import { ApiError } from '../../shared/errors.ts';
@@ -629,17 +630,13 @@ export function buildMimoSharedModelEnvironment(
   baseEnv: NodeJS.ProcessEnv = process.env,
 ): { env: NodeJS.ProcessEnv; acpModelId: string } {
   const config = buildAcpSharedModelConfig(route);
-  const env: NodeJS.ProcessEnv = { ...baseEnv };
-  deleteEnvKeys(env, [
-    'MIMO_API_KEY',
-    'MIMOCODE_API_KEY',
-    'XIAOMI_API_KEY',
-    'OPENAI_API_KEY',
-    'ANTHROPIC_API_KEY',
-    'MIMOCODE_CONFIG_CONTENT',
-  ]);
-  env.MIMOCODE_CONFIG_CONTENT = JSON.stringify(config);
-  env[CREAONE_SHARED_TOKEN_ENV] = route.token;
+  const env = buildIsolatedAgentEnvironment(baseEnv, {
+    allowPrefixes: ['XDG_'],
+    overrides: {
+      MIMOCODE_CONFIG_CONTENT: JSON.stringify(config),
+      [CREAONE_SHARED_TOKEN_ENV]: route.token,
+    },
+  });
   return { env, acpModelId: config.model };
 }
 
@@ -652,16 +649,15 @@ export function buildOpenCodeSharedModelEnvironment(
   isolatedEnv: NodeJS.ProcessEnv,
 ): { env: NodeJS.ProcessEnv; acpModelId: string } {
   const config = buildAcpSharedModelConfig(route);
-  const env: NodeJS.ProcessEnv = { ...isolatedEnv };
-  deleteEnvKeys(env, [
-    'OPENAI_API_KEY',
-    'ANTHROPIC_API_KEY',
-    'OPENCODE_API_KEY',
-    'OPENCODE_CONFIG_CONTENT',
-  ]);
-  env.OPENCODE_DISABLE_PROJECT_CONFIG = '1';
-  env.OPENCODE_CONFIG_CONTENT = JSON.stringify(config);
-  env[CREAONE_SHARED_TOKEN_ENV] = route.token;
+  const env = buildIsolatedAgentEnvironment(isolatedEnv, {
+    allowPrefixes: ['XDG_', 'OPENCODE_'],
+    overrides: {
+      OPENCODE_DISABLE_PROJECT_CONFIG: '1',
+      OPENCODE_CONFIG_CONTENT: JSON.stringify(config),
+      [CREAONE_SHARED_TOKEN_ENV]: route.token,
+    },
+  });
+  deleteEnvKeys(env, ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENCODE_API_KEY']);
   return { env, acpModelId: config.model };
 }
 

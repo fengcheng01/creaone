@@ -32,7 +32,7 @@ import { browserTools } from '../tools/browser-tools.ts';
 import { buildDesktopExecutionTrace, desktopTools } from '../tools/desktop-tools.ts';
 import { isComputerUseTool } from '../../common/computer-use.ts';
 import type { DesktopControlManager } from '../integrations/computer-use/manager.ts';
-import { FileTools, fsInputs } from '../tools/fs-tools.ts';
+import { FileTools, fsInputs, isSensitiveWorkspaceFile } from '../tools/fs-tools.ts';
 import { redactMcpInput } from '../tools/mcp-manager.ts';
 import { redactSensitiveText } from '../shared/redaction.ts';
 import type { McpManager } from '../tools/mcp-manager.ts';
@@ -2839,7 +2839,15 @@ export class AgentLoop {
         fsInputs.search_text, input => files.searchText(input, signal), fileRisk('L1')),
       search_dependency: define('search_dependency', '在指定 npm 依赖包或工作区内明确列出的目录中搜索源码；适合只读查看 node_modules 中的依赖实现',
         fsInputs.search_dependency, input => files.searchDependency(input, signal), dependencyRisk),
-      read_file: define('read_file', '读取 UTF-8 文本，可指定起止行（从 1 开始）', fsInputs.read_file, input => files.read(input), fileRisk('L1')),
+      read_file: define('read_file', '读取 UTF-8 文本，可指定起止行（从 1 开始）', fsInputs.read_file, input => files.read(input), input => {
+        const base = fileRisk('L1')(input);
+        const fileName = base.commandOrPath.split(/[\\/]/u).at(-1) ?? '';
+        // E-1：读取工作区敏感凭据文件升档为 L2 且禁止会话级放行。
+        if (isSensitiveWorkspaceFile(fileName)) {
+          return { ...base, riskLevel: 'L2', allowSession: false };
+        }
+        return base;
+      }),
       patch_file: define('patch_file', '将单文件 Unified Diff 应用到目标文件并保存快照', fsInputs.patch_file,
         input => files.patch(input), fileRisk('L2'), ({ path }) => ({ path })),
       write_file: define('write_file', '写入完整 UTF-8 文件并保存快照，上级目录须存在', fsInputs.write_file,

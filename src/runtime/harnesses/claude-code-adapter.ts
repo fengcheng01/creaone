@@ -9,7 +9,7 @@ import type {
   GetSessionInfoOptions, GetSessionMessagesOptions, ListSessionsOptions, Options, SDKSessionInfo, SDKUserMessage,
   SessionMessage,
 } from '@anthropic-ai/claude-agent-sdk';
-import { agentCliEnvironmentAsync, runProcess, spawnCliProcess } from '../../platform/process.ts';
+import { agentCliEnvironmentAsync, buildIsolatedAgentEnvironment, runProcess, spawnCliProcess } from '../../platform/process.ts';
 import type {
   ExplicitReasoningLevel, ExternalSessionMessage, ExternalSessionSummary, UpdateHarnessConfigInput,
 } from '../../shared/contract.ts';
@@ -72,14 +72,22 @@ export function buildClaudeSharedModelEnvironment(route: NonNullable<HarnessTurn
   if (route.protocol !== 'anthropic-messages') {
     throw new ApiError(40001, 'Claude Code 需要 Anthropic Messages 协议连接');
   }
-  const env = { ...base };
-  // 大小写不敏感剥离来自宿主/Windows/CC Switch 的原生环境变量，不修改传入的 base 对象。
+  const env = buildIsolatedAgentEnvironment(base, {
+    allowPrefixes: ['XDG_'],
+    allowKeys: ['CLAUDE_CONFIG_DIR'],
+    overrides: {
+      ANTHROPIC_BASE_URL: route.baseUrl,
+      ANTHROPIC_AUTH_TOKEN: route.token,
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+    },
+  });
   for (const name of Object.keys(env)) {
-    if (CLAUDE_SHARED_STRIP_ENV_KEYS.has(name.toUpperCase())) delete env[name];
+    if (CLAUDE_SHARED_STRIP_ENV_KEYS.has(name.toUpperCase())
+      && name.toUpperCase() !== 'ANTHROPIC_BASE_URL'
+      && name.toUpperCase() !== 'ANTHROPIC_AUTH_TOKEN') {
+      delete env[name];
+    }
   }
-  env.ANTHROPIC_BASE_URL = route.baseUrl;
-  env.ANTHROPIC_AUTH_TOKEN = route.token;
-  env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
   return env;
 }
 type Runner = (path: string, options: RunnerOptions) => AsyncIterable<unknown>;
@@ -569,7 +577,12 @@ async function* runCli(executable: string, options: RunnerOptions) {
     if (options.tools) args.push('--tools', options.tools.join(','));
     if (options.ephemeral) args.push('--no-session-persistence');
     const running = child = spawnCliProcess(executable, args, {
-      cwd: options.cwd, ...(options.modelRoute ? { env: buildClaudeSharedModelEnvironment(options.modelRoute) } : {}),
+      cwd: options.cwd,
+      env: options.modelRoute
+        ? buildClaudeSharedModelEnvironment(options.modelRoute)
+        : buildIsolatedAgentEnvironment(process.env, {
+          allowPrefixes: ['ANTHROPIC_', 'CLAUDE_', 'XDG_', 'AWS_', 'VERTEX_'],
+        }),
     });
     const stderrTail = createStderrTail();
     running.stderr.on('data', chunk => stderrTail.append(chunk));

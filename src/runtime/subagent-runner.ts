@@ -7,7 +7,8 @@ import type { TaskBudgetContext, TaskBudgetLedger, TaskBudgetReservation } from 
 import { normalizeAiSdkStepUsage } from './usage-normalize.ts';
 import type { StreamEvents } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
-import { fsInputs } from '../tools/fs-tools.ts';
+import { basename } from 'node:path';
+import { fsInputs, isSensitiveWorkspaceFile } from '../tools/fs-tools.ts';
 import type { FileTools } from '../tools/fs-tools.ts';
 import { officeInputs, readDocument, readSpreadsheet } from '../tools/office-tools.ts';
 
@@ -56,7 +57,12 @@ function readOnlyTools({ root, protectedHome, files: sessionFiles, officeEnabled
     tools.search_text = read('按字面量搜索工作空间中的代码正文', fsInputs.search_text, input => files.searchText(input, signal));
     tools.search_dependency = read('在指定依赖包或工作区内明确目录中搜索源码', fsInputs.search_dependency,
       input => files.searchDependency(input, signal));
-    tools.read_file = read('读取工作空间 UTF-8 文本', fsInputs.read_file, input => files.read(input));
+    tools.read_file = read('读取工作空间 UTF-8 文本', fsInputs.read_file, input => {
+      if (isSensitiveWorkspaceFile(basename(input.path))) {
+        throw new ApiError(40301, '只读子代理禁止读取敏感凭据文件');
+      }
+      return files.read(input);
+    });
   }
   if (root && officeEnabled) {
     tools.office_read_spreadsheet = read('读取 Excel 或 CSV 表格', officeInputs.office_read_spreadsheet,

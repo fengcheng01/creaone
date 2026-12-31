@@ -416,3 +416,31 @@ test('启动失败原因区分 macOS 安全拦截、权限和运行环境，不�
   assert.match(runtimeInfo.reason, /运行环境/u);
   assert.doesNotMatch(runtimeInfo.reason, /检查 Node/u);
 });
+
+test('D-3：buildIsolatedAgentEnvironment 保留基础/代理/证书变量、Windows 去重且隔离无关宿主密钥', async () => {
+  const { buildIsolatedAgentEnvironment } = await import('../src/platform/process.ts');
+  const source = {
+    Path: 'C:\\Windows\\System32',
+    path: 'C:\\override',
+    HTTPS_PROXY: 'http://127.0.0.1:7890',
+    NODE_EXTRA_CA_CERTS: '/etc/ssl/corp.pem',
+    AWS_SECRET_ACCESS_KEY: 'must-not-leak',
+    GITHUB_TOKEN: 'must-not-leak',
+    DATABASE_URL: 'postgres://secret',
+    CUSTOM_ALLOW: 'ok',
+  };
+  const winEnv = buildIsolatedAgentEnvironment(source, {
+    platform: 'win32',
+    allowKeys: ['CUSTOM_ALLOW'],
+    overrides: { INJECTED_TOKEN: 't1' },
+  });
+  assert.equal(winEnv.path, 'C:\\override');
+  assert.equal(winEnv.Path, undefined, 'Windows 下应大小写不敏感去重');
+  assert.equal(winEnv.HTTPS_PROXY, 'http://127.0.0.1:7890');
+  assert.equal(winEnv.NODE_EXTRA_CA_CERTS, '/etc/ssl/corp.pem');
+  assert.equal(winEnv.CUSTOM_ALLOW, 'ok');
+  assert.equal(winEnv.INJECTED_TOKEN, 't1');
+  assert.equal(winEnv.AWS_SECRET_ACCESS_KEY, undefined);
+  assert.equal(winEnv.GITHUB_TOKEN, undefined);
+  assert.equal(winEnv.DATABASE_URL, undefined);
+});

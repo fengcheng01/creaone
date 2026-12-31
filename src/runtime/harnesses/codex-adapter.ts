@@ -1,6 +1,6 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { spawnCliProcess } from '../../platform/process.ts';
+import { buildIsolatedAgentEnvironment, spawnCliProcess } from '../../platform/process.ts';
 import type {
   ExplicitReasoningLevel, ExternalSessionMessage, ExternalSessionSummary, HarnessModelOption, UpdateHarnessConfigInput,
 } from '../../shared/contract.ts';
@@ -913,7 +913,12 @@ export class CodexAdapter implements HarnessAdapter {
   readonly externalSessions: HarnessExternalSessionSource;
 
   constructor(spawn: CodexProcessFactory = (executable, options) =>
-    spawnCliProcess(executable, [...CODEX_APP_SERVER_ARGS], options), options: CodexAdapterOptions = {}) {
+    spawnCliProcess(executable, [...CODEX_APP_SERVER_ARGS], {
+      ...options,
+      env: buildIsolatedAgentEnvironment(options?.env ?? process.env, {
+        allowPrefixes: ['OPENAI_', 'CODEX_', 'XDG_', 'AZURE_OPENAI_'],
+      }),
+    }), options: CodexAdapterOptions = {}) {
     this.spawn = spawn;
     // 默认不回收：只有部署方明确启用，并完成后台任务与原生线程恢复验证后，才允许空闲连接回收。
     this.idleTimeoutMs = Math.max(0, Math.trunc(options.idleTimeoutMs ?? 0));
