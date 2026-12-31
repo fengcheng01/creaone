@@ -9,7 +9,7 @@ import {
 import { NATIVE_HARNESS } from '../../shared/contract.ts';
 import type {
   AttachmentInput, AttachmentMeta, AutonomousTurnSnapshot, CollaborationMode, ContextDeliveryDiagnosticSummary,
-  HandoffFallbackReason, HandoffMode,
+  ContextUsageObservation, HandoffFallbackReason, HandoffMode,
   HarnessHandoffOutcome, HarnessHandoffResultPayload, HarnessId, HarnessSwitchedPayload, Input, MessageInput, ModelProvider,
   MessageReplyReference,
   Publish, ReasoningLevel, Role, ToolGroupId,
@@ -59,6 +59,7 @@ import { formatSessionTitleContext, SessionTitleService } from '../session-title
 import { formatOrchestrationPrompt } from '../workflow-pipeline.ts';
 import { buildSessionHandoffCard, resolveHandoffSelection, selectedHandoffAttachments, selectedHandoffContext } from './handoff-card.ts';
 import type { WorkflowReportOrigin } from './handoff-card.ts';
+import { contextUsageObservation, qualifyContextUsage } from './context-usage.ts';
 import { HandoffBuilder, handoffMaxBytes, resumeFitsContextWindow } from './handoff.ts';
 import type { NativeAdapter } from './native-adapter.ts';
 import { resolveHarnessExecutable, resolveHarnessExecutableAsync, resolveVerifiedPiExecutable } from './registry.ts';
@@ -1152,6 +1153,14 @@ export class SessionRouter {
       : this.registry.modelContextWindow(target, modelId || undefined, providerId);
     const contextWindow = targetModel?.tokens;
     const targetStats = session.activeHarness === target ? session.stats : session.stats.otherContexts?.[target];
+    const targetContextEpoch = this.contextDelivery?.getNativeCompactionEpoch(`chat:${id}:${target}`) ?? 0;
+    const targetContextUsage = qualifyContextUsage(targetStats?.contextUsage, {
+      externalSessionId: binding?.externalSessionId ?? undefined,
+      harnessId: target,
+      routeId,
+      compactionEpoch: targetContextEpoch,
+    });
+    const retainedContextTokens = targetContextUsage.state === 'effective' ? targetContextUsage.tokens : undefined;
     const planningSession: Session = input.scene ? { ...session, scene: input.scene } : session;
     // 内置引擎恒有 read_session_history；外部引擎必须以本轮实际挂载的编排 MCP 为准。
     // 只读 Codex/Pi 会保留编排 MCP，Claude Code 与 ACP 的只读轮会撤除它。
@@ -1186,7 +1195,7 @@ export class SessionRouter {
       ? handoffMaxBytes({
         contextWindow, systemText: planningSystem, currentInput: effectiveContent,
         extraContext: selectedContext,
-        retainedContextTokens: targetStats?.lastContextTokens ?? 0,
+        ...(retainedContextTokens !== undefined ? { retainedContextTokens } : {}),
       })
       : fullHandoffBytes;
     let actualMode = plannedMode;
@@ -1198,7 +1207,7 @@ export class SessionRouter {
       const resumeFits = plannedMode === 'resume' && modelChanged
         ? resumeFitsContextWindow({
           contextWindow, systemText: planningSystem, currentInput: effectiveContent,
-          extraContext: selectedContext, retainedContextTokens: targetStats?.lastContextTokens,
+          extraContext: selectedContext, retainedContextTokens,
         })
         : undefined;
       if ((plannedMode === 'delta_handoff' && deltaHandoffBytes === 0) || resumeFits === false) {
@@ -1243,10 +1252,10 @@ export class SessionRouter {
           isTaskStateRecoverySignal(event));
       if (!native && !fallback && !contextFallback && !interrupted && !(switched && actualMode !== 'resume')) return prefix;
       const resumed = !fallback && (actualMode === 'resume' || actualMode === 'delta_handoff');
-      const retainedContextTokens = resumed ? targetStats?.lastContextTokens : undefined;
+      const confinedContextTokens = resumed ? retainedContextTokens : undefined;
       const budget = handoffMaxBytes({
         contextWindow, systemText: planningSystem, currentInput: effectiveContent, extraContext: selectedContext,
-        retainedContextTokens,
+        ...(confinedContextTokens !== undefined ? { retainedContextTokens: confinedContextTokens } : {}),
       });
       const used = Math.max(0, Buffer.byteLength(prefix ?? '') - Buffer.byteLength(selectedContext ?? ''));
       const maxBytes = budget - used - (prefix ? 2 : 0);
@@ -1273,7 +1282,7 @@ export class SessionRouter {
       if (!toDeliver.length) return prefix;
       const result = [prefix, ...toDeliver.map(item => item.content)].filter(Boolean).join('\n\n');
       if (!handoffMaxBytes({ contextWindow, systemText: planningSystem, currentInput: effectiveContent,
-        extraContext: result, retainedContextTokens })) return prefix;
+        extraContext: result, ...(confinedContextTokens !== undefined ? { retainedContextTokens: confinedContextTokens } : {}) })) return prefix;
       meta._deliveryPlan = mergedPlan;
       return result;
     };
@@ -2236,6 +2245,7 @@ export class SessionRouter {
     const dispatchedAtIso = new Date().toISOString();
     let confirmedStartedAtIso: string | undefined;
     let firstOutputAtIso: string | undefined;
+    let lastContextUsage: ContextUsageObservation | undefined;
     let attempt = 1;
     let autoRetried = false;
     const hasUserTask = Boolean(request.input.content.trim() || (request.input.attachments?.length ?? 0) > 0 || (request.input.attachedFiles?.length ?? 0) > 0);
@@ -2399,6 +2409,20 @@ export class SessionRouter {
         }
         if (snapshot.contextWindow) skillWindow = snapshot.contextWindow;
         if (snapshot.contextTokens !== undefined) updateSkillCapacity(snapshot.contextTokens);
+        if (snapshot.contextTokens !== undefined && snapshot.contextTokens > 0) {
+          const metaRequest = request as HarnessTurnRequest & { _nativeCompactionCount?: number };
+          const observedSessionId = externalId || deliveredExternalId || request.externalSessionId || '';
+          lastContextUsage = contextUsageObservation({
+            tokens: snapshot.contextTokens,
+            externalSessionId: observedSessionId,
+            harnessId: adapter.id,
+            modelId: started.modelId || request.modelId || '',
+            modelSource: options.modelSource,
+            routeId: request.modelRoute?.identity ?? options.routeId ?? '',
+            compactionEpoch: metaRequest._nativeCompactionCount ?? 0,
+          });
+          if (!observedSessionId) lastContextUsage = undefined;
+        }
         meter.report(snapshot);
         publishMetrics(true);
       },
@@ -2447,6 +2471,7 @@ export class SessionRouter {
           _deliveryReinjectReason?: string;
         };
         metaRequest._resumeFallbackTriggered = true;
+        lastContextUsage = undefined;
         metaRequest._nativeSessionReuse = 'fallback_new';
         metaRequest._deliveryReinjectReason = 'resume_fallback';
         deferredCommitPlan = undefined;
@@ -3114,7 +3139,22 @@ export class SessionRouter {
     }
     meter.markSetup();
     if (signal.aborted) meter.phase('stopped');
-    const stats = meter.snapshot(session.stats, started.modelId, !failure && !signal.aborted);
+    const statsSnapshot = meter.snapshot(session.stats, started.modelId, !failure && !signal.aborted);
+    const completedExternalId = externalId || deliveredExternalId || request.externalSessionId || '';
+    const contextEpoch = (request as HarnessTurnRequest & { _nativeCompactionCount?: number })._nativeCompactionCount ??
+      this.contextDelivery?.getNativeCompactionEpoch(`chat:${sessionId}:${adapter.id}`) ?? 0;
+    const observedContext = lastContextUsage ?? statsSnapshot.contextUsage;
+    const qualifiedContext = observedContext
+      ? qualifyContextUsage(observedContext, {
+        externalSessionId: completedExternalId,
+        harnessId: adapter.id,
+        routeId: options.routeId ?? '',
+        compactionEpoch: contextEpoch,
+      })
+      : { state: 'unknown' as const };
+    const stats = observedContext
+      ? { ...statsSnapshot, contextUsage: { ...observedContext, state: qualifiedContext.state } }
+      : { ...statsSnapshot, contextUsage: undefined };
     // 发送前断线时保留旧绑定对应的模型窗口和上下文占用，下一次重试仍按旧会话重新判断预算。
     const committedStats = delivered ? stats : session.stats;
     const boundary = answerStart && answerStart < text.length ? { answerStart } : {};
@@ -3123,7 +3163,6 @@ export class SessionRouter {
     const unfinishedTaskCount = failure || signal.aborted ? 0 : this.orchestrator?.unfinishedTaskCount(sessionId, scope.turnId) ?? 0;
     const terminal = { ...scope, stats: committedStats, ...boundary, finishReason: signal.aborted ? 'aborted' as const : 'stop' as const,
       ...(unfinishedTaskCount > 0 && { unfinishedTaskCount, awaitingWorkers: true as const }) };
-    const completedExternalId = externalId || deliveredExternalId || request.externalSessionId;
     const imported = this.store.externalSessionImport(sessionId);
     const trackedHarness = importedHarness;
     const trackedExternalId = completedExternalId;

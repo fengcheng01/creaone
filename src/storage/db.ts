@@ -565,6 +565,18 @@ function sessionValue({ statsJson, activeModelSource, preferWorkBrowser, pinned,
   const savedCache = normalizeSavedCacheBreakdown(saved?.cache);
   if (savedCache) stats.cache = savedCache;
   if (typeof saved?.windowModelId === 'string') stats.windowModelId = saved.windowModelId;
+  const savedUsage = saved?.contextUsage;
+  if (savedUsage && typeof savedUsage === 'object' &&
+      Number.isSafeInteger(savedUsage.tokens) && savedUsage.tokens > 0 &&
+      (savedUsage.state === 'effective' || savedUsage.state === 'stale' || savedUsage.state === 'unknown') &&
+      typeof savedUsage.externalSessionId === 'string' &&
+      typeof savedUsage.harnessId === 'string' &&
+      typeof savedUsage.modelId === 'string' &&
+      (savedUsage.modelSource === 'default' || savedUsage.modelSource === 'native' || savedUsage.modelSource === 'creaone') &&
+      typeof savedUsage.routeId === 'string' && Number.isSafeInteger(savedUsage.compactionEpoch) &&
+      typeof savedUsage.observedAt === 'string') {
+    stats.contextUsage = savedUsage;
+  }
   if (saved?.otherContexts && typeof saved.otherContexts === 'object') stats.otherContexts = saved.otherContexts;
   if (saved?.throughput && typeof saved.throughput === 'object') stats.throughput = saved.throughput;
   if (saved?.lastTurnTelemetry && typeof saved.lastTurnTelemetry === 'object') stats.lastTurnTelemetry = saved.lastTurnTelemetry;

@@ -2505,8 +2505,28 @@ export interface HarnessContextStats {
   tokensPerSec: number;
   contextEstimated?: boolean;
   windowModelId?: string;
+  /** 最近一次真实上报的上下文占用及其原生线程归因；旧记录缺省时按 unknown 处理。 */
+  contextUsage?: ContextUsageObservation;
   rateEstimated?: boolean;
   throughput?: SessionThroughputStats;
+}
+
+export type ContextUsageState = 'effective' | 'stale' | 'unknown';
+
+/**
+ * 原生上下文的占用快照。tokens 与压缩代次在适配器实际上报时冻结，
+ * 后续切换模型只重新比较目标窗口，不能把压缩前的读数当成新代次的占用。
+ */
+export interface ContextUsageObservation {
+  tokens: number;
+  state: ContextUsageState;
+  externalSessionId: string;
+  harnessId: HarnessId;
+  modelId: string;
+  modelSource: Session['activeModelSource'] & string;
+  routeId: string;
+  compactionEpoch: number;
+  observedAt: string;
 }
 
 export type ModelMetricSource = 'provider' | 'relay' | 'adapter' | 'mixed' | 'turn-average';
