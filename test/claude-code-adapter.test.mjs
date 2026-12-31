@@ -892,6 +892,105 @@ test('Claude 非会话失效的确定性/通用错误不回退', async () => {
   }
 });
 
+test('Claude 会话权限/网络/读取失败不回退新会话，适配器只执行一次', async () => {
+  const failures = [
+    // result 通道：会话文件读取权限错误，不能因「load session」措辞误判原会话不存在。
+    { type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0,
+      session_id: 'stale',
+      result: "Failed to load session stale: EACCES: permission denied, open '/home/user/.claude/projects/demo/stale.jsonl'" },
+    // 即使同时出现明确的 not found 措辞，权限错误也说明未能确认原会话不存在，必须否决回退。
+    { type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0,
+      session_id: 'stale',
+      result: 'No conversation found with session ID: stale (EACCES: permission denied reading the session file)' },
+    { type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0,
+      session_id: 'stale', result: 'Failed to load session stale: EIO: i/o error, read' },
+    // 迭代器抛错通道：原错误原样抛出，不静默丢历史、不重复执行。
+    new Error("Failed to load session stale: EACCES: permission denied, open '/home/user/.claude/projects/demo/stale.jsonl'"),
+    new Error('Unable to resume session stale: fetch failed (ENOTFOUND)'),
+    new Error('Failed to resume session stale: ECONNRESET socket hang up'),
+    new Error('Could not load conversation stale: EIO read error'),
+  ];
+  for (const failure of failures) {
+    let calls = 0;
+    let fallbacks = 0;
+    const adapter = new ClaudeCodeAdapter(async function* () {
+      calls++;
+      if (calls > 1) {
+        yield* freshSessionEvents();
+        return;
+      }
+      if (failure instanceof Error) throw failure;
+      yield failure;
+    });
+    await assert.rejects(adapter.run(staleResumeRequest(), {
+      bind: () => {},
+      resumeFallback: () => { fallbacks++; },
+      emit: () => {},
+      approve: () => false,
+    }), error => !(failure instanceof Error) || error.message === failure.message);
+    assert.equal(calls, 1, String(failure.result ?? failure.message));
+    assert.equal(fallbacks, 0, String(failure.result ?? failure.message));
+  }
+});
+
+test('Claude 会话失效识别须绑定 resume 目标，未绑定或仅加载失败不回退', async () => {
+  const failures = [
+    // 不存在的是别的会话、或根本没指明目标，都不能确认本轮 resume 的原会话已失效。
+    new Error('Session other-session not found'),
+    { type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0,
+      result: 'Session other-session does not exist' },
+    { type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0,
+      result: 'No conversation found' },
+    new Error('会话不存在'),
+    // 只有加载失败、没有明确不存在语义：原因未明，按原错误失败。
+    new Error('Failed to load session stale'),
+  ];
+  for (const failure of failures) {
+    let calls = 0;
+    let fallbacks = 0;
+    const adapter = new ClaudeCodeAdapter(async function* () {
+      calls++;
+      if (calls > 1) {
+        yield* freshSessionEvents();
+        return;
+      }
+      if (failure instanceof Error) throw failure;
+      yield failure;
+    });
+    await assert.rejects(adapter.run(staleResumeRequest(), {
+      bind: () => {},
+      resumeFallback: () => { fallbacks++; },
+      emit: () => {},
+      approve: () => false,
+    }));
+    assert.equal(calls, 1, String(failure.result ?? failure.message));
+    assert.equal(fallbacks, 0, String(failure.result ?? failure.message));
+  }
+  // 护栏：与 resume 目标绑定的明确不存在仍一次性回退新会话。
+  for (const message of [
+    'Session stale not found in any project directory',
+    'No conversation found with session ID: stale',
+  ]) {
+    const calls = [];
+    let fallbacks = 0;
+    const adapter = new ClaudeCodeAdapter(async function* (_path, options) {
+      calls.push(options.resume);
+      if (calls.length === 1) throw new Error(message);
+      yield* freshSessionEvents();
+    });
+    const evidence = await adapter.run(staleResumeRequest(), {
+      bind: () => {},
+      delivered: () => {},
+      resumeFallback: () => { fallbacks++; },
+      emit: () => {},
+      approve: () => false,
+    });
+    assert.deepEqual(calls, ['stale', undefined], message);
+    assert.equal(fallbacks, 1, message);
+    assert.equal(evidence.externalSessionId, 'fresh', message);
+  }
+});
+
 test('Claude 已送达后报错、未 opt-in、已取消时都不回退', async () => {
   // 已送达（已有助手正文）后才报会话失效：不能丢弃已产生的输出重开。
   {
