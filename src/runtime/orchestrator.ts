@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
-import { relative } from 'node:path';
+import { basename, relative } from 'node:path';
 import { z } from 'zod';
 import { hostHomeDirectory, resolveHostPath, within, workspacePath } from '../platform/paths.ts';
 import { agentTaskModeSchema, NATIVE_HARNESS, projectActionResultSchema, reasoningLevelSchema } from '../shared/contract.ts';
@@ -1996,10 +1996,66 @@ export class OrchestratorEngine {
       // 锁内按冻结的真实 Diff 再核对一次，期间登记的候选或范围变化不能绕过检查。
       this.assertWithinScope(latest, await this.frozenOutOfScope(latest, repo));
       const expectedFiles = task.files.map(file => file.filePath);
-      const checkpoint = await this.options.checkpoints.captureBefore(sessionId, task.id, task.workerHarness, repo, scope, expectedFiles);
+      const journal = new WriteJournal(this.store, this.options.home);
+      const previewPlan = await this.worktrees.inspectMergePlan(repo, worktreePath, baseTree, force, {
+        scope, expectedFiles,
+        ...(task.draft ? { candidate: { tree: task.draft.candidateTree, overrides: task.draft.overrides } } : {}),
+      });
+      const inspection = await this.options.checkpoints.inspectMergeCheckpoint({
+        sessionId, taskId: task.id, repoRoot: repo, scope, expectedFiles,
+        allFilesMatchTarget: previewPlan.allMatchTarget,
+      });
+      // P1-1：若核对确认目标文件已完整落盘且仅缺少数据库凭证，只补证不再次写入磁盘。
+      if (inspection.action === 'reconcile_only') {
+        const mergedFiles = previewPlan.files;
+        const mergedFileStates = previewPlan.items.map(item => ({ ...item.expectedState }));
+        const priorWriteRows = this.store.all<{ id: string }>(
+          `SELECT id FROM file_writes WHERE session_id=? AND turn_id=? AND source='merge' AND status='prepared'`,
+          sessionId, task.parentTurnId,
+        );
+        const targetPaths = new Set(mergedFiles);
+        const matchingWriteIds = priorWriteRows
+          .map(row => row.id)
+          .filter(id => {
+            const detail = this.store.get<{ filePath: string }>('SELECT file_path AS filePath FROM file_writes WHERE id=?', id);
+            return Boolean(detail && targetPaths.has(detail.filePath));
+          });
+        const ownership = journal.ownership(matchingWriteIds);
+        const result = inspection.checkpoint.afterTree
+          ? this.store.gitCheckpoints(sessionId).find(cp => cp.id === inspection.checkpoint.id)
+          : await this.options.checkpoints.captureAfter(inspection.checkpoint, scope, mergedFiles, ownership);
+        const checkpointId = result?.id ?? inspection.checkpoint.id;
+        const updated = this.store.transaction(() => {
+          for (const writeId of matchingWriteIds) journal.finish(writeId, 'applied');
+          const row = publicAgentTask(this.store.updateAgentTask(taskId, { status: 'merged', mergedAt: now() }));
+          if (result) this.store.append(sessionId, 'tool', 'checkpoint_created', { sessionId, turnId: task.id, checkpoint: result });
+          this.store.append(sessionId, 'system', 'task_merged', {
+            sessionId, taskId, mergedFiles, mergedFileStates, checkpointId, task: row,
+          });
+          return row;
+        });
+        if (result) this.options.publish('checkpoint_created', { sessionId, turnId: task.id, checkpoint: result });
+        const payload = { sessionId, taskId, mergedFiles, mergedFileStates, checkpointId, task: updated };
+        this.options.publish('task_merged', payload);
+        try { await this.options.onTaskMerged?.(updated, mergedFiles); }
+        catch { /* 采纳已经落盘；登记失败只影响验收卡，不改变合并结果。 */ }
+        const branch = 'creaone/wt/' + basename(worktreePath).slice(0, 8);
+        try { await this.worktrees.removeWorktree(repo, worktreePath, branch); } catch { /* 清理失败待后续重试。 */ }
+        return { merged: true, task: updated, mergedFiles, mergedFileStates, checkpointId };
+      }
+
+      const stalePriorWriteIds = inspection.action === 'reuse'
+        ? this.store.all<{ id: string; filePath: string }>(
+          `SELECT id, file_path AS filePath FROM file_writes
+           WHERE session_id=? AND turn_id=? AND source='merge' AND status='prepared'`,
+          sessionId, task.parentTurnId,
+        ).filter(row => expectedFiles.includes(row.filePath)).map(row => row.id)
+        : [];
+      const checkpoint = inspection.action === 'reuse'
+        ? inspection.checkpoint
+        : await this.options.checkpoints.captureBefore(sessionId, task.id, task.workerHarness, repo, scope, expectedFiles);
       let checkpointId: string | undefined;
       let updated: AgentTaskRecord | undefined;
-      const journal = new WriteJournal(this.store, this.options.home);
       let writeIds: string[] = [];
       let mergedFileStates: MergeFileState[] = [];
       let finalized = false;
@@ -2020,6 +2076,7 @@ export class OrchestratorEngine {
               ownership);
             checkpointId = result?.id;
             updated = this.store.transaction(() => {
+              for (const staleId of stalePriorWriteIds) journal.finish(staleId, 'failed');
               for (const writeId of writeIds) journal.finish(writeId, 'applied');
               const row = publicAgentTask(this.store.updateAgentTask(taskId, { status: 'merged', mergedAt: now() }));
               if (result) this.store.append(sessionId, 'tool', 'checkpoint_created', { sessionId, turnId: task.id, checkpoint: result });

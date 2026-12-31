@@ -455,3 +455,45 @@ test('A-5：合并落盘后遭遇取消或已失效尝试时仍幂等补证且�
   const creds2 = afterRecover.state.nodes.m1.attempts.find(a => a.id === invalidatedAttempt.id)?.mergeCredentials ?? [];
   assert.equal(creds2.filter(c => c.taskId === mergedTaskId && c.sourceNodeId === 'w1').length, 1);
 });
+
+test('P1-1：completeCheckpoint 抛 DB_COMPLETE_FAIL 后保留现场，恢复数据库写入后显式重试合并成功且只合并一次', async t => {
+  const f = await fixture(t, (request, callbacks) => {
+    const prompt = request.input.content;
+    if (prompt.includes('WRITE_A')) writeFileSync(join(request.cwd, 'p11-a.txt'), '来自 A\n');
+    if (prompt.includes('WRITE_B')) writeFileSync(join(request.cwd, 'p11-b.txt'), '来自 B\n');
+    callbacks.emit('text_delta', { delta: '写入完成' });
+  });
+  const origComplete = f.store.completeCheckpoint.bind(f.store);
+  let failNext = true;
+  f.store.completeCheckpoint = (...args) => {
+    if (failNext) {
+      failNext = false;
+      throw new Error('DB_COMPLETE_FAIL');
+    }
+    return origComplete(...args);
+  };
+  const saved = f.dag.createTemplate(mergeWorkflow());
+  await f.dag.start(f.session.id, {
+    graphId: saved.graphId, revision: saved.revision, prompt: '验证 DB_COMPLETE_FAIL 后安全重试合并',
+    triggerSource: 'manual', triggerReason: 'P1-1 回归',
+  });
+  const blocked = await until(() => f.dag.runs(f.session.id)[0],
+    item => item.status === 'completed' || item.status === 'blocked');
+  assert.equal(blocked.status, 'blocked');
+  assert.match(blocked.error ?? '', /DB_COMPLETE_FAIL/u);
+  assert.equal(existsSync(join(f.repo, 'p11-a.txt')), false, '回滚后目标文件 A 不得留在主仓库');
+  assert.equal(existsSync(join(f.repo, 'p11-b.txt')), false, '回滚后目标文件 B 不得留在主仓库');
+  const taskA = f.store.agentTasks(f.session.id).find(task => task.role === 'A 写入');
+  assert.ok(taskA);
+  assert.equal(f.store.turnCheckpoints(f.session.id, taskA.id).length, 1, '异常后必须保留占位检查点');
+
+  // 数据库恢复后显式重试合并节点，并验证复用既有检查点完成合并且不报 Git 128
+  f.dag.retry(blocked.id, 'merge', blocked.revision, '数据库已恢复，重试合并');
+  const completed = await until(() => f.dag.run(blocked.id),
+    item => item.status === 'completed' || (item.status === 'blocked' && item.revision > blocked.revision));
+  assert.equal(completed.status, 'completed', completed.error);
+  assert.equal(readFileSync(join(f.repo, 'p11-a.txt'), 'utf8'), '来自 A\n');
+  assert.equal(readFileSync(join(f.repo, 'p11-b.txt'), 'utf8'), '来自 B\n');
+  assert.equal(f.store.get("SELECT COUNT(*) AS count FROM events WHERE type='task_merged' AND json_extract(payload_json,'$.taskId')=?",
+    taskA.id).count, 1, '每个任务只能合并一次');
+});

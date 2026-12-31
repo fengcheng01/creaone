@@ -471,6 +471,68 @@ export class GitWorktrees {
     return files;
   }
 
+  /**
+   * 仅预览合并将写入的目标文件与预期落盘状态，绝不修改主工作区磁盘。
+   * 供合并锁内核对既有检查点（区分已回滚可复用与已落盘仅缺凭证）。
+   */
+  async inspectMergePlan(repoRoot: string, worktreePath: string, baseTree: string, force: boolean, options: {
+    scope?: string; expectedFiles?: string[];
+    candidate?: { tree: string; overrides: ReadonlyArray<{ path: string; entry: TreeEntry | null }> };
+  } = {}) {
+    if (detectGitRepo(repoRoot) !== repoRoot) throw denied();
+    const after = options.candidate
+      ? await this.currentCandidateTree(repoRoot, worktreePath, baseTree, options.candidate.overrides)
+      : await this.worktreeTree(worktreePath, baseTree);
+    if (options.candidate) {
+      if (after !== options.candidate.tree) {
+        throw new ApiError(40001, '试改在送审后又有变化，无法采纳：请重新预览并送审');
+      }
+    } else {
+      const ready = text(await git(repoRoot, ['rev-parse', '--verify', this.readyRef(worktreePath)], { allowFailure: true }));
+      if ((ready && ready !== after) || (options.expectedFiles && !ready)) throw new ApiError(40001, '工作树改动已变化，无法采纳');
+    }
+    const [beforeEntries, afterEntries] = await Promise.all([entries(repoRoot, baseTree), entries(repoRoot, after)]);
+    const files = [...new Set([...beforeEntries.keys(), ...afterEntries.keys()])].filter(path => {
+      const before = beforeEntries.get(path), next = afterEntries.get(path);
+      return before?.hash !== next?.hash || before?.mode !== next?.mode;
+    });
+    if (!files.length || (options.expectedFiles && (files.length !== options.expectedFiles.length ||
+      !options.expectedFiles.every(path => files.includes(path))))) {
+      throw new ApiError(40001, '工作树改动已变化，无法采纳');
+    }
+    const items: Array<{ key: string; path: string; old: FileState; next: FileState; expectedState: MergeFileState; matchesTarget: boolean }> = [];
+    for (const key of files) {
+      const path = target(repoRoot, key);
+      target(worktreePath, key);
+      if (!within(options.scope ?? repoRoot, path) || hostPathProtection(path, this.home)) throw denied();
+      const original = beforeEntries.get(key);
+      const worker = afterEntries.get(key);
+      if ([original, worker].some(entry => entry && !/^100(?:644|755)$/u.test(entry.mode))) throw denied();
+      const old = state(path);
+      const next: FileState = worker ? {
+        bytes: await git(repoRoot, ['cat-file', '--filters', '--path=' + key, worker.hash]),
+        mode: worker.mode === '100755' ? 0o755 : 0o644,
+      } : null;
+      const matchesTarget = next === null
+        ? old === null
+        : Boolean(old && old.bytes.equals(next.bytes) && (process.platform === 'win32' || (old.mode & 0o100) === (next.mode & 0o100)));
+      const actual = old && !force && !matchesTarget
+        ? text(await git(repoRoot, ['hash-object', '--path=' + key, '--stdin'], { input: old.bytes }))
+        : undefined;
+      const modeChanged = old && original && process.platform !== 'win32' && !matchesTarget &&
+        Boolean(old.mode & 0o100) !== (original.mode === '100755');
+      const matchesBase = !force && !matchesTarget && (actual || undefined) === original?.hash && !modeChanged;
+      const expectedState: MergeFileState = next ? {
+        path: key, state: 'file', size: next.bytes.length,
+        sha256: createHash('sha256').update(next.bytes).digest('hex'),
+        mode: matchesTarget && old ? old.mode : next.mode,
+      } : { path: key, state: 'missing' };
+      items.push({ key, path, old, next, expectedState, matchesTarget });
+      void matchesBase;
+    }
+    return { files, items, allMatchTarget: items.every(item => item.matchesTarget) };
+  }
+
   async mergeWorktree(repoRoot: string, worktreePath: string, baseTree: string, force: boolean, options: {
     prepare?: (plan: ReadonlyArray<{ path: string; old: FileState; next: FileState }>) => void;
     scope?: string; expectedFiles?: string[];

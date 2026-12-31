@@ -572,6 +572,12 @@ function restoredMode(originalExecutable: boolean, current: FileState, exact?: n
   return originalExecutable ? 0o755 : 0o644;
 }
 
+export type MergeCheckpointInspection =
+  | { action: 'fresh' }
+  | { action: 'reuse'; checkpoint: CheckpointRecord }
+  | { action: 'reconcile_only'; checkpoint: CheckpointRecord }
+  | { action: 'new_attempt'; beforeRef: string };
+
 export class GitCheckpoints {
   private readonly store: Store;
   private readonly home: string;
@@ -590,6 +596,36 @@ export class GitCheckpoints {
   async captureBefore(sessionId: string, turnId: string, harnessId: HarnessId, repoRoot: string, scope = repoRoot, mergeFiles: string[] = []) {
     if (!/^[a-z0-9_-]+$/iu.test(turnId)) throw new ApiError(40001, '轮次标识无效');
     const beforeRef = refPrefix(sessionId) + turnId + '/before';
+    return this.captureBeforeAtRef(sessionId, turnId, harnessId, repoRoot, scope, mergeFiles, beforeRef);
+  }
+
+  /** 使用独立引用与独立 turnId 键创建新尝试检查点（保留旧引用，仍保留零 OID 新建 CAS）。 */
+  async captureBeforeAttempt(
+    sessionId: string,
+    turnId: string,
+    attemptKey: string,
+    harnessId: HarnessId,
+    repoRoot: string,
+    scope = repoRoot,
+    mergeFiles: string[] = [],
+  ) {
+    if (!/^[a-z0-9_-]+$/iu.test(turnId) || !/^[a-z0-9_-]+$/iu.test(attemptKey)) {
+      throw new ApiError(40001, '轮次或尝试标识无效');
+    }
+    const beforeRef = `${refPrefix(sessionId)}${turnId}/attempts/${attemptKey}/before`;
+    const attemptTurnId = `${turnId}__attempt_${attemptKey}`;
+    return this.captureBeforeAtRef(sessionId, attemptTurnId, harnessId, repoRoot, scope, mergeFiles, beforeRef);
+  }
+
+  private async captureBeforeAtRef(
+    sessionId: string,
+    turnId: string,
+    harnessId: HarnessId,
+    repoRoot: string,
+    scope: string,
+    mergeFiles: string[],
+    beforeRef: string,
+  ) {
     const beforeTree = await this.captureCheckpointTree(repoRoot, scope, mergeFiles);
     // A-4：严格零 OID 新建 CAS，防止静默覆写同名既有检查点引用。
     const zeroOid = '0'.repeat(beforeTree.length);
@@ -613,6 +649,95 @@ export class GitCheckpoints {
     }
   }
 
+  /**
+   * P1-1：合并重试前在仓库写锁内核对既有检查点、Git 引用、仓库身份与当前工作区状态。
+   * 绝不删除旧引用，绝不弱化 Git CAS 校验；任何不一致或未知状态均抛明确冲突提示。
+   */
+  async inspectMergeCheckpoint(params: {
+    sessionId: string;
+    taskId: string;
+    repoRoot: string;
+    scope: string;
+    expectedFiles: string[];
+    allFilesMatchTarget: boolean;
+  }): Promise<MergeCheckpointInspection> {
+    const { sessionId, taskId, repoRoot, scope, expectedFiles, allFilesMatchTarget } = params;
+    const primaryBeforeRef = refPrefix(sessionId) + taskId + '/before';
+    const existingRecords = this.store.turnCheckpoints(sessionId, taskId);
+    const presentPrimaryOid = (await git(repoRoot, ['rev-parse', '--verify', primaryBeforeRef], { allowFailure: true }))
+      .toString('utf8').trim();
+    const commonDir = await resolveGitCommonDir(repoRoot);
+    const currentRepoId = commonDir ? ensureRepoIdentity(commonDir) : null;
+
+    if (!existingRecords.length) {
+      if (presentPrimaryOid) {
+        throw new ApiError(
+          40901,
+          `检查点引用 ${primaryBeforeRef} 已存在，但数据库中缺少对应记录，请核对待合并文件：${expectedFiles.join('、') || '（无）'}`,
+        );
+      }
+      return { action: 'fresh' };
+    }
+
+    const latest = existingRecords.at(-1)!;
+    if (latest.sessionId !== sessionId || latest.turnId !== taskId) {
+      throw new ApiError(40901, '既有检查点记录归属与当前会话或任务不一致，已拒绝重试合并');
+    }
+    if (latest.repoId && currentRepoId && latest.repoId !== currentRepoId) {
+      throw new ApiError(40901, '目标仓库身份已变化，无法安全复用既有检查点，请人工核对仓库与文件现场');
+    }
+    const refOid = (await git(repoRoot, ['rev-parse', '--verify', latest.beforeRef], { allowFailure: true }))
+      .toString('utf8').trim();
+    if (!refOid) {
+      throw new ApiError(
+        40901,
+        `既有检查点引用 ${latest.beforeRef} 已丢失，无法证明基线一致，请人工核对文件：${expectedFiles.join('、')}`,
+      );
+    }
+    if (refOid !== latest.beforeTree) {
+      throw new ApiError(
+        40901,
+        `既有检查点引用 ${latest.beforeRef} 已被改指（当前与记录不一致），已保留现场待核对`,
+      );
+    }
+
+    const afterRef = latest.beforeRef.replace(/before$/u, 'after');
+    const presentAfterOid = (await git(repoRoot, ['rev-parse', '--verify', afterRef], { allowFailure: true }))
+      .toString('utf8').trim();
+    const currentTree = await this.captureCheckpointTree(repoRoot, scope, expectedFiles);
+
+    if (latest.afterTree) {
+      // 检查点已记录 afterTree 但任务未标记 merged：仅当磁盘与 afterTree 及目标内容完全一致时允许补证。
+      if (currentTree === latest.afterTree && allFilesMatchTarget) {
+        return { action: 'reconcile_only', checkpoint: latest };
+      }
+      throw new ApiError(
+        40901,
+        `任务存在已完成的检查点记录但磁盘状态不匹配，请人工核对文件：${expectedFiles.join('、')}`,
+      );
+    }
+
+    if (presentAfterOid && allFilesMatchTarget && currentTree === presentAfterOid) {
+      return { action: 'reconcile_only', checkpoint: latest };
+    }
+    if (presentAfterOid && presentAfterOid !== currentTree) {
+      throw new ApiError(
+        40901,
+        `既有检查点 after 引用 ${afterRef} 与当前工作区不一致，已保留现场待核对：${expectedFiles.join('、')}`,
+      );
+    }
+    if (currentTree === latest.beforeTree) {
+      return { action: 'reuse', checkpoint: latest };
+    }
+    if (allFilesMatchTarget) {
+      return { action: 'reconcile_only', checkpoint: latest };
+    }
+    throw new ApiError(
+      40901,
+      `工作区与既有检查点基线不一致（可能存在未完成的回滚、部分落盘或用户后续编辑），已保留现场，请核对文件：${expectedFiles.join('、')}`,
+    );
+  }
+
   async captureAfter(record: CheckpointRecord, scope = record.repoRoot, mergeFiles: string[] = [],
     ownership?: CheckpointOwnership[]) {
     const { id, repoRoot, beforeRef, beforeTree } = record;
@@ -629,10 +754,17 @@ export class GitCheckpoints {
           repoRoot, scope, files, ownership, beforeTree);
         if (files.length) {
           hasChanges = true;
-          const zeroOid = '0'.repeat(afterTree.length);
-          await git(repoRoot, ['update-ref', afterRef, afterTree, zeroOid]);
-          wroteAfterRef = true;
-          afterTreeWritten = afterTree;
+          const presentAfterOid = (await git(repoRoot, ['rev-parse', '--verify', afterRef], { allowFailure: true }))
+            .toString('utf8').trim();
+          if (presentAfterOid && presentAfterOid !== afterTree) {
+            throw new ApiError(40901, `检查点引用 ${afterRef} 已存在且指向其他对象，已保留现场待核对`);
+          }
+          if (!presentAfterOid) {
+            const zeroOid = '0'.repeat(afterTree.length);
+            await git(repoRoot, ['update-ref', afterRef, afterTree, zeroOid]);
+            wroteAfterRef = true;
+            afterTreeWritten = afterTree;
+          }
           const persisted = this.store.completeCheckpoint(id, afterRef, afterTree, files);
           completed = true;
           return persisted;
