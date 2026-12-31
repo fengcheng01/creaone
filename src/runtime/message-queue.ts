@@ -513,41 +513,89 @@ export class MessageQueues {
     if (hasPending(sessionId)) {
       return '应用已重启，需要审批，处理后请手动继续';
     }
-    // 以最新一条任务证据判定未决状态：用户消息落库后、turn_started 落库前崩溃时，
-    // 旧终态仍是上一轮的，不能据此跳过这条未结算消息自动启动下一条；
+    // 按轮次 turnId 对账未决状态，结算事件只能结算对应轮次：最新轮次以其
+    // user_message/turn_started 为锚，只认同 turnId 的 turn_completed/turn_error
+    // 为结算。旧编排报告在启动恢复时补写的 turn_completed（旧 turnId）即使成为
+    // 最新事件，也不能覆盖新轮次的未结算/outcome_unknown 证据自动启动下一条；
     // outcome_unknown 的轮次可能已经产生副作用，同样保留现场等待核对。
-    // 导入历史不写轮次事件、不是未决任务；延迟补写的 historical 旧错误不覆盖新轮次证据。
-    const latestTurn = store.get<{
+    // 导入历史不写轮次事件、不是未决任务；延迟补写的 historical 旧错误不作结算。
+    // 已被后续已结算轮次越过的旧未决证据不再拦截（用户已手动继续）。
+    type Settlement = {
       type: string;
       interrupted: number | string | null;
       outcomeStatus: string | null;
       errorCategory: string | null;
-    }>(
-      `SELECT type, json_extract(payload_json,'$.interrupted') AS interrupted,
+    };
+    const settlementColumns = `type, json_extract(payload_json,'$.interrupted') AS interrupted,
               json_extract(payload_json,'$.outcomeStatus') AS outcomeStatus,
-              json_extract(payload_json,'$.errorCategory') AS errorCategory
+              json_extract(payload_json,'$.errorCategory') AS errorCategory`;
+    const settlementKind = `(type='turn_completed'
+         OR (type='turn_error' AND json_extract(payload_json,'$.historical') IS NOT 1
+           AND json_extract(payload_json,'$.historical') IS NOT 'true'))`;
+    const anchor = store.get<{ seq: number; type: string; turnId: string | null }>(
+      `SELECT seq, type,
+              CASE WHEN typeof(json_extract(payload_json,'$.turnId'))='text'
+                THEN json_extract(payload_json,'$.turnId') END AS turnId
        FROM events
        WHERE session_id=? AND (
          (type='user_message' AND json_extract(payload_json,'$.imported') IS NOT 1
            AND json_extract(payload_json,'$.imported') IS NOT 'true')
-         OR type IN ('turn_started','turn_completed')
-         OR (type='turn_error' AND json_extract(payload_json,'$.historical') IS NOT 1
-           AND json_extract(payload_json,'$.historical') IS NOT 'true')
+         OR type='turn_started'
        )
        ORDER BY seq DESC LIMIT 1`,
       sessionId,
     );
-    if (latestTurn?.type === 'user_message') {
-      return '应用已重启，上一条消息已落库但轮次未结算，请核对后继续队列';
+    const settlement = anchor?.turnId
+      ? store.get<Settlement>(
+        `SELECT ${settlementColumns} FROM events
+         WHERE session_id=? AND seq>? AND json_extract(payload_json,'$.turnId')=?
+           AND ${settlementKind}
+         ORDER BY seq DESC LIMIT 1`,
+        sessionId, anchor.seq, anchor.turnId,
+      )
+      : store.get<Settlement>(
+        `SELECT ${settlementColumns} FROM events
+         WHERE session_id=? AND seq>? AND ${settlementKind}
+         ORDER BY seq DESC LIMIT 1`,
+        sessionId, anchor?.seq ?? 0,
+      );
+    if (anchor && !settlement) {
+      return anchor.type === 'turn_started'
+        ? '应用已重启，上一轮已中断，请核对后继续队列'
+        : '应用已重启，上一条消息已落库但轮次未结算，请核对后继续队列';
     }
-    if (latestTurn?.type === 'turn_started'
-      || (latestTurn?.type === 'turn_error'
-        && (latestTurn.interrupted === 1 || latestTurn.interrupted === 'true'))) {
+    if (settlement?.type === 'turn_error'
+      && (settlement.interrupted === 1 || settlement.interrupted === 'true')) {
       return '应用已重启，上一轮已中断，请核对后继续队列';
     }
-    if (latestTurn?.type === 'turn_error'
-      && (latestTurn.outcomeStatus === 'outcome_unknown' || latestTurn.errorCategory === 'outcome_unknown')) {
+    if (settlement?.type === 'turn_error'
+      && (settlement.outcomeStatus === 'outcome_unknown' || settlement.errorCategory === 'outcome_unknown')) {
       return '应用已重启，上一轮结果待核对（outcome_unknown），请核对后继续队列';
+    }
+    if (anchor?.turnId) {
+      // 无锚结算（预启动失败等）若发生在最新轮次之后且结果未决，同样是最新未决证据；
+      // 已锚定旧轮次的补写结算不属于此类，不得覆盖上面的同轮次对账结论。
+      const unanchored = store.get<Settlement>(
+        `SELECT ${settlementColumns} FROM events
+         WHERE session_id=? AND seq>? AND ${settlementKind}
+           AND NOT EXISTS (
+             SELECT 1 FROM events AS anchored
+             WHERE anchored.session_id=events.session_id
+               AND anchored.type IN ('user_message','turn_started')
+               AND json_extract(anchored.payload_json,'$.turnId')
+                 = json_extract(events.payload_json,'$.turnId')
+           )
+         ORDER BY seq DESC LIMIT 1`,
+        sessionId, anchor.seq,
+      );
+      if (unanchored?.type === 'turn_error'
+        && (unanchored.interrupted === 1 || unanchored.interrupted === 'true')) {
+        return '应用已重启，上一轮已中断，请核对后继续队列';
+      }
+      if (unanchored?.type === 'turn_error'
+        && (unanchored.outcomeStatus === 'outcome_unknown' || unanchored.errorCategory === 'outcome_unknown')) {
+        return '应用已重启，上一轮结果待核对（outcome_unknown），请核对后继续队列';
+      }
     }
     if (store.agentTasks(sessionId).some(task =>
       (task.status === 'queued' || task.status === 'running') && task.mode === 'workspace_write')) {

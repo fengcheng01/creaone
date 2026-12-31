@@ -13,6 +13,7 @@ import { GuidanceTracker } from '../src/runtime/turn-input.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { Store } from '../src/storage/db.ts';
 import { TurnInputOperations } from '../src/storage/turn-input-operations.ts';
+import { recoverWorkflowChatDeliveries } from '../src/runtime/workflow-chat-delivery.ts';
 import { startFakeModel, writeToolCalls } from './fixtures/fake-model.mjs';
 
 async function until(check) {
@@ -1541,4 +1542,59 @@ test('重启后已结算失败、后续已完成与导入历史不误拦自动�
     [...f.started].sort(),
     ['导入历史的排队消息', '明确失败已结算的排队消息', '未知后已继续的排队消息'].sort(),
   );
+});
+
+test('旧编排报告启动补写不结算新轮次，未结算与 outcome_unknown 仍不自动继续', t => {
+  const f = queueUnitFixture(t);
+  // 真实编排报告补偿路径：旧编排轮次的报告投递待补偿，启动恢复时补写
+  // assistant_message + turn_completed（旧 turnId），成为最新事件。
+  const enqueueOldReport = (sessionId, turnId) => {
+    const run = f.store.createWorkflowRun({
+      sessionId, workspaceId: 'personal', turnId, prompt: '旧编排任务',
+      mode: 'full', status: 'completed', currentPhase: 'completed', maxRounds: 1, profileSnapshot: {},
+    });
+    f.store.enqueueWorkflowChatDelivery({
+      runId: run.id, attemptId: `attempt-${turnId}`, sessionId, turnId,
+      runRevision: f.store.workflowRun(run.id).revision ?? 0,
+    });
+  };
+  const unsettled = f.session;
+  f.store.append(unsettled.id, 'user', 'user_message', { sessionId: unsettled.id, turnId: 'wf-old-turn', content: '旧编排任务' });
+  enqueueOldReport(unsettled.id, 'wf-old-turn');
+  // 报告补写前用户已发新消息且未结算（turn_started 未落库即崩溃）。
+  f.store.append(unsettled.id, 'user', 'user_message', { sessionId: unsettled.id, turnId: 'new-unsettled-turn', content: '崩溃前的新消息' });
+  f.queues.add(unsettled.id, { content: '不得越过未结算新消息自动启动' });
+
+  const unknown = f.newSession('未知轮次加旧报告');
+  f.store.append(unknown.id, 'user', 'user_message', { sessionId: unknown.id, turnId: 'wf-unknown-old', content: '更早的编排任务' });
+  enqueueOldReport(unknown.id, 'wf-unknown-old');
+  f.store.append(unknown.id, 'user', 'user_message', { sessionId: unknown.id, turnId: 'unknown-turn', content: '结果未知的任务' });
+  f.store.append(unknown.id, 'system', 'turn_started', { sessionId: unknown.id, turnId: 'unknown-turn' });
+  f.store.append(unknown.id, 'system', 'turn_error', {
+    sessionId: unknown.id, turnId: 'unknown-turn', code: 50001, message: '引擎断开',
+    outcomeStatus: 'outcome_unknown', errorCategory: 'outcome_unknown', sideEffectsObserved: true,
+  });
+  f.state.busy = true;
+  f.queues.add(unknown.id, { content: '不得越过结果未知轮次自动启动' });
+
+  // 护栏：补偿报告结算的正是最新轮次时，仍可自动继续。
+  const sameTurn = f.newSession('同轮次报告结算');
+  f.store.append(sameTurn.id, 'user', 'user_message', { sessionId: sameTurn.id, turnId: 'wf-current-turn', content: '本轮编排任务' });
+  enqueueOldReport(sameTurn.id, 'wf-current-turn');
+  f.queues.add(sameTurn.id, { content: '同轮次结算后自动启动' });
+
+  const restarted = restartQueues(f);
+  // 与启动顺序一致：先补偿编排报告，再分级恢复队列。
+  assert.equal(recoverWorkflowChatDeliveries(f.store, () => '# 编排总结\n\n完成。', unsettled.id), 1);
+  assert.equal(recoverWorkflowChatDeliveries(f.store, () => '# 编排总结\n\n完成。', unknown.id), 1);
+  assert.equal(recoverWorkflowChatDeliveries(f.store, () => '# 编排总结\n\n完成。', sameTurn.id), 1);
+  restarted.resumeAfterRestart();
+  assert.deepEqual(f.started, ['同轮次结算后自动启动'],
+    '旧报告补写的 turn_completed 只能结算其对应轮次，不得覆盖未结算/outcome_unknown 新轮次');
+  assert.match(restarted.get(unsettled.id).paused, /未结算|未决/u);
+  assert.match(restarted.get(unknown.id).paused, /结果.*待核对|outcome_unknown/u);
+  assert.equal(f.pauseMeta(unsettled.id).kind, 'restart');
+  assert.equal(f.pauseMeta(unknown.id).kind, 'restart');
+  restarted.resumeAfterRestart();
+  assert.deepEqual(f.started, ['同轮次结算后自动启动'], '重复恢复仍不得启动被拦队列');
 });
