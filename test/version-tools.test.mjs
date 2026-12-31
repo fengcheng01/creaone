@@ -820,3 +820,87 @@ test('超过旧 8 MiB 上限的 Excel 工作簿仍流式比较并读取末页', 
   store.deleteSession(id);
   assert.equal(store.get('SELECT count(*) AS n FROM version_excel_diff').n, 0);
 });
+
+test('A-6：版本清理三阶段幂等（SQLITE_BUSY 续做、路径替换保护、无证据 ENOENT 不误计、取消整作业盲重放）', async t => {
+  const { readFileSync: readText } = await import('node:fs');
+  const { versionStorageAsync } = await import('../src/storage/version-storage.ts');
+  const { root, home, store, id, write, stats } = fixture(t);
+
+  // 1. 确认 database-worker.ts 不再对 versionStorage 做整作业忙重放
+  const workerSrc = readText(new URL('../src/storage/database-worker.ts', import.meta.url), 'utf8');
+  const writeSetBlock = workerSrc.match(/const WRITE_JOB_TYPES = new Set<[^>]+>\(\[([\s\S]*?)\]\);/u)?.[1] ?? '';
+  assert.equal(writeSetBlock.includes("'versionStorage'"), false, 'versionStorage 不得出现在整作业忙重放集合中');
+
+  // 2. 删完文件后汇总落账前遇 SQLITE_BUSY：重试续做不误报 40901、不重复记账
+  const first = write('a6-busy.bin', Buffer.from('payload-1'));
+  write('a6-busy.bin', Buffer.from('payload-2'));
+  store.run("UPDATE file_snapshots SET created_at='2020-01-01T00:00:00Z' WHERE id=?", first.id);
+  const preview = stats({ keep: 1, days: 7 });
+  assert.equal(preview.eligible, 1);
+  const origTransaction = store.transaction.bind(store);
+  let busyInjected = false;
+  store.transaction = fn => {
+    const hasPendingPlan = store.get("SELECT count(*) AS n FROM version_cleanup_plans WHERE status='pending'")?.n > 0;
+    const hasDeletedItem = store.get("SELECT count(*) AS n FROM version_cleanup_plan_items WHERE state='deleted'")?.n > 0;
+    if (!busyInjected && hasPendingPlan && hasDeletedItem) {
+      busyInjected = true;
+      const err = new Error('database is locked');
+      err.code = 'SQLITE_BUSY';
+      throw err;
+    }
+    return origTransaction(fn);
+  };
+  const cleaned = await versionStorageAsync(store, home, id, { action: 'clean', keep: 1, days: 7, plan: preview.plan });
+  store.transaction = origTransaction;
+  assert.equal(busyInjected, true, '必须实际触发删后落账阶段 SQLITE_BUSY');
+  assert.equal(cleaned.removed, 1);
+  assert.equal(cleaned.released, Buffer.byteLength('payload-1'));
+  assert.equal(store.get('SELECT count(*) AS n FROM version_cleanup').n, 1, '重试续做只得写 1 条清理账单');
+  assert.equal(store.get("SELECT count(*) AS n FROM version_cleanup_plans WHERE status='pending'").n, 0);
+
+  // 3. 路径被替换占用（identity 变化）：严禁删除新文件，标记 replaced，不计入 removed/released
+  const victim = write('a6-replace.bin', Buffer.from('old-copy'));
+  write('a6-replace.bin', Buffer.from('latest-copy'));
+  store.run("UPDATE file_snapshots SET created_at='2020-01-01T00:00:00Z' WHERE id=?", victim.id);
+  const victimPath = join(home, 'version-content', id, victim.afterHash + '.bin');
+  const p2 = stats({ keep: 1, days: 7 });
+  // 先手工写入 pending 计划，模拟计划创建后磁盘文件被外部替换
+  const replacedPlanId = 'clean-test-replaced';
+  const nowIso = new Date().toISOString();
+  const statBefore = (await import('node:fs')).lstatSync(victimPath);
+  const expectedIdentity = [statBefore.dev, statBefore.ino, statBefore.size, statBefore.ctimeMs].join(':');
+  store.run(`INSERT INTO version_cleanup_plans(
+    plan_id, action, scope, session_id, session_title, trigger, plan_hash,
+    keep_count, days, quota_bytes, scheduled_for, timing_json, affected_labels_json,
+    status, removed_count, released_bytes, started_at, completed_at, created_at, updated_at
+  ) VALUES(?,'clean','session',?,'项目','manual',?,1,7,0,NULL,'{}','[]','pending',0,0,?,NULL,?,?)`,
+  replacedPlanId, id, p2.plan, nowIso, nowIso, nowIso);
+  store.run(`INSERT INTO version_cleanup_plan_items(
+    plan_id, path, session_id, expected_identity, bytes, files_json, state, updated_at
+  ) VALUES(?,?,?,?,?,?,'pending',?)`,
+  replacedPlanId, victimPath, id, expectedIdentity, Buffer.byteLength('old-copy'), '["a6-replace.bin"]', nowIso);
+  rmSync(victimPath);
+  writeFileSync(victimPath, 'brand-new-replacement-file');
+  const replacedRes = stats({ action: 'clean', keep: 1, days: 7, plan: p2.plan });
+  assert.equal(replacedRes.removed, 0, '被替换的新文件不得计入 removed');
+  assert.equal(readFileSync(victimPath, 'utf8'), 'brand-new-replacement-file', '严禁删除被替换的新文件');
+  assert.equal(store.get('SELECT state FROM version_cleanup_plan_items WHERE plan_id=?', replacedPlanId).state, 'replaced');
+
+  // 4. 无删除证据的 ENOENT：标记 missing_unverified，不计入 removed/released
+  const missingPlanId = 'clean-test-missing';
+  const missingPath = join(home, 'version-content', id, 'absent-copy.bin');
+  store.run(`INSERT INTO version_cleanup_plans(
+    plan_id, action, scope, session_id, session_title, trigger, plan_hash,
+    keep_count, days, quota_bytes, scheduled_for, timing_json, affected_labels_json,
+    status, removed_count, released_bytes, started_at, completed_at, created_at, updated_at
+  ) VALUES(?,'clean','session',?,'项目','manual','missing-hash',1,7,0,NULL,'{}','[]','pending',0,0,?,NULL,?,?)`,
+  missingPlanId, id, nowIso, nowIso, nowIso);
+  store.run(`INSERT INTO version_cleanup_plan_items(
+    plan_id, path, session_id, expected_identity, bytes, files_json, state, updated_at
+  ) VALUES(?,?,?,?,?,?,'pending',?)`,
+  missingPlanId, missingPath, id, '1:2:3:4', 123, '["absent.bin"]', nowIso);
+  const missingRes = stats({ action: 'clean', keep: 1, days: 7, plan: 'missing-hash' });
+  assert.equal(missingRes.removed, 0, '无删除证据的 ENOENT 不得计入 removed');
+  assert.equal(missingRes.released, 0);
+  assert.equal(store.get('SELECT state FROM version_cleanup_plan_items WHERE plan_id=?', missingPlanId).state, 'missing_unverified');
+});

@@ -8,6 +8,7 @@ import type {
   VersionStorageReminder, VersionStorageSchedule, VersionStorageSession,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
+import { runWithBusyRetry } from './database-connection.ts';
 import type { Store } from './db.ts';
 
 type Candidate = {
@@ -297,7 +298,7 @@ export function versionSchedule(store: Store): VersionStorageSchedule {
 }
 
 function recordScheduleRun(store: Store, schedule: VersionStorageSchedule,
-  run: VersionScheduleRun, now = Date.now()) {
+  run: VersionScheduleRun, now = Date.now(), historyId: string = randomUUID()) {
   const normalNext = nextVersionScheduleRun(schedule, now);
   const failedSchedule = (run.trigger === 'schedule' || run.trigger === 'retry') && run.status === 'failed';
   const currentAttempt = Math.max(0, Math.min(versionScheduleMaxRetries, Math.trunc(run.retryAttempt ?? 0)));
@@ -319,9 +320,9 @@ function recordScheduleRun(store: Store, schedule: VersionStorageSchedule,
   store.run(`UPDATE version_schedule SET last_run_at=?,next_run_at=?,last_result_json=?,
     retry_count=?,retry_scheduled_for=? WHERE id=1`,
   storedRun.at, nextRunAt, JSON.stringify(storedRun), retryCount, retryScheduledFor);
-  store.run(`INSERT INTO version_schedule_history(id,scheduled_for,started_at,trigger,status,removed,released,
+  store.run(`INSERT OR IGNORE INTO version_schedule_history(id,scheduled_for,started_at,trigger,status,removed,released,
     message,catch_up,missed_count,retry_attempt,next_retry_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
-  randomUUID(), storedRun.scheduledFor ?? null, storedRun.at, storedRun.trigger, storedRun.status, storedRun.removed,
+  historyId, storedRun.scheduledFor ?? null, storedRun.at, storedRun.trigger, storedRun.status, storedRun.removed,
   storedRun.released, storedRun.message, storedRun.catchUp ? 1 : 0, storedRun.missedCount ?? 0,
   currentAttempt, nextRetryAt);
   store.run(`DELETE FROM version_schedule_history WHERE id NOT IN (
@@ -621,6 +622,12 @@ export function versionStorage(store: Store, home: string, sid: string, input: I
   check?.();
   if (input.action === 'run') {
     if (scope !== 'all') throw new ApiError(40001, '定时清理仅支持全部会话');
+    const pendingRun = loadPendingCleanupPlan(store, 'run');
+    if (pendingRun) {
+      const settled = executePendingCleanupPlan(store, home, pendingRun, schedule, check);
+      const next = versionStorage(store, home, sid, { action: 'preview', scope: 'all' }, check);
+      return { ...next, removed: settled.removed, released: settled.released };
+    }
     const trigger = input.runTrigger ?? 'manual';
     if ((trigger === 'schedule' || trigger === 'retry') && !schedule.enabled) throw stale();
     if (trigger === 'retry' && (!schedule.lastResult || schedule.lastResult.status !== 'failed' ||
@@ -668,51 +675,141 @@ export function versionStorage(store: Store, home: string, sid: string, input: I
     for (const candidate of allCandidates) {
       if (inspectCandidate(home, candidate).identity !== candidate.identity) throw stale();
     }
-    for (const candidate of allCandidates) {
-      unlinkSync(candidate.path);
-      stats.removed++;
-      stats.released += candidate.bytes;
-    }
     const fileLabels = [...new Set(allCandidates.flatMap(candidate =>
       candidate.files.map(path => {
         const scan = scans.find(item => item.id === candidate.sessionId);
         return (scan?.title ?? '会话') + ' / ' + path;
       })))].sort();
-    store.run(`INSERT INTO version_cleanup(id,session_id,session_title,scope,files_json,copies,released,
-      keep_count,days,quota_bytes,created_at,trigger) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
-    randomUUID(), trigger === 'manual' ? sid : '', '全部会话', 'all',
-    JSON.stringify(fileLabels.slice(0, 200)), stats.removed, stats.released, 0, 0, quotaBytes,
-    new Date(now).toISOString(), trigger === 'manual' ? 'manual' : 'system');
-    return record('cleaned', `已清理 ${stats.removed} 份历史副本`, stats.removed, stats.released);
+    const planRecord = persistCleanupPlan(store, {
+      action: 'run',
+      scope: 'all',
+      sessionId: trigger === 'manual' ? sid : '',
+      sessionTitle: '全部会话',
+      trigger: trigger === 'manual' ? 'manual' : 'system',
+      runTrigger: trigger,
+      planHash: stats.plan,
+      keep: 0,
+      days: 0,
+      quotaBytes,
+      scheduledFor: timing.scheduledFor ?? null,
+      timing,
+      affectedLabels: fileLabels,
+      candidates: allCandidates,
+      startedAt,
+    });
+    const settled = executePendingCleanupPlan(store, home, planRecord, schedule, check);
+    const next = versionStorage(store, home, sid, { action: 'preview', scope: 'all' }, check);
+    return { ...next, removed: settled.removed, released: settled.released };
   }
   if (input.action === 'clean') {
+    const pendingClean = input.plan
+      ? loadPendingCleanupPlan(store, 'clean', scope, sid, input.plan)
+      : undefined;
+    if (pendingClean) {
+      const settled = executePendingCleanupPlan(store, home, pendingClean, schedule, check);
+      const next = versionStorage(store, home, sid, {
+        action: 'preview', scope, keep: scope === 'session' ? keep : undefined,
+        days: scope === 'session' ? days : undefined, quotaBytes,
+      }, check);
+      return { ...next, removed: settled.removed, released: settled.released };
+    }
     if (stats.incomplete || (scope === 'session' && !keep) || stats.plan !== input.plan) throw stale();
     for (const candidate of candidates) {
       if (inspectCandidate(home, candidate).identity !== candidate.identity) throw stale();
     }
-    for (const candidate of candidates) {
-      unlinkSync(candidate.path);
-      stats.removed++;
-      stats.released += candidate.bytes;
-    }
-  }
-  if (input.action === 'clean' || input.action === 'save') {
-    if (scope === 'session') store.run('INSERT OR REPLACE INTO version_retention VALUES(?,?,?)', sid, keep, days);
-    else store.run('UPDATE version_space SET quota_bytes=?,updated_at=? WHERE id=1', quotaBytes, new Date().toISOString());
-    if (input.action === 'clean' && stats.removed) {
-      store.run(`INSERT INTO version_cleanup(id,session_id,session_title,scope,files_json,copies,released,
-        keep_count,days,quota_bytes,created_at,trigger) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
-      randomUUID(), sid, current.title, scope, JSON.stringify(affectedLabels.slice(0, 200)), stats.removed, stats.released,
-      keep, days, quotaBytes, new Date().toISOString(), 'manual');
-    }
+    const planRecord = persistCleanupPlan(store, {
+      action: 'clean',
+      scope,
+      sessionId: sid,
+      sessionTitle: current.title,
+      trigger: 'manual',
+      runTrigger: 'manual',
+      planHash: stats.plan,
+      keep,
+      days,
+      quotaBytes,
+      scheduledFor: null,
+      timing: {},
+      affectedLabels,
+      candidates,
+      startedAt: new Date(runStartedAt).toISOString(),
+    });
+    const settled = executePendingCleanupPlan(store, home, planRecord, schedule, check);
     const next = versionStorage(store, home, sid, {
       action: 'preview', scope, keep: scope === 'session' ? keep : undefined,
       days: scope === 'session' ? days : undefined, quotaBytes,
-      ...(input.action === 'save' && input.selection ? { selection: input.selection } : {}),
+    }, check);
+    return { ...next, removed: settled.removed, released: settled.released };
+  }
+  if (input.action === 'save') {
+    if (scope === 'session') store.run('INSERT OR REPLACE INTO version_retention VALUES(?,?,?)', sid, keep, days);
+    else store.run('UPDATE version_space SET quota_bytes=?,updated_at=? WHERE id=1', quotaBytes, new Date().toISOString());
+    const next = versionStorage(store, home, sid, {
+      action: 'preview', scope, keep: scope === 'session' ? keep : undefined,
+      days: scope === 'session' ? days : undefined, quotaBytes,
+      ...(input.selection ? { selection: input.selection } : {}),
     }, check);
     return { ...next, removed: stats.removed, released: stats.released };
   }
   return stats;
+}
+
+/**
+ * A-6 异步入口：仅对纯数据库阶段使用 runWithBusyRetry，磁盘删除通过持久化计划逐项幂等推进，
+ * 严禁在 SQLITE_BUSY 时重放整个清理作业。
+ */
+export async function versionStorageAsync(
+  store: Store,
+  home: string,
+  sid: string,
+  input: Input<'versionStorage'>,
+  check?: () => void,
+): Promise<VersionStorage> {
+  if (input.action !== 'clean' && input.action !== 'run') {
+    return runWithBusyRetry(() => versionStorage(store, home, sid, input, check), { maxWaitMs: 10_000 });
+  }
+  const schedule = versionSchedule(store);
+  const planRecord = await runWithBusyRetry(() => {
+    const scope = input.scope ?? 'session';
+    if (input.action === 'run') {
+      return loadPendingCleanupPlan(store, 'run');
+    }
+    return input.plan ? loadPendingCleanupPlan(store, 'clean', scope, sid, input.plan) : undefined;
+  }, { maxWaitMs: 10_000 });
+
+  let activePlan = planRecord;
+  if (!activePlan) {
+    // 准备计划并持久化意图（纯 DB 操作可忙重试；不会触碰磁盘删除）
+    const created = await runWithBusyRetry<CleanupPlanRecord | { earlyResult: VersionStorage }>(() => {
+      const prepared = prepareCleanupPlanOnly(store, home, sid, input, check);
+      if ('earlyResult' in prepared) return { earlyResult: prepared.earlyResult };
+      return persistCleanupPlan(store, prepared.planInput);
+    }, { maxWaitMs: 10_000 });
+    if ('earlyResult' in created) return created.earlyResult;
+    activePlan = created;
+  }
+  const finalizedPlan = activePlan;
+
+  // 阶段 2：逐项核验并安全删除，每项状态写入独立带忙重试；绝不整体重放
+  await executeCleanupPlanItemsAsync(store, home, finalizedPlan, check);
+
+  // 阶段 3：单一原子事务幂等汇总落账（可安全忙重试）
+  const settled = await runWithBusyRetry(
+    () => finalizeCleanupPlan(store, finalizedPlan, schedule),
+    { maxWaitMs: 10_000 },
+  );
+  const scope = finalizedPlan.scope;
+  const next = await runWithBusyRetry(
+    () => versionStorage(store, home, sid, {
+      action: 'preview',
+      scope,
+      keep: scope === 'session' ? finalizedPlan.keepCount : undefined,
+      days: scope === 'session' ? finalizedPlan.days : undefined,
+      quotaBytes: finalizedPlan.quotaBytes,
+    }, check),
+    { maxWaitMs: 10_000 },
+  );
+  return { ...next, removed: settled.removed, released: settled.released };
 }
 
 export function versionStorageReminder(store: Store, home: string, check?: () => void) {
@@ -750,4 +847,404 @@ function inspectCandidate(home: string, candidate: Candidate) {
   const stat = fileInfo(candidate.path);
   if (!stat?.isFile() || stat.nlink !== 1) throw stale();
   return { identity: [stat.dev, stat.ino, stat.size, stat.ctimeMs].join(':') };
+}
+
+function inspectCandidateSafe(home: string, path: string):
+  | { exists: false; identity: null }
+  | { exists: true; unsafe: true; identity: null }
+  | { exists: true; unsafe: false; identity: string } {
+  try {
+    if (workspacePath(home, path) !== path) return { exists: true, unsafe: true, identity: null };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT' || (err instanceof ApiError && err.code === 40401)) {
+      return { exists: false, identity: null };
+    }
+    return { exists: true, unsafe: true, identity: null };
+  }
+  const stat = fileInfo(path);
+  if (!stat) return { exists: false, identity: null };
+  if (!stat.isFile() || stat.nlink !== 1) return { exists: true, unsafe: true, identity: null };
+  return { exists: true, unsafe: false, identity: [stat.dev, stat.ino, stat.size, stat.ctimeMs].join(':') };
+}
+
+type CleanupPlanItemState = 'pending' | 'deleted' | 'replaced' | 'missing_unverified';
+type CleanupPlanRow = {
+  planId: string;
+  action: 'clean' | 'run';
+  scope: 'session' | 'all';
+  sessionId: string;
+  sessionTitle: string;
+  trigger: 'manual' | 'system';
+  planHash: string;
+  keepCount: number;
+  days: number;
+  quotaBytes: number;
+  scheduledFor: string | null;
+  timingJson: string;
+  affectedLabelsJson: string;
+  status: 'pending' | 'completed';
+  removedCount: number;
+  releasedBytes: number;
+  startedAt: string;
+  completedAt: string | null;
+};
+type CleanupPlanItemRow = {
+  planId: string;
+  path: string;
+  sessionId: string;
+  expectedIdentity: string;
+  bytes: number;
+  filesJson: string;
+  state: CleanupPlanItemState;
+};
+type CleanupPlanRecord = CleanupPlanRow & { items: CleanupPlanItemRow[] };
+type PersistCleanupPlanInput = {
+  action: 'clean' | 'run';
+  scope: 'session' | 'all';
+  sessionId: string;
+  sessionTitle: string;
+  trigger: 'manual' | 'system';
+  runTrigger: VersionScheduleRun['trigger'];
+  planHash: string;
+  keep: number;
+  days: number;
+  quotaBytes: number;
+  scheduledFor: string | null;
+  timing: Partial<Pick<VersionScheduleRun, 'scheduledFor' | 'catchUp' | 'missedCount' | 'retryAttempt'>>;
+  affectedLabels: string[];
+  candidates: Candidate[];
+  startedAt: string;
+};
+
+function loadPendingCleanupPlan(
+  store: Store,
+  action: 'clean' | 'run',
+  scope?: 'session' | 'all',
+  sessionId?: string,
+  planHash?: string,
+): CleanupPlanRecord | undefined {
+  const row = action === 'run'
+    ? store.get<CleanupPlanRow>(`SELECT plan_id AS planId, action, scope, session_id AS sessionId,
+        session_title AS sessionTitle, trigger, plan_hash AS planHash, keep_count AS keepCount, days,
+        quota_bytes AS quotaBytes, scheduled_for AS scheduledFor, timing_json AS timingJson,
+        affected_labels_json AS affectedLabelsJson, status, removed_count AS removedCount,
+        released_bytes AS releasedBytes, started_at AS startedAt, completed_at AS completedAt
+      FROM version_cleanup_plans WHERE action='run' AND status='pending' ORDER BY updated_at DESC LIMIT 1`)
+    : store.get<CleanupPlanRow>(`SELECT plan_id AS planId, action, scope, session_id AS sessionId,
+        session_title AS sessionTitle, trigger, plan_hash AS planHash, keep_count AS keepCount, days,
+        quota_bytes AS quotaBytes, scheduled_for AS scheduledFor, timing_json AS timingJson,
+        affected_labels_json AS affectedLabelsJson, status, removed_count AS removedCount,
+        released_bytes AS releasedBytes, started_at AS startedAt, completed_at AS completedAt
+      FROM version_cleanup_plans WHERE action='clean' AND scope=? AND session_id=? AND plan_hash=? AND status='pending'
+      ORDER BY updated_at DESC LIMIT 1`, scope ?? 'session', sessionId ?? '', planHash ?? '');
+  if (!row) return undefined;
+  const items = store.all<CleanupPlanItemRow>(`SELECT plan_id AS planId, path, session_id AS sessionId,
+      expected_identity AS expectedIdentity, bytes, files_json AS filesJson, state
+    FROM version_cleanup_plan_items WHERE plan_id=? ORDER BY path`, row.planId);
+  return { ...row, items };
+}
+
+function persistCleanupPlan(store: Store, input: PersistCleanupPlanInput): CleanupPlanRecord {
+  const existing = loadPendingCleanupPlan(store, input.action, input.scope, input.sessionId, input.planHash);
+  if (existing) return existing;
+  const nowIso = new Date().toISOString();
+  const planId = `${input.action}-${randomUUID()}`;
+  const timingPayload = { ...input.timing, runTrigger: input.runTrigger };
+  store.transaction(() => {
+    store.run(`INSERT INTO version_cleanup_plans(
+        plan_id, action, scope, session_id, session_title, trigger, plan_hash,
+        keep_count, days, quota_bytes, scheduled_for, timing_json, affected_labels_json,
+        status, removed_count, released_bytes, started_at, completed_at, created_at, updated_at
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',0,0,?,NULL,?,?)`,
+    planId, input.action, input.scope, input.sessionId, input.sessionTitle, input.trigger, input.planHash,
+    input.keep, input.days, input.quotaBytes, input.scheduledFor, JSON.stringify(timingPayload),
+    JSON.stringify(input.affectedLabels.slice(0, 200)), input.startedAt, nowIso, nowIso);
+    for (const candidate of input.candidates) {
+      store.run(`INSERT OR IGNORE INTO version_cleanup_plan_items(
+          plan_id, path, session_id, expected_identity, bytes, files_json, state, updated_at
+        ) VALUES(?,?,?,?,?,?,'pending',?)`,
+      planId, candidate.path, candidate.sessionId, candidate.identity, candidate.bytes,
+      JSON.stringify(candidate.files), nowIso);
+    }
+  });
+  return loadPendingCleanupPlan(store, input.action, input.scope, input.sessionId, input.planHash)!;
+}
+
+function processCleanupPlanItem(store: Store, home: string, item: CleanupPlanItemRow): CleanupPlanItemState {
+  const inspected = inspectCandidateSafe(home, item.path);
+  let nextState: CleanupPlanItemState;
+  if (!inspected.exists) {
+    // 尚未标记 deleted 就缺失：无删除证据，不计入 removed/released。
+    nextState = 'missing_unverified';
+  } else if (inspected.unsafe || inspected.identity !== item.expectedIdentity) {
+    // 路径已被替换占用或变为非普通单链接文件：严禁删除。
+    nextState = 'replaced';
+  } else {
+    try {
+      unlinkSync(item.path);
+      nextState = 'deleted';
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') nextState = 'missing_unverified';
+      else throw err;
+    }
+  }
+  store.run('UPDATE version_cleanup_plan_items SET state=?, updated_at=? WHERE plan_id=? AND path=?',
+    nextState, new Date().toISOString(), item.planId, item.path);
+  return nextState;
+}
+
+async function executeCleanupPlanItemsAsync(
+  store: Store,
+  home: string,
+  plan: CleanupPlanRecord,
+  check?: () => void,
+) {
+  const items = await runWithBusyRetry(() => store.all<CleanupPlanItemRow>(
+    `SELECT plan_id AS planId, path, session_id AS sessionId, expected_identity AS expectedIdentity,
+      bytes, files_json AS filesJson, state FROM version_cleanup_plan_items WHERE plan_id=? ORDER BY path`,
+    plan.planId,
+  ), { maxWaitMs: 10_000 });
+  for (const item of items) {
+    check?.();
+    if (item.state !== 'pending') continue;
+    const inspected = inspectCandidateSafe(home, item.path);
+    let nextState: CleanupPlanItemState;
+    if (!inspected.exists) {
+      nextState = 'missing_unverified';
+    } else if (inspected.unsafe || inspected.identity !== item.expectedIdentity) {
+      nextState = 'replaced';
+    } else {
+      try {
+        unlinkSync(item.path);
+        nextState = 'deleted';
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') nextState = 'missing_unverified';
+        else throw err;
+      }
+    }
+    await runWithBusyRetry(() => {
+      store.run('UPDATE version_cleanup_plan_items SET state=?, updated_at=? WHERE plan_id=? AND path=?',
+        nextState, new Date().toISOString(), item.planId, item.path);
+    }, { maxWaitMs: 10_000 });
+  }
+}
+
+function finalizeCleanupPlan(
+  store: Store,
+  plan: CleanupPlanRecord,
+  schedule: VersionStorageSchedule,
+): { removed: number; released: number } {
+  return store.transaction(() => {
+    const fresh = store.get<{ status: string; removedCount: number; releasedBytes: number }>(
+      'SELECT status, removed_count AS removedCount, released_bytes AS releasedBytes FROM version_cleanup_plans WHERE plan_id=?',
+      plan.planId,
+    );
+    if (!fresh) return { removed: 0, released: 0 };
+    if (fresh.status === 'completed') return { removed: fresh.removedCount, released: fresh.releasedBytes };
+    const items = store.all<CleanupPlanItemRow>(
+      `SELECT plan_id AS planId, path, session_id AS sessionId, expected_identity AS expectedIdentity,
+        bytes, files_json AS filesJson, state FROM version_cleanup_plan_items WHERE plan_id=?`,
+      plan.planId,
+    );
+    let removed = 0;
+    let released = 0;
+    let replacedCount = 0;
+    let missingCount = 0;
+    for (const item of items) {
+      if (item.state === 'deleted') {
+        removed++;
+        released += item.bytes;
+      } else if (item.state === 'replaced') {
+        replacedCount++;
+      } else if (item.state === 'missing_unverified') {
+        missingCount++;
+      }
+    }
+    const nowIso = new Date().toISOString();
+    if (plan.action === 'clean') {
+      if (plan.scope === 'session') {
+        store.run('INSERT OR REPLACE INTO version_retention VALUES(?,?,?)', plan.sessionId, plan.keepCount, plan.days);
+      } else {
+        store.run('UPDATE version_space SET quota_bytes=?,updated_at=? WHERE id=1', plan.quotaBytes, nowIso);
+      }
+    }
+    if (removed > 0) {
+      store.run(`INSERT OR IGNORE INTO version_cleanup(id,session_id,session_title,scope,files_json,copies,released,
+        keep_count,days,quota_bytes,created_at,trigger) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+      plan.planId, plan.sessionId, plan.sessionTitle, plan.scope, plan.affectedLabelsJson, removed, released,
+      plan.keepCount, plan.days, plan.quotaBytes, nowIso, plan.trigger);
+    }
+    if (plan.action === 'run') {
+      let timing: {
+        runTrigger?: VersionScheduleRun['trigger'];
+        scheduledFor?: string | null;
+        catchUp?: boolean;
+        missedCount?: number;
+        retryAttempt?: number;
+      } = {};
+      try { timing = JSON.parse(plan.timingJson); } catch { timing = {}; }
+      const skipped = replacedCount + missingCount;
+      const message = skipped > 0
+        ? `已清理 ${removed} 份历史副本（跳过 ${skipped} 份已变更或缺失条目）`
+        : `已清理 ${removed} 份历史副本`;
+      recordScheduleRun(store, schedule, {
+        at: plan.startedAt,
+        trigger: timing.runTrigger ?? (plan.trigger === 'manual' ? 'manual' : 'schedule'),
+        status: removed > 0 ? 'cleaned' : 'empty',
+        removed,
+        released,
+        message,
+        scheduledFor: timing.scheduledFor ?? plan.scheduledFor,
+        catchUp: Boolean(timing.catchUp),
+        missedCount: timing.missedCount ?? 0,
+        retryAttempt: timing.retryAttempt ?? 0,
+      }, Date.parse(nowIso) || Date.now(), plan.planId);
+    }
+    store.run(`UPDATE version_cleanup_plans SET status='completed', removed_count=?, released_bytes=?,
+      completed_at=?, updated_at=? WHERE plan_id=?`, removed, released, nowIso, nowIso, plan.planId);
+    return { removed, released };
+  });
+}
+
+function executePendingCleanupPlan(
+  store: Store,
+  home: string,
+  plan: CleanupPlanRecord,
+  schedule: VersionStorageSchedule,
+  check?: () => void,
+): { removed: number; released: number } {
+  const items = store.all<CleanupPlanItemRow>(
+    `SELECT plan_id AS planId, path, session_id AS sessionId, expected_identity AS expectedIdentity,
+      bytes, files_json AS filesJson, state FROM version_cleanup_plan_items WHERE plan_id=? ORDER BY path`,
+    plan.planId,
+  );
+  for (const item of items) {
+    check?.();
+    if (item.state !== 'pending') continue;
+    processCleanupPlanItem(store, home, item);
+  }
+  return finalizeCleanupPlan(store, plan, schedule);
+}
+
+function prepareCleanupPlanOnly(
+  store: Store,
+  home: string,
+  sid: string,
+  input: Input<'versionStorage'>,
+  check?: () => void,
+): { earlyResult: VersionStorage } | { planInput: PersistCleanupPlanInput } {
+  const runStartedAt = Date.now();
+  const current = store.session(sid);
+  const scope = input.scope ?? 'session';
+  const savedRetention = store.get<{ keep: number; days: number }>(
+    'SELECT keep_count AS keep, days FROM version_retention WHERE session_id=?', sid) ?? { keep: 0, days: 0 };
+  const savedQuota = store.get<{ quota: number }>('SELECT quota_bytes AS quota FROM version_space WHERE id=1')?.quota ?? 0;
+  const keep = scope === 'session' ? input.keep ?? savedRetention.keep : 0;
+  const days = scope === 'session' ? input.days ?? savedRetention.days : 0;
+  const quotaBytes = scope === 'all' ? input.quotaBytes ?? savedQuota : savedQuota;
+  const schedule = versionSchedule(store);
+  const targets = scope === 'all' ? store.sessions().map(session => ({ id: session.id, title: session.title }))
+    : [{ id: current.id, title: current.title }];
+  const scans = targets.map(target => {
+    const policy = scope === 'session'
+      ? { keep, days }
+      : store.get<{ keep: number; days: number }>(
+        'SELECT keep_count AS keep, days FROM version_retention WHERE session_id=?', target.id) ?? { keep: 0, days: 0 };
+    return collectSession(store, home, target.id, target.title, policy.keep, policy.days, check);
+  });
+  const selection = input.action === 'run' ? [] : input.selection ?? [];
+  const selected = new Set(selection.map(item => selectedKey(item.sessionId, item.path)));
+  const allCandidates = scans.flatMap(scan => scan.candidates);
+  const candidates = input.action !== 'run' && input.selection
+    ? allCandidates.filter(candidate => candidate.files.every(file => selected.has(selectedKey(candidate.sessionId, file))))
+    : allCandidates;
+  const affected = new Set(candidates.flatMap(candidate => candidate.files.map(file => selectedKey(candidate.sessionId, file))));
+  const affectedLabels = [...affected].map(key => {
+    const cut = key.indexOf('\u0000');
+    const path = key.slice(cut + 1);
+    if (scope === 'session') return path;
+    const scan = scans.find(item => item.id === key.slice(0, cut));
+    return (scan?.title ?? '会话') + ' / ' + path;
+  }).sort();
+  const planObj = {
+    scope, quotaBytes, selection,
+    policies: scans.map(scan => [scan.id, scan.keep, scan.days]),
+    candidates: candidates.map(item => [item.sessionId, item.path, item.identity, item.bytes])
+      .sort((a, b) => String(a[0]).localeCompare(String(b[0])) || String(a[1]).localeCompare(String(b[1]))),
+    files: affectedLabels,
+  };
+  const planHash = createHash('sha256').update(JSON.stringify(planObj)).digest('hex');
+  const incomplete = scans.some(scan => scan.incomplete);
+  const totalBytes = scans.reduce((sum, scan) => sum + scan.backups + scan.contents, 0);
+  check?.();
+  if (input.action === 'run') {
+    if (scope !== 'all') throw new ApiError(40001, '定时清理仅支持全部会话');
+    const trigger = input.runTrigger ?? 'manual';
+    if ((trigger === 'schedule' || trigger === 'retry') && !schedule.enabled) throw stale();
+    if (trigger === 'retry' && (!schedule.lastResult || schedule.lastResult.status !== 'failed' ||
+        schedule.lastResult.trigger === 'manual')) throw stale();
+    const now = runStartedAt;
+    const requestedSchedule = input.scheduledFor && Number.isFinite(Date.parse(input.scheduledFor))
+      ? new Date(Date.parse(input.scheduledFor)).toISOString() : null;
+    const retryFallback = schedule.retryScheduledFor ?? schedule.lastResult?.scheduledFor ?? schedule.lastResult?.at;
+    const scheduledFor = trigger === 'schedule'
+      ? requestedSchedule ?? schedule.nextRunAt
+      : trigger === 'retry'
+        ? requestedSchedule ?? (retryFallback && Number.isFinite(Date.parse(retryFallback))
+          ? new Date(Date.parse(retryFallback)).toISOString() : null)
+        : null;
+    const retryAttempt = trigger === 'schedule' && schedule.retryScheduledFor && schedule.retryCount > 0 &&
+        schedule.retryScheduledFor === scheduledFor
+      ? schedule.retryCount : trigger === 'retry' ? schedule.retryCount : 0;
+    const timing = trigger === 'schedule'
+      ? versionScheduleAttemptTiming(schedule, scheduledFor, retryAttempt, now)
+      : trigger === 'retry'
+        ? { scheduledFor, catchUp: false, missedCount: 0, retryAttempt }
+        : { scheduledFor: null, catchUp: false, missedCount: 0, retryAttempt: 0 };
+    const startedAt = new Date(now).toISOString();
+    const record = (status: VersionScheduleRun['status'], message: string) => {
+      recordScheduleRun(store, schedule, { at: startedAt, trigger, status, removed: 0, released: 0, message, ...timing }, now);
+      return { earlyResult: versionStorage(store, home, sid, { action: 'preview', scope: 'all' }, check) };
+    };
+    if (schedule.quotaOnly) {
+      if (!quotaBytes) return record('within-quota', '未设置空间配额，本次未自动清理');
+      if (totalBytes <= quotaBytes) return record('within-quota', '历史副本未超出配额，本次无需清理');
+    }
+    if (incomplete) {
+      recordScheduleRun(store, schedule, {
+        at: new Date(now).toISOString(), trigger, status: 'failed', removed: 0, released: 0,
+        message: '部分路径无法安全核对，已暂停清理', ...timing,
+      }, now);
+      throw stale();
+    }
+    if (!allCandidates.length) return record('empty', '没有符合当前保留策略的历史副本');
+    for (const candidate of allCandidates) {
+      if (inspectCandidate(home, candidate).identity !== candidate.identity) throw stale();
+    }
+    const fileLabels = [...new Set(allCandidates.flatMap(candidate =>
+      candidate.files.map(path => {
+        const scan = scans.find(item => item.id === candidate.sessionId);
+        return (scan?.title ?? '会话') + ' / ' + path;
+      })))].sort();
+    return {
+      planInput: {
+        action: 'run', scope: 'all', sessionId: trigger === 'manual' ? sid : '', sessionTitle: '全部会话',
+        trigger: trigger === 'manual' ? 'manual' : 'system', runTrigger: trigger, planHash,
+        keep: 0, days: 0, quotaBytes, scheduledFor: timing.scheduledFor ?? null, timing,
+        affectedLabels: fileLabels, candidates: allCandidates, startedAt,
+      },
+    };
+  }
+  if (incomplete || (scope === 'session' && !keep) || planHash !== input.plan) throw stale();
+  for (const candidate of candidates) {
+    if (inspectCandidate(home, candidate).identity !== candidate.identity) throw stale();
+  }
+  return {
+    planInput: {
+      action: 'clean', scope, sessionId: sid, sessionTitle: current.title,
+      trigger: 'manual', runTrigger: 'manual', planHash, keep, days, quotaBytes,
+      scheduledFor: null, timing: {}, affectedLabels, candidates,
+      startedAt: new Date(runStartedAt).toISOString(),
+    },
+  };
 }

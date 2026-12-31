@@ -519,6 +519,40 @@ const schema = /* sql */ `
     trigger TEXT NOT NULL DEFAULT 'manual'
   );
   CREATE INDEX IF NOT EXISTS version_cleanup_time ON version_cleanup(created_at DESC);
+  CREATE TABLE IF NOT EXISTS version_cleanup_plans (
+    plan_id TEXT PRIMARY KEY,
+    action TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    session_title TEXT NOT NULL,
+    trigger TEXT NOT NULL,
+    plan_hash TEXT NOT NULL,
+    keep_count INTEGER NOT NULL,
+    days INTEGER NOT NULL,
+    quota_bytes INTEGER NOT NULL,
+    scheduled_for TEXT,
+    timing_json TEXT NOT NULL DEFAULT '{}',
+    affected_labels_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'pending',
+    removed_count INTEGER NOT NULL DEFAULT 0,
+    released_bytes INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT NOT NULL,
+    completed_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS version_cleanup_plans_status ON version_cleanup_plans(status, action, updated_at DESC);
+  CREATE TABLE IF NOT EXISTS version_cleanup_plan_items (
+    plan_id TEXT NOT NULL REFERENCES version_cleanup_plans(plan_id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    expected_identity TEXT NOT NULL,
+    bytes INTEGER NOT NULL,
+    files_json TEXT NOT NULL DEFAULT '[]',
+    state TEXT NOT NULL DEFAULT 'pending',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (plan_id, path)
+  );
   CREATE TABLE IF NOT EXISTS version_schedule_history (
     id TEXT PRIMARY KEY, scheduled_for TEXT, started_at TEXT NOT NULL, trigger TEXT NOT NULL,
     status TEXT NOT NULL, removed INTEGER NOT NULL, released INTEGER NOT NULL,

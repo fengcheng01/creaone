@@ -51,8 +51,8 @@ async function execute(job: DatabaseJob, check: () => void, yieldIndex: () => bo
       return { pending };
     }
     case 'versionStorage': {
-      const { versionStorage } = await import('./version-storage.ts');
-      return versionStorage(store, workerData, job.sessionId, job.input, check);
+      const { versionStorageAsync } = await import('./version-storage.ts');
+      return versionStorageAsync(store, workerData, job.sessionId, job.input, check);
     }
     case 'versionMove': {
       const { versionMove } = await import('./file-moves.ts');
@@ -125,7 +125,7 @@ async function execute(job: DatabaseJob, check: () => void, yieldIndex: () => bo
 
 const WRITE_JOB_TYPES = new Set<DatabaseJob['type']>([
   'index', 'sourceIndex', 'compact', 'storageDelete', 'storageDeleteBatch',
-  'storageRetention', 'storageReminderRecord', 'versionStorage', 'versionMove',
+  'storageRetention', 'storageReminderRecord', 'versionMove',
 ]);
 
 port.on('message', async (request: { job: DatabaseJob; flag?: Int32Array; progressive?: boolean } | null) => {
