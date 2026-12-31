@@ -451,3 +451,64 @@ test('P1-3：未知 OpenAI 兼容模型未配置最大输出时主代理与子�
     assert.equal(out, undefined, `未声明输出上限时不得盲填剩余总窗口，实际发出: ${out}`);
   }
 });
+
+test('P2-1：截断后空 stop 标为 partial；超长摘要标为 completed + summaryTruncated 且保留完整 result', { timeout: 20_000 }, async t => {
+  // 1) 截断后空 stop 绝不能自动升级为完整完成
+  let calls1 = 0;
+  const case1 = await setup(t, async ({ body, write }) => {
+    if (isSubagent(body)) {
+      calls1 += 1;
+      if (calls1 === 1) write({ content: '截断前的部分调研内容' }, 'length');
+      else write({}, 'stop');
+      return true;
+    }
+    if (!body.messages.some(message => message.role === 'tool')) {
+      writeToolCalls(write, spawn('调研', '触发截断后空结束'));
+    } else {
+      write({ content: '汇总完毕' }, 'stop');
+    }
+    return true;
+  });
+  const live1 = await case1.connect();
+  await case1.api(case1.route + '/messages', 'POST', { content: '测试截断后空 stop' });
+  const events1 = await collect(live1);
+  const done1 = events1.find(event => event.type === 'subagent_completed')?.data;
+  assert.equal(done1?.status, 'partial');
+  assert.equal(done1?.incomplete, true);
+  assert.match(done1?.incompleteReason ?? '', /未续写出剩余内容/u);
+  assert.match(done1?.summary ?? '', /截断前的部分调研内容/u);
+  const hist1 = (await case1.api(case1.route + '/events')).find(event => event.type === 'subagent_completed')?.payload;
+  assert.equal(hist1?.status, 'partial');
+  assert.equal(hist1?.incomplete, true);
+
+  // 2) 超长摘要 (>8000 字) 但模型正常完成：status=completed + summaryTruncated=true，完整正文留在 result
+  const longText = '完整分析条目'.repeat(1600);
+  const case2 = await setup(t, async ({ body, write }) => {
+    if (isSubagent(body)) {
+      write({ content: longText }, 'stop');
+      return true;
+    }
+    if (!body.messages.some(message => message.role === 'tool')) {
+      writeToolCalls(write, spawn('调研', '生成超长完整结论'));
+    } else {
+      write({ content: '汇总完毕' }, 'stop');
+    }
+    return true;
+  });
+  await case2.api(`/models/${case2.primary.id}/spec`, 'PUT', {
+    modelId: 'primary', totalContextWindow: 128_000, maxInputTokens: 100_000, maxOutputTokens: 20_000,
+  });
+  const live2 = await case2.connect();
+  await case2.api(case2.route + '/messages', 'POST', { content: '组织一次只读子代理调研并返回超过八千字的完整结论' });
+  const events2 = await collect(live2);
+  const done2 = events2.find(event => event.type === 'subagent_completed')?.data;
+  assert.equal(done2?.status, 'completed');
+  assert.equal(done2?.incomplete, undefined);
+  assert.equal(done2?.summaryTruncated, true);
+  assert.equal(done2?.summary?.length, 8000);
+  assert.equal(done2?.result, longText);
+  const hist2 = (await case2.api(case2.route + '/events')).find(event => event.type === 'subagent_completed')?.payload;
+  assert.equal(hist2?.status, 'completed');
+  assert.equal(hist2?.summaryTruncated, true);
+  assert.equal(hist2?.result, longText);
+});

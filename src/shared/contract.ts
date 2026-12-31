@@ -4544,8 +4544,14 @@ export interface StreamEvents {
   subagent_started: SubagentEventPayload & { task: string };
   subagent_completed: SubagentEventPayload & {
     ok: boolean; summary: string; durationMs: number;
-    /** 长度截断后无法完整续接：summary 为已保留的部分结果。 */
+    /** 明确终态区分完整、部分完成、失败与取消（旧事件缺省时按 ok / incomplete 兼容）。 */
+    status?: 'completed' | 'partial' | 'failed' | 'cancelled';
+    /** 长度截断或单次超窗后无法完整续接：summary 为已保留的部分结果。 */
     incomplete?: boolean;
+    /** 部分完成的具体原因说明。 */
+    incompleteReason?: string;
+    /** 仅展示摘要超过 8000 字被节选（并非模型未完成生成）。 */
+    summaryTruncated?: boolean;
     /** 完整结果正文（summary 仅用于展示，超过 8000 字时被截断）。 */
     result?: string;
   };

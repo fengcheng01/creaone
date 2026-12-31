@@ -219,7 +219,8 @@ import {
   resolveDefaultHarnessId,
   resolveHarnessDisplayMeta,
   resolveHarnessEffectiveModel,
-  resolveSelectedHarnessModel
+  resolveSelectedHarnessModel,
+  resolveSubagentStatus
 } from "../utils/harness";
 import {
   resolveAtomicHarnessSwitchPayload,
@@ -2821,6 +2822,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       },
       onSubagentCompleted: (p) => {
         if (activeSessionIdRef.current !== sid) return;
+        const status = resolveSubagentStatus(p);
+        const incomplete = p.incomplete === true || status === "partial";
+        const incompleteReason = typeof p.incompleteReason === "string" && p.incompleteReason ? p.incompleteReason : undefined;
+        const summaryTruncated = p.summaryTruncated === true;
+        const result = typeof p.result === "string" && p.result ? p.result : undefined;
         setChatEntries((prev) =>
           prev.map((e) => {
             if (e.turnId !== p.turnId || e.role !== "assistant") return e;
@@ -2831,10 +2837,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                   s.subagentId === p.subagentId
                     ? {
                         ...s,
-                        status: p.ok ? ("done" as const) : ("error" as const),
+                        status,
                         ok: p.ok,
                         summary: p.summary,
-                        durationMs: p.durationMs
+                        durationMs: p.durationMs,
+                        incomplete: incomplete || undefined,
+                        incompleteReason,
+                        summaryTruncated: summaryTruncated || undefined,
+                        result
                       }
                     : s
                 )
@@ -2845,10 +2855,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                     precedingTools: e.toolCalls.length,
                     role: p.role,
                     task: "",
-                    status: p.ok ? ("done" as const) : ("error" as const),
+                    status,
                     ok: p.ok,
                     summary: p.summary,
-                    durationMs: p.durationMs
+                    durationMs: p.durationMs,
+                    ...(incomplete ? { incomplete: true } : {}),
+                    ...(incompleteReason ? { incompleteReason } : {}),
+                    ...(summaryTruncated ? { summaryTruncated: true } : {}),
+                    ...(result ? { result } : {})
                   }
                 ];
             return { ...e, subagents: nextSubs };

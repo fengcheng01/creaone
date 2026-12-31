@@ -593,18 +593,40 @@ export const TurnActivity = memo(function TurnActivity({
           const { step, index } = row;
           const number = <span className="trace-number">第 {index + 1} 步</span>;
           if ("subagentId" in step) {
-            const label = { running: "调研中", interrupted: "已中断", error: "异常", done: "已完成" }[step.status];
+            const label = {
+              running: "调研中",
+              interrupted: "已中断",
+              error: "异常",
+              partial: "部分完成",
+              done: "已完成",
+            }[step.status];
             return (
               <div key={`agent-${step.subagentId}`} className={`trace-step-wrap ${step.status}`}>
                 <div className="trace-step">
                   {number}
                   <span className="badge sub">子代理</span>
-                  <span className={`badge ${step.status === "error" ? "fail" : step.status}`}>{label}</span>
+                  <span className={`badge ${step.status === "error" ? "fail" : step.status === "partial" ? "warn" : step.status}`}>{label}</span>
                   <strong>{step.role}</strong>
                   {typeof step.durationMs === "number" && <span className="time">{formatStepTime(step.durationMs)}</span>}
                 </div>
                 {step.task && <div className="subagent-task-line">任务 · {step.task}</div>}
+                {step.status === "partial" && (
+                  <div className="subagent-summary-line">
+                    提示 · {step.incompleteReason || "输出未完整生成，以下为已保留的部分结果"}
+                  </div>
+                )}
                 {step.summary && <div className="subagent-summary-line">结论 · {step.summary}</div>}
+                {step.summaryTruncated && (
+                  <div className="subagent-summary-line">
+                    展示摘要已节选（完整结果已保存）
+                    {step.result && (
+                      <details>
+                        <summary>展开完整结果</summary>
+                        <pre style={{ whiteSpace: "pre-wrap", marginTop: 4 }}>{step.result}</pre>
+                      </details>
+                    )}
+                  </div>
+                )}
               </div>
             );
           }
