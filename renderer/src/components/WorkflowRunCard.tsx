@@ -5,7 +5,6 @@
  */
 
 import { WorkflowIcon } from "./ui/WorkflowIcon";
-import { remainingRevisions } from "../../../common/workflow-routing";
 
 import React, { useEffect, useState } from "react";
 import type {
@@ -319,10 +318,10 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
               <button
                 type="button"
                 className="btn btn-subtle"
-                disabled={submittingApprove || remainingRevisions(run) === 0}
+                disabled={submittingApprove}
                 onClick={() => void handleDecision("revise")}
               >
-                {remainingRevisions(run) === 0 ? "修订已达上限" : "✎ 补充要求重规划"}
+                ✎ 补充要求重规划
               </button>
               <button
                 type="button"

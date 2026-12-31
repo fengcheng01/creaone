@@ -36,10 +36,9 @@ function sampleGraph() {
   assert.ok(base);
   const routed = applyRouting(base, {
     first: "independent",
-    maxRevisions: 1,
     frontend: true,
     backend: true
-  }, 2);
+  });
   return withReviewChecks(routed, [{
     id: "check-doc",
     role: "custom",
@@ -347,7 +346,6 @@ test("跨规则版本对比按版本汇总指标，并列出冻结配置的具�
   const base = sampleGraph();
   const currentProfile = {
     ...standardProfile,
-    maxReviewRounds: 2,
     haltOnRepeatedError: true,
     roles: {
       ...DEFAULT_ORCHESTRATION_PROFILE.roles,
@@ -367,7 +365,6 @@ test("跨规则版本对比按版本汇总指标，并列出冻结配置的具�
   };
   const oldProfile = {
     ...currentProfile,
-    maxReviewRounds: 3,
     haltOnRepeatedError: false,
     roles: {
       ...currentProfile.roles,
@@ -426,8 +423,7 @@ test("跨规则版本对比按版本汇总指标，并列出冻结配置的具�
   assert.equal(comparison.current.version, workflowRuleVersion(selected));
   assert.equal(comparison.other.version, workflowRuleVersion(oldRuns[0]));
   const difference = label => comparison.differences.find(item => item.label === label);
-  assert.equal(difference("最大审测轮次").current, "2 轮");
-  assert.equal(difference("最大审测轮次").other, "3 轮");
+  assert.equal(difference("最大审测轮次"), undefined, "历史轮次字段不再拆分新规则版本");
   assert.equal(difference("重复问题熔断").current, "开启");
   assert.equal(difference("重复问题熔断").other, "关闭");
   assert.equal(difference("审测角色 · 模型").current, "new-reviewer-model");

@@ -1427,6 +1427,23 @@ export class DagWorkflowEngine {
             return;
           }
           const feedback = typeof parsed.reason === 'string' && parsed.reason.trim() ? parsed.reason.trim() : '审查要求修改';
+          const signature = this.reworkSignature(run, rule.id, targetId, feedback);
+          const previousSignature = run.state.reworkSignatures?.[rule.id];
+          if (previousSignature === signature) {
+            // 相同目标、意见、有效输入、产物与验证结果：无实际进展，保留证据并暂停等待人工处理。
+            attempt.status = 'completed';
+            attempt.output = output;
+            attempt.reworkTargetId = targetId;
+            nodeState.status = 'blocked';
+            nodeState.error = '审查要求同一返工，但目标输入、产物与验证结果均未发生变化，已暂停等待人工处理';
+            run.status = 'blocked';
+            run.error = `${node.title}：${nodeState.error}`;
+            this.save(run);
+            this.options.onSettled?.(run.sessionId, run.status);
+            return;
+          }
+          run.state.reworkSignatures ??= {};
+          run.state.reworkSignatures[rule.id] = signature;
           attempt.status = 'completed';
           attempt.output = output;
           attempt.reworkTargetId = targetId;
@@ -2006,6 +2023,51 @@ export class DagWorkflowEngine {
       return this.pump(run.id);
     });
     return run;
+  }
+
+  /** 生成自动返工进度指纹：排除时间戳、请求 ID、轮次号等噪声，只保留可验证输入、产物与验证结果。 */
+  private reworkSignature(run: DagWorkflowRun, ruleId: string, targetId: string, feedback: string) {
+    const node = run.workflow.nodes.find(item => item.id === targetId);
+    const targetState = run.state.nodes[targetId];
+    const lastAttempt = [...(targetState?.attempts ?? [])].reverse().find(item => !item.invalidatedAt);
+    const upstream = run.workflow.edges
+      .filter(edge => edge.to === targetId)
+      .map(edge => edge.from)
+      .sort()
+      .map(id => ({
+        id,
+        status: run.state.nodes[id]?.status ?? null,
+        output: run.state.nodes[id]?.output ?? null,
+      }));
+    const payload = {
+      ruleId,
+      targetId,
+      feedback: feedback.replace(/\s+/gu, ''),
+      input: {
+        workflowPrompt: run.workflow.globalPrompt ?? '',
+        nodePrompt: node?.prompt ?? '',
+        modulePrompt: node?.modulePrompt ?? '',
+        upstream,
+        assignment: run.state.assignments[targetId] ?? null,
+      },
+      artifacts: lastAttempt ? {
+        output: lastAttempt.output ?? null,
+        files: lastAttempt.files ?? [],
+        mergeCredentials: lastAttempt.mergeCredentials?.map(credential => ({
+          files: credential.files,
+          fileStates: credential.fileStates,
+        })) ?? [],
+      } : null,
+      validations: run.state.validations.map(validation => ({
+        actionId: validation.actionId,
+        status: validation.status,
+        summary: validation.summary,
+        configDigest: validation.configDigest,
+        contentDigest: validation.contentDigest ?? null,
+        finalContentDigest: validation.finalContentDigest ?? null,
+      })),
+    };
+    return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
   }
 
   decide(runId: string, input: DagDecisionInput) {

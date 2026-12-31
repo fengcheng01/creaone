@@ -11,7 +11,7 @@ import { ChangePath, RelatedFiles, WorkflowOverview } from "./WorkflowOverview";
 import { WorkflowIcon } from "./ui/WorkflowIcon";
 import { ArrowDown, ArrowUp, ArrowUpDown, Download, RefreshCw, X } from "lucide-react";
 import { Select } from "./ui/Select";
-import { implementationGroups, remainingRevisions } from "../../../common/workflow-routing";
+import { implementationGroups } from "../../../common/workflow-routing";
 
 import React, { useEffect, useMemo, useState } from "react";
 import type {
@@ -1842,10 +1842,10 @@ export const RightPanel: React.FC = () => {
                         <button
                           type="button"
                           className="btn btn-subtle studio-btn-sm"
-                          disabled={submittingMiniGate || remainingRevisions(latestWorkflowRun) === 0}
+                          disabled={submittingMiniGate}
                           onClick={() => void handleMiniGateDecision("revise")}
                         >
-                          {remainingRevisions(latestWorkflowRun) === 0 ? "修订已达上限" : "✎ 修订"}
+                          ✎ 修订
                         </button>
                         <button
                           type="button"

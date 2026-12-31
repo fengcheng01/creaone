@@ -640,11 +640,8 @@ export class GitCheckpoints {
       }
       // 仅在正常无变更收尾时以旧值 CAS 清理 beforeRef 与 DB 占位记录。
       if (!hasChanges) {
-        try {
-          await git(repoRoot, ['update-ref', '-d', beforeRef, beforeTree]);
-        } catch {
-          // 引用清理失败不伪造回滚，交由恢复核对。
-        }
+        // 引用删除失败时必须保留 DB 占位记录作为可重试依据，且原样上报异常。
+        await git(repoRoot, ['update-ref', '-d', beforeRef, beforeTree]);
         this.store.deleteCheckpoint(id);
       }
     } catch (error) {
@@ -756,6 +753,36 @@ export class GitCheckpoints {
       throw new ApiError(40901, `检查点引用删除失败，已保留记录待重试：${refErrors.join('; ')}`);
     }
     this.store.deleteCheckpoint(current.id);
+  }
+
+  /**
+   * 合并失败后的安全清理：只有当前工作树与捕获的 beforeTree 完全一致（已证实无需恢复）
+   * 且引用仍指向原树时才允许删除引用与 DB 记录。写库失败、回滚不完整、引用被改指或
+   * 归属不明时一律保留记录，不得仅凭“合并尚未完成”推定可以清理。
+   */
+  async releaseUnchanged(record: CheckpointRecord, scope = record.repoRoot, mergeFiles: string[] = []): Promise<boolean> {
+    const current = this.store.checkpoint(record.id);
+    if (!current) return false;
+    if (current.afterTree) return false;
+    let currentTree: string;
+    try {
+      currentTree = await this.captureCheckpointTree(current.repoRoot, scope, mergeFiles);
+    } catch {
+      return false;
+    }
+    if (currentTree !== current.beforeTree) return false;
+    if (current.beforeRef && current.beforeTree) {
+      const presentOid = (await git(current.repoRoot, ['rev-parse', '--verify', current.beforeRef], { allowFailure: true }))
+        .toString('utf8').trim();
+      if (presentOid && presentOid !== current.beforeTree) {
+        throw new ApiError(40901, `检查点引用 ${current.beforeRef} 当前 OID 与记录不一致，已保留记录待核对`);
+      }
+      if (presentOid === current.beforeTree) {
+        await git(current.repoRoot, ['update-ref', '-d', current.beforeRef, current.beforeTree]);
+      }
+    }
+    this.store.deleteCheckpoint(current.id);
+    return true;
   }
 
   async revertFile(checkpointId: string, filePath: string, force: boolean) {

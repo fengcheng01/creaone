@@ -155,7 +155,6 @@ export const DEFAULT_ORCHESTRATION_PROFILE: OrchestrationProfile = {
   },
   requirePlanApproval: true,
   useWorktreeForParallel: true,
-  maxReviewRounds: 3,
   haltOnContractConflict: true,
   haltOnRepeatedError: true,
   injectIntoMasterPrompt: true,
@@ -178,14 +177,6 @@ function parseTimeMs(iso: string | null | undefined): number {
   return Number.isNaN(ts) ? 0 : ts;
 }
 
-/** 限制最大审测轮次在 1..5 范围内 */
-export function clampMaxReviewRounds(value: number | undefined): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) {
-    return DEFAULT_ORCHESTRATION_PROFILE.maxReviewRounds ?? 3;
-  }
-  return Math.max(1, Math.min(5, Math.round(value)));
-}
-
 /** 深拷贝编排配置对象 */
 export function cloneOrchestrationProfile(profile: OrchestrationProfile): OrchestrationProfile {
   return {
@@ -199,7 +190,6 @@ export function cloneOrchestrationProfile(profile: OrchestrationProfile): Orches
     },
     requirePlanApproval: Boolean(profile.requirePlanApproval),
     useWorktreeForParallel: Boolean(profile.useWorktreeForParallel),
-    maxReviewRounds: clampMaxReviewRounds(profile.maxReviewRounds),
     haltOnContractConflict: Boolean(profile.haltOnContractConflict),
     haltOnRepeatedError: Boolean(profile.haltOnRepeatedError),
     injectIntoMasterPrompt: Boolean(profile.injectIntoMasterPrompt),
@@ -265,7 +255,6 @@ export function normalizeOrchestrationProfile(
       typeof raw.useWorktreeForParallel === "boolean"
         ? raw.useWorktreeForParallel
         : base.useWorktreeForParallel,
-    maxReviewRounds: clampMaxReviewRounds(raw.maxReviewRounds),
     haltOnContractConflict:
       typeof raw.haltOnContractConflict === "boolean"
         ? raw.haltOnContractConflict
@@ -300,15 +289,6 @@ export function validateOrchestrationProfile(profile: OrchestrationProfile): {
     if (autonomous.enabledHarnesses.length > MAX_AUTONOMOUS_HARNESSES) {
       errors.push(`自主协同可用引擎最多 ${MAX_AUTONOMOUS_HARNESSES} 个`);
     }
-  }
-
-  if (
-    profile.maxReviewRounds !== undefined &&
-    (!Number.isInteger(profile.maxReviewRounds) ||
-      profile.maxReviewRounds < 1 ||
-      profile.maxReviewRounds > 5)
-  ) {
-    errors.push("最大审测返工轮次必须为 1 到 5 之间的整数");
   }
 
   for (const role of ORCHESTRATION_ROLE_ORDER) {
@@ -564,7 +544,7 @@ export function resolveWorkflowApprovalAttention(
 export function resolveWorkflowHaltReasonLabel(reason: WorkflowHaltReason | null): string {
   switch (reason) {
     case "revision_limit":
-      return "重新规划次数已用尽，任务已停止";
+      return "历史版本重新规划次数已用尽，任务已停止（可重新继续进入审批）";
     case "route_blocked":
       return "本轮问题需要人工处理，已停止自动返工";
     case "review_workspace_changed":
@@ -578,7 +558,7 @@ export function resolveWorkflowHaltReasonLabel(reason: WorkflowHaltReason | null
     case "repeated_error":
       return "连续两轮出现相同主要缺陷，为避免无效循环已自动熔断";
     case "max_rounds_exceeded":
-      return "已达到最大审测返工轮次上限，请人工确认后续处置";
+      return "运行因历史审测轮次上限停止，请人工确认后续处置";
     case "merge_conflict":
       return "Worktree 自动合并至主工作区时发生文件冲突，已停止流水线并清理残留分支";
     case "user_rejected":

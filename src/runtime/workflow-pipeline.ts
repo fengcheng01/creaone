@@ -21,12 +21,19 @@ import {
   effectiveOrchestrationModelSource, mapOrchestrationRoles, orchestrationRoleNames, orchestrationRoles,
 } from '../shared/orchestration-profile.ts';
 import {
-  fixTargets, fixTargetsForIssues, implementationGroups, isUnifiedWorkflow, participants, remainingRevisions, reviewChecks,
+  fixTargets, fixTargetsForIssues, implementationGroups, isUnifiedWorkflow, participants, reviewChecks,
   type Implementer as ImplementationRole,
 } from '../../common/workflow-routing.ts';
 import { workflowRunAuditMarkdown } from '../../common/workflow-diagnosis.ts';
-import { workflowRoleEvidence, workflowValidationBlockers, workflowValidationEvidence } from '../../common/workflow-delivery.ts';
+import { workflowValidationEvidence } from '../../common/workflow-delivery.ts';
 import { workflowRecoveryHistoryMarkdown, workflowRecoveryPlan } from '../../common/workflow-recovery.ts';
+import {
+  unresolvedWorkflowRequiredRoles as unresolvedRequiredRoles,
+  workflowDeliveryBlockers as deliveryBlockers,
+  workflowPlanDigest as planDigest,
+  workflowPlanIsApproved as planIsApproved,
+  workflowReviewDecision,
+} from '../../common/workflow-review-decision.ts';
 import { validateWorkflowGraph, workflowControlNode, workflowRoleNode } from '../shared/workflow-graph.ts';
 import type { Store, WorkflowRunPatch } from '../storage/db.ts';
 import { detectGitRepo } from '../storage/git-checkpoints.ts';
@@ -636,15 +643,6 @@ function parseReview(output: string, run: WorkflowRun): WorkflowReviewRound {
   return { ...parsed, round: run.round, planVersion: run.planVersion ?? 0, rawOutput: output, finishedAt: now() };
 }
 
-function unresolvedRequiredRoles(run: WorkflowRun) {
-  return workflowRoleEvidence(run).flatMap(evidence =>
-    evidence.state === 'delivered' || evidence.state === 'reviewed-no-change' ? [] : [{
-      role: evidence.role,
-      summary: evidence.summary,
-      files: evidence.files,
-    }]);
-}
-
 /** 审测通过不能覆盖未完成的必要角色；只有明确复核且给出依据才能接受部分交付。 */
 function enforceRequiredRoleReview(run: WorkflowRun, review: WorkflowReviewRound) {
   const unresolvedRoles = unresolvedRequiredRoles(run);
@@ -663,13 +661,6 @@ function enforceRequiredRoleReview(run: WorkflowRun, review: WorkflowReviewRound
     });
   }
   return { ...review, passed: review.passed && issues.length === review.issues.length, issues };
-}
-
-function fingerprint(review: WorkflowReviewRound) {
-  const entries = review.issues.filter(unresolved).map(issue =>
-    [issue.owner, issue.severity, issue.file?.replaceAll('\\', '/').replace(/^\.\//u, '') ?? '', issue.summary]
-      .map(value => value.normalize('NFKC').trim().toLowerCase().replace(/\s+/gu, ' ')));
-  return [...new Set(entries.map(entry => JSON.stringify(entry)))].sort().join('\n');
 }
 
 function reviewMarkdown(review: WorkflowReviewRound) {
@@ -708,42 +699,6 @@ function highestReviewRound(run: WorkflowRun) {
     ...(run.reviewAttempts ?? []).map(item => item.round));
 }
 
-function planDigest(run: WorkflowRun) {
-  return createHash('sha256').update(run.specMd).update('\0').update(run.tasksMd).digest('hex');
-}
-
-function planIsApproved(run: WorkflowRun) {
-  return run.mode === 'review_only' || !run.profileSnapshot.requirePlanApproval ||
-    Boolean(run.planApproval && run.planApproval.version === (run.planVersion ?? 0) &&
-      run.planApproval.digest === planDigest(run));
-}
-
-function deliveryBlockers(run: WorkflowRun, review?: WorkflowReviewRound) {
-  const blockers: string[] = [];
-  if (!planIsApproved(run)) blockers.push('当前实施计划尚未获得批准');
-  for (const item of unresolvedRequiredRoles(run)) {
-    blockers.push(orchestrationRoleNames[item.role] + '尚未交付可核验的实现结果（' + item.summary.slice(0, 120) + '）');
-  }
-  if (review) {
-    const currentPlanVersion = run.planVersion ?? 0;
-    if (review.planVersion !== undefined && review.planVersion !== currentPlanVersion) {
-      blockers.push('当前审测结论属于旧版计划');
-    } else if (review.planVersion === undefined && currentPlanVersion > 0) {
-      blockers.push('审测结论缺少计划版本，无法确认仍对应当前计划');
-    }
-    if (review.workspaceVerification?.status === 'changed' || review.workspaceVerification?.status === 'unverified') {
-      blockers.push('审测工作区状态未通过稳定性核验');
-    }
-    const latestImplementation = run.stages.findLast(stage =>
-      stage.phase === 'implementing' || stage.phase === 'fixing');
-    if (latestImplementation?.finishedAt && review.finishedAt < latestImplementation.finishedAt) {
-      blockers.push('实现阶段在本轮审测后发生了变化');
-    }
-  }
-  blockers.push(...workflowValidationBlockers(run, review));
-  return blockers;
-}
-
 type RunEnd = { status: 'completed' | 'halted' | 'failed' | 'cancelled'; haltReason?: WorkflowHaltReason; errorMessage?: string };
 type ResolvedProfileRole = OrchestrationPreflightRole & { binding: WorkflowModelBinding };
 type ResolvedProfile = Omit<OrchestrationPreflightResult, 'resolvedRoles'> & {
@@ -768,30 +723,20 @@ function failedRunEnd(error: unknown, aborted: boolean): RunEnd {
   return { status: 'failed', errorMessage: apiError(error).message };
 }
 
-function reviewDecision(run: WorkflowRun, review: WorkflowReviewRound, previous?: WorkflowReviewRound):
+function reviewDecision(run: WorkflowRun, review: WorkflowReviewRound):
   { end: RunEnd } | { end?: undefined; roles: ImplementationRole[] } {
-  const { graphSnapshot: graph, profileSnapshot: profile } = run;
-  const issues = review.issues.filter(unresolved);
-  if (review.passed && !issues.length) {
-    const blockers = deliveryBlockers(run, review);
-    return blockers.length
-      ? { end: { status: 'halted', haltReason: 'review_not_passed', errorMessage: '无法交付：' + blockers.join('；') } }
-      : { end: { status: 'completed' } };
+  const decision = workflowReviewDecision(run, review);
+  if (decision.kind === 'complete') return { end: { status: 'completed' } };
+  if (decision.kind === 'halt') {
+    return {
+      end: {
+        status: 'halted',
+        haltReason: decision.haltReason,
+        ...(decision.errorMessage ? { errorMessage: decision.errorMessage } : {}),
+      },
+    };
   }
-  if (graph && !graph.execution && workflowRoleNode(graph, 'reviewer')?.onFail === 'block' && issues.length) {
-    return { end: { status: 'halted', haltReason: 'max_rounds_exceeded', errorMessage: '图审测策略配置为失败即阻断' } };
-  }
-  if (profile.haltOnContractConflict && issues.some(issue => issue.owner === 'contract')) {
-    return { end: { status: 'halted', haltReason: 'contract_conflict' } };
-  }
-  const key = fingerprint(review);
-  if (profile.haltOnRepeatedError && previous && key && key === fingerprint(previous)) {
-    return { end: { status: 'halted', haltReason: 'repeated_error' } };
-  }
-  const roles = fixTargetsForIssues(graph, run.mode, issues);
-  if (!roles || (graph?.execution && !roles.length)) return { end: { status: 'halted', haltReason: 'route_blocked' } };
-  // 已移除按审测轮次上限截断逻辑；仅由审测通过、失败即阻断、契约冲突、重复错误无进展或用户取消结束。
-  return { roles };
+  return { roles: decision.roles };
 }
 
 type SessionSlot = {
@@ -1446,7 +1391,7 @@ export class WorkflowPipelineEngine {
       } else {
         const round = Math.max(1, highestReviewRound(run));
         const review = await this.reviewRound(execution, round, { manual: true, replaceExisting: true });
-        const decision = reviewDecision(execution.run, review, execution.run.reviews.find(item => item.round === round - 1));
+        const decision = reviewDecision(execution.run, review);
         const blockers = deliveryBlockers(execution.run, review);
         if (!review.passed || review.issues.some(unresolved) || blockers.length) {
           const specificHalt = decision.end?.haltReason === 'contract_conflict' || decision.end?.haltReason === 'repeated_error'
@@ -1536,7 +1481,7 @@ export class WorkflowPipelineEngine {
     }
   }
 
-  /** 从当前进度继续流水线：基于已有规格直接进入「审测→返工→交付」循环（不重新规划/实现）。extraRounds>0 时先提高审测轮次上限。 */
+  /** 从当前进度继续流水线：基于已有规格直接进入「审测→返工→交付」循环（不重新规划/实现）。旧 extraRounds 参数仅为兼容保留。 */
   async continueRun(runId: string, extraRounds = 0): Promise<WorkflowRun> {
     const run = this.store.workflowRun(runId);
     return this.withSlot(run.sessionId, run.id, slot => this.continueRunReserved(run, extraRounds, slot));
@@ -1581,7 +1526,7 @@ export class WorkflowPipelineEngine {
     }
     if (run.graphSnapshot?.execution) {
       validateWorkflowGraph(run.graphSnapshot);
-      if (run.haltReason === 'revision_limit' || run.haltReason === 'user_rejected' || run.haltReason === 'plan_changed') {
+      if (run.haltReason === 'user_rejected' || run.haltReason === 'plan_changed') {
         throw new ApiError(40001, '本次规划已变化或未通过确认，请重新启动任务并确认新计划');
       }
       if (!reviewManualChanges && pendingIssues.length &&
@@ -1599,22 +1544,27 @@ export class WorkflowPipelineEngine {
     let outcome: RunEnd | undefined;
     try {
       const graph = execution.run.graphSnapshot;
-      if (reviewManualChanges && lastReview) {
+      if (run.haltReason === 'revision_limit') {
+        // 旧限额停止的任务重新进入规划确认：沿用已核验的规划，但必须再次等待人工批准，不自动执行。
+        this.update(execution, {
+          status: 'planning', currentPhase: 'planning', haltReason: null, errorMessage: null,
+          planApproval: null, loopTriggered: false, activeEdgeIds: [],
+        });
+        outcome = await this.resumePhases(execution, 'planning');
+      } else if (reviewManualChanges && lastReview) {
         // 工作区在上一轮审测后发生变化：先复核用户已经做的修改，不把旧问题直接交给写 Worker。
         const review = await this.reviewRound(execution, Math.max(1, lastReview.round), {
           manual: true,
           replaceExisting: true,
           rerunReason: '继续前检测到工作区变化，先只读复核用户手工修改',
         });
-        const previous = execution.run.reviews.find(item => item.round === review.round - 1);
-        const decision = reviewDecision(execution.run, review, previous);
+        const decision = reviewDecision(execution.run, review);
         if (decision.end) outcome = decision.end;
         else pendingIssues = review.issues.filter(unresolved);
       }
       const startRound = highestReviewRound(execution.run) + 1;
-      // 每轮采用「先返工、再审测」：这样“继续/提高 N 轮”= 实打实 N 次修复机会（每轮先修上一轮遗留问题，再验证），
-      // 不会把最后一轮浪费在“只测不修”上。
-      for (let round = startRound; !outcome; round++) {
+      // 每轮先修复上一轮遗留问题，再只读复核；是否继续由实际审测结论决定，不设固定轮次上限。
+      for (let round = startRound; !outcome && run.haltReason !== 'revision_limit'; round++) {
         const r = execution.run;
         // 1) 先把上一轮遗留问题返工（每轮都有一次修复机会）
         if (pendingIssues.length) {
@@ -1631,16 +1581,15 @@ export class WorkflowPipelineEngine {
           }
         }
         // 2) 再审测本轮修复结果
-        const previous = execution.run.reviews.at(-1);
         const review = await this.reviewRound(execution, round);
-        const decision = reviewDecision(execution.run, review, previous);
+        const decision = reviewDecision(execution.run, review);
         if (decision.end) { outcome = decision.end; break; }
         pendingIssues = review.issues.filter(unresolved);
       }
     } catch (error) {
       outcome = failedRunEnd(error, controller.signal.aborted);
     }
-    outcome ??= { status: 'halted', haltReason: 'max_rounds_exceeded' };
+    outcome ??= { status: 'failed', errorMessage: '继续流水线未产生可用结局' };
     try {
       const { status, haltReason = null, errorMessage = null } = outcome;
       const haltMessage = haltReason === 'max_rounds_exceeded' && errorMessage ? errorMessage : haltReason && haltMessages[haltReason];
@@ -1873,7 +1822,6 @@ export class WorkflowPipelineEngine {
       validationGrants = createValidationGrants(validationActions, config, workspace.rootPath);
     }
     const status = input.decision === 'revise' ? 'planning' : 'implementing';
-    const exhausted = input.decision === 'revise' && remainingRevisions(run) === 0;
     // 先提交批准结果，再清除内存中的等待对象。写库失败时保留原审批，调用方可以原样重试或停止。
     if (input.decision === 'approve') {
       const approvedPlan = {
@@ -1888,7 +1836,7 @@ export class WorkflowPipelineEngine {
         activeEdgeIds: edgeIds(run, 'normal', [controlNodeId(run, 'gate')], targets.map(role => roleNodeId(run, role))),
         approvalWaitFinishedAt: now(),
       });
-    } else if (input.decision === 'revise' && !exhausted) {
+    } else if (input.decision === 'revise') {
       this.update(execution, {
         status, currentPhase: status, loopTriggered: false, planApproval: null,
         activeEdgeIds: edgeIds(run, 'loop', [controlNodeId(run, 'gate')], [roleNodeId(run, 'planner')]),
@@ -1902,7 +1850,7 @@ export class WorkflowPipelineEngine {
     execution.approval = undefined;
     this.options.island?.clearWorkflowGate(id);
     approval.resolve(input);
-    if (input.decision === 'reject' || exhausted) await execution.done.promise;
+    if (input.decision === 'reject') await execution.done.promise;
     return execution.run;
   }
 
@@ -3613,7 +3561,7 @@ export class WorkflowPipelineEngine {
       }
       if (decision?.decision === 'reject') return { status: 'halted', haltReason: 'user_rejected' };
       if (decision?.decision === 'approve') break;
-      if (remainingRevisions(execution.run) === 0) return { status: 'halted', haltReason: 'revision_limit' };
+      // 用户主动修订没有次数上限：每次修订后重新规划并再次等待批准。
       feedback = decision?.feedback ?? '';
       hasPlan = false;
     }
@@ -3714,8 +3662,7 @@ export class WorkflowPipelineEngine {
           detail: '契约与审测证据一致，沿用问题清单并继续核对已完成的返工分支',
         });
       }
-      const previous = execution.run.reviews.find(item => item.round === last.round - 1);
-      const decision = reviewDecision(execution.run, last, previous);
+      const decision = reviewDecision(execution.run, last);
       if (decision.end) return decision.end;
       if (decision.roles.length) {
         this.noteRecoveryFixChecks(execution, decision.roles, last.round);
@@ -3734,8 +3681,7 @@ export class WorkflowPipelineEngine {
       const saved = execution.run.reviews.at(-1);
       if (saved) {
         const last = await this.currentReviewForRecovery(execution, saved);
-        const previous = execution.run.reviews.find(item => item.round === last.round - 1);
-        const decision = reviewDecision(execution.run, last, previous);
+        const decision = reviewDecision(execution.run, last);
         if (decision.end) return decision.end;
         if (decision.roles.length) this.noteRecoveryFixChecks(execution, decision.roles, last.round);
         if (decision.roles.length && !decision.roles.every(role => this.stageApplied(execution, 'fixing', role, last.round))) {
@@ -3759,10 +3705,10 @@ export class WorkflowPipelineEngine {
       } else {
         review = await this.reviewRound(execution, round, { resume: true });
       }
-      const previous = execution.run.reviews.find(item => item.round === round - 1);
-      const decision = reviewDecision(execution.run, review, previous);
+      const decision = reviewDecision(execution.run, review);
       if (decision.end) return decision.end;
       if (decision.roles.length) {
+        this.noteRecoveryFixChecks(execution, decision.roles, round);
         const run = execution.run;
         this.invalidateReworkInputs(execution, decision.roles, review.issues, round);
         const targets = implementationGroups(graph, decision.roles)[0].map(role => roleNodeId(run, role));
@@ -3787,9 +3733,8 @@ export class WorkflowPipelineEngine {
     const graph = execution.run.graphSnapshot;
     for (let round = 1; ; round++) {
       const run = execution.run;
-      const previous = execution.run.reviews.at(-1);
       const review = await this.reviewRound(execution, round);
-      const decision = reviewDecision(execution.run, review, previous);
+      const decision = reviewDecision(execution.run, review);
       if (decision.end) return decision.end;
       const roles = decision.roles;
       if (roles.length) {

@@ -13,7 +13,7 @@ import { Store } from '../src/storage/db.ts';
 import { DatabaseWriter } from '../src/storage/database-writer.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
 
-function setup(t, model, mcp, apiType = 'openai-compatible', codingWorkspace = false, contextWindow = 128_000, asyncWrites = false) {
+function setup(t, model, mcp, apiType = 'openai-compatible', codingWorkspace = false, contextWindow = 128_000, asyncWrites = false, browser) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-tool-errors-')));
   const data = codingWorkspace ? join(home, 'data') : home;
   const store = new Store(data);
@@ -42,7 +42,7 @@ function setup(t, model, mcp, apiType = 'openai-compatible', codingWorkspace = f
     events.push({ type, data });
     emitter.emit(type, data);
     if (type === 'turn_error' || type === 'turn_completed') emitter.emit('terminal', { type, data });
-  }, mcp, undefined, undefined, undefined, undefined, undefined, undefined, writer);
+  }, mcp, browser, undefined, undefined, undefined, undefined, undefined, writer);
   t.after(async () => {
     for (const { type, data } of events.slice()) {
       if (type === 'approval_required' && !events.some(event =>
@@ -650,6 +650,182 @@ test('工具执行中停止会中止当前轮次并写入已取消终态，后�
   assert.equal(secondTerminal.data.finishReason, 'stop');
 });
 
+test('P1-2：取消能打断忽略信号的流与工具等待，写工具未退出前阻止冲突写入并仅产生唯一终态', { timeout: 10_000 }, async t => {
+  const toolStarted = Promise.withResolvers();
+  const releaseTool = Promise.withResolvers();
+  const mcp = {
+    listPublicServers: () => [],
+    releaseFastshTurn: () => {},
+    upsertAndMaybeTest: () => assert.fail('不应触发 MCP 配置更新'),
+    tools: async () => [{
+      name: 'mcp__mock__stubborn_write_tool',
+      description: '忽略取消信号且迟迟不退出的写工具',
+      inputSchema: { type: 'object' },
+      riskLevel: 'L1',
+      target: '顽固写工具',
+      execute: async () => {
+        toolStarted.resolve();
+        await releaseTool.promise;
+        return { content: [{ type: 'text', text: '迟到完成' }] };
+      },
+    }],
+  };
+  const model = new MockLanguageModelV3({
+    doStream: [
+      { stream: simulateReadableStream({ chunks: [toolCall('call-stubborn', 'mcp__mock__stubborn_write_tool', {}), finish('tool-calls')] }) },
+      textResponse(),
+    ],
+  });
+  const fixture = setup(t, model, mcp, 'openai-compatible', false, 128_000, false);
+  const { agent, session, emitter, events } = fixture;
+  agent.cleanupGraceMs = 30;
+  const terminalEvents = [];
+  let afterTurnControls;
+  emitter.on('terminal', event => terminalEvents.push(event));
+  agent.start(session.id, { content: '调用不响应取消的写工具' }, {
+    afterTurn: async controls => { afterTurnControls = controls; },
+  });
+  await Promise.race([
+    toolStarted.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('模拟工具未进入执行态')), 3000)),
+  ]);
+  const startedAt = Date.now();
+  assert.equal(agent.abort(session.id), true);
+  // 不释放模拟工具也必须很快结束本轮（宽限期从取消开始计时）。
+  await Promise.race([
+    agent.waitForTurn(session.id),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('取消后仍被未退出的工具阻塞')), 2000)),
+  ]);
+  assert.ok(Date.now() - startedAt < 2000);
+  assert.equal(terminalEvents.length, 1, '只能产生一次用户可见终态');
+  assert.equal(terminalEvents[0].type, 'turn_completed');
+  assert.equal(terminalEvents[0].data.finishReason, 'aborted');
+  assert.equal(afterTurnControls?.deferCheckpoint, true, '写工具未退出时必须保留 before 检查点等待核对');
+
+  // 写工具尚未退出：同会话新的写入轮次必须被拒绝，避免与未退出写入并发。
+  assert.throws(() => agent.start(session.id, { content: '冲突写入' }), err => err?.code === 40901);
+  const countBeforeRelease = events.length;
+
+  // 释放迟到的写工具：不得再追加 tool_result / 终态等属于旧轮次的事件。
+  releaseTool.resolve();
+  await new Promise(resolve => setTimeout(resolve, 80));
+  assert.equal(events.length, countBeforeRelease, '迟到工具完成事件必须被隔离，不得回写已结束轮次');
+  assert.equal(terminalEvents.length, 1, '不得出现重复终态');
+
+  // 旧写工具真正退出后，下一轮可以正常开始并完成。
+  const secondDone = once(emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  agent.start(session.id, { content: '确认退出后的新轮次' });
+  const [secondTerminal] = await secondDone;
+  assert.equal(secondTerminal.type, 'turn_completed');
+  assert.equal(secondTerminal.data.finishReason, 'stop');
+});
+
+test('P1-2：无首包的挂起流在取消后立即结束，迟到分片不会产生重复事件或终态', { timeout: 10_000 }, async t => {
+  const streamStarted = Promise.withResolvers();
+  const controllerRef = {};
+  const model = new MockLanguageModelV3({
+    doStream: async () => {
+      streamStarted.resolve();
+      return {
+        stream: new ReadableStream({
+          start(controller) {
+            controllerRef.controller = controller;
+          },
+        }),
+      };
+    },
+  });
+  const fixture = setup(t, model);
+  const { agent, session, emitter } = fixture;
+  agent.cleanupGraceMs = 30;
+  let acquiredSlots = 0;
+  let releasedSlots = 0;
+  agent.models.acquireRequestSlot = async () => {
+    acquiredSlots++;
+    return () => { releasedSlots++; };
+  };
+  const terminals = [];
+  emitter.on('terminal', event => terminals.push(event));
+  agent.start(session.id, { content: '等待首个响应分片' });
+  await Promise.race([
+    streamStarted.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('模型流未启动')), 3000)),
+  ]);
+  const startedAt = Date.now();
+  assert.equal(agent.abort(session.id), true);
+  await Promise.race([
+    agent.waitForTurn(session.id),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('取消后仍被无首包流阻塞')), 2000)),
+  ]);
+  assert.ok(Date.now() - startedAt < 2000);
+  assert.equal(terminals.length, 1);
+  assert.equal(terminals[0].type, 'turn_completed');
+  assert.equal(terminals[0].data.finishReason, 'aborted');
+  assert.ok(acquiredSlots > 0, '取消前应已占用模型并发槽');
+  assert.equal(releasedSlots, acquiredSlots, '取消后必须归还模型并发槽');
+  const settledEventCount = fixture.events.length;
+  // 底层流若在取消后迟到产出，不得再写入旧轮次事件或重复终态。
+  try {
+    controllerRef.controller.enqueue({ type: 'text-delta', id: 'late', delta: '迟到分片' });
+    controllerRef.controller.close();
+  } catch {
+    // 取消包装可能已提前关闭底层流。
+  }
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(terminals.length, 1, '取消后的迟到分片不得产生重复终态');
+  assert.equal(fixture.events.length, settledEventCount, '迟到分片不得追加旧轮次事件');
+});
+
+test('P1-2：只读工具不响应取消且不退出时不影响下一轮写入，迟到结果被隔离', { timeout: 10_000 }, async t => {
+  const readStarted = Promise.withResolvers();
+  const releaseRead = Promise.withResolvers();
+  const browser = {
+    get: () => ({ supported: true }),
+    read: async () => {
+      readStarted.resolve();
+      await releaseRead.promise;
+      return { text: '迟到读取结果', title: '迟到页面', url: 'https://example.test' };
+    },
+  };
+  const model = new MockLanguageModelV3({
+    doStream: [
+      { stream: simulateReadableStream({ chunks: [toolCall('read-hang', 'browser_read', {}), finish('tool-calls')] }) },
+      textResponse(),
+      textResponse(),
+    ],
+  });
+  const fixture = setup(t, model, undefined, 'openai-compatible', true, 128_000, false, browser);
+  fixture.store.updateSession(fixture.session.id, { permissionMode: 'full' });
+  const { agent, session, emitter, events } = fixture;
+  agent.cleanupGraceMs = 30;
+  const terminals = [];
+  emitter.on('terminal', event => terminals.push(event));
+  emitter.on('approval_required', item => agent.gate.resolve(item.approvalId, 'allow_once'));
+  agent.start(session.id, { content: '执行只读工具' });
+  await Promise.race([
+    readStarted.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('只读工具未进入执行态')), 3000)),
+  ]);
+  assert.equal(agent.abort(session.id), true);
+  await Promise.race([
+    agent.waitForTurn(session.id),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('取消后仍被只读工具阻塞')), 2000)),
+  ]);
+  assert.equal(terminals.length, 1);
+  assert.equal(terminals[0].data.finishReason, 'aborted');
+  // 只读工具不占用写入互斥，下一轮无需等待它退出即可开始。
+  const secondTerminal = once(emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  agent.start(session.id, { content: '继续下一轮' });
+  const [finished] = await secondTerminal;
+  assert.equal(finished.type, 'turn_completed');
+  assert.equal(finished.data.finishReason, 'stop');
+  const countBeforeRelease = events.length;
+  releaseRead.resolve();
+  await new Promise(resolve => setTimeout(resolve, 80));
+  assert.equal(events.length, countBeforeRelease, '迟到只读结果不得回写已结束轮次');
+  assert.equal(terminals.length, 2, '不得出现重复终态');
+});
+
 test('人工拒绝计入审批等待和失败次数，不计入工具执行耗时', { timeout: 10_000 }, async t => {
   const model = new MockLanguageModelV3({ doStream: [
     { stream: simulateReadableStream({ chunks: [toolCall('approval-reject', 'mcp__guarded', {}), finish('tool-calls')] }) },
@@ -955,6 +1131,67 @@ test('length 连续截断第 4 次仍自动续写完成，且续写提示明确�
   assert.equal(step, 6, '应跨过旧 3 次 length 上限完成第 4 次续写并正常收尾');
   const toolCalls = fixture.store.events(fixture.session.id).filter(item => item.type === 'tool_call');
   assert.equal(toolCalls.length, 1, '续写期间不得重复执行已完成工具');
+});
+
+test('P1-4：首段正文后连续空 length 响应不无限续写，保留已有内容并报告未完成', { timeout: 15_000 }, async t => {
+  let calls = 0;
+  const model = new MockLanguageModelV3({
+    doStream: async () => {
+      calls++;
+      if (calls === 1) {
+        return { stream: simulateReadableStream({ chunks: [
+          { type: 'text-start', id: 'p1' }, { type: 'text-delta', id: 'p1', delta: '首段正文' },
+          { type: 'text-end', id: 'p1' }, finish('length'),
+        ] }) };
+      }
+      if (calls <= 9) {
+        return { stream: simulateReadableStream({ chunks: [finish('length')] }) };
+      }
+      return { stream: simulateReadableStream({ chunks: [
+        { type: 'text-start', id: 'final' }, { type: 'text-delta', id: 'final', delta: '迟到完成' },
+        { type: 'text-end', id: 'final' }, finish('stop'),
+      ] }) };
+    },
+  });
+  const fixture = setup(t, model, undefined, 'openai-compatible', true);
+  const done = once(fixture.emitter, 'terminal', { signal: AbortSignal.timeout(10_000) });
+  fixture.agent.start(fixture.session.id, { content: '生成长文档' });
+  const [terminal] = await done;
+  assert.equal(terminal.type, 'turn_completed');
+  assert.equal(terminal.data.finishReason, 'stop');
+  assert.ok(calls <= 4, `连续空响应应在有界次数内停止，实际调用 ${calls} 次`);
+  const output = fixture.store.events(fixture.session.id).filter(event => event.type === 'assistant_message').at(-1)?.payload?.content ?? '';
+  assert.match(output, /首段正文/u, '已有内容必须保留');
+  assert.match(output, /未完成/u, '必须明确报告未完成');
+});
+
+test('P1-4：重复正文不能掩盖续写空转', { timeout: 15_000 }, async t => {
+  let calls = 0;
+  const model = new MockLanguageModelV3({
+    doStream: async () => {
+      calls++;
+      if (calls === 1) {
+        return { stream: simulateReadableStream({ chunks: [
+          { type: 'text-start', id: 'p1' }, { type: 'text-delta', id: 'p1', delta: '重复段落内容' },
+          { type: 'text-end', id: 'p1' }, finish('length'),
+        ] }) };
+      }
+      if (calls <= 9) {
+        return { stream: simulateReadableStream({ chunks: [
+          { type: 'text-start', id: `p${calls}` }, { type: 'text-delta', id: `p${calls}`, delta: '重复段落内容' },
+          { type: 'text-end', id: `p${calls}` }, finish('length'),
+        ] }) };
+      }
+      return textResponse();
+    },
+  });
+  const fixture = setup(t, model, undefined, 'openai-compatible', true);
+  const done = once(fixture.emitter, 'terminal', { signal: AbortSignal.timeout(10_000) });
+  fixture.agent.start(fixture.session.id, { content: '生成长文档' });
+  const [terminal] = await done;
+  assert.equal(terminal.type, 'turn_completed');
+  assert.equal(terminal.data.finishReason, 'stop');
+  assert.ok(calls <= 4, `重复正文应按无进展停止，实际调用 ${calls} 次`);
 });
 
 test('C-4：awaitBoundedCleanup 在宽限期到达后立即返回未退出项而不阻塞主循环', async () => {

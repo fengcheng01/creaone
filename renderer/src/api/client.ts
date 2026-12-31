@@ -2072,11 +2072,11 @@ class CreaOneApiClient {
     });
   }
 
-  /** 从当前进度继续流水线（重跑审测→返工→交付）；extraRounds>0 时先提高审测轮次上限 */
-  public continueWorkflow(runId: string, extraRounds = 0): Promise<WorkflowRun> {
+  /** 从当前进度继续流水线（重跑审测→返工→交付），是否继续由实际审测结论决定。 */
+  public continueWorkflow(runId: string): Promise<WorkflowRun> {
     return this.request<WorkflowRun>(`/workflows/${encodeURIComponent(runId)}/continue`, {
       method: "POST",
-      body: JSON.stringify(extraRounds > 0 ? { extraRounds } : {})
+      body: JSON.stringify({})
     });
   }
 

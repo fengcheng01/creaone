@@ -27,7 +27,8 @@ test('编排预设、配置校验与持久化，预检按模式拦截并仅对�
   assert.deepEqual((await f.api('/orchestration/presets')).data?.map(p => p.id),
     ['unified-implementation', 'all-star']);
   assert.equal((await f.api('/orchestration/profile')).data.presetId, 'unified-implementation');
-  assert.equal((await f.configure({ maxReviewRounds: 6 })).code, 40001);
+  assert.equal((await f.api('/orchestration/profile', 'PATCH', { maxReviewRounds: 6 })).code, 0,
+    '旧客户端字段保留兼容，不再参与新规则校验');
   assert.equal((await f.configure({ roles: { backend: { harnessId: ' ' } } })).code, 40001);
   const overrides = { frontend: { harnessId: 'creaone-native' }, reviewer: { harnessId: 'creaone-native' } };
   const preflight = await f.api('/orchestration/preflight', 'POST', { mode: 'frontend_only', roleOverrides: overrides });
@@ -473,7 +474,7 @@ test('计划批准可仅绑定 npm build/test，不要求 Maven 信任且授权�
     .map(result => result.actionId).sort(), ['npm_build', 'npm_test']);
 });
 
-test('规划拒绝、契约冲突、重复问题与达到轮次上限均生成报告', async t => {
+test('规划拒绝、契约冲突与重复问题均生成准确报告', async t => {
   const f = await fixture(t, ({ task }) => {
     if (task.startsWith('[planning/')) return plan;
     if (!task.startsWith('[reviewing/')) return '完成修复';
@@ -491,10 +492,9 @@ test('规划拒绝、契约冲突、重复问题与达到轮次上限均生成�
   assert.match(blockedRetry.data.retryError, /尚未获得批准/u);
   assert.equal(blockedRetry.data.run.haltReason, 'user_rejected');
   assert.equal(existsSync(join(f.root, 'frontend.txt')), false);
-  for (const [prompt, maxReviewRounds, haltReason] of [
-    ['契约冲突', 3, 'contract_conflict'], ['重复问题', 3, 'repeated_error'],
+  for (const [prompt, haltReason] of [
+    ['契约冲突', 'contract_conflict'], ['重复问题', 'repeated_error'],
   ]) {
-    await f.configure({ maxReviewRounds });
     const { data: run } = await f.launch(prompt, { mode: 'review_only' });
     const stopped = await f.latest(item => item.id === run.id && terminal(item));
     assert.equal(stopped.status, 'halted', stopped.errorMessage);

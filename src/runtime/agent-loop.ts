@@ -1,4 +1,5 @@
 import { assessRemoteMcp } from './mcp-risk.ts';
+import { abortableStream, awaitWithAbort } from './abortable.ts';
 import { FastshRuntime, type FastshExecutionMetadata } from './fastsh.ts';
 import type { PromptCacheDiagnosticsStore } from './prompt-cache-diagnostics.ts';
 import type { ContextDeliveryTracker } from './context-delivery.ts';
@@ -166,6 +167,7 @@ export async function extractReadableAttachmentText(
 
 interface Turn {
   closed?: boolean;
+  abortedAt?: number;
   commandSources?: Map<string, CommandSource>;
   commandLogs?: TurnCommandLogs;
   answerStart?: number;
@@ -209,6 +211,8 @@ interface Turn {
   progressStopReason?: string;
   /** 本轮隔离临时目录（惰性创建，轮次结束后统一清理）。 */
   tempDir?: string;
+  /** 本轮解析出的有效模型窗口规格，供子代理请求复用同一模型与连接能力。 */
+  modelSpec?: { contextWindow: number; budgetMode?: 'input' | 'total'; maxInputTokens?: number; maxOutputTokens?: number };
 }
 
 type ValidationGrantExecution = {
@@ -264,7 +268,7 @@ export interface NativeTurnOptions {
   onAccept?: (message: Omit<StreamEvents['user_message'], 'sessionId'>) => void;
   handoffPrefix?: string;
   beforeTurn?: () => Promise<string | undefined>;
-  afterTurn?: () => Promise<void>;
+  afterTurn?: (controls?: { deferCheckpoint?: boolean }) => Promise<void>;
   /** 上游真正返回首个有效响应或工具事件后确认送达。 */
   onDelivered?: () => void;
   /** 普通聊天的编排上下文；guidance 是按本轮冻结快照组装的协同指引（单 Agent 模式为边界说明）。 */
@@ -444,6 +448,20 @@ export class AgentLoop {
   private readonly projectActionExecutor?: ProjectActionExecutor;
   private readonly attachments?: AttachmentStore;
   private readonly active = new Map<string, ActiveTurn>();
+  /** 已结束轮次中尚未退出的写工具：同一会话在其真正退出前拒绝开启新的写入轮次。 */
+  private readonly orphanedWrites = new Map<string, Set<Promise<unknown>>>();
+
+  private trackAbort(turn: Turn) {
+    const mark = () => { turn.abortedAt ??= Date.now(); };
+    if (turn.executionSignal.aborted) mark();
+    else turn.executionSignal.addEventListener('abort', mark, { once: true });
+  }
+
+  /** 收尾宽限从取消发生时刻起计时，避免取消后先执行其他步骤再重复等待完整宽限期。 */
+  private remainingCleanupGrace(turn: Turn) {
+    if (turn.abortedAt === undefined) return this.cleanupGraceMs;
+    return Math.max(0, this.cleanupGraceMs - (Date.now() - turn.abortedAt));
+  }
   private readonly pendingTurnTempCleanups = new Set<Promise<void>>();
   private readonly compactions = new Map<string, Promise<CompactSessionResult>>();
   private readonly titles: SessionTitleService;
@@ -506,6 +524,18 @@ export class AgentLoop {
     return this.active.has(sessionId) || this.compactions.has(sessionId);
   }
 
+  /** 已终止轮次的写工具是否仍未退出；外层据此延迟释放工作区互斥。 */
+  hasOrphanedWrites(sessionId: string) {
+    return Boolean(this.orphanedWrites.get(sessionId)?.size);
+  }
+
+  /** 只观察已登记的迟到写工具结算，不阻塞用户可见终态，也不改变轮次结果。 */
+  waitForOrphanedWrites(sessionId: string) {
+    const pending = this.orphanedWrites.get(sessionId);
+    if (!pending?.size) return Promise.resolve();
+    return Promise.allSettled([...pending]).then(() => undefined);
+  }
+
   private inspectDynamicProbe(taskId: string, command: string) {
     const guidance = dynamicProbeGuidance(command);
     if (!guidance) return undefined;
@@ -546,6 +576,9 @@ export class AgentLoop {
     this.shutdown.signal.throwIfAborted();
     if (this.compactions.has(sessionId)) throw new ApiError(40301, '请等待当前会话压缩完成');
     if (this.active.has(sessionId)) throw new ApiError(40301, '请先结束当前轮次');
+    if (this.orphanedWrites.get(sessionId)?.size) {
+      throw new ApiError(40901, '上一轮的写入工具尚未退出，已保留工作区隔离；请等待确认退出后再开始新的轮次');
+    }
     let session = this.store.session(sessionId);
     const model = this.models.select(input.providerId, input.modelId);
     const projectedHistory = options.history ?? this.store.conversationEvents(sessionId, 0, { includeFailureDiagnostics: false });
@@ -627,6 +660,7 @@ export class AgentLoop {
       botId: options.botId,
       budgetContext: options.budgetContext,
     };
+    this.trackAbort(turn);
     const run = () => this.run(turn, input, model, past, root, workspaceFiles, { content, textBlocks, imageAttachments }, options);
     const task = Promise.resolve().then(() =>
       this.usage ? this.usage.track({ sessionId, turnId }, false, run) : run())
@@ -706,6 +740,7 @@ export class AgentLoop {
       skillBudget: new SkillOutputBudget(),
       extraEnabledPluginIds: new Set<string>(),
     };
+    this.trackAbort(turn);
     executionSignal.throwIfAborted();
     try {
       const selection = this.models.select(undefined, modelId || undefined);
@@ -873,12 +908,12 @@ export class AgentLoop {
           prompt: request.input.content,
           onError: () => { /* 原始供应商错误可能包含请求头，统一由运行时处理。 */ },
         });
-        for await (const part of result.fullStream) {
+        for await (const part of abortableStream(result.fullStream, executionSignal)) {
           if (part.type === 'error') throw part.error;
           if (part.type === 'abort') throw executionSignal.reason ?? new DOMException('已取消', 'AbortError');
           if (part.type === 'text-delta') callbacks.emit('text_delta', { delta: part.text });
         }
-        const finish = await result.finishReason;
+        const finish = await awaitWithAbort(result.finishReason, executionSignal);
         if (finish === 'error' || finish === 'content-filter') {
           throw new ApiError(50001, 'Worker 模型未能返回可用响应');
         }
@@ -898,8 +933,14 @@ export class AgentLoop {
       executionSignal.throwIfAborted();
     } finally {
       executionController.abort();
-      const cleanup = await awaitBoundedCleanup(turn.inFlightTools, this.cleanupGraceMs);
-      if (cleanup.timedOut) turn.closed = true;
+      const cleanup = await awaitBoundedCleanup(turn.inFlightTools, this.remainingCleanupGrace(turn));
+      if (cleanup.timedOut) {
+        turn.closed = true;
+        const pendingWrites = [...(turn.inFlightWritableTools ?? [])];
+        // 写工具尚未退出时持续占用工作区互斥（由编排器在适配器未确认退出期间保留写锁），
+        // 直到其真正结算后才允许释放隔离并开启冲突写入。
+        if (pendingWrites.length) await Promise.allSettled(pendingWrites);
+      }
       this.mcp?.releaseFastshTurn(sessionId, turnId);
       if (worker.taskId) this.dynamicProbeAttempts.delete(worker.taskId);
     }
@@ -1201,10 +1242,10 @@ export class AgentLoop {
       stats = { ...stats, rounds: stats.rounds + 1 };
     };
     let finalized = false;
-    const afterTurn = async () => {
+    const afterTurn = async (controls?: { deferCheckpoint?: boolean }) => {
       if (finalized) return;
       finalized = true;
-      await options.afterTurn?.();
+      await options.afterTurn?.(controls);
     };
     const applyTurnThroughput = (phase?: 'waiting' | 'decoding' | 'tool' | 'stopped' | 'complete') => {
       if (phase) turnPerformance.setPhase(phase);
@@ -1450,6 +1491,12 @@ export class AgentLoop {
           turnCompactionObs.historyTrimmedTokens += trimmedTokens;
         }
       }
+      turn.modelSpec = {
+        contextWindow,
+        ...(windowResolution?.budgetMode ? { budgetMode: windowResolution.budgetMode } : {}),
+        ...(windowResolution?.maxInputTokens !== undefined ? { maxInputTokens: windowResolution.maxInputTokens } : {}),
+        maxOutputTokens,
+      };
       if (process.env.CREAONE_COMMAND_LOG_FOLDING === '1' && tools.run_shell && tools.read_session_history &&
           root && !options.cwd && turn.permissionCap !== 'read_only') turn.commandLogs = new TurnCommandLogs();
       if (experiment.enabled && !contextWindow) toolCost = toolDefinitionCost(tools);
@@ -1469,6 +1516,8 @@ export class AgentLoop {
       endSetup();
       let retries = 0;
       let lengthContinuations = 0;
+      let lengthIdleResponses = 0;
+      const seenLengthTexts = new Set<string>();
       let nextSeparate = false;
       let lastMetricsMs = -Infinity;
       let deliveredConfirmed = false;
@@ -1748,7 +1797,7 @@ export class AgentLoop {
             let firstDeltaMs: number | undefined;
             let lastDeltaMs: number | undefined;
             let awaitingFirstStartStep = true;
-            for await (const part of result.fullStream) {
+            for await (const part of abortableStream(result.fullStream, signal)) {
               if (part.type === 'error') throw part.error;
               if (part.type === 'abort') {
                 if (modelRequestId && !modelRequestFinished) {
@@ -1852,13 +1901,13 @@ export class AgentLoop {
             const generationEndMs = lastDeltaMs ?? performance.now();
             const generationStartMs = firstDeltaMs !== lastDeltaMs ? firstDeltaMs ?? stepStartMs : stepStartMs;
             const generationMs = generationEndMs - generationStartMs;
-            const resolvedUsage = await result.usage;
+            const resolvedUsage = await awaitWithAbort(result.usage, signal);
             if (modelRequestId && validTokens(resolvedUsage.outputTokens)) {
               turnPerformance.accept({ type: 'usage', requestId: modelRequestId,
                 outputTokens: resolvedUsage.outputTokens });
             }
             const finishedStats = applyTurnThroughput(pendingToolCalls > 0 ? 'tool' : 'waiting');
-            stats = await collectStepStats(stats, result, generatedCharacters, generationMs, finishedStats.throughput,
+            stats = await awaitWithAbort(collectStepStats(stats, result, generatedCharacters, generationMs, finishedStats.throughput,
               stepTokens => {
                 diagnostics.recordStepTokens(stepTokens);
                 stepInputTokens = stepTokens.inputTokens;
@@ -1872,7 +1921,7 @@ export class AgentLoop {
                 stepCacheReported = Boolean(stepTokens.cacheReported);
                 stepCacheCreationReported = Boolean(stepTokens.cacheCreationReported);
               },
-              { ...(modelRequestId ? { requestId: modelRequestId } : {}), source: 'provider' });
+              { ...(modelRequestId ? { requestId: modelRequestId } : {}), source: 'provider' }), signal);
             if (stepInputTokens !== undefined) {
               // 输入暴涨只记录为观察（计入 contextGrowthObservations）：边读边解释或无工具正文都会命中，
               // 不能据此写入提示或强制收尾；异常空转仍由工具级无进展、重复失败和不确定写入判定处理。
@@ -1886,7 +1935,7 @@ export class AgentLoop {
               model: stats.throughput?.model,
               ...(firstOutputAt !== undefined ? { firstOutputAt } : {}),
             })) };
-            const finish = await result.finishReason;
+            const finish = await awaitWithAbort(result.finishReason, signal);
             if (this.gate.hasPendingTurn(sessionId, turnId)) throw new ApiError(50001, '仍有未处理的工具审批');
             if (finish === 'error' || finish === 'content-filter') throw new ApiError(50001, '模型未能返回可用响应');
             streamSucceeded = true;
@@ -1977,11 +2026,12 @@ export class AgentLoop {
         if (toolCount) {
           completedToolCalls += toolCount;
           releaseProjectedFrames();
-          messages.push(...(await result.response).messages);
+          messages.push(...(await awaitWithAbort(result.response, signal)).messages);
           injectProjectedFrames();
           afterTools = true;
           retries = 0;
           lengthContinuations = 0;
+          lengthIdleResponses = 0;
           nextSeparate = true;
           if (turn.progressStopReason) break;
           continue;
@@ -1990,14 +2040,21 @@ export class AgentLoop {
           retries = 0;
           nextSeparate = false;
           try {
-            const responseMessages = (await result.response).messages;
+            const responseMessages = (await awaitWithAbort(result.response, signal)).messages;
             releaseProjectedFrames();
             if (responseMessages.length > 0) messages.push(...responseMessages);
           } catch {
             // 若响应消息暂不可读，仍通过续写提示衔接上文。
           }
-          if (!stepText.trim() && !text.trim() && lengthContinuations >= 2) {
-            throw new ApiError(50001, '模型连续多次达到输出上限且未输出有效正文');
+          // 进展判断只看“本次新增的有效内容”：排除纯空白与整段重复正文，避免首段正文永久掩盖后续空转。
+          const normalized = stepText.replace(/\s+/gu, '');
+          const effectiveText = normalized.length > 0 && !seenLengthTexts.has(normalized);
+          if (normalized.length > 0) seenLengthTexts.add(normalized);
+          lengthIdleResponses = effectiveText ? 0 : lengthIdleResponses + 1;
+          if (lengthIdleResponses > 2) {
+            // 保留已有内容并明确报告未完成，不伪造正常收尾，也不无限续写。
+            emitText('（输出未完成：模型连续返回长度截断但未新增有效内容，已保留以上已有内容。）', false);
+            break;
           }
           lengthContinuations++;
           messages.push({ role: 'user', content: '上一条回复因单次输出长度上限被截断，请紧接上文直接继续输出剩余内容，不要重复已输出部分或重复执行已完成工具。' });
@@ -2009,7 +2066,7 @@ export class AgentLoop {
             remindedUnfinished = true;
             try {
               releaseProjectedFrames();
-              messages.push(...(await result.response).messages);
+              messages.push(...(await awaitWithAbort(result.response, signal)).messages);
             } catch {
               // 响应消息暂不可读时仍通过提醒衔接，模型会基于已有上下文继续。
             }
@@ -2068,20 +2125,35 @@ export class AgentLoop {
       turn.subagentController.abort();
       const cleanup = await awaitBoundedCleanup(
         [...turn.inFlightTools, ...turn.subagents, ...turn.projectActions],
-        this.cleanupGraceMs,
+        this.remainingCleanupGrace(turn),
       );
+      const timedOutWrites = cleanup.timedOut ? [...(turn.inFlightWritableTools ?? [])] : [];
       if (cleanup.timedOut) {
         turn.closed = true;
-        const deferredWrites = [...(turn.inFlightWritableTools ?? [])];
-        if (turn.tempDir && deferredWrites.length) {
+        if (turn.tempDir && timedOutWrites.length) {
           const tempDir = turn.tempDir;
           turn.tempDir = undefined;
-          this.queueTurnTempDirectoryCleanup(tempDir, deferredWrites);
+          this.queueTurnTempDirectoryCleanup(tempDir, timedOutWrites);
+        }
+      }
+      // 未退出的写工具继续占用工作区隔离：同会话新轮次必须等待其真正结算。
+      if (timedOutWrites.length) {
+        const pending = this.orphanedWrites.get(sessionId) ?? new Set<Promise<unknown>>();
+        for (const item of timedOutWrites) pending.add(item);
+        this.orphanedWrites.set(sessionId, pending);
+        for (const item of timedOutWrites) {
+          void item.finally(() => {
+            pending.delete(item);
+            if (!pending.size && this.orphanedWrites.get(sessionId) === pending) {
+              this.orphanedWrites.delete(sessionId);
+            }
+          }).catch(() => {});
         }
       }
       let checkpointFailed = false;
       try {
-        await afterTurn();
+        // 写工具尚未退出时不得把当前磁盘状态当作已完成检查点，保留 before 检查点与恢复依据。
+        await afterTurn(timedOutWrites.length ? { deferCheckpoint: true } : undefined);
       } catch (checkpointError) {
         error = checkpointError;
         checkpointFailed = true;
@@ -3086,6 +3158,7 @@ export class AgentLoop {
         : undefined;
       const task = runSubagent(model, input, {
         ...scope, root, protectedHome: this.snapshots.home, files: root ? files?.forWorkspace() : undefined, officeEnabled,
+        windowSpec: turn.modelSpec,
         usage: this.usage,
         budgetLedger: this.budgetLedger,
         budgetContext: turn.budgetContext ?? {

@@ -609,3 +609,66 @@ test('A-4：检查点新建 CAS、异常保留 beforeRef 且不覆原始错误�
   await assert.rejects(() => cp.drop(pending), /OID 与记录不一致/u);
   assert.equal(g('rev-parse', '--verify', pending.beforeRef), newTree, '不得误删已被覆盖的新引用');
 });
+
+test('P0-1：无差异清理仅在引用删除成功后删库；releaseUnchanged 只在证实无改动时清理', async t => {
+  const { GitCheckpoints } = await import('../src/storage/git-checkpoints.ts');
+  const { Store } = await import('../src/storage/db.ts');
+  const home = mkdtempSync(join(tmpdir(), 'creaone-p01-cp-'));
+  t.after(() => rmSync(home, { force: true, recursive: true }));
+  const root = join(home, 'repo');
+  const data = join(home, 'data');
+  mkdirSync(root);
+  const g = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
+  g('init', '-q');
+  writeFileSync(join(root, 'a.txt'), '初始');
+  const store = new Store(data);
+  t.after(() => store.close());
+  const sessionId = store.createSession({ workspaceId: store.workspaces()[0].id }).id;
+  const cp = new GitCheckpoints(store, data);
+
+  // 1. 正常无差异：引用与 DB 记录一并清理
+  const clean = await cp.captureBefore(sessionId, 'turn-clean', 'codex', root);
+  await cp.captureAfter(clean);
+  assert.equal(store.checkpoint(clean.id), undefined);
+  assert.throws(() => g('rev-parse', '--verify', clean.beforeRef));
+
+  // 2. 无差异分支引用删除失败：保留 DB 记录并上报原始异常
+  const pendingClean = await cp.captureBefore(sessionId, 'turn-clean-fail', 'codex', root);
+  const origCaptureAfter = cp.captureAfter.bind(cp);
+  // 通过把引用预先改指到其它对象模拟引用锁/删除失败，并直接调用底层无差异分支。
+  const otherTree = g('write-tree');
+  g('update-ref', pendingClean.beforeRef, otherTree);
+  await assert.rejects(() => origCaptureAfter(pendingClean), /Git 检查点操作失败/u);
+  assert.ok(store.checkpoint(pendingClean.id), '引用删除失败时不得删除 DB 占位记录');
+  g('update-ref', '-d', pendingClean.beforeRef, otherTree);
+  store.deleteCheckpoint(pendingClean.id);
+
+  // 3. releaseUnchanged：工作树已改动时保留引用与 DB 记录
+  const failed = await cp.captureBefore(sessionId, 'turn-merge-fail', 'codex', root);
+  writeFileSync(join(root, 'a.txt'), '合并已写入');
+  assert.equal(await cp.releaseUnchanged(failed), false);
+  assert.ok(store.checkpoint(failed.id));
+  assert.equal(g('rev-parse', '--verify', failed.beforeRef), failed.beforeTree);
+
+  // 4. 工作树恢复原状（回滚完整）后才允许清理；引用被改指时拒绝清理并保留记录
+  writeFileSync(join(root, 'a.txt'), '初始');
+  const movedTree = g('write-tree');
+  g('update-ref', failed.beforeRef, movedTree);
+  await assert.rejects(() => cp.releaseUnchanged(failed), /OID 与记录不一致/u);
+  assert.ok(store.checkpoint(failed.id));
+  g('update-ref', failed.beforeRef, failed.beforeTree);
+  assert.equal(await cp.releaseUnchanged(failed), true);
+  assert.equal(store.checkpoint(failed.id), undefined);
+  assert.throws(() => g('rev-parse', '--verify', failed.beforeRef));
+  assert.equal(await cp.releaseUnchanged(failed), false, '重复清理应幂等无副作用');
+
+  // 5. 完成后重复清理/释放均不得删除已完成检查点
+  const done = await cp.captureBefore(sessionId, 'turn-done', 'codex', root);
+  writeFileSync(join(root, 'a.txt'), '完成变更');
+  const persisted = await cp.captureAfter(done);
+  assert.ok(persisted?.afterTree);
+  assert.equal(await cp.releaseUnchanged(persisted), false);
+  await cp.drop(persisted);
+  assert.ok(store.checkpoint(persisted.id));
+  assert.equal(g('rev-parse', '--verify', done.beforeRef), done.beforeTree);
+});

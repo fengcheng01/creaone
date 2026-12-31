@@ -113,7 +113,7 @@ test('图管理接口校验拓扑并持久化激活图与双向同步结果', as
   assert.equal(active.profile.roles.planner.modelId, 'studio-model');
   assert.equal(active.profile.roles.planner.extraPrompt, '来自画布');
   assert.equal(active.profile.requirePlanApproval, false);
-  assert.equal(active.profile.maxReviewRounds, 2);
+  assert.equal(active.profile.maxReviewRounds, undefined);
 
   const store = new Store(data);
   try {
@@ -132,7 +132,8 @@ test('图管理接口校验拓扑并持久化激活图与双向同步结果', as
   assert.equal(saved.activeGraphId, clone.id);
   assert.equal(graph.nodes[0].x, 77);
   assert.equal(graph.nodes[0].prompt, '来自旧表单');
-  assert.equal(graph.nodes.find(node => node.role === 'reviewer').maxRounds, 4);
+  assert.equal(graph.nodes.find(node => node.role === 'reviewer').maxRounds, 2,
+    '旧配置字段不得改写图中保留的历史上限事实');
   assert.deepEqual(graph.edges, customEdges);
   assert.equal((await api(item + '/reset', 'POST')).code, 40001);
   assert.deepEqual(await ok(item, 'DELETE'), { deleted: true, id: clone.id, activeGraphId: 'unified-implementation' });
@@ -188,7 +189,7 @@ test('运行态通过 SSE 推送三泳道和 Diff，审测阻断策略随运行�
     if (terminal(run)) { done = run; break; }
   }
   assert.equal(done?.status, 'halted');
-  assert.equal(done.haltReason, 'max_rounds_exceeded');
+  assert.equal(done.haltReason, 'route_blocked');
   assert.equal(done.loopTriggered, false);
   assert.deepEqual(done.activeEdgeIds, []);
   assert.equal(done.round, 1);

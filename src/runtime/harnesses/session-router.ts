@@ -1318,8 +1318,12 @@ export class SessionRouter {
       }
       return preparedHandoff(selectedContext || undefined);
     };
-    const afterTurn = async () => {
+    const afterTurn = async (controls?: { deferCheckpoint?: boolean }) => {
       if (controller.signal.aborted) await this.orchestrator?.abortSessionTasks(id);
+      if (controls?.deferCheckpoint) {
+        // 写工具尚未退出：保留 before 检查点与写入日志，等真实结算后再核对，不把中间状态记成已完成。
+        return;
+      }
       stopTracking?.();
       if (!checkpoint || !rootPath) return;
       const journaled = this.store.all<{
@@ -1923,7 +1927,11 @@ export class SessionRouter {
       }
       release?.();
       releaseExternalTurn?.();
-      releaseWorkspace?.();
+      if (releaseWorkspace) {
+        const release = releaseWorkspace;
+        releaseWorkspace = undefined;
+        this.releaseWorkspaceAfterOrphanedWrites(id, release);
+      }
       this.active.delete(id);
       if (this.budgetLedger && !turnFailed && !controller.signal.aborted) {
         const lastTurnEvent = this.store.get<{ type: string }>(
@@ -1949,6 +1957,26 @@ export class SessionRouter {
       this.publish('harness_switched', event, turnId);
     }
     return { turnId, accepted: true as const, ready: readiness.promise };
+  }
+
+  /** 写工具未退出时继续持有工作区写锁；迟到的成功或拒绝都不改变已产生的用户终态。 */
+  private releaseWorkspaceAfterOrphanedWrites(sessionId: string, release: () => void) {
+    const loop = this.native.loop as Partial<{
+      hasOrphanedWrites: (sessionId: string) => boolean;
+      waitForOrphanedWrites: (sessionId: string) => Promise<void>;
+    }>;
+    if (typeof loop.hasOrphanedWrites !== 'function' || typeof loop.waitForOrphanedWrites !== 'function') {
+      release();
+      return;
+    }
+    const finish = () => {
+      if (!loop.hasOrphanedWrites!(sessionId)) {
+        release();
+        return;
+      }
+      void loop.waitForOrphanedWrites!(sessionId).then(finish, finish);
+    };
+    finish();
   }
 
   private errorPayload(error: unknown) {

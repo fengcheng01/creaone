@@ -10583,17 +10583,111 @@ test('阶段2验收：零值停用升级迁移、单任务失败冷却不阻断�
   assert.equal(upkeepRanCount, 3, '同日 3 次正常到期的定时记忆整理必须全部执行');
   assert.equal(svc.runMemoryUpkeep().ran, true, '手动记忆整理不受自动间隔或每日次数限制');
 
-  // 5. 可控时钟回拨：先 tick 推进 wB.nextDueAt 到未来，再显著回拨 2 小时验证自动校准远未来到期点。
+  // 5. 可控时钟回拨：先 tick 推进 wB.nextDueAt 到未来，再显著回拨 2 小时。
+  //    已执行过的槽位不得因回拨被重跑或提前触发：复算后到期点不得早于回拨前已确定的下一槽位。
   wallMs += 61_000;
   monoMs += 61_000;
   await svc.tickWatches();
   const beforeRollback = svc.repository.getWatch(wB.id);
   assert.ok(Date.parse(beforeRollback.nextDueAt) > wallMs);
+  const runsBeforeRollback = runsB;
   wallMs -= 2 * 60 * 60_000;
   monoMs += 1_000;
   await svc.tickWatches();
   const afterRollback = svc.repository.getWatch(wB.id);
-  assert.ok(Date.parse(afterRollback.nextDueAt) <= wallMs + 60_000 + 1_000, '回拨后应校准被推到远未来的 interval 守望');
+  assert.equal(runsB, runsBeforeRollback, '回拨扫描不得补跑或提前触发已执行过的槽位');
+  const lastExecutedSlot = Date.parse(beforeRollback.lastResult?.scheduledFor);
+  assert.ok(Number.isFinite(lastExecutedSlot));
+  assert.ok(Date.parse(afterRollback.nextDueAt) >= lastExecutedSlot + 60_000 - 1_000,
+    '回拨复算必须保留最近已执行槽位与间隔相位，不得把到期点提前到已执行槽位之前');
+});
+
+test('P1-1：时钟回拨按原始调度规则复算，未来首次计划不提前、冷却不空转、并发更新不被覆盖', async t => {
+  const home = makeTempDir();
+  const store = new Store(home);
+  t.after(() => {
+    try { store.close(); } catch { /* 已关闭 */ }
+    removeTempDir(home);
+  });
+  let wallMs = Date.parse('2026-12-28T08:00:00.000Z');
+  let monoMs = 1_000;
+  const runs = { future: 0, other: 0 };
+  const svc = new PersonalAssistantService({
+    store,
+    now: () => new Date(wallMs),
+    monotonicNow: () => monoMs,
+    probeRunner: async watch => {
+      if (watch.title === '未来计划') runs.future += 1;
+      else runs.other += 1;
+      return { status: 'normal', matched: false, anomaly: false, summary: '正常' };
+    },
+  });
+  t.after(() => svc.close());
+  const homeTopic = svc.ensureHomeTopic();
+  svc.updateProfile({ proactiveEnabled: true });
+  const future = svc.createWatch({
+    kind: 'watch', title: '未来计划', prompt: 'p', originTopicId: homeTopic.sessionId,
+    rule: { scheduleType: 'interval', everyMinutes: 1, startAt: '2026-12-29T08:00:00.000Z' },
+    watchCondition: { probeType: 'file_exists', path: 'a' }, idempotencyKey: 'p11-future',
+  }).watch;
+  const other = svc.createWatch({
+    kind: 'watch', title: '独立计划', prompt: 'p', originTopicId: homeTopic.sessionId,
+    rule: { scheduleType: 'interval', everyMinutes: 2, startAt: '2026-12-28T08:02:00.000Z' },
+    watchCondition: { probeType: 'file_exists', path: 'b' }, idempotencyKey: 'p11-other',
+  }).watch;
+  assert.equal(svc.repository.getWatch(future.id).nextDueAt, '2026-12-29T08:00:00.000Z');
+
+  // 首次到期前零探测、零通知。
+  await svc.tickWatches();
+  assert.equal(runs.future, 0);
+  assert.equal(runs.other, 0);
+  assert.equal(svc.getUsage(new Date(wallMs)).proactiveRuns ?? 0, 0);
+
+  // 显著回拨：未来 startAt 不得被改写到回拨后的当前时间附近。
+  wallMs -= 60 * 60_000;
+  monoMs += 1_000;
+  await svc.tickWatches();
+  assert.equal(svc.repository.getWatch(future.id).nextDueAt, '2026-12-29T08:00:00.000Z',
+    '回拨不得提前用户指定的未来 startAt');
+  assert.equal(svc.repository.getWatch(other.id).nextDueAt, '2026-12-28T08:02:00.000Z');
+  assert.equal(runs.future, 0);
+  assert.equal(runs.other, 0);
+
+  // 到期后同一事件只执行一次；独立计划互不影响。
+  wallMs = Date.parse('2026-12-28T08:02:00.000Z');
+  monoMs += 5_000;
+  await svc.tickWatches();
+  assert.equal(runs.future, 0);
+  assert.equal(runs.other, 1);
+  await svc.tickWatches();
+  assert.equal(runs.other, 1, '同一到期事件不得重复执行');
+
+  // 冷却中的任务不得让 nextWatchDueAt 停在过去的 next_due_at 造成定时器空转。
+  store.run(
+    'UPDATE assistant_watches SET next_due_at=?, cooldown_until=? WHERE id=?',
+    new Date(wallMs - 30_000).toISOString(), new Date(wallMs + 120_000).toISOString(), other.id,
+  );
+  const effectiveDue = svc.repository.nextWatchDueAt();
+  assert.equal(effectiveDue, new Date(wallMs + 120_000).toISOString(), '冷却期内的最早到期应为冷却结束时间');
+  const before = runs.other;
+  await svc.tickWatches();
+  assert.equal(runs.other, before, '冷却期内不得执行探针');
+
+  // 校准写入必须核对版本与游标，避免覆盖并发更新。
+  const current = svc.repository.getWatch(future.id);
+  assert.equal(svc.repository.healWatchNextDueAt(future.id, {
+    expectedRevision: current.revision - 1, expectedCursorGeneration: current.cursorGeneration,
+    nextDueAt: '2026-12-30T08:00:00.000Z', nowDate: new Date(wallMs),
+  }), false);
+  assert.equal(svc.repository.getWatch(future.id).nextDueAt, '2026-12-29T08:00:00.000Z');
+  assert.equal(svc.repository.healWatchNextDueAt(future.id, {
+    expectedRevision: current.revision, expectedCursorGeneration: current.cursorGeneration + 1,
+    nextDueAt: '2026-12-30T08:00:00.000Z', nowDate: new Date(wallMs),
+  }), false);
+  assert.equal(svc.repository.healWatchNextDueAt(future.id, {
+    expectedRevision: current.revision, expectedCursorGeneration: current.cursorGeneration,
+    nextDueAt: '2026-12-29T08:00:00.000Z', nowDate: new Date(wallMs),
+  }), true);
 });
 
 test('A-1：混合 4 列老库与已切库缺外键库无损重建保留工作树列、触发私有备份、验证外键与幂等', () => {

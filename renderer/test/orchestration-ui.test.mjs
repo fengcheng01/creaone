@@ -144,12 +144,12 @@ test("节点详情展示实际派发材料和按真实事件记录的耗时拆�
   assert.match(drawerSource, /只读真实事件，不按总时长猜测/u);
 });
 
-test("编排配置规范化与参数边界校验（maxReviewRounds 1..5 与引擎非空）", () => {
+test("编排配置规范化忽略旧审测轮次字段并继续校验引擎非空", () => {
   const normalized = normalizeOrchestrationProfile({
     maxReviewRounds: 99,
     injectIntoMasterPrompt: false
   });
-  assert.equal(normalized.maxReviewRounds, 5);
+  assert.equal(normalized.maxReviewRounds, undefined);
   assert.equal(normalized.injectIntoMasterPrompt, false);
   assert.equal(normalized.roles.planner.harnessId, "antigravity");
 
@@ -157,8 +157,7 @@ test("编排配置规范化与参数边界校验（maxReviewRounds 1..5 与引�
 
   const invalidRounds = { ...normalized, maxReviewRounds: 0 };
   const resRounds = validateOrchestrationProfile(invalidRounds);
-  assert.equal(resRounds.valid, false);
-  assert.ok(resRounds.errors.some((e) => e.includes("1 到 5")));
+  assert.equal(resRounds.valid, true, "历史字段不再参与新配置校验");
 
   const invalidHarness = {
     ...normalized,

@@ -1140,6 +1140,17 @@ export class PersonalAssistantRepository {
     }
   }
 
+  /** 以期望旧值 CAS 校准自动记忆整理的 next_memory_upkeep_at，避免覆盖并发排期更新。 */
+  healMemoryUpkeepSchedule(expectedNextAt: string | null, nextAt: string, nowDate = new Date()): boolean {
+    this.ensureProfileRow();
+    const info = this.store.run(
+      `UPDATE assistant_profile SET next_memory_upkeep_at=?, updated_at=?
+       WHERE id='default' AND next_memory_upkeep_at IS ?`,
+      nextAt, nowDate.toISOString(), expectedNextAt,
+    );
+    return Number(info.changes) === 1;
+  }
+
   /** 判断指定工作空间当前是否在白名单内。 */
   isWorkspaceAuthorized(workspaceId: string, profile?: AssistantProfile): boolean {
     if (!workspaceId || workspaceId === PERSONAL_WORKSPACE_ID) return false;
@@ -1563,9 +1574,31 @@ export class PersonalAssistantRepository {
   /** 查询所有启用守望中最早的下次到期时间。 */
   nextWatchDueAt(): string | null {
     const row = this.store.get<{ nextDueAt: string | null }>(
-      `SELECT MIN(next_due_at) AS nextDueAt FROM assistant_watches WHERE enabled=1 AND next_due_at IS NOT NULL`,
+      `SELECT MIN(
+         CASE WHEN cooldown_until IS NOT NULL AND cooldown_until > next_due_at THEN cooldown_until ELSE next_due_at END
+       ) AS nextDueAt
+       FROM assistant_watches WHERE enabled=1 AND next_due_at IS NOT NULL`,
     );
     return row?.nextDueAt ?? null;
+  }
+
+  /**
+   * 按版本与游标 CAS 校准单一守望的下次到期时间；并发更新或计划已暂停时返回 false，
+   * 绝不覆盖用户刚做的修改。
+   */
+  healWatchNextDueAt(watchId: string, input: {
+    expectedRevision: number;
+    expectedCursorGeneration: number;
+    nextDueAt: string | null;
+    nowDate?: Date;
+  }): boolean {
+    const now = (input.nowDate ?? new Date()).toISOString();
+    const info = this.store.run(
+      `UPDATE assistant_watches SET next_due_at=?, updated_at=?
+       WHERE id=? AND revision=? AND cursor_generation=? AND enabled=1`,
+      input.nextDueAt, now, watchId, input.expectedRevision, input.expectedCursorGeneration,
+    );
+    return Number(info.changes) === 1;
   }
 
   /** 检查未命中、跳过或停用后推进守望状态，必要时幂等记录 skipped 运行，并同事务标记 occurrence 业务状态已结算（保留待到账用量状态）。 */
@@ -1578,6 +1611,7 @@ export class PersonalAssistantRepository {
     newCondition?: Record<string, unknown>;
     nowDate?: Date;
     occurrenceKey?: string;
+    scheduledFor?: string;
     waiveUsage?: boolean;
     skipRun?: { occurrenceKey: string; scheduledFor: string; reason: string };
   }): AssistantWatch {
@@ -1624,7 +1658,10 @@ export class PersonalAssistantRepository {
         nextEnabled ? 1 : 0,
         nextEnabled ? input.nextDueAt : null,
         JSON.stringify(nextCondition),
-        JSON.stringify(input.lastResult),
+        JSON.stringify({
+          ...input.lastResult,
+          ...(input.scheduledFor ? { scheduledFor: input.scheduledFor } : {}),
+        }),
         input.skipRun ? 0 : 1,
         input.skipRun ? 0 : 1,
         now, existing.id, existing.revision,
@@ -1706,6 +1743,7 @@ export class PersonalAssistantRepository {
         at: now, status: 'failed', error: input.error,
         summary: input.summary ?? input.error, runId,
         evidence: input.evidence ?? null,
+        scheduledFor: input.scheduledFor,
       };
       // 单任务连续失败指数退避（30s 起，上限 30m），仅冷却故障任务本身，绝不阻断其他独立计划。
       const nextFailures = (existing.consecutiveFailures ?? 0) + 1;
@@ -3083,7 +3121,10 @@ export class PersonalAssistantRepository {
       const shouldStop = watch.stopPolicy === 'once_on_trigger' || reachedUntilAt || isOnceEnded;
       const nextEnabled = shouldStop ? false : watch.enabled;
       const nextDueAt = nextEnabled ? candidateNextDue : null;
-      const lastResult = { at: now, summary: input.summary, runId, outboxId, evidence: input.evidence ?? null };
+      const lastResult = {
+        at: now, summary: input.summary, runId, outboxId, evidence: input.evidence ?? null,
+        ...(input.scheduledFor ? { scheduledFor: input.scheduledFor } : {}),
+      };
       const info = this.store.run(
         `UPDATE assistant_watches SET
           enabled=?, next_due_at=?, watch_condition_json=?, cursor_generation=cursor_generation+1,

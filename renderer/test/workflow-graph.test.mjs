@@ -1243,10 +1243,10 @@ test("画布结构默认只读；流水线只读取各职责的标准节点，�
 });
 
 test("试运行按实际依赖和责任方推演，单端与只审测模式不额外派发实现", async () => {
-  const { applyRouting, routingError, trialRoute, remainingRevisions } = await import("../../common/workflow-routing.ts");
+  const { applyRouting, routingError, trialRoute } = await import("../../common/workflow-routing.ts");
   const graph = buildDefaultStandardGraphElements();
   const original = JSON.stringify(graph);
-  const routed = applyRouting(graph, { first: "backend", frontend: true, backend: false, maxRevisions: 1 }, 3);
+  const routed = applyRouting(graph, { first: "backend", frontend: true, backend: false });
   const profile = { ...DEFAULT_ORCHESTRATION_PROFILE, haltOnContractConflict: true };
   assert.equal(routingError(routed), undefined);
   assert.equal(JSON.stringify(graph), original);
@@ -1257,20 +1257,32 @@ test("试运行按实际依赖和责任方推演，单端与只审测模式不�
   assert.ok(!run("frontend_only", "backend").includes("后端返工"));
   assert.match(run("full", "both").at(-1), /人工处理/);
   assert.match(run("review_only", "contract").at(-1), /契约冲突/);
-  assert.match(run("full", "revise").at(-1), /重规划上限/);
+  assert.deepEqual(run("full", "revise"), ["规划", "人工确认", "重规划", "人工确认", "后端实现", "前端实现",
+    "汇总改动", "审测 1", "交付"], "用户主动修订不再有次数上限");
   const unified = {
     ...buildUnifiedGraphElements(),
-    execution: { maxRevisions: 2, implementationMode: "unified" }
+    execution: { implementationMode: "unified" }
   };
   assert.deepEqual(trialRoute(unified, "backend_only", "pass", profile),
     ["规划", "人工确认", "统一实现", "汇总改动", "审测 1", "交付"]);
   assert.deepEqual(trialRoute(unified, "full", "backend", profile),
     ["规划", "人工确认", "统一实现", "汇总改动", "审测 1", "统一实现返工", "汇总改动", "审测 2", "交付"]);
-  const stage = { phase: "planning", status: "completed" };
-  assert.equal(remainingRevisions({ graphSnapshot: routed, stages: [stage, { ...stage, status: "failed" }] }), 1);
-  assert.equal(remainingRevisions({ graphSnapshot: routed, stages: [stage, stage] }), 0);
-  const bounded = applyRouting(routed, { first: "independent", frontend: true, backend: true, maxRevisions: 0 }, 2);
-  assert.match(trialRoute(bounded, "full", "repeat", { ...profile, haltOnRepeatedError: false }).at(-1), /审测上限/);
+  const continuous = applyRouting(routed, { first: "independent", frontend: true, backend: true });
+  assert.match(trialRoute(continuous, "full", "repeat", { ...profile, haltOnRepeatedError: false }).at(-1), /无固定次数上限/u);
+  // 旧图的 maxRevisions 不会被当作 0 删除既有回跳连线，也不会为没有回跳的旧图静默补线。
+  const legacyWithoutLoop = {
+    ...graph,
+    execution: { maxRevisions: 0 },
+    edges: graph.edges.filter(edge => !(edge.from === graph.nodes.find(n => n.role === "gate").id
+      && edge.to === graph.nodes.find(n => n.role === "planner").id && edge.kind === "loop")),
+    nodes: graph.nodes.map(node => node.role === "gate" ? { ...node, onFail: "block" } : node),
+  };
+  const migrated = applyRouting(legacyWithoutLoop, { first: "independent", frontend: true, backend: true });
+  const gateId = migrated.nodes.find(node => node.role === "gate").id;
+  const plannerId = migrated.nodes.find(node => node.role === "planner").id;
+  assert.equal(migrated.edges.some(edge => edge.from === gateId && edge.to === plannerId && edge.kind === "loop"), false);
+  assert.equal(migrated.nodes.find(node => node.role === "gate").onFail, "block");
+  assert.equal("maxRevisions" in (migrated.execution ?? {}), false);
 });
 
 test("返工试运行区分样式、行为与契约影响，并阻断未授权的依赖返工", async () => {
@@ -1279,8 +1291,8 @@ test("返工试运行区分样式、行为与契约影响，并阻断未授权�
   } = await import("../../common/workflow-routing.ts");
   const profile = { ...DEFAULT_ORCHESTRATION_PROFILE, haltOnContractConflict: true };
   const backendFirst = applyRouting(buildDefaultStandardGraphElements(), {
-    first: "backend", frontend: false, backend: true, maxRevisions: 1
-  }, 2);
+    first: "backend", frontend: false, backend: true
+  });
 
   const style = trialRoute(backendFirst, "full", "backend-style", profile);
   assert.ok(style.indexOf("审测 1") < style.indexOf("后端返工"));
@@ -1296,8 +1308,8 @@ test("返工试运行区分样式、行为与契约影响，并阻断未授权�
   assert.match(trialRoute(backendFirst, "full", "contract", profile).at(-1), /契约冲突/u);
 
   const frontendFirst = applyRouting(buildDefaultStandardGraphElements(), {
-    first: "frontend", frontend: true, backend: false, maxRevisions: 1
-  }, 2);
+    first: "frontend", frontend: true, backend: false
+  });
   const frontendStyle = trialRoute(frontendFirst, "full", "frontend-style", profile);
   assert.equal(frontendStyle.at(-1), "交付");
   assert.equal(frontendStyle.includes("后端返工"), false);
@@ -1305,7 +1317,7 @@ test("返工试运行区分样式、行为与契约影响，并阻断未授权�
 
 test("专项审查独立投影，试运行逐轮检查，移除后恢复原路径", async () => {
   const { withReviewChecks, applyRouting, trialRoute, routingError } = await import("../../common/workflow-routing.ts");
-  const graph = applyRouting(buildDefaultStandardGraphElements(), { first: "frontend", frontend: true, backend: true, maxRevisions: 1 }, 2);
+  const graph = applyRouting(buildDefaultStandardGraphElements(), { first: "frontend", frontend: true, backend: true });
   const next = withReviewChecks(graph, [{ role: "custom", id: "docs", title: "文档检查", type: "role", permission: "read_only", prompt: "检查示例" }]);
   assert.equal(routingError(next), undefined);
   assert.deepEqual(trialRoute(next, "review_only", "frontend-style", DEFAULT_ORCHESTRATION_PROFILE),
@@ -1325,7 +1337,7 @@ test("专项审查独立投影，试运行逐轮检查，移除后恢复原路�
 test("统一实现返工按唯一节点投影，不因问题责任方是后端而误报跳过", () => {
   const graph = {
     ...buildUnifiedGraphElements(),
-    execution: { maxRevisions: 2, implementationMode: "unified" }
+    execution: { implementationMode: "unified" }
   };
   const run = createSampleRun({
     status: "fixing",

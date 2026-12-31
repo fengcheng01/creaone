@@ -300,8 +300,7 @@ export function workflowRuleSignature(run: WorkflowRun) {
     prompt: node.prompt ?? '',
     requireApproval: node.requireApproval ?? null,
     invariant: node.invariant ?? null,
-    onFail: node.onFail ?? null,
-    maxRounds: node.maxRounds ?? null
+    onFail: node.onFail ?? null
   })).sort((left, right) => compareText(left.key, right.key));
   const edges = graph.edges.map(edge => ({
     from: nodeKeys.get(edge.from) ?? edge.from,
@@ -314,7 +313,6 @@ export function workflowRuleSignature(run: WorkflowRun) {
     graph.nodes.some(node => node.role === role));
   return JSON.stringify({
     graph: {
-      maxRevisions: graph.execution?.maxRevisions ?? null,
       implementationMode: graph.execution?.implementationMode ?? null,
       nodes,
       edges
@@ -322,7 +320,6 @@ export function workflowRuleSignature(run: WorkflowRun) {
     profile: {
       requirePlanApproval: profile.requirePlanApproval,
       useWorktreeForParallel: profile.useWorktreeForParallel,
-      maxReviewRounds: profile.maxReviewRounds,
       haltOnContractConflict: profile.haltOnContractConflict,
       haltOnRepeatedError: profile.haltOnRepeatedError,
       injectIntoMasterPrompt: profile.injectIntoMasterPrompt,
@@ -546,8 +543,6 @@ function workflowRuleDifferences(current: WorkflowRun, other: WorkflowRun): Work
     add(base + ' · 人工确认', ruleBoolean(leftNode.requireApproval), ruleBoolean(rightNode.requireApproval));
     add(base + ' · 不变量', compactRuleText(leftNode.invariant), compactRuleText(rightNode.invariant));
     add(base + ' · 失败策略', ruleFailure(leftNode.onFail), ruleFailure(rightNode.onFail));
-    add(base + ' · 轮次上限', leftNode.maxRounds === undefined ? '默认' : `${leftNode.maxRounds} 轮`,
-      rightNode.maxRounds === undefined ? '默认' : `${rightNode.maxRounds} 轮`);
   }
 
   const edgeSet = (run: WorkflowRun, keys: Map<string, string>) => {
@@ -576,13 +571,9 @@ function workflowRuleDifferences(current: WorkflowRun, other: WorkflowRun): Work
 
   const leftGraph = current.graphSnapshot;
   const rightGraph = other.graphSnapshot;
-  const maxRevisions = (graph: WorkflowGraphRecord | undefined) =>
-    graph?.execution?.maxRevisions === undefined ? '默认' : `${graph.execution.maxRevisions} 次`;
-  add('重新规划上限', maxRevisions(leftGraph), maxRevisions(rightGraph));
   const profiles = { left: current.profileSnapshot, right: other.profileSnapshot };
   add('规划人工确认', ruleBoolean(profiles.left.requirePlanApproval), ruleBoolean(profiles.right.requirePlanApproval));
   add('并行工作树', ruleBoolean(profiles.left.useWorktreeForParallel), ruleBoolean(profiles.right.useWorktreeForParallel));
-  add('最大审测轮次', `${profiles.left.maxReviewRounds} 轮`, `${profiles.right.maxReviewRounds} 轮`);
   add('契约冲突熔断', ruleBoolean(profiles.left.haltOnContractConflict), ruleBoolean(profiles.right.haltOnContractConflict));
   add('重复问题熔断', ruleBoolean(profiles.left.haltOnRepeatedError), ruleBoolean(profiles.right.haltOnRepeatedError));
   add('注入主提示词', ruleBoolean(profiles.left.injectIntoMasterPrompt), ruleBoolean(profiles.right.injectIntoMasterPrompt));
@@ -670,7 +661,6 @@ function comparisonGraph(run: WorkflowRun): WorkflowGraphRecord | undefined {
   return {
     ...graph,
     nodes: graph.nodes.map(node => {
-      if (node.role === 'reviewer') return { ...node, maxRounds: run.maxRounds };
       if (node.role === 'gate') return { ...node, requireApproval: run.profileSnapshot.requirePlanApproval };
       return node;
     })
@@ -685,10 +675,10 @@ function actualOutcomeLabel(run: WorkflowRun) {
   switch (run.haltReason) {
     case 'contract_conflict': return '契约冲突，停止';
     case 'repeated_error': return '重复问题，停止';
-    case 'max_rounds_exceeded': return '达到审测上限，停止';
+    case 'max_rounds_exceeded': return '历史版本达到审测上限，停止';
     case 'merge_conflict': return '合并冲突，停止';
     case 'user_rejected': return '用户拒绝，停止';
-    case 'revision_limit': return '达到重规划上限，停止';
+    case 'revision_limit': return '历史版本达到重规划上限，停止';
     case 'route_blocked': return '需要人工处理，停止';
     case 'review_workspace_changed': return '工作区持续变化，暂停';
     case 'model_route_changed': return '模型连接已变化，暂停确认';
@@ -980,12 +970,12 @@ export function workflowRunTiming(run: WorkflowRun, nowMs = Date.now()): Workflo
 function haltDetail(run: WorkflowRun) {
   if (run.errorMessage?.trim()) return run.errorMessage.trim();
   switch (run.haltReason) {
-    case 'revision_limit': return '重新规划次数已用尽。';
+    case 'revision_limit': return '历史版本达到重新规划次数上限。';
     case 'route_blocked': return '当前规则不允许对这些问题自动返工。';
     case 'review_workspace_changed': return '审测期间工作区连续发生变化，本轮结论已作废；请完成编辑后重新审测。';
     case 'contract_conflict': return '审测发现前后端契约冲突，需要人工裁决。';
     case 'repeated_error': return '连续两轮出现相同主要问题，已自动停止。';
-    case 'max_rounds_exceeded': return '已达到当前审测轮次上限。';
+    case 'max_rounds_exceeded': return '历史版本运行已达到当时设置的审测轮次上限。';
     case 'merge_conflict': return '工作树合并发生文件冲突。';
     case 'user_rejected': return '用户拒绝了规划方案。';
     case 'model_route_changed': return '模型连接的地址、协议或鉴权方式已变化，本次计划已暂停，需要重新确认模型来源。';

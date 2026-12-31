@@ -646,7 +646,7 @@ export const DagStudioOverlay: React.FC<Props> = ({
       if (!to || current.reworkRules.some(rule => rule.from === from && rule.to === to)) return current;
       return {
         ...current,
-        reworkRules: [...current.reworkRules, { id: newId("rework"), from, to, maxReturns: 2, label: "未通过时返工" }],
+        reworkRules: [...current.reworkRules, { id: newId("rework"), from, to, label: "未通过时返工" }],
       };
     });
   };

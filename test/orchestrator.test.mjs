@@ -1490,6 +1490,132 @@ test('宽限期后未确认退出的可写 Worker 保留工作区锁，直到适
   assert.equal(acquired, true);
 });
 
+test('P1-2：内置 Worker 取消后先结束任务，未退出的写工具结算前保留隔离工作树并隔离迟到结果', { timeout: 15_000 }, async t => {
+  const withTimeout = (promise, ms, message) => {
+    let timer;
+    return Promise.race([
+      promise,
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), ms); }),
+    ]).finally(() => clearTimeout(timer));
+  };
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-native-cancel-lock-')));
+  const data = join(home, 'data');
+  const root = join(home, 'repo');
+  const jdkHome = join(home, 'JDK 8');
+  const mavenHome = join(home, 'Maven');
+  const java = process.platform === 'win32' ? 'java.exe' : 'java';
+  for (const directory of [root, join(jdkHome, 'bin'), join(mavenHome, 'bin'), join(mavenHome, 'boot')]) {
+    mkdirSync(directory, { recursive: true });
+  }
+  execFileSync('git', ['-C', root, 'init', '-q']);
+  writeFileSync(join(root, 'note.txt'), '基线');
+  for (const file of [join(jdkHome, 'bin', java), join(mavenHome, 'bin', 'm2.conf'),
+    join(mavenHome, 'boot', 'plexus-classworlds-2.6.0.jar')]) writeFileSync(file, '');
+  const store = new Store(data);
+  const workspace = store.createWorkspace({ name: '取消写锁回归', kind: 'coding', rootPath: root });
+  const config = store.saveWorkspaceProjectActions(workspace.id, {
+    trusted: true, jdkHome, mavenHome, modulePath: '', testClass: '', timeoutSec: 120,
+  });
+  const sessionId = store.createSession({ workspaceId: workspace.id }).id;
+  const grants = createValidationGrants(['compile'], config);
+  const toolStarted = Promise.withResolvers();
+  const releaseTool = Promise.withResolvers();
+  const executor = async (_program, args) => {
+    if (args.length === 1 && args[0] === '-version') {
+      return { stdout: '', stderr: 'openjdk version "1.8.0_402"', exitCode: 0, timedOut: false, truncated: false, treeTerminated: null };
+    }
+    if (args.at(-1) === '--version') {
+      return { stdout: 'Apache Maven 3.9.9', stderr: '', exitCode: 0, timedOut: false, truncated: false, treeTerminated: null };
+    }
+    toolStarted.resolve();
+    // 模拟忽略取消、直到测试主动放行才退出的写工具。
+    await releaseTool.promise;
+    return { stdout: '迟到完成', stderr: '', exitCode: 0, timedOut: false, truncated: false, treeTerminated: null };
+  };
+  const model = new MockLanguageModelV3({ doStream: [
+    { stream: simulateReadableStream({ chunks: [
+      { type: 'tool-call', toolCallId: 'compile-hang', toolName: 'run_project_action',
+        input: JSON.stringify({ actionId: 'compile' }) },
+      { type: 'finish', finishReason: { unified: 'tool-calls' }, usage },
+    ] }) },
+    textResponse('迟到回复'),
+  ] });
+  const selection = {
+    id: model.modelId,
+    provider: { id: 'provider-cancel', name: '取消测试', apiType: 'openai-compatible' },
+  };
+  const gate = {
+    async wait() { return true; },
+    hasPendingTask() { return false; },
+    hasPendingTurn() { return false; },
+    forget() {},
+  };
+  const agent = new AgentLoop(store, new Snapshots(store, join(home, 'agent')), {
+    select: () => selection,
+    contextWindow: () => 128_000,
+    maxOutputTokens: selection => resolveDefaultMaxOutputTokens(selection),
+    connect: () => model,
+  }, () => {}, undefined, undefined, executor, gate);
+  agent.cleanupGraceMs = 20;
+  const emittedToolResults = [];
+  let adapterRun;
+  const adapter = {
+    id: 'creaone-native', name: '内置',
+    capabilities: { enforcedReadOnly: true },
+    async run(request, callbacks) {
+      adapterRun = agent.runWorker(request, {
+        ...callbacks,
+        emit: (type, payload) => {
+          if (type === 'tool_result') emittedToolResults.push(payload);
+          callbacks.emit(type, payload);
+        },
+      });
+      return adapterRun;
+    },
+  };
+  const engine = new OrchestratorEngine({
+    store, home: join(home, 'orchestrator'), publish: () => {}, isMasterActive: () => true,
+    workerIdleTimeoutMs: 0, workerTimeoutMs: 5_000, workerAbortGraceMs: 40,
+    registry: { get: () => adapter, async list() { return []; } },
+    gate,
+    withRepoLock: (_session, _repo, work) => work(),
+  });
+  t.after(async () => {
+    releaseTool.resolve();
+    await adapterRun?.catch(() => {});
+    await new Promise(resolve => setTimeout(resolve, 20));
+    await agent.close();
+    await engine.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const context = { sessionId, turnId: 'turn', masterHarness: 'creaone-native', depth: 0 };
+  const task = engine.dispatchTask(context, {
+    workerHarness: 'creaone-native', role: 'backend', taskPrompt: '取消顽固验证', mode: 'workspace_write', useWorktree: true,
+  }, { validationGrants: grants });
+  await withTimeout(toolStarted.promise, 3000, '内置 Worker 写工具未进入执行态');
+  const cancelled = await withTimeout(engine.cancelSessionTask(sessionId, task.id), 2000,
+    '取消后任务终态仍被未退出写工具阻塞');
+  assert.equal(cancelled.task.status, 'cancelled');
+  assert.ok(cancelled.task.worktreePath, '未确认退出前必须保留隔离工作树');
+  assert.ok(existsSync(cancelled.task.worktreePath), '未确认退出前不能删除仍在使用的隔离目录');
+  assert.ok(store.agentTask(task.id).baseTree, '未确认退出前必须保留工作树基线与恢复依据');
+  assert.throws(() => engine.discardTask(sessionId, task.id), /Worker 仍在退出/u,
+    '未确认退出前不得通过丢弃改动绕过隔离');
+
+  releaseTool.resolve();
+  for (let round = 0; round < 200; round++) {
+    const current = store.agentTask(task.id);
+    if (!current.worktreePath && !existsSync(cancelled.task.worktreePath)) break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  const cleaned = store.agentTask(task.id);
+  assert.equal(cleaned.worktreePath, null, '迟到写工具退出后才能清理隔离工作树');
+  assert.equal(existsSync(cancelled.task.worktreePath), false);
+  assert.equal(emittedToolResults.length, 0, '迟到写工具的 tool_result 不得回写已取消任务');
+  assert.equal(store.agentTask(task.id).status, 'cancelled', '迟到完成不得把已取消任务改写为成功');
+});
+
 test('隔离 Worker 超过停止宽限期后才报错退出，仍保留引用并完成工作树清理', { timeout: 10_000 }, async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-worktree-cancel-')));
   const root = join(home, 'repo');

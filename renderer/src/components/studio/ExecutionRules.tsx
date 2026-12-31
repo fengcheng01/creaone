@@ -36,7 +36,7 @@ export function ExecutionRules({ graph, profile, onSave, onClose, busy }: {
   const [editing, setEditing] = useState("");
   const unified = isUnifiedWorkflow(graph);
   const error = routingError(graph);
-  const routed = error ? null : applyRouting(graph, rules, graph.nodes.find(n => n.role === "reviewer")?.maxRounds ?? profile.maxReviewRounds ?? 3);
+  const routed = error ? null : applyRouting(graph, rules);
   const draft = routed && (checks.length || reviewChecks(graph).length) ? withReviewChecks(routed, checks) : routed;
   const invalid = draft && routingError(draft);
   const path = draft ? trialRoute(draft, mode, trial, profile) : [];
@@ -64,12 +64,6 @@ export function ExecutionRules({ graph, profile, onSave, onClose, busy }: {
               <Select.Option value="frontend">前端完成后再做后端</Select.Option>
             </Select>
           </label>}
-          <label>重新规划上限
-            <Select value={rules.maxRevisions} disabled={!approval}
-              onChange={event => setRules({ ...rules, maxRevisions: Number(event.target.value) })}>
-              {[0, 1, 2, 3, 4, 5].map(n => <Select.Option value={n} key={n}>{!approval ? "已跳过规划确认" : n + " 次"}</Select.Option>)}
-            </Select>
-          </label>
           {(unified ? ["frontend"] as const : ["frontend", "backend"] as const).map(role => <label key={role}>{unified ? "审查未通过" : `${role === "frontend" ? "前端" : "后端"}阻塞问题`}
             <Select value={rules[role] ? "fix" : "halt"} onChange={event => setRules({ ...rules, [role]: event.target.value === "fix" })}>
               <Select.Option value="fix">交给{unified ? "统一实现" : role === "frontend" ? "前端" : "后端"}返工</Select.Option>

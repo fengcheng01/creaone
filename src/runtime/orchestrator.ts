@@ -2003,11 +2003,13 @@ export class OrchestratorEngine {
       let writeIds: string[] = [];
       let mergedFileStates: MergeFileState[] = [];
       let finalized = false;
+      let writesBegun = false;
       try {
         const mergedFiles = await this.worktrees.mergeWorktree(repo, worktreePath, baseTree, force, {
           scope, expectedFiles,
           ...(task.draft ? { candidate: { tree: task.draft.candidateTree, overrides: task.draft.overrides } } : {}),
           prepare: plan => {
+            writesBegun = true;
             writeIds = this.store.transaction(() => plan.map(item =>
               journal.prepare(sessionId, task.parentTurnId, relative(scope, item.path), item.old, item.next)));
           },
@@ -2045,9 +2047,13 @@ export class OrchestratorEngine {
             for (const writeId of writeIds) this.store.run("UPDATE file_writes SET needs_review=1 WHERE id=? AND status='prepared'", writeId);
           });
           try {
-            await this.options.checkpoints.drop(checkpoint);
+            // 只有尚未开始任何写入（prepare 未触发）且当前工作树与 beforeTree 完全一致
+            // 才允许清理；写库失败、回滚或归属不明时保留 beforeRef、库记录与写入日志。
+            if (!writesBegun) {
+              await this.options.checkpoints.releaseUnchanged(checkpoint, scope, expectedFiles);
+            }
           } catch {
-            // drop 失败不得覆盖原始合并异常。
+            // 清理失败不得覆盖原始合并异常。
           }
         }
         throw error;

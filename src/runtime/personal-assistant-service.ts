@@ -671,7 +671,63 @@ export class PersonalAssistantService {
     return this.repository.getDailyUsageSummary(date ?? this.now());
   }
 
-  /** 检测显著墙钟回拨，仅校准被推到远未来的 interval 守望与记忆整理槽位，不破坏去重记录。 */
+  /**
+   * 按原始调度规则复算下次到期时间：保留 startAt、间隔相位、最近已执行槽位、
+   * cooldownUntil 与截止时间；不把未来首次计划提前，也不覆盖并发更新。
+   */
+  private recomputeWatchDueAt(watch: AssistantWatch, now: Date): string | null | undefined {
+    const rule = watch.rule;
+    const nowMs = now.getTime();
+    const lastResult = watch.lastResult ?? {};
+    let anchorMs = nowMs;
+    for (const key of ['at', 'scheduledFor'] as const) {
+      const raw = lastResult[key];
+      if (typeof raw !== 'string') continue;
+      const ms = Date.parse(raw);
+      if (Number.isFinite(ms)) anchorMs = Math.max(anchorMs, ms);
+    }
+    const cooldownMs = watch.cooldownUntil ? Date.parse(watch.cooldownUntil) : NaN;
+    const untilRaw = typeof watch.watchCondition.untilAt === 'string' ? watch.watchCondition.untilAt : '';
+    const untilMs = untilRaw ? Date.parse(untilRaw) : NaN;
+    if (rule.scheduleType === 'once') {
+      const runAtMs = Date.parse(rule.runAt);
+      if (!Number.isFinite(runAtMs)) return undefined;
+      if (runAtMs > nowMs) return new Date(runAtMs).toISOString();
+      return undefined;
+    }
+    let candidateMs: number;
+    if (rule.scheduleType === 'interval') {
+      const intervalMs = Math.max(60_000, Math.round((rule.everyMinutes ?? 1) * 60_000));
+      const lastSlotMs = typeof lastResult.scheduledFor === 'string' ? Date.parse(lastResult.scheduledFor) : NaN;
+      const createdMs = Date.parse(watch.createdAt);
+      const phaseAnchorMs = rule.startAt ? Date.parse(rule.startAt)
+        : Number.isFinite(lastSlotMs) ? lastSlotMs
+          : Number.isFinite(createdMs) ? createdMs + intervalMs : NaN;
+      if (!Number.isFinite(phaseAnchorMs)) return undefined;
+      let steps = Math.floor((anchorMs - phaseAnchorMs) / intervalMs) + 1;
+      if (steps < 0) steps = 0;
+      candidateMs = phaseAnchorMs + steps * intervalMs;
+      if (Number.isFinite(cooldownMs) && cooldownMs > candidateMs) {
+        candidateMs += Math.ceil((cooldownMs - candidateMs) / intervalMs) * intervalMs;
+      }
+    } else {
+      const after = new Date(Number.isFinite(cooldownMs) && cooldownMs > anchorMs ? cooldownMs - 1 : anchorMs);
+      let next: string | null;
+      try {
+        next = nextScheduleDue(rule, watch.timezone, after);
+      } catch {
+        return undefined;
+      }
+      if (!next) return null;
+      candidateMs = Date.parse(next);
+    }
+    if (!Number.isFinite(candidateMs)) return undefined;
+    if (Number.isFinite(untilMs)) candidateMs = Math.min(candidateMs, untilMs);
+    if (candidateMs <= nowMs) return undefined;
+    return new Date(candidateMs).toISOString();
+  }
+
+  /** 检测显著墙钟回拨，按原始调度规则复算被推到未来的到期点，不破坏去重记录与冷却。 */
   private detectAndHealClockRollback(now: Date): void {
     const wallMs = now.getTime();
     const monoMs = this.monotonicNow();
@@ -685,22 +741,26 @@ export class PersonalAssistantService {
           if (profile.memoryUpkeepEnabled && profile.nextMemoryUpkeepAt) {
             const upkeepMs = Date.parse(profile.nextMemoryUpkeepAt);
             if (!Number.isFinite(upkeepMs) || upkeepMs > wallMs + this.memoryUpkeepIntervalMs) {
-              const healed = new Date(wallMs + this.memoryUpkeepIntervalMs).toISOString();
-              this.repository.setMemoryUpkeepSchedule({ nextAt: healed }, now);
+              const lastMs = profile.lastMemoryUpkeepAt ? Date.parse(profile.lastMemoryUpkeepAt) : NaN;
+              const anchorMs = Math.max(wallMs, Number.isFinite(lastMs) ? lastMs : wallMs);
+              const healedMs = anchorMs + this.memoryUpkeepIntervalMs;
+              if (!Number.isFinite(upkeepMs) || healedMs < upkeepMs) {
+                this.repository.healMemoryUpkeepSchedule(profile.nextMemoryUpkeepAt, new Date(healedMs).toISOString(), now);
+              }
             }
           }
           for (const watch of this.repository.listWatches()) {
-            if (!watch.enabled || watch.rule.scheduleType !== 'interval' || !watch.nextDueAt) continue;
-            const intervalMs = Math.max(60_000, Math.round((watch.rule.everyMinutes ?? 1) * 60_000));
+            if (!watch.enabled || !watch.nextDueAt) continue;
             const dueMs = Date.parse(watch.nextDueAt);
-            if (Number.isFinite(dueMs) && dueMs > wallMs + intervalMs) {
-              // 保留 revision/cursor_generation 与既有 occurrence 去重，仅把远未来到期点拉回合理区间。
-              const healedDue = new Date(wallMs + intervalMs).toISOString();
-              this.store.run(
-                'UPDATE assistant_watches SET next_due_at=?, updated_at=? WHERE id=? AND revision=? AND enabled=1',
-                healedDue, now.toISOString(), watch.id, watch.revision,
-              );
-            }
+            if (!Number.isFinite(dueMs) || dueMs <= wallMs) continue;
+            const healed = this.recomputeWatchDueAt(watch, now);
+            if (!healed || healed === watch.nextDueAt) continue;
+            this.repository.healWatchNextDueAt(watch.id, {
+              expectedRevision: watch.revision,
+              expectedCursorGeneration: watch.cursorGeneration,
+              nextDueAt: healed,
+              nowDate: now,
+            });
           }
         } catch { /* 时钟校准失败不阻断调度主循环 */ }
       }
@@ -1745,7 +1805,9 @@ export class PersonalAssistantService {
           return false;
         }
       };
-      const settleExpiredIfNeeded = (watch: AssistantWatch, occurrenceKey: string, nowDate: Date, waiveUsage: boolean): boolean => {
+      const settleExpiredIfNeeded = (
+        watch: AssistantWatch, occurrenceKey: string, nowDate: Date, waiveUsage: boolean, scheduledFor?: string,
+      ): boolean => {
         if (watch.stopPolicy !== 'until_at') return false;
         const untilRaw = typeof watch.watchCondition.untilAt === 'string' ? watch.watchCondition.untilAt : '';
         const untilMs = untilRaw ? Date.parse(untilRaw) : NaN;
@@ -1756,6 +1818,7 @@ export class PersonalAssistantService {
             enabled: false,
             nextDueAt: null,
             occurrenceKey,
+            ...(scheduledFor ? { scheduledFor } : {}),
             ...(waiveUsage ? { waiveUsage: true } : {}),
             lastResult: { at: nowDate.toISOString(), status: 'expired', summary: '已达截止时间，守望已自动停用' },
             nowDate,
@@ -1780,7 +1843,7 @@ export class PersonalAssistantService {
         }
         const settleNow = this.now();
         // I06/P1-1：无论首次结算还是重启/退避恢复，均以当前时钟重检截止线，过期只停用不发通知；已跑探针者不得 waive 用量预占。
-        if (settleExpiredIfNeeded(watch, occurrenceKey, settleNow, waiveUsage)) return;
+        if (settleExpiredIfNeeded(watch, occurrenceKey, settleNow, waiveUsage, scheduledFor)) return;
         const settleNextDue = nextScheduleDue(watch.rule, watch.timezone, settleNow);
         const enrichedEvidence: Record<string, unknown> = {
           ...(outcome.evidence ?? {}),
@@ -1848,6 +1911,7 @@ export class PersonalAssistantService {
               nextDueAt: pastUntil ? null : settleNextDue,
               newCondition: outcome.newCondition,
               occurrenceKey,
+              scheduledFor,
               lastResult: {
                 at: settleNow.toISOString(),
                 observedAt,
@@ -2093,6 +2157,7 @@ export class PersonalAssistantService {
                     enabled: shouldStop ? false : watch.enabled,
                     nextDueAt: shouldStop ? null : nextFutureDue,
                     occurrenceKey,
+                    scheduledFor,
                     lastResult: { at: now.toISOString(), status: 'deduplicated' },
                     nowDate: now,
                   });
@@ -2137,7 +2202,7 @@ export class PersonalAssistantService {
             }
 
             // I06：尚未执行探针的守望，最优先实时重检截止时间，过期直接停用，既不跑探针也不记账（waiveUsage=true）。
-            if (settleExpiredIfNeeded(watch, occurrenceKey, now, true)) {
+            if (settleExpiredIfNeeded(watch, occurrenceKey, now, true, scheduledFor)) {
               this.inMemoryEvaluatedOccurrences.delete(occurrenceKey);
               continue;
             }
@@ -2151,6 +2216,7 @@ export class PersonalAssistantService {
                   enabled: false,
                   nextDueAt: null,
                   occurrenceKey,
+                  scheduledFor,
                   lastResult: { at: now.toISOString(), status: 'revoked', summary: '项目授权已撤销，已自动暂停' },
                   nowDate: now,
                   skipRun: { occurrenceKey, scheduledFor, reason: 'workspace_authorization_revoked' },
@@ -2173,6 +2239,7 @@ export class PersonalAssistantService {
                   requireEnabled: true,
                   nextDueAt: nextFutureDue,
                   occurrenceKey,
+                  scheduledFor,
                   lastResult: { at: now.toISOString(), status: 'skipped_catchup', summary: '错过多个周期，按策略跳过补跑' },
                   nowDate: now,
                   skipRun: { occurrenceKey, scheduledFor, reason: 'catch_up_skip' },
@@ -2196,6 +2263,7 @@ export class PersonalAssistantService {
                   enabled: shouldStop ? false : watch.enabled,
                   nextDueAt: shouldStop ? null : nextFutureDue,
                   occurrenceKey,
+                  scheduledFor,
                   lastResult: { at: now.toISOString(), status: 'deduplicated', runId: existingRun.id },
                   nowDate: now,
                 });

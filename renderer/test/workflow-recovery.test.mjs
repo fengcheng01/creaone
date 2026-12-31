@@ -8,6 +8,7 @@ import {
   workflowRecoveryPlan,
   workflowRunInterrupted
 } from "../../common/workflow-recovery.ts";
+import { workflowReviewDecision } from "../../common/workflow-review-decision.ts";
 
 function sampleRun(overrides = {}) {
   return {
@@ -63,6 +64,18 @@ const stage = overrides => ({
     productDigest: "c".repeat(64),
     capturedAt: "2026-12-15T10:00:00.000Z"
   },
+  ...overrides
+});
+
+const reviewEvidence = overrides => ({
+  round: 1,
+  passed: false,
+  summary: "",
+  issues: [],
+  planVersion: 0,
+  workspaceFingerprint: { digest: "a".repeat(64), files: 2, bytes: 120 },
+  workspaceVerification: { status: "consistent", scope: "workspace", files: 2, bytes: 120 },
+  finishedAt: "2026-12-15T10:02:00.000Z",
   ...overrides
 });
 
@@ -125,16 +138,15 @@ test("返工中断仅补未完成责任端", () => {
   const plan = workflowRecoveryPlan(sampleRun({
     currentPhase: "fixing",
     round: 1,
-    reviews: [{
+    reviews: [reviewEvidence({
       round: 1,
       passed: false,
       summary: "两端待修复",
       issues: [
         { id: "f", severity: "major", owner: "frontend", summary: "前端问题" },
         { id: "b", severity: "major", owner: "backend", summary: "后端问题" }
-      ],
-      finishedAt: "2026-12-15T10:02:00.000Z"
-    }],
+      ]
+    })],
     stages: [
       stage({ phase: "fixing", role: "frontend", round: 1, changeApplied: true,
         files: [{ filePath: "frontend.tsx", additions: 1, deletions: 0 }] })
@@ -172,39 +184,95 @@ test("审测中断复用已完成专项，只列出剩余专项与综合审测",
   assert.ok(plan.pending.some(item => item.id === "1-n-review"));
 });
 
-test("末轮问题或停止策略生效时结算原有结论，不虚构新一轮返工", () => {
-  const finalRound = workflowRecoveryPlan(sampleRun({
+test("超过历史轮次上限仍按当前审测结论返工，真实阻断才结算", () => {
+  const continued = workflowRecoveryPlan(sampleRun({
     currentPhase: "reviewing",
     round: 1,
     maxRounds: 1,
-    reviews: [{
-      round: 1,
+    reviews: [reviewEvidence({
       passed: false,
       summary: "后端问题",
       issues: [{ id: "b", severity: "major", owner: "backend", summary: "缺少校验" }],
-      finishedAt: "2026-12-15T10:02:00.000Z"
-    }]
+    })]
   }));
-  assert.equal(finalRound.action, "settle");
-  assert.ok(finalRound.pending.some(item => item.id === "settle-1"));
-  assert.equal(finalRound.pending.some(item => item.id.startsWith("fixing-")), false);
-  assert.match(finalRound.pending.find(item => item.id === "settle-1").detail, /审测上限/u);
+  assert.equal(continued.action, "fix");
+  assert.ok(continued.pending.some(item => item.id === "fixing-1-backend"));
+  assert.equal(continued.pending.some(item => item.id === "settle-1"), false);
 
   const contract = workflowRecoveryPlan(sampleRun({
     currentPhase: "reviewing",
     round: 1,
     maxRounds: 3,
-    reviews: [{
-      round: 1,
+    reviews: [reviewEvidence({
       passed: false,
       summary: "契约冲突",
       issues: [{ id: "c", severity: "blocker", owner: "contract", summary: "接口约定冲突" }],
-      finishedAt: "2026-12-15T10:02:00.000Z"
-    }]
+    })]
   }));
   assert.equal(contract.action, "settle");
   assert.match(contract.pending.find(item => item.id === "settle-1").detail, /契约冲突/u);
   assert.equal(contract.pending.some(item => item.id.startsWith("fixing-")), false);
+});
+
+test("共享审测分支保留批准、阻断策略、契约、重复问题和返工授权判定", () => {
+  const issue = owner => ({
+    id: owner + "-issue",
+    severity: "major",
+    owner,
+    summary: owner + "需要修改"
+  });
+  const graph = {
+    id: "graph",
+    name: "测试图",
+    description: "",
+    builtin: false,
+    updatedAt: "2026-12-15T09:00:00.000Z",
+    execution: {},
+    nodes: [
+      { id: "fe", role: "frontend" },
+      { id: "be", role: "backend" },
+      { id: "rv", role: "reviewer" }
+    ],
+    edges: []
+  };
+  const approved = workflowRecoveryPlan(sampleRun({
+    currentPhase: "reviewing",
+    reviews: [reviewEvidence({ passed: true, summary: "通过" })]
+  }));
+  assert.equal(approved.action, "settle", "通过但缺少当前计划批准时必须结算为不可交付");
+  assert.match(approved.pending.find(item => item.id === "settle-1").detail, /尚未获得批准/u);
+
+  const blocked = workflowReviewDecision(sampleRun({
+    graphSnapshot: {
+      ...graph,
+      nodes: graph.nodes.map(node => node.id === "rv" ? { ...node, onFail: "block" } : node)
+    },
+    reviews: [reviewEvidence({ issues: [issue("frontend")] })]
+  }), reviewEvidence({ issues: [issue("frontend")] }));
+  assert.deepEqual(blocked, {
+    kind: "halt",
+    haltReason: "route_blocked",
+    errorMessage: "图审测策略配置为失败即阻断"
+  });
+
+  const contract = workflowReviewDecision(sampleRun(), reviewEvidence({ issues: [issue("contract")] }));
+  assert.equal(contract.kind, "halt");
+  assert.equal(contract.haltReason, "contract_conflict");
+
+  const first = reviewEvidence({ round: 1, issues: [issue("backend")] });
+  const repeated = reviewEvidence({ round: 2, issues: [issue("backend")] });
+  const repeatDecision = workflowReviewDecision(sampleRun({
+    round: 2,
+    reviews: [first, repeated]
+  }), repeated);
+  assert.equal(repeatDecision.kind, "halt");
+  assert.equal(repeatDecision.haltReason, "repeated_error");
+
+  const unauthorized = workflowReviewDecision(sampleRun({
+    graphSnapshot: graph
+  }), reviewEvidence({ issues: [issue("backend")] }));
+  assert.equal(unauthorized.kind, "halt");
+  assert.equal(unauthorized.haltReason, "route_blocked");
 });
 
 test("下一轮审测已开始时不再回看上一轮返工", () => {
@@ -212,13 +280,12 @@ test("下一轮审测已开始时不再回看上一轮返工", () => {
     currentPhase: "reviewing",
     round: 2,
     maxRounds: 3,
-    reviews: [{
+    reviews: [reviewEvidence({
       round: 1,
       passed: false,
       summary: "后端问题",
       issues: [{ id: "b", severity: "major", owner: "backend", summary: "缺少校验" }],
-      finishedAt: "2026-12-15T10:02:00.000Z"
-    }],
+    })],
     stages: [
       stage({ phase: "reviewing", role: "reviewer", round: 1, nodeId: "n-review" })
     ]
@@ -234,14 +301,11 @@ test("恢复清单会提示审测结论的工作区新鲜度边界", () => {
     currentPhase: "reviewing",
     round: 1,
     maxRounds: 1,
-    reviews: [{
-      round: 1,
+    reviews: [reviewEvidence({
       passed: true,
       summary: "通过",
       issues: [],
-      workspaceFingerprint: { digest: "a".repeat(64), files: 2, bytes: 120 },
-      finishedAt: "2026-12-15T10:02:00.000Z"
-    }]
+    })]
   }));
   assert.match(verified.warnings.join("\n"), /核对工作区摘要/u);
   assert.match(verified.pending.find(item => item.id === "settle-1").detail, /未变化就复用结论/u);
@@ -261,7 +325,9 @@ test("恢复清单会提示审测结论的工作区新鲜度边界", () => {
     }]
   }));
   assert.match(legacy.warnings.join("\n"), /缺少工作区摘要/u);
-  assert.match(legacy.pending.find(item => item.id === "settle-1").detail, /先重新只读审测/u);
+  assert.equal(legacy.action, "review");
+  assert.equal(legacy.pending.some(item => item.id === "settle-1"), false);
+  assert.match(legacy.pending.find(item => item.id === "1-reviewer").detail, /需重新只读审测/u);
 });
 
 test("恢复记录可导出每次复用的阶段、重跑原因与最终结果", () => {

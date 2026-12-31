@@ -38,12 +38,12 @@ async function setup(t, respond, seedHistory) {
     return result.data;
   };
   const provider = { apiType: 'openai-compatible', baseUrl: fake.baseUrl, apiKey: 'smoke-secret' };
-  await api('/models', 'POST', { ...provider, name: '主模型', models: ['primary'], isDefault: true });
+  const primary = await api('/models', 'POST', { ...provider, name: '主模型', models: ['primary'], isDefault: true });
   const utility = await api('/models', 'POST', { ...provider, name: '辅助模型', models: ['utility'] });
   await api('/models/utility', 'PUT', { providerId: utility.id, modelId: 'utility' });
   const route = '/sessions/' + session.id;
   const connect = async () => stream(await fetch(baseUrl + route + '/stream', { headers, signal: AbortSignal.timeout(8000) }));
-  return { fake, api, route, session, connect };
+  return { fake, api, route, session, connect, primary };
 }
 
 async function collect(live, onEvent) {
@@ -108,6 +108,73 @@ test('子代理并行运行独立只读对话，结果写入 SSE 与主代理上
   const history = await api(route + '/events');
   assert.deepEqual(history.filter(event => event.type === 'subagent_started').map(event => event.payload), dispatched);
   assert.deepEqual(history.filter(event => event.type === 'subagent_completed').map(event => event.payload), completed);
+});
+
+test('P1-3：主代理、子代理与汇总请求均继承当前连接的输出规格', { timeout: 15_000 }, async t => {
+  const { fake, api, route, connect, primary } = await setup(t, async ({ body, write }) => {
+    if (isSubagent(body)) {
+      write({ content: '调研确认完成' }, 'stop');
+    } else if (!body.messages.some(message => message.role === 'tool')) {
+      writeToolCalls(write, spawn('调研', '检查文件'));
+    } else {
+      write({ content: '主代理汇总完成' }, 'stop');
+    }
+    return true;
+  });
+  await api(`/models/${primary.id}/spec`, 'PUT', {
+    modelId: 'primary', totalContextWindow: 128_000, maxInputTokens: 100_000, maxOutputTokens: 4_096,
+  });
+  const live = await connect();
+  await api(route + '/messages', 'POST', { content: '组织一次子代理调研' });
+  const events = await collect(live);
+  assert.equal(events.at(-1).type, 'turn_completed');
+  const mainRequests = fake.contexts.filter(body => !isSubagent(body));
+  const subagentRequests = fake.contexts.filter(isSubagent);
+  assert.equal(mainRequests.length, 2, '主代理首次派单与汇总各一次');
+  assert.equal(subagentRequests.length, 1);
+  for (const body of [...mainRequests, ...subagentRequests]) {
+    assert.equal(body.max_tokens ?? body.max_completion_tokens, 4_096, '所有请求都必须透传当前连接的 4,096 输出规格');
+  }
+});
+
+test('P1-3：子代理长度截断后有进展会续写，连续空截断显式标记不完整并保留结果', { timeout: 15_000 }, async t => {
+  let subagentRequests = 0;
+  const partial = '第一阶段结论：定位到关键文件';
+  const { fake, api, route, connect, primary } = await setup(t, async ({ body, write }) => {
+    if (isSubagent(body)) {
+      subagentRequests += 1;
+      if (subagentRequests === 1) {
+        write({ content: partial }, 'length');
+      } else if (subagentRequests <= 8) {
+        write({}, 'length');
+      } else {
+        write({ content: '迟到完整结论' }, 'stop');
+      }
+      return true;
+    }
+    if (!body.messages.some(message => message.role === 'tool')) {
+      writeToolCalls(write, spawn('调研', '检查文件'));
+    } else {
+      write({ content: '主代理汇总完成' }, 'stop');
+    }
+    return true;
+  });
+  await api(`/models/${primary.id}/spec`, 'PUT', {
+    modelId: 'primary', totalContextWindow: 128_000, maxInputTokens: 100_000, maxOutputTokens: 4_096,
+  });
+  const live = await connect();
+  await api(route + '/messages', 'POST', { content: '组织一次会截断的子代理调研' });
+  const events = await collect(live);
+  const completed = events.find(event => event.type === 'subagent_completed')?.data;
+  assert.ok(completed, '应产生子代理完成事件');
+  assert.equal(completed.ok, true);
+  assert.equal(completed.incomplete, true, '连续空截断必须显式标记不完整');
+  assert.match(completed.summary, new RegExp(partial, 'u'), '必须保留已有部分结果');
+  assert.match(completed.result ?? '', /关键文件/u, '完整结果正文应保留');
+  assert.ok(subagentRequests <= 4, `连续空截断应在有界次数内停止，实际 ${subagentRequests} 次`);
+  const subagentBodies = fake.contexts.filter(isSubagent);
+  assert.ok(JSON.stringify(subagentBodies[1].messages).includes('截断'), '续写请求必须携带截断续写提示');
+  assert.equal(fake.contexts.at(-1).max_tokens ?? fake.contexts.at(-1).max_completion_tokens, 4_096);
 });
 
 test('六个并行子代理共享供应商后台额度，同一时刻最多三个模型请求', { timeout: 15_000 }, async t => {

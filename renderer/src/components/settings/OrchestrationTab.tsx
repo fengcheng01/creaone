@@ -1,7 +1,7 @@
 /**
  * 设置中心「多 Agent 编排」Tab
  * 支持一键切换内置预设，并按当前模板配置实际执行步骤的引擎与模型及补充提示词。
- * 调节闭环门禁/Worktree/熔断策略与最大审测轮次，并支持同步注入日常对话 Master 提示词。
+ * 调节闭环门禁/Worktree/熔断策略，并支持同步注入日常对话 Master 提示词。
  */
 
 import { WorkflowIcon } from "../ui/WorkflowIcon";

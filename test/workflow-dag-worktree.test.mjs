@@ -98,7 +98,7 @@ async function fixture(t, write, cleanup) {
     store.close();
     rmSync(home, { recursive: true, force: true });
   });
-  return { dag, orchestrator, store, repo, session, peakWorkers: () => peakWorkers };
+  return { dag, orchestrator, store, repo, session, data, peakWorkers: () => peakWorkers };
 }
 
 test('两路真实 Git Worktree 并行写入后只由合并节点落盘', async t => {
@@ -132,6 +132,44 @@ test('两路真实 Git Worktree 并行写入后只由合并节点落盘', async 
   assert.deepEqual(tasks.map(task => task.status).sort(), ['merged', 'merged']);
   assert.ok(tasks.every(task => !task.worktreePath || !existsSync(task.worktreePath)));
   assert.ok(tasks.every(task => task.files.length === 1));
+});
+
+test('P0-1：真实合并链写库失败时保留检查点、原始错误与用户后续修改', { timeout: 30_000 }, async t => {
+  const f = await fixture(t, async (request, callbacks) => {
+    const prompt = request.input.content;
+    if (prompt.includes('WRITE_A')) writeFileSync(join(request.cwd, 'a-only.txt'), '来自 A\n');
+    if (prompt.includes('WRITE_B')) writeFileSync(join(request.cwd, 'b-only.txt'), '来自 B\n');
+    callbacks.emit('text_delta', { delta: '写入完成' });
+  });
+  f.store.completeCheckpoint = () => { throw new Error('DB_COMPLETE_FAIL'); };
+  const saved = f.dag.createTemplate(mergeWorkflow());
+  await f.dag.start(f.session.id, {
+    graphId: saved.graphId, revision: saved.revision, prompt: '注入写库失败',
+    triggerSource: 'manual', triggerReason: 'P0-1 回归',
+  });
+  const blocked = await until(() => f.dag.runs(f.session.id)[0],
+    item => item.status === 'completed' || item.status === 'blocked');
+  assert.equal(blocked.status, 'blocked');
+  assert.match(blocked.error, /DB_COMPLETE_FAIL/u, '原始合并错误必须可见');
+
+  const records = f.store.checkpointRecords(f.session.id);
+  assert.equal(records.length, 1, '尚未完成的检查点必须保留');
+  const record = records[0];
+  assert.equal(record.afterTree ?? null, null);
+  const refValue = execFileSync('git', ['-C', f.repo, 'rev-parse', '--verify', record.beforeRef], { encoding: 'utf8' }).trim();
+  assert.equal(refValue, record.beforeTree, 'beforeRef 必须仍指向原树');
+  const tasks = f.store.agentTasks(f.session.id);
+  assert.ok(tasks.every(task => task.status !== 'merged'), '写库失败不得标记已合并');
+
+  // 用户后续修改与重开 Store 后核对：记录仍可查，且不会被自动重放覆盖。
+  writeFileSync(join(f.repo, 'a-only.txt'), '用户后续修改\n');
+  const reopened = new Store(f.data);
+  t.after(() => reopened.close());
+  assert.ok(reopened.checkpoint(record.id), '重开 Store 后检查点记录仍可查');
+  const again = execFileSync('git', ['-C', f.repo, 'rev-parse', '--verify', record.beforeRef], { encoding: 'utf8' }).trim();
+  assert.equal(again, record.beforeTree);
+  assert.equal(readFileSync(join(f.repo, 'a-only.txt'), 'utf8'), '用户后续修改\n',
+    '失败后不得自动再次合并覆盖用户修改');
 });
 
 test('真实合并冲突暂停并保留首个结果，人工处理后重试不重复应用已完成分支', async t => {

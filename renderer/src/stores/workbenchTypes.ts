@@ -441,7 +441,7 @@ export interface WorkbenchContextValue extends ReturnType<typeof useAppearance> 
   startWorkflow: (input: StartWorkflowInput) => Promise<WorkflowRun | null>;
   queueWorkflow: (input: StartWorkflowInput) => Promise<MessageQueue | null>;
   retryWorkflowStage: (runId: string, role: string, input: WorkflowRetryStageInput) => Promise<WorkflowRun | null>;
-  continueWorkflow: (runId: string, extraRounds?: number) => Promise<WorkflowRun | null>;
+  continueWorkflow: (runId: string) => Promise<WorkflowRun | null>;
   recoverWorkflow: (runId: string) => Promise<WorkflowRun | null>;
   approveWorkflow: (runId: string, input: ApproveWorkflowInput) => Promise<WorkflowRun | null>;
   abortWorkflow: (runId: string) => Promise<boolean>;

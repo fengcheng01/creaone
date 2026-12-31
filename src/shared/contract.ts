@@ -1496,7 +1496,8 @@ export const orchestrationProfileSchema = z.strictObject({
   roles: z.record(orchestrationRoleIdSchema, orchestrationRoleConfigSchema),
   requirePlanApproval: z.boolean(),
   useWorktreeForParallel: z.boolean(),
-  maxReviewRounds: z.number().int().min(1).max(5).optional(),
+  /** 旧版历史字段：只保留旧记录读写兼容，不再限制或决定审测轮次。 */
+  maxReviewRounds: z.number().int().optional(),
   haltOnContractConflict: z.boolean(),
   haltOnRepeatedError: z.boolean(),
   injectIntoMasterPrompt: z.boolean(),
@@ -1539,6 +1540,7 @@ export const workflowGraphNodeSchema = z.strictObject({
   reasoning: reasoningLevelSchema.optional(),
   invariant: z.string().optional(),
   onFail: z.literal('block').or(z.templateLiteral(['loop-to:', z.string().min(1)])).optional(),
+  /** 旧版历史字段：保留旧图事实，不再写入新规则或限制执行。 */
   maxRounds: orchestrationProfileSchema.shape.maxReviewRounds.optional(),
 });
 export type WorkflowGraphNode = z.infer<typeof workflowGraphNodeSchema>;
@@ -1550,7 +1552,8 @@ export type WorkflowGraphEdge = z.infer<typeof workflowGraphEdgeSchema>;
 
 export const workflowGraphRecordSchema = z.strictObject({
   execution: z.strictObject({
-    maxRevisions: z.number().int().min(0).max(5),
+    /** 旧版遗留字段：只保留历史读写兼容，不再作为修订次数上限。 */
+    maxRevisions: z.number().int().min(0).max(5).optional(),
     implementationMode: workflowImplementationModeSchema.optional(),
   }).optional(),
   id: z.string().min(1), name: z.string().trim().min(1).max(120), description: z.string().max(500),
@@ -1665,7 +1668,7 @@ export interface WorkflowRetryStageResult {
   run: WorkflowRun;
   retryError: string | null;
 }
-/** 继续流水线时的可选参数：提高审测轮次上限（在现有 maxRounds 基础上增加） */
+/** 旧客户端兼容字段：继续流水线时忽略，不再提高或设置审测轮次上限。 */
 export const workflowContinueSchema = z.strictObject({
   extraRounds: z.number().int().min(0).max(10).optional(),
 });
@@ -4539,7 +4542,13 @@ export interface StreamEvents {
   context_status: ContextStatusPayload;
   artifact_preview: ArtifactPreviewPayload;
   subagent_started: SubagentEventPayload & { task: string };
-  subagent_completed: SubagentEventPayload & { ok: boolean; summary: string; durationMs: number };
+  subagent_completed: SubagentEventPayload & {
+    ok: boolean; summary: string; durationMs: number;
+    /** 长度截断后无法完整续接：summary 为已保留的部分结果。 */
+    incomplete?: boolean;
+    /** 完整结果正文（summary 仅用于展示，超过 8000 字时被截断）。 */
+    result?: string;
+  };
   browser_state_updated: BrowserSessionState & { turnId?: string };
   browser_handoff_required: Turn & { mode: BrowserMode; reason: string; url: string };
   browser_handoff_resolved: { sessionId: string; action: BrowserHandoffAction; url: string };

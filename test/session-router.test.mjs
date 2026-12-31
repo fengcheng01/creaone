@@ -15,8 +15,29 @@ import test from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
 import { startRuntime } from '../src/runtime/server.ts';
+import { SessionRouter } from '../src/runtime/harnesses/session-router.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { handoffMaxBytes } from '../src/runtime/harnesses/handoff.ts';
+
+test('P1-2：轮次结束后仍存在未退出写工具时延迟释放工作区写锁', async () => {
+  const waiting = Promise.withResolvers();
+  let orphaned = true;
+  let releases = 0;
+  const router = {
+    native: {
+      loop: {
+        hasOrphanedWrites: () => orphaned,
+        waitForOrphanedWrites: () => orphaned ? waiting.promise : Promise.resolve(),
+      },
+    },
+  };
+  SessionRouter.prototype.releaseWorkspaceAfterOrphanedWrites.call(router, 'session-a', () => { releases++; });
+  assert.equal(releases, 0, '写工具未退出时不得释放工作区互斥');
+  orphaned = false;
+  waiting.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(releases, 1, '写工具确认退出后只释放一次');
+});
 
 test('发送前停止不把未送达的用量写入结束事件或会话状态', { timeout: 20000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-router-undelivered-stop-'));

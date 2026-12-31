@@ -5,7 +5,6 @@
  */
 
 import { Select } from "../ui/Select";
-import { remainingRevisions } from "../../../../common/workflow-routing";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { X } from "lucide-react";
@@ -431,7 +430,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
   if (mode === "runtime" && runtimeTab === "diagnosis") {
     headerTitle = "运行路径对照";
     headerSubtitle = activeRun
-      ? `试运行与实际执行 · Round ${activeRun.round}/${activeRun.maxRounds}`
+      ? `试运行与实际执行 · 当前第 ${activeRun.round} 轮`
       : "当前会话暂无流水线记录";
   } else if (mode === "runtime" && runtimeNode) {
     const engMeta = resolveStudioEngineColor(runtimeNode.harnessId, harnesses);
@@ -701,13 +700,13 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                     <button
                       type="button"
                       className="btn btn-subtle studio-btn-sm"
-                      disabled={submittingApproval || remainingRevisions(activeRun) === 0}
+                      disabled={submittingApproval}
                       onClick={() => {
                         onGateDecision("revise", gateFeedback.trim() || undefined);
                         setGateFeedback("");
                       }}
                     >
-                      {remainingRevisions(activeRun) === 0 ? "修订已达上限" : "✎ 提交重规划"}
+                      ✎ 提交重规划
                     </button>
                     <button
                       type="button"

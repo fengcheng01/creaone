@@ -850,6 +850,35 @@ test('结构化审查按规则自动返工一次，并携带返工意见重跑�
   assert.equal(finished.state.reworkCounts['review-writer'], 1);
 });
 
+test('P1-4：相同审查意见且产物与输入均无变化时暂停，不再无限自动返工', async t => {
+  const { engine, calls } = engineFixture(t, () => '实现完成', {
+    waitTask: ({ call, result }) => {
+      if (call.role === '审查') {
+        result.summary = JSON.stringify({ decision: 'rework', targetId: 'writer', reason: '修正边界' });
+      }
+      return [result];
+    },
+  });
+  const graph = workflow([
+    node('writer', '实现', { access: 'serial_write' }),
+    node('review', '审查', { outputMode: 'review' }),
+  ], [['writer', 'review']], {
+    reworkRules: [{ id: 'review-writer', from: 'review', to: 'writer', maxReturns: 8, label: '修正实现' }],
+  });
+  const saved = engine.createTemplate(graph);
+  await engine.start('session', {
+    graphId: saved.graphId, revision: saved.revision, prompt: '实现并审查',
+    triggerSource: 'manual', triggerReason: '无进展返工测试',
+  });
+  const blocked = await until(() => engine.runs('session')[0], run => run.status === 'blocked');
+  assert.match(blocked.error, /未发生变化|无.*进展/u);
+  assert.equal(calls.filter(call => call.role === '实现').length, 2, '只能派发一次无进展返工');
+  assert.equal(calls.filter(call => call.role === '审查').length, 2);
+  assert.equal(blocked.state.reworkCounts['review-writer'], 1);
+  assert.equal(blocked.state.nodes.review.attempts.at(-1).reviewDecision, 'rework');
+  assert.equal(blocked.state.nodes.writer.output, '实现完成', '保留已有产物证据');
+});
+
 test('审查返回普通文字时标记节点失败，显式重试只重跑审查节点', async t => {
   let first = true;
   const { engine, calls } = engineFixture(t, call => {

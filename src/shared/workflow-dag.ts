@@ -58,7 +58,8 @@ export const dagReworkRuleSchema = z.strictObject({
   id,
   from: id,
   to: id,
-  maxReturns: z.number().int().min(1).max(10).optional(),
+  /** 旧版历史字段：保留旧流程事实，不再作为自动返工次数上限。 */
+  maxReturns: z.number().int().optional(),
   label: z.string().trim().min(1).max(160).default('返工'),
 });
 export type DagReworkRule = z.infer<typeof dagReworkRuleSchema>;
@@ -249,6 +250,8 @@ export interface DagRunState {
   /** 创建运行时解析的模型绑定。执行只读取这里，不在出队时悄悄改用新默认值。 */
   bindings?: Record<string, { harnessId: string; modelBinding: WorkflowModelBinding }>;
   reworkCounts: Record<string, number>;
+  /** 自动返工进度指纹：同一返工规则下目标、理由、输入、产物与验证结果均未变化时暂停而非重复派发。 */
+  reworkSignatures?: Record<string, string>;
   decisions: Array<{
     id: string; nodeId: string; attemptId: string; decision: 'approve' | 'rework' | 'reject';
     feedback: string; actor: string; createdAt: string; validationActions?: string[];
