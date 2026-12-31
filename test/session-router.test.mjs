@@ -2188,6 +2188,7 @@ async function createP22GitRouterFixture(t, { onStubbornWrite, modelFactory }) {
     GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' };
   const gitRun = (...args) => execFileSync('git', args, { cwd: repo, env: gitEnv, stdio: 'pipe' });
   gitRun('init');
+  gitRun('config', 'core.autocrlf', 'false');
   writeFileSync(join(repo, 'note.txt'), '原始正文\n', 'utf8');
   gitRun('add', 'note.txt');
   gitRun('commit', '-m', '初始提交');
@@ -2553,12 +2554,15 @@ test('P2-2：迟到结算写库双失败仍清理跟踪并解锁；重启 recove
   const { Store } = await import('../src/storage/db.ts');
   const { Snapshots } = await import('../src/storage/snapshots.ts');
   const reopened = new Store(data);
-  t.after(() => reopened.close());
-  const recovered = new Snapshots(reopened, data);
-  recovered.recover();
-  assert.equal(readFileSync(join(repo, 'note.txt'), 'utf8'), '用户后续编辑\n');
-  const list = recovered.list(session.id);
-  assert.equal(list.length, 1, '重启 recover() 应将保留的 checkpoint 日志恢复为普通快照');
-  assert.throws(() => recovered.revert(list[0].id, false), err => err?.code === 40901, '回滚不得覆盖用户后续编辑');
-  assert.equal(readFileSync(join(repo, 'note.txt'), 'utf8'), '用户后续编辑\n');
+  try {
+    const recovered = new Snapshots(reopened, data);
+    recovered.recover();
+    assert.equal(readFileSync(join(repo, 'note.txt'), 'utf8'), '用户后续编辑\n');
+    const list = recovered.list(session.id);
+    assert.equal(list.length, 1, '重启 recover() 应将保留的 checkpoint 日志恢复为普通快照');
+    assert.throws(() => recovered.revert(list[0].id, false), err => err?.code === 40901, '回滚不得覆盖用户后续编辑');
+    assert.equal(readFileSync(join(repo, 'note.txt'), 'utf8'), '用户后续编辑\n');
+  } finally {
+    reopened.close();
+  }
 });
