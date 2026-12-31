@@ -2504,7 +2504,17 @@ export class AgentLoop {
           })),
         };
         const { code, message } = apiError(error);
-        const event = { ...scope, code, message };
+        // 无任何模型输出时的明确拒绝（鉴权/额度/限流/余额/上下文超限/模型/预算）
+        // 可证明本轮输入未被接收，终态带分类证据供交接三态判定回 pending；
+        // 普通断线等不分类，交接项保留 paused 待核对，不自动重发。
+        const classified = firstOutputAt === undefined && !text.trim() && !reasoning.trim()
+          ? classifyTurnError(error) : undefined;
+        const explicitRejection = classified && ['auth', 'quota', 'rate_limited', 'insufficient_balance',
+          'context_overflow', 'model', 'budget_exhausted'].includes(classified.category);
+        const event: StreamEvents['turn_error'] = explicitRejection
+          ? { ...scope, code, message, errorCategory: classified.category, outcomeStatus: 'failed',
+              recoveryMode: classified.recoveryMode, sideEffectsObserved: false, confirmedZeroExecution: false }
+          : { ...scope, code, message };
         let terminalEventId: string | undefined;
         let terminalCreatedAt: string | undefined;
         if (this.writer) {

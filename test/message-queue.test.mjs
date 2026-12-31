@@ -7,10 +7,13 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createKeychain } from '../electron/keychain.ts';
 import { MessageQueues } from '../src/runtime/message-queue.ts';
+import { WorkspaceWriteLock } from '../src/runtime/workspace-write-lock.ts';
+import { ApiError, retryableBlockerError } from '../src/shared/errors.ts';
 import { GuidanceTracker } from '../src/runtime/turn-input.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { Store } from '../src/storage/db.ts';
 import { TurnInputOperations } from '../src/storage/turn-input-operations.ts';
+import { recoverWorkflowChatDeliveries } from '../src/runtime/workflow-chat-delivery.ts';
 import { startFakeModel, writeToolCalls } from './fixtures/fake-model.mjs';
 
 async function until(check) {
@@ -1021,4 +1024,577 @@ test('等待外部引导时另有暂停原因，确认送达也不能恢复旧�
   await delay(0);
   assert.equal(f.queues.get(id).paused, '已登记停止并发送');
   assert.equal(f.started.length, 0);
+});
+
+/** 真实 MessageQueues + 可编程启动结果，验证临时阻塞分类与自愈（不靠文案猜测）。 */
+function queueUnitFixture(t) {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-queue-unit-')));
+  const store = new Store(dir);
+  const session = store.createSession({ workspaceId: 'personal', title: '队列单元', permissionMode: 'workspace' });
+  const state = { busy: true, pending: false, guidanceBlock: null, priorityPending: false };
+  const attempts = [];
+  const started = [];
+  const outcomes = [];
+  const agent = {
+    activeTurnId: () => undefined,
+    supportsSteering: () => false,
+    acceptsInstruction: () => true,
+    canSteer: () => false,
+    usesStepSteering: () => false,
+    start(id, input, accept, reject, _route, execution) {
+      attempts.push({ id, content: input.content, execution });
+      const outcome = outcomes.shift();
+      if (typeof outcome === 'function') outcome();
+      if (outcome instanceof Error) throw outcome;
+      if (outcome?.asyncReject) {
+        queueMicrotask(() => reject(outcome.asyncReject));
+        return { turnId: 'turn-async', ready: Promise.reject(outcome.asyncReject) };
+      }
+      started.push(input.content);
+      accept?.(`turn-${attempts.length}`);
+      return { turnId: `turn-${attempts.length}`, ready: Promise.resolve() };
+    },
+  };
+  const makeQueues = () => new MessageQueues({
+    store,
+    publish() {},
+    agent,
+    hasPending: () => state.pending,
+    acceptsInstruction: () => true,
+    checkAvailable() {},
+    isBusy: () => state.busy,
+    async startWorkflow() {},
+    async startDag() {},
+    priority: { pending: () => state.priorityPending, settle() {} },
+    guidance: { queueBlock: () => state.guidanceBlock, receiptState: () => undefined },
+  });
+  const queues = makeQueues();
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return {
+    store, session, queues, makeQueues, state, attempts, started, outcomes,
+    pauseMeta: id => ({ ...store.get(
+      'SELECT pause_kind AS kind, pause_item_id AS itemId FROM session_queues WHERE session_id=?', id) }),
+    newSession: title => store.createSession({ workspaceId: 'personal', title, permissionMode: 'workspace' }),
+  };
+}
+
+const blockerError = () => retryableBlockerError(40301, '该工作区已有进行中的写入', 'workspace_write_busy');
+
+test('临时阻塞队首先失败后自愈恰好启动一次，暂停文案保留原错误信息', t => {
+  const f = queueUnitFixture(t);
+  const id = f.session.id;
+  const queued = f.queues.add(id, { content: '等锁释放' });
+  f.state.busy = false;
+  f.outcomes.push(blockerError());
+  f.queues.advance(id);
+  const paused = f.queues.get(id);
+  assert.equal(paused.paused, '等待自动继续：该工作区已有进行中的写入');
+  assert.deepEqual(f.pauseMeta(id), { kind: 'retryable_blocker', itemId: queued.items[0].id });
+  assert.equal(f.attempts.length, 1);
+  // 唤醒扫描自愈：清暂停后走原闸门启动，重复唤醒不重复启动。
+  f.queues.wakeRetryableBlocked();
+  assert.deepEqual(f.started, ['等锁释放']);
+  assert.equal(f.queues.get(id).items.length, 0);
+  assert.equal(f.queues.get(id).paused, null);
+  f.queues.wakeRetryableBlocked();
+  f.queues.advance(id);
+  assert.equal(f.attempts.length, 2);
+});
+
+test('异步预检撞临时阻塞同样落 retryable_blocker，唤醒后启动一次', async t => {
+  const f = queueUnitFixture(t);
+  const id = f.session.id;
+  f.queues.add(id, { content: '异步等锁' });
+  f.state.busy = false;
+  f.outcomes.push({ asyncReject: retryableBlockerError(40901, '仍有可写后台任务在执行', 'background_write_active') });
+  f.queues.advance(id);
+  await delay(0);
+  assert.match(f.queues.get(id).paused, /^等待自动继续：仍有可写后台任务/u);
+  assert.equal(f.pauseMeta(id).kind, 'retryable_blocker');
+  f.queues.wakeRetryableBlocked();
+  assert.deepEqual(f.started, ['异步等锁']);
+  assert.equal(f.attempts.length, 2);
+});
+
+test('无结构化标记的同文案失败仍是 head_failure，唤醒不重试', t => {
+  const f = queueUnitFixture(t);
+  const id = f.session.id;
+  const queued = f.queues.add(id, { content: '文案相同但无标记' });
+  f.state.busy = false;
+  f.outcomes.push(new ApiError(40301, '该工作区已有进行中的写入'));
+  f.queues.advance(id);
+  assert.equal(f.queues.get(id).paused, '该工作区已有进行中的写入');
+  assert.deepEqual(f.pauseMeta(id), { kind: 'head_failure', itemId: queued.items[0].id });
+  f.queues.wakeRetryableBlocked();
+  f.queues.advance(id);
+  assert.equal(f.attempts.length, 1, 'head_failure 不得自动重试');
+});
+
+test('手动与审批暂停覆盖临时阻塞后不再自愈', t => {
+  const f = queueUnitFixture(t);
+  const id = f.session.id;
+  f.queues.add(id, { content: '先等锁' });
+  f.state.busy = false;
+  f.outcomes.push(blockerError());
+  f.queues.advance(id);
+  assert.equal(f.pauseMeta(id).kind, 'retryable_blocker');
+  const manual = f.queues.edit(id, { revision: f.queues.get(id).revision, op: 'pause' });
+  assert.equal(manual.paused, '已手动暂停');
+  assert.equal(f.pauseMeta(id).kind, 'manual');
+  f.queues.wakeRetryableBlocked();
+  f.queues.advance(id);
+  assert.equal(f.attempts.length, 1, '手动暂停覆盖后唤醒不得启动');
+  f.queues.edit(id, { revision: f.queues.get(id).revision, op: 'resume' });
+  assert.deepEqual(f.started, ['先等锁']);
+
+  const other = f.newSession('审批覆盖');
+  f.state.busy = true;
+  f.queues.add(other.id, { content: '审批前等锁' });
+  f.state.busy = false;
+  f.outcomes.push(blockerError());
+  f.queues.advance(other.id);
+  assert.equal(f.pauseMeta(other.id).kind, 'retryable_blocker');
+  f.state.pending = true;
+  f.queues.add(other.id, { content: '审批期间追加' });
+  assert.equal(f.pauseMeta(other.id).kind, 'approval');
+  f.state.pending = false;
+  f.queues.wakeRetryableBlocked();
+  f.queues.advance(other.id);
+  assert.equal(f.attempts.filter(attempt => attempt.id === other.id).length, 1, '审批暂停覆盖后不得自愈');
+});
+
+test('移除或移走被临时阻塞的队首后清除暂停并推进新队首', async t => {
+  const f = queueUnitFixture(t);
+  const id = f.session.id;
+  const first = f.queues.add(id, { content: '被阻塞的队首' });
+  f.queues.add(id, { content: '下一条' });
+  f.state.busy = false;
+  f.outcomes.push(blockerError());
+  f.queues.advance(id);
+  assert.equal(f.pauseMeta(id).kind, 'retryable_blocker');
+  f.queues.edit(id, { revision: f.queues.get(id).revision, op: 'remove', id: first.items[0].id });
+  await delay(0);
+  assert.deepEqual(f.started, ['下一条']);
+  assert.equal(f.queues.get(id).paused, null);
+
+  const other = f.newSession('移动队首');
+  f.state.busy = true;
+  const moved = f.queues.add(other.id, { content: '原队首' });
+  f.queues.add(other.id, { content: '新队首' });
+  f.state.busy = false;
+  f.outcomes.push(blockerError());
+  f.queues.advance(other.id);
+  assert.equal(f.pauseMeta(other.id).kind, 'retryable_blocker');
+  f.queues.edit(other.id, {
+    revision: f.queues.get(other.id).revision, op: 'move', id: moved.items[0].id, direction: 'down',
+  });
+  await delay(0);
+  assert.deepEqual(f.started, ['下一条', '新队首']);
+  assert.deepEqual(f.queues.get(other.id).items.map(item => item.input.content), ['原队首']);
+  assert.equal(f.queues.get(other.id).paused, null);
+});
+
+test('跨会话持锁时 B 撞锁等待，A 释放后 B 自动启动恰好一次', async t => {
+  const f = queueUnitFixture(t);
+  const id = f.session.id;
+  let queues;
+  const lock = new WorkspaceWriteLock({ onRelease: () => queues.wakeRetryableBlocked() });
+  queues = f.queues;
+  const releaseA = lock.acquireSession('/repo', 'session-a', 'turn-a');
+  // B 每次启动先抢同一把写锁：A 持有时抛带标记的 busy，A 释放后成功并立即释放。
+  const acquireB = () => { const release = lock.acquireSession('/repo', id, `turn-b-${f.attempts.length}`); release(); };
+  f.outcomes.push(acquireB, acquireB);
+  f.queues.add(id, { content: 'B 等 A 释放' });
+  f.state.busy = false;
+  f.queues.advance(id);
+  assert.equal(f.pauseMeta(id).kind, 'retryable_blocker');
+  assert.equal(f.attempts.length, 1);
+  releaseA();
+  await delay(0);
+  assert.deepEqual(f.started, ['B 等 A 释放']);
+  assert.equal(f.attempts.length, 2);
+  await delay(0);
+  assert.equal(f.attempts.length, 2, '释放唤醒只启动一次');
+});
+
+test('add blockedReason 空闲入队落 retryable_blocker，已有手动暂停保留，容量满抛错不落盘', t => {
+  const f = queueUnitFixture(t);
+  const id = f.session.id;
+  f.state.busy = false;
+  const queued = f.queues.add(id, { content: '直启改入队' }, { executionRunId: 'run-1', blockedReason: '写锁被占' });
+  assert.equal(queued.paused, '等待自动继续：写锁被占');
+  assert.deepEqual(f.pauseMeta(id), { kind: 'retryable_blocker', itemId: queued.items[0].id });
+  f.queues.wakeRetryableBlocked();
+  assert.deepEqual(f.started, ['直启改入队']);
+
+  const other = f.newSession('手动暂停保留');
+  f.state.busy = true;
+  f.queues.add(other.id, { content: '已有项' });
+  f.queues.edit(other.id, { revision: f.queues.get(other.id).revision, op: 'pause' });
+  const kept = f.queues.add(other.id, { content: '阻塞改入队' }, { blockedReason: '写锁被占' });
+  assert.equal(kept.paused, '已手动暂停');
+  assert.equal(f.pauseMeta(other.id).kind, 'manual');
+
+  const full = f.newSession('容量满');
+  f.state.busy = true;
+  for (let i = 0; i < 20; i++) f.queues.add(full.id, { content: `占位${i}` });
+  assert.throws(
+    () => f.queues.add(full.id, { content: '超额' }, { blockedReason: '写锁被占' }),
+    error => error.code === 40001,
+  );
+  assert.equal(f.queues.get(full.id).items.length, 20);
+  assert.equal(f.pauseMeta(full.id).kind, null);
+});
+
+/** 模拟重启：新 MessageQueues 构造器先 fail-safe 全暂停，再由 resumeAfterRestart 分级。 */
+function restartQueues(f) {
+  f.state.busy = false;
+  return f.makeQueues();
+}
+
+test('重启后合格普通队列自动启动恰好一次，重复恢复幂等', t => {
+  const f = queueUnitFixture(t);
+  const id = f.session.id;
+  f.store.append(id, 'system', 'turn_completed', { sessionId: id, turnId: 'old-turn' });
+  f.queues.add(id, { content: '重启后第一条' });
+  f.queues.add(id, { content: '重启后第二条' });
+  const restarted = restartQueues(f);
+  assert.equal(f.pauseMeta(id).kind, 'restart', '构造器保持 fail-safe 全暂停');
+  assert.equal(f.attempts.length, 0);
+  restarted.resumeAfterRestart();
+  assert.deepEqual(f.started, ['重启后第一条']);
+  assert.deepEqual(restarted.get(id).items.map(item => item.input.content), ['重启后第二条']);
+  assert.equal(restarted.get(id).paused, null);
+  restarted.resumeAfterRestart();
+  assert.equal(f.attempts.length, 1, '重复恢复不得重复启动');
+});
+
+test('重启后上一轮中断保持暂停并说明原因，重复恢复不写库', t => {
+  const f = queueUnitFixture(t);
+  const id = f.session.id;
+  f.queues.add(id, { content: '中断后排队' });
+  f.store.append(id, 'system', 'turn_started', { sessionId: id, turnId: 'old-turn' });
+  f.store.append(id, 'system', 'turn_error', { sessionId: id, turnId: 'old-turn', interrupted: true });
+  const restarted = restartQueues(f);
+  restarted.resumeAfterRestart();
+  const paused = restarted.get(id);
+  assert.match(paused.paused, /上一轮已中断/u);
+  assert.equal(f.pauseMeta(id).kind, 'restart');
+  assert.equal(f.attempts.length, 0);
+  restarted.resumeAfterRestart();
+  assert.equal(restarted.get(id).revision, paused.revision, '文案未变化时不得重复写库');
+  assert.equal(f.attempts.length, 0);
+});
+
+test('重启后权限收紧、放宽或缺失都保持人工', t => {
+  const f = queueUnitFixture(t);
+  const cases = [
+    ['收紧', session => f.store.updateSession(session.id, { permissionMode: 'standard' })],
+    ['放宽', session => f.store.updateSession(session.id, { permissionMode: 'full' })],
+    ['缺失', session => {
+      const q = f.queues.get(session.id);
+      delete q.items[0].input.permissionMode;
+      f.store.run('UPDATE session_queues SET items_json=? WHERE session_id=?', JSON.stringify(q.items), session.id);
+    }],
+  ];
+  for (const [name, mutate] of cases) {
+    const session = f.newSession(`权限${name}`);
+    f.state.busy = true;
+    f.queues.add(session.id, { content: `权限${name}消息` });
+    mutate(session);
+    const restarted = restartQueues(f);
+    restarted.resumeAfterRestart();
+    assert.match(restarted.get(session.id).paused, /权限与当前会话不一致/u, name);
+    assert.equal(f.pauseMeta(session.id).kind, 'restart', name);
+  }
+  assert.equal(f.attempts.length, 0);
+});
+
+test('重启后 targetTurn、uncertain guidance、executionRun、workflow、dag 与手动暂停各保持人工', t => {
+  const f = queueUnitFixture(t);
+  const sessions = {};
+  const setup = (name, add) => {
+    const session = f.newSession(name);
+    sessions[name] = session;
+    f.state.busy = true;
+    add(session);
+    return session;
+  };
+  setup('targetTurn', session => {
+    const q = f.queues.add(session.id, { content: '本轮补充' });
+    q.items[0].targetTurnId = 'old-turn';
+    f.store.run('UPDATE session_queues SET items_json=? WHERE session_id=?', JSON.stringify(q.items), session.id);
+  });
+  setup('guidance', session => f.queues.add(session.id, { content: '引导待核对' }));
+  setup('executionRun', session => f.queues.add(session.id, { content: '任务执行' }, { executionRunId: 'run-1' }));
+  setup('workflow', session => f.queues.addWorkflow(session.id, { prompt: '编排', mode: 'review_only' }));
+  setup('dag', session => f.queues.addDag(session.id, 'dag-1', { title: '自由流程', prompt: '需求', attachmentCount: 0 }));
+  setup('manual', session => {
+    f.queues.add(session.id, { content: '手动暂停' });
+    f.queues.edit(session.id, { revision: f.queues.get(session.id).revision, op: 'pause' });
+  });
+  const restarted = restartQueues(f);
+  // guidance 阻塞只对该会话生效时用全局 stub 会误伤其他会话，改为逐队恢复前单独设置：
+  // 先恢复其余队列（guidance 会话此时也会被判定合格并启动，故先给它打上手动暂停隔离）。
+  const guidanceSession = sessions.guidance;
+  restarted.edit(guidanceSession.id, { revision: restarted.get(guidanceSession.id).revision, op: 'pause' });
+  restarted.resumeAfterRestart();
+  assert.match(restarted.get(sessions.targetTurn.id).paused, /本轮补充/u);
+  assert.match(restarted.get(sessions.executionRun.id).paused, /任务执行消息/u);
+  assert.match(restarted.get(sessions.workflow.id).paused, /编排任务/u);
+  assert.match(restarted.get(sessions.dag.id).paused, /编排任务/u);
+  assert.equal(restarted.get(sessions.manual.id).paused, '已手动暂停');
+  assert.equal(f.pauseMeta(sessions.manual.id).kind, 'manual');
+  assert.equal(f.attempts.length, 0);
+
+  // uncertain guidance：把该队改回 restart 并设置阻塞后单独判定。
+  f.store.run(
+    "UPDATE session_queues SET paused='应用已重启，请确认后继续', pause_kind='restart', pause_item_id=NULL WHERE session_id=?",
+    guidanceSession.id,
+  );
+  f.state.guidanceBlock = { requestId: 'guide-1', revision: 1, state: 'uncertain' };
+  restarted.resumeAfterRestart();
+  assert.match(restarted.get(guidanceSession.id).paused, /外部引导结果待核对/u);
+  assert.equal(f.pauseMeta(guidanceSession.id).kind, 'restart');
+  assert.equal(f.attempts.length, 0);
+});
+
+test('重启后待审批、priority 未决与残留可写后台任务保持人工', t => {
+  const f = queueUnitFixture(t);
+  const approvalSession = f.newSession('待审批');
+  const prioritySession = f.newSession('priority');
+  const backgroundSession = f.newSession('后台任务');
+  for (const session of [approvalSession, prioritySession, backgroundSession]) {
+    f.state.busy = true;
+    f.queues.add(session.id, { content: '等待确认' });
+  }
+  f.store.createAgentTask({
+    id: 'bg-restart-1', sessionId: backgroundSession.id, parentTurnId: 'old-turn',
+    masterHarness: 'creaone-native', workerHarness: 'creaone-native', role: 'worker',
+    taskPrompt: '后台写入', mode: 'workspace_write', modelId: 'model-1',
+    fileScope: null, modelSource: null, sharedConnectionId: null, providerName: null, connectionName: null,
+  });
+  const restarted = restartQueues(f);
+  // 全局 stub 逐项隔离：先只开审批，其余两队用手动暂停隔离后依次放开。
+  for (const session of [prioritySession, backgroundSession]) {
+    restarted.edit(session.id, { revision: restarted.get(session.id).revision, op: 'pause' });
+  }
+  f.state.pending = true;
+  restarted.resumeAfterRestart();
+  assert.match(restarted.get(approvalSession.id).paused, /需要审批/u);
+  f.state.pending = false;
+  restarted.edit(approvalSession.id, { revision: restarted.get(approvalSession.id).revision, op: 'pause' });
+
+  const resetToRestart = session => f.store.run(
+    "UPDATE session_queues SET paused='应用已重启，请确认后继续', pause_kind='restart', pause_item_id=NULL WHERE session_id=?",
+    session.id,
+  );
+  resetToRestart(prioritySession);
+  f.state.priorityPending = true;
+  restarted.resumeAfterRestart();
+  assert.match(restarted.get(prioritySession.id).paused, /停止当前轮并发送/u);
+  f.state.priorityPending = false;
+  restarted.edit(prioritySession.id, { revision: restarted.get(prioritySession.id).revision, op: 'pause' });
+
+  resetToRestart(backgroundSession);
+  restarted.resumeAfterRestart();
+  assert.match(restarted.get(backgroundSession.id).paused, /仍有可写后台任务/u);
+  assert.equal(f.attempts.length, 0);
+});
+
+test('重启后多项中第二项不合格则整队不自动启动', t => {
+  const f = queueUnitFixture(t);
+  const id = f.session.id;
+  f.queues.add(id, { content: '合格队首' });
+  f.queues.add(id, { content: '不合格第二项' }, { executionRunId: 'run-2' });
+  const restarted = restartQueues(f);
+  restarted.resumeAfterRestart();
+  assert.equal(f.attempts.length, 0, 'FIFO 不跳项，第二项不合格整队保持人工');
+  assert.equal(restarted.get(id).items.length, 2);
+  assert.equal(f.pauseMeta(id).kind, 'restart');
+});
+
+test('重启后 retryable_blocker 合格自动继续，不合格转 restart', t => {
+  const f = queueUnitFixture(t);
+  const id = f.session.id;
+  f.queues.add(id, { content: '重启前等锁' });
+  f.state.busy = false;
+  f.outcomes.push(blockerError());
+  f.queues.advance(id);
+  assert.equal(f.pauseMeta(id).kind, 'retryable_blocker');
+  const restarted = restartQueues(f);
+  assert.equal(f.pauseMeta(id).kind, 'retryable_blocker', '构造器不得覆盖临时阻塞暂停');
+  restarted.resumeAfterRestart();
+  assert.deepEqual(f.started, ['重启前等锁']);
+  restarted.resumeAfterRestart();
+  assert.equal(f.attempts.length, 2, '合格恢复只启动一次');
+
+  const other = f.newSession('retryable 不合格');
+  f.state.busy = true;
+  f.queues.add(other.id, { content: '等锁但权限变了' });
+  f.state.busy = false;
+  f.outcomes.push(blockerError());
+  f.queues.advance(other.id);
+  assert.equal(f.pauseMeta(other.id).kind, 'retryable_blocker');
+  f.store.updateSession(other.id, { permissionMode: 'standard' });
+  const restartedOther = restartQueues(f);
+  restartedOther.resumeAfterRestart();
+  assert.equal(f.pauseMeta(other.id).kind, 'restart', 'retryable 不合格应转 restart 人工');
+  assert.match(restartedOther.get(other.id).paused, /权限与当前会话不一致/u);
+  assert.equal(f.attempts.filter(attempt => attempt.id === other.id).length, 1);
+});
+
+test('重启自动启动失败按分类落暂停且不自旋', t => {
+  const f = queueUnitFixture(t);
+  const id = f.session.id;
+  f.queues.add(id, { content: '重启后启动失败' });
+  const restarted = restartQueues(f);
+  f.outcomes.push(new ApiError(50001, '引擎不可用'));
+  restarted.resumeAfterRestart();
+  assert.equal(f.pauseMeta(id).kind, 'head_failure');
+  restarted.resumeAfterRestart();
+  assert.equal(f.attempts.length, 1, 'head_failure 后重复恢复不重试');
+
+  const other = f.newSession('重启后撞锁');
+  f.state.busy = true;
+  f.queues.add(other.id, { content: '重启后仍被占用' });
+  const restartedOther = restartQueues(f);
+  f.outcomes.push(blockerError());
+  restartedOther.resumeAfterRestart();
+  assert.equal(f.pauseMeta(other.id).kind, 'retryable_blocker');
+  assert.match(restartedOther.get(other.id).paused, /^等待自动继续：/u);
+  assert.equal(f.attempts.filter(attempt => attempt.id === other.id).length, 1);
+});
+
+test('重启后用户消息已落库但轮次未结算时不自动启动下一条', t => {
+  const f = queueUnitFixture(t);
+  const id = f.session.id;
+  // 上一轮正常完成，随后一条用户消息已落库、turn_started 尚未落库就崩溃：
+  // 最新轮次终态仍是 turn_completed，但这条消息本身是未决任务证据。
+  f.store.append(id, 'system', 'turn_completed', { sessionId: id, turnId: 'done-turn' });
+  f.store.append(id, 'user', 'user_message', { sessionId: id, turnId: 'unsettled-turn', content: '崩溃前已落库的消息' });
+  f.queues.add(id, { content: '不得跳过未决消息自动启动' });
+  const other = f.newSession('无终态未结算');
+  f.state.busy = true;
+  f.store.append(other.id, 'user', 'user_message', { sessionId: other.id, turnId: 'first-turn', content: '首轮未结算' });
+  f.queues.add(other.id, { content: '同样不得自动启动' });
+  const restarted = restartQueues(f);
+  restarted.resumeAfterRestart();
+  assert.equal(f.attempts.length, 0, '存在未结算用户消息时不得自动继续队列');
+  assert.match(restarted.get(id).paused, /未结算|未决/u);
+  assert.match(restarted.get(other.id).paused, /未结算|未决/u);
+  assert.equal(f.pauseMeta(id).kind, 'restart');
+  assert.equal(f.pauseMeta(other.id).kind, 'restart');
+  restarted.resumeAfterRestart();
+  assert.equal(f.attempts.length, 0, '重复恢复仍不得启动');
+});
+
+test('重启后上一轮 outcome_unknown 时不自动启动下一条', t => {
+  const f = queueUnitFixture(t);
+  const id = f.session.id;
+  f.store.append(id, 'user', 'user_message', { sessionId: id, turnId: 'unknown-turn', content: '结果未知的任务' });
+  f.store.append(id, 'system', 'turn_started', { sessionId: id, turnId: 'unknown-turn' });
+  f.store.append(id, 'system', 'turn_error', {
+    sessionId: id, turnId: 'unknown-turn', code: 50001, message: '引擎断开',
+    outcomeStatus: 'outcome_unknown', errorCategory: 'outcome_unknown', sideEffectsObserved: true,
+  });
+  f.queues.add(id, { content: '不得越过结果未知轮次自动启动' });
+  const restarted = restartQueues(f);
+  restarted.resumeAfterRestart();
+  assert.equal(f.attempts.length, 0, 'outcome_unknown 可能已产生副作用，不得自动继续队列');
+  assert.match(restarted.get(id).paused, /结果.*待核对|outcome_unknown/u);
+  assert.equal(f.pauseMeta(id).kind, 'restart');
+  restarted.resumeAfterRestart();
+  assert.equal(f.attempts.length, 0, '重复恢复仍不得启动');
+});
+
+test('重启后已结算失败、后续已完成与导入历史不误拦自动继续', t => {
+  const f = queueUnitFixture(t);
+  const failed = f.newSession('明确失败已结算');
+  const proceeded = f.newSession('未知后已继续');
+  const imported = f.newSession('导入历史');
+  for (const session of [failed, proceeded, imported]) {
+    f.state.busy = true;
+    f.queues.add(session.id, { content: `${session.title}的排队消息` });
+  }
+  f.store.append(failed.id, 'user', 'user_message', { sessionId: failed.id, turnId: 'failed-turn', content: '明确失败' });
+  f.store.append(failed.id, 'system', 'turn_started', { sessionId: failed.id, turnId: 'failed-turn' });
+  f.store.append(failed.id, 'system', 'turn_error', {
+    sessionId: failed.id, turnId: 'failed-turn', code: 50001, message: '明确失败',
+    outcomeStatus: 'failed', confirmedZeroExecution: true,
+  });
+  // outcome_unknown 之后用户已手动继续并完成一轮：未决证据已被后续终态覆盖。
+  f.store.append(proceeded.id, 'system', 'turn_error', {
+    sessionId: proceeded.id, turnId: 'unknown-turn', code: 50001, message: '结果未知',
+    outcomeStatus: 'outcome_unknown',
+  });
+  f.store.append(proceeded.id, 'user', 'user_message', { sessionId: proceeded.id, turnId: 'next-turn', content: '手动继续' });
+  f.store.append(proceeded.id, 'system', 'turn_started', { sessionId: proceeded.id, turnId: 'next-turn' });
+  f.store.append(proceeded.id, 'system', 'turn_completed', { sessionId: proceeded.id, turnId: 'next-turn' });
+  // 导入历史不写轮次事件，末尾是导入的用户消息也不是未决任务。
+  f.store.append(imported.id, 'user', 'user_message', { content: '导入的历史提问', imported: true });
+  const restarted = restartQueues(f);
+  restarted.resumeAfterRestart();
+  assert.deepEqual(
+    [...f.started].sort(),
+    ['导入历史的排队消息', '明确失败已结算的排队消息', '未知后已继续的排队消息'].sort(),
+  );
+});
+
+test('旧编排报告启动补写不结算新轮次，未结算与 outcome_unknown 仍不自动继续', t => {
+  const f = queueUnitFixture(t);
+  // 真实编排报告补偿路径：旧编排轮次的报告投递待补偿，启动恢复时补写
+  // assistant_message + turn_completed（旧 turnId），成为最新事件。
+  const enqueueOldReport = (sessionId, turnId) => {
+    const run = f.store.createWorkflowRun({
+      sessionId, workspaceId: 'personal', turnId, prompt: '旧编排任务',
+      mode: 'full', status: 'completed', currentPhase: 'completed', maxRounds: 1, profileSnapshot: {},
+    });
+    f.store.enqueueWorkflowChatDelivery({
+      runId: run.id, attemptId: `attempt-${turnId}`, sessionId, turnId,
+      runRevision: f.store.workflowRun(run.id).revision ?? 0,
+    });
+  };
+  const unsettled = f.session;
+  f.store.append(unsettled.id, 'user', 'user_message', { sessionId: unsettled.id, turnId: 'wf-old-turn', content: '旧编排任务' });
+  enqueueOldReport(unsettled.id, 'wf-old-turn');
+  // 报告补写前用户已发新消息且未结算（turn_started 未落库即崩溃）。
+  f.store.append(unsettled.id, 'user', 'user_message', { sessionId: unsettled.id, turnId: 'new-unsettled-turn', content: '崩溃前的新消息' });
+  f.queues.add(unsettled.id, { content: '不得越过未结算新消息自动启动' });
+
+  const unknown = f.newSession('未知轮次加旧报告');
+  f.store.append(unknown.id, 'user', 'user_message', { sessionId: unknown.id, turnId: 'wf-unknown-old', content: '更早的编排任务' });
+  enqueueOldReport(unknown.id, 'wf-unknown-old');
+  f.store.append(unknown.id, 'user', 'user_message', { sessionId: unknown.id, turnId: 'unknown-turn', content: '结果未知的任务' });
+  f.store.append(unknown.id, 'system', 'turn_started', { sessionId: unknown.id, turnId: 'unknown-turn' });
+  f.store.append(unknown.id, 'system', 'turn_error', {
+    sessionId: unknown.id, turnId: 'unknown-turn', code: 50001, message: '引擎断开',
+    outcomeStatus: 'outcome_unknown', errorCategory: 'outcome_unknown', sideEffectsObserved: true,
+  });
+  f.state.busy = true;
+  f.queues.add(unknown.id, { content: '不得越过结果未知轮次自动启动' });
+
+  // 护栏：补偿报告结算的正是最新轮次时，仍可自动继续。
+  const sameTurn = f.newSession('同轮次报告结算');
+  f.store.append(sameTurn.id, 'user', 'user_message', { sessionId: sameTurn.id, turnId: 'wf-current-turn', content: '本轮编排任务' });
+  enqueueOldReport(sameTurn.id, 'wf-current-turn');
+  f.queues.add(sameTurn.id, { content: '同轮次结算后自动启动' });
+
+  const restarted = restartQueues(f);
+  // 与启动顺序一致：先补偿编排报告，再分级恢复队列。
+  assert.equal(recoverWorkflowChatDeliveries(f.store, () => '# 编排总结\n\n完成。', unsettled.id), 1);
+  assert.equal(recoverWorkflowChatDeliveries(f.store, () => '# 编排总结\n\n完成。', unknown.id), 1);
+  assert.equal(recoverWorkflowChatDeliveries(f.store, () => '# 编排总结\n\n完成。', sameTurn.id), 1);
+  restarted.resumeAfterRestart();
+  assert.deepEqual(f.started, ['同轮次结算后自动启动'],
+    '旧报告补写的 turn_completed 只能结算其对应轮次，不得覆盖未结算/outcome_unknown 新轮次');
+  assert.match(restarted.get(unsettled.id).paused, /未结算|未决/u);
+  assert.match(restarted.get(unknown.id).paused, /结果.*待核对|outcome_unknown/u);
+  assert.equal(f.pauseMeta(unsettled.id).kind, 'restart');
+  assert.equal(f.pauseMeta(unknown.id).kind, 'restart');
+  restarted.resumeAfterRestart();
+  assert.deepEqual(f.started, ['同轮次结算后自动启动'], '重复恢复仍不得启动被拦队列');
 });

@@ -742,3 +742,332 @@ test('C-3：Claude 构造函数支持注入短 idleTimeoutMs 并正确识别空�
   assert.equal(receivedTimeout, 123);
   assert.equal(isClaudeIdleTimeoutError(new Error('普通错误')), false);
 });
+
+const staleResumeRequest = (overrides = {}) => ({
+  executablePath: process.execPath,
+  signal: new AbortController().signal,
+  externalSessionId: 'stale',
+  input: { content: '继续' },
+  cwd: process.cwd(),
+  handoffPrefix: '增量交接标记',
+  resumeFallbackPrefix: '完整交接历史标记',
+  fallbackRequiresHandoff: true,
+  ...overrides,
+});
+
+const freshSessionEvents = function* () {
+  yield { type: 'system', subtype: 'init', session_id: 'fresh' };
+  yield { type: 'assistant', session_id: 'fresh', message: { content: [{ type: 'text', text: '已恢复' }] } };
+  yield { type: 'result', subtype: 'success', is_error: false, num_turns: 1, session_id: 'fresh', result: '已恢复' };
+};
+
+test('Claude 原会话失效时带完整交接新开会话，只回退一次且顺序为 resumeFallback→bind→delivered', async () => {
+  const calls = [];
+  const lifecycle = [];
+  const outcomes = [];
+  const adapter = new ClaudeCodeAdapter(async function* (_path, options) {
+    calls.push({ resume: options.resume, prompt: options.prompt });
+    if (calls.length === 1) {
+      yield { type: 'system', subtype: 'init', session_id: 'stale' };
+      yield {
+        type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0,
+        session_id: 'stale', result: 'No conversation found with session ID: stale',
+      };
+      return;
+    }
+    yield* freshSessionEvents();
+  });
+  assert.equal(adapter.resumeFallbackHandoff, true);
+  const evidence = await adapter.run(staleResumeRequest(), {
+    bind: id => lifecycle.push('bind:' + id),
+    delivered: () => lifecycle.push('delivered'),
+    resumeFallback: () => lifecycle.push('resumeFallback'),
+    reportOutcome: value => outcomes.push(value),
+    emit: () => {},
+    approve: () => false,
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].resume, 'stale');
+  assert.match(calls[0].prompt, /增量交接标记/u);
+  assert.doesNotMatch(calls[0].prompt, /完整交接历史标记/u);
+  assert.equal(calls[1].resume, undefined);
+  assert.match(calls[1].prompt, /完整交接历史标记/u);
+  assert.doesNotMatch(calls[1].prompt, /增量交接标记/u);
+  assert.deepEqual(lifecycle, ['resumeFallback', 'bind:fresh', 'delivered']);
+  assert.equal(evidence.externalSessionId, 'fresh');
+  // 回退路径跳过旧尝试的终态证据上报，本轮只剩新会话尝试的成功证据。
+  assert.ok(outcomes.length > 0 && outcomes.every(outcome => outcome.isError !== true));
+});
+
+test('Claude 原会话失效两条通道都可回退：迭代器抛错与 result 打标', async () => {
+  for (const firstAttempt of [
+    async function* () {
+      yield { type: 'system', subtype: 'init', session_id: 'stale' };
+      throw new Error('Session stale not found');
+    },
+    async function* () {
+      yield { type: 'system', subtype: 'init', session_id: 'stale' };
+      // 原文会被错误分类改写成模型不可用，必须靠 resultError 用原始文本打标才能识别。
+      yield {
+        type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0,
+        session_id: 'stale', result: 'Session stale does not exist',
+      };
+    },
+  ]) {
+    const calls = [];
+    let fallbacks = 0;
+    const adapter = new ClaudeCodeAdapter(async function* (_path, options) {
+      calls.push(options.resume);
+      if (calls.length === 1) {
+        yield* firstAttempt();
+        return;
+      }
+      yield* freshSessionEvents();
+    });
+    const evidence = await adapter.run(staleResumeRequest(), {
+      bind: () => {},
+      delivered: () => {},
+      resumeFallback: () => { fallbacks++; },
+      emit: () => {},
+      approve: () => false,
+    });
+    assert.deepEqual(calls, ['stale', undefined]);
+    assert.equal(fallbacks, 1);
+    assert.equal(evidence.externalSessionId, 'fresh');
+  }
+});
+
+test('Claude 原会话失效但完整交接缺失时 40901 阻断，不回调不新开空会话', async () => {
+  let calls = 0;
+  let fallbacks = 0;
+  const adapter = new ClaudeCodeAdapter(async function* () {
+    calls++;
+    yield {
+      type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0,
+      session_id: 'stale', result: 'No conversation found with session ID: stale',
+    };
+  });
+  await assert.rejects(
+    adapter.run(staleResumeRequest({ resumeFallbackPrefix: undefined }), {
+      bind: () => assert.fail('阻断时不应绑定新会话'),
+      resumeFallback: () => { fallbacks++; },
+      emit: () => {},
+      approve: () => false,
+    }),
+    error => error.code === 40901 && /原会话已失效/u.test(error.message) && /上下文不足/u.test(error.message),
+  );
+  assert.equal(calls, 1);
+  assert.equal(fallbacks, 0);
+});
+
+test('Claude 非会话失效的确定性/通用错误不回退', async () => {
+  const failures = [
+    // 已知分类（鉴权/限流）即使原文带 session 措辞也不打标、不回退。
+    { type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0,
+      result: '401 Unauthorized: invalid api key (session stale not found)' },
+    { type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0,
+      result: '429 rate limit exceeded; session stale not found' },
+    { type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0,
+      result: 'model x does not exist' },
+    { type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0,
+      result: 'file not found: /tmp/missing.txt' },
+    new Error('Claude Code 在返回终态前退出（退出码 1）'),
+  ];
+  for (const failure of failures) {
+    let calls = 0;
+    let fallbacks = 0;
+    const adapter = new ClaudeCodeAdapter(async function* () {
+      calls++;
+      if (failure instanceof Error) throw failure;
+      yield failure;
+    });
+    await assert.rejects(adapter.run(staleResumeRequest(), {
+      bind: () => {},
+      resumeFallback: () => { fallbacks++; },
+      emit: () => {},
+      approve: () => false,
+    }));
+    assert.equal(calls, 1, String(failure.result ?? failure.message));
+    assert.equal(fallbacks, 0, String(failure.result ?? failure.message));
+  }
+});
+
+test('Claude 会话权限/网络/读取失败不回退新会话，适配器只执行一次', async () => {
+  const failures = [
+    // result 通道：会话文件读取权限错误，不能因「load session」措辞误判原会话不存在。
+    { type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0,
+      session_id: 'stale',
+      result: "Failed to load session stale: EACCES: permission denied, open '/home/user/.claude/projects/demo/stale.jsonl'" },
+    // 即使同时出现明确的 not found 措辞，权限错误也说明未能确认原会话不存在，必须否决回退。
+    { type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0,
+      session_id: 'stale',
+      result: 'No conversation found with session ID: stale (EACCES: permission denied reading the session file)' },
+    { type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0,
+      session_id: 'stale', result: 'Failed to load session stale: EIO: i/o error, read' },
+    // 迭代器抛错通道：原错误原样抛出，不静默丢历史、不重复执行。
+    new Error("Failed to load session stale: EACCES: permission denied, open '/home/user/.claude/projects/demo/stale.jsonl'"),
+    new Error('Unable to resume session stale: fetch failed (ENOTFOUND)'),
+    new Error('Failed to resume session stale: ECONNRESET socket hang up'),
+    new Error('Could not load conversation stale: EIO read error'),
+  ];
+  for (const failure of failures) {
+    let calls = 0;
+    let fallbacks = 0;
+    const adapter = new ClaudeCodeAdapter(async function* () {
+      calls++;
+      if (calls > 1) {
+        yield* freshSessionEvents();
+        return;
+      }
+      if (failure instanceof Error) throw failure;
+      yield failure;
+    });
+    await assert.rejects(adapter.run(staleResumeRequest(), {
+      bind: () => {},
+      resumeFallback: () => { fallbacks++; },
+      emit: () => {},
+      approve: () => false,
+    }), error => !(failure instanceof Error) || error.message === failure.message);
+    assert.equal(calls, 1, String(failure.result ?? failure.message));
+    assert.equal(fallbacks, 0, String(failure.result ?? failure.message));
+  }
+});
+
+test('Claude 会话失效识别须绑定 resume 目标，未绑定或仅加载失败不回退', async () => {
+  const failures = [
+    // 不存在的是别的会话、或根本没指明目标，都不能确认本轮 resume 的原会话已失效。
+    new Error('Session other-session not found'),
+    { type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0,
+      result: 'Session other-session does not exist' },
+    { type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0,
+      result: 'No conversation found' },
+    new Error('会话不存在'),
+    // 只有加载失败、没有明确不存在语义：原因未明，按原错误失败。
+    new Error('Failed to load session stale'),
+  ];
+  for (const failure of failures) {
+    let calls = 0;
+    let fallbacks = 0;
+    const adapter = new ClaudeCodeAdapter(async function* () {
+      calls++;
+      if (calls > 1) {
+        yield* freshSessionEvents();
+        return;
+      }
+      if (failure instanceof Error) throw failure;
+      yield failure;
+    });
+    await assert.rejects(adapter.run(staleResumeRequest(), {
+      bind: () => {},
+      resumeFallback: () => { fallbacks++; },
+      emit: () => {},
+      approve: () => false,
+    }));
+    assert.equal(calls, 1, String(failure.result ?? failure.message));
+    assert.equal(fallbacks, 0, String(failure.result ?? failure.message));
+  }
+  // 护栏：与 resume 目标绑定的明确不存在仍一次性回退新会话。
+  for (const message of [
+    'Session stale not found in any project directory',
+    'No conversation found with session ID: stale',
+  ]) {
+    const calls = [];
+    let fallbacks = 0;
+    const adapter = new ClaudeCodeAdapter(async function* (_path, options) {
+      calls.push(options.resume);
+      if (calls.length === 1) throw new Error(message);
+      yield* freshSessionEvents();
+    });
+    const evidence = await adapter.run(staleResumeRequest(), {
+      bind: () => {},
+      delivered: () => {},
+      resumeFallback: () => { fallbacks++; },
+      emit: () => {},
+      approve: () => false,
+    });
+    assert.deepEqual(calls, ['stale', undefined], message);
+    assert.equal(fallbacks, 1, message);
+    assert.equal(evidence.externalSessionId, 'fresh', message);
+  }
+});
+
+test('Claude 已送达后报错、未 opt-in、已取消时都不回退', async () => {
+  // 已送达（已有助手正文）后才报会话失效：不能丢弃已产生的输出重开。
+  {
+    let calls = 0;
+    let fallbacks = 0;
+    const adapter = new ClaudeCodeAdapter(async function* () {
+      calls++;
+      yield { type: 'assistant', session_id: 'stale', message: { content: [{ type: 'text', text: '半截' }] } };
+      yield {
+        type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 1,
+        session_id: 'stale', result: 'Session stale not found',
+      };
+    });
+    await assert.rejects(adapter.run(staleResumeRequest(), {
+      bind: () => {}, delivered: () => {},
+      resumeFallback: () => { fallbacks++; }, emit: () => {}, approve: () => false,
+    }));
+    assert.equal(calls, 1);
+    assert.equal(fallbacks, 0);
+  }
+  // 路由层未 opt-in（无完整前缀且未声明 fallbackRequiresHandoff）：保持现状原样报错。
+  {
+    let calls = 0;
+    let fallbacks = 0;
+    const adapter = new ClaudeCodeAdapter(async function* () {
+      calls++;
+      yield {
+        type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0,
+        session_id: 'stale', result: 'Session stale not found',
+      };
+    });
+    await assert.rejects(adapter.run(
+      staleResumeRequest({ resumeFallbackPrefix: undefined, fallbackRequiresHandoff: undefined }),
+      {
+        bind: () => {},
+        resumeFallback: () => { fallbacks++; }, emit: () => {}, approve: () => false,
+      },
+    ));
+    assert.equal(calls, 1);
+    assert.equal(fallbacks, 0);
+  }
+  // 已取消：不回退。
+  {
+    const controller = new AbortController();
+    let calls = 0;
+    let fallbacks = 0;
+    const adapter = new ClaudeCodeAdapter(async function* () {
+      calls++;
+      yield { type: 'system', subtype: 'init', session_id: 'stale' };
+      controller.abort();
+      throw new Error('Session stale not found');
+    });
+    await assert.rejects(adapter.run(staleResumeRequest({ signal: controller.signal }), {
+      bind: () => {},
+      resumeFallback: () => { fallbacks++; }, emit: () => {}, approve: () => false,
+    }));
+    assert.equal(calls, 1);
+    assert.equal(fallbacks, 0);
+  }
+});
+
+test('Claude 回退后新会话仍报失效时只回退一次并如实抛错，不循环', async () => {
+  const calls = [];
+  let fallbacks = 0;
+  const adapter = new ClaudeCodeAdapter(async function* (_path, options) {
+    calls.push(options.resume);
+    yield {
+      type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0,
+      result: 'No conversation found with session ID: stale',
+    };
+  });
+  await assert.rejects(adapter.run(staleResumeRequest(), {
+    bind: () => {},
+    resumeFallback: () => { fallbacks++; },
+    emit: () => {},
+    approve: () => false,
+  }));
+  assert.deepEqual(calls, ['stale', undefined]);
+  assert.equal(fallbacks, 1);
+});

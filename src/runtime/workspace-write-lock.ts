@@ -1,4 +1,4 @@
-import { ApiError } from '../shared/errors.ts';
+import { ApiError, retryableBlockerError } from '../shared/errors.ts';
 
 type Holder =
   | { sessionId: string; token: string; kind: 'session' }
@@ -17,8 +17,9 @@ type State = {
   waiters: Waiter[];
 };
 
-const busy = () => new ApiError(40301,
-  '该工作区已有进行中的写入、轮次、回滚或尚未确认退出的停止任务。请等待其结束；若持续占用，请重启应用清理残留进程后再试');
+const busy = () => retryableBlockerError(40301,
+  '该工作区已有进行中的写入、轮次、回滚或尚未确认退出的停止任务。请等待其结束；若持续占用，请重启应用清理残留进程后再试',
+  'workspace_write_busy');
 
 /**
  * 协调直接写入同一工作区的会话和 Worker。普通会话持有外层写入权时，
@@ -26,6 +27,11 @@ const busy = () => new ApiError(40301,
  */
 export class WorkspaceWriteLock {
   private readonly states = new Map<string, State>();
+  private readonly onRelease?: () => void;
+
+  constructor(options?: { onRelease?: () => void }) {
+    this.onRelease = options?.onRelease;
+  }
 
   private state(key: string) {
     let state = this.states.get(key);
@@ -59,8 +65,16 @@ export class WorkspaceWriteLock {
       if (released) return;
       released = true;
       state.holders.delete(token);
+      // 先同步把锁交给等待中的 Worker，再异步通知外部唤醒：等待者优先，
+      // 被唤醒的队列只能在 Worker 释放后再次尝试，不会抢占。
       this.pump(key, state);
       this.pruneState(key, state);
+      if (this.onRelease) {
+        const onRelease = this.onRelease;
+        queueMicrotask(() => {
+          try { onRelease(); } catch { /* 唤醒失败不能影响已完成的释放。 */ }
+        });
+      }
     };
   }
 

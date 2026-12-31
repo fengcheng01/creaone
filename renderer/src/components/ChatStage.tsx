@@ -48,6 +48,7 @@ import {
   resolveCollaborationModeMeta, resolveComposerCollaborationMode
 } from "../utils/collaborationMode";
 import { TurnInputBar } from "./TurnInputBar";
+import { HandoffPausedBanner } from "./HandoffPausedBanner";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { WorkflowRunCard } from "./WorkflowRunCard";
@@ -2896,6 +2897,13 @@ export const ChatStage: React.FC = () => {
             立即刷新上下文（开新会话）
           </button>
         </div>
+      )}
+      {activeSession && (
+        <HandoffPausedBanner
+          sessionId={activeSession.id}
+          harnessId={activeHarness}
+          isStreaming={isStreaming}
+        />
       )}
       {activeSession?.assistantTopicKind && (
         <AssistantChatHeader

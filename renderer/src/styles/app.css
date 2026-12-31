@@ -338,6 +338,29 @@ html[data-theme="dark"] .win-btn.close:hover {
   color: var(--amber);
 }
 
+/* 交接送达未知待核对：与 cache 提示同为顶部横幅，逐项给出重选/放弃入口。 */
+.handoff-paused-banner {
+  background: var(--amber-soft);
+  border-bottom: 1px solid rgba(194, 120, 18, 0.25);
+  padding: 6px 18px;
+  font-size: var(--ui-font-sm);
+  color: var(--amber);
+}
+.handoff-paused-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.handoff-paused-actions {
+  display: inline-flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.handoff-paused-error {
+  margin-top: 4px;
+}
+
 .chat-scroll {
   flex: 1;
   overflow-y: auto;

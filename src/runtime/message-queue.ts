@@ -4,7 +4,7 @@ import type {
   Publish, WorkflowStartInput,
 } from '../shared/contract.ts';
 import { freezeAutonomousSnapshot, resolveAutonomousConfig } from '../shared/orchestration-profile.ts';
-import { ApiError, apiError, rpcDeliveryUnknown } from '../shared/errors.ts';
+import { ApiError, apiError, retryableBlockerOf, rpcDeliveryUnknown } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 import { ProjectControlRepository } from '../storage/project-control-repository.ts';
 import type { TurnInputOperationPatch } from '../storage/turn-input-operations.ts';
@@ -69,6 +69,7 @@ export type QueuePauseKind =
   | 'missed'
   | 'restart'
   | 'head_failure'
+  | 'retryable_blocker'
   | 'config_changed'
   | 'wait_confirm'
   | 'external';
@@ -150,7 +151,8 @@ export class MessageQueues {
       nextItemId = null;
     } else if (pauseMeta !== undefined) {
       nextKind = pauseMeta.kind;
-      nextItemId = pauseMeta.kind === 'head_failure' ? (pauseMeta.itemId ?? null) : null;
+      nextItemId = pauseMeta.kind === 'head_failure' || pauseMeta.kind === 'retryable_blocker'
+        ? (pauseMeta.itemId ?? null) : null;
     } else {
       const existing = this.options.store.get<{ pauseKind: QueuePauseKind | null; pauseItemId: string | null }>(
         'SELECT pause_kind AS pauseKind, pause_item_id AS pauseItemId FROM session_queues WHERE session_id=?',
@@ -215,6 +217,11 @@ export class MessageQueues {
   add(id: string, input: MessageInput, options?: {
     executionRunId?: string;
     executionSource?: MessageQueueMessageItem['executionSource'];
+    /**
+     * 直启撞上临时阻塞后改入队时传入原始阻塞文案：空闲队列不能落 wait_confirm，
+     * 必须以 retryable_blocker 暂停等待占用方释放后自动继续；已有暂停（手动/审批等）原样保留。
+     */
+    blockedReason?: string;
   }) {
     const { queue: q, pauseMeta } = this.getWithPauseMeta(id);
     // I04：同一 executionRunId 严禁重复入队，防止回执失败恢复产生两条消息阻塞后续队列。
@@ -224,7 +231,18 @@ export class MessageQueues {
     }
     const { store, hasPending } = this.options;
     let nextPauseMeta = pauseMeta;
-    if (hasPending(id)) {
+    const itemId = randomUUID();
+    if (options?.blockedReason) {
+      if (!q.paused && hasPending(id)) {
+        q.paused = approval;
+        nextPauseMeta = { kind: 'approval', itemId: null };
+      } else if (!q.paused) {
+        q.paused = `等待自动继续：${options.blockedReason}`;
+        // 暂停绑定当前队首（空队列时即新入队项），唤醒时只对同一队首自愈。
+        nextPauseMeta = { kind: 'retryable_blocker', itemId: q.items[0]?.id ?? itemId };
+      }
+      // 已有暂停（手动/审批/retryable_blocker 等）保留原暂停与绑定队首，新项排在队尾等待同一唤醒。
+    } else if (hasPending(id)) {
       q.paused = approval;
       nextPauseMeta = { kind: 'approval', itemId: null };
     } else if (!this.isBusy(id) && !q.paused) {
@@ -232,7 +250,7 @@ export class MessageQueues {
       nextPauseMeta = { kind: 'wait_confirm', itemId: null };
     }
     q.items.push({
-      id: randomUUID(), kind: 'message', queuedAt: new Date().toISOString(),
+      id: itemId, kind: 'message', queuedAt: new Date().toISOString(),
       ...(options?.executionRunId ? { executionRunId: options.executionRunId } : {}),
       ...(options?.executionSource ? { executionSource: options.executionSource } : {}),
       // 入队瞬间冻结协同快照：之后改设置只影响后续新提交的消息；队列文本编辑只改正文，不替换快照。
@@ -392,13 +410,198 @@ export class MessageQueues {
   }
 
   pause(id: string, reason: string, options?: { kind?: QueuePauseKind; itemId?: string | null }): boolean {
-    const q = this.get(id);
-    // 停止并发送、手动暂停、审批等持久暂停优先于临时等待，后到的失败或 delivered 不得覆盖它们。
-    if (!q.items.length || (q.paused && q.paused !== guidancePendingPause)) return false;
+    const { queue: q, pauseMeta } = this.getWithPauseMeta(id);
+    // 停止并发送、手动暂停、审批等持久暂停优先于临时等待，后到的失败或 delivered 不得覆盖它们；
+    // retryable_blocker 是最弱的临时暂停，后到的手动/审批/失败暂停可以覆盖它，覆盖后不再自动唤醒。
+    if (!q.items.length
+      || (q.paused && q.paused !== guidancePendingPause && pauseMeta.kind !== 'retryable_blocker')) return false;
     q.paused = reason;
     const kind = options?.kind ?? 'external';
-    this.save(q, true, { kind, itemId: kind === 'head_failure' ? (options?.itemId ?? null) : null });
+    this.save(q, true, {
+      kind,
+      itemId: kind === 'head_failure' || kind === 'retryable_blocker' ? (options?.itemId ?? null) : null,
+    });
     return true;
+  }
+
+  /** 队首启动失败分类：审批 > 临时阻塞（等待自动继续）> 队首永久失败；阻塞只认结构化标记。 */
+  private pauseHeadFailure(id: string, headId: string, error: unknown) {
+    const message = apiError(error).message;
+    if (message === approval) {
+      this.pause(id, message, { kind: 'approval' });
+    } else if (retryableBlockerOf(error)) {
+      this.pause(id, `等待自动继续：${message}`, { kind: 'retryable_blocker', itemId: headId });
+    } else {
+      this.pause(id, message, { kind: 'head_failure', itemId: headId });
+    }
+  }
+
+  /**
+   * 写锁释放后唤醒等待自动继续的队列；每队只尝试一次，仍被占用则重新落 retryable_blocker。
+   * 传 sessionId 时只复核该队（阻塞项入队回执后补唤醒，避免释放通知先于入队到达时丢唤醒）；
+   * advance 的 starting/队首绑定/消费事务保证与迟到通知并发时也只启动一次。
+   */
+  wakeRetryableBlocked(sessionId?: string) {
+    const rows = this.options.store.all<{ sessionId: string }>(
+      `SELECT session_id AS sessionId FROM session_queues
+       WHERE pause_kind='retryable_blocker' AND paused IS NOT NULL AND item_count>0
+         AND (? IS NULL OR session_id=?) ORDER BY session_id`,
+      sessionId ?? null, sessionId ?? null,
+    );
+    for (const { sessionId } of rows) {
+      try { this.advance(sessionId); } catch { /* 单队唤醒失败不能阻断其他会话。 */ }
+    }
+  }
+
+  /**
+   * 重启后队列分级恢复：只自动继续无中断证据的普通消息队列。
+   * 扫描 restart 与 retryable_blocker 暂停逐队判定；合格先持久化清暂停再 advance(id,false)
+   * （非手动，权限等原闸门复检保留，启动失败按临时阻塞/head_failure 分类落暂停不自旋）；
+   * 不合格保持 restart 并把暂停文案更新为具体原因（retryable_blocker 转 restart），仅文案/分类变化时写库。
+   * 构造函数仍 fail-safe 全暂停，本方法幂等：已恢复的队列不再被扫描重复启动。
+   */
+  resumeAfterRestart() {
+    const rows = this.options.store.all<{ sessionId: string }>(
+      `SELECT session_id AS sessionId FROM session_queues
+       WHERE pause_kind IN ('restart','retryable_blocker') AND paused IS NOT NULL AND item_count>0
+       ORDER BY session_id`,
+    );
+    for (const { sessionId } of rows) {
+      try {
+        const { queue: q, pauseMeta } = this.getWithPauseMeta(sessionId);
+        if (!q.paused || !q.items.length
+          || (pauseMeta.kind !== 'restart' && pauseMeta.kind !== 'retryable_blocker')) continue;
+        const reason = this.restartResumeBlockReason(sessionId, q);
+        if (!reason) {
+          q.paused = null;
+          this.save(q, true, { kind: null, itemId: null });
+          this.advance(sessionId, false);
+        } else if (pauseMeta.kind !== 'restart' || q.paused !== reason) {
+          q.paused = reason;
+          this.save(q, true, { kind: 'restart', itemId: null });
+        }
+      } catch { /* 单队恢复判定失败保持原暂停，不能阻断其他会话与启动。 */ }
+    }
+  }
+
+  /**
+   * 返回重启后不能自动继续的具体原因；合格返回 null。全队列所有项一并判定，FIFO 不跳项：
+   * 任一项不合格整队保持人工。executionRun/workflow/dag 一期明确排除。
+   */
+  private restartResumeBlockReason(sessionId: string, q: MessageQueue): string | null {
+    const { store, hasPending, guidance, priority } = this.options;
+    if (q.items.some(item => item.kind !== 'message')) {
+      return '应用已重启，队列含编排任务，请确认后继续';
+    }
+    const items = q.items as MessageQueueMessageItem[];
+    if (items.some(item => item.targetTurnId)) {
+      return '应用已重启，队列含本轮补充，请核对后继续';
+    }
+    if (items.some(item => item.executionRunId)) {
+      return '应用已重启，队列含任务执行消息，请确认后继续';
+    }
+    const permissionMode = store.session(sessionId).permissionMode;
+    if (items.some(item => !item.input.permissionMode || item.input.permissionMode !== permissionMode)) {
+      return '应用已重启，队列消息权限与当前会话不一致，请确认后继续';
+    }
+    if (guidance?.queueBlock(sessionId)) {
+      return '应用已重启，外部引导结果待核对，请核对后继续队列';
+    }
+    if (priority?.pending(sessionId)) {
+      return '应用已重启，请先处理「停止当前轮并发送」后继续队列';
+    }
+    if (hasPending(sessionId)) {
+      return '应用已重启，需要审批，处理后请手动继续';
+    }
+    // 按轮次 turnId 对账未决状态，结算事件只能结算对应轮次：最新轮次以其
+    // user_message/turn_started 为锚，只认同 turnId 的 turn_completed/turn_error
+    // 为结算。旧编排报告在启动恢复时补写的 turn_completed（旧 turnId）即使成为
+    // 最新事件，也不能覆盖新轮次的未结算/outcome_unknown 证据自动启动下一条；
+    // outcome_unknown 的轮次可能已经产生副作用，同样保留现场等待核对。
+    // 导入历史不写轮次事件、不是未决任务；延迟补写的 historical 旧错误不作结算。
+    // 已被后续已结算轮次越过的旧未决证据不再拦截（用户已手动继续）。
+    type Settlement = {
+      type: string;
+      interrupted: number | string | null;
+      outcomeStatus: string | null;
+      errorCategory: string | null;
+    };
+    const settlementColumns = `type, json_extract(payload_json,'$.interrupted') AS interrupted,
+              json_extract(payload_json,'$.outcomeStatus') AS outcomeStatus,
+              json_extract(payload_json,'$.errorCategory') AS errorCategory`;
+    const settlementKind = `(type='turn_completed'
+         OR (type='turn_error' AND json_extract(payload_json,'$.historical') IS NOT 1
+           AND json_extract(payload_json,'$.historical') IS NOT 'true'))`;
+    const anchor = store.get<{ seq: number; type: string; turnId: string | null }>(
+      `SELECT seq, type,
+              CASE WHEN typeof(json_extract(payload_json,'$.turnId'))='text'
+                THEN json_extract(payload_json,'$.turnId') END AS turnId
+       FROM events
+       WHERE session_id=? AND (
+         (type='user_message' AND json_extract(payload_json,'$.imported') IS NOT 1
+           AND json_extract(payload_json,'$.imported') IS NOT 'true')
+         OR type='turn_started'
+       )
+       ORDER BY seq DESC LIMIT 1`,
+      sessionId,
+    );
+    const settlement = anchor?.turnId
+      ? store.get<Settlement>(
+        `SELECT ${settlementColumns} FROM events
+         WHERE session_id=? AND seq>? AND json_extract(payload_json,'$.turnId')=?
+           AND ${settlementKind}
+         ORDER BY seq DESC LIMIT 1`,
+        sessionId, anchor.seq, anchor.turnId,
+      )
+      : store.get<Settlement>(
+        `SELECT ${settlementColumns} FROM events
+         WHERE session_id=? AND seq>? AND ${settlementKind}
+         ORDER BY seq DESC LIMIT 1`,
+        sessionId, anchor?.seq ?? 0,
+      );
+    if (anchor && !settlement) {
+      return anchor.type === 'turn_started'
+        ? '应用已重启，上一轮已中断，请核对后继续队列'
+        : '应用已重启，上一条消息已落库但轮次未结算，请核对后继续队列';
+    }
+    if (settlement?.type === 'turn_error'
+      && (settlement.interrupted === 1 || settlement.interrupted === 'true')) {
+      return '应用已重启，上一轮已中断，请核对后继续队列';
+    }
+    if (settlement?.type === 'turn_error'
+      && (settlement.outcomeStatus === 'outcome_unknown' || settlement.errorCategory === 'outcome_unknown')) {
+      return '应用已重启，上一轮结果待核对（outcome_unknown），请核对后继续队列';
+    }
+    if (anchor?.turnId) {
+      // 无锚结算（预启动失败等）若发生在最新轮次之后且结果未决，同样是最新未决证据；
+      // 已锚定旧轮次的补写结算不属于此类，不得覆盖上面的同轮次对账结论。
+      const unanchored = store.get<Settlement>(
+        `SELECT ${settlementColumns} FROM events
+         WHERE session_id=? AND seq>? AND ${settlementKind}
+           AND NOT EXISTS (
+             SELECT 1 FROM events AS anchored
+             WHERE anchored.session_id=events.session_id
+               AND anchored.type IN ('user_message','turn_started')
+               AND json_extract(anchored.payload_json,'$.turnId')
+                 = json_extract(events.payload_json,'$.turnId')
+           )
+         ORDER BY seq DESC LIMIT 1`,
+        sessionId, anchor.seq,
+      );
+      if (unanchored?.type === 'turn_error'
+        && (unanchored.interrupted === 1 || unanchored.interrupted === 'true')) {
+        return '应用已重启，上一轮已中断，请核对后继续队列';
+      }
+      if (unanchored?.type === 'turn_error'
+        && (unanchored.outcomeStatus === 'outcome_unknown' || unanchored.errorCategory === 'outcome_unknown')) {
+        return '应用已重启，上一轮结果待核对（outcome_unknown），请核对后继续队列';
+      }
+    }
+    if (store.agentTasks(sessionId).some(task =>
+      (task.status === 'queued' || task.status === 'running') && task.mode === 'workspace_write')) {
+      return '应用已重启，仍有可写后台任务，请等待完成或确认后继续';
+    }
+    return null;
   }
 
   /** 本轮已经结束却仍未注入的引导：了结它们的记录。队列条保留，由用户转为排队或撤回。 */
@@ -446,7 +649,7 @@ export class MessageQueues {
     return input.content;
   }
 
-  /** K02：只有本次队首失败实际设置了当前暂停，且移除时暂停来源与队首仍严格匹配，才允许自动恢复。 */
+  /** K02：只有本次队首失败/临时阻塞实际设置了当前暂停，且队首变化时暂停来源与旧队首仍严格匹配，才允许自动恢复。 */
   private reconcilePauseAfterHeadRemoved(
     sessionId: string,
     q: MessageQueue,
@@ -458,7 +661,7 @@ export class MessageQueues {
       || !q.items.length
       || q.items[0]?.id === prevHeadId
       || !q.paused
-      || pauseMeta.kind !== 'head_failure'
+      || (pauseMeta.kind !== 'head_failure' && pauseMeta.kind !== 'retryable_blocker')
       || pauseMeta.itemId !== prevHeadId
     ) {
       return { cleared: false, nextPauseMeta: pauseMeta };
@@ -564,7 +767,7 @@ export class MessageQueues {
     // 先完成容量预检，再让队列、DAG 需求/取消、入队历史及关联执行取消在同一事务里一起生效。
     this.checkCapacity(q);
     let clearedFailurePause = false;
-    if (change.op === 'remove') {
+    if (change.op === 'remove' || change.op === 'move') {
       const reconciled = this.reconcilePauseAfterHeadRemoved(id, q, prevHeadId, nextPauseMeta);
       clearedFailurePause = reconciled.cleared;
       nextPauseMeta = reconciled.nextPauseMeta;
@@ -616,7 +819,7 @@ export class MessageQueues {
   // 仅在上一轮释放会话与仓库锁后，或用户主动继续时尝试一次。
   advance(id: string, manual = false) {
     if (this.options.priority?.pending(id)) return void this.options.priority.settle(id);
-    const q = this.get(id);
+    const { queue: q, pauseMeta } = this.getWithPauseMeta(id);
     this.missInstructions(id, q);
     const guidance = this.options.guidance?.queueBlock(id);
     const waiting = this.waitingGuidance.get(id);
@@ -627,7 +830,14 @@ export class MessageQueues {
       q.paused = result === 'delivered' ? null : guidanceUnconfirmedPause;
       this.save(q, true, { kind: result === 'delivered' ? null : 'guidance_unconfirmed', itemId: null });
     }
-    if (q.paused || !q.items.length) return;
+    if (q.paused) {
+      // 临时阻塞自愈：暂停绑定队首未变才先持久化清除，再走下方全部原闸门
+      // （guidance/targetTurn/isBusy/权限/审批）；队首不匹配或已被手动/审批覆盖则保持暂停。
+      if (pauseMeta.kind !== 'retryable_blocker' || !q.items.length || pauseMeta.itemId !== q.items[0]?.id) return;
+      q.paused = null;
+      this.save(q, true, { kind: null, itemId: null });
+    }
+    if (!q.items.length) return;
     if (guidance) {
       const key = `${id}:${guidance.requestId}:${guidance.revision}`;
       if (guidance.state === 'pending' || guidance.state === 'accepted') {
@@ -682,11 +892,7 @@ export class MessageQueues {
         }
         // 外部会话续接的最终核对在启动微任务内完成；未落用户消息时暂停同一队首，
         // 避免本轮结束后自动推进又把必然失败的请求连续重试。
-        if (current.items[0]?.id === head.id) {
-          const message = apiError(error).message;
-          const isApproval = message === approval;
-          this.pause(id, message, isApproval ? { kind: 'approval' } : { kind: 'head_failure', itemId: head.id });
-        }
+        if (current.items[0]?.id === head.id) this.pauseHeadFailure(id, head.id, error);
       }, undefined, {
         ...(head.executionRunId ? { executionRunId: head.executionRunId, queueItemId: head.id } : {}),
         ...(head.queuedAt ? { queuedAt: head.queuedAt } : {}),
@@ -718,9 +924,7 @@ export class MessageQueues {
       this.notify(this.get(id));
     } catch (error) {
       this.starting.delete(id);
-      const message = apiError(error).message;
-      const isApproval = message === approval;
-      this.pause(id, message, isApproval ? { kind: 'approval' } : { kind: 'head_failure', itemId: head.id });
+      this.pauseHeadFailure(id, head.id, error);
     }
   }
 
