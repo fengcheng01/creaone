@@ -3752,14 +3752,20 @@ export class Store extends DatabaseConnection {
       let text = typeof row.text === 'string' ? row.text : '';
       if (includeToolOutput && row.type === 'tool_result' && typeof row.payloadJson === 'string') {
         try {
-          const payload = JSON.parse(row.payloadJson) as { summary?: unknown; output?: unknown };
+          const payload = JSON.parse(row.payloadJson) as Record<string, unknown>;
           const summary = typeof payload.summary === 'string' ? payload.summary : '';
           const output = payload.output === undefined
             ? ''
             : typeof payload.output === 'string'
               ? payload.output
               : JSON.stringify(payload.output);
-          text = [summary, output].filter(Boolean).join('\n');
+          const metadata = ['ok', 'code', 'failureReason', 'timedOut', 'exitCode', 'exit_code', 'status', 'durationMs']
+            .flatMap(key => {
+              const value = payload[key];
+              if (value === undefined) return [];
+              return [`${key}=${typeof value === 'string' ? value : JSON.stringify(value)}`];
+            });
+          text = [...metadata, summary, output].filter(Boolean).join('\n');
         } catch {
           text = '';
         }
