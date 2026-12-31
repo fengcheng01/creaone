@@ -1132,6 +1132,7 @@ export class AcpAdapter implements HarnessAdapter {
     if (!executable) throw new ApiError(40001, '未找到 ACP 引擎程序，请检查命令和路径');
     const approvals = new AbortController();
     const approvalSignal = AbortSignal.any([signal, approvals.signal]);
+    const promptSignal = new AbortController();
     const calls = new Map<string, ToolCall>();
     const approvedCalls = new Map<string, string>();
     const depth = request.depth ?? 0;
@@ -1157,6 +1158,7 @@ export class AcpAdapter implements HarnessAdapter {
     const eventCounts: Record<string, number> = {};
     let observedAcpModelId = '';
     let promptIdleTimeout: PausableTimeout | undefined;
+    let wakeToolWait: (() => void) | undefined;
     const emitOutcome = (stopReason?: string, isError?: boolean, stderrSummary?: string) => {
       callbacks.reportOutcome?.({
         confirmedStarted: hasText || sawTool || effectiveReasoningLength > 0,
@@ -1228,6 +1230,7 @@ export class AcpAdapter implements HarnessAdapter {
             promptIdleTimeout?.reset();
             markDelivered();
             this.update(calls, trackedCallbacks, update, cwd, workerAssessmentRoot, depth > 0, approvedCalls);
+            wakeToolWait?.();
           }
         }
       },
@@ -1248,7 +1251,11 @@ export class AcpAdapter implements HarnessAdapter {
         if (!prompting || params.sessionId !== sessionId) return cancelled;
         return this.approve(params, calls, trackedCallbacks, request, localMcp, approvalSignal, approvedCalls);
       },
-      closed: () => { if (prompting) approvals.abort(); },
+      closed: error => {
+        if (!prompting) return;
+        approvals.abort();
+        promptSignal.abort(error);
+      },
     };
     let rpc: JsonRpcStdio | undefined;
     let canPool = false;
@@ -1509,7 +1516,6 @@ export class AcpAdapter implements HarnessAdapter {
       signal.throwIfAborted();
       const connection = rpc!;
       void activeRpc;
-      const promptSignal = new AbortController();
       promptIdleTimeout = new PausableTimeout(promptTimeout,
         () => promptSignal.abort(new ApiError(50001,
           `等待引擎响应超时：引擎已连续 ${Math.max(1, Math.round(promptTimeout / 60_000))} 分钟没有任何输出`)));
@@ -1575,8 +1581,33 @@ export class AcpAdapter implements HarnessAdapter {
         const promptResult = object(accepted);
         signal.throwIfAborted();
         const stopReason = string(promptResult.stopReason);
-        safeToPool = !signal.aborted && (!stopReason || stopReason === 'end_turn') &&
-          [...calls.values()].every(call => call.finished === true);
+        const normalStop = !stopReason || stopReason === 'end_turn';
+        const toolsSettled = () => [...calls.values()].every(call => call.finished === true);
+        if (normalStop && !toolsSettled()) {
+          while (!toolsSettled()) {
+            await new Promise<void>((resolve, reject) => {
+              if (promptSignal.signal.aborted) {
+                reject(promptSignal.signal.reason);
+                return;
+              }
+              const cleanup = () => {
+                promptSignal.signal.removeEventListener('abort', onAbort);
+                if (wakeToolWait === wake) wakeToolWait = undefined;
+              };
+              const wake = () => {
+                cleanup();
+                resolve();
+              };
+              const onAbort = () => {
+                cleanup();
+                reject(promptSignal.signal.reason);
+              };
+              wakeToolWait = wake;
+              promptSignal.signal.addEventListener('abort', onAbort, { once: true });
+            });
+          }
+        }
+        safeToPool = !signal.aborted && !promptSignal.signal.aborted && normalStop && toolsSettled();
         const usage = object(promptResult.usage);
         if (typeof usage.inputTokens === 'number' && typeof usage.outputTokens === 'number') {
           const cacheRead =
