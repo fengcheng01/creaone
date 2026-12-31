@@ -262,7 +262,11 @@ test('主会话中止会关闭全部在途子代理并记录完成状态', { tim
   assert.equal(events.at(-1).data.finishReason, 'aborted');
   const completed = events.filter(event => event.type === 'subagent_completed');
   assert.equal(completed.length, 2);
-  assert.ok(completed.every(event => !event.data.ok && event.data.summary.includes('中止')));
+  assert.ok(completed.every(event => !event.data.ok && event.data.status === 'cancelled' && event.data.summary.includes('中止')));
+  const history = await api(route + '/events');
+  const histDone = history.filter(event => event.type === 'subagent_completed');
+  assert.equal(histDone.length, 2);
+  assert.ok(histDone.every(event => !event.payload.ok && event.payload.status === 'cancelled'));
   await closed.promise;
 });
 
@@ -511,4 +515,27 @@ test('P2-1：截断后空 stop 标为 partial；超长摘要标为 completed + s
   assert.equal(hist2?.status, 'completed');
   assert.equal(hist2?.summaryTruncated, true);
   assert.equal(hist2?.result, longText);
+
+  // 3) 供应商失败：status=failed、ok=false，实时与历史一致
+  const case3 = await setup(t, async ({ body, write }) => {
+    if (isSubagent(body)) {
+      write({}, 'error');
+      return true;
+    }
+    if (!body.messages.some(message => message.role === 'tool')) {
+      writeToolCalls(write, spawn('调研', '触发供应商失败'));
+    } else {
+      write({ content: '主代理已处理失败结果' }, 'stop');
+    }
+    return true;
+  });
+  const live3 = await case3.connect();
+  await case3.api(case3.route + '/messages', 'POST', { content: '组织一次只读子代理调研验证失败状态' });
+  const events3 = await collect(live3);
+  const done3 = events3.find(event => event.type === 'subagent_completed')?.data;
+  assert.equal(done3?.ok, false);
+  assert.equal(done3?.status, 'failed');
+  const hist3 = (await case3.api(case3.route + '/events')).find(event => event.type === 'subagent_completed')?.payload;
+  assert.equal(hist3?.ok, false);
+  assert.equal(hist3?.status, 'failed');
 });
