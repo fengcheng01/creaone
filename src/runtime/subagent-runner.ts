@@ -137,45 +137,146 @@ export async function runSubagent(model: LanguageModel, { role, task }: z.infer<
     };
     const systemTokens = estimateTokens(system);
     const toolTokens = toolDefinitionCost(tools);
-    const compactMessagesForBudget = () => {
-      // 1) 先压缩较早的 tool-result 输出（保留最近两条消息完整）。
-      let changed = false;
+    const measureInput = (candidateMessages: readonly ModelMessage[] = messages) => estimateRequestFootprint({
+      systemTokens, toolTokens, messages: candidateMessages,
+      contextWindow: scope.windowSpec?.contextWindow,
+      budgetMode: scope.windowSpec?.budgetMode,
+      maxInputTokens: scope.windowSpec?.maxInputTokens,
+      maxOutputTokens: scope.windowSpec?.maxOutputTokens,
+    }).inputTokens;
+    const shrinkToolResultOutput = (part: Extract<Exclude<ModelMessage['content'], string>[number], { type: 'tool-result' }>, aggressive: boolean) => {
+      const placeholder = '[较早的工具输出已按单次输入预算裁剪；关键结论已保留在后续文本]';
+      const shortPlaceholder = '[工具输出已裁剪]';
+      const serialized = JSON.stringify(part.output ?? '');
+      if (serialized.length <= (aggressive ? 64 : 256)) return null;
+      if (aggressive && part.output && typeof part.output === 'object' && 'type' in part.output && part.output.type === 'text') {
+        const value = String(part.output.value ?? '');
+        if (value === shortPlaceholder) return null;
+        if (value.length > 360) {
+          const half = Math.max(80, Math.floor(value.length / 4));
+          const compacted = value.slice(0, half) + '\n…（已裁剪）…\n' + value.slice(-half);
+          return { ...part, output: { type: 'text' as const, value: compacted } };
+        }
+        return { ...part, output: { type: 'text' as const, value: shortPlaceholder } };
+      }
+      if (part.output && typeof part.output === 'object' && 'type' in part.output && part.output.type === 'text' &&
+          (part.output.value === placeholder || part.output.value === shortPlaceholder)) {
+        return null;
+      }
+      return {
+        ...part,
+        output: { type: 'text' as const, value: aggressive ? shortPlaceholder : placeholder },
+      };
+    };
+    const compactMessagesOnce = (currentTokens: number): { compacted: boolean; tokens: number } => {
+      const beforeSerialized = JSON.stringify(messages);
+      const acceptIfSmaller = (candidate: ModelMessage[]) => {
+        const candidateTokens = measureInput(candidate);
+        if (candidateTokens >= currentTokens) return null;
+        if (JSON.stringify(candidate) === beforeSerialized) return null;
+        messages.splice(0, messages.length, ...candidate);
+        return { compacted: true, tokens: candidateTokens };
+      };
+
+      // 1) 先压缩较早的 tool-result 输出（保留最近两条消息完整及 tool-call/tool-result 配对）。
       for (let i = 0; i < Math.max(0, messages.length - 2); i++) {
         const msg = messages[i];
         if (msg.role !== 'tool') continue;
+        let modified = false;
         const nextContent = msg.content.map(part => {
           if (part.type !== 'tool-result') return part;
-          const serialized = JSON.stringify(part.output ?? '');
-          if (serialized.length <= 256) return part;
-          changed = true;
-          return {
-            ...part,
-            output: { type: 'text' as const, value: '[较早的工具输出已按单次输入预算裁剪；关键结论已保留在后续文本]' },
-          };
+          const next = shrinkToolResultOutput(part, false);
+          if (!next) return part;
+          modified = true;
+          return next;
         });
-        if (changed) {
-          messages[i] = { ...msg, content: nextContent };
-          return true;
-        }
+        if (!modified) continue;
+        const candidate = messages.slice();
+        candidate[i] = { ...msg, content: nextContent };
+        const accepted = acceptIfSmaller(candidate);
+        if (accepted) return accepted;
       }
-      // 2) 若仍超窗，折叠较早的续写对话轮次，仅保留原始任务与已生成正文的紧凑摘要。
+
+      // 2) 若仍超窗，在安全配对边界折叠较早的续写轮次，摘要长度按单调递减档位尝试。
       if (messages.length > 3) {
         const originalTask = messages[0];
-        const keptTail = messages.slice(-2);
+        let tailStart = Math.max(1, messages.length - 2);
+        // 避免拆散 assistant(tool-call) 与紧随其后的 tool(tool-result) 配对。
+        if (messages[tailStart]?.role === 'tool' && tailStart > 1 && messages[tailStart - 1]?.role === 'assistant') {
+          tailStart -= 1;
+        }
+        const keptTail = messages.slice(tailStart);
         const retainedText = fullText.trim();
-        const compactedExcerpt = retainedText.length > 1600
-          ? retainedText.slice(0, 800) + '\n…（中间已生成内容已省略以控制单次输入窗口）…\n' + retainedText.slice(-800)
-          : retainedText;
-        messages.splice(
-          0,
-          messages.length,
-          originalTask,
-          ...(compactedExcerpt ? [{ role: 'assistant' as const, content: compactedExcerpt }] : []),
-          ...keptTail,
-        );
-        return true;
+        for (const maxExcerpt of [1600, 600, 200, 0]) {
+          let excerpt = '';
+          if (maxExcerpt > 0 && retainedText) {
+            const half = Math.floor(maxExcerpt / 2);
+            excerpt = retainedText.length > maxExcerpt
+              ? retainedText.slice(0, half) + '\n…（中间内容已省略以控制输入窗口）…\n' + retainedText.slice(-half)
+              : retainedText;
+          }
+          const candidate: ModelMessage[] = [
+            originalTask,
+            ...(excerpt ? [{ role: 'assistant' as const, content: excerpt }] : []),
+            ...keptTail,
+          ];
+          const accepted = acceptIfSmaller(candidate);
+          if (accepted) return accepted;
+        }
       }
-      return false;
+
+      // 3) 尾部 tool-result 过大时，保留配对并缩减输出正文。
+      for (let i = messages.length - 1; i >= 1; i--) {
+        const msg = messages[i];
+        if (msg.role !== 'tool') continue;
+        let modified = false;
+        const nextContent = msg.content.map(part => {
+          if (part.type !== 'tool-result') return part;
+          const next = shrinkToolResultOutput(part, true);
+          if (!next) return part;
+          modified = true;
+          return next;
+        });
+        if (!modified) continue;
+        const candidate = messages.slice();
+        candidate[i] = { ...msg, content: nextContent };
+        const accepted = acceptIfSmaller(candidate);
+        if (accepted) return accepted;
+      }
+
+      // 4) 尾部续写 assistant 文本本身超窗时，仅缩短请求副本保留末尾锚点（fullText 仍保留完整正文）。
+      for (let i = messages.length - 1; i >= 1; i--) {
+        const msg = messages[i];
+        if (msg.role !== 'assistant') continue;
+        if (typeof msg.content === 'string' && msg.content.length > 160) {
+          const keep = Math.max(80, Math.floor(msg.content.length / 2));
+          const prefix = '…（前段已省略）…\n';
+          if (prefix.length + keep < msg.content.length) {
+            const candidate = messages.slice();
+            candidate[i] = { ...msg, content: prefix + msg.content.slice(-keep) };
+            const accepted = acceptIfSmaller(candidate);
+            if (accepted) return accepted;
+          }
+        } else if (Array.isArray(msg.content)) {
+          let modified = false;
+          const nextContent = msg.content.map(part => {
+            if (part.type !== 'text' || part.text.length <= 160) return part;
+            const keep = Math.max(80, Math.floor(part.text.length / 2));
+            const prefix = '…（前段已省略）…\n';
+            if (prefix.length + keep >= part.text.length) return part;
+            modified = true;
+            return { ...part, text: prefix + part.text.slice(-keep) };
+          });
+          if (modified) {
+            const candidate = messages.slice();
+            candidate[i] = { ...msg, content: nextContent };
+            const accepted = acceptIfSmaller(candidate);
+            if (accepted) return accepted;
+          }
+        }
+      }
+
+      return { compacted: false, tokens: currentTokens };
     };
     const subBudgetCtx: TaskBudgetContext | undefined = scope.budgetContext
       ? {
@@ -204,18 +305,16 @@ export async function runSubagent(model: LanguageModel, { role, task }: z.infer<
         releaseSlot = await scope.acquireSlot(signal);
         signal.throwIfAborted();
         const spec = scope.windowSpec;
-        const measureInput = () => estimateRequestFootprint({
-          systemTokens, toolTokens, messages,
-          contextWindow: spec?.contextWindow,
-          budgetMode: spec?.budgetMode,
-          maxInputTokens: spec?.maxInputTokens,
-          maxOutputTokens: spec?.maxOutputTokens,
-        }).inputTokens;
         let estimatedInput = measureInput();
         let budget = resolveSingleRequestBudget(spec, estimatedInput);
-        // P1-3：单次输入超出模型上限（含独立输入上限 maxInputTokens）时先压缩，重算后再决定继续或保留部分结果。
-        while (!budget.ok && compactMessagesForBudget()) {
-          estimatedInput = measureInput();
+        // P0-1 / P1-3：单次输入超窗时仅接受严格缩小占用的候选压缩，并在每轮让出事件循环以响应取消与并行任务。
+        while (!budget.ok) {
+          signal.throwIfAborted();
+          await new Promise<void>(resolve => setImmediate(resolve));
+          signal.throwIfAborted();
+          const next = compactMessagesOnce(estimatedInput);
+          if (!next.compacted) break;
+          estimatedInput = next.tokens;
           budget = resolveSingleRequestBudget(spec, estimatedInput);
         }
         if (!budget.ok) {
@@ -322,7 +421,7 @@ export async function runSubagent(model: LanguageModel, { role, task }: z.infer<
   } catch (error) {
     summary = signal.aborted ? '子代理已随主会话中止' : apiError(error).message;
     if (signal.aborted) signal.throwIfAborted();
-    throw new ApiError(50001, summary);
+    throw error instanceof ApiError ? error : new ApiError(50001, summary);
   } finally {
     const trimmedResult = fullText.trim();
     const summaryTruncated = trimmedResult.length > 8000;

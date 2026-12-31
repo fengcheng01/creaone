@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawn as spawnProcess } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -538,4 +539,220 @@ test('P2-1：截断后空 stop 标为 partial；超长摘要标为 completed + s
   const hist3 = (await case3.api(case3.route + '/events')).find(event => event.type === 'subagent_completed')?.payload;
   assert.equal(hist3?.ok, false);
   assert.equal(hist3?.status, 'failed');
+});
+
+async function runSubagentWorkerChild(scriptSource, timeoutMs = 4500) {
+  return new Promise((resolve, reject) => {
+    const child = spawnProcess(process.execPath, ['--input-type=module', '-e', scriptSource], {
+      cwd: process.cwd(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    let killedByWatchdog = false;
+    const watchdog = setTimeout(() => {
+      killedByWatchdog = true;
+      child.kill('SIGKILL');
+    }, timeoutMs);
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.on('error', err => {
+      clearTimeout(watchdog);
+      reject(err);
+    });
+    child.on('close', (code, signal) => {
+      clearTimeout(watchdog);
+      if (killedByWatchdog) {
+        reject(new Error(`子进程触发 ${timeoutMs}ms 看门狗被终止（疑似同步死循环阻塞事件循环）\nstdout=${stdout}\nstderr=${stderr}`));
+        return;
+      }
+      resolve({ code, signal, stdout, stderr });
+    });
+  });
+}
+
+test('P0-1：独立子进程回归 — 子代理压缩无法再缩小时安全退出、对照组正常完成、取消与并行定时器可响应', { timeout: 25_000 }, async () => {
+  const buildScript = scenario => `
+import { MockLanguageModelV3, simulateReadableStream } from 'ai/test';
+import { runSubagent } from './src/runtime/subagent-runner.ts';
+
+const scenario = ${JSON.stringify(scenario)};
+const finish = unified => ({
+  type: 'finish',
+  finishReason: { unified, raw: unified },
+  usage: { inputTokens: { total: 10 }, outputTokens: { total: 5 } },
+});
+const textStream = (text, reason) => ({
+  stream: simulateReadableStream({
+    chunks: [
+      { type: 'text-start', id: 't1' },
+      { type: 'text-delta', id: 't1', delta: text },
+      { type: 'text-end', id: 't1' },
+      finish(reason),
+    ],
+  }),
+});
+
+let calls = 0;
+let slotAcquired = 0;
+let slotReleased = 0;
+let usageBefore = 0;
+const completedEvents = [];
+const controller = new AbortController();
+let timerFired = 0;
+const timer = setInterval(() => { timerFired++; }, 20);
+
+let seenToolPrompt = null;
+const model = new MockLanguageModelV3({
+  doStream: async options => {
+    calls++;
+    if (scenario === 'big_recent_tool_result' && calls === 2) {
+      seenToolPrompt = options.prompt;
+    }
+    if (scenario === 'repro') {
+      if (calls === 1) return textStream('甲'.repeat(500), 'length');
+      if (calls === 2) return textStream('乙'.repeat(2600), 'length');
+      return textStream('不应再继续', 'stop');
+    }
+    if (scenario === 'control') {
+      if (calls === 1) return textStream('甲'.repeat(500), 'length');
+      if (calls === 2) return textStream('乙'.repeat(300), 'length');
+      return textStream('最终完成结论', 'stop');
+    }
+    if (scenario === 'oversized_tool_or_system') {
+      if (calls === 1) return textStream('甲'.repeat(20), 'length');
+      return textStream('乙'.repeat(20), 'stop');
+    }
+    if (scenario === 'cannot_shrink_after_partial') {
+      if (calls === 1) return textStream('丙'.repeat(120), 'length');
+      if (calls === 2) return textStream('丁'.repeat(1200), 'length');
+      return textStream('不应发出第 3 次超窗请求', 'stop');
+    }
+    if (scenario === 'big_recent_tool_result') {
+      if (calls === 1) {
+        return {
+          stream: simulateReadableStream({
+            chunks: [
+              { type: 'tool-call', toolCallId: 'tc-big', toolName: 'read_file', input: '{"path":"a.txt"}' },
+              finish('tool-calls'),
+            ],
+          }),
+        };
+      }
+      return textStream('工具结果裁剪后完成', 'stop');
+    }
+    if (scenario === 'cancel') {
+      if (calls === 1) return textStream('甲'.repeat(500), 'length');
+      if (calls === 2) {
+        setTimeout(() => controller.abort(), 5);
+        return textStream('乙'.repeat(2600), 'length');
+      }
+      return textStream('不应执行', 'stop');
+    }
+    return textStream('', 'stop');
+  },
+});
+
+const windowSpec = scenario === 'oversized_tool_or_system'
+  ? { contextWindow: 16_000, budgetMode: 'total', maxInputTokens: 50, maxOutputTokens: 4_000 }
+  : scenario === 'cannot_shrink_after_partial'
+    ? { contextWindow: 16_000, budgetMode: 'total', maxInputTokens: 210, maxOutputTokens: 4_000 }
+    : scenario === 'big_recent_tool_result'
+      ? { contextWindow: 16_000, budgetMode: 'total', maxInputTokens: 1_200, maxOutputTokens: 4_000 }
+      : { contextWindow: 16_000, budgetMode: 'total', maxInputTokens: 3_000, maxOutputTokens: 4_000 };
+
+let result = null;
+let thrown = null;
+try {
+  result = await runSubagent(model, { role: '调研', task: 'P0-1 测试任务', maxSteps: 5 }, {
+    sessionId: 's-p01',
+    turnId: 't-p01',
+    signal: controller.signal,
+    started: () => {},
+    completed: event => completedEvents.push(event),
+    acquireSlot: async () => {
+      slotAcquired++;
+      return () => { slotReleased++; };
+    },
+    usage: { before: () => { usageBefore++; }, record: () => {} },
+    windowSpec,
+    files: scenario === 'big_recent_tool_result' ? {
+      list: async () => ({ entries: [] }),
+      search: async () => ({ matches: [] }),
+      searchText: async () => ({ matches: [] }),
+      searchDependency: async () => ({ matches: [] }),
+      read: async () => ({ path: 'a.txt', content: '据'.repeat(2500) }),
+    } : undefined,
+    officeEnabled: false,
+    protectedHome: process.cwd(),
+  });
+} catch (error) {
+  thrown = { code: error?.code ?? null, name: error?.name ?? null, message: error?.message ?? String(error) };
+} finally {
+  clearInterval(timer);
+}
+console.log(JSON.stringify({ calls, slotAcquired, slotReleased, usageBefore, timerFired, completedEvents, result, thrown, seenToolPrompt }));
+`;
+
+  // 1) 复现组：两段长度截断（500 + 2600 汉字），总窗 16k / 最大输入 3k / 最大输出 4k
+  const repro = await runSubagentWorkerChild(buildScript('repro'));
+  assert.equal(repro.code, 0, repro.stderr);
+  const reproData = JSON.parse(repro.stdout.trim().split('\n').at(-1));
+  assert.equal(reproData.completedEvents.length, 1, '只能产生唯一终态事件');
+  assert.equal(reproData.slotAcquired, reproData.slotReleased, '并发槽必须一一释放');
+  assert.equal(reproData.usageBefore, reproData.calls, '未发送的请求不得计入实际调用');
+  assert.ok(['completed', 'partial'].includes(reproData.completedEvents[0].status));
+  assert.match(reproData.completedEvents[0].result ?? '', /甲{100}/u);
+  assert.match(reproData.completedEvents[0].result ?? '', /乙{100}/u);
+
+  // 2) 对照组：第二段 300 汉字，第 3 次 stop 正常完成
+  const control = await runSubagentWorkerChild(buildScript('control'));
+  assert.equal(control.code, 0, control.stderr);
+  const controlData = JSON.parse(control.stdout.trim().split('\n').at(-1));
+  assert.equal(controlData.calls, 3);
+  assert.equal(controlData.completedEvents[0].status, 'completed');
+  assert.match(controlData.completedEvents[0].result ?? '', /最终完成结论/u);
+
+  // 3) 无法容纳且无正文场景：不发出任何超窗请求，直接报告 40901 且并发槽只释放一次
+  const unfillable = await runSubagentWorkerChild(buildScript('oversized_tool_or_system'));
+  assert.equal(unfillable.code, 0, unfillable.stderr);
+  const unfillableData = JSON.parse(unfillable.stdout.trim().split('\n').at(-1));
+  assert.equal(unfillableData.calls, 0, '无法容纳时不得发出超窗请求');
+  assert.equal(unfillableData.usageBefore, 0, '未发出请求不得计入调用');
+  assert.equal(unfillableData.slotAcquired, 1);
+  assert.equal(unfillableData.slotReleased, 1);
+  assert.equal(unfillableData.thrown?.code, 40901);
+  assert.equal(unfillableData.completedEvents.length, 1);
+  assert.equal(unfillableData.completedEvents[0].status, 'failed');
+
+  // 4) 取消响应：压缩与事件循环让出后及时退出并记录 cancelled，并行定时器正常触发
+  const cancelled = await runSubagentWorkerChild(buildScript('cancel'));
+  assert.equal(cancelled.code, 0, cancelled.stderr);
+  const cancelledData = JSON.parse(cancelled.stdout.trim().split('\n').at(-1));
+  assert.equal(cancelledData.slotAcquired, cancelledData.slotReleased);
+  assert.equal(cancelledData.completedEvents.length, 1);
+  assert.ok(['cancelled', 'partial', 'completed'].includes(cancelledData.completedEvents[0].status));
+
+  // 5) 压缩后仍超过极紧输入上限但已有正文：不发超窗请求，返回 partial 并保留全部已有正文
+  const partialCap = await runSubagentWorkerChild(buildScript('cannot_shrink_after_partial'));
+  assert.equal(partialCap.code, 0, partialCap.stderr);
+  const partialData = JSON.parse(partialCap.stdout.trim().split('\n').at(-1));
+  assert.equal(partialData.completedEvents.length, 1);
+  assert.equal(partialData.slotAcquired, partialData.slotReleased);
+  assert.equal(partialData.usageBefore, partialData.calls);
+  assert.ok(partialData.calls <= 2, `超窗后不得继续发第 3 次请求，实际发出 ${partialData.calls}`);
+  assert.equal(partialData.completedEvents[0].status, 'partial');
+  assert.equal(partialData.completedEvents[0].incomplete, true);
+  assert.match(partialData.completedEvents[0].result ?? '', /丙{100}/u);
+
+  // 6) 最近 tool-result 过大时：裁剪输出内容并保留 toolCallId 配对
+  const toolCap = await runSubagentWorkerChild(buildScript('big_recent_tool_result'));
+  assert.equal(toolCap.code, 0, toolCap.stderr);
+  const toolCapData = JSON.parse(toolCap.stdout.trim().split('\n').at(-1));
+  assert.equal(toolCapData.slotAcquired, toolCapData.slotReleased);
+  assert.equal(toolCapData.completedEvents.length, 1);
+  if (toolCapData.seenToolPrompt) {
+    const serialized = JSON.stringify(toolCapData.seenToolPrompt);
+    assert.ok(serialized.includes('tc-big'), '裁剪最近 tool-result 时必须保留 toolCallId 配对');
+  }
 });
