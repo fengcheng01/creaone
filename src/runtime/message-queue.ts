@@ -447,6 +447,84 @@ export class MessageQueues {
     }
   }
 
+  /**
+   * 重启后队列分级恢复：只自动继续无中断证据的普通消息队列。
+   * 扫描 restart 与 retryable_blocker 暂停逐队判定；合格先持久化清暂停再 advance(id,false)
+   * （非手动，权限等原闸门复检保留，启动失败按临时阻塞/head_failure 分类落暂停不自旋）；
+   * 不合格保持 restart 并把暂停文案更新为具体原因（retryable_blocker 转 restart），仅文案/分类变化时写库。
+   * 构造函数仍 fail-safe 全暂停，本方法幂等：已恢复的队列不再被扫描重复启动。
+   */
+  resumeAfterRestart() {
+    const rows = this.options.store.all<{ sessionId: string }>(
+      `SELECT session_id AS sessionId FROM session_queues
+       WHERE pause_kind IN ('restart','retryable_blocker') AND paused IS NOT NULL AND item_count>0
+       ORDER BY session_id`,
+    );
+    for (const { sessionId } of rows) {
+      try {
+        const { queue: q, pauseMeta } = this.getWithPauseMeta(sessionId);
+        if (!q.paused || !q.items.length
+          || (pauseMeta.kind !== 'restart' && pauseMeta.kind !== 'retryable_blocker')) continue;
+        const reason = this.restartResumeBlockReason(sessionId, q);
+        if (!reason) {
+          q.paused = null;
+          this.save(q, true, { kind: null, itemId: null });
+          this.advance(sessionId, false);
+        } else if (pauseMeta.kind !== 'restart' || q.paused !== reason) {
+          q.paused = reason;
+          this.save(q, true, { kind: 'restart', itemId: null });
+        }
+      } catch { /* 单队恢复判定失败保持原暂停，不能阻断其他会话与启动。 */ }
+    }
+  }
+
+  /**
+   * 返回重启后不能自动继续的具体原因；合格返回 null。全队列所有项一并判定，FIFO 不跳项：
+   * 任一项不合格整队保持人工。executionRun/workflow/dag 一期明确排除。
+   */
+  private restartResumeBlockReason(sessionId: string, q: MessageQueue): string | null {
+    const { store, hasPending, guidance, priority } = this.options;
+    if (q.items.some(item => item.kind !== 'message')) {
+      return '应用已重启，队列含编排任务，请确认后继续';
+    }
+    const items = q.items as MessageQueueMessageItem[];
+    if (items.some(item => item.targetTurnId)) {
+      return '应用已重启，队列含本轮补充，请核对后继续';
+    }
+    if (items.some(item => item.executionRunId)) {
+      return '应用已重启，队列含任务执行消息，请确认后继续';
+    }
+    const permissionMode = store.session(sessionId).permissionMode;
+    if (items.some(item => !item.input.permissionMode || item.input.permissionMode !== permissionMode)) {
+      return '应用已重启，队列消息权限与当前会话不一致，请确认后继续';
+    }
+    if (guidance?.queueBlock(sessionId)) {
+      return '应用已重启，外部引导结果待核对，请核对后继续队列';
+    }
+    if (priority?.pending(sessionId)) {
+      return '应用已重启，请先处理「停止当前轮并发送」后继续队列';
+    }
+    if (hasPending(sessionId)) {
+      return '应用已重启，需要审批，处理后请手动继续';
+    }
+    const latestTurn = store.get<{ type: string; interrupted: number | string | null }>(
+      `SELECT type, json_extract(payload_json,'$.interrupted') AS interrupted FROM events
+       WHERE session_id=? AND type IN ('turn_started','turn_completed','turn_error')
+       ORDER BY seq DESC LIMIT 1`,
+      sessionId,
+    );
+    if (latestTurn?.type === 'turn_started'
+      || (latestTurn?.type === 'turn_error'
+        && (latestTurn.interrupted === 1 || latestTurn.interrupted === 'true'))) {
+      return '应用已重启，上一轮已中断，请核对后继续队列';
+    }
+    if (store.agentTasks(sessionId).some(task =>
+      (task.status === 'queued' || task.status === 'running') && task.mode === 'workspace_write')) {
+      return '应用已重启，仍有可写后台任务，请等待完成或确认后继续';
+    }
+    return null;
+  }
+
   /** 本轮已经结束却仍未注入的引导：了结它们的记录。队列条保留，由用户转为排队或撤回。 */
   private missInstructions(sessionId: string, q: MessageQueue) {
     const { agent, guidance } = this.options;

@@ -1863,6 +1863,9 @@ export async function startRuntime({
     store.recoverInterruptedTurns();
     await orchestratorMcp.start();
     await idea.initialize();
+    // 全部恢复（中断轮次/审批/交接对账）完成后、listen 前分级恢复队列：
+    // 只有无中断证据的普通消息队列自动继续，其余保持 restart 人工确认。
+    queues.resumeAfterRestart();
     await listenLoopback(server, port);
     listeningPort = (server.address() as AddressInfo).port;
     scheduleIndex();
