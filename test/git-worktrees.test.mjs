@@ -91,3 +91,30 @@ test('主工作区被另一个 Git 仓库替换时仅清理工作树所属仓库
   assert.equal(git('branch', '--list', worktreeBranch), worktreeBranch);
   assert.equal(execFileSync('git', ['--git-dir', common, 'branch', '--list', worktreeBranch], { encoding: 'utf8' }).trim(), '');
 });
+
+test('A-4：任务分支仍被其他工作树检出时拒绝静默返回 cleaned 并保留专属引用', async t => {
+  const { GitWorktrees } = await import('../src/storage/git-worktrees.ts');
+  const { detectGitRepo } = await import('../src/storage/git-checkpoints.ts');
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-wt-checkedout-')));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const root = join(home, 'repo');
+  const otherWt = join(home, 'other-wt');
+  mkdirSync(root);
+  const g = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
+  g('init', '-q');
+  writeFileSync(join(root, 'a.txt'), '基线');
+  g('add', 'a.txt');
+  g('-c', 'core.hooksPath=.git/hooks', '-c', 'commit.gpgSign=false', '-c', 'user.name=CreaOne',
+    '-c', 'user.email=test@creaone.local', 'commit', '-q', '-m', 'init');
+  const trees = new GitWorktrees(join(home, 'data'));
+  const { worktreePath, worktreeBranch } = await trees.createWorktree(detectGitRepo(root), 'session', 'branch999');
+  // 模拟分支在别处仍被检出
+  g('worktree', 'add', '--detach', otherWt, 'HEAD');
+  execFileSync('git', ['-C', otherWt, 'checkout', '--ignore-other-worktrees', worktreeBranch], { stdio: 'ignore' });
+  await assert.rejects(
+    () => trees.removeWorktree(detectGitRepo(root), worktreePath, worktreeBranch),
+    err => err?.code === 40901 && /其他工作树检出/u.test(err.message),
+  );
+  // 基线引用必须保留供后续重试
+  assert.ok(g('for-each-ref', 'refs/creaone/worktree-bases'));
+});

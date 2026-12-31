@@ -2002,6 +2002,7 @@ export class OrchestratorEngine {
       const journal = new WriteJournal(this.store, this.options.home);
       let writeIds: string[] = [];
       let mergedFileStates: MergeFileState[] = [];
+      let finalized = false;
       try {
         const mergedFiles = await this.worktrees.mergeWorktree(repo, worktreePath, baseTree, force, {
           scope, expectedFiles,
@@ -2025,6 +2026,7 @@ export class OrchestratorEngine {
               });
               return row;
             });
+            finalized = true;
             if (result) this.options.publish('checkpoint_created', { sessionId, turnId: task.id, checkpoint: result });
           },
         });
@@ -2037,11 +2039,17 @@ export class OrchestratorEngine {
         catch { /* 采纳已经落盘；登记失败只影响验收卡，不改变合并结果。 */ }
         return { merged: true, task: payload.task, mergedFiles, mergedFileStates, ...(checkpointId && { checkpointId }) };
       } catch (error) {
-        // 合并异常可能发生在回退过程中，保留实际磁盘状态供核对，不单独重放合并步骤。
-        this.store.transaction(() => {
-          for (const writeId of writeIds) this.store.run("UPDATE file_writes SET needs_review=1 WHERE id=? AND status='prepared'", writeId);
-        });
-        await this.options.checkpoints.drop(checkpoint);
+        if (!finalized) {
+          // 合并异常可能发生在回退过程中，保留实际磁盘状态供核对，不单独重放合并步骤。
+          this.store.transaction(() => {
+            for (const writeId of writeIds) this.store.run("UPDATE file_writes SET needs_review=1 WHERE id=? AND status='prepared'", writeId);
+          });
+          try {
+            await this.options.checkpoints.drop(checkpoint);
+          } catch {
+            // drop 失败不得覆盖原始合并异常。
+          }
+        }
         throw error;
       }
     }).finally(() => this.merging.delete(taskId));

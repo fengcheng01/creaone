@@ -561,3 +561,51 @@ test('临时索引仍会复核时间相同的等长文件改写', async t => {
   assert.equal(git('show', after + ':a.txt'), 'new');
   assert.equal(git('show', ':a.txt'), 'old');
 });
+
+test('A-4：检查点新建 CAS、异常保留 beforeRef 且不覆原始错误、drop 保护已完成检查点与旧值 CAS', async t => {
+  const { GitCheckpoints } = await import('../src/storage/git-checkpoints.ts');
+  const { Store } = await import('../src/storage/db.ts');
+  const home = mkdtempSync(join(tmpdir(), 'creaone-a4-cp-'));
+  t.after(() => rmSync(home, { force: true, recursive: true }));
+  const root = join(home, 'repo');
+  const data = join(home, 'data');
+  mkdirSync(root);
+  const g = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
+  g('init', '-q');
+  writeFileSync(join(root, 'a.txt'), '初始');
+  const store = new Store(data);
+  t.after(() => store.close());
+  const sessionId = store.createSession({ workspaceId: store.workspaces()[0].id }).id;
+  const cp = new GitCheckpoints(store, data);
+
+  // 1. captureBefore 严格零 OID 新建 CAS：同 turnId 引用已存在时拒绝静默覆写
+  const existing = await cp.captureBefore(sessionId, 'turn-cas', 'codex', root);
+  await assert.rejects(() => cp.captureBefore(sessionId, 'turn-cas', 'codex', root));
+  assert.equal(g('rev-parse', '--verify', existing.beforeRef), existing.beforeTree);
+
+  // 2. captureAfter 写库异常时保留 beforeRef 与 DB 记录，且不覆盖原始异常
+  writeFileSync(join(root, 'a.txt'), '变更后');
+  const origComplete = store.completeCheckpoint.bind(store);
+  store.completeCheckpoint = () => { throw new Error('DB_COMPLETE_FAIL'); };
+  await assert.rejects(() => cp.captureAfter(existing), /DB_COMPLETE_FAIL/u);
+  store.completeCheckpoint = origComplete;
+  assert.equal(g('rev-parse', '--verify', existing.beforeRef), existing.beforeTree, '异常时必须保留 beforeRef');
+  assert.ok(store.checkpoint(existing.id), '异常时必须保留 DB 占位记录');
+  const afterRef = existing.beforeRef.replace(/before$/u, 'after');
+  assert.throws(() => g('rev-parse', '--verify', afterRef), '未落库的 afterRef 应已通过旧值 CAS 清理');
+
+  // 3. 正常完成后 drop() 拒绝误删已完成检查点
+  const done = await cp.captureAfter(existing);
+  assert.ok(done?.afterTree);
+  await cp.drop(done);
+  assert.ok(store.checkpoint(done.id), '已完成检查点不得被 drop() 删除');
+  assert.equal(g('rev-parse', '--verify', existing.beforeRef), existing.beforeTree);
+
+  // 4. 未完成检查点 drop() 使用旧值 CAS：引用被改为新 OID 时拒绝误删
+  const pending = await cp.captureBefore(sessionId, 'turn-cas-drop', 'codex', root);
+  writeFileSync(join(root, 'b.txt'), '新内容');
+  const newTree = await captureTree(root, root, { fromCurrentIndex: true });
+  g('update-ref', pending.beforeRef, newTree);
+  await assert.rejects(() => cp.drop(pending), /OID 与记录不一致/u);
+  assert.equal(g('rev-parse', '--verify', pending.beforeRef), newTree, '不得误删已被覆盖的新引用');
+});

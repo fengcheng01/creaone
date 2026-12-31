@@ -817,21 +817,24 @@ export class GitWorktrees {
             }
           }
         } else {
-          // 分支仍被其他工作树检出：保持原有非抛错语义，同时保留 baseRef 避免丢失归属锚点。
+          // A-4：分支仍被其他工作树检出时专属引用与基线锚点会被保留，必须显式报错而不能静默返回 cleaned。
           branchDeleteBlocked = true;
+          branchDeleteError = '分支仍被其他工作树检出';
         }
       }
-      // P07b：逐一删除专属引用并核验是否真正移除，锁冲突导致仍残留时显式抛 40901 保留重试记录。
+      // P07b/A-4：逐一以旧值 CAS 删除专属引用并核验是否残留，锁冲突或 OID 变化时显式抛 40901 保留重试记录。
       const refErrors: string[] = [];
       const deleteRefAndVerify = async (refName: string) => {
         const beforeOid = text(await git(cwd, [...gitDir, 'rev-parse', '--verify', refName], { allowFailure: true }));
         if (!beforeOid) return;
         try {
-          await git(cwd, [...gitDir, 'update-ref', '-d', refName]);
+          await git(cwd, [...gitDir, 'update-ref', '-d', refName, beforeOid]);
         } catch (err) {
           const afterOid = text(await git(cwd, [...gitDir, 'rev-parse', '--verify', refName], { allowFailure: true }));
-          if (afterOid) {
+          if (afterOid && afterOid === beforeOid) {
             refErrors.push(`${refName}: ${err instanceof Error ? err.message : String(err)}`);
+          } else if (afterOid && afterOid !== beforeOid) {
+            refErrors.push(`${refName}: 引用已指向新对象，已拒绝误删`);
           }
         }
       };
