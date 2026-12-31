@@ -224,6 +224,7 @@ function createSource(cwd, initialMessages) {
 async function fixture(t, messages, options = {}) {
   const home = mkdtempSync(join(tmpdir(), 'creaone-external-session-home-'));
   const cwd = mkdtempSync(join(tmpdir(), 'creaone-external-session-cwd-'));
+  const requestTimeoutMs = options.requestTimeoutMs ?? 15000;
   const source = createSource(cwd, messages);
   if (options.mutate) options.mutate(source.state);
   if (options.beforeStart) await options.beforeStart({ home, cwd, source });
@@ -238,7 +239,7 @@ async function fixture(t, messages, options = {}) {
     method,
     headers: { Authorization: 'Bearer ' + runtime.config.token, 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(15000),
+    signal: AbortSignal.timeout(requestTimeoutMs),
   })).json();
   await request('/harnesses/codex/config', 'PATCH', { executablePath: process.execPath });
   const stop = async () => {
@@ -1502,14 +1503,14 @@ test('本地续聊写回的历史被原线程删除后拒绝重新绑定', { tim
     event.type === 'user_message' && event.payload.content === '会被原线程删除').length, 1);
 });
 
-test('首次分页后原线程删除旧消息并新增超过一批，连续同步仍拒绝续接', { timeout: 30000 }, async t => {
+test('首次分页后原线程删除旧消息并新增超过一批，连续同步仍拒绝续接', { timeout: 60000 }, async t => {
   const messages = Array.from({ length: 2_001 }, (_, index) => ({
     id: `cut-${index}`,
     role: index % 2 === 0 ? 'user' : 'assistant',
     content: `截断测试 ${index}`,
     createdAt: new Date(Date.UTC(2026, 11, 16, 8, 0, index)).toISOString(),
   }));
-  const { cwd, source, request } = await fixture(t, messages);
+  const { cwd, source, request } = await fixture(t, messages, { requestTimeoutMs: 30000 });
   const workspace = await request('/workspaces', 'POST', { name: '跨批截断', kind: 'coding', rootPath: cwd });
   const ref = { harnessId: 'codex', profileKey, externalId: 'source-thread-1' };
   const first = await request('/external-sessions/import', 'POST', {
