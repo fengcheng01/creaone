@@ -1856,7 +1856,6 @@ export class AgentLoop {
                 usedTokens = estimateMessageTokens();
               }
             }
-            turn.skillBudget?.reset((measured ? threshold : Math.min(threshold, skillInputCapacity)) - usedTokens);
           }
           executedCallIds.clear();
           const stepStartMs = performance.now();
@@ -2201,6 +2200,16 @@ export class AgentLoop {
                 return { budgetExhausted: true as const, budgetReason, toolCount: 0, stepText: '', finish: 'stop' as const, result: undefined };
               }
               throw new ApiError(40901, budgetReason);
+            }
+            if (contextWindow > 0) {
+              const measuredFinal = initialFootprint?.remaining !== undefined ? stepFootprint : undefined;
+              const finalThreshold = Math.floor((measuredFinal?.capacity ?? (
+                windowResolution?.budgetMode === 'input' ? contextWindow :
+                  Math.min(contextWindow, windowResolution?.maxInputTokens ?? contextWindow))) * 0.92);
+              const finalUsed = measuredFinal
+                ? measuredFinal.inputTokens
+                : legacyInput() + projectedFrames.length * 1024;
+              turn.skillBudget?.reset((measuredFinal ? finalThreshold : Math.min(finalThreshold, skillInputCapacity)) - finalUsed);
             }
             // start-step 要等上游响应头到达后才出现；请求起点必须落在取得模型名额、
             // 即将调用 streamText 发起 HTTP 请求的位置，否则长首字等待会被漏掉。

@@ -35,6 +35,12 @@
 | 分页 Skill 正文与参考文件投影保留 `nextOffset` 与路径 | 0/2 | 2/2 |
 | 真实 AgentLoop 大 Skill 正文/参考文件折叠后模型解析 `load_skill(...)` 参数并成功发起续读 | 未覆盖 | 正文与参考文件均通过 |
 
+### 复审后 Skill 续读预算对齐
+
+复审发现 `SkillOutputBudget` 的重算发生在最终出站裁剪之前，裁剪释放的空间没有计入，导致续读时工具返回 `ok:false, reason:'budget'`。现把重算移到最终出站预算通过之后、发起模型请求之前，按最终保留的 `messages` 和 `projectedFrames` 计算剩余空间，保持原阈值与上限不变，未新增任何限制。
+
+回归测试不再只断言“发起了续读调用”，而是断言模型收到续读原始结果且未被立即折叠，并验证 `ok === true`、`content` 非空及 `nextOffset` 前进。反向验证：还原 `8ff4df0b` 的 `agent-loop.ts` 时正文续读以 `reason: "budget"` 失败；应用修复后正文与参考文件续读均通过。本地专项回归 152 项全部通过，TypeScript、全仓库 lint 与 `git diff --check` 通过。
+
 ### 分支内开关对照
 
 临时个人工作区预置 500 轮历史，启动真实 SessionRouter 和模拟 Pi。预热 4 次，在同一逐渐增长的会话中交替关闭、开启延迟构建各 20 次。40 次均走 resume。分位数按升序第 10、19 项取值。

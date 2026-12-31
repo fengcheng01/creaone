@@ -2184,12 +2184,17 @@ test('P2 回归：真实 AgentLoop 中大 Skill 正文与参考文件折叠后�
     const argsSeen = [];
     let call = 0;
     let continued = false;
+    let continueResult;
     const model = new MockLanguageModelV3({ doStream: async options => {
       const current = call++;
       const textOutputs = options.prompt.filter(item => item.role === 'tool')
         .flatMap(item => item.content)
         .map(part => part.output?.value ?? part.output?.value?.text)
         .filter(value => typeof value === 'string');
+      if (continued && continueResult === undefined) {
+        const part = options.prompt.filter(item => item.role === 'tool').flatMap(item => item.content).find(item => item.toolCallId === 'skill-continue');
+        continueResult = part?.output?.value ?? part?.output;
+      }
       const foldedText = textOutputs.filter(value => value.includes('续读或核对参数：load_skill(')).at(-1);
       if (foldedText) {
         const match = /load_skill\((\{.*?\})\)/u.exec(foldedText);
@@ -2244,5 +2249,15 @@ test('P2 回归：真实 AgentLoop 中大 Skill 正文与参考文件折叠后�
     assert.ok(nextArgs.offset > 0);
     if (mode === 'reference') assert.equal(nextArgs.referencePath, 'references-utf8.md');
     assert.equal(continued, true, '模型必须能按折叠投影给出的参数发起续读');
+    assert.ok(continueResult && typeof continueResult === 'object', '续读原始结果必须送达下一次模型上下文，不能被立即折叠');
+    assert.equal(continueResult.ok, true, mode + ' 续读必须成功: ' + JSON.stringify(continueResult));
+    assert.ok(continueResult.content.length > 0, mode + ' 续读必须返回非空下一页内容');
+    if (mode === 'reference') {
+      assert.ok(Buffer.byteLength(continueResult.content) > 0);
+      assert.equal(continueResult.referencePath, 'references-utf8.md');
+      if (continueResult.truncated) assert.ok(continueResult.nextOffset > nextArgs.offset, '参考文件续读偏移必须前进');
+    } else {
+      assert.ok(continueResult.nextOffset > nextArgs.offset, '正文续读 nextOffset 必须前进');
+    }
   }
 });
