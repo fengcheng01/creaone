@@ -537,6 +537,8 @@ export class GitWorktrees {
     prepare?: (plan: ReadonlyArray<{ path: string; old: FileState; next: FileState }>) => void;
     scope?: string; expectedFiles?: string[];
     finalize?: (files: string[], expectedStates: MergeFileState[]) => Promise<void>;
+    /** P1-2：合并异常回滚后逐项核实磁盘是否精确回到原状态并上报结果。 */
+    onRollback?: (report: { complete: boolean; items: Array<{ key: string; path: string; restored: boolean }> }) => void;
     /**
      * 试改送审后的候选：采纳只认送审时冻结的内容，被排除的试改文件不进入主工作区。
      * 登记引用仍指向 Agent 原候选，所以这里不再拿它比对当前内容。
@@ -646,6 +648,14 @@ export class GitWorktrees {
         }
       }
       cleanupCreated();
+      if (applied.length && options.onRollback) {
+        const items = applied.map(item => {
+          const path = target(repoRoot, item.key);
+          const restored = same(state(path), item.old);
+          return { key: item.key, path, restored };
+        });
+        options.onRollback({ complete: items.every(item => item.restored), items });
+      }
       if (['ENOTEMPTY', 'EEXIST', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) throw conflict();
       throw error;
     }

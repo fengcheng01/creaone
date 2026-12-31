@@ -21,6 +21,21 @@ export interface WriteOwnershipEvidence {
     afterMode: number | null;
   }>;
 }
+export interface MergeJournalMetadata {
+  taskId: string;
+  checkpointId: string;
+  attemptKey?: string;
+  previousCheckpointId?: string;
+  candidateTree?: string;
+  rolledBack?: boolean;
+}
+export interface MergeJournalEntry {
+  id: string;
+  filePath: string;
+  status: 'prepared' | 'applied' | 'kept' | 'failed';
+  needsReview: number;
+  metadata: MergeJournalMetadata;
+}
 const columns = `w.id,w.turn_id AS turnId,w.file_path AS filePath,w.created_at AS createdAt,w.source,
   w.before_hash AS beforeHash,w.after_hash AS afterHash,w.before_mode AS beforeMode,w.after_mode AS afterMode,
   w.snapshot_json ->> 'snapshotPath' AS backup, w.status,w.proposed IS NOT NULL AS hasProposal,substr(w.snapshot_json ->> 'diffText',1,16000) AS preview,
@@ -50,6 +65,87 @@ export class WriteJournal {
     after ? before ? after.mode : after.mode & ~process.umask() : null,
     snapshot && !isAbsolute(filePath) && after ? after.bytes : null, snapshot?.json ?? null, new Date().toISOString());
     return id;
+  }
+
+  /** P1-2：记录合并写入意图及任务级归属元数据（不改表结构，不影响 source='checkpoint' 索引）。 */
+  prepareMerge(
+    sessionId: string,
+    turnId: string,
+    filePath: string,
+    before: FileState,
+    after: FileState,
+    metadata: MergeJournalMetadata,
+  ) {
+    const id = randomUUID();
+    this.store.run(`INSERT INTO file_writes
+      (id,session_id,turn_id,file_path,source,before_hash,after_hash,before_mode,after_mode,status,proposed,snapshot_json,created_at)
+      VALUES (?,?,?,?,'merge',?,?,?,?,'prepared',NULL,?,?)`,
+    id, sessionId, turnId, filePath,
+    hash(before), hash(after), before?.mode ?? null,
+    after ? before ? after.mode : after.mode & ~process.umask() : null,
+    JSON.stringify({ ...metadata, rolledBack: false }),
+    new Date().toISOString());
+    return id;
+  }
+
+  /** P1-2：回滚后逐项保留 snapshot_json 作为可核验审计证据，区分完整回滚与需人工核对。 */
+  markMergeRolledBack(ids: readonly string[], restoredByPath: ReadonlyMap<string, boolean>) {
+    if (!ids.length) return;
+    this.store.transaction(() => {
+      for (const id of ids) {
+        const row = this.store.get<{ filePath: string; snapshotJson: string | null }>(
+          `SELECT file_path AS filePath, snapshot_json AS snapshotJson FROM file_writes WHERE id=? AND source='merge'`,
+          id,
+        );
+        if (!row) continue;
+        const restored = restoredByPath.get(row.filePath) === true;
+        let parsed: Record<string, unknown> = {};
+        if (row.snapshotJson) {
+          try { parsed = JSON.parse(row.snapshotJson) as Record<string, unknown>; } catch { parsed = {}; }
+        }
+        const nextJson = JSON.stringify({ ...parsed, rolledBack: restored });
+        if (restored) {
+          this.store.run(
+            `UPDATE file_writes SET status='failed', needs_review=0, proposed=NULL, snapshot_json=? WHERE id=?`,
+            nextJson, id,
+          );
+        } else {
+          this.store.run(
+            `UPDATE file_writes SET needs_review=1, snapshot_json=? WHERE id=?`,
+            nextJson, id,
+          );
+        }
+      }
+    });
+  }
+
+  /** P1-2：严格按 taskId 过滤合并写入日志，防止同父轮次下同路径的不同任务互串结算。 */
+  mergeEntriesForTask(sessionId: string, parentTurnId: string, taskId: string): MergeJournalEntry[] {
+    const rows = this.store.all<{
+      id: string; filePath: string; status: 'prepared' | 'applied' | 'kept' | 'failed';
+      needsReview: number; snapshotJson: string | null;
+    }>(`SELECT id, file_path AS filePath, status, needs_review AS needsReview, snapshot_json AS snapshotJson
+      FROM file_writes WHERE session_id=? AND turn_id=? AND source='merge' ORDER BY rowid ASC`,
+    sessionId, parentTurnId);
+    const result: MergeJournalEntry[] = [];
+    for (const row of rows) {
+      if (!row.snapshotJson) continue;
+      let metadata: MergeJournalMetadata;
+      try {
+        metadata = JSON.parse(row.snapshotJson) as MergeJournalMetadata;
+      } catch {
+        continue;
+      }
+      if (metadata?.taskId !== taskId) continue;
+      result.push({
+        id: row.id,
+        filePath: row.filePath,
+        status: row.status,
+        needsReview: row.needsReview,
+        metadata,
+      });
+    }
+    return result;
   }
 
   finish(id: string, result: 'applied' | 'kept' | 'failed', waitForCheckpoint = false) {

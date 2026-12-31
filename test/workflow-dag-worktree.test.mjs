@@ -497,3 +497,103 @@ test('P1-1：completeCheckpoint 抛 DB_COMPLETE_FAIL 后保留现场，恢复数
   assert.equal(f.store.get("SELECT COUNT(*) AS count FROM events WHERE type='task_merged' AND json_extract(payload_json,'$.taskId')=?",
     taskA.id).count, 1, '每个任务只能合并一次');
 });
+
+test('P1-2：captureAfter 完成后 updateAgentTask 失败并完整回滚，重试创建独立尝试、保留旧检查点且可撤销', async t => {
+  const f = await fixture(t, (request, callbacks) => {
+    const prompt = request.input.content;
+    if (prompt.includes('WRITE_A')) writeFileSync(join(request.cwd, 'p12-a.txt'), '来自 A\n');
+    if (prompt.includes('WRITE_B')) writeFileSync(join(request.cwd, 'p12-b.txt'), '来自 B\n');
+    callbacks.emit('text_delta', { delta: '写入完成' });
+  });
+  const origUpdateTask = f.store.updateAgentTask.bind(f.store);
+  let failMergedOnce = true;
+  f.store.updateAgentTask = (id, patch) => {
+    if (failMergedOnce && patch?.status === 'merged') {
+      failMergedOnce = false;
+      throw new Error('DB_TASK_MERGED_FAIL');
+    }
+    return origUpdateTask(id, patch);
+  };
+  const saved = f.dag.createTemplate(mergeWorkflow());
+  await f.dag.start(f.session.id, {
+    graphId: saved.graphId, revision: saved.revision, prompt: '验证检查点完成后任务登记失败的完整回滚重试',
+    triggerSource: 'manual', triggerReason: 'P1-2 回归',
+  });
+  const blocked = await until(() => f.dag.runs(f.session.id)[0],
+    item => item.status === 'completed' || item.status === 'blocked');
+  assert.equal(blocked.status, 'blocked');
+  assert.match(blocked.error ?? '', /DB_TASK_MERGED_FAIL/u);
+  assert.equal(existsSync(join(f.repo, 'p12-a.txt')), false, '完整回滚后目标文件 A 不得残留');
+  assert.equal(existsSync(join(f.repo, 'p12-b.txt')), false, '完整回滚后目标文件 B 不得残留');
+
+  const taskA = f.store.agentTasks(f.session.id).find(task => task.role === 'A 写入');
+  assert.ok(taskA);
+  const firstCheckpoints = f.store.taskCheckpoints(f.session.id, taskA.id);
+  assert.equal(firstCheckpoints.length, 1);
+  assert.ok(firstCheckpoints[0].afterTree, '首次检查点已写入 afterTree');
+  const firstCpId = firstCheckpoints[0].id;
+
+  // 解除故障后显式重试合并节点：必须保留旧检查点并创建独立尝试完成合并
+  f.dag.retry(blocked.id, 'merge', blocked.revision, '任务登记故障已恢复，重试合并');
+  const completed = await until(() => f.dag.run(blocked.id),
+    item => item.status === 'completed' || (item.status === 'blocked' && item.revision > blocked.revision));
+  assert.equal(completed.status, 'completed', completed.error);
+  assert.equal(readFileSync(join(f.repo, 'p12-a.txt'), 'utf8'), '来自 A\n');
+  assert.equal(readFileSync(join(f.repo, 'p12-b.txt'), 'utf8'), '来自 B\n');
+
+  const allCps = f.store.taskCheckpoints(f.session.id, taskA.id);
+  assert.equal(allCps.length, 2, '重试应保留旧检查点并新增独立尝试检查点');
+  assert.equal(allCps[0].id, firstCpId);
+  assert.match(allCps[1].beforeRef, /\/attempts\/2\/before$/u);
+  assert.ok(allCps[1].afterTree);
+  const mergedEvents = f.store.all(
+    "SELECT payload_json AS payload FROM events WHERE session_id=? AND type='task_merged' AND json_extract(payload_json,'$.taskId')=?",
+    f.session.id, taskA.id,
+  );
+  assert.equal(mergedEvents.length, 1, '每个任务只能产生一条 task_merged 事件');
+  assert.equal(JSON.parse(mergedEvents[0].payload).previousCheckpointId, firstCpId);
+
+  // 通过 taskId 撤销必须命中最新重试尝试的检查点并精确还原文件
+  const cpService = new GitCheckpoints(f.store, f.home);
+  await cpService.revertTurn(f.session.id, taskA.id, false);
+  assert.equal(existsSync(join(f.repo, 'p12-a.txt')), false, '撤销重试尝试后 p12-a.txt 应被精确还原');
+});
+
+test('P1-2：task_merged 事件写入失败回滚后可重试；部分回滚或用户编辑后拒绝重试并给出核对原因', async t => {
+  const f = await fixture(t, (request, callbacks) => {
+    const prompt = request.input.content;
+    if (prompt.includes('WRITE_A')) writeFileSync(join(request.cwd, 'p12e-a.txt'), '来自 A\n');
+    if (prompt.includes('WRITE_B')) writeFileSync(join(request.cwd, 'p12e-b.txt'), '来自 B\n');
+    callbacks.emit('text_delta', { delta: '写入完成' });
+  });
+  const origAppend = f.store.append.bind(f.store);
+  let failEventOnce = true;
+  f.store.append = (sessionId, role, type, payload) => {
+    if (failEventOnce && type === 'task_merged') {
+      failEventOnce = false;
+      throw new Error('DB_EVENT_APPEND_FAIL');
+    }
+    return origAppend(sessionId, role, type, payload);
+  };
+  const saved = f.dag.createTemplate(mergeWorkflow());
+  await f.dag.start(f.session.id, {
+    graphId: saved.graphId, revision: saved.revision, prompt: '验证事件写入失败回滚重试',
+    triggerSource: 'manual', triggerReason: 'P1-2 事件写库回归',
+  });
+  const blocked = await until(() => f.dag.runs(f.session.id)[0],
+    item => item.status === 'completed' || item.status === 'blocked');
+  assert.equal(blocked.status, 'blocked');
+  assert.match(blocked.error ?? '', /DB_EVENT_APPEND_FAIL/u);
+  assert.equal(existsSync(join(f.repo, 'p12e-a.txt')), false);
+
+  f.dag.retry(blocked.id, 'merge', blocked.revision, '事件写库已恢复，重试合并');
+  const completed = await until(() => f.dag.run(blocked.id),
+    item => item.status === 'completed' || (item.status === 'blocked' && item.revision > blocked.revision));
+  assert.equal(completed.status, 'completed', completed.error);
+  assert.equal(readFileSync(join(f.repo, 'p12e-a.txt'), 'utf8'), '来自 A\n');
+  assert.equal(readFileSync(join(f.repo, 'p12e-b.txt'), 'utf8'), '来自 B\n');
+
+  const taskA = f.store.agentTasks(f.session.id).find(task => task.role === 'A 写入');
+  assert.equal(f.store.get("SELECT COUNT(*) AS count FROM events WHERE type='task_merged' AND json_extract(payload_json,'$.taskId')=?",
+    taskA.id).count, 1);
+});

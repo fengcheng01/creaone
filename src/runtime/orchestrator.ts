@@ -1997,6 +1997,20 @@ export class OrchestratorEngine {
       this.assertWithinScope(latest, await this.frozenOutOfScope(latest, repo));
       const expectedFiles = task.files.map(file => file.filePath);
       const journal = new WriteJournal(this.store, this.options.home);
+      const taskCheckpoints = this.store.taskCheckpoints(sessionId, task.id);
+      const latestCheckpoint = taskCheckpoints.at(-1);
+      const taskJournalEntries = journal.mergeEntriesForTask(sessionId, task.parentTurnId, task.id);
+      const latestAttemptEntries = latestCheckpoint
+        ? taskJournalEntries.filter(entry => entry.metadata.checkpointId === latestCheckpoint.id)
+        : [];
+      const unverifiedRollbackFiles = latestAttemptEntries
+        .filter(entry => entry.metadata.rolledBack !== true || entry.status !== 'failed' || entry.needsReview !== 0)
+        .map(entry => entry.filePath);
+      const rollbackVerified = Boolean(
+        latestCheckpoint?.afterTree &&
+        latestAttemptEntries.length > 0 &&
+        unverifiedRollbackFiles.length === 0,
+      );
       const previewPlan = await this.worktrees.inspectMergePlan(repo, worktreePath, baseTree, force, {
         scope, expectedFiles,
         ...(task.draft ? { candidate: { tree: task.draft.candidateTree, overrides: task.draft.overrides } } : {}),
@@ -2004,39 +2018,44 @@ export class OrchestratorEngine {
       const inspection = await this.options.checkpoints.inspectMergeCheckpoint({
         sessionId, taskId: task.id, repoRoot: repo, scope, expectedFiles,
         allFilesMatchTarget: previewPlan.allMatchTarget,
+        rollbackVerified,
+        unverifiedRollbackFiles,
       });
-      // P1-1：若核对确认目标文件已完整落盘且仅缺少数据库凭证，只补证不再次写入磁盘。
+      // P1-1 / P1-2：若核对确认目标文件已完整落盘且仅缺少数据库凭证，只补证不再次写入磁盘（严格按 taskId 隔离日志）。
       if (inspection.action === 'reconcile_only') {
         const mergedFiles = previewPlan.files;
         const mergedFileStates = previewPlan.items.map(item => ({ ...item.expectedState }));
-        const priorWriteRows = this.store.all<{ id: string }>(
-          `SELECT id FROM file_writes WHERE session_id=? AND turn_id=? AND source='merge' AND status='prepared'`,
-          sessionId, task.parentTurnId,
-        );
         const targetPaths = new Set(mergedFiles);
-        const matchingWriteIds = priorWriteRows
-          .map(row => row.id)
-          .filter(id => {
-            const detail = this.store.get<{ filePath: string }>('SELECT file_path AS filePath FROM file_writes WHERE id=?', id);
-            return Boolean(detail && targetPaths.has(detail.filePath));
-          });
+        const matchingWriteIds = taskJournalEntries
+          .filter(entry => entry.status === 'prepared' && targetPaths.has(entry.filePath))
+          .map(entry => entry.id);
         const ownership = journal.ownership(matchingWriteIds);
         const result = inspection.checkpoint.afterTree
           ? this.store.gitCheckpoints(sessionId).find(cp => cp.id === inspection.checkpoint.id)
           : await this.options.checkpoints.captureAfter(inspection.checkpoint, scope, mergedFiles, ownership);
         const checkpointId = result?.id ?? inspection.checkpoint.id;
+        const existingMergedEvent = this.store.get<{ id: string }>(
+          `SELECT id FROM events WHERE session_id=? AND type='task_merged' AND json_extract(payload_json,'$.taskId')=? LIMIT 1`,
+          sessionId, taskId,
+        );
         const updated = this.store.transaction(() => {
           for (const writeId of matchingWriteIds) journal.finish(writeId, 'applied');
           const row = publicAgentTask(this.store.updateAgentTask(taskId, { status: 'merged', mergedAt: now() }));
-          if (result) this.store.append(sessionId, 'tool', 'checkpoint_created', { sessionId, turnId: task.id, checkpoint: result });
-          this.store.append(sessionId, 'system', 'task_merged', {
-            sessionId, taskId, mergedFiles, mergedFileStates, checkpointId, task: row,
-          });
+          if (result && !existingMergedEvent) {
+            this.store.append(sessionId, 'tool', 'checkpoint_created', { sessionId, turnId: task.id, checkpoint: result });
+          }
+          if (!existingMergedEvent) {
+            this.store.append(sessionId, 'system', 'task_merged', {
+              sessionId, taskId, mergedFiles, mergedFileStates, checkpointId, task: row,
+            });
+          }
           return row;
         });
-        if (result) this.options.publish('checkpoint_created', { sessionId, turnId: task.id, checkpoint: result });
-        const payload = { sessionId, taskId, mergedFiles, mergedFileStates, checkpointId, task: updated };
-        this.options.publish('task_merged', payload);
+        if (!existingMergedEvent) {
+          if (result) this.options.publish('checkpoint_created', { sessionId, turnId: task.id, checkpoint: result });
+          const payload = { sessionId, taskId, mergedFiles, mergedFileStates, checkpointId, task: updated };
+          this.options.publish('task_merged', payload);
+        }
         try { await this.options.onTaskMerged?.(updated, mergedFiles); }
         catch { /* 采纳已经落盘；登记失败只影响验收卡，不改变合并结果。 */ }
         const branch = 'creaone/wt/' + basename(worktreePath).slice(0, 8);
@@ -2045,21 +2064,26 @@ export class OrchestratorEngine {
       }
 
       const stalePriorWriteIds = inspection.action === 'reuse'
-        ? this.store.all<{ id: string; filePath: string }>(
-          `SELECT id, file_path AS filePath FROM file_writes
-           WHERE session_id=? AND turn_id=? AND source='merge' AND status='prepared'`,
-          sessionId, task.parentTurnId,
-        ).filter(row => expectedFiles.includes(row.filePath)).map(row => row.id)
+        ? taskJournalEntries
+          .filter(entry => entry.status === 'prepared' && expectedFiles.includes(entry.filePath))
+          .map(entry => entry.id)
         : [];
+      const previousCheckpointId = inspection.action === 'new_attempt' ? inspection.previousCheckpoint.id : undefined;
+      const attemptKey = inspection.action === 'new_attempt' ? inspection.attemptKey : undefined;
       const checkpoint = inspection.action === 'reuse'
         ? inspection.checkpoint
-        : await this.options.checkpoints.captureBefore(sessionId, task.id, task.workerHarness, repo, scope, expectedFiles);
+        : inspection.action === 'new_attempt'
+          ? await this.options.checkpoints.captureBeforeAttempt(
+            sessionId, task.id, inspection.attemptKey, task.workerHarness, repo, scope, expectedFiles,
+          )
+          : await this.options.checkpoints.captureBefore(sessionId, task.id, task.workerHarness, repo, scope, expectedFiles);
       let checkpointId: string | undefined;
       let updated: AgentTaskRecord | undefined;
       let writeIds: string[] = [];
       let mergedFileStates: MergeFileState[] = [];
       let finalized = false;
       let writesBegun = false;
+      let rollbackHandled = false;
       try {
         const mergedFiles = await this.worktrees.mergeWorktree(repo, worktreePath, baseTree, force, {
           scope, expectedFiles,
@@ -2067,7 +2091,18 @@ export class OrchestratorEngine {
           prepare: plan => {
             writesBegun = true;
             writeIds = this.store.transaction(() => plan.map(item =>
-              journal.prepare(sessionId, task.parentTurnId, relative(scope, item.path), item.old, item.next)));
+              journal.prepareMerge(sessionId, task.parentTurnId, relative(scope, item.path), item.old, item.next, {
+                taskId: task.id,
+                checkpointId: checkpoint.id,
+                ...(attemptKey ? { attemptKey } : {}),
+                ...(previousCheckpointId ? { previousCheckpointId } : {}),
+                ...(task.draft?.candidateTree ? { candidateTree: task.draft.candidateTree } : {}),
+              })));
+          },
+          onRollback: report => {
+            rollbackHandled = true;
+            const restoredByPath = new Map(report.items.map(item => [relative(scope, item.path), item.restored]));
+            journal.markMergeRolledBack(writeIds, restoredByPath);
           },
           finalize: async (files, expectedStates) => {
             mergedFileStates = expectedStates.map(state => ({ ...state }));
@@ -2079,19 +2114,32 @@ export class OrchestratorEngine {
               for (const staleId of stalePriorWriteIds) journal.finish(staleId, 'failed');
               for (const writeId of writeIds) journal.finish(writeId, 'applied');
               const row = publicAgentTask(this.store.updateAgentTask(taskId, { status: 'merged', mergedAt: now() }));
-              if (result) this.store.append(sessionId, 'tool', 'checkpoint_created', { sessionId, turnId: task.id, checkpoint: result });
+              if (result) {
+                this.store.append(sessionId, 'tool', 'checkpoint_created', {
+                  sessionId, turnId: task.id, checkpoint: result,
+                  ...(previousCheckpointId ? { previousCheckpointId, attemptKey } : {}),
+                });
+              }
               this.store.append(sessionId, 'system', 'task_merged', {
                 sessionId, taskId, mergedFiles: files, mergedFileStates, checkpointId, task: row,
+                ...(previousCheckpointId ? { previousCheckpointId, attemptKey } : {}),
               });
               return row;
             });
             finalized = true;
-            if (result) this.options.publish('checkpoint_created', { sessionId, turnId: task.id, checkpoint: result });
+            if (result) {
+              this.options.publish('checkpoint_created', {
+                sessionId, turnId: task.id, checkpoint: result,
+                ...(previousCheckpointId ? { previousCheckpointId, attemptKey } : {}),
+              });
+            }
           },
         });
         const payload = {
           sessionId, taskId, mergedFiles, mergedFileStates,
-          ...(checkpointId && { checkpointId }), task: updated!,
+          ...(checkpointId && { checkpointId }),
+          ...(previousCheckpointId ? { previousCheckpointId, attemptKey } : {}),
+          task: updated!,
         };
         this.options.publish('task_merged', payload);
         try { await this.options.onTaskMerged?.(updated!, mergedFiles); }
@@ -2099,10 +2147,12 @@ export class OrchestratorEngine {
         return { merged: true, task: payload.task, mergedFiles, mergedFileStates, ...(checkpointId && { checkpointId }) };
       } catch (error) {
         if (!finalized) {
-          // 合并异常可能发生在回退过程中，保留实际磁盘状态供核对，不单独重放合并步骤。
-          this.store.transaction(() => {
-            for (const writeId of writeIds) this.store.run("UPDATE file_writes SET needs_review=1 WHERE id=? AND status='prepared'", writeId);
-          });
+          // 合并异常若未完成逐文件回滚核实，标记需人工核对并保留现场，禁止盲目重放合并步骤。
+          if (!rollbackHandled) {
+            this.store.transaction(() => {
+              for (const writeId of writeIds) this.store.run("UPDATE file_writes SET needs_review=1 WHERE id=? AND status='prepared'", writeId);
+            });
+          }
           try {
             // 只有尚未开始任何写入（prepare 未触发）且当前工作树与 beforeTree 完全一致
             // 才允许清理；写库失败、回滚或归属不明时保留 beforeRef、库记录与写入日志。

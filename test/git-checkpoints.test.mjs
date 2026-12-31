@@ -741,3 +741,66 @@ test('P1-1：inspectMergeCheckpoint 区分 fresh、reuse、reconcile_only、引�
   assert.equal(attemptCp.turnId, 'task-1__attempt_a2');
   assert.equal(g('rev-parse', '--verify', existing.beforeRef), existing.beforeTree);
 });
+
+test('P1-2：afterTree 已完成时区分缺回滚证据拒绝、完整回滚返回 new_attempt、afterRef 改指拒绝与日志按 taskId 隔离', async t => {
+  const { WriteJournal } = await import('../src/storage/write-journal.ts');
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-p12-cp-')));
+  const root = join(home, 'repo');
+  const data = join(home, 'data');
+  mkdirSync(root, { recursive: true });
+  mkdirSync(data, { recursive: true });
+  const env = { ...process.env, GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' };
+  const g = (...args) => execFileSync('git', args, { cwd: root, env, encoding: 'utf8' }).trim();
+  g('init');
+  writeFileSync(join(root, 'a.txt'), 'base\n');
+  g('add', 'a.txt');
+  g('commit', '-m', 'init');
+  const store = new Store(data);
+  t.after(() => { store.close(); rmSync(home, { recursive: true, force: true }); });
+  const ws = store.createWorkspace({ name: 'p12', kind: 'coding', rootPath: root });
+  const sessionId = store.createSession({ workspaceId: ws.id, title: 'p12' }).id;
+  const cp = new GitCheckpoints(store, data);
+  const journal = new WriteJournal(store, data);
+
+  // 1) 同父轮次双任务同路径日志严格按 taskId 隔离
+  const w1 = journal.prepareMerge(sessionId, 'parent-1', 'a.txt', { bytes: Buffer.from('base\n'), mode: 0o644 },
+    { bytes: Buffer.from('taskA\n'), mode: 0o644 }, { taskId: 'task-a', checkpointId: 'cp-a' });
+  const w2 = journal.prepareMerge(sessionId, 'parent-1', 'a.txt', { bytes: Buffer.from('base\n'), mode: 0o644 },
+    { bytes: Buffer.from('taskB\n'), mode: 0o644 }, { taskId: 'task-b', checkpointId: 'cp-b' });
+  assert.deepEqual(journal.mergeEntriesForTask(sessionId, 'parent-1', 'task-a').map(e => e.id), [w1]);
+  assert.deepEqual(journal.mergeEntriesForTask(sessionId, 'parent-1', 'task-b').map(e => e.id), [w2]);
+  journal.markMergeRolledBack([w1], new Map([['a.txt', true]]));
+  assert.equal(journal.mergeEntriesForTask(sessionId, 'parent-1', 'task-a')[0].metadata.rolledBack, true);
+  assert.equal(journal.mergeEntriesForTask(sessionId, 'parent-1', 'task-b')[0].metadata.rolledBack, false);
+
+  // 2) 检查点已有 afterTree 且磁盘回到 beforeTree
+  const before = await cp.captureBefore(sessionId, 'task-a', 'codex', root, root, ['a.txt']);
+  writeFileSync(join(root, 'a.txt'), 'merged\n');
+  const completed = await cp.captureAfter(before, root, ['a.txt']);
+  assert.ok(completed?.afterTree);
+  writeFileSync(join(root, 'a.txt'), 'base\n');
+
+  // 缺少完整回滚证据 → 必须拒绝重试
+  await assert.rejects(() => cp.inspectMergeCheckpoint({
+    sessionId, taskId: 'task-a', repoRoot: root, scope: root, expectedFiles: ['a.txt'],
+    allFilesMatchTarget: false, rollbackVerified: false, unverifiedRollbackFiles: ['a.txt'],
+  }), /回滚未确认文件：a\.txt/u);
+
+  // 有完整回滚证据 → 返回 new_attempt，保留旧检查点
+  const plan = await cp.inspectMergeCheckpoint({
+    sessionId, taskId: 'task-a', repoRoot: root, scope: root, expectedFiles: ['a.txt'],
+    allFilesMatchTarget: false, rollbackVerified: true,
+  });
+  assert.equal(plan.action, 'new_attempt');
+  assert.equal(plan.previousCheckpoint.id, before.id);
+  assert.equal(plan.attemptKey, '2');
+
+  // afterRef 被改指 → 拒绝重试
+  const storedCompleted = store.checkpoint(completed.id);
+  g('update-ref', storedCompleted.afterRef, before.beforeTree);
+  await assert.rejects(() => cp.inspectMergeCheckpoint({
+    sessionId, taskId: 'task-a', repoRoot: root, scope: root, expectedFiles: ['a.txt'],
+    allFilesMatchTarget: false, rollbackVerified: true,
+  }), /已被改指或丢失/u);
+});

@@ -2088,6 +2088,14 @@ export class Store extends DatabaseConnection {
     ).map(checkpointValue);
   }
 
+  /** 返回指定会话与任务的全部检查点历史（含主记录及 __attempt_* 独立重试记录）。 */
+  taskCheckpoints(sessionId: string, taskId: string) {
+    return this.all<CheckpointRow>(
+      'SELECT ' + checkpointColumns + ' FROM git_checkpoints WHERE session_id=? AND (turn_id=? OR turn_id LIKE ?) ORDER BY created_at ASC, rowid ASC',
+      sessionId, taskId, `${taskId}__attempt_%`,
+    ).map(checkpointValue);
+  }
+
   insertCheckpoint(row: CheckpointRecord) {
     this.run(
       'INSERT INTO git_checkpoints(id, session_id, turn_id, harness_id, repo_root, repo_id, before_ref, before_tree, after_ref, after_tree, files_json, reverted, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',

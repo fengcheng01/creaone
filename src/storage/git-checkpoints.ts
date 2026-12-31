@@ -576,7 +576,7 @@ export type MergeCheckpointInspection =
   | { action: 'fresh' }
   | { action: 'reuse'; checkpoint: CheckpointRecord }
   | { action: 'reconcile_only'; checkpoint: CheckpointRecord }
-  | { action: 'new_attempt'; beforeRef: string };
+  | { action: 'new_attempt'; previousCheckpoint: CheckpointRecord; attemptKey: string };
 
 export class GitCheckpoints {
   private readonly store: Store;
@@ -660,10 +660,15 @@ export class GitCheckpoints {
     scope: string;
     expectedFiles: string[];
     allFilesMatchTarget: boolean;
+    rollbackVerified?: boolean;
+    unverifiedRollbackFiles?: string[];
   }): Promise<MergeCheckpointInspection> {
-    const { sessionId, taskId, repoRoot, scope, expectedFiles, allFilesMatchTarget } = params;
+    const {
+      sessionId, taskId, repoRoot, scope, expectedFiles, allFilesMatchTarget,
+      rollbackVerified = false, unverifiedRollbackFiles = [],
+    } = params;
     const primaryBeforeRef = refPrefix(sessionId) + taskId + '/before';
-    const existingRecords = this.store.turnCheckpoints(sessionId, taskId);
+    const existingRecords = this.store.taskCheckpoints(sessionId, taskId);
     const presentPrimaryOid = (await git(repoRoot, ['rev-parse', '--verify', primaryBeforeRef], { allowFailure: true }))
       .toString('utf8').trim();
     const commonDir = await resolveGitCommonDir(repoRoot);
@@ -679,41 +684,67 @@ export class GitCheckpoints {
       return { action: 'fresh' };
     }
 
-    const latest = existingRecords.at(-1)!;
-    if (latest.sessionId !== sessionId || latest.turnId !== taskId) {
-      throw new ApiError(40901, '既有检查点记录归属与当前会话或任务不一致，已拒绝重试合并');
-    }
-    if (latest.repoId && currentRepoId && latest.repoId !== currentRepoId) {
-      throw new ApiError(40901, '目标仓库身份已变化，无法安全复用既有检查点，请人工核对仓库与文件现场');
-    }
-    const refOid = (await git(repoRoot, ['rev-parse', '--verify', latest.beforeRef], { allowFailure: true }))
-      .toString('utf8').trim();
-    if (!refOid) {
-      throw new ApiError(
-        40901,
-        `既有检查点引用 ${latest.beforeRef} 已丢失，无法证明基线一致，请人工核对文件：${expectedFiles.join('、')}`,
-      );
-    }
-    if (refOid !== latest.beforeTree) {
-      throw new ApiError(
-        40901,
-        `既有检查点引用 ${latest.beforeRef} 已被改指（当前与记录不一致），已保留现场待核对`,
-      );
+    // 校验所有历史检查点的归属、仓库身份及 Git 引用完整性（绝不覆写或弱化旧值校验）。
+    for (const record of existingRecords) {
+      const validTurn = record.turnId === taskId || record.turnId.startsWith(`${taskId}__attempt_`);
+      if (record.sessionId !== sessionId || !validTurn) {
+        throw new ApiError(40901, '既有检查点记录归属与当前会话或任务不一致，已拒绝重试合并');
+      }
+      if (record.repoId && currentRepoId && record.repoId !== currentRepoId) {
+        throw new ApiError(40901, '目标仓库身份已变化，无法安全复用既有检查点，请人工核对仓库与文件现场');
+      }
+      const histBeforeOid = (await git(repoRoot, ['rev-parse', '--verify', record.beforeRef], { allowFailure: true }))
+        .toString('utf8').trim();
+      if (!histBeforeOid) {
+        throw new ApiError(
+          40901,
+          `既有检查点引用 ${record.beforeRef} 已丢失，无法证明基线一致，请人工核对文件：${expectedFiles.join('、')}`,
+        );
+      }
+      if (histBeforeOid !== record.beforeTree) {
+        throw new ApiError(
+          40901,
+          `既有检查点引用 ${record.beforeRef} 已被改指（当前与记录不一致），已保留现场待核对`,
+        );
+      }
+      if (record.afterTree && record.afterRef) {
+        const histAfterOid = (await git(repoRoot, ['rev-parse', '--verify', record.afterRef], { allowFailure: true }))
+          .toString('utf8').trim();
+        if (!histAfterOid || histAfterOid !== record.afterTree) {
+          throw new ApiError(
+            40901,
+            `既有检查点引用 ${record.afterRef} 已被改指或丢失，已保留现场待核对：${expectedFiles.join('、')}`,
+          );
+        }
+      }
     }
 
+    const latest = existingRecords.at(-1)!;
     const afterRef = latest.beforeRef.replace(/before$/u, 'after');
     const presentAfterOid = (await git(repoRoot, ['rev-parse', '--verify', afterRef], { allowFailure: true }))
       .toString('utf8').trim();
     const currentTree = await this.captureCheckpointTree(repoRoot, scope, expectedFiles);
 
     if (latest.afterTree) {
-      // 检查点已记录 afterTree 但任务未标记 merged：仅当磁盘与 afterTree 及目标内容完全一致时允许补证。
+      // 检查点已完成：
+      // 1) 磁盘与 afterTree 及目标内容完全一致 → 仅补齐缺失任务凭证；
       if (currentTree === latest.afterTree && allFilesMatchTarget) {
         return { action: 'reconcile_only', checkpoint: latest };
       }
+      // 2) 磁盘回到 beforeTree、after 引用与记录一致且写入日志证明完整回滚 → 保留旧检查点，允许创建独立重试尝试。
+      if (currentTree === latest.beforeTree && presentAfterOid === latest.afterTree && rollbackVerified) {
+        return {
+          action: 'new_attempt',
+          previousCheckpoint: latest,
+          attemptKey: String(existingRecords.length + 1),
+        };
+      }
+      const detail = unverifiedRollbackFiles.length
+        ? `（回滚未确认文件：${unverifiedRollbackFiles.join('、')}）`
+        : '（缺少完整的回滚日志证据或存在用户后续修改）';
       throw new ApiError(
         40901,
-        `任务存在已完成的检查点记录但磁盘状态不匹配，请人工核对文件：${expectedFiles.join('、')}`,
+        `任务存在已完成的检查点记录但磁盘状态不匹配${detail}，请人工核对文件：${expectedFiles.join('、')}`,
       );
     }
 
@@ -924,7 +955,8 @@ export class GitCheckpoints {
   }
 
   async revertTurn(sessionId: string, turnId: string, force: boolean, companion?: RevertCompanion) {
-    const record = this.store.turnCheckpoint(sessionId, turnId);
+    const record = this.store.taskCheckpoints(sessionId, turnId).filter(item => item.afterTree).at(-1)
+      ?? this.store.turnCheckpoint(sessionId, turnId);
     if (!record) throw new ApiError(40401, '该轮次没有检查点');
     return this.revert(record, undefined, force, companion);
   }
