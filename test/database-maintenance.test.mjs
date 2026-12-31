@@ -670,7 +670,17 @@ test('文件保留策略超过候选上限时整批阻止而不部分删除', t 
       intervalHours: 24,
     },
   });
-  assert.equal(saved.truncated, true);
+  assert.equal(saved.areas.exports.files, 5001, `实际扫描文件数异常: ${JSON.stringify(saved.areas.exports)}`);
+  assert.equal(saved.areas.exports.incomplete, false, `扫描不应标记为不完整: ${JSON.stringify(saved.areas.exports)}`);
+  assert.equal(saved.truncated, true, `超过 5000 候选上限必须置 truncated=true: ${JSON.stringify({
+    truncated: saved.truncated,
+    exports: {
+      files: saved.areas.exports.files,
+      incomplete: saved.areas.exports.incomplete,
+      eligibleFiles: saved.areas.exports.eligibleFiles,
+      protectedFiles: saved.areas.exports.protectedFiles,
+    },
+  })}`);
   assert.equal(saved.areas.exports.eligibleFiles, 5000);
   const blocked = manageStorageRetention(store, home, {
     action: 'run', trigger: 'manual', plan: saved.plan,
