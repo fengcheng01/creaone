@@ -2546,6 +2546,8 @@ export class SessionRouter {
             request.hostSkillGuidance = SKILL_TOOL_GUIDANCE;
             updateSkillCapacity(estimateTokens(turnPrompt(request)) + (request.externalSessionId ? session.stats.lastContextTokens ?? 0 : 0));
           }
+          // 重新签发前先吊销旧 MCP token，防止重试或重复握手留下有效孤儿令牌。
+          if (token) this.orchestratorMcp?.revokeSessionToken(token);
           token = mcp.issueSessionToken({
             skillBudget, preparedSkills: options.skillsLoaded, skillScene: options.skillScene,
             ...scope, masterHarness: adapter.id, depth: 0, signal,
@@ -2592,17 +2594,21 @@ export class SessionRouter {
           const metaRequest = request as HarnessTurnRequest & {
             _deliveryPlan?: ContextDeliveryPlan;
             _deliveryAdditionalBlocks?: ContextBlock[];
+            _baseSystemAppend?: string;
           };
+          // 首次调用时冻结基线 systemAppend，重试或重复握手时基于基线重建避免重复拼接。
+          if (metaRequest._baseSystemAppend === undefined) {
+            metaRequest._baseSystemAppend = request.systemAppend ?? '';
+          }
+          const baseSystemAppend = metaRequest._baseSystemAppend;
           // 记录本轮完整延迟追加候选。回退新线程必须收到这些块，且送达后应保留其指纹避免下轮重复投递。
           metaRequest._deliveryAdditionalBlocks = extraBlocks;
           if (this.contextDelivery && metaRequest._deliveryPlan) {
             const { toDeliver, mergedPlan } = this.contextDelivery.planAdditionalBlocks(metaRequest._deliveryPlan, extraBlocks);
             metaRequest._deliveryPlan = mergedPlan;
-            if (toDeliver.length) {
-              request.systemAppend = [request.systemAppend, ...toDeliver.map(b => b.content)].filter(Boolean).join('\n\n');
-            }
+            request.systemAppend = [baseSystemAppend, ...toDeliver.map(b => b.content)].filter(Boolean).join('\n\n') || undefined;
           } else if (extraBlocks.length) {
-            request.systemAppend = [request.systemAppend, ...extraBlocks.map(b => b.content)].filter(Boolean).join('\n\n');
+            request.systemAppend = [baseSystemAppend, ...extraBlocks.map(b => b.content)].filter(Boolean).join('\n\n');
           }
         };
         if (adapter.kind === 'acp') {
@@ -2879,6 +2885,11 @@ export class SessionRouter {
           autoRetried = true;
           delivered = false;
           deliveredExternalId = '';
+          externalId = '';
+          deferredCommitPlan = undefined;
+          confirmedStartedAtIso = undefined;
+          fallbackNotice = options.contextFallback;
+          fallbackEmitted = false;
           sourceEvidence = undefined;
           adapterOutcome = undefined;
           toolCallCount = 0;

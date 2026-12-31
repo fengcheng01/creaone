@@ -8,7 +8,8 @@ import {
   buildClaudeManagedSettings,
   buildClaudePermissionRules,
   buildClaudeSdkOptions,
-  ClaudeCodeAdapter
+  ClaudeCodeAdapter,
+  isClaudeIdleTimeoutError,
 } from '../src/runtime/harnesses/claude-code-adapter.ts';
 import { TurnPerformanceMeter } from '../src/runtime/telemetry.ts';
 
@@ -725,4 +726,19 @@ test('Claude 错误 result 绝不作为正文输出并抛出分类错误', async
   }), /鉴权|认证/u);
   assert.deepEqual(texts, []);
   assert.equal(outcome.isError, true);
+});
+
+test('C-3：Claude 构造函数支持注入短 idleTimeoutMs 并正确识别空闲超时错误', async () => {
+  let receivedTimeout;
+  const adapter = new ClaudeCodeAdapter(async function* (_path, options) {
+    receivedTimeout = options.idleTimeoutMs;
+    const error = Object.assign(new Error('连续无输出超时'), { idleTimeout: true });
+    throw error;
+  }, undefined, 123);
+  await assert.rejects(() => adapter.run({
+    executablePath: process.execPath, signal: new AbortController().signal,
+    input: { content: 'hi' }, cwd: process.cwd(),
+  }, { bind: () => {}, emit: () => {}, approve: () => true }), err => isClaudeIdleTimeoutError(err));
+  assert.equal(receivedTimeout, 123);
+  assert.equal(isClaudeIdleTimeoutError(new Error('普通错误')), false);
 });

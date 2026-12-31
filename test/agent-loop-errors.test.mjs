@@ -956,3 +956,20 @@ test('length 连续截断第 4 次仍自动续写完成，且续写提示明确�
   const toolCalls = fixture.store.events(fixture.session.id).filter(item => item.type === 'tool_call');
   assert.equal(toolCalls.length, 1, '续写期间不得重复执行已完成工具');
 });
+
+test('C-4：awaitBoundedCleanup 在宽限期到达后立即返回未退出项而不阻塞主循环', async () => {
+  const { awaitBoundedCleanup } = await import('../src/runtime/agent-loop.ts');
+  const never = new Promise(() => {});
+  const fast = Promise.resolve('done');
+  const started = Date.now();
+  const result = await awaitBoundedCleanup([fast, never], 40);
+  const elapsed = Date.now() - started;
+  assert.equal(result.timedOut, true);
+  assert.equal(result.pending.length, 1);
+  assert.equal(result.pending[0], never);
+  assert.ok(elapsed < 500, `收尾宽限期应快速返回，实际耗时 ${elapsed}ms`);
+
+  const ok = await awaitBoundedCleanup([Promise.resolve(1), Promise.reject(new Error('boom'))], 200);
+  assert.equal(ok.timedOut, false);
+  assert.equal(ok.pending.length, 0);
+});

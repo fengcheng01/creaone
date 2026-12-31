@@ -165,6 +165,7 @@ export async function extractReadableAttachmentText(
 }
 
 interface Turn {
+  closed?: boolean;
   commandSources?: Map<string, CommandSource>;
   commandLogs?: TurnCommandLogs;
   answerStart?: number;
@@ -175,6 +176,7 @@ interface Turn {
   executionController: AbortController;
   executionSignal: AbortSignal;
   inFlightTools: Set<Promise<unknown>>;
+  inFlightWritableTools?: Set<Promise<unknown>>;
   subagents: Set<Promise<unknown>>;
   subagentController: AbortController;
   projectActions: Set<Promise<unknown>>;
@@ -214,6 +216,32 @@ type ValidationGrantExecution = {
   config: WorkspaceProjectActionsConfig;
   projectRoot: string;
 };
+
+const DEFAULT_CLEANUP_GRACE_MS = 8_000;
+
+/** 有界等待收尾任务；超过宽限期立即返回未退出项，避免挂死的回调拖垮主循环退出。 */
+export async function awaitBoundedCleanup(
+  items: Iterable<Promise<unknown>>,
+  graceMs = DEFAULT_CLEANUP_GRACE_MS,
+): Promise<{ timedOut: boolean; pending: Promise<unknown>[] }> {
+  const list = [...items];
+  if (!list.length) return { timedOut: false, pending: [] };
+  const active = new Set<Promise<unknown>>(list);
+  const tracked = list.map(promise => promise.then(
+    () => { active.delete(promise); },
+    () => { active.delete(promise); },
+  ));
+  let timer: NodeJS.Timeout | undefined;
+  const timedOut = await Promise.race([
+    Promise.allSettled(tracked).then(() => false),
+    new Promise<boolean>(resolve => {
+      timer = setTimeout(() => resolve(true), Math.max(0, graceMs));
+      timer.unref();
+    }),
+  ]);
+  if (timer) clearTimeout(timer);
+  return { timedOut, pending: timedOut ? [...active] : [] };
+}
 
 interface ActiveTurn {
   turnId: string;
@@ -630,8 +658,9 @@ export class AgentLoop {
     }
   }
 
-  private queueTurnTempDirectoryCleanup(path: string) {
-    const cleanup = Promise.resolve()
+  private queueTurnTempDirectoryCleanup(path: string, pending?: Promise<unknown>[]) {
+    const wait = pending?.length ? Promise.allSettled(pending) : Promise.resolve();
+    const cleanup = wait
       .then(() => this.removeTurnTempDir(path))
       .catch(() => {})
       .then(() => {
@@ -639,6 +668,9 @@ export class AgentLoop {
       });
     this.pendingTurnTempCleanups.add(cleanup);
   }
+
+  /** 收尾宽限期（毫秒），默认为 8 秒；测试可覆写该字段验证超时拦截行为。 */
+  cleanupGraceMs = DEFAULT_CLEANUP_GRACE_MS;
 
   async runWorker(request: HarnessTurnRequest, callbacks: HarnessTurnCallbacks) {
     if (request.depth !== 1 || !request.worker) throw new ApiError(40301, '独立 Worker 的执行边界无效');
@@ -853,7 +885,8 @@ export class AgentLoop {
       executionSignal.throwIfAborted();
     } finally {
       executionController.abort();
-      await Promise.allSettled(turn.inFlightTools);
+      const cleanup = await awaitBoundedCleanup(turn.inFlightTools, this.cleanupGraceMs);
+      if (cleanup.timedOut) turn.closed = true;
       this.mcp?.releaseFastshTurn(sessionId, turnId);
       if (worker.taskId) this.dynamicProbeAttempts.delete(worker.taskId);
     }
@@ -1248,6 +1281,7 @@ export class AgentLoop {
       turn.skillBudget = new SkillOutputBudget();
       turn.extraEnabledPluginIds = extraToolGroupPluginIds;
       turn.onSkillLoaded = notice => {
+        if (turn.closed) return;
         const loaded = { ...scope, skills: [notice] };
         const loadedEventId = this.appendEvent(sessionId, 'system', 'skills_loaded', loaded);
         this.publish('skills_loaded', loaded, undefined, loadedEventId);
@@ -1982,7 +2016,19 @@ export class AgentLoop {
       endSetup();
       turn.executionController.abort();
       turn.subagentController.abort();
-      await Promise.allSettled([...turn.inFlightTools, ...turn.subagents, ...turn.projectActions]);
+      const cleanup = await awaitBoundedCleanup(
+        [...turn.inFlightTools, ...turn.subagents, ...turn.projectActions],
+        this.cleanupGraceMs,
+      );
+      if (cleanup.timedOut) {
+        turn.closed = true;
+        const deferredWrites = [...(turn.inFlightWritableTools ?? [])];
+        if (turn.tempDir && deferredWrites.length) {
+          const tempDir = turn.tempDir;
+          turn.tempDir = undefined;
+          this.queueTurnTempDirectoryCleanup(tempDir, deferredWrites);
+        }
+      }
       let checkpointFailed = false;
       try {
         await afterTurn();
@@ -2050,7 +2096,8 @@ export class AgentLoop {
       if (turn.tempDir) {
         const tempDir = turn.tempDir;
         turn.tempDir = undefined;
-        this.queueTurnTempDirectoryCleanup(tempDir);
+        const deferredWrites = [...(turn.inFlightWritableTools ?? [])];
+        this.queueTurnTempDirectoryCleanup(tempDir, deferredWrites);
       }
     }
   }
@@ -2264,9 +2311,15 @@ export class AgentLoop {
         }
       });
       turn.inFlightTools.add(pending);
+      const mayWrite = !['read_file', 'list_files', 'search_text', 'search_dependency', 'browser_read', 'project_status'].includes(name);
+      if (mayWrite) {
+        turn.inFlightWritableTools ??= new Set();
+        turn.inFlightWritableTools.add(pending);
+      }
       if (projectAction) turn.projectActions.add(pending);
       return pending.finally(() => {
         turn.inFlightTools.delete(pending);
+        if (mayWrite) turn.inFlightWritableTools?.delete(pending);
         if (projectAction) turn.projectActions.delete(pending);
       });
     };
@@ -2301,12 +2354,14 @@ export class AgentLoop {
           try {
             assessment = assess(input);
           } finally {
-            const call = { ...common, ...turn.outputPosition?.(), args: redact ? redact(input) : input,
-              riskLevel: assessment?.riskLevel ?? 'L3' as const, ...(mcpMeta ? { mcp: mcpMeta } : {}) };
-            if (worker) worker.callbacks.emit('tool_call', call);
-            else {
-              const callEventId = this.appendEvent(session.id, 'tool', 'tool_call', call);
-              this.publish('tool_call', call, undefined, callEventId);
+            if (!turn.closed) {
+              const call = { ...common, ...turn.outputPosition?.(), args: redact ? redact(input) : input,
+                riskLevel: assessment?.riskLevel ?? 'L3' as const, ...(mcpMeta ? { mcp: mcpMeta } : {}) };
+              if (worker) worker.callbacks.emit('tool_call', call);
+              else {
+                const callEventId = this.appendEvent(session.id, 'tool', 'tool_call', call);
+                this.publish('tool_call', call, undefined, callEventId);
+              }
             }
           }
           const { guardrail, workerSafeCompound, blockedReason, normalizedInput, ...request } = assessment;
@@ -2686,12 +2741,14 @@ export class AgentLoop {
             turn.progressStopReason = progressAction.reason;
           }
         }
-        const result = { ...common, ...turn.outputPosition?.(), ok, summary, output, ...failure,
-          ...(execution ? { execution } : {}), ...(mcpMeta ? { mcp: mcpMeta } : {}), durationMs: timing?.elapsedMs() ?? Date.now() - started };
-        if (worker) worker.callbacks.emit('tool_result', result);
-        else {
-          const resultEventId = this.appendEvent(session.id, 'tool', 'tool_result', result);
-          this.publish('tool_result', result, undefined, resultEventId);
+        if (!turn.closed) {
+          const result = { ...common, ...turn.outputPosition?.(), ok, summary, output, ...failure,
+            ...(execution ? { execution } : {}), ...(mcpMeta ? { mcp: mcpMeta } : {}), durationMs: timing?.elapsedMs() ?? Date.now() - started };
+          if (worker) worker.callbacks.emit('tool_result', result);
+          else {
+            const resultEventId = this.appendEvent(session.id, 'tool', 'tool_result', result);
+            this.publish('tool_result', result, undefined, resultEventId);
+          }
         }
         // 事件、守卫、UI 和执行回执始终使用原值。输出投影失败不重试已执行的命令。
         if (turn.commandLogs && name === 'run_shell' && baseExecution?.backend === 'native') {
@@ -2852,6 +2909,7 @@ export class AgentLoop {
       onSnapshot: (snapshot: Snapshot) => this.recordSnapshot(session.id, turnId, snapshot, 'export') };
     const officeEnabled = enabledPlugins.has('office-suite');
     const emit = (event: ArtifactPreviewPayload) => {
+      if (turn.closed) return { title: event.payload.title, kind: event.kind };
       const eventId = this.appendEvent(session.id, 'tool', 'artifact_preview', event);
       this.publish('artifact_preview', { ...event, eventId }, undefined, eventId);
       return { title: event.payload.title, kind: event.kind };
@@ -2981,10 +3039,12 @@ export class AgentLoop {
         signal: AbortSignal.any([signal, turn.subagentController.signal]),
         acquireSlot: subagentSignal => this.acquireModelRequestSlot(providerId, 'background', subagentSignal),
         started: event => {
+          if (turn.closed) return;
           const eventId = this.appendEvent(session.id, 'tool', 'subagent_started', event);
           this.publish('subagent_started', event, undefined, eventId);
         },
         completed: event => {
+          if (turn.closed) return;
           const eventId = this.appendEvent(session.id, 'tool', 'subagent_completed', event);
           this.publish('subagent_completed', event, undefined, eventId);
         },
@@ -3276,11 +3336,13 @@ export class AgentLoop {
     }
     const { summary } = output;
     const response = { ok: output.status === 'passed', summary, output };
-    const event = { ...common, ...turn.outputPosition?.(), ...response, durationMs: timing?.elapsedMs() ?? Date.now() - started };
-    if (worker) worker.callbacks.emit('tool_result', event);
-    else {
-      const resultEventId = this.appendEvent(sessionId, 'tool', 'tool_result', event);
-      this.publish('tool_result', event, undefined, resultEventId);
+    if (!turn.closed) {
+      const event = { ...common, ...turn.outputPosition?.(), ...response, durationMs: timing?.elapsedMs() ?? Date.now() - started };
+      if (worker) worker.callbacks.emit('tool_result', event);
+      else {
+        const resultEventId = this.appendEvent(sessionId, 'tool', 'tool_result', event);
+        this.publish('tool_result', event, undefined, resultEventId);
+      }
     }
     return response;
   }

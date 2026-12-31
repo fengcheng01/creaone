@@ -23,6 +23,7 @@ import {
   mergeNormalizedUsage, nonNegativeInt, normalizeRawUsage, type NormalizedUsageSnapshot, type RequestUsageRecord,
 } from '../usage-normalize.ts';
 import { nativeConfigRevision, nativeConfigRevisionAsync, nativeConfiguredDefaultModel } from './native-config.ts';
+import { PausableTimeout } from '../pausable-timeout.ts';
 import { stopCli } from './jsonrpc-stdio.ts';
 import { engineConfigFile, hasCredentialsAsync, modelOptions, probeCli } from './registry.ts';
 import { externalCapabilities, object, string, turnPrompt } from './types.ts';
@@ -38,6 +39,7 @@ import { isClaudeCodeInternalTranscriptMessage } from '../../../common/claude-tr
 type RunnerOptions = {
   cwd: string; prompt: string; model?: string; resume?: string; signal: AbortSignal; includePartialMessages: true;
   effort?: ExplicitReasoningLevel;
+  idleTimeoutMs?: number;
   messageUuid?: SDKUserMessage['uuid'];
   modelRoute?: HarnessTurnRequest['modelRoute'];
   mcpServers?: HarnessTurnRequest['mcpServers'];
@@ -442,6 +444,21 @@ const userMessage = (prompt: string, uuid?: SDKUserMessage['uuid']): SDKUserMess
   ...(uuid ? { uuid } : {}),
 });
 
+const DEFAULT_CLAUDE_IDLE_TIMEOUT_MS = 25 * 60_000;
+
+function createClaudeIdleTimeoutError(timeoutMs: number) {
+  const label = timeoutMs >= 60_000
+    ? `${Math.max(1, Math.round(timeoutMs / 60_000))} 分钟`
+    : `${Math.max(1, Math.round(timeoutMs))}ms`;
+  const error = new ApiError(50001, `Claude Code 连续 ${label} 无输出，已按空闲超时中止`);
+  Object.defineProperty(error, 'idleTimeout', { value: true, enumerable: true });
+  return error;
+}
+
+export function isClaudeIdleTimeoutError(error: unknown): boolean {
+  return Boolean(error && typeof error === 'object' && (error as { idleTimeout?: unknown }).idleTimeout === true);
+}
+
 async function* runSdk(executable: string, options: RunnerOptions) {
   const { query } = await import('@anthropic-ai/claude-agent-sdk/core');
   const controller = new AbortController();
@@ -454,6 +471,12 @@ async function* runSdk(executable: string, options: RunnerOptions) {
   let exitCode: number | null = null;
   let exitSignal: NodeJS.Signals | null = null;
   let session: ReturnType<typeof query> | undefined;
+  let timedOutError: ApiError | undefined;
+  const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_CLAUDE_IDLE_TIMEOUT_MS;
+  const watchdog = new PausableTimeout(idleTimeoutMs, () => {
+    timedOutError = createClaudeIdleTimeoutError(idleTimeoutMs);
+    controller.abort(timedOutError);
+  });
   const baseOptions = buildClaudeSdkOptions(
     executable,
     controller,
@@ -470,6 +493,7 @@ async function* runSdk(executable: string, options: RunnerOptions) {
     const spawn = baseOptions.spawnClaudeCodeProcess!;
     baseOptions.spawnClaudeCodeProcess = context => spawn({ ...context, env: buildClaudeSharedModelEnvironment(options.modelRoute!, env as NodeJS.ProcessEnv) });
   }
+  watchdog.start();
   try {
     async function* input() { yield userMessage(options.prompt, options.messageUuid); }
     session = query({ prompt: input(), options: {
@@ -479,11 +503,22 @@ async function* runSdk(executable: string, options: RunnerOptions) {
       ...(options.modelRoute ? { settingSources: [] } : {}),
       mcpServers: options.mcpServers, tools: options.tools,
       ...(options.ephemeral && { persistSession: false }),
-      canUseTool: (name, input, context) => approvalResponse(
-        () => options.approve(name, input, context.toolUseID, context.signal, context.blockedPath), input),
+      canUseTool: async (name, input, context) => {
+        watchdog.pause();
+        try {
+          return await approvalResponse(
+            () => options.approve(name, input, context.toolUseID, context.signal, context.blockedPath), input);
+        } finally {
+          watchdog.resume();
+        }
+      },
     } });
-    yield* session;
+    for await (const frame of session) {
+      watchdog.reset();
+      yield frame;
+    }
   } catch (error) {
+    if (timedOutError) throw timedOutError;
     if (options.signal.aborted) throw error;
     const detail = stderrTail.sanitized();
     const exitHint = exitSignal ? `信号 ${exitSignal}` : exitCode !== null ? `退出码 ${exitCode}` : '';
@@ -495,6 +530,7 @@ async function* runSdk(executable: string, options: RunnerOptions) {
     }
     throw error;
   } finally {
+    watchdog.dispose();
     options.signal.removeEventListener('abort', abort);
     session?.close();
     await Promise.allSettled([...children].map(stopCli));
@@ -508,6 +544,18 @@ async function* runCli(executable: string, options: RunnerOptions) {
   let child: ChildProcessWithoutNullStreams | undefined;
   let abort = () => {};
   let stopped: Promise<void> | undefined;
+  let fatalError: Error | undefined;
+  let lines: ReturnType<typeof createInterface> | undefined;
+  const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_CLAUDE_IDLE_TIMEOUT_MS;
+  const fail = (error: unknown) => {
+    if (fatalError) return;
+    fatalError = error instanceof Error ? error : new Error(String(error));
+    lines?.close();
+    if (child) stopped ??= stopCli(child);
+  };
+  const watchdog = new PausableTimeout(idleTimeoutMs, () => {
+    fail(createClaudeIdleTimeoutError(idleTimeoutMs));
+  });
   try {
     const args = ['-p', '--output-format', 'stream-json', '--input-format', 'stream-json', '--verbose',
       '--include-partial-messages', '--permission-mode', 'default', '--permission-prompt-tool', 'stdio',
@@ -536,18 +584,29 @@ async function* runCli(executable: string, options: RunnerOptions) {
       });
     });
     void exited.catch(() => {});
-    running.stdin.on('error', () => {});
+    running.stdin.on('error', error => fail(error));
     abort = () => { stopped ??= stopCli(running); };
     options.signal.addEventListener('abort', abort, { once: true });
-    const lines = createInterface({ input: running.stdout, crlfDelay: Infinity });
+    lines = createInterface({ input: running.stdout, crlfDelay: Infinity });
     const send = (value: object) => {
-      if (!running.stdin.destroyed && running.stdin.writable) {
-        running.stdin.write(JSON.stringify(value) + '\n');
+      if (fatalError) return;
+      if (running.stdin.destroyed || !running.stdin.writable) {
+        fail(resultError('Claude Code 标准输入已关闭，无法发送请求'));
+        return;
+      }
+      try {
+        running.stdin.write(JSON.stringify(value) + '\n', error => {
+          if (error) fail(error);
+        });
+      } catch (error) {
+        fail(error);
       }
     };
+    watchdog.start();
     send({ type: 'control_request', request_id: 'creaone-init', request: { subtype: 'initialize' } });
     let sent = false;
     for await (const line of lines) {
+      if (fatalError) throw fatalError;
       options.signal.throwIfAborted();
       if (!line.trim()) continue;
       let parsed: unknown;
@@ -556,6 +615,7 @@ async function* runCli(executable: string, options: RunnerOptions) {
       } catch {
         continue;
       }
+      watchdog.reset();
       const event = object(parsed);
       if (event.type === 'control_response' && object(event.response).request_id === 'creaone-init') {
         if (object(event.response).subtype !== 'success') throw resultError(event.response);
@@ -564,11 +624,16 @@ async function* runCli(executable: string, options: RunnerOptions) {
       } else if (event.type === 'control_request') {
         const request = object(event.request);
         const input = object(request.input);
+        watchdog.pause();
         void approvalResponse(() => request.subtype === 'can_use_tool' && options.approve(
             string(request.tool_name), input, string(request.tool_use_id) || string(event.request_id), undefined, string(request.blocked_path),
           ), input).then(response => {
           send({ type: 'control_response', response: { subtype: 'success', request_id: event.request_id, response } });
-        }).catch(() => {});
+        }).catch(error => {
+          fail(error);
+        }).finally(() => {
+          watchdog.resume();
+        });
       } else {
         yield event;
         if (event.type === 'result') {
@@ -576,12 +641,16 @@ async function* runCli(executable: string, options: RunnerOptions) {
         }
       }
     }
+    if (fatalError) throw fatalError;
     await exited;
+    if (fatalError) throw fatalError;
     options.signal.throwIfAborted();
     const stderrSummary = stderrTail.sanitized();
     const exitHint = exitSignal ? `信号 ${exitSignal}` : exitCode !== null ? `退出码 ${exitCode}` : '连接意外断开';
     throw resultError(`Claude Code 在返回终态前退出（${exitHint}）`, stderrSummary);
   } finally {
+    watchdog.dispose();
+    lines?.close();
     options.signal.removeEventListener('abort', abort);
     if (child) await (stopped ?? stopCli(child));
     await settings.close();
@@ -596,7 +665,8 @@ async function* defaultRunner(executable: string, options: RunnerOptions) {
       yield event;
     }
   } catch (error) {
-    if (started || options.signal.aborted) throw error;
+    // SDK 空闲超时严禁回退到 CLI 重放整轮（即使发生在首帧前也可能已发出上游请求）。
+    if (started || options.signal.aborted || isClaudeIdleTimeoutError(error)) throw error;
     yield* runCli(executable, options);
   }
 }
@@ -612,13 +682,16 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
   };
   readonly externalSessions: HarnessExternalSessionSource;
   private readonly runner: Runner;
+  private readonly idleTimeoutMs: number;
 
   constructor(
     runner: Runner = defaultRunner,
     sessionReader: () => Promise<ClaudeSessionReader> = defaultClaudeSessionReader,
+    idleTimeoutMs: number = DEFAULT_CLAUDE_IDLE_TIMEOUT_MS,
   ) {
     this.runner = runner;
     this.externalSessions = createClaudeExternalSessions(sessionReader);
+    this.idleTimeoutMs = idleTimeoutMs;
   }
 
   nativeConfigRevision() {
@@ -807,6 +880,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     const run = this.runner(request.executablePath, {
       cwd: request.cwd, prompt: turnPrompt(request), model: request.modelId && request.modelId !== 'default' ? request.modelId : undefined,
       ...(explicitEffort ? { effort: explicitEffort } : {}),
+      idleTimeoutMs: this.idleTimeoutMs,
       modelRoute: request.modelRoute,
       signal: request.signal, resume: request.externalSessionId, includePartialMessages: true, mcpServers, tools,
       ephemeral: worker && !request.persistNativeSession, readOnly,

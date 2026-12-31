@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 /** 单个可按指纹做增量去重投递的上下文块（绝不持久化原文正文，仅存 SHA-256 短哈希）。 */
 export interface ContextBlock {
@@ -255,7 +255,11 @@ export class ContextDeliveryTracker {
    * 计算本轮需要投递的增量上下文块（只读计算，不更新持久化状态）。
    * 若仅发生外部引擎原生上下文压缩，则不标记全量重建，仅重投必要恢复块及内容变化块。
    */
-  planDelivery(scope: ContextDeliveryScope, rawBlocks: readonly ContextBlock[]): ContextDeliveryPlan {
+  planDelivery(
+    scope: ContextDeliveryScope,
+    rawBlocks: readonly ContextBlock[],
+    options?: { preview?: boolean },
+  ): ContextDeliveryPlan {
     const blocks = rawBlocks.filter(item => item.key && item.content.trim().length > 0);
     const existing = this.load(scope.scopeKey);
     const invalidateReason = this.checkInvalidation(existing, scope);
@@ -329,8 +333,11 @@ export class ContextDeliveryTracker {
             ? 'explicit_always'
             : 'blocks_changed';
 
-    const attempt = this.attempts.get(scope.scopeKey) ?? { sessionId: scope.sessionId };
-    this.attempts.set(scope.scopeKey, attempt);
+    // 真实发送每次分配唯一 attempt token，避免并发/重试计划复用同一引用；只读预览不覆盖活跃尝试。
+    const attempt = { sessionId: scope.sessionId, token: randomUUID() };
+    if (!options?.preview) {
+      this.attempts.set(scope.scopeKey, attempt);
+    }
     return {
       scope, attempt,
       plannedNativeCompactionEpoch: Math.max(existing?.nativeCompactionEpoch ?? 0, scope.nativeCompactionEpoch ?? 0),
@@ -465,6 +472,13 @@ export class ContextDeliveryTracker {
       return;
     }
     const existing = plan.rebuilt ? undefined : current;
+    const plannedExt = plan.scope.externalSessionId ?? '';
+    const actualExt = actualExternalSessionId ?? '';
+    // 计划与实际回报的原生会话 ID 若同时非空且发生漂移，拒绝提交并失效该作用域。
+    if (plannedExt && actualExt && plannedExt !== actualExt) {
+      this.invalidateScope(plan.scope.scopeKey);
+      return;
+    }
     const resolvedExt = actualExternalSessionId ?? plan.scope.externalSessionId ?? (plan.rebuilt ? '' : existing?.externalSessionId) ?? '';
     // 要求原生会话匹配的作用域若未能取得真实原生会话 ID，严禁写入空会话 ID 记录污染后续新建 Worker。
     if (plan.scope.requireExternalSessionMatch && !resolvedExt) {
