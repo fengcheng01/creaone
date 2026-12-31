@@ -1218,6 +1218,9 @@ export class SessionRouter {
     const importedSource = this.store.externalSessionImport(id);
     let checkpoint: CheckpointRecord | undefined;
     let stopTracking: (() => void) | undefined;
+    let deferredCheckpointPending = false;
+    let checkpointSettled = false;
+    let checkpointSettlePromise: Promise<void> | undefined;
     const declaredWrites = new Set<string>();
     let actualHandoffPrefix = '';
     const recoverHandoff = (prefix: string | undefined, fallback: boolean) => {
@@ -1318,53 +1321,76 @@ export class SessionRouter {
       }
       return preparedHandoff(selectedContext || undefined);
     };
+    const settleCheckpointOnce = async () => {
+      if (checkpointSettled) return;
+      if (checkpointSettlePromise) return checkpointSettlePromise;
+      checkpointSettlePromise = (async () => {
+        try {
+          if (!checkpoint || !rootPath) return;
+          const journaled = this.store.all<{
+            filePath: string; beforeHash: string; afterHash: string;
+            beforeMode: number | null; afterMode: number | null;
+          }>(`SELECT w.file_path AS filePath,w.before_hash AS beforeHash,w.after_hash AS afterHash,
+            w.before_mode AS beforeMode,w.after_mode AS afterMode
+            FROM file_writes w WHERE w.session_id=? AND w.turn_id=? AND w.status='applied' AND w.source IN ('file','checkpoint')
+            ORDER BY w.rowid`, id, turnId);
+          const ownership = new Map<string, {
+            filePath: string;
+            writes: Array<{
+              beforeHash: string; afterHash: string;
+              beforeMode: number | null; afterMode: number | null;
+            }>;
+          }>();
+          for (const item of journaled) {
+            const entry = ownership.get(item.filePath) ?? { filePath: item.filePath, writes: [] };
+            entry.writes.push({
+              beforeHash: item.beforeHash,
+              afterHash: item.afterHash,
+              beforeMode: item.beforeMode,
+              afterMode: item.afterMode,
+            });
+            ownership.set(item.filePath, entry);
+          }
+          for (const filePath of declaredWrites) {
+            if (!ownership.has(filePath)) ownership.set(filePath, { filePath, writes: [] });
+          }
+          const hadTracking = Boolean(stopTracking);
+          const result = await this.checkpoints.captureAfter(checkpoint, rootPath, [],
+            [...ownership.values()].map(item => item.writes.length
+              ? item
+              : { filePath: item.filePath })).catch(error => {
+            if (hadTracking) {
+              // captureAfter 失败时降级为普通快照；若写库本身不可用则保留原始日志待重启 recover() 核对。
+              try { this.snapshots.settleCheckpoint(id, turnId, false); } catch { /* 保留恢复依据 */ }
+            }
+            throw error;
+          });
+          if (hadTracking) this.snapshots.settleCheckpoint(id, turnId, true);
+          if (!result) return;
+          const data = { sessionId: id, turnId, checkpoint: result };
+          const eventId = this.appendEvent(id, 'tool', 'checkpoint_created', data);
+          this.publish('checkpoint_created', data, undefined, eventId);
+        } finally {
+          checkpointSettled = true;
+          deferredCheckpointPending = false;
+          stopTracking?.();
+          stopTracking = undefined;
+        }
+      })();
+      try {
+        await checkpointSettlePromise;
+      } finally {
+        checkpointSettlePromise = undefined;
+      }
+    };
     const afterTurn = async (controls?: { deferCheckpoint?: boolean }) => {
       if (controller.signal.aborted) await this.orchestrator?.abortSessionTasks(id);
       if (controls?.deferCheckpoint) {
-        // 写工具尚未退出：保留 before 检查点与写入日志，等真实结算后再核对，不把中间状态记成已完成。
+        // 写工具尚未退出：保留 before 检查点与跟踪，等真实退出后再在解锁前完成结算，不把中间状态记成已完成。
+        deferredCheckpointPending = true;
         return;
       }
-      stopTracking?.();
-      if (!checkpoint || !rootPath) return;
-      const journaled = this.store.all<{
-        filePath: string; beforeHash: string; afterHash: string;
-        beforeMode: number | null; afterMode: number | null;
-      }>(`SELECT w.file_path AS filePath,w.before_hash AS beforeHash,w.after_hash AS afterHash,
-        w.before_mode AS beforeMode,w.after_mode AS afterMode
-        FROM file_writes w WHERE w.session_id=? AND w.turn_id=? AND w.status='applied' AND w.source IN ('file','checkpoint')
-        ORDER BY w.rowid`, id, turnId);
-      const ownership = new Map<string, {
-        filePath: string;
-        writes: Array<{
-          beforeHash: string; afterHash: string;
-          beforeMode: number | null; afterMode: number | null;
-        }>;
-      }>();
-      for (const item of journaled) {
-        const entry = ownership.get(item.filePath) ?? { filePath: item.filePath, writes: [] };
-        entry.writes.push({
-          beforeHash: item.beforeHash,
-          afterHash: item.afterHash,
-          beforeMode: item.beforeMode,
-          afterMode: item.afterMode,
-        });
-        ownership.set(item.filePath, entry);
-      }
-      for (const filePath of declaredWrites) {
-        if (!ownership.has(filePath)) ownership.set(filePath, { filePath, writes: [] });
-      }
-      const result = await this.checkpoints.captureAfter(checkpoint, rootPath, [],
-        [...ownership.values()].map(item => item.writes.length
-          ? item
-          : { filePath: item.filePath })).catch(error => {
-        if (stopTracking) this.snapshots.settleCheckpoint(id, turnId, false);
-        throw error;
-      });
-      if (stopTracking) this.snapshots.settleCheckpoint(id, turnId, true);
-      if (!result) return;
-      const data = { sessionId: id, turnId, checkpoint: result };
-      const eventId = this.appendEvent(id, 'tool', 'checkpoint_created', data);
-      this.publish('checkpoint_created', data, undefined, eventId);
+      await settleCheckpointOnce();
     };
 
     let queuedMessage: StreamEvents['user_message'] | undefined;
@@ -1927,10 +1953,18 @@ export class SessionRouter {
       }
       release?.();
       releaseExternalTurn?.();
+      const beforeRelease = deferredCheckpointPending
+        ? () => settleCheckpointOnce().catch(() => { /* 迟到结算失败保留恢复记录，不阻塞解锁也不补发旧终态 */ })
+        : undefined;
       if (releaseWorkspace) {
         const release = releaseWorkspace;
         releaseWorkspace = undefined;
-        this.releaseWorkspaceAfterOrphanedWrites(id, release);
+        this.releaseWorkspaceAfterOrphanedWrites(id, release, beforeRelease);
+      } else if (beforeRelease) {
+        this.releaseWorkspaceAfterOrphanedWrites(id, () => {}, beforeRelease);
+      } else if (stopTracking) {
+        stopTracking();
+        stopTracking = undefined;
       }
       this.active.delete(id);
       if (this.budgetLedger && !turnFailed && !controller.signal.aborted) {
@@ -1959,19 +1993,30 @@ export class SessionRouter {
     return { turnId, accepted: true as const, ready: readiness.promise };
   }
 
-  /** 写工具未退出时继续持有工作区写锁；迟到的成功或拒绝都不改变已产生的用户终态。 */
-  private releaseWorkspaceAfterOrphanedWrites(sessionId: string, release: () => void) {
+  /** 写工具未退出时继续持有工作区写锁；退出后先完成延迟检查点结算与跟踪清理，再释放互斥锁。 */
+  private releaseWorkspaceAfterOrphanedWrites(
+    sessionId: string,
+    release: () => void,
+    beforeRelease?: () => Promise<void>,
+  ) {
     const loop = this.native.loop as Partial<{
       hasOrphanedWrites: (sessionId: string) => boolean;
       waitForOrphanedWrites: (sessionId: string) => Promise<void>;
     }>;
+    const finishRelease = () => {
+      if (!beforeRelease) {
+        release();
+        return;
+      }
+      void beforeRelease().finally(release);
+    };
     if (typeof loop.hasOrphanedWrites !== 'function' || typeof loop.waitForOrphanedWrites !== 'function') {
-      release();
+      finishRelease();
       return;
     }
     const finish = () => {
       if (!loop.hasOrphanedWrites!(sessionId)) {
-        release();
+        finishRelease();
         return;
       }
       void loop.waitForOrphanedWrites!(sessionId).then(finish, finish);
