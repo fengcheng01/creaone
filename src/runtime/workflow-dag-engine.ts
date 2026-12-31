@@ -1506,23 +1506,34 @@ export class DagWorkflowEngine {
             }
           }
         }
+      // 第五轮 P2-1：统一封装当前尝试待持久化字段，确保重读运行态后的所有出口（含 rework 三个出口）都不丢文件摘要与归属证据。
+      }
+      const applyCurrentAttemptState = (
+        targetNodeState: DagRunState['nodes'][string],
+        targetAttempt: DagRunState['nodes'][string]['attempts'][number],
+      ) => {
+        targetAttempt.finishedAt = finishedAt;
+        targetAttempt.files = displayFiles;
+        if (node.access === 'serial_write') {
+          targetAttempt.artifactPaths = computedArtifactPaths;
+          targetAttempt.artifactEvidenceStatus = computedEvidenceStatus;
+          targetAttempt.artifactEvidenceReason = computedEvidenceReason;
+          targetAttempt.unverifiedArtifactPaths = computedUnverifiedPaths;
+          if (computedEvidenceStatus === 'verified' && computedArtifactPaths?.length) {
+            const mergedTracked = new Set([...(targetNodeState.trackedArtifactPaths ?? []), ...computedArtifactPaths]);
+            targetNodeState.trackedArtifactPaths = [...mergedTracked].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+          }
+        }
+      };
+      if (node.access === 'serial_write') {
         // await 后重新读取以保证乐观锁 revision 一致，并统一回写暂存字段。
         run = this.run(runId);
         if (['cancelled', 'completed'].includes(run.status)) return;
         nodeState = run.state.nodes[nodeId];
         attempt = nodeState.attempts.find(item => item.id === attemptId);
         if (!attempt || attempt.invalidatedAt || nodeState.status !== 'running') return;
-        attempt.artifactPaths = computedArtifactPaths;
-        attempt.artifactEvidenceStatus = computedEvidenceStatus;
-        attempt.artifactEvidenceReason = computedEvidenceReason;
-        attempt.unverifiedArtifactPaths = computedUnverifiedPaths;
-        if (computedEvidenceStatus === 'verified' && computedArtifactPaths?.length) {
-          const mergedTracked = new Set([...(nodeState.trackedArtifactPaths ?? []), ...computedArtifactPaths]);
-          nodeState.trackedArtifactPaths = [...mergedTracked].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-        }
       }
-      attempt.finishedAt = finishedAt;
-      attempt.files = displayFiles;
+      applyCurrentAttemptState(nodeState, attempt);
       if (!output.trim()) {
         attempt.status = 'failed';
         attempt.error = 'Worker 已完成但没有返回可交付结果';
@@ -1603,12 +1614,13 @@ export class DagWorkflowEngine {
           const targetState = run.state.nodes[targetId];
           const targetAttempt = [...(targetState?.attempts ?? [])].reverse().find(item => !item.invalidatedAt);
           const evidence = await this.collectReworkArtifactEvidence(run, targetNode, targetAttempt);
-          // await 期间 run 状态可能已变更，重新读取以保持乐观锁 revision 一致。
+          // await 期间 run 状态可能已变更，重新读取以保持乐观锁 revision 一致，并统一合并当前审查节点自身的文件与归属证据。
           run = this.run(runId);
           if (['cancelled', 'completed'].includes(run.status)) return;
           nodeState = run.state.nodes[nodeId];
           attempt = nodeState.attempts.find(item => item.id === attemptId);
           if (!attempt || attempt.invalidatedAt || nodeState.status !== 'running') return;
+          applyCurrentAttemptState(nodeState, attempt);
           attempt.reviewDecision = decision;
           attempt.finishedAt = now();
           if (!evidence.verifiable) {

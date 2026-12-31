@@ -728,3 +728,133 @@ test('第四轮 P1-2 + P2-1 + P2-2：串行写入前置基线、同步屏障防�
   assert.equal(failed4.status, 'blocked');
   assert.equal(f4.dag.serialBeforeStates.size, 0, 'P2-2：串行任务失败后必须释放工作区基线快照');
 });
+
+test('第五轮 P2-1：审查节点设为 serial_write 时 rework（允许/无进展/证据不足）、pass 与 block 均保留自身文件摘要与归属证据', async t => {
+  const reviewGraph = () => ({
+    engine: 'dag-v1', name: '审查写证回归', description: '', globalPrompt: '',
+    trigger: { mode: 'manual', useWhen: '', examples: [], workspaceIds: [], includeGroups: [], excludePhrases: [] },
+    nodes: [
+      node('writer', '实现', { access: 'serial_write', prompt: 'IMPL_NODE' }),
+      node('review', '审查', { access: 'serial_write', outputMode: 'review', prompt: 'REVIEW_NODE' }),
+    ],
+    edges: [{ id: 'e-wr', from: 'writer', to: 'review' }],
+    reworkRules: [{ id: 'r-wr', from: 'review', to: 'writer', maxReturns: 8, label: '返工' }],
+    requiredActions: [],
+    execution: { maxConcurrency: 4, requireIsolationForParallelWrites: true },
+  });
+
+  // 1) rework（允许返工） -> pass：首轮与次轮审查均保留 files、artifactEvidenceStatus='verified' 与 artifactPaths=['proof.txt']
+  let implCount = 0;
+  let reviewCount = 0;
+  const f1 = await fixture(t, async (request, callbacks) => {
+    if (request.input.content.includes('IMPL_NODE')) {
+      implCount++;
+      writeFileSync(join(f1.repo, 'base.txt'), `impl=${implCount}\n`);
+      const activeTask = f1.store.agentTasks(f1.session.id).find(task => task.role === '实现' && task.status === 'running');
+      f1.store.run(
+        `INSERT INTO file_writes(id,session_id,turn_id,file_path,source,before_hash,after_hash,status,created_at)
+         VALUES(?,?,?,'base.txt','file','b','a','applied',?)`,
+        `impl-fw-${implCount}`, f1.session.id, activeTask.id, new Date().toISOString(),
+      );
+      callbacks.emit('text_delta', { delta: '实现完成' });
+    } else {
+      reviewCount++;
+      writeFileSync(join(f1.repo, 'proof.txt'), `proof=${reviewCount}\n`);
+      const activeTask = f1.store.agentTasks(f1.session.id).find(task => task.role === '审查' && task.status === 'running');
+      f1.store.run(
+        `INSERT INTO file_writes(id,session_id,turn_id,file_path,source,before_hash,after_hash,status,created_at)
+         VALUES(?,?,?,'proof.txt','file','b','a','applied',?)`,
+        `rev-fw-${reviewCount}`, f1.session.id, activeTask.id, new Date().toISOString(),
+      );
+      const decision = reviewCount === 1 ? 'rework' : 'pass';
+      callbacks.emit('text_delta', { delta: JSON.stringify({ decision, targetId: 'writer', reason: '核验意见' }) });
+    }
+  });
+  const saved1 = f1.dag.createTemplate(reviewGraph());
+  await f1.dag.start(f1.session.id, {
+    graphId: saved1.graphId, revision: saved1.revision, prompt: '验证 rework 与 pass 证据保留',
+    triggerSource: 'manual', triggerReason: 'R5 P2-1',
+  });
+  const done1 = await until(() => f1.dag.runs(f1.session.id)[0], item => item.status === 'completed' || item.status === 'blocked');
+  assert.equal(done1.status, 'completed', done1.error);
+  const persisted1 = f1.dag.run(done1.id);
+  assert.equal(persisted1.state.nodes.review.attempts.length, 2);
+  for (const [idx, att] of persisted1.state.nodes.review.attempts.entries()) {
+    assert.ok(att.finishedAt, `审查第 ${idx + 1} 轮必须保留 finishedAt`);
+    assert.deepEqual(att.files, [], `审查第 ${idx + 1} 轮 files 应保留为 [] 而不是 undefined`);
+    assert.equal(att.artifactEvidenceStatus, 'verified', `审查第 ${idx + 1} 轮必须保留 verified`);
+    assert.deepEqual(att.artifactPaths, ['proof.txt'], `审查第 ${idx + 1} 轮必须保留 ['proof.txt']`);
+  }
+  assert.equal(persisted1.state.nodes.review.attempts[0].reviewDecision, 'rework');
+  assert.equal(persisted1.state.nodes.review.attempts[1].reviewDecision, 'pass');
+  assert.deepEqual(persisted1.state.nodes.review.trackedArtifactPaths, ['proof.txt']);
+  assert.deepEqual(persisted1.state.nodes.writer.trackedArtifactPaths, ['base.txt'], '审查节点产物与目标节点产物必须严格区分');
+
+  // 2) rework（无进展暂停）出口同样保留审查节点自身证据
+  let rev2 = 0;
+  let impl2 = 0;
+  const f2 = await fixture(t, async (request, callbacks) => {
+    if (request.input.content.includes('IMPL_NODE')) {
+      impl2++;
+      if (impl2 === 1) {
+        writeFileSync(join(f2.repo, 'base.txt'), 'fixed\n');
+        const activeTask = f2.store.agentTasks(f2.session.id).find(task => task.role === '实现' && task.status === 'running');
+        f2.store.run(
+          `INSERT INTO file_writes(id,session_id,turn_id,file_path,source,before_hash,after_hash,status,created_at)
+           VALUES(?,?,?,'base.txt','file','b','a','applied',?)`,
+          `impl2-fw-${impl2}`, f2.session.id, activeTask.id, new Date().toISOString(),
+        );
+      }
+      callbacks.emit('text_delta', { delta: '相同实现' });
+    } else {
+      rev2++;
+      writeFileSync(join(f2.repo, 'proof.txt'), `proof2=${rev2}\n`);
+      const activeTask = f2.store.agentTasks(f2.session.id).find(task => task.role === '审查' && task.status === 'running');
+      f2.store.run(
+        `INSERT INTO file_writes(id,session_id,turn_id,file_path,source,before_hash,after_hash,status,created_at)
+         VALUES(?,?,?,'proof.txt','file','b','a','applied',?)`,
+        `rev2-fw-${rev2}`, f2.session.id, activeTask.id, new Date().toISOString(),
+      );
+      callbacks.emit('text_delta', { delta: JSON.stringify({ decision: 'rework', targetId: 'writer', reason: '无变化意见' }) });
+    }
+  });
+  const saved2 = f2.dag.createTemplate(reviewGraph());
+  await f2.dag.start(f2.session.id, {
+    graphId: saved2.graphId, revision: saved2.revision, prompt: '验证无进展暂停出口证据保留',
+    triggerSource: 'manual', triggerReason: 'R5 P2-1 无进展',
+  });
+  const blocked2 = await until(() => f2.dag.runs(f2.session.id)[0], item => item.status === 'completed' || item.status === 'blocked');
+  assert.equal(blocked2.status, 'blocked');
+  assert.match(blocked2.error ?? '', /未发生变化/u);
+  const latestRev2 = f2.dag.run(blocked2.id).state.nodes.review.attempts.at(-1);
+  assert.equal(latestRev2.artifactEvidenceStatus, 'verified');
+  assert.deepEqual(latestRev2.artifactPaths, ['proof.txt']);
+  assert.deepEqual(latestRev2.files, []);
+
+  // 3) block 出口同样保留证据
+  const f3 = await fixture(t, async (request, callbacks) => {
+    if (request.input.content.includes('IMPL_NODE')) {
+      callbacks.emit('text_delta', { delta: '实现完成' });
+    } else {
+      writeFileSync(join(f3.repo, 'proof.txt'), 'block-proof\n');
+      const activeTask = f3.store.agentTasks(f3.session.id).find(task => task.role === '审查' && task.status === 'running');
+      f3.store.run(
+        `INSERT INTO file_writes(id,session_id,turn_id,file_path,source,before_hash,after_hash,status,created_at)
+         VALUES(?,?,?,'proof.txt','file','b','a','applied',?)`,
+        'rev3-fw-1', f3.session.id, activeTask.id, new Date().toISOString(),
+      );
+      callbacks.emit('text_delta', { delta: JSON.stringify({ decision: 'block', reason: '阻断理由' }) });
+    }
+  });
+  const saved3 = f3.dag.createTemplate(reviewGraph());
+  await f3.dag.start(f3.session.id, {
+    graphId: saved3.graphId, revision: saved3.revision, prompt: '验证 block 出口证据保留',
+    triggerSource: 'manual', triggerReason: 'R5 P2-1 block',
+  });
+  const blocked3 = await until(() => f3.dag.runs(f3.session.id)[0], item => item.status === 'completed' || item.status === 'blocked');
+  assert.equal(blocked3.status, 'blocked');
+  const latestRev3 = f3.dag.run(blocked3.id).state.nodes.review.attempts.at(-1);
+  assert.equal(latestRev3.artifactEvidenceStatus, 'verified');
+  assert.deepEqual(latestRev3.artifactPaths, ['proof.txt']);
+  assert.deepEqual(latestRev3.files, []);
+});
