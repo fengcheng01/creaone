@@ -920,7 +920,11 @@ export class HandoffBuilder {
     const mode = this.mode(session, binding, currentEvents);
     if (mode === 'none' || mode === 'resume') return { mode };
     const delta = mode === 'delta_handoff';
-    const relevant = delta ? currentEvents.filter(event => event.seq > binding!.lastSyncedSeq) : currentEvents;
+    // mode 以 completed 判 resume（见 mode()）；delta 内容下限取双游标较大者，
+    // 已送达但未完成的轮次只补 turn_error 等后续事件，不重发用户原文。
+    const relevant = delta
+      ? currentEvents.filter(event => event.seq > Math.max(binding!.lastSyncedSeq, binding!.deliveredThroughSeq ?? 0))
+      : currentEvents;
     const calls = buildToolCallIndex(currentEvents);
     const userContext = collectUserContext(relevant, delta);
     const allMessages = relevant.filter(dialogue);

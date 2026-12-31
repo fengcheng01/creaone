@@ -334,7 +334,7 @@ test('旧库会话绑定补齐接收方版本，未带版本的 ACP 配置按首
     assert.ok(store.db.prepare('PRAGMA table_info(session_harness_bindings)').all()
       .some(column => column.name === 'receiver_version'));
     assert.deepEqual({ ...store.harnessBinding('old-session', 'acp-old') }, {
-      externalSessionId: 'remote-old', lastSyncedSeq: 4, receiverVersion: 0,
+      externalSessionId: 'remote-old', lastSyncedSeq: 4, deliveredThroughSeq: 4, receiverVersion: 0,
     });
     assert.equal(store.harnessReceiverVersion('acp-old'), 1);
   } finally {

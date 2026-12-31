@@ -270,7 +270,10 @@ type SessionRow = Omit<Session, 'stats' | 'preferWorkBrowser' | 'pinned' | 'agen
 };
 export type SessionHarnessBinding = {
   externalSessionId: string | null;
+  /** completed 游标：接收方线程已完整完成到的事件 seq（列名沿用 last_synced_seq）。 */
   lastSyncedSeq: number;
+  /** delivered 游标：输入已确认送达接收方线程到的事件 seq；失败轮次不回退、不重发原文。 */
+  deliveredThroughSeq?: number;
   receiverVersion: number;
   routeId?: string;
 };
@@ -820,22 +823,58 @@ export class Store extends DatabaseConnection {
   harnessBinding(sessionId: string, harnessId: HarnessId): SessionHarnessBinding | undefined {
     const row = this.get<Required<SessionHarnessBinding>>(
       'SELECT external_session_id AS externalSessionId, last_synced_seq AS lastSyncedSeq, ' +
+      'delivered_through_seq AS deliveredThroughSeq, ' +
       'receiver_version AS receiverVersion, route_id AS routeId ' +
       'FROM session_harness_bindings WHERE session_id=? AND harness_id=?', sessionId, harnessId);
     if (!row || !row.routeId) return row ? {
       externalSessionId: row.externalSessionId,
       lastSyncedSeq: row.lastSyncedSeq,
+      deliveredThroughSeq: row.deliveredThroughSeq,
       receiverVersion: row.receiverVersion,
     } : undefined;
     return row;
   }
 
   saveHarnessBinding(sessionId: string, harnessId: HarnessId, binding: SessionHarnessBinding) {
+    // delivered 只进不退：轮末保存传小值也不能覆盖送达时已持久化的游标；未给时默认与 completed 对齐。
     this.run('INSERT INTO session_harness_bindings ' +
-      '(session_id,harness_id,external_session_id,last_synced_seq,updated_at,receiver_version,route_id) VALUES (?,?,?,?,?,?,?) ' +
+      '(session_id,harness_id,external_session_id,last_synced_seq,delivered_through_seq,updated_at,receiver_version,route_id) ' +
+      'VALUES (?,?,?,?,?,?,?,?) ' +
       'ON CONFLICT(session_id,harness_id) DO UPDATE SET external_session_id=excluded.external_session_id, ' +
-      'last_synced_seq=excluded.last_synced_seq, updated_at=excluded.updated_at, receiver_version=excluded.receiver_version, route_id=excluded.route_id',
-      sessionId, harnessId, binding.externalSessionId, binding.lastSyncedSeq, now(), binding.receiverVersion, binding.routeId ?? '');
+      'last_synced_seq=excluded.last_synced_seq, ' +
+      'delivered_through_seq=CASE WHEN session_harness_bindings.external_session_id IS excluded.external_session_id ' +
+      'THEN max(session_harness_bindings.delivered_through_seq, excluded.delivered_through_seq) ' +
+      'ELSE excluded.delivered_through_seq END, ' +
+      'updated_at=excluded.updated_at, receiver_version=excluded.receiver_version, route_id=excluded.route_id',
+      sessionId, harnessId, binding.externalSessionId, binding.lastSyncedSeq,
+      binding.deliveredThroughSeq ?? binding.lastSyncedSeq, now(), binding.receiverVersion, binding.routeId ?? '');
+  }
+
+  /**
+   * 送达即持久化 delivered 游标（不等轮末 commit）：崩溃/失败后下轮 delta 不重发已送达原文。
+   * 同一外部线程 delivered 取 max、completed 不动；换线程 delivered 以新值为准，
+   * completed 收敛到 min(旧 completed, 新 delivered)，避免旧线程完成度冒充新线程。
+   */
+  recordHarnessDelivery(sessionId: string, harnessId: HarnessId, delivery: {
+    externalSessionId: string;
+    deliveredThroughSeq: number;
+    receiverVersion: number;
+    routeId?: string;
+  }) {
+    this.run('INSERT INTO session_harness_bindings ' +
+      '(session_id,harness_id,external_session_id,last_synced_seq,delivered_through_seq,updated_at,receiver_version,route_id) ' +
+      'VALUES (?,?,?,0,?,?,?,?) ' +
+      'ON CONFLICT(session_id,harness_id) DO UPDATE SET ' +
+      'last_synced_seq=CASE WHEN session_harness_bindings.external_session_id IS excluded.external_session_id ' +
+      'THEN session_harness_bindings.last_synced_seq ' +
+      'ELSE min(session_harness_bindings.last_synced_seq, excluded.delivered_through_seq) END, ' +
+      'delivered_through_seq=CASE WHEN session_harness_bindings.external_session_id IS excluded.external_session_id ' +
+      'THEN max(session_harness_bindings.delivered_through_seq, excluded.delivered_through_seq) ' +
+      'ELSE excluded.delivered_through_seq END, ' +
+      'external_session_id=excluded.external_session_id, updated_at=excluded.updated_at, ' +
+      'receiver_version=excluded.receiver_version, route_id=excluded.route_id',
+      sessionId, harnessId, delivery.externalSessionId, delivery.deliveredThroughSeq,
+      now(), delivery.receiverVersion, delivery.routeId ?? '');
   }
 
   clearHarnessBinding(sessionId: string, harnessId: HarnessId) {
@@ -2043,7 +2082,7 @@ export class Store extends DatabaseConnection {
 
   /** 接收方配置变化或引擎实例被删除时，旧交接选择不能再用于新目标。 */
   private invalidateAcpIdentity(id: string, reason: string) {
-    this.run('UPDATE session_harness_bindings SET external_session_id=NULL,last_synced_seq=0,updated_at=? WHERE harness_id=?',
+    this.run('UPDATE session_harness_bindings SET external_session_id=NULL,last_synced_seq=0,delivered_through_seq=0,updated_at=? WHERE harness_id=?',
       now(), id);
     this.clearHarnessContextStats(id);
     this.run("UPDATE session_handoff_selections SET status='cancelled' WHERE harness_id=? AND status='pending'", id);

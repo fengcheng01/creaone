@@ -560,7 +560,7 @@ export class SessionRouter {
         this.store.externalSessionImport(id)) return undefined;
     // 旧版会话的内置历史直接从事件重建，无需再作为交接文本注入一次。
     if (!this.store.hasExternalTurnStarted(id)) {
-      return { externalSessionId: id, lastSyncedSeq: history.at(-1)!.seq, receiverVersion, routeId };
+      return { externalSessionId: id, lastSyncedSeq: history.at(-1)!.seq, deliveredThroughSeq: history.at(-1)!.seq, receiverVersion, routeId };
     }
   }
 
@@ -1552,11 +1552,13 @@ export class SessionRouter {
           : '';
     const orchestration = !execution?.disableOrchestration && this.orchestrator && adapter.capabilities?.canBeMaster
       ? { engine: this.orchestrator, context, guidance: autonomyPrompt } : undefined;
-    const synchronize = (externalSessionId: string, syncedSeq?: number) => this.store.saveHarnessBinding(id, target, {
-      externalSessionId, lastSyncedSeq: syncedSeq ?? this.store.latestEventSeq(id),
-      receiverVersion: this.store.harnessReceiverVersion(target),
-      routeId: request.modelRoute?.identity ?? routeId,
-    });
+    const synchronize = (externalSessionId: string, syncedSeq?: number, deliveredThroughSeq?: number) =>
+      this.store.saveHarnessBinding(id, target, {
+        externalSessionId, lastSyncedSeq: syncedSeq ?? this.store.latestEventSeq(id),
+        ...(deliveredThroughSeq !== undefined ? { deliveredThroughSeq } : {}),
+        receiverVersion: this.store.harnessReceiverVersion(target),
+        routeId: request.modelRoute?.identity ?? routeId,
+      });
     const effectiveScene = input.scene ?? session.scene;
     const effectivePermissionMode = input.permissionMode ?? session.permissionMode;
     const acceptsExternalInstruction = (next: Input<'message'>) => !controller.signal.aborted &&
@@ -2209,7 +2211,7 @@ export class SessionRouter {
   }
 
   private async runExternal(adapter: HarnessAdapter, session: Session, request: HarnessTurnRequest,
-    before: () => Promise<string | undefined>, after: () => Promise<void>, synchronize: (id: string, syncedSeq?: number) => void,
+    before: () => Promise<string | undefined>, after: () => Promise<void>, synchronize: (id: string, syncedSeq?: number, deliveredThroughSeq?: number) => void,
     coveredByCheckpoint: (path: string) => boolean, active: Active,
     options: {
       selectedIds: string[]; declaredWrites: Set<string>;
@@ -2268,6 +2270,34 @@ export class SessionRouter {
     let delivered = false;
     let deliveredExternalId = '';
     let deferredCommitPlan: ContextDeliveryPlan | undefined;
+    // delivered 游标覆盖本轮交接前缀（turnStartSeq）与用户原文（user_message seq）：
+    // 送达确认后立即同步直写主连接（busy_timeout 默认 5s），不经 writer 队列，崩溃也不重发原文。
+    const deliveredThroughSeq = () => {
+      let userSeq = 0;
+      if (options.localTurn.userEventId) {
+        try {
+          userSeq = this.store.get<{ seq: number }>(
+            'SELECT seq FROM events WHERE id=? AND session_id=?', options.localTurn.userEventId, sessionId,
+          )?.seq ?? 0;
+        } catch {
+          // 查不到用户事件 seq 时以 turnStartSeq 为下限，轮末透传仍可兜底。
+        }
+      }
+      return Math.max(options.turnStartSeq, userSeq);
+    };
+    const persistDelivery = (externalSessionId: string) => {
+      if (!externalSessionId) return;
+      try {
+        this.store.recordHarnessDelivery(sessionId, adapter.id, {
+          externalSessionId,
+          deliveredThroughSeq: deliveredThroughSeq(),
+          receiverVersion: this.store.harnessReceiverVersion(adapter.id),
+          routeId: request.modelRoute?.identity ?? options.routeId ?? '',
+        });
+      } catch {
+        // 直写失败不打断轮次；轮末 commit 透传同一 delivered 游标兜底。
+      }
+    };
     const skillBudget = new SkillOutputBudget();
     let skillWindow = options.skillWindow ?? session.stats.contextWindow;
     const updateSkillCapacity = (used: number) => {
@@ -2568,6 +2598,8 @@ export class SessionRouter {
         externalId = externalSessionId;
         if (delivered) {
           deliveredExternalId = externalSessionId;
+          // delivered 先于 bind 时当时无线程 ID，拿到新 ID 后立即补记 delivered 游标。
+          persistDelivery(externalSessionId);
           if (deferredCommitPlan && externalSessionId && this.contextDelivery) {
             this.contextDelivery.commitDelivery(deferredCommitPlan, externalSessionId);
             deferredCommitPlan = undefined;
@@ -2594,6 +2626,7 @@ export class SessionRouter {
           ? externalId
           : (externalId || request.externalSessionId || '');
         deliveredExternalId ||= resolvedExtId;
+        persistDelivery(resolvedExtId);
         // 仅在引擎确认接收本轮输入后，才提交已送达上下文块指纹（失败/中止绝不提前标记）。
         const plan = metaRequest._deliveryPlan;
         if (plan && this.contextDelivery) {
@@ -3290,7 +3323,12 @@ export class SessionRouter {
             harnessBinding: {
               harnessId: adapter.id,
               externalSessionId: boundId,
-              syncedSeq: failure || signal.aborted ? options.turnStartSeq : undefined,
+              // 成功才把 completed 推到 latest；失败/中止保持送达时已记录的 completed，
+              // 不再写 turnStartSeq 虚假推进，delivered 游标随 commit 透传兜底。
+              syncedSeq: failure || signal.aborted
+                ? this.store.harnessBinding(sessionId, adapter.id)?.lastSyncedSeq ?? 0
+                : undefined,
+              deliveredThroughSeq: deliveredThroughSeq(),
               receiverVersion: this.store.harnessReceiverVersion(adapter.id),
               routeId: request.modelRoute?.identity ?? options.routeId ?? '',
             },
@@ -3321,9 +3359,16 @@ export class SessionRouter {
             { ...terminal, createdAt: terminalCreatedAt }, undefined, terminalCreatedAt);
         }
         // 只有目标引擎确认接收本轮输入后才推进同步游标；发送前断线时下轮继续补发。
+        // 成功 completed 推到 latest；失败/中止保持既有 completed，delivered 不回退。
         if (delivered) {
           const boundId = externalId || deliveredExternalId || request.externalSessionId;
-          if (boundId) synchronize(boundId, failure || signal.aborted ? options.turnStartSeq : undefined);
+          if (boundId) {
+            synchronize(boundId,
+              failure || signal.aborted
+                ? this.store.harnessBinding(sessionId, adapter.id)?.lastSyncedSeq ?? 0
+                : undefined,
+              deliveredThroughSeq());
+          }
           this.store.markHandoffSelectionsDelivered(sessionId, options.selectedIds, scope.turnId);
         }
         let recordedIncomplete = false;

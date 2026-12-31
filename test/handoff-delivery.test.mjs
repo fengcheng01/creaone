@@ -532,3 +532,98 @@ test('空闲时可取消 sending 交接孤儿，确认新交接 supersede 无证
   assert.equal(confirmed.pending[0].status, 'pending');
   assert.notEqual(confirmed.pending[0].id, 'orphan-confirm');
 });
+
+test('delivered 游标送达即持久化，失败不推进 completed 且下轮 delta 不重发用户原文', { timeout: 10_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-delivered-cursor-'));
+  const store = new Store(home);
+  const events = [];
+  const requests = [];
+  const hangStarted = Promise.withResolvers();
+  const hangRelease = Promise.withResolvers();
+  const fakeExternal = {
+    id: 'codex',
+    name: 'Codex',
+    kind: 'cli',
+    capabilities: { canBeMaster: false },
+    async run(request, callbacks) {
+      requests.push({
+        content: request.input.content,
+        externalSessionId: request.externalSessionId,
+        handoffPrefix: request.handoffPrefix ?? '',
+      });
+      callbacks.bind(request.externalSessionId ?? 'codex-thread');
+      callbacks.delivered?.();
+      if (request.input.content === '送达后崩溃原文') {
+        hangStarted.resolve();
+        await hangRelease.promise;
+        throw new Error('送达后失败');
+      }
+      callbacks.emit('text_delta', { delta: '已完成' });
+    },
+  };
+  const router = new SessionRouter({
+    store,
+    native: {
+      id: NATIVE_HARNESS, name: '内置', capabilities: {},
+      loop: { isActive: () => false, close: async () => {} },
+    },
+    registry: {
+      get: id => (id === 'codex' ? fakeExternal : undefined),
+      resolveExecutable: () => process.execPath,
+      resolveExecutableAsync: async () => process.execPath,
+      modelContextWindow: () => undefined,
+      rememberContextWindow: () => {},
+      close: async () => {},
+    },
+    checkpoints: { hasRepo: async () => false, create: async () => undefined },
+    snapshots: { home, watchExternal: () => ({ finish: async () => [] }) },
+    gate: { rejectAll: () => {} },
+    publish: (type, payload) => events.push({ type, payload }),
+    titles: { schedule() {}, prime() {}, waitIdle: async () => {} },
+  });
+  t.after(async () => {
+    hangRelease.resolve();
+    await router.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const session = store.createSession({
+    workspaceId: PERSONAL_WORKSPACE_ID, harnessId: 'codex', title: '双游标',
+  });
+  const waitTerminal = async turnId => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      const terminal = events.find(event => event.payload.turnId === turnId &&
+        (event.type === 'turn_completed' || event.type === 'turn_error'));
+      if (terminal) return terminal;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.fail('轮次未结束');
+  };
+
+  const first = router.start(session.id, { harnessId: 'codex', content: '送达后崩溃原文' });
+  await first.ready;
+  await hangStarted.promise;
+  // 轮末 commit 尚未发生（模拟送达后崩溃）：binding 已含外部线程与 delivered 游标，completed 未推进。
+  const userSeq = store.conversationEvents(session.id)
+    .find(event => event.type === 'user_message' && event.payload.turnId === first.turnId).seq;
+  const deliveredBinding = store.harnessBinding(session.id, 'codex');
+  assert.equal(deliveredBinding.externalSessionId, 'codex-thread');
+  assert.ok(deliveredBinding.deliveredThroughSeq >= userSeq);
+  assert.equal(deliveredBinding.lastSyncedSeq, 0);
+
+  hangRelease.resolve();
+  assert.equal((await waitTerminal(first.turnId)).type, 'turn_error');
+  const failedBinding = store.harnessBinding(session.id, 'codex');
+  assert.equal(failedBinding.lastSyncedSeq, 0);
+  assert.equal(failedBinding.deliveredThroughSeq, deliveredBinding.deliveredThroughSeq);
+
+  const second = router.start(session.id, { harnessId: 'codex', content: '继续核对' });
+  await second.ready;
+  assert.equal((await waitTerminal(second.turnId)).type, 'turn_completed');
+  assert.equal(requests.at(-1).externalSessionId, 'codex-thread');
+  assert.match(requests.at(-1).handoffPrefix, /上轮异常/u);
+  assert.doesNotMatch(requests.at(-1).handoffPrefix, /送达后崩溃原文/u);
+  const completedBinding = store.harnessBinding(session.id, 'codex');
+  assert.ok(completedBinding.lastSyncedSeq >= completedBinding.deliveredThroughSeq);
+  assert.ok(completedBinding.deliveredThroughSeq > deliveredBinding.deliveredThroughSeq);
+});

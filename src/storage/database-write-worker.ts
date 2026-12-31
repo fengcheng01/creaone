@@ -78,6 +78,7 @@ export type DatabaseWriteOp =
       harnessId: HarnessId;
       externalSessionId: string;
       syncedSeq?: number;
+      deliveredThroughSeq?: number;
       receiverVersion: number;
       routeId?: string;
     }
@@ -101,6 +102,7 @@ export type DatabaseWriteOp =
         harnessId: HarnessId;
         externalSessionId: string;
         syncedSeq?: number;
+        deliveredThroughSeq?: number;
         receiverVersion: number;
         routeId?: string;
       };
@@ -237,6 +239,7 @@ function executeWrite(db: Store, op: DatabaseWriteOp): unknown {
       db.saveHarnessBinding(op.sessionId, op.harnessId, {
         externalSessionId: op.externalSessionId,
         lastSyncedSeq: op.syncedSeq ?? db.latestEventSeq(op.sessionId),
+        deliveredThroughSeq: op.deliveredThroughSeq,
         receiverVersion: op.receiverVersion,
         routeId: op.routeId,
       });
@@ -275,6 +278,7 @@ function executeWrite(db: Store, op: DatabaseWriteOp): unknown {
           db.saveHarnessBinding(op.sessionId, op.harnessBinding.harnessId, {
             externalSessionId: op.harnessBinding.externalSessionId,
             lastSyncedSeq: op.harnessBinding.syncedSeq ?? db.latestEventSeq(op.sessionId),
+            deliveredThroughSeq: op.harnessBinding.deliveredThroughSeq,
             receiverVersion: op.harnessBinding.receiverVersion,
             routeId: op.harnessBinding.routeId,
           });

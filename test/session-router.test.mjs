@@ -278,7 +278,8 @@ test('发送前断线不推进交接游标，送达确认后失败也保留绑�
   assert.match(seen[1].prefix, /失败/u);
   assert.match(seen[2].prefix, /失败[\s\S]*中止/u);
   assert.equal(seen[3].prefix, undefined);
-  assert.match(seen[4].prefix, /上轮异常[\s\S]*送达后失败/u);
+  assert.match(seen[4].prefix, /上轮异常/u);
+  assert.doesNotMatch(seen[4].prefix, /送达后失败/u);
 });
 
 test('HTTP 切换引擎持久化会话字段和时间线，校验请求和不存在资源', async () => {
@@ -722,12 +723,12 @@ test('外部轮次走共享审批、同会话增量交接与中止', { timeout: 
     assert.equal(await turn('claude-code', '中止后的核对'), 'stop');
     assert.equal(requests[3].externalSessionId, 'claude-code-thread');
     assert.match(requests[3].handoffPrefix, /上轮已中止/u);
-    assert.match(requests[3].handoffPrefix, /第三问/u);
+    assert.doesNotMatch(requests[3].handoffPrefix, /第三问/u);
     assert.match(await turn('claude-code', '运行时报错', false, true), /^error:运行时或模型请求失败/u);
     assert.equal(await turn('claude-code', '异常后的核对'), 'stop');
     assert.equal(requests[5].externalSessionId, 'claude-code-thread');
     assert.match(requests[5].handoffPrefix, /上轮异常/u);
-    assert.match(requests[5].handoffPrefix, /运行时报错/u);
+    assert.doesNotMatch(requests[5].handoffPrefix, /运行时报错/u);
     // 这两个引擎都不支持注入 MCP、拿不到历史回查工具：提示只说明历史有省略，不出现工具名。
     assert.match(requests[2].handoffPrefix, /历史有省略：更早的对话未包含在本次交接中。/u);
     assert.doesNotMatch(requests[2].handoffPrefix, /read_session_history/u);

@@ -523,3 +523,49 @@ test('sending 交接孤儿按完成与报错证据分级对账且重复执行幂
   store.recoverSendingHandoffSelections();
   assert.deepEqual(snapshot(), first);
 });
+
+test('旧库 delivered 游标按 completed 回填，save 传小值不回退且换线程收敛 completed', t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-delivered-cursor-migration-'));
+  cleanupHome(t, home);
+  const initial = new Store(home);
+  const sessionId = initial.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: '双游标迁移' }).id;
+  initial.saveHarnessBinding(sessionId, 'codex', {
+    externalSessionId: 'thread-old', lastSyncedSeq: 7, receiverVersion: 0,
+  });
+  // 模拟双游标上线前的旧库：整列不存在，重启迁移应补列并以 completed 回填 delivered。
+  initial.run('ALTER TABLE session_harness_bindings DROP COLUMN delivered_through_seq');
+  initial.close();
+
+  const store = new Store(home);
+  t.after(() => store.close());
+  assert.deepEqual(
+    (({ externalSessionId, lastSyncedSeq, deliveredThroughSeq }) =>
+      ({ externalSessionId, lastSyncedSeq, deliveredThroughSeq }))(store.harnessBinding(sessionId, 'codex')),
+    { externalSessionId: 'thread-old', lastSyncedSeq: 7, deliveredThroughSeq: 7 },
+  );
+
+  store.saveHarnessBinding(sessionId, 'codex', {
+    externalSessionId: 'thread-old', lastSyncedSeq: 10, deliveredThroughSeq: 12, receiverVersion: 0,
+  });
+  store.saveHarnessBinding(sessionId, 'codex', {
+    externalSessionId: 'thread-old', lastSyncedSeq: 10, deliveredThroughSeq: 3, receiverVersion: 0,
+  });
+  assert.equal(store.harnessBinding(sessionId, 'codex').deliveredThroughSeq, 12);
+
+  store.recordHarnessDelivery(sessionId, 'codex', {
+    externalSessionId: 'thread-old', deliveredThroughSeq: 11, receiverVersion: 0,
+  });
+  assert.deepEqual(
+    (({ lastSyncedSeq, deliveredThroughSeq }) => ({ lastSyncedSeq, deliveredThroughSeq }))(
+      store.harnessBinding(sessionId, 'codex')),
+    { lastSyncedSeq: 10, deliveredThroughSeq: 12 },
+  );
+  store.recordHarnessDelivery(sessionId, 'codex', {
+    externalSessionId: 'thread-new', deliveredThroughSeq: 8, receiverVersion: 0,
+  });
+  assert.deepEqual(
+    (({ externalSessionId, lastSyncedSeq, deliveredThroughSeq }) =>
+      ({ externalSessionId, lastSyncedSeq, deliveredThroughSeq }))(store.harnessBinding(sessionId, 'codex')),
+    { externalSessionId: 'thread-new', lastSyncedSeq: 8, deliveredThroughSeq: 8 },
+  );
+});
