@@ -2201,6 +2201,18 @@ async function createP22GitRouterFixture(t, { onStubbornWrite, modelFactory, tra
   const store = new Store(data);
   const snapshots = new Snapshots(store, data);
   const checkpoints = new GitCheckpoints(store, data);
+  const captureBefore = checkpoints.captureBefore.bind(checkpoints);
+  checkpoints.captureBefore = async (...args) => {
+    p22Trace(traceScope, 'capture_before_start');
+    try {
+      const result = await captureBefore(...args);
+      p22Trace(traceScope, 'capture_before_done');
+      return result;
+    } catch (error) {
+      p22Trace(traceScope, `capture_before_error: ${error?.stack ?? String(error)}`);
+      throw error;
+    }
+  };
   const gate = new PermissionGate(store);
   const workspace = store.createWorkspace({ name: 'P2-2 仓库', kind: 'coding', rootPath: repo });
   const session = store.createSession({ workspaceId: workspace.id, title: '迟到写入会话', permissionMode: 'workspace' });
@@ -2249,14 +2261,21 @@ async function createP22GitRouterFixture(t, { onStubbornWrite, modelFactory, tra
     listPublicServers: () => [],
     releaseFastshTurn: () => {},
     upsertAndMaybeTest: () => assert.fail('不应更新 MCP'),
-    tools: async () => [{
-      name: 'mcp__mock__stubborn_write_tool',
-      description: '忽略取消信号并迟到落盘或失败的模拟写工具',
-      inputSchema: { type: 'object' },
-      riskLevel: 'L1',
-      target: 'note.txt',
-      execute: async () => onStubbornWrite({ snapshots, session, repo, turnId: currentTurnId }),
-    }],
+    tools: async () => {
+      p22Trace(traceScope, 'mcp_tools_start');
+      try {
+        return [{
+          name: 'mcp__mock__stubborn_write_tool',
+          description: '忽略取消信号并迟到落盘或失败的模拟写工具',
+          inputSchema: { type: 'object' },
+          riskLevel: 'L1',
+          target: 'note.txt',
+          execute: async () => onStubbornWrite({ snapshots, session, repo, turnId: currentTurnId }),
+        }];
+      } finally {
+        p22Trace(traceScope, 'mcp_tools_done');
+      }
+    },
   };
   const loop = new AgentLoop(store, snapshots, models, publish, mcp, undefined, undefined, gate);
   loop.cleanupGraceMs = 30;
@@ -2348,6 +2367,7 @@ test('P2-2：迟到写工具成功后在解锁前完成检查点结算与跟踪�
     traceScope: 'late_ok',
     modelFactory: ({ MockLanguageModelV3, simulateReadableStream }) => new MockLanguageModelV3({
       doStream: async options => {
+        p22Trace('late_ok', 'model_stream_start');
         const promptText = JSON.stringify(options.prompt ?? []);
         if (promptText.includes('后续写入验证')) {
           writer2Entered = true;
@@ -2455,6 +2475,7 @@ test('P2-2：迟到写工具拒绝退出后清理空检查点与跟踪并安全�
     traceScope: 'late_fail',
     modelFactory: ({ MockLanguageModelV3, simulateReadableStream }) => new MockLanguageModelV3({
       doStream: async options => {
+        p22Trace('late_fail', 'model_stream_start');
         if (JSON.stringify(options.prompt ?? []).includes('拒绝后续写')) {
           writer2Entered = true;
           return p22TextChunk(simulateReadableStream, '后续完成');
@@ -2520,6 +2541,7 @@ test('P2-2：迟到结算写库双失败仍清理跟踪并解锁；重启 recove
     traceScope: 'late_dbfail',
     modelFactory: ({ MockLanguageModelV3, simulateReadableStream }) => new MockLanguageModelV3({
       doStream: async options => {
+        p22Trace('late_dbfail', 'model_stream_start');
         if (JSON.stringify(options.prompt ?? []).includes('故障后续写')) {
           return p22TextChunk(simulateReadableStream, '故障后续完成');
         }
