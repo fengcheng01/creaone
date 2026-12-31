@@ -854,27 +854,37 @@ export class Store extends DatabaseConnection {
    * 送达即持久化 delivered 游标（不等轮末 commit）：崩溃/失败后下轮 delta 不重发已送达原文。
    * 同一外部线程 delivered 取 max、completed 不动；换线程 delivered 以新值为准，
    * completed 收敛到 min(旧 completed, 新 delivered)，避免旧线程完成度冒充新线程。
+   * 带 handoff 时，精确轮次的送达回执与交接项状态在同一事务提交：不得出现游标已落盘、
+   * 交接项仍 sending 的崩溃窗口，重启后重复注入附件/摘录。externalSessionId 为空
+   * （delivered 先于 bind）时只原子标记交接项，游标待 bind 拿到线程 ID 后补记。
    */
   recordHarnessDelivery(sessionId: string, harnessId: HarnessId, delivery: {
     externalSessionId: string;
     deliveredThroughSeq: number;
     receiverVersion: number;
     routeId?: string;
-  }) {
-    this.run('INSERT INTO session_harness_bindings ' +
-      '(session_id,harness_id,external_session_id,last_synced_seq,delivered_through_seq,updated_at,receiver_version,route_id) ' +
-      'VALUES (?,?,?,0,?,?,?,?) ' +
-      'ON CONFLICT(session_id,harness_id) DO UPDATE SET ' +
-      'last_synced_seq=CASE WHEN session_harness_bindings.external_session_id IS excluded.external_session_id ' +
-      'THEN session_harness_bindings.last_synced_seq ' +
-      'ELSE min(session_harness_bindings.last_synced_seq, excluded.delivered_through_seq) END, ' +
-      'delivered_through_seq=CASE WHEN session_harness_bindings.external_session_id IS excluded.external_session_id ' +
-      'THEN max(session_harness_bindings.delivered_through_seq, excluded.delivered_through_seq) ' +
-      'ELSE excluded.delivered_through_seq END, ' +
-      'external_session_id=excluded.external_session_id, updated_at=excluded.updated_at, ' +
-      'receiver_version=excluded.receiver_version, route_id=excluded.route_id',
-      sessionId, harnessId, delivery.externalSessionId, delivery.deliveredThroughSeq,
-      now(), delivery.receiverVersion, delivery.routeId ?? '');
+  }, handoff?: { selectedIds: string[]; turnId: string }) {
+    this.transaction(() => {
+      if (delivery.externalSessionId) {
+        this.run('INSERT INTO session_harness_bindings ' +
+          '(session_id,harness_id,external_session_id,last_synced_seq,delivered_through_seq,updated_at,receiver_version,route_id) ' +
+          'VALUES (?,?,?,0,?,?,?,?) ' +
+          'ON CONFLICT(session_id,harness_id) DO UPDATE SET ' +
+          'last_synced_seq=CASE WHEN session_harness_bindings.external_session_id IS excluded.external_session_id ' +
+          'THEN session_harness_bindings.last_synced_seq ' +
+          'ELSE min(session_harness_bindings.last_synced_seq, excluded.delivered_through_seq) END, ' +
+          'delivered_through_seq=CASE WHEN session_harness_bindings.external_session_id IS excluded.external_session_id ' +
+          'THEN max(session_harness_bindings.delivered_through_seq, excluded.delivered_through_seq) ' +
+          'ELSE excluded.delivered_through_seq END, ' +
+          'external_session_id=excluded.external_session_id, updated_at=excluded.updated_at, ' +
+          'receiver_version=excluded.receiver_version, route_id=excluded.route_id',
+          sessionId, harnessId, delivery.externalSessionId, delivery.deliveredThroughSeq,
+          now(), delivery.receiverVersion, delivery.routeId ?? '');
+      }
+      if (handoff?.selectedIds.length) {
+        this.markHandoffSelectionsDelivered(sessionId, handoff.selectedIds, handoff.turnId);
+      }
+    });
   }
 
   clearHarnessBinding(sessionId: string, harnessId: HarnessId) {
@@ -1872,23 +1882,40 @@ export class Store extends DatabaseConnection {
   }
 
   /**
-   * sending 孤儿对账（进程中断、release 入队竞态后）：单事务内按该轮事件证据分级。
-   * 有 turn_completed/assistant_message 证明接收方已产出，按已送达收敛；否则回 pending
-   * 并清 turn_id，与现有 at-least-once release 语义一致，下轮可重新 claim，不引入 uncertain 态。
-   * 调用方必须保证目标会话无活跃轮次（启动全量版在恢复中断轮次之前执行）。
+   * sending 孤儿对账（进程中断、release 入队竞态后）：单事务内按该轮送达证据分级。
+   * 有 turn_completed/assistant_message 证明接收方已产出，或同引擎 delivered 游标已覆盖
+   * 该轮 user_message（送达回执已落盘、交接状态未确认的崩溃窗口），按已送达收敛，
+   * 不得回 pending 重发附件/摘录；无任何送达证据才回 pending 并清 turn_id，与现有
+   * at-least-once release 语义一致，下轮可重新 claim，不引入 uncertain 态。
+   * 调用方必须保证目标会话无活跃轮次（启动全量版在恢复中断轮次之前执行），
+   * 保证游标证据只可能来自该轮本身而非后续轮次。
    */
   recoverSendingHandoffSelections(sessionId?: string) {
     this.transaction(() => {
       const scope = sessionId ? ' AND session_id=?' : '';
       const params = sessionId ? [sessionId] : [];
       this.run(`UPDATE session_handoff_selections SET status='delivered', delivered_at=?
-        WHERE status='sending'${scope} AND turn_id IS NOT NULL AND EXISTS (
-          SELECT 1 FROM events
-          WHERE events.session_id=session_handoff_selections.session_id
-            AND events.type IN ('turn_completed','assistant_message')
-            AND json_valid(events.payload_json)
-            AND typeof(events.payload_json ->> 'turnId')='text'
-            AND events.payload_json ->> 'turnId'=session_handoff_selections.turn_id
+        WHERE status='sending'${scope} AND turn_id IS NOT NULL AND (
+          EXISTS (
+            SELECT 1 FROM events
+            WHERE events.session_id=session_handoff_selections.session_id
+              AND events.type IN ('turn_completed','assistant_message')
+              AND json_valid(events.payload_json)
+              AND typeof(events.payload_json ->> 'turnId')='text'
+              AND events.payload_json ->> 'turnId'=session_handoff_selections.turn_id
+          ) OR EXISTS (
+            SELECT 1 FROM session_harness_bindings
+            JOIN events ON events.session_id=session_handoff_selections.session_id
+              AND events.type='user_message'
+              AND json_valid(events.payload_json)
+              AND typeof(events.payload_json ->> 'turnId')='text'
+              AND events.payload_json ->> 'turnId'=session_handoff_selections.turn_id
+            WHERE session_harness_bindings.session_id=session_handoff_selections.session_id
+              AND session_harness_bindings.harness_id=session_handoff_selections.harness_id
+              AND session_harness_bindings.external_session_id IS NOT NULL
+              AND session_harness_bindings.external_session_id <> ''
+              AND session_harness_bindings.delivered_through_seq >= events.seq
+          )
         )`, now(), ...params);
       this.run(`UPDATE session_handoff_selections SET status='pending', turn_id=NULL
         WHERE status='sending'${scope}`, ...params);

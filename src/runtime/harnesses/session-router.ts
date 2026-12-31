@@ -2274,7 +2274,8 @@ export class SessionRouter {
     let deliveredExternalId = '';
     let deferredCommitPlan: ContextDeliveryPlan | undefined;
     // delivered 游标覆盖本轮交接前缀（turnStartSeq）与用户原文（user_message seq）：
-    // 送达确认后立即同步直写主连接（busy_timeout 默认 5s），不经 writer 队列，崩溃也不重发原文。
+    // 送达确认后立即同步直写主连接（busy_timeout 默认 5s），不经 writer 队列，崩溃也不重发原文；
+    // 本轮交接项状态与游标同一事务提交，避免游标已落盘、交接项仍 sending 时重启重复注入。
     const deliveredThroughSeq = () => {
       let userSeq = 0;
       if (options.localTurn.userEventId) {
@@ -2289,16 +2290,26 @@ export class SessionRouter {
       return Math.max(options.turnStartSeq, userSeq);
     };
     const persistDelivery = (externalSessionId: string) => {
-      if (!externalSessionId) return;
       try {
+        // externalSessionId 为空（delivered 先于 bind）时只标记交接项，游标待 bind 后补记；
+        // 两者同一事务，任一失败都整体回滚，不留下半落盘的送达证据。
         this.store.recordHarnessDelivery(sessionId, adapter.id, {
           externalSessionId,
           deliveredThroughSeq: deliveredThroughSeq(),
           receiverVersion: this.store.harnessReceiverVersion(adapter.id),
           routeId: request.modelRoute?.identity ?? options.routeId ?? '',
-        });
+        }, { selectedIds: options.selectedIds, turnId: scope.turnId });
       } catch {
-        // 直写失败不打断轮次；轮末 commit 透传同一 delivered 游标兜底。
+        // 直写失败不打断轮次；交接状态退回 writer 队列、游标由轮末 commit 透传兜底。
+        // 事务已整体回滚，不会出现游标已落盘而交接项仍 sending 的半提交状态。
+        if (this.writer && options.selectedIds.length) {
+          this.writer.enqueue({
+            type: 'markHandoffDelivered',
+            sessionId,
+            selectedIds: options.selectedIds,
+            turnId: scope.turnId,
+          });
+        }
       }
     };
     const skillBudget = new SkillOutputBudget();
@@ -2655,18 +2666,7 @@ export class SessionRouter {
         emitFallback();
         emitContextStatus();
         options.onDelivered?.(fallbackNotice?.reason);
-        if (options.selectedIds.length) {
-          if (this.writer) {
-            this.writer.enqueue({
-              type: 'markHandoffDelivered',
-              sessionId,
-              selectedIds: options.selectedIds,
-              turnId: scope.turnId,
-            });
-          } else {
-            this.store.markHandoffSelectionsDelivered(sessionId, options.selectedIds, scope.turnId);
-          }
-        }
+        // 交接项已随 persistDelivery 与 delivered 游标同一事务同步标记，不再异步入队。
         publishMetrics(true);
       },
       sourceEvidence: evidence => {

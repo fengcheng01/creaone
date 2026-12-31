@@ -569,3 +569,75 @@ test('旧库 delivered 游标按 completed 回填，save 传小值不回退且�
     { externalSessionId: 'thread-new', lastSyncedSeq: 8, deliveredThroughSeq: 8 },
   );
 });
+
+test('送达游标已落盘但交接状态未确认时对账收敛为已送达，不回 pending 重发', t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-handoff-delivered-crash-'));
+  cleanupHome(t, home);
+  const store = new Store(home);
+  t.after(() => store.close());
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: '送达崩溃窗口' }).id;
+  store.append(sessionId, 'user', 'user_message', { turnId: 'delivered-turn', content: '已送达轮次原文' });
+  const deliveredUserSeq = store.latestEventSeq(sessionId);
+  store.append(sessionId, 'user', 'user_message', { turnId: 'uncovered-turn', content: '游标未覆盖轮次原文' });
+  insertSelection(store, {
+    id: 'cursor-covered', sessionId, kind: 'excerpt', status: 'sending', turnId: 'delivered-turn',
+    payload: { excerpt: '已送达的交接摘录', role: 'user' },
+  });
+  insertSelection(store, {
+    id: 'cursor-uncovered', sessionId, kind: 'excerpt', status: 'sending', turnId: 'uncovered-turn',
+    payload: { excerpt: '未确认送达的交接摘录', role: 'user' },
+  });
+  // 模拟崩溃窗口：精确轮次的 delivered 游标已同步落盘，交接状态的异步写入未执行。
+  store.recordHarnessDelivery(sessionId, 'codex', {
+    externalSessionId: 'codex-thread', deliveredThroughSeq: deliveredUserSeq, receiverVersion: 0,
+  });
+
+  store.recoverSendingHandoffSelections(sessionId);
+  const covered = store.handoffSelection(sessionId, 'codex', 'cursor-covered');
+  assert.equal(covered.status, 'delivered');
+  assert.equal(covered.turnId, 'delivered-turn');
+  assert.ok(covered.deliveredAt);
+  // 游标未覆盖该轮用户消息时仍按无送达证据处理，回 pending 可重新 claim。
+  const uncovered = store.handoffSelection(sessionId, 'codex', 'cursor-uncovered');
+  assert.deepEqual(
+    { status: uncovered.status, turnId: uncovered.turnId, deliveredAt: uncovered.deliveredAt },
+    { status: 'pending', turnId: null, deliveredAt: null },
+  );
+
+  store.recoverSendingHandoffSelections(sessionId);
+  assert.equal(store.handoffSelection(sessionId, 'codex', 'cursor-covered').status, 'delivered');
+});
+
+test('送达回执与交接状态同一事务提交，交接写入失败时游标不落盘', t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-handoff-delivery-atomic-'));
+  cleanupHome(t, home);
+  const store = new Store(home);
+  t.after(() => store.close());
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: '送达原子提交' }).id;
+  store.append(sessionId, 'user', 'user_message', { turnId: 'atomic-turn', content: '原子送达轮次' });
+  const userSeq = store.latestEventSeq(sessionId);
+  insertSelection(store, {
+    id: 'atomic-selection', sessionId, kind: 'excerpt', status: 'sending', turnId: 'atomic-turn',
+    payload: { excerpt: '原子交接摘录', role: 'user' },
+  });
+
+  store.run(`CREATE TRIGGER fail_handoff_delivered BEFORE UPDATE ON session_handoff_selections
+    WHEN NEW.status = 'delivered'
+    BEGIN SELECT RAISE(ABORT, 'simulated handoff delivered failure'); END`);
+  assert.throws(() => store.recordHarnessDelivery(sessionId, 'codex', {
+    externalSessionId: 'codex-thread', deliveredThroughSeq: userSeq, receiverVersion: 0,
+  }, { selectedIds: ['atomic-selection'], turnId: 'atomic-turn' }),
+  /simulated handoff delivered failure/u);
+  // 同一事务：交接状态写失败时 delivered 游标也不得单独落盘，反之亦然。
+  assert.equal(store.harnessBinding(sessionId, 'codex'), undefined);
+  assert.equal(store.handoffSelection(sessionId, 'codex', 'atomic-selection').status, 'sending');
+
+  store.run('DROP TRIGGER fail_handoff_delivered');
+  store.recordHarnessDelivery(sessionId, 'codex', {
+    externalSessionId: 'codex-thread', deliveredThroughSeq: userSeq, receiverVersion: 0,
+  }, { selectedIds: ['atomic-selection'], turnId: 'atomic-turn' });
+  assert.equal(store.harnessBinding(sessionId, 'codex').deliveredThroughSeq, userSeq);
+  const delivered = store.handoffSelection(sessionId, 'codex', 'atomic-selection');
+  assert.equal(delivered.status, 'delivered');
+  assert.ok(delivered.deliveredAt);
+});
