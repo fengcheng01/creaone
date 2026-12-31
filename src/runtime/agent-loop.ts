@@ -67,7 +67,7 @@ import { resolveSkillPrompt } from './skill-prompt.ts';
 import { createLoadSkillToolSpec, LOAD_SKILL_TOOL_NAME, SkillOutputBudget } from './skill-tools.ts';
 import type { LoadedSkillNotice, Skill } from '../shared/contract.ts';
 import { resolveToolGroups } from './tool-groups.ts';
-import type { Models, ModelRequestSlotKind } from './models.ts';
+import type { Models, ModelRequestSlotKind, ModelSelection } from './models.ts';
 import { orchestratorTools } from './orchestrator-mcp.ts';
 import { operationFingerprint, pathKey, treePathKey } from './autonomous-collaboration.ts';
 import type { OrchestratorContext, OrchestratorEngine } from './orchestrator.ts';
@@ -97,6 +97,7 @@ import {
   type CommandSource, type FootprintInput, type SingleRequestWindowSpec,
   estimateRequestFootprint, footprintExperiment, inputWindow, requestFootprints, resolveSingleRequestBudget, toolDefinitionCost,
 } from './request-footprint.ts';
+import { selectNativeModel } from './prompt-budget.ts';
 import { estimateTokens } from '../../common/token-estimate.ts';
 import { decideWorkerApproval, dynamicProbeGuidance } from './worker-approval.ts';
 import type { DynamicProbeGuidance, WorkerValidationGrant } from './worker-approval.ts';
@@ -479,6 +480,11 @@ export class AgentLoop {
   readonly budgetLedger?: TaskBudgetLedger;
   readonly prefixDiagnostics?: PromptCacheDiagnosticsStore;
   readonly contextDelivery?: ContextDeliveryTracker;
+  private resolveSharedSelection?: (connectionId: string, modelId?: string) => ModelSelection;
+
+  setSharedSelectionResolver(resolver: (connectionId: string, modelId?: string) => ModelSelection) {
+    this.resolveSharedSelection = resolver;
+  }
 
   constructor(store: Store, snapshots: Snapshots, models: Models, publish: Publish, mcp?: McpManager, browser?: BrowserManager,
     projectActionExecutor?: ProjectActionExecutor, gate?: PermissionGate, attachments?: AttachmentStore, usage?: TaskUsageTracker,
@@ -744,7 +750,12 @@ export class AgentLoop {
     this.trackAbort(turn);
     executionSignal.throwIfAborted();
     try {
-      const selection = this.models.select(undefined, modelId || undefined);
+      // 第六轮 P1-3：复用真实请求连接选择逻辑（支持手动共享连接级覆盖与默认会话供应商，同名模型不串供应商）。
+      const selection = request.modelBinding?.source === 'creaone' && request.modelBinding.connectionId && this.resolveSharedSelection
+        ? this.resolveSharedSelection(request.modelBinding.connectionId, request.modelBinding.modelId || modelId || undefined)
+        : request.providerId
+          ? this.models.select(request.providerId, modelId || undefined)
+          : selectNativeModel(this.store, this.models, sessionId, modelId);
       const model = this.models.connect(selection);
       const { plugins, skills } = this.store.extensions();
       const enabled = new Set(plugins.filter(plugin => plugin.enabled && plugin.status === 'ready').map(plugin => plugin.id));
@@ -771,6 +782,8 @@ export class AgentLoop {
             taskId: worker.taskId,
             harnessId: 'creaone-native',
             modelSource: 'creaone',
+            providerId: selection.provider.id,
+            ...(selection.transport?.connectionId ? { connectionId: selection.transport.connectionId } : {}),
             providerName: selection.provider.name,
             modelId: selection.id,
             controlMode: 'enforced_pre_request',
@@ -817,9 +830,50 @@ export class AgentLoop {
         ...(workerResolution?.budgetMode ? { budgetMode: workerResolution.budgetMode } : {}),
         ...(workerResolution?.maxInputTokens !== undefined ? { maxInputTokens: workerResolution.maxInputTokens } : {}),
         ...(workerDeclaredOutput !== undefined ? { maxOutputTokens: workerDeclaredOutput } : {}),
-        requiresMaxOutputTokens: selection.provider.apiType === 'anthropic',
-        defaultRequiredOutputTokens: resolveDefaultMaxOutputTokens(selection),
+        requiresMaxOutputTokens: (selection.transport?.protocol ?? selection.provider.apiType) === 'anthropic-messages'
+          || selection.provider.apiType === 'anthropic',
+        defaultRequiredOutputTokens: resolveDefaultMaxOutputTokens({
+          ...selection,
+          protocol: selection.transport?.protocol,
+        }),
       };
+      // 第六轮 P1-3：在真实系统提示与工具定义开销确定后复算单次预算；
+      // 若初始正文超窗且调用方提供了 recomposePrompt，则按真实余量重新分配上游背景并终检。
+      let effectiveWorkerPrompt = request.input.content;
+      const initialPromptCheck = resolveSingleRequestBudget(
+        workerModelSpec,
+        workerFixedTokens + estimateTokens(effectiveWorkerPrompt),
+      );
+      if (!initialPromptCheck.ok && request.recomposePrompt) {
+        const baseBudget = resolveSingleRequestBudget(workerModelSpec, 0);
+        const availablePromptTokens = Number.isFinite(baseBudget.inputLimit)
+          ? baseBudget.inputLimit - workerFixedTokens
+          : 0;
+        if (availablePromptTokens <= 0) {
+          throw new ApiError(
+            40901,
+            `Worker 系统提示与工具定义已占用 ${workerFixedTokens} tokens，超过模型单次输入上限 ${baseBudget.inputLimit} tokens`,
+          );
+        }
+        const recomposed = request.recomposePrompt(availablePromptTokens);
+        if (recomposed.overflowed) {
+          throw new ApiError(
+            40901,
+            recomposed.reason ?? `Worker 在扣除系统提示与工具定义开销（${workerFixedTokens} tokens）后无法容纳必要输入与上游读取方式`,
+          );
+        }
+        const finalPromptCheck = resolveSingleRequestBudget(
+          workerModelSpec,
+          workerFixedTokens + estimateTokens(recomposed.prompt),
+        );
+        if (!finalPromptCheck.ok) {
+          throw new ApiError(
+            40901,
+            `Worker 重新分配背景后仍超出模型输入上限（缺口 ${finalPromptCheck.overflowTokens} tokens，上限 ${finalPromptCheck.inputLimit} tokens）`,
+          );
+        }
+        effectiveWorkerPrompt = recomposed.prompt;
+      }
       let workerStepSeq = 0;
       let activeWorkerReservation: TaskBudgetReservation | undefined;
       try {
@@ -951,7 +1005,7 @@ export class AgentLoop {
           maxRetries: 0,
           providerOptions: workerProviderOptions as Parameters<typeof streamText>[0]['providerOptions'],
           system: workerSystem,
-          prompt: request.input.content,
+          prompt: effectiveWorkerPrompt,
           onError: () => { /* 原始供应商错误可能包含请求头，统一由运行时处理。 */ },
         });
         for await (const part of abortableStream(result.fullStream, executionSignal)) {

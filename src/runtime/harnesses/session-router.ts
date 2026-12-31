@@ -3570,9 +3570,10 @@ export class SessionRouter {
         remove();
       });
 
-      // 数据库提交已成功：清理会话级内存状态并释放外部句柄，再异步排空持久化清理队列。
+      // 数据库提交已成功：清理会话级内存状态、已落盘任务输出并释放外部句柄，再异步排空持久化清理队列。
       for (const session of sessions) {
         orchestrator?.forgetSessionState(session.id);
+        orchestrator?.cleanupSessionTaskOutputs(session.id);
         await this.releaseFastshSession?.(session.id);
       }
       for (const id of ids) {

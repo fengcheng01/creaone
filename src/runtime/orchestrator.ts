@@ -137,6 +137,8 @@ type Work = {
   resolveExecutable?: (signal: AbortSignal) => Promise<string | null>;
   providerId?: string;
   modelBinding?: WorkflowModelBinding;
+  /** 原生 Worker 冻结的共享模型绑定（不触发 Relay 租约，仅用于连接级覆盖与预算解析）。 */
+  nativeModelBinding?: WorkflowModelBinding;
   controller: AbortController;
   detachParentAbort?: () => void;
   reasoning?: ReasoningLevel;
@@ -162,6 +164,8 @@ type Work = {
   resumeFallbackPrefix?: string;
   /** 原生会话续接失败回退新线程时通知上游清理旧绑定与重建全量投递计划。 */
   onResumeFallback?: () => void;
+  /** 第六轮 P1-3：按真实系统提示与工具开销重算上游背景的回调。 */
+  recomposePrompt?: (maxPromptTokens: number) => { prompt: string; overflowed: boolean; reason?: string };
 };
 
 class TaskPersistenceError extends Error {
@@ -440,6 +444,7 @@ export class OrchestratorEngine {
     onExternalSessionBound?: (externalSessionId: string) => void;
     resumeFallbackPrefix?: string;
     onResumeFallback?: () => void;
+    recomposePrompt?: (maxPromptTokens: number) => { prompt: string; overflowed: boolean; reason?: string };
   }) {
     this.assertMaster(ctx);
     if (ctx.collaborationMode === 'single') throw singleModeDenied();
@@ -487,6 +492,7 @@ export class OrchestratorEngine {
     const config = this.store.harnessConfig(workerHarness);
     const sharedConfig = config as { sharedConnectionId?: string; sharedModelId?: string } | undefined;
     let frozenBinding = workerHarness === NATIVE_HARNESS ? undefined : authorization?.modelBinding;
+    const nativeModelBinding = workerHarness === NATIVE_HARNESS ? authorization?.modelBinding : undefined;
     let providerId: string | undefined;
     if (workerHarness !== NATIVE_HARNESS && frozenBinding) {
       if (frozenBinding.source === 'creaone') {
@@ -583,7 +589,7 @@ export class OrchestratorEngine {
     const work: Work = { task, session, cwd, workspaceRoot: rootPath, repo, adapter, botId: ctx.botId,
       executablePath: executablePath ?? undefined,
       resolveExecutable,
-      providerId, modelBinding: frozenBinding,
+      providerId, modelBinding: frozenBinding, nativeModelBinding,
       captureWorkspaceDiff: ctx.captureWorkspaceDiff, reasoning,
       validationGrants: authorization?.validationGrants ? [...authorization.validationGrants] : undefined,
       releaseAdapter: adapter.kind === 'acp' ? this.options.registry.retain(adapter) : undefined,
@@ -596,6 +602,7 @@ export class OrchestratorEngine {
       ...(authorization?.onExternalSessionBound ? { onExternalSessionBound: authorization.onExternalSessionBound } : {}),
       ...(authorization?.resumeFallbackPrefix ? { resumeFallbackPrefix: authorization.resumeFallbackPrefix } : {}),
       ...(authorization?.onResumeFallback ? { onResumeFallback: authorization.onResumeFallback } : {}),
+      ...(authorization?.recomposePrompt ? { recomposePrompt: authorization.recomposePrompt } : {}),
       ...(autonomous && { autonomous: { snapshot: autonomous, slotHeld: false } }),
     };
     // 父级执行尝试的取消信号就是全部 Worker 的停止信号。断开时等待 Worker 自己的
@@ -616,6 +623,14 @@ export class OrchestratorEngine {
     this.options.publish('task_dispatched', this.turnEvent(task));
     queueMicrotask(() => this.schedule(session.id));
     return publicAgentTask(task);
+  }
+
+  /** 清理已删除会话在磁盘上落盘的任务正式输出文件；失败时记录中文告警以便下次启动孤儿清扫补清。 */
+  cleanupSessionTaskOutputs(sessionId: string): void {
+    const result = removeSessionTaskOutputs(this.options.home, sessionId);
+    if (!result.removed) {
+      console.warn(`[creaone] 清理会话 ${sessionId} 的 task-outputs 失败（将在下次启动补清）：${result.error ?? '未知错误'}`);
+    }
   }
 
   /** 附加持久化的或磁盘已落盘的正式输出元信息（兼容第五轮未落库的历史记录）。 */
@@ -1220,6 +1235,8 @@ export class OrchestratorEngine {
           hasWorkspace: Boolean(this.store.workspace(work.session.workspaceId).rootPath), approvalTimeoutMs: workerApprovalTimeoutMs,
           validationGrants: [...(work.validationGrants ?? [])], denials: this },
         modelId: modelId || undefined, providerId: work.providerId, executablePath: work.executablePath,
+        ...((work.modelBinding ?? work.nativeModelBinding) ? { modelBinding: work.modelBinding ?? work.nativeModelBinding } : {}),
+        ...(work.recomposePrompt ? { recomposePrompt: work.recomposePrompt } : {}),
         reasoning: work.reasoning,
         permissionMode: this.store.session(sessionId).permissionMode,
         ...(mode === 'read_only' ? { permissionCap: 'read_only' as const } : {}),

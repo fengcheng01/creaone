@@ -147,6 +147,10 @@ export interface HarnessTurnRequest {
     contextWindow?: number;
     maxOutputTokens?: number;
   };
+  /** 第六轮 P1-3：冻结的模型绑定，供原生 Worker 复用真实连接选择与连接级覆盖。 */
+  modelBinding?: import('../../shared/contract.ts').WorkflowModelBinding;
+  /** 第六轮 P1-3：原生 Worker 在确定真实系统提示与工具定义开销后，按精确余量重算上游背景。 */
+  recomposePrompt?: (maxPromptTokens: number) => { prompt: string; overflowed: boolean; reason?: string };
   externalSessionId?: string;
   handoffPrefix?: string;
   resumeFallbackPrefix?: string;

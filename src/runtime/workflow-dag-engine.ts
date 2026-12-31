@@ -891,13 +891,12 @@ export class DagWorkflowEngine {
     if (run.status !== 'blocked') run.error = undefined;
   }
 
-  private prompt(
+  private buildPromptContext(
     run: DagWorkflowRun,
     node: DagNode,
     state: DagRunState,
     reworkFeedback?: string,
-    frozen?: { harnessId: string; modelBinding: WorkflowModelBinding },
-  ) {
+  ): import('../shared/workflow-dag.ts').DagPromptContext {
     const parents = run.workflow.edges.filter(edge => edge.to === node.id).map(edge => edge.from);
     const assignment = state.assignments[node.id];
     const assigned = assignment?.items.find(item => item.targetId === node.id);
@@ -919,15 +918,7 @@ export class DagWorkflowEngine {
         '{"decision":"pass|rework|block","targetId":"仅 rework 时填写允许目标","reason":"依据"}。' +
         (targets ? `\n可返工目标：\n${targets}` : '\n此节点没有自动返工目标；发现问题时只能 pass 或 block。');
     }
-    const resolvedBudget = frozen && this.options.resolvePromptBudget
-      ? this.options.resolvePromptBudget({
-        sessionId: run.sessionId,
-        harnessId: frozen.harnessId as HarnessId,
-        modelBinding: frozen.modelBinding,
-        node,
-      })
-      : undefined;
-    const composedResult = composeDagPrompt({
+    return {
       globalPrompt: run.workflow.globalPrompt,
       modulePrompt: node.modulePrompt,
       nodePrompt: node.prompt,
@@ -972,12 +963,37 @@ export class DagWorkflowEngine {
       reworkFeedback,
       outputFormat: node.outputFormat,
       protocolSection,
+    };
+  }
+
+  private resolvePromptInput(
+    run: DagWorkflowRun,
+    node: DagNode,
+    state: DagRunState,
+    reworkFeedback?: string,
+    frozen?: { harnessId: string; modelBinding: WorkflowModelBinding },
+  ) {
+    const promptInput = this.buildPromptContext(run, node, state, reworkFeedback);
+    const resolvedBudget = frozen && this.options.resolvePromptBudget
+      ? this.options.resolvePromptBudget({
+        sessionId: run.sessionId,
+        harnessId: frozen.harnessId as HarnessId,
+        modelBinding: frozen.modelBinding,
+        node,
+      })
+      : undefined;
+    const composedResult = composeDagPrompt({
+      ...promptInput,
       ...(resolvedBudget?.maxInputTokens ? { maxTokens: resolvedBudget.maxInputTokens } : {}),
     });
     if (composedResult.overflowed) {
-      throw new Error('全局要求、节点提示词、结构化协议和本次任务的必要内容超过目标模型单次可用输入窗口，请精简提示词或切换更大窗口模型后再试');
+      throw new Error(
+        composedResult.overflowReason
+          ? `输入超出目标模型单次可用窗口：${composedResult.overflowReason}`
+          : '全局要求、节点提示词、结构化协议和本次任务的必要内容超过目标模型单次可用输入窗口，请精简提示词或切换更大窗口模型后再试',
+      );
     }
-    return composedResult.prompt;
+    return { promptInput, prompt: composedResult.prompt };
   }
 
   private schedule(runId: string) {
@@ -1305,7 +1321,7 @@ export class DagWorkflowEngine {
         const problem = this.options.validateModelBinding(frozen.harnessId, frozen.modelBinding);
         if (problem) throw new ApiError(40901, problem);
       }
-      const prompt = this.prompt(run, node, run.state, nodeState.reworkFeedback, frozen);
+      const { promptInput, prompt } = this.resolvePromptInput(run, node, run.state, nodeState.reworkFeedback, frozen);
       attempt.inputDigest = digest(prompt);
       const safePrompt = redactSensitiveText(prompt);
       attempt.inputPreview = safePrompt.length <= 8000
@@ -1376,6 +1392,10 @@ export class DagWorkflowEngine {
       }, {
         ...(dagProviderId ? { modelConnectionId: dagProviderId } : {}),
         modelBinding: frozen.modelBinding,
+        recomposePrompt: (maxPromptTokens: number) => {
+          const recomposed = composeDagPrompt({ ...promptInput, maxTokens: maxPromptTokens });
+          return { prompt: recomposed.prompt, overflowed: recomposed.overflowed, reason: recomposed.overflowReason };
+        },
       });
       const afterDispatch = this.run(runId);
       const afterNodeState = afterDispatch.state.nodes[nodeId];

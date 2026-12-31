@@ -1756,3 +1756,209 @@ test('P1-1（第四轮）：主代理超窗续写绝不删除当前用户指令�
   assert.equal((r5Text.match(/甲/gu) ?? []).length, 35_000, '内存中完整保留全部 35,000 个甲');
   assert.match(r5Text, /尾标收口/u);
 });
+
+test('第六轮 P1-3：共享连接手动覆盖解析、同名模型不同连接隔离、默认连接与原生 Worker 真实开销复算', { timeout: 30_000 }, async t => {
+  const { createKeychain } = await import('../electron/keychain.ts');
+  const { Models } = await import('../src/runtime/models.ts');
+  const { resolvePromptBudgetForBinding } = await import('../src/runtime/prompt-budget.ts');
+  const { SharedModelRouter } = await import('../src/runtime/shared-model-router.ts');
+  const { estimateTokens } = await import('../common/token-estimate.ts');
+  const { requestFootprints } = await import('../src/runtime/request-footprint.ts');
+  const home = mkdtempSync(join(tmpdir(), 'creaone-r6-p13-'));
+  const store = new Store(home);
+  const host = createKeychain();
+  const models = new Models(store, host);
+  const sharedModels = new SharedModelRouter(store, host, {
+    register: () => {},
+    unregister: () => {},
+    baseUrl: 'http://127.0.0.1:0',
+  }, models);
+  t.after(() => { store.close(); rmSync(home, { recursive: true, force: true }); });
+
+  // 1) 独立供应商 + 两条同名模型手动共享连接，分别设置不同连接级覆盖
+  const provider = store.saveProvider({
+    name: '独立供应商', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1:1/v1',
+    apiKey: 'sk-test-r6', models: ['shared-m'], isDefault: true,
+  }, host);
+  const connA = store.saveAgentModelConnection({
+    providerId: provider.id, name: '连接A-16k', protocol: 'openai-chat-completions',
+    baseUrl: 'http://127.0.0.1:2/v1', authMode: 'bearer',
+  });
+  const connB = store.saveAgentModelConnection({
+    providerId: provider.id, name: '连接B-64k', protocol: 'openai-chat-completions',
+    baseUrl: 'http://127.0.0.1:3/v1', authMode: 'bearer',
+  });
+  store.saveModelSpecOverride(provider.id, 'shared-m', {
+    totalContextWindow: 16_000, maxInputTokens: 12_000, maxOutputTokens: 4_000,
+  }, connA.id);
+  store.saveModelSpecOverride(provider.id, 'shared-m', {
+    totalContextWindow: 64_000, maxInputTokens: 48_000, maxOutputTokens: 16_000,
+  }, connB.id);
+
+  const session = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, permissionMode: 'read_only' });
+  const budgetA = resolvePromptBudgetForBinding({
+    sessionId: session.id,
+    harnessId: 'codex',
+    modelBinding: { source: 'creaone', modelId: 'shared-m', connectionId: connA.id },
+    store, models, sharedModels,
+  });
+  const budgetB = resolvePromptBudgetForBinding({
+    sessionId: session.id,
+    harnessId: 'codex',
+    modelBinding: { source: 'creaone', modelId: 'shared-m', connectionId: connB.id },
+    store, models, sharedModels,
+  });
+  assert.equal(budgetA?.maxInputTokens, 12_000, '连接A 必须命中 12,000 输入覆盖');
+  assert.equal(budgetB?.maxInputTokens, 48_000, '连接B 必须命中 48,000 输入覆盖');
+
+  // 已知共享连接不存在时必须明确报错，严禁静默吞错返回 undefined
+  assert.throws(() => resolvePromptBudgetForBinding({
+    sessionId: session.id,
+    harnessId: 'codex',
+    modelBinding: { source: 'creaone', modelId: 'shared-m', connectionId: 'missing-conn-id' },
+    store, models, sharedModels,
+  }), /连接不存在/u);
+
+  // 2) 原生 Worker（128k 总窗口 / 115k 输入 / 50k 输出）复算：
+  //    95k 对照正常发出；105k 无 recomposePrompt 拒发；105k 带 recomposePrompt 按真实开销重算后合法发出
+  const spec128 = { tokens: 128_000, budgetMode: 'total', maxInputTokens: 115_000, maxOutputTokens: 50_000 };
+  const makeWorkerEnv = async (doStream, withTools = false) => {
+    const wHome = mkdtempSync(join(tmpdir(), 'creaone-r6-worker-'));
+    const wStore = new Store(wHome);
+    const wProvider = wStore.saveProvider({
+      name: 'W', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1:4/v1',
+      apiKey: 'sk-w', models: ['worker-m'], isDefault: true,
+    }, host);
+    const wConn = wStore.saveAgentModelConnection({
+      providerId: wProvider.id, name: 'WConn', protocol: 'openai-chat-completions',
+      baseUrl: 'http://127.0.0.1:4/v1', authMode: 'bearer',
+    });
+    wStore.saveModelSpecOverride(wProvider.id, 'worker-m', {
+      totalContextWindow: spec128.tokens, maxInputTokens: spec128.maxInputTokens, maxOutputTokens: spec128.maxOutputTokens,
+    }, wConn.id);
+    const wSession = wStore.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, permissionMode: 'read_only' });
+    const wModels = {
+      select: () => ({ id: 'worker-m', provider: wProvider }),
+      connect: () => new MockLanguageModelV3({ doStream }),
+      contextWindow: () => spec128.tokens,
+      resolveContextWindow: () => spec128,
+      maxOutputTokens: () => spec128.maxOutputTokens,
+    };
+    const wShared = new SharedModelRouter(wStore, host, {
+      register: () => {}, unregister: () => {}, baseUrl: 'http://127.0.0.1:0',
+    }, wModels);
+    const wLoop = new AgentLoop(wStore, new Snapshots(wHome), wModels, () => {});
+    wLoop.setSharedSelectionResolver((cid, mid) => wShared.resolveSelection(cid, mid));
+    // 切换不同工具集（验证真实工具定义开销纳入复算）
+    if (withTools) {
+      const { z } = await import('zod');
+      wLoop.tools = async () => ({
+        extra_a: { description: 'A'.repeat(400), inputSchema: z.object({}), execute: async () => 'ok' },
+        extra_b: { description: 'B'.repeat(400), inputSchema: z.object({}), execute: async () => 'ok' },
+      });
+    } else {
+      wLoop.tools = async () => ({});
+    }
+    t.after(() => { wStore.close(); rmSync(wHome, { recursive: true, force: true }); });
+    return { wStore, wSession, wConn, wLoop };
+  };
+
+  const makeCallbacks = () => ({ bind() {}, emit() {}, usage() {}, approve: async () => false });
+
+  // 2a) 95,000 汉字对照组正常发出，且输出上限符合规格
+  const calls95 = [];
+  const env95 = await makeWorkerEnv(async opts => {
+    calls95.push(opts);
+    return textResponse();
+  });
+  await env95.wLoop.runWorker({
+    sessionId: env95.wSession.id, turnId: 'w-95', cwd: home,
+    input: { content: '汉'.repeat(95_000) },
+    signal: AbortSignal.timeout(10_000), depth: 1, modelId: 'worker-m',
+    modelBinding: { source: 'creaone', modelId: 'worker-m', connectionId: env95.wConn.id },
+    worker: { taskId: 't-95', role: '审查', mode: 'read_only', hasWorkspace: false, approvalTimeoutMs: 0, validationGrants: [] },
+  }, makeCallbacks());
+  assert.equal(calls95.length, 1);
+  assert.ok(calls95[0].maxOutputTokens === undefined || calls95[0].maxOutputTokens <= 50_000);
+
+  // 2b) 105,000 汉字无 recomposePrompt 时必须被 Worker 真实预检拒绝
+  //     （105k 汉字本身在 estimateTokens 下约为 105k tokens，加上真实 workerSystem + 工具后超 115k）
+  const calls105Reject = [];
+  const envReject = await makeWorkerEnv(async opts => {
+    calls105Reject.push(opts);
+    return textResponse();
+  });
+  await assert.rejects(() => envReject.wLoop.runWorker({
+    sessionId: envReject.wSession.id, turnId: 'w-105-r', cwd: home,
+    input: { content: '汉'.repeat(115_000) },
+    signal: AbortSignal.timeout(10_000), depth: 1, modelId: 'worker-m',
+    modelBinding: { source: 'creaone', modelId: 'worker-m', connectionId: envReject.wConn.id },
+    worker: { taskId: 't-105-r', role: '审查', mode: 'read_only', hasWorkspace: false, approvalTimeoutMs: 0, validationGrants: [] },
+  }, makeCallbacks()), /超出模型上限/u);
+  assert.equal(calls105Reject.length, 0);
+
+  // 2c) 114,800 汉字带 recomposePrompt（模拟不同工具集）：按真实开销重分配背景并保留核心约束与协议
+  const workerFps = [];
+  const onWorkerFp = msg => workerFps.push(msg);
+  requestFootprints.subscribe(onWorkerFp);
+  t.after(() => requestFootprints.unsubscribe(onWorkerFp));
+
+  const { composeDagPrompt } = await import('../src/shared/workflow-dag.ts');
+  const promptBase = {
+    globalPrompt: '核心全局约束', modulePrompt: '', nodePrompt: '审查节点',
+    userTask: '核对长输出',
+    upstream: [{ nodeId: 'up', title: '上游', output: '汉'.repeat(114_800), fullOutputRef: '/tmp/up.txt' }],
+    protocolSection: '只输出 JSON：{"decision":"pass|rework|block","reason":"依据"}',
+  };
+  const callsNoTools = [];
+  const callsWithTools = [];
+  const envNoTools = await makeWorkerEnv(async opts => { callsNoTools.push(opts); return textResponse(); }, false);
+  const envWithTools = await makeWorkerEnv(async opts => { callsWithTools.push(opts); return textResponse(); }, true);
+
+  let availNoTools = 0;
+  let availWithTools = 0;
+  await envNoTools.wLoop.runWorker({
+    sessionId: envNoTools.wSession.id, turnId: 'w-recomp-0', cwd: home,
+    input: { content: composeDagPrompt(promptBase).prompt },
+    signal: AbortSignal.timeout(10_000), depth: 1, modelId: 'worker-m',
+    modelBinding: { source: 'creaone', modelId: 'worker-m', connectionId: envNoTools.wConn.id },
+    recomposePrompt: maxPromptTokens => {
+      availNoTools = maxPromptTokens;
+      const r = composeDagPrompt({ ...promptBase, maxTokens: maxPromptTokens });
+      return { prompt: r.prompt, overflowed: r.overflowed, reason: r.overflowReason };
+    },
+    worker: { taskId: 't-recomp-0', role: '审查', mode: 'read_only', hasWorkspace: false, approvalTimeoutMs: 0, validationGrants: [] },
+  }, makeCallbacks());
+
+  await envWithTools.wLoop.runWorker({
+    sessionId: envWithTools.wSession.id, turnId: 'w-recomp-1', cwd: home,
+    input: { content: composeDagPrompt(promptBase).prompt },
+    signal: AbortSignal.timeout(10_000), depth: 1, modelId: 'worker-m',
+    modelBinding: { source: 'creaone', modelId: 'worker-m', connectionId: envWithTools.wConn.id },
+    recomposePrompt: maxPromptTokens => {
+      availWithTools = maxPromptTokens;
+      const r = composeDagPrompt({ ...promptBase, maxTokens: maxPromptTokens });
+      return { prompt: r.prompt, overflowed: r.overflowed, reason: r.overflowReason };
+    },
+    worker: { taskId: 't-recomp-1', role: '审查', mode: 'read_only', hasWorkspace: false, approvalTimeoutMs: 0, validationGrants: [] },
+  }, makeCallbacks());
+
+  assert.equal(callsNoTools.length, 1);
+  assert.equal(callsWithTools.length, 1);
+  assert.ok(availWithTools < availNoTools, `工具集更大时可用正文预算应更小（${availWithTools} < ${availNoTools}）`);
+
+  const sentWithTools = JSON.stringify(callsWithTools[0].prompt ?? []);
+  assert.ok(sentWithTools.includes('核心全局约束'), '重算后必须保留核心约束');
+  assert.ok(sentWithTools.includes('只输出 JSON'), '重算后必须保留结构化协议');
+  assert.ok(sentWithTools.includes('/tmp/up.txt'), '重算后必须保留上游读取指引');
+  const wFps = workerFps.filter(item => item.scope === 'worker');
+  assert.ok(wFps.length >= 2);
+  for (const fp of wFps) {
+    assert.ok(fp.inputTokens <= 115_000, `Worker 实发估算输入 ${fp.inputTokens} 超过 115,000`);
+  }
+  const lastOut = callsWithTools[0].maxOutputTokens;
+  if (lastOut !== undefined) {
+    assert.ok(lastOut <= 50_000);
+    assert.ok(wFps.at(-1).inputTokens + lastOut <= 128_000);
+  }
+});

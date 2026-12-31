@@ -91,6 +91,7 @@ import { PersonalAssistantService } from './personal-assistant-service.ts';
 import { FastshRuntime } from './fastsh.ts';
 import { persistentPermissionGate } from './permission-gate.ts';
 import { SessionTitleService } from './session-title.ts';
+import { resolvePromptBudgetForBinding } from './prompt-budget.ts';
 import { SharedModelRouter } from './shared-model-router.ts';
 import { ProjectControlService } from './project-control.ts';
 import { checkUpdate } from './updater.ts';
@@ -208,6 +209,8 @@ function subdirectories(path: string): string[] {
 }
 
 /** 启动仅绑定回环地址的运行时，并在关闭前中止模型、工具和 SSE。 */
+const SESSION_RUNTIME_DIRS = ['snapshots', 'exports', 'version-content', 'pi-sessions', 'task-outputs'] as const;
+
 export async function startRuntime({
   host, home = dataHome(), port = 0, appPath = process.cwd(), version = VERSION, projectActionExecutor, islandBridgePath,
   updateFetch, requireUpdateSignature, updatePublicKeyPem, onUpdateChecked, onUpdateConfigChanged,
@@ -445,8 +448,8 @@ export async function startRuntime({
   try {
     const sessions = new Set(store.sessions().map(session => session.id));
     attachments.sweep(30, id => sessions.has(id));
-    // 删除会话时清理快照与导出目录是后来才补的：启动时清扫历史残留，只动会话已不存在的目录。
-    for (const kind of ['snapshots', 'exports', 'version-content', 'pi-sessions']) {
+    // 删除会话时清理快照、导出与长输出目录：启动时清扫历史残留，只动会话已不存在的目录。
+    for (const kind of SESSION_RUNTIME_DIRS) {
       for (const name of subdirectories(join(home, kind))) {
         if (isPortablePathSegment(name) && !sessions.has(name)) removeSessionFiles(name);
       }
@@ -795,6 +798,7 @@ export async function startRuntime({
   const assistantTools = new AssistantToolController(() => personalAssistant);
   const loop = new AgentLoop(store, snapshots, models, publishTurn, mcp, browser, projectActionExecutor, gate, attachments, taskUsage,
     (id, turnId) => queues.takeInstruction(id, turnId), writer, desktop, undefined, assistantTools, taskBudgetLedger, promptCacheDiagnostics, contextDelivery);
+  loop.setSharedSelectionResolver((connectionId, modelId) => sharedModels.resolveSelection(connectionId, modelId));
   const native = new NativeAdapter(loop, store, models);
   const acpAdapter = ({ envCipher, ...config }: StoredAcpHarness) => new AcpAdapter({
     ...config, envKeys: Object.keys(envCipher).sort(),
@@ -967,22 +971,11 @@ export async function startRuntime({
   });
   dag = new DagWorkflowEngine({
     store, orchestrator, publish: publishAll, projectActionExecutor, budgetLedger: taskBudgetLedger,
-    resolvePromptBudget: ({ harnessId, modelBinding }) => {
-      try {
-        if (harnessId === NATIVE_HARNESS || modelBinding?.source === 'creaone') {
-          const providerId = modelBinding?.source === 'creaone' ? modelBinding.connectionId : undefined;
-          const selection = models.select(providerId, modelBinding?.modelId || undefined);
-          const spec = models.resolveContextWindow(selection);
-          const cap = spec.maxInputTokens ?? (spec.budgetMode === 'input' ? spec.tokens : Math.max(0, spec.tokens - (spec.maxOutputTokens ?? 8192)));
-          if (!cap || cap <= 0) return undefined;
-          // 扣除 Worker 系统提示与工具定义估算预留，未知窗口时返回 undefined 不固定截断。
-          const overhead = cap > 8192 ? 4096 : Math.floor(cap * 0.25);
-          return { maxInputTokens: Math.max(512, cap - overhead) };
-        }
-      } catch {
-        // 无法解析模型规格时返回 undefined，不以固定 64k 字符上限阻断派发。
-      }
-      return undefined;
+    resolvePromptBudget: ({ sessionId, harnessId, modelBinding }) => {
+      const resolved = resolvePromptBudgetForBinding({
+        sessionId, harnessId, modelBinding, store, models, sharedModels,
+      });
+      return resolved ? { maxInputTokens: resolved.maxInputTokens } : undefined;
     },
     resolveModelBinding: (harnessId, node, sessionId, nativeModelIds) => sharedModels.resolveModelBinding(harnessId, {
       modelSource: node.modelSource,
@@ -1529,15 +1522,17 @@ export async function startRuntime({
     if (pipeline.hasActiveRun(id) || dag?.hasActiveRun(id)) throw new ApiError(40301, '该会话已有活跃编排');
   }
 
-  /** 仅清理运行时目录下属于该会话的快照备份与导出文件。 */
+  /** 仅清理运行时目录下属于该会话的快照备份、导出与任务长输出文件。 */
   function removeSessionFiles(id: string) {
     if (!isPortablePathSegment(id)) return;
-    for (const kind of ['snapshots', 'exports', 'version-content', 'pi-sessions']) {
+    for (const kind of SESSION_RUNTIME_DIRS) {
       try {
         const directory = workspacePath(home, join(kind, id), true);
         if (fileInfo(directory)?.isDirectory()) rmSync(directory, { recursive: true, force: true });
-      } catch {
-        // 跳过不安全或无法访问的目录，继续清理其他会话数据。
+      } catch (error) {
+        // 跳过不安全或无法访问的目录并记录中文告警，继续清理其他目录并在下次启动补清。
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn(`[creaone] 清理会话 ${id} 的运行时目录 ${kind} 失败（将在下次启动补清）：${message}`);
       }
     }
   }

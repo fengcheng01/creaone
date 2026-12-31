@@ -1618,3 +1618,72 @@ test('第五轮 P1-2：消除固定 64k 字符上限，按目标模型真实窗�
   });
   assert.equal(coreOverflow.overflowed, true);
 });
+
+test('第六轮 P1-4：DAG 极小余量下最终整串严格计量，放不下必返回 overflowed 且禁止丢弃必需上游', async () => {
+  const { estimateTokens } = await import('../common/token-estimate.ts');
+  const fullPath = '/tmp/creaone/task-outputs/session-x/task-y-with-full-output.txt';
+  const longUpstream = '文'.repeat(65_000);
+
+  // 1) 470 个「核」：成功则必须 <= 512 且包含上游标题与完整路径；否则必须 overflowed=true
+  const r470 = composeDagPrompt({
+    globalPrompt: '', modulePrompt: '', nodePrompt: '审查',
+    userTask: '核'.repeat(470),
+    upstream: [{ nodeId: 'up1', title: '上游产物', output: longUpstream, fullOutputRef: fullPath }],
+    protocolSection: '只输出 JSON',
+    maxTokens: 512,
+  });
+  if (!r470.overflowed) {
+    assert.ok(estimateTokens(r470.prompt) <= 512, `实际估算 ${estimateTokens(r470.prompt)} 超过 512`);
+    assert.ok(r470.prompt.includes('上游产物 (up1)'), '必须包含上游标题');
+    assert.ok(r470.prompt.includes(fullPath), '必须保留完整读取路径');
+  } else {
+    assert.ok(r470.overflowReason && r470.overflowReason.includes('上游产物'), '超窗原因必须说明缺少的上游');
+  }
+
+  // 2) 480 个「核」：无法同时容纳核心段与必需上游读取方式，必须返回 overflowed=true 阻止空审查
+  const r480 = composeDagPrompt({
+    globalPrompt: '', modulePrompt: '', nodePrompt: '审查',
+    userTask: '核'.repeat(480),
+    upstream: [{ nodeId: 'up1', title: '上游产物', output: longUpstream, fullOutputRef: fullPath }],
+    protocolSection: '只输出 JSON',
+    maxTokens: 512,
+  });
+  assert.equal(r480.overflowed, true, '绝不允许丢弃必需上游并标 overflowed=false');
+  assert.match(r480.overflowReason ?? '', /上游产物/u);
+
+  // 3) 多上游 + 长路径 + 未落盘内联结果 + 极小余量矩阵检查
+  const longPathA = '/very/long/path/'.repeat(6) + 'a.txt';
+  const multiTight = composeDagPrompt({
+    globalPrompt: '全局', modulePrompt: '', nodePrompt: '审查',
+    userTask: '核'.repeat(200),
+    upstream: [
+      { nodeId: 'u1', title: '落盘上游', output: longUpstream, fullOutputRef: longPathA },
+      { nodeId: 'u2', title: '内联上游', output: '关键内联头' + '内'.repeat(2_000) + '内联尾' },
+    ],
+    protocolSection: '只输出 JSON',
+    maxTokens: 320,
+  });
+  if (!multiTight.overflowed) {
+    assert.ok(estimateTokens(multiTight.prompt) <= 320, `多上游极小余量估算超限：${estimateTokens(multiTight.prompt)}`);
+    assert.ok(multiTight.prompt.includes('落盘上游 (u1)') && multiTight.prompt.includes(longPathA));
+    assert.ok(multiTight.prompt.includes('内联上游 (u2)') && multiTight.prompt.includes('关键内联头'));
+  } else {
+    assert.ok(multiTight.overflowReason && /落盘上游|内联上游/u.test(multiTight.overflowReason));
+  }
+
+  // 4) 充足但仍需裁剪的多上游场景：两条上游均保留标题与可用读取方式且整串 <= maxTokens
+  const multiFit = composeDagPrompt({
+    globalPrompt: '全局', modulePrompt: '', nodePrompt: '审查',
+    userTask: '对比两份上游',
+    upstream: [
+      { nodeId: 'u1', title: '落盘上游', output: longUpstream, fullOutputRef: longPathA },
+      { nodeId: 'u2', title: '内联上游', output: '关键内联头' + '内'.repeat(2_000) + '内联尾' },
+    ],
+    protocolSection: '只输出 JSON',
+    maxTokens: 600,
+  });
+  assert.equal(multiFit.overflowed, false, multiFit.overflowReason ?? '');
+  assert.ok(estimateTokens(multiFit.prompt) <= 600);
+  assert.ok(multiFit.prompt.includes('落盘上游 (u1)') && multiFit.prompt.includes(longPathA));
+  assert.ok(multiFit.prompt.includes('内联上游 (u2)') && multiFit.prompt.includes('关键内联头'));
+});
