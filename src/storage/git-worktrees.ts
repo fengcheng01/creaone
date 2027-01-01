@@ -5,13 +5,15 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileInfo, hostPathProtection, within, workspacePath } from '../platform/paths.ts';
 import { ApiError } from '../shared/errors.ts';
-import type { FileConflictPreview, FileConflictPreviewData, MergeFileState } from '../shared/contract.ts';
+import type {
+  FileConflictConfirmation, FileConflictPreview, FileConflictPreviewData, MergeFileState,
+} from '../shared/contract.ts';
 import {
   captureTree, changedFiles, detectGitRepo, ensureRepoIdentity, entries, git, readRepoIdentity, resolveGitCommonDir,
 } from './git-checkpoints.ts';
 export { ensureRepoIdentity, readRepoIdentity, resolveGitCommonDir };
 import { readFileState, replaceFile } from './snapshots.ts';
-import { conflictPreview } from './file-conflict-preview.ts';
+import { conflictPreview, fileConflictConfirmationMatches } from './file-conflict-preview.ts';
 
 function mergeConflictPreview(files: FileConflictPreview[]): FileConflictPreviewData {
   return {
@@ -489,7 +491,7 @@ export class GitWorktrees {
    * 仅预览合并将写入的目标文件与预期落盘状态，绝不修改主工作区磁盘。
    * 供合并锁内核对既有检查点（区分已回滚可复用与已落盘仅缺凭证）。
    */
-  async inspectMergePlan(repoRoot: string, worktreePath: string, baseTree: string, force: boolean, options: {
+  async inspectMergePlan(repoRoot: string, worktreePath: string, baseTree: string, options: {
     scope?: string; expectedFiles?: string[];
     candidate?: { tree: string; overrides: ReadonlyArray<{ path: string; entry: TreeEntry | null }> };
   } = {}) {
@@ -514,7 +516,10 @@ export class GitWorktrees {
       !options.expectedFiles.every(path => files.includes(path))))) {
       throw new ApiError(40001, '工作树改动已变化，无法采纳');
     }
-    const items: Array<{ key: string; path: string; old: FileState; next: FileState; expectedState: MergeFileState; matchesTarget: boolean }> = [];
+    const items: Array<{
+      key: string; path: string; old: FileState; next: FileState; expectedState: MergeFileState;
+      matchesTarget: boolean; matchesBase: boolean;
+    }> = [];
     for (const key of files) {
       const path = target(repoRoot, key);
       target(worktreePath, key);
@@ -530,21 +535,25 @@ export class GitWorktrees {
       const matchesTarget = next === null
         ? old === null
         : Boolean(old && old.bytes.equals(next.bytes) && (process.platform === 'win32' || (old.mode & 0o100) === (next.mode & 0o100)));
-      const actual = old && !force && !matchesTarget
+      const actual = old && !matchesTarget
         ? text(await git(repoRoot, ['hash-object', '--path=' + key, '--stdin'], { input: old.bytes }))
         : undefined;
       const modeChanged = old && original && process.platform !== 'win32' && !matchesTarget &&
         Boolean(old.mode & 0o100) !== (original.mode === '100755');
-      const matchesBase = !force && !matchesTarget && (actual || undefined) === original?.hash && !modeChanged;
+      const matchesBase = !matchesTarget && (actual || undefined) === original?.hash && !modeChanged;
       const expectedState: MergeFileState = next ? {
         path: key, state: 'file', size: next.bytes.length,
         sha256: createHash('sha256').update(next.bytes).digest('hex'),
         mode: matchesTarget && old ? old.mode : next.mode,
       } : { path: key, state: 'missing' };
-      items.push({ key, path, old, next, expectedState, matchesTarget });
-      void matchesBase;
+      items.push({ key, path, old, next, expectedState, matchesTarget, matchesBase });
     }
-    return { files, items, allMatchTarget: items.every(item => item.matchesTarget) };
+    return {
+      files, items,
+      allMatchTarget: items.every(item => item.matchesTarget),
+      conflicts: items.filter(item => !item.matchesTarget && !item.matchesBase)
+        .map(item => conflictPreview(item.key, item.old, item.next)),
+    };
   }
 
   async mergeWorktree(repoRoot: string, worktreePath: string, baseTree: string, force: boolean, options: {
@@ -553,6 +562,7 @@ export class GitWorktrees {
     finalize?: (files: string[], expectedStates: MergeFileState[]) => Promise<void>;
     /** P1-2：合并异常回滚后逐项核实磁盘是否精确回到原状态并上报结果。 */
     onRollback?: (report: { complete: boolean; items: Array<{ key: string; path: string; restored: boolean }> }) => void;
+    confirmation?: FileConflictConfirmation;
     /**
      * 试改送审后的候选：采纳只认送审时冻结的内容，被排除的试改文件不进入主工作区。
      * 登记引用仍指向 Agent 原候选，所以这里不再拿它比对当前内容。
@@ -583,6 +593,7 @@ export class GitWorktrees {
       throw new ApiError(40001, '工作树改动已变化，无法采纳');
     }
     const plan: { key: string; path: string; old: FileState; next: FileState }[] = [];
+    const conflicts: FileConflictPreview[] = [];
     for (const key of files) {
       const path = target(repoRoot, key);
       target(worktreePath, key);
@@ -595,15 +606,20 @@ export class GitWorktrees {
         bytes: await git(repoRoot, ['cat-file', '--filters', '--path=' + key, worker.hash]),
         mode: worker.mode === '100755' ? 0o755 : 0o644,
       } : null;
-      if (!force) {
-        const actual = old && text(await git(repoRoot, ['hash-object', '--path=' + key, '--stdin'], { input: old.bytes }));
-        const modeChanged = old && original && process.platform !== 'win32' &&
-          Boolean(old.mode & 0o100) !== (original.mode === '100755');
-        if ((actual || undefined) !== original?.hash || modeChanged) {
-          throw conflict([conflictPreview(key, old, next)]);
-        }
+      const matchesTarget = next === null
+        ? old === null
+        : Boolean(old && old.bytes.equals(next.bytes) &&
+          (process.platform === 'win32' || (old.mode & 0o100) === (next.mode & 0o100)));
+      const actual = old && text(await git(repoRoot, ['hash-object', '--path=' + key, '--stdin'], { input: old.bytes }));
+      const modeChanged = old && original && process.platform !== 'win32' &&
+        Boolean(old.mode & 0o100) !== (original.mode === '100755');
+      if (!matchesTarget && ((actual || undefined) !== original?.hash || modeChanged)) {
+        conflicts.push(conflictPreview(key, old, next));
       }
       plan.push({ key, path, old, next });
+    }
+    if (conflicts.length && (!force || !fileConflictConfirmationMatches(options.confirmation, conflicts))) {
+      throw conflict(conflicts);
     }
     const created = new Set<string>();
     const replacements = plan.filter(item => item.next && info(item.path)?.isDirectory()).map(item => item.path);

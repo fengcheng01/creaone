@@ -11,6 +11,7 @@ import {
   captureTree, changedFiles, detectGitRepo, detectGitRepoAsync, detectGitRepoStrictAsync,
   GitCheckpoints, resolveGitRepoProbe,
 } from '../src/storage/git-checkpoints.ts';
+import { fileConflictConfirmation } from '../src/storage/file-conflict-preview.ts';
 
 test('只读仓库定位在目录和 Git 标记变化后重新探测，失败结果不缓存', async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-git-detect-cache-'));
@@ -259,11 +260,14 @@ test('检查点保护 Git index，整轮回滚先检测所有文件，再恢复�
     assert.ok(checkpoint.files.every(file => file.ownership === 'confirmed'));
     assert.deepEqual(readFileSync(join(root, '.git', 'index')), index);
     writeFileSync(added, '外部修改\n');
-    await assert.rejects(checkpoints.revertTurn(session.id, 'turn-id', false), { code: 40901 });
+    const confirmation = await conflictConfirmation(() => checkpoints.revertTurn(session.id, 'turn-id', false));
     assert.equal(readFileSync(original, 'utf8'), '轮后\n');
     assert.equal((await checkpoints.revertFile(checkpoint.id, 'original.txt', false)).filePath, 'original.txt');
     assert.equal(readFileSync(original, 'utf8').replace(/\r\n/gu, '\n'), '轮前\n');
-    assert.deepEqual((await checkpoints.revertTurn(session.id, 'turn-id', true)).revertedFiles, ['新增.txt']);
+    assert.deepEqual(
+      (await checkpoints.revertTurn(session.id, 'turn-id', true, undefined, confirmation)).revertedFiles,
+      ['新增.txt'],
+    );
     assert.equal(existsSync(added), false);
     assert.deepEqual(readFileSync(join(root, '.git', 'index')), index);
     assert.equal(store.gitCheckpoints(session.id)[0].reverted, true);
@@ -274,8 +278,55 @@ test('检查点保护 Git index，整轮回滚先检测所有文件，再恢复�
   }
 });
 
+test('整轮检查点一次列出全部冲突，确认绑定指纹且新编辑后必须重新核对', async t => {
+  const { root, session, repo, checkpoints } = await checkpointFixture(t, 'creaone-checkpoint-confirmation-');
+  const before = await checkpoints.captureBefore(session.id, 'confirmation-turn', 'codex', repo);
+  writeFileSync(join(root, 'draft.txt'), 'Agent 修改两份 A\n');
+  writeFileSync(join(root, 'second.txt'), 'Agent 修改两份 B\n');
+  await checkpoints.captureAfter(before, repo, [], [
+    { filePath: 'draft.txt', afterHash: sha256('Agent 修改两份 A\n') },
+    { filePath: 'second.txt', afterHash: sha256('Agent 修改两份 B\n') },
+  ]);
+  writeFileSync(join(root, 'draft.txt'), '用户编辑 A\n');
+  writeFileSync(join(root, 'second.txt'), '用户编辑 B\n');
+
+  const stale = await conflictConfirmation(() => checkpoints.revertTurn(session.id, 'confirmation-turn', false));
+  assert.deepEqual(stale.files.map(file => file.filePath).sort(), ['draft.txt', 'second.txt']);
+  await assert.rejects(checkpoints.revertTurn(session.id, 'confirmation-turn', true), { code: 40901 });
+  writeFileSync(join(root, 'draft.txt'), '确认后再次编辑 A\n');
+  await assert.rejects(
+    checkpoints.revertTurn(session.id, 'confirmation-turn', true, undefined, stale),
+    error => {
+      assert.equal(error.code, 40901);
+      assert.deepEqual(error.data.files.map(file => file.filePath).sort(), ['draft.txt', 'second.txt']);
+      assert.equal(error.data.files.find(file => file.filePath === 'draft.txt').current.textPreview,
+        '确认后再次编辑 A\n');
+      return true;
+    },
+  );
+  assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), '确认后再次编辑 A\n');
+  assert.equal(readFileSync(join(root, 'second.txt'), 'utf8'), '用户编辑 B\n');
+
+  const fresh = await conflictConfirmation(() => checkpoints.revertTurn(session.id, 'confirmation-turn', false));
+  const result = await checkpoints.revertTurn(session.id, 'confirmation-turn', true, undefined, fresh);
+  assert.equal(result.reverted, true);
+  assert.deepEqual(result.revertedFiles.sort(), ['draft.txt', 'second.txt']);
+  assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), '原始\n');
+  assert.equal(existsSync(join(root, 'second.txt')), false);
+});
+
 function sha256(value) {
   return createHash('sha256').update(value).digest('hex');
+}
+
+async function conflictConfirmation(action) {
+  try {
+    await action();
+  } catch (error) {
+    assert.equal(error?.code, 40901);
+    return fileConflictConfirmation(error.data.files);
+  }
+  assert.fail('操作应先返回冲突预览');
 }
 
 function writeEvidence(before, after, mode) {
@@ -335,7 +386,8 @@ test('旧检查点缺少归属证据时默认保留草稿并列出，确认覆�
   ]);
   assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), '用户后续草稿\n');
 
-  const one = await checkpoints.revertFile(checkpoint.id, 'draft.txt', true);
+  const confirmation = await conflictConfirmation(() => checkpoints.revertFile(checkpoint.id, 'draft.txt', true));
+  const one = await checkpoints.revertFile(checkpoint.id, 'draft.txt', true, confirmation);
   assert.deepEqual(one.revertedFiles, ['draft.txt']);
   assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), '原始\n');
 });
@@ -352,10 +404,10 @@ test('整轮强制回滚仍保留同轮用户新建草稿，只有明确选中�
   assert.equal(checkpoint.files.find(file => file.filePath === 'user-draft.txt').ownership, 'unowned');
   writeFileSync(join(root, 'draft.txt'), '用户后续编辑\n');
 
-  await assert.rejects(checkpoints.revertTurn(session.id, 'force-scope-turn', false), { code: 40901 });
+  const confirmation = await conflictConfirmation(() => checkpoints.revertTurn(session.id, 'force-scope-turn', false));
   assert.equal(readFileSync(join(root, 'user-draft.txt'), 'utf8'), '用户同轮新建\n');
 
-  const forcedTurn = await checkpoints.revertTurn(session.id, 'force-scope-turn', true);
+  const forcedTurn = await checkpoints.revertTurn(session.id, 'force-scope-turn', true, undefined, confirmation);
   assert.equal(forcedTurn.reverted, true);
   assert.equal(forcedTurn.partial, true);
   assert.deepEqual(forcedTurn.revertedFiles, ['draft.txt']);
@@ -363,7 +415,8 @@ test('整轮强制回滚仍保留同轮用户新建草稿，只有明确选中�
   assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), '原始\n');
   assert.equal(readFileSync(join(root, 'user-draft.txt'), 'utf8'), '用户同轮新建\n');
 
-  const one = await checkpoints.revertFile(checkpoint.id, 'user-draft.txt', true);
+  const userConfirmation = await conflictConfirmation(() => checkpoints.revertFile(checkpoint.id, 'user-draft.txt', true));
+  const one = await checkpoints.revertFile(checkpoint.id, 'user-draft.txt', true, userConfirmation);
   assert.deepEqual(one.revertedFiles, ['user-draft.txt']);
   assert.equal(existsSync(join(root, 'user-draft.txt')), false);
 });
@@ -383,11 +436,11 @@ test('整轮强制回滚跳过检查点生成前已被手改的文件，只覆�
   assert.equal(checkpoint.files.find(file => file.filePath === 'a.txt').ownership, 'confirmed');
   writeFileSync(join(root, 'a.txt'), '用户检查点后手改 A\n');
 
-  await assert.rejects(checkpoints.revertTurn(session.id, 'force-changed-turn', false), { code: 40901 });
+  const confirmation = await conflictConfirmation(() => checkpoints.revertTurn(session.id, 'force-changed-turn', false));
   assert.equal(readFileSync(join(root, 'a.txt'), 'utf8'), '用户检查点后手改 A\n');
   assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), '用户检查点前手改 B\n');
 
-  const forcedTurn = await checkpoints.revertTurn(session.id, 'force-changed-turn', true);
+  const forcedTurn = await checkpoints.revertTurn(session.id, 'force-changed-turn', true, undefined, confirmation);
   assert.equal(forcedTurn.reverted, true);
   assert.equal(forcedTurn.partial, true);
   assert.deepEqual(forcedTurn.revertedFiles, ['a.txt']);
@@ -397,7 +450,8 @@ test('整轮强制回滚跳过检查点生成前已被手改的文件，只覆�
   assert.equal(readFileSync(join(root, 'a.txt'), 'utf8'), 'A 原始\n');
   assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), '用户检查点前手改 B\n');
 
-  const one = await checkpoints.revertFile(checkpoint.id, 'draft.txt', true);
+  const draftConfirmation = await conflictConfirmation(() => checkpoints.revertFile(checkpoint.id, 'draft.txt', true));
+  const one = await checkpoints.revertFile(checkpoint.id, 'draft.txt', true, draftConfirmation);
   assert.deepEqual(one.revertedFiles, ['draft.txt']);
   assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), '原始\n');
 });

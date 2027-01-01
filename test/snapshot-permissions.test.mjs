@@ -15,6 +15,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { Store } from '../src/storage/db.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
+import { fileConflictConfirmation, fileConflictConfirmationCovers } from '../src/storage/file-conflict-preview.ts';
 
 function fixture(t) {
   const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-snapshot-mode-')));
@@ -209,4 +210,48 @@ test('外部修改后的回滚先返回当前内容与待恢复内容的比较�
     return true;
   });
   assert.equal(readFileSync(path, 'utf8'), '用户后来补充的新内容\n');
+});
+
+test('普通快照整轮回滚展示全部冲突，旧确认在再次修改后失效', t => {
+  const { root, session, snapshots } = fixture(t);
+  const first = join(root, 'first.txt');
+  const second = join(root, 'second.txt');
+  writeFileSync(first, 'A 原始\n');
+  writeFileSync(second, 'B 原始\n');
+  snapshots.write(session.id, 'multi-conflict', root, first, 'A Agent\n');
+  snapshots.write(session.id, 'multi-conflict', root, second, 'B Agent\n');
+  writeFileSync(first, 'A 用户\n');
+  writeFileSync(second, 'B 用户\n');
+
+  let stale;
+  assert.throws(() => snapshots.revertTurn(session.id, 'multi-conflict', false), error => {
+    assert.equal(error.code, 40901);
+    assert.deepEqual(error.data.files.map(file => file.filePath).sort(), ['first.txt', 'second.txt']);
+    stale = fileConflictConfirmation(error.data.files);
+    assert.equal(fileConflictConfirmationCovers(stale, error.data.files.slice(0, 1)), true);
+    return true;
+  });
+  writeFileSync(first, 'A 再次修改\n');
+  assert.throws(
+    () => snapshots.revertTurn(session.id, 'multi-conflict', true, stale),
+    error => {
+      assert.equal(error.code, 40901);
+      assert.deepEqual(error.data.files.map(file => file.filePath).sort(), ['first.txt', 'second.txt']);
+      assert.equal(error.data.files.find(file => file.filePath === 'first.txt').current.textPreview, 'A 再次修改\n');
+      return true;
+    },
+  );
+  assert.equal(readFileSync(first, 'utf8'), 'A 再次修改\n');
+  assert.equal(readFileSync(second, 'utf8'), 'B 用户\n');
+
+  let fresh;
+  assert.throws(() => snapshots.revertTurn(session.id, 'multi-conflict', false), error => {
+    fresh = fileConflictConfirmation(error.data.files);
+    return true;
+  });
+  const result = snapshots.revertTurn(session.id, 'multi-conflict', true, fresh);
+  assert.equal(result.reverted, true);
+  assert.deepEqual(result.revertedFiles.sort(), ['first.txt', 'second.txt']);
+  assert.equal(readFileSync(first, 'utf8'), 'A 原始\n');
+  assert.equal(readFileSync(second, 'utf8'), 'B 原始\n');
 });

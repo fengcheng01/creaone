@@ -15,7 +15,9 @@ import { diffSceneTemplate } from "../src/utils/sceneTemplateDiff.ts";
 import { editableGraphKey, reconcileGraphSave } from "../src/utils/studioGraphDraft.ts";
 import { isTableFilterPreset, isTableFilterPresets, upsertTableFilterPreset } from "../src/utils/tableFilterPresets.ts";
 import { confirmLeaveStudio, registerStudioLeaveHandler } from "../src/utils/studioLeaveGuard.ts";
-import { fileConflictPreviewData, rollbackPreviewFromSkipped } from "../src/utils/fileConflictPreview.ts";
+import {
+  fileConflictConfirmation, fileConflictPreviewData, rollbackPreviewFromSkipped,
+} from "../src/utils/fileConflictPreview.ts";
 import { assistantTaskDraftPreview } from "../src/utils/assistantDraftPreview.ts";
 
 function memoryStorage() {
@@ -130,7 +132,7 @@ test("编辑已有 MCP 服务与 Skill 时以打开时的快照判断改动，�
   assert.match(mcp, /formBaselineRef\.current = \{[\s\S]*name: srv\.name[\s\S]*riskLevel: srv\.riskLevel/);
   assert.match(mcp, /const formDirty = formOpen && \([\s\S]*command !== formBaselineRef\.current\.command/);
   assert.match(mcp, /useUnsavedChangesGuard\(formDirty, "MCP 服务配置", "settings"\)/);
-  assert.match(mcp, /"MCP 配置包草稿",\s*"settings"/);
+  assert.doesNotMatch(mcp, /MCP 配置包草稿/);
   assert.doesNotMatch(mcp, /formOpen && Boolean\(name\.trim\(\)/);
 
   const skills = readFileSync(new URL("../src/components/settings/PluginsSkillsTab.tsx", import.meta.url), "utf8");
@@ -273,7 +275,7 @@ test("评审写失败保持原勾选并可重试，场景恢复内置模板先�
 });
 
 test("文件冲突先校验并展示两侧新内容，没有比较结果时不能强制覆盖", () => {
-  const side = { state: "file", size: 4, binary: false, sha256: "a".repeat(64), textPreview: "新内容" };
+  const side = { state: "file", size: 4, binary: false, sha256: "a".repeat(64), mode: 0o644, textPreview: "新内容" };
   const preview = {
     kind: "rollback",
     currentLabel: "当前磁盘内容",
@@ -289,6 +291,15 @@ test("文件冲突先校验并展示两侧新内容，没有比较结果时不�
     }],
   };
   assert.deepEqual(fileConflictPreviewData(preview), preview);
+  assert.deepEqual(fileConflictConfirmation(preview), {
+    files: [{
+      filePath: "notes.md",
+      currentSha256: "a".repeat(64),
+      currentMode: 0o644,
+      incomingSha256: "a".repeat(64),
+      incomingMode: 0o644,
+    }],
+  });
   assert.equal(fileConflictPreviewData({ ...preview, files: [{ filePath: "notes.md" }] }), undefined);
   assert.equal(fileConflictPreviewData({ ...preview, kind: "overwrite" }), undefined);
   assert.deepEqual(rollbackPreviewFromSkipped([
@@ -299,6 +310,8 @@ test("文件冲突先校验并展示两侧新内容，没有比较结果时不�
   const panel = readFileSync(new URL("../src/components/RightPanel.tsx", import.meta.url), "utf8");
   assert.match(panel, /<FileConflictCompare preview=\{conflictAction\.preview\}/);
   assert.match(panel, /disabled=\{confirmingConflict \|\| !conflictAction\.preview\?\.files\.length\}/);
+  assert.match(panel, /const confirmation = fileConflictConfirmation\(pending\.preview\)/);
+  assert.match(panel, /disabled=\{confirmingConflict\}[\s\S]{0,180}if \(!confirmingConflict\) setConflictAction\(null\)/);
   assert.match(panel, /setConflictAction\(result\.conflict/);
   assert.match(panel, /没有取得可比较的新内容，本次先阻止强制覆盖/);
   const compare = readFileSync(new URL("../src/components/FileConflictCompare.tsx", import.meta.url), "utf8");
@@ -313,6 +326,7 @@ test("文件冲突先校验并展示两侧新内容，没有比较结果时不�
   assert.match(studio, /preview: res\.preview/);
   assert.match(studio, /<FileConflictCompare preview=\{conflictPrompt\.preview\} \/>/);
   assert.match(studio, /disabled=\{revertingCheckpointId !== null \|\| !conflictPrompt\.preview\?\.files\.length\}/);
+  assert.match(studio, /const confirmation = fileConflictConfirmation\(pending\.preview\)/);
   assert.match(studio, /setConflictPrompt\(result\.conflict[\s\S]*preview: result\.preview/);
 });
 

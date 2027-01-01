@@ -1798,18 +1798,8 @@ html[data-theme="dark"] {
   --border-strong: #484f56;
 }
 
-/* 宽窗露出操作名，窄窗保留原有图标与可访问名称。 */
-.view-caption, .nav-caption { display: none; }
-@media (min-width: 1061px) {
-  .titlebar .titlebar-view-tab {
-    width: auto;
-    padding-inline: 10px;
-    gap: 6px;
-    font-size: var(--ui-font-control);
-    white-space: nowrap;
-  }
-  .view-caption { display: inline; }
-}
+/* 顶部导航在所有窗口尺寸保持纯图标；侧栏操作名可按空间展示。 */
+.nav-caption { display: none; }
 @media (min-height: 590px) {
   .sidebar .sidebar-top-row { flex-direction: column; align-items: stretch; }
   .sidebar .sidebar-top-row .search-box { flex: none; }

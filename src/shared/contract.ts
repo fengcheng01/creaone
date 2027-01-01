@@ -1187,8 +1187,25 @@ export const switchSessionHarnessSchema = z.strictObject({
   harnessId: id, modelId: label.optional(), providerId: id.optional(),
   modelSource: sessionModelSourceSchema.optional(),
 });
+export const fileConflictConfirmationFileSchema = z.strictObject({
+  filePath: z.string().min(1).max(4096),
+  currentSha256: z.string().regex(/^(?:[a-f0-9]{64})?$/u),
+  currentMode: z.number().int().min(0).max(0o777).nullable(),
+  incomingSha256: z.string().regex(/^(?:[a-f0-9]{64})?$/u),
+  incomingMode: z.number().int().min(0).max(0o777).nullable(),
+});
+export const fileConflictConfirmationSchema = z.strictObject({
+  files: z.array(fileConflictConfirmationFileSchema).min(1).max(500),
+});
+export type FileConflictConfirmation = z.infer<typeof fileConflictConfirmationSchema>;
+export const revertSnapshotSchema = z.strictObject({
+  force: z.boolean().optional(),
+  confirmation: fileConflictConfirmationSchema.optional(),
+});
 export const revertCheckpointSchema = z.strictObject({
-  filePath: z.string().min(1).max(4096).optional(), force: z.boolean().optional(),
+  filePath: z.string().min(1).max(4096).optional(),
+  force: z.boolean().optional(),
+  confirmation: fileConflictConfirmationSchema.optional(),
 });
 export type UpdateHarnessConfigInput = z.infer<typeof updateHarnessConfigSchema>;
 /** 宿主内部保存的一键安装入口；不通过设置接口写入，手动 executablePath 始终优先。 */
@@ -1219,6 +1236,8 @@ export interface FileConflictSide {
   size: number;
   binary: boolean;
   sha256: string;
+  /** 实际落盘权限；缺失文件为 null。确认强制覆盖时与内容指纹一起绑定。 */
+  mode: number | null;
   /** 仅文本且大小受控时给出首段内容。 */
   textPreview?: string;
   truncated?: boolean;
@@ -1431,7 +1450,10 @@ export interface DraftSubmitResult {
 }
 export type TaskDraftSubmittedPayload = DraftSubmitResult & { sessionId: string; taskId: string };
 
-export const mergeTaskSchema = z.strictObject({ force: z.boolean().optional() });
+export const mergeTaskSchema = z.strictObject({
+  force: z.boolean().optional(),
+  confirmation: fileConflictConfirmationSchema.optional(),
+});
 export type MergeTaskInput = z.infer<typeof mergeTaskSchema>;
 export interface MergeFileState {
   path: string;
@@ -2360,7 +2382,7 @@ export const schemas = {
     base64Data: z.string().max(Math.ceil(maxAttachmentFileBytes / 3) * 4),
   }),
   approval: z.object({ decision, reason: z.string().max(4096).optional() }),
-  revert: z.object({ force: z.boolean().optional() }),
+  revert: revertSnapshotSchema,
   provider,
   utilityModel: utilityModelTargetSchema,
   modelReasoning: modelReasoningUpdateSchema,

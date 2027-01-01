@@ -68,6 +68,7 @@ import type {
   ExtensionSkill,
   ExternalSessionImportResult,
   ExternalSessionRef,
+  FileConflictConfirmation,
   FileSnapshot,
   GitCheckpoint,
   MacUpdateRollbackResult,
@@ -370,19 +371,25 @@ export interface WorkbenchContextValue extends ReturnType<typeof useAppearance> 
   cancelAgentTask: (taskId: string) => Promise<boolean>;
   mergeAgentTask: (
     taskId: string,
-    force?: boolean
+    force?: boolean,
+    confirmation?: FileConflictConfirmation,
   ) => Promise<ConflictOperationResult & { merged?: boolean }>;
   discardAgentTask: (taskId: string) => Promise<boolean>;
   /** 只读预览受管工作树里的试改；不改动工作树或主工作区。 */
   previewTaskDraft: (taskId: string) => Promise<DraftPreview>;
   /** 用户确认后把试改冻结为候选；预览过期等错误原样抛出，由对话框提示重新预览。 */
   submitTaskDraft: (taskId: string, input: DraftSubmitInput) => Promise<DraftSubmitResult>;
-  revertSingleSnapshot: (snapshotId: string, force?: boolean) => Promise<ConflictOperationResult>;
-  revertTurnSnapshots: (turnId: string, force?: boolean) => Promise<ConflictOperationResult>;
+  revertSingleSnapshot: (
+    snapshotId: string, force?: boolean, confirmation?: FileConflictConfirmation,
+  ) => Promise<ConflictOperationResult>;
+  revertTurnSnapshots: (
+    turnId: string, force?: boolean, confirmation?: FileConflictConfirmation,
+  ) => Promise<ConflictOperationResult>;
   revertCheckpoint: (
     checkpointId: string,
     filePath?: string,
-    force?: boolean
+    force?: boolean,
+    confirmation?: FileConflictConfirmation,
   ) => Promise<ConflictOperationResult>;
   tablePreviews: TablePreviewPayload[];
   reviewChecklists: SavedReview[];

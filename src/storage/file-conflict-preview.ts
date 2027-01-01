@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { formatPatch, structuredPatch } from 'diff';
-import type { FileConflictPreview, FileConflictSide } from '../shared/contract.ts';
+import type {
+  FileConflictConfirmation, FileConflictPreview, FileConflictSide,
+} from '../shared/contract.ts';
 import type { FileState } from './file-state.ts';
 
 const previewChars = 12_000;
@@ -16,18 +18,56 @@ function binary(state: FileState) {
 }
 
 function side(state: FileState): FileConflictSide {
-  if (!state) return { state: 'missing', size: 0, binary: false, sha256: '' };
+  if (!state) return { state: 'missing', size: 0, binary: false, sha256: '', mode: null };
   const isBinary = binary(state);
-  if (isBinary) return { state: 'file', size: state.bytes.length, binary: true, sha256: sha256(state) };
+  if (isBinary) {
+    return { state: 'file', size: state.bytes.length, binary: true, sha256: sha256(state), mode: state.mode };
+  }
   const text = state.bytes.toString('utf8');
   return {
     state: 'file',
     size: state.bytes.length,
     binary: false,
     sha256: sha256(state),
+    mode: state.mode,
     textPreview: text.slice(0, previewChars),
     truncated: text.length > previewChars,
   };
+}
+
+/** 用户确认只绑定这一份预览。任何文件被加入、移除或双方内容/权限变化，旧确认都不再匹配。 */
+export function fileConflictConfirmation(files: readonly FileConflictPreview[]): FileConflictConfirmation {
+  return {
+    files: files.map(file => ({
+      filePath: file.filePath,
+      currentSha256: file.current.sha256,
+      currentMode: file.current.mode,
+      incomingSha256: file.incoming.sha256,
+      incomingMode: file.incoming.mode,
+    })),
+  };
+}
+
+export function fileConflictConfirmationMatches(
+  confirmation: FileConflictConfirmation | undefined,
+  files: readonly FileConflictPreview[],
+) {
+  if (!confirmation || confirmation.files.length !== files.length) return false;
+  const expected = fileConflictConfirmation(files).files
+    .map(file => JSON.stringify(file)).sort();
+  const actual = confirmation.files.map(file => JSON.stringify(file)).sort();
+  return expected.every((file, index) => file === actual[index]);
+}
+
+/** 整轮回滚同时包含普通快照与 Git 检查点时，各来源核对自己负责的那部分指纹。 */
+export function fileConflictConfirmationCovers(
+  confirmation: FileConflictConfirmation | undefined,
+  files: readonly FileConflictPreview[],
+) {
+  if (!confirmation || !files.length) return false;
+  const confirmed = new Map(confirmation.files.map(file => [file.filePath, JSON.stringify(file)]));
+  return fileConflictConfirmation(files).files.every(file =>
+    confirmed.get(file.filePath) === JSON.stringify(file));
 }
 
 /**

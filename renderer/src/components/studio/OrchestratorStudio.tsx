@@ -13,6 +13,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { UsageBadge } from "../UsageBadge";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { FileConflictCompare } from "../FileConflictCompare";
+import { fileConflictConfirmation } from "../../utils/fileConflictPreview";
 import { apiClient } from "../../api/client";
 import { ChevronLeft, ChevronRight, PanelLeft, PanelRight } from "lucide-react";
 import type {
@@ -882,9 +883,10 @@ export const OrchestratorStudio: React.FC = () => {
   const handleConfirmForceCheckpoint = async () => {
     if (!conflictPrompt || revertingCheckpointId || !conflictPrompt.preview?.files.length) return;
     const pending = conflictPrompt;
+    const confirmation = fileConflictConfirmation(pending.preview);
     setRevertingCheckpointId(pending.checkpointId);
     try {
-      const result = await revertCheckpoint(pending.checkpointId, pending.filePath, true);
+      const result = await revertCheckpoint(pending.checkpointId, pending.filePath, true, confirmation);
       setConflictPrompt(result.conflict
         ? {
           ...pending,

@@ -8,6 +8,7 @@ import JSZip from 'jszip';
 import { createKeychain } from '../electron/keychain.ts';
 import { estimateTokens } from '../common/token-estimate.ts';
 import { startRuntime } from '../src/runtime/server.ts';
+import { fileConflictConfirmation } from '../src/storage/file-conflict-preview.ts';
 import { memoryBrowser, screenshot } from '../test/fixtures/browser-bridge.mjs';
 import { fakeMagpieModels, fakeSummary, startFakeModel, writeToolCalls } from '../test/fixtures/fake-model.mjs';
 
@@ -559,8 +560,10 @@ export async function verifySmoke() {
     writeFileSync(join(project, 'demo.txt'), '外部写入\n');
     const conflict = await raw('/snapshots/' + snapshot.id + '/revert', 'POST', {});
     assert.equal(conflict.status, 409);
-    assert.equal((await conflict.json()).code, 40901);
-    await api('/sessions/' + id + '/turns/' + turnId + '/revert', 'POST', { force: true });
+    const conflictResult = await conflict.json();
+    assert.equal(conflictResult.code, 40901);
+    const confirmation = fileConflictConfirmation(conflictResult.data.files);
+    await api('/sessions/' + id + '/turns/' + turnId + '/revert', 'POST', { force: true, confirmation });
     assert.equal(readFileSync(join(project, 'demo.txt'), 'utf8'), '初始内容\n');
     assert.equal((await api('/snapshots/' + snapshot.id + '/revert', 'POST', {})).reverted, true);
 

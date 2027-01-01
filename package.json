@@ -46,6 +46,7 @@
     "verify:background-summary": "node scripts/verify-background-summary.mjs",
     "verify:update-cancel": "node_modules/.bin/electron scripts/verify-update-cancel.mjs",
     "verify:browser-host": "npm run build:main && electron scripts/verify-browser-host.mjs",
+    "verify:browser-redaction": "npm run build:main && electron scripts/verify-browser-redaction.mjs",
     "verify:computer-use-assets": "node scripts/verify-computer-use-assets.mjs",
     "verify:computer-use-mac": "node scripts/verify-computer-use-macos.mjs",
     "build": "npm run build:main && npm --prefix renderer run build",

@@ -12,6 +12,7 @@ import { PermissionGate } from '../src/runtime/permission-gate.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { Store } from '../src/storage/db.ts';
+import { fileConflictConfirmation } from '../src/storage/file-conflict-preview.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
 import { FileTools } from '../src/tools/fs-tools.ts';
 import { startFakeModel, writeToolCalls } from './fixtures/fake-model.mjs';
@@ -76,10 +77,15 @@ test('个人空间使用主目录解析，拒绝保护路径并原子回滚绝�
   assert.equal(changed.path, file);
   assert.match(snapshots.list(id).find(s => s.id === changed.snapshotId).diffText, /\+新版/);
   writeFileSync(file, '外部修改');
-  assert.throws(() => snapshots.revert(changed.snapshotId, false), { code: 40901 });
+  let confirmation;
+  assert.throws(() => snapshots.revert(changed.snapshotId, false), error => {
+    assert.equal(error.code, 40901);
+    confirmation = fileConflictConfirmation(error.data.files);
+    return true;
+  });
   assert.throws(() => snapshots.revertTurn(id, 't', false), { code: 40901 });
   assert.equal(readFileSync(created.path, 'utf8'), '新文件\n');
-  snapshots.revert(changed.snapshotId, true);
+  snapshots.revert(changed.snapshotId, true, confirmation);
   snapshots.revertTurn(id, 't', false);
   assert.equal(readFileSync(file, 'utf8'), '原始标记\n');
   assert.throws(() => readFileSync(created.path), { code: 'ENOENT' });

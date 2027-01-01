@@ -60,6 +60,7 @@ import type {
   ExtensionsData,
   ExplicitReasoningLevel,
   FastshAccelerationStatus,
+  FileConflictConfirmation,
   FileSnapshot,
   GitCheckpoint,
   GuidanceResult,
@@ -1105,19 +1106,28 @@ class CreaOneApiClient {
     return this.request<FileSnapshot[]>(`/sessions/${encodeURIComponent(sessionId)}/snapshots?view=compact`, { signal });
   }
 
-  public revertSnapshot(snapshotId: string, force = false): Promise<RevertSnapshotResult> {
+  public revertSnapshot(
+    snapshotId: string,
+    force = false,
+    confirmation?: FileConflictConfirmation,
+  ): Promise<RevertSnapshotResult> {
     return this.request<RevertSnapshotResult>(`/snapshots/${encodeURIComponent(snapshotId)}/revert`, {
       method: "POST",
-      body: JSON.stringify({ force })
+      body: JSON.stringify({ force, ...(confirmation ? { confirmation } : {}) })
     });
   }
 
-  public revertTurn(sessionId: string, turnId: string, force = false): Promise<RevertSnapshotResult> {
+  public revertTurn(
+    sessionId: string,
+    turnId: string,
+    force = false,
+    confirmation?: FileConflictConfirmation,
+  ): Promise<RevertSnapshotResult> {
     return this.request<RevertSnapshotResult>(
       `/sessions/${encodeURIComponent(sessionId)}/turns/${encodeURIComponent(turnId)}/revert`,
       {
         method: "POST",
-        body: JSON.stringify({ force })
+        body: JSON.stringify({ force, ...(confirmation ? { confirmation } : {}) })
       }
     );
   }

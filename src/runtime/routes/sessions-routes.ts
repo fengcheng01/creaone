@@ -512,9 +512,9 @@ export async function handleSessionsRoutes(ctx: SessionsRouteContext): Promise<b
       return true;
     }
     if (operation === 'merge') {
-      const { force } = await readBody(req, mergeTaskSchema);
+      const { force, confirmation } = await readBody(req, mergeTaskSchema);
       assertSessionAvailable(id);
-      send(res, await orchestrator.mergeTask(id, nested, force === true));
+      send(res, await orchestrator.mergeTask(id, nested, force === true, confirmation));
       return true;
     }
     if (operation === 'cancel') {
@@ -563,7 +563,7 @@ export async function handleSessionsRoutes(ctx: SessionsRouteContext): Promise<b
     ...ctx,
     recordSnapshot: (sessionId, turnId, snapshot, source) => agent.recordSnapshot(sessionId, turnId, snapshot, source),
     withFileTargetLock: (sessionId, target, fn) => agent.withFileTargetLock(sessionId, target, fn),
-    revertTurn: (sessionId, turnId, force) => agent.revertTurn(sessionId, turnId, force),
+    revertTurn: (sessionId, turnId, force, confirmation) => agent.revertTurn(sessionId, turnId, force, confirmation),
     revertCheckpoint: (sessionId, checkpointId, input) => agent.revertCheckpoint(sessionId, checkpointId, input),
   });
 }

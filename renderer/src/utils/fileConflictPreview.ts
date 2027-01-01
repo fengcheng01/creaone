@@ -1,5 +1,5 @@
 import type {
-  FileConflictPreview, FileConflictPreviewData, FileConflictSide, RevertSkippedFile,
+  FileConflictConfirmation, FileConflictPreview, FileConflictPreviewData, FileConflictSide, RevertSkippedFile,
 } from "../types/contract";
 
 export type ConflictOperationResult = {
@@ -8,11 +8,28 @@ export type ConflictOperationResult = {
   preview?: FileConflictPreviewData;
 };
 
+/** 把用户正在看的这一版冲突预览转换为后端可核验的确认凭据。 */
+export function fileConflictConfirmation(
+  preview: FileConflictPreviewData | undefined,
+): FileConflictConfirmation | undefined {
+  if (!preview?.files.length) return undefined;
+  return {
+    files: preview.files.map(file => ({
+      filePath: file.filePath,
+      currentSha256: file.current.sha256,
+      currentMode: file.current.mode,
+      incomingSha256: file.incoming.sha256,
+      incomingMode: file.incoming.mode,
+    })),
+  };
+}
+
 function side(value: unknown): value is FileConflictSide {
   if (!value || typeof value !== "object") return false;
   const item = value as Record<string, unknown>;
   return (item.state === "file" || item.state === "missing") &&
-    typeof item.size === "number" && typeof item.binary === "boolean" && typeof item.sha256 === "string";
+    typeof item.size === "number" && typeof item.binary === "boolean" && typeof item.sha256 === "string" &&
+    (item.mode === null || typeof item.mode === "number");
 }
 
 function filePreview(value: unknown): value is FileConflictPreview {

@@ -4,7 +4,7 @@ import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { formatPatch, structuredPatch } from 'diff';
 import { fileInfo, isPortablePathSegment, resolveHostPath, within, workspacePath } from '../platform/paths.ts';
 import type {
-  FileConflictPreview, FileConflictPreviewData, Input, RevertSkippedDetail, RevertSkippedFile, Snapshot,
+  FileConflictConfirmation, FileConflictPreview, FileConflictPreviewData, Input, RevertSkippedDetail, RevertSkippedFile, Snapshot,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from './db.ts';
@@ -12,7 +12,9 @@ import { hash, maxFileBytes, readFileState, replaceFile } from './file-state.ts'
 import type { FileState } from './file-state.ts';
 import { retainContent } from './version-content.ts';
 import { WriteJournal } from './write-journal.ts';
-import { conflictPreview } from './file-conflict-preview.ts';
+import {
+  conflictPreview, fileConflictConfirmationCovers, fileConflictConfirmationMatches,
+} from './file-conflict-preview.ts';
 export { readFileState, replaceFile } from './file-state.ts';
 
 type SnapshotRow = Omit<Snapshot, 'isNew' | 'reverted'> & {
@@ -316,26 +318,25 @@ export class Snapshots {
     return result;
   }
 
-  revert(id: string, force: boolean) {
+  revert(id: string, force: boolean, confirmation?: FileConflictConfirmation) {
     const row = this.store.get<SnapshotRow>('SELECT ' + columns + ' FROM file_snapshots WHERE id=?', id);
     if (!row) throw new ApiError(40401, '快照不存在');
-    const result = this.restore(row.sessionId, row.reverted ? [] : [row], force);
+    const result = this.restore(row.sessionId, row.reverted ? [] : [row], force, confirmation);
     return { ...result, reverted: Boolean(row.reverted || result.reverted), snapshotId: id };
   }
 
-  revertTurn(sessionId: string, turnId: string, force: boolean) {
+  revertTurn(sessionId: string, turnId: string, force: boolean, confirmation?: FileConflictConfirmation) {
     this.store.session(sessionId);
     const rows = this.store.all<SnapshotRow>('SELECT ' + columns + ' FROM file_snapshots WHERE session_id=? AND turn_id=? ORDER BY rowid DESC', sessionId, turnId);
     if (!rows.length) throw new ApiError(40401, '该轮次没有快照');
     const active = rows.filter(row => !row.reverted);
-    const result = this.restore(sessionId, active, force);
+    const result = this.restore(sessionId, active, force, confirmation);
     return { ...result, reverted: active.length === 0 || result.reverted, turnId };
   }
 
-  private planRestore(row: SnapshotRow, current: FileState, path: string, force: boolean):
-    | { kind: 'apply'; next: FileState }
-    | { kind: 'skip'; reason: 'changed' | 'unverified'; detail: RevertSkippedDetail }
-    | { kind: 'conflict'; detail: RevertSkippedDetail } {
+  private planRestore(row: SnapshotRow, current: FileState, path: string):
+    | { kind: 'apply'; next: FileState; conflict: boolean }
+    | { kind: 'skip'; reason: 'changed' | 'unverified'; detail: RevertSkippedDetail } {
     const expectedFile = row.afterHash !== '';
     // 新快照能证明写后权限。用户之后只改了权限也属于后续修改，不能用整轮 force 静默覆盖。
     if (expectedFile && process.platform !== 'win32' && typeof row.afterMode === 'number' &&
@@ -346,11 +347,11 @@ export class Snapshots {
     if (legacyMode && row.snapshotPath && !current) {
       return { kind: 'skip', reason: 'unverified', detail: 'legacy_snapshot_lacks_permission' };
     }
-    if (!force && hash(current) !== row.afterHash) return { kind: 'conflict', detail: 'content_changed' };
+    const conflict = hash(current) !== row.afterHash;
     const mode = legacyMode ? current?.mode : row.mode ?? current?.mode ?? 0o644;
     const backup = this.restoredState(row, mode ?? 0o644);
     if (backup && !fileInfo(dirname(path))?.isDirectory()) throw new ApiError(40401, '文件的上级目录不存在');
-    return { kind: 'apply', next: backup };
+    return { kind: 'apply', next: backup, conflict };
   }
 
   private restoredState(row: SnapshotRow, mode: number): FileState {
@@ -365,7 +366,7 @@ export class Snapshots {
    * 这样 Git 检查点失败时可以恢复已经写出的普通文件，而不是留下半轮回滚。
    */
   prepareTurnRestore(sessionId: string, turnId: string, force: boolean, collectConflicts: boolean,
-    excludePaths: readonly string[] = []) {
+    excludePaths: readonly string[] = [], confirmation?: FileConflictConfirmation) {
     this.store.session(sessionId);
     const root = this.store.workspace(this.store.session(sessionId).workspaceId).rootPath;
     const excluded = new Set(excludePaths.map(path => path.replaceAll('\\', '/')));
@@ -382,6 +383,7 @@ export class Snapshots {
       original: FileState; next: FileState; rows: SnapshotRow[]; label: string;
     }>();
     const skipped = new Map<string, RevertSkippedFile>();
+    const conflictPaths = new Set<string>();
     for (const row of candidates) {
       const path = resolvePath(row.filePath, root === null || isAbsolute(row.filePath));
       if (skipped.has(path)) continue;
@@ -390,27 +392,30 @@ export class Snapshots {
         rows: [] as SnapshotRow[], label: row.filePath,
       };
       plans.set(path, currentPlan);
-      const outcome = this.planRestore(row, currentPlan.next, path, force);
-      if (outcome.kind === 'conflict') {
-        skipped.set(path, {
-          filePath: row.filePath,
-          reason: 'conflict',
-          detail: outcome.detail,
-          conflict: conflictPreview(row.filePath, currentPlan.original,
-            this.restoredState(row, row.mode ?? currentPlan.original?.mode ?? 0o644)),
-        });
-        if (collectConflicts) continue;
-        throw conflict([conflictPreview(row.filePath, currentPlan.original,
-          this.restoredState(row, row.mode ?? currentPlan.original?.mode ?? 0o644))]);
-      }
+      const outcome = this.planRestore(row, currentPlan.next, path);
       if (outcome.kind === 'skip') {
         skipped.set(path, { filePath: row.filePath, reason: outcome.reason, detail: outcome.detail });
         continue;
       }
+      if (outcome.conflict) conflictPaths.add(path);
       currentPlan.next = outcome.next;
       currentPlan.rows.push(row);
     }
     for (const path of skipped.keys()) plans.delete(path);
+    const conflictsByPath = new Map([...plans.entries()].flatMap(([path, plan]) => conflictPaths.has(path)
+      ? [[path, conflictPreview(plan.label, plan.original, plan.next)] as const] : []));
+    const conflicts = [...conflictsByPath.values()];
+    if (conflicts.length && (!force || !fileConflictConfirmationCovers(confirmation, conflicts))) {
+      if (!collectConflicts || force) throw conflict(conflicts);
+      for (const [path, preview] of conflictsByPath) {
+        const plan = plans.get(path);
+        if (!plan) continue;
+        skipped.set(path, {
+          filePath: plan.label, reason: 'conflict', detail: 'content_changed', conflict: preview,
+        });
+        plans.delete(path);
+      }
+    }
     const skippedFiles = [...skipped.values()];
     const revertedFiles = [...plans.values()].map(plan => plan.label);
     const revertedIds = [...plans.values()].flatMap(plan => plan.rows.map(row => row.id));
@@ -462,10 +467,12 @@ export class Snapshots {
     };
   }
 
-  private restore(sessionId: string, rows: SnapshotRow[], force: boolean) {
+  private restore(sessionId: string, rows: SnapshotRow[], force: boolean,
+    confirmation?: FileConflictConfirmation) {
     const root = this.store.workspace(this.store.session(sessionId).workspaceId).rootPath;
     const plans = new Map<string, { original: FileState; next: FileState; rows: SnapshotRow[]; label: string }>();
     const skipped = new Map<string, RevertSkippedFile>();
+    const conflictPaths = new Set<string>();
     const resolvePath = (path: string, allowOutside: boolean) => {
       if (!root && within(join(this.home, 'exports', sessionId), path)) return this.exportPath(sessionId, path);
       return resolveHostPath(root, path, {
@@ -480,20 +487,22 @@ export class Snapshots {
         original: readFileState(path, 20 * 1024 * 1024), next: readFileState(path, 20 * 1024 * 1024),
         rows: [] as SnapshotRow[], label: row.filePath,
       };
-      const outcome = this.planRestore(row, plan.next, path, force);
-      if (outcome.kind === 'conflict') {
-        throw conflict([conflictPreview(row.filePath, plan.original,
-          this.restoredState(row, row.mode ?? plan.original?.mode ?? 0o644))]);
-      }
+      const outcome = this.planRestore(row, plan.next, path);
       if (outcome.kind === 'skip') {
         skipped.set(path, { filePath: row.filePath, reason: outcome.reason, detail: outcome.detail });
         continue;
       }
+      if (outcome.conflict) conflictPaths.add(path);
       plan.next = outcome.next;
       plan.rows.push(row);
       plans.set(path, plan);
     }
     for (const path of skipped.keys()) plans.delete(path);
+    const conflicts = [...plans.entries()].flatMap(([path, plan]) => conflictPaths.has(path)
+      ? [conflictPreview(plan.label, plan.original, plan.next)] : []);
+    if (conflicts.length && (!force || !fileConflictConfirmationMatches(confirmation, conflicts))) {
+      throw conflict(conflicts);
+    }
     const applied: string[] = [];
     try {
       this.store.transaction(() => {

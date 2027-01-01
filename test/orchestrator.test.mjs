@@ -16,6 +16,7 @@ import { startRuntime } from '../src/runtime/server.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { ApiError } from '../src/shared/errors.ts';
 import { Store } from '../src/storage/db.ts';
+import { fileConflictConfirmation } from '../src/storage/file-conflict-preview.ts';
 import { detectGitRepo } from '../src/storage/git-checkpoints.ts';
 import { GitWorktrees } from '../src/storage/git-worktrees.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
@@ -931,8 +932,13 @@ test('外部 Master 派单、等待、采纳及回滚使用真实 HTTP 契约', 
   assert.deepEqual(events.filter(event => event.type.startsWith('task_')).map(event => [event.role, event.type]),
     [['tool', 'task_dispatched'], ['tool', 'task_completed']]);
   writeFileSync(join(root, 'note.txt'), '主区冲突');
-  assert.equal((await api(path + '/tasks/' + dispatch.id + '/merge', 'POST', {})).code, 40901);
-  const { data: result } = await api(path + '/tasks/' + dispatch.id + '/merge', 'POST', { force: true });
+  const conflict = await api(path + '/tasks/' + dispatch.id + '/merge', 'POST', {});
+  assert.equal(conflict.code, 40901);
+  assert.deepEqual(conflict.data.files.map(file => file.filePath), ['note.txt']);
+  const confirmation = fileConflictConfirmation(conflict.data.files);
+  const { data: result } = await api(
+    path + '/tasks/' + dispatch.id + '/merge', 'POST', { force: true, confirmation },
+  );
   assert.deepEqual(result.mergedFiles, ['note.txt']);
   assert.equal(result.task.status, 'merged');
   assert.ok(result.checkpointId);

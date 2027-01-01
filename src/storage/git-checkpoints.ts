@@ -6,13 +6,13 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileInfo, hostPathProtection, isPortablePathSegment, within } from '../platform/paths.ts';
 import { cliCommand, resolveCliExecutable } from '../platform/process.ts';
 import type {
-  FileConflictPreview, FileConflictPreviewData, GitCheckpointFile, HarnessId, RevertCheckpointResult,
+  FileConflictConfirmation, FileConflictPreview, FileConflictPreviewData, GitCheckpointFile, HarnessId, RevertCheckpointResult,
   RevertSkippedFile,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { CheckpointRecord, Store } from './db.ts';
 import { readFileState, replaceFile } from './snapshots.ts';
-import { conflictPreview } from './file-conflict-preview.ts';
+import { conflictPreview, fileConflictConfirmationCovers } from './file-conflict-preview.ts';
 
 const maxBlob = 128 * 1024 * 1024;
 const previewLimit = 16_000;
@@ -963,21 +963,23 @@ export class GitCheckpoints {
     return true;
   }
 
-  async revertFile(checkpointId: string, filePath: string, force: boolean) {
+  async revertFile(checkpointId: string, filePath: string, force: boolean,
+    confirmation?: FileConflictConfirmation) {
     const record = this.store.checkpoint(checkpointId);
     if (!record?.afterTree) throw new ApiError(40401, '检查点不存在');
-    return this.revert(record, filePath, force);
+    return this.revert(record, filePath, force, undefined, confirmation);
   }
 
-  async revertTurn(sessionId: string, turnId: string, force: boolean, companion?: RevertCompanion) {
+  async revertTurn(sessionId: string, turnId: string, force: boolean, companion?: RevertCompanion,
+    confirmation?: FileConflictConfirmation) {
     const record = this.store.taskCheckpoints(sessionId, turnId).filter(item => item.afterTree).at(-1)
       ?? this.store.turnCheckpoint(sessionId, turnId);
     if (!record) throw new ApiError(40401, '该轮次没有检查点');
-    return this.revert(record, undefined, force, companion);
+    return this.revert(record, undefined, force, companion, confirmation);
   }
 
   private async revert(record: CheckpointRecord, filePath: string | undefined, force: boolean,
-    companion?: RevertCompanion): Promise<RevertCheckpointResult> {
+    companion?: RevertCompanion, confirmation?: FileConflictConfirmation): Promise<RevertCheckpointResult> {
     if (filePath !== undefined && !record.files.some(file => file.filePath === filePath)) throw new ApiError(40401, '检查点文件不存在');
     const active = record.files.filter(file => !file.reverted && (filePath === undefined || file.filePath === filePath));
     const skippedFiles: RevertSkippedFile[] = [];
@@ -1002,6 +1004,7 @@ export class GitCheckpoints {
     if (!scope || detectGitRepo(scope) !== repo) throw new ApiError(40301, '工作区仓库已变更，无法回滚检查点');
     const [before, after] = await Promise.all([entries(repo, record.beforeTree), entries(repo, record.afterTree!)]);
     const plan: { key: string; path: string; current: FileState; next: FileState }[] = [];
+    const conflicts: FileConflictPreview[] = [];
     for (const file of active) {
       const key = file.filePath;
       // 旧版本检查点没有 ownership 字段，无法确认文件是否混有用户后续编辑。默认保守保留，
@@ -1026,24 +1029,24 @@ export class GitCheckpoints {
           : ['cat-file', '--filters', '--path=' + key, original.hash]),
         mode: restoredMode(original.mode === '100755', current, file.modeBefore), link,
       } : null;
-      const compare = current?.link || next?.link
-        ? []
-        : [conflictPreview(key, current, next)];
-      if (!force && process.platform !== 'win32' && typeof file.modeAfter === 'number' &&
-          (!current || current.link || current.mode !== file.modeAfter)) {
-        throw new ApiError(40901, '文件权限已被外部修改，是否确认覆盖回滚？' + key, undefined,
-          compare.length ? rollbackConflictPreview(compare) : undefined);
-      }
-      if (!force) {
-        const actual = current?.link ? createHash(expected?.hash.length === 64 ? 'sha256' : 'sha1')
-          .update('blob ' + current.bytes.length + '\0').update(current.bytes).digest('hex')
-          : current ? (await git(repo, ['hash-object', '--path=' + key, '--stdin'], { input: current.bytes })).toString('utf8').trim() : undefined;
-        if (actual !== expected?.hash || Boolean(current?.link) !== (expected?.mode === '120000')) {
-          throw new ApiError(40901, '文件已被外部修改，是否确认覆盖回滚？' + key, undefined,
-            compare.length ? rollbackConflictPreview(compare) : undefined);
-        }
+      const permissionConflict = process.platform !== 'win32' && typeof file.modeAfter === 'number' &&
+        (!current || current.link || current.mode !== file.modeAfter);
+      const actual = current?.link ? createHash(expected?.hash.length === 64 ? 'sha256' : 'sha1')
+        .update('blob ' + current.bytes.length + '\0').update(current.bytes).digest('hex')
+        : current ? (await git(repo, ['hash-object', '--path=' + key, '--stdin'], { input: current.bytes })).toString('utf8').trim() : undefined;
+      const contentConflict = actual !== expected?.hash || Boolean(current?.link) !== (expected?.mode === '120000');
+      const unconfirmedOwnership = ownership !== 'confirmed' && filePath !== undefined;
+      if (permissionConflict || contentConflict || unconfirmedOwnership) {
+        conflicts.push(conflictPreview(key, current, next));
       }
       plan.push({ key, path, current, next });
+    }
+    const allConflicts = [...new Map([
+      ...conflicts,
+      ...(companion?.skippedFiles ?? []).flatMap(item => item.reason === 'conflict' && item.conflict ? [item.conflict] : []),
+    ].map(item => [item.filePath, item] as const)).values()];
+    if (allConflicts.length && (!force || !fileConflictConfirmationCovers(confirmation, allConflicts))) {
+      throw conflict(allConflicts);
     }
     if (!plan.length) {
       if (!companion) {

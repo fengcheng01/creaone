@@ -4,7 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { dirname, extname, join, relative } from 'node:path';
 import { fileInfo, isPortablePathSegment, resolveHostPath, sessionFileTarget, workspacePath } from '../../platform/paths.ts';
 import { revertCheckpointSchema, schemas } from '../../shared/contract.ts';
-import type { ArtifactPreview } from '../../shared/contract.ts';
+import type { ArtifactPreview, FileConflictConfirmation } from '../../shared/contract.ts';
 import { ApiError } from '../../shared/errors.ts';
 import { cachedTableExport } from '../../storage/artifact-blocks.ts';
 import type { DatabaseJob } from '../../storage/database-jobs.ts';
@@ -43,7 +43,9 @@ export interface SessionFilesRouteContext {
   isSessionActive: (sessionId: string) => boolean;
   recordSnapshot: AgentLoop['recordSnapshot'];
   withFileTargetLock: <T>(sessionId: string, target: string, fn: () => Promise<T>) => Promise<T>;
-  revertTurn: (sessionId: string, turnId: string, force: boolean) => Promise<unknown>;
+  revertTurn: (
+    sessionId: string, turnId: string, force: boolean, confirmation?: FileConflictConfirmation,
+  ) => Promise<unknown>;
   revertCheckpoint: (
     sessionId: string,
     checkpointId: string,
@@ -215,9 +217,9 @@ export async function handleSessionFilesRoutes(ctx: SessionFilesRouteContext): P
     return true;
   }
   if (count === 5 && id && action === 'turns' && nested && operation === 'revert' && method === 'POST') {
-    const { force } = await readBody(req, schemas.revert);
+    const { force, confirmation } = await readBody(req, schemas.revert);
     assertSessionAvailable(id);
-    send(res, await revertTurn(id, nested, force === true));
+    send(res, await revertTurn(id, nested, force === true, confirmation));
     return true;
   }
   if (count === 5 && id && action === 'checkpoints' && nested && operation === 'revert' && method === 'POST') {

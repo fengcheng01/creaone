@@ -55,6 +55,7 @@ import { FileCatalogPanel } from "./FileCatalog";
 import { RecoveryPanel } from "./RecoveryPanel";
 import { TaskDraftDialog } from "./TaskDraftDialog";
 import { FileConflictCompare } from "./FileConflictCompare";
+import { fileConflictConfirmation } from "../utils/fileConflictPreview";
 import { SessionOverviewPanel } from "./SessionOverviewPanel";
 import { summarizeAgentTasks } from "../utils/sessionOverview";
 import { useCostDisplay } from "../hooks/useCostDisplay";
@@ -756,11 +757,12 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
   const handleConfirmForceRevert = async () => {
     if (!conflictAction || confirmingConflict) return;
     const pending = conflictAction;
+    const confirmation = fileConflictConfirmation(pending.preview);
     setConfirmingConflict(true);
     if (pending.kind === "single_snapshot") {
       setBusyRevertId(`snap:${pending.snapshotId}`);
       try {
-        const result = await revertSingleSnapshot(pending.snapshotId, true);
+        const result = await revertSingleSnapshot(pending.snapshotId, true, confirmation);
         setConflictAction(result.conflict
           ? { ...pending, message: result.message || pending.message, preview: result.preview }
           : null);
@@ -770,7 +772,7 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
     } else if (pending.kind === "turn_snapshot") {
       setBusyRevertId(`snap:${pending.turnId}`);
       try {
-        const result = await revertTurnSnapshots(pending.turnId, true);
+        const result = await revertTurnSnapshots(pending.turnId, true, confirmation);
         setConflictAction(result.conflict
           ? { ...pending, message: result.message || pending.message, preview: result.preview }
           : null);
@@ -780,7 +782,7 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
     } else if (pending.kind === "single_checkpoint") {
       setBusyRevertId(`cp:${pending.checkpointId}:${pending.filePath}`);
       try {
-        const result = await revertCheckpoint(pending.checkpointId, pending.filePath, true);
+        const result = await revertCheckpoint(pending.checkpointId, pending.filePath, true, confirmation);
         setConflictAction(result.conflict
           ? { ...pending, message: result.message || pending.message, preview: result.preview }
           : null);
@@ -790,7 +792,7 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
     } else if (pending.kind === "worktree_merge") {
       setBusyRevertId(`wt:${pending.taskId}`);
       try {
-        const result = await mergeAgentTask(pending.taskId, true);
+        const result = await mergeAgentTask(pending.taskId, true, confirmation);
         setConflictAction(result.conflict
           ? { ...pending, message: result.message || pending.message, preview: result.preview }
           : null);
@@ -800,7 +802,7 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
     } else {
       setBusyRevertId(`cp:${pending.checkpointId}`);
       try {
-        const result = await revertCheckpoint(pending.checkpointId, undefined, true);
+        const result = await revertCheckpoint(pending.checkpointId, undefined, true, confirmation);
         setConflictAction(result.conflict
           ? { ...pending, message: result.message || pending.message, preview: result.preview }
           : null);
@@ -2432,7 +2434,16 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
                   ? "⚠ 检测到 Worktree 合并文件冲突 (40901)"
                   : "⚠ 检测到文件外部修改冲突 (40901)"}
               </strong>
-              <button type="button" className="icon-btn" aria-label="关闭" title="关闭" onClick={() => setConflictAction(null)}>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="关闭"
+                title="关闭"
+                disabled={confirmingConflict}
+                onClick={() => {
+                  if (!confirmingConflict) setConflictAction(null);
+                }}
+              >
                 ✕
               </button>
             </div>

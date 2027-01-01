@@ -545,6 +545,38 @@ test('密码与一次性验证码即使在显式读取值时也始终脱敏', as
   assert.doesNotMatch(included.text, /ordinary-secret-value|748219/u);
 });
 
+test('AXTree 未暴露属性时仍按真实 DOM 的 type 与 autocomplete 脱敏', async () => {
+  const nodes = [
+    { backendDOMNodeId: 1, ignored: false, role: { value: 'textbox' }, name: { value: '登录密码' },
+      value: { value: 'dom-password-secret' } },
+    { backendDOMNodeId: 2, ignored: false, role: { value: 'textbox' }, name: { value: '一次性验证码' },
+      value: { value: '619284' } },
+    { backendDOMNodeId: 3, ignored: false, role: { value: 'textbox' }, name: { value: '备注' },
+      value: { value: '可读取备注' } },
+  ];
+  const send = async (method, params) => {
+    if (method === 'Accessibility.getFullAXTree') return { nodes };
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
+    if (method === 'DOM.getBoxModel') return { model: { border: border(20, params.backendNodeId * 40, 220, 28) } };
+    if (method === 'DOM.describeNode') {
+      const attributes = params.backendNodeId === 1 ? ['type', 'password']
+        : params.backendNodeId === 2 ? ['type', 'text', 'autocomplete', 'one-time-code']
+          : ['type', 'text', 'autocomplete', 'off'];
+      return { node: { localName: 'input', attributes } };
+    }
+    throw new Error('Unexpected CDP command ' + method);
+  };
+  const included = await collectPageContent(send, {
+    url: 'https://example.test/login', title: '登录',
+  }, { includeValues: true });
+  assert.equal(included.text, [
+    '[输入框] 登录密码：••••••',
+    '[输入框] 一次性验证码：••••••',
+    '[输入框] 备注：可读取备注',
+  ].join('\n'));
+  assert.doesNotMatch(included.text, /dom-password-secret|619284/u);
+});
+
 test('contenteditable 草稿按实际可编辑区域脱敏，默认读取和搜索都不命中', async () => {
   const nodes = [
     { nodeId: 'normal', backendDOMNodeId: 1, ignored: false,

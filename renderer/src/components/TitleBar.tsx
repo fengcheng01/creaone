@@ -312,7 +312,7 @@ export const TitleBar: React.FC<{
               onClick={() => selectMainView("chat")}
               onKeyDown={handleViewTabKeyDown}
             >
-              <MessageSquare size={16} /><span className="view-caption">对话</span>
+              <MessageSquare size={16} aria-hidden="true" />
             </button>
             <button
               type="button"
@@ -338,7 +338,7 @@ export const TitleBar: React.FC<{
                   }`}
                 />
               )}
-              <Workflow size={16} /><span className="view-caption">编排</span>
+              <Workflow size={16} aria-hidden="true" />
             </button>
             <button
               type="button"
@@ -351,7 +351,7 @@ export const TitleBar: React.FC<{
               onClick={() => selectMainView("dag")}
               onKeyDown={handleViewTabKeyDown}
             >
-              <GitBranch size={16} /><span className="view-caption">自由流程</span>
+              <GitBranch size={16} aria-hidden="true" />
             </button>
           </nav>
           {mainView === "chat" && (

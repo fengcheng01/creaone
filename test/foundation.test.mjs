@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
+import { fileConflictConfirmation } from '../src/storage/file-conflict-preview.ts';
 
 function fixture(t, beforeCleanup = () => {}) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-test-')));
@@ -237,9 +238,14 @@ test('整轮撤销先检测所有冲突，并逆序恢复重复修改和新文�
   snapshots.write(id, 'turn', root, file, '第二版\n');
   snapshots.write(id, 'turn', root, created, '新建\n');
   writeFileSync(file, '外部修改\n');
-  assert.throws(() => snapshots.revertTurn(id, 'turn', false), { code: 40901 });
+  let confirmation;
+  assert.throws(() => snapshots.revertTurn(id, 'turn', false), error => {
+    assert.equal(error.code, 40901);
+    confirmation = fileConflictConfirmation(error.data.files);
+    return true;
+  });
   assert.equal(readFileSync(created, 'utf8'), '新建\n');
-  snapshots.revertTurn(id, 'turn', true);
+  snapshots.revertTurn(id, 'turn', true, confirmation);
   assert.equal(readFileSync(file, 'utf8'), '原始\n');
   assert.equal(existsSync(created), false);
   assert.equal(snapshots.list(id).filter(item => item.reverted).length, 3);

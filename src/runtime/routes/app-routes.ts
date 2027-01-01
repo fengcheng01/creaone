@@ -14,7 +14,7 @@ import type { RuntimeDiagnosticsStore } from '../runtime-diagnostics.ts';
 import type { BrowserManager } from '../browser-manager.ts';
 import { readBody, send } from '../http-helpers.ts';
 import type { OrchestratorEngine } from '../orchestrator.ts';
-import type { UpdateCheckResult } from '../../shared/contract.ts';
+import type { FileConflictConfirmation, UpdateCheckResult } from '../../shared/contract.ts';
 import type { DagWorkflowEngine } from '../workflow-dag-engine.ts';
 import type { WorkflowPipelineEngine } from '../workflow-pipeline.ts';
 
@@ -150,7 +150,9 @@ export interface SystemRouteContext {
   writer?: DatabaseWriter;
   agent: {
     gate: { resolve: AgentLoop['gate']['resolve'] };
-    revertSnapshot: (snapshotId: string, force: boolean) => Promise<unknown>;
+    revertSnapshot: (
+      snapshotId: string, force: boolean, confirmation?: FileConflictConfirmation,
+    ) => Promise<unknown>;
   };
   browser: BrowserManager;
   checkAppUpdate: (feedUrl?: string) => Promise<UpdateCheckResult>;
@@ -306,8 +308,8 @@ export async function handleSystemRoutes(ctx: SystemRouteContext): Promise<boole
     return true;
   }
   if (resource === 'snapshots' && count === 3 && id && action === 'revert' && method === 'POST') {
-    const { force } = await readBody(req, schemas.revert);
-    send(res, await agent.revertSnapshot(id, force === true));
+    const { force, confirmation } = await readBody(req, schemas.revert);
+    send(res, await agent.revertSnapshot(id, force === true, confirmation));
     return true;
   }
 

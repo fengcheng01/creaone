@@ -6,7 +6,7 @@ import { hostHomeDirectory, resolveHostPath, within, workspacePath } from '../pl
 import { agentTaskModeSchema, NATIVE_HARNESS, projectActionResultSchema, reasoningLevelSchema } from '../shared/contract.ts';
 import type {
   AgentTaskDraft, AgentTaskRecord, AgentTaskUsageSummary, AutonomousTurnSnapshot, CancelTaskResult, CollaborationMode,
-  DiscardTaskResult, DraftPreview, DraftSubmitInput, DraftSubmitResult, HarnessId, MergeFileState, MergeTaskResult,
+  DiscardTaskResult, DraftPreview, DraftSubmitInput, DraftSubmitResult, FileConflictConfirmation, HarnessId, MergeFileState, MergeTaskResult,
   OrchestratorAgentOption, ProjectActionId, Publish, ReasoningLevel, Session, ToolGroupId, WorkflowModelBinding,
   WorkflowTraceEntry, WorkflowValidationResult,
 } from '../shared/contract.ts';
@@ -2032,7 +2032,8 @@ export class OrchestratorEngine {
       + '。请丢弃该工作树或让主 Agent 按声明范围重新执行');
   }
 
-  async mergeTask(sessionId: string, taskId: string, force = false): Promise<MergeTaskResult> {
+  async mergeTask(sessionId: string, taskId: string, force = false,
+    confirmation?: FileConflictConfirmation): Promise<MergeTaskResult> {
     const task = this.ownedTask(sessionId, taskId);
     const { worktreePath, baseTree } = task;
     if (task.status !== 'completed' || !worktreePath || !baseTree || !task.files.length) throw new ApiError(40001, '该任务没有可采纳的工作树改动');
@@ -2062,7 +2063,7 @@ export class OrchestratorEngine {
         latestAttemptEntries.length > 0 &&
         unverifiedRollbackFiles.length === 0,
       );
-      const previewPlan = await this.worktrees.inspectMergePlan(repo, worktreePath, baseTree, force, {
+      const previewPlan = await this.worktrees.inspectMergePlan(repo, worktreePath, baseTree, {
         scope, expectedFiles,
         ...(task.draft ? { candidate: { tree: task.draft.candidateTree, overrides: task.draft.overrides } } : {}),
       });
@@ -2137,7 +2138,7 @@ export class OrchestratorEngine {
       let rollbackHandled = false;
       try {
         const mergedFiles = await this.worktrees.mergeWorktree(repo, worktreePath, baseTree, force, {
-          scope, expectedFiles,
+          scope, expectedFiles, confirmation,
           ...(task.draft ? { candidate: { tree: task.draft.candidateTree, overrides: task.draft.overrides } } : {}),
           prepare: plan => {
             writesBegun = true;

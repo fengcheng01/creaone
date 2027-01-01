@@ -81,6 +81,7 @@ import {
   type ExplicitReasoningLevel,
   type ExtensionPlugin,
   type ExtensionSkill,
+  type FileConflictConfirmation,
   type FileSnapshot,
   type GitCheckpoint,
   type HarnessId,
@@ -5948,9 +5949,13 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   /** 单文件快照撤销，处理 40901 外部修改冲突 */
   const revertSingleSnapshot = useCallback(
-    async (snapshotId: string, force = false): Promise<ConflictOperationResult> => {
+    async (
+      snapshotId: string,
+      force = false,
+      confirmation?: FileConflictConfirmation,
+    ): Promise<ConflictOperationResult> => {
       try {
-        const result = await apiClient.revertSnapshot(snapshotId, force);
+        const result = await apiClient.revertSnapshot(snapshotId, force, confirmation);
         await refreshSnapshots();
         const preview = rollbackPreviewFromSkipped(result.skippedFiles);
         if (preview) {
@@ -5978,10 +5983,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   /** 整轮撤销（兼容快照与 Git Checkpoint），处理 40901 外部修改冲突 */
   const revertTurnSnapshots = useCallback(
-    async (turnId: string, force = false): Promise<ConflictOperationResult> => {
+    async (
+      turnId: string,
+      force = false,
+      confirmation?: FileConflictConfirmation,
+    ): Promise<ConflictOperationResult> => {
       if (!activeSessionId) return {};
       try {
-        const result = await apiClient.revertTurn(activeSessionId, turnId, force);
+        const result = await apiClient.revertTurn(activeSessionId, turnId, force, confirmation);
         await Promise.all([refreshSnapshots(), refreshCheckpoints()]);
         const preview = rollbackPreviewFromSkipped(result.skippedFiles);
         if (preview) {
@@ -6020,13 +6029,15 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     async (
       checkpointId: string,
       filePath?: string,
-      force = false
+      force = false,
+      confirmation?: FileConflictConfirmation,
     ): Promise<ConflictOperationResult> => {
       if (!activeSessionId) return {};
       try {
         const result = await apiClient.revertCheckpoint(activeSessionId, checkpointId, {
           ...(filePath ? { filePath } : {}),
-          force
+          force,
+          ...(confirmation ? { confirmation } : {}),
         });
         await refreshCheckpoints();
         const preview = rollbackPreviewFromSkipped(result.skippedFiles);
@@ -6099,11 +6110,15 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const mergeAgentTask = useCallback(
     async (
       taskId: string,
-      force = false
+      force = false,
+      confirmation?: FileConflictConfirmation,
     ): Promise<ConflictOperationResult & { merged?: boolean }> => {
       if (!activeSessionId) return {};
       try {
-        const res = await apiClient.mergeSessionTask(activeSessionId, taskId, { force });
+        const res = await apiClient.mergeSessionTask(activeSessionId, taskId, {
+          force,
+          ...(confirmation ? { confirmation } : {}),
+        });
         setSessionTasks((prev) =>
           applyTaskMerged(prev, {
             sessionId: activeSessionId,

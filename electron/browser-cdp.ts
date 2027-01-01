@@ -373,6 +373,30 @@ function attribute(node: DomNode, name: string) {
   return index < 0 ? undefined : items[index + 1];
 }
 
+function sensitiveDomAttributes(node: DomNode) {
+  if (attribute(node, 'type')?.toLowerCase() === 'password') return true;
+  const autocomplete = attribute(node, 'autocomplete')?.toLowerCase().split(/\s+/u) ?? [];
+  return autocomplete.some(token => token === 'one-time-code' || token === 'current-password' || token === 'new-password');
+}
+
+/**
+ * Chromium 的真实 AXTree 不保证提供 input 的 type/autocomplete。读取输入值前，
+ * 回到 DOM.describeNode 核对原生属性，不能只信任模拟 AX 节点里的 properties。
+ */
+async function sensitiveDomBackendNodes(send: SendCommand, nodes: readonly AxNode[]) {
+  const ids = [...new Set(nodes.flatMap(node => {
+    const role = node.role?.value ?? '';
+    return !node.ignored && node.backendDOMNodeId && normalizePageText(node.value?.value) &&
+      Object.hasOwn(controlLabels, role) ? [node.backendDOMNodeId] : [];
+  }))];
+  const result = new Set<number>();
+  await Promise.all(ids.map(async backendNodeId => {
+    const described = await send<{ node: DomNode }>('DOM.describeNode', { backendNodeId }).catch(() => undefined);
+    if (described?.node && sensitiveDomAttributes(described.node)) result.add(backendNodeId);
+  }));
+  return result;
+}
+
 function normalizePageText(value: unknown) {
   const text = typeof value === 'string' ? value : typeof value === 'number' && Number.isFinite(value)
     ? String(value) : typeof value === 'boolean' ? String(value) : '';
@@ -514,9 +538,10 @@ function pageRedactions(nodes: AxNode[], parents: Map<string, AxNode>): BrowserP
   ];
 }
 
-function isSensitiveNode(node: AxNode, parents: Map<string, AxNode>): boolean {
+function isSensitiveNode(node: AxNode, parents: Map<string, AxNode>, domSensitive: ReadonlySet<number>): boolean {
   let current: AxNode | undefined = node;
   while (current) {
+    if (current.backendDOMNodeId && domSensitive.has(current.backendDOMNodeId)) return true;
     const role = (current.role?.value ?? '').toLowerCase();
     if (role === 'password' || role === 'passwordtext') return true;
     const isProtected = current.properties?.some(item => {
@@ -532,12 +557,18 @@ function isSensitiveNode(node: AxNode, parents: Map<string, AxNode>): boolean {
   return false;
 }
 
-function contentBlock(node: AxNode, order: number, parents: Map<string, AxNode>, includeValues: boolean): ContentBlock | undefined {
+function contentBlock(
+  node: AxNode,
+  order: number,
+  parents: Map<string, AxNode>,
+  includeValues: boolean,
+  domSensitive: ReadonlySet<number>,
+): ContentBlock | undefined {
   if (node.ignored) return undefined;
   const role = node.role?.value ?? '';
   const name = normalizePageText(node.name?.value);
   const rawValue = includeValues ? normalizePageText(node.value?.value) : '';
-  const value = rawValue && isSensitiveNode(node, parents) ? '••••••' : rawValue;
+  const value = rawValue && isSensitiveNode(node, parents, domSensitive) ? '••••••' : rawValue;
   if (!includeValues && editableText(node, parents) && !Object.hasOwn(controlLabels, role)) return undefined;
   if (role === 'StaticText') {
     if (!name) return undefined;
@@ -1040,11 +1071,15 @@ export async function collectPageSnapshot(
 
   const includeValues = options.includeValues === true;
   const domSupplemental = await collectDomSupplemental(send);
-  const buildBlocksFromAx = (nodes: AxNode[]) => {
+  const sensitiveSets = includeValues
+    ? await Promise.all([mainNodes, ...childFrameNodes.map(item => item.nodes)].map(nodes =>
+      sensitiveDomBackendNodes(send, nodes)))
+    : [];
+  const buildBlocksFromAx = (nodes: AxNode[], domSensitive: ReadonlySet<number>) => {
     const parents = new Map(nodes.flatMap(node => node.nodeId ? [[node.nodeId, node] as const] : []));
     const orderedNodes = documentOrderedNodes(nodes);
     const list = orderedNodes
-      .map((node, order) => contentBlock(node, order, parents, includeValues))
+      .map((node, order) => contentBlock(node, order, parents, includeValues, domSensitive))
       .filter((block): block is ContentBlock => Boolean(block));
     const red = includeValues ? [] : pageRedactions(orderedNodes, parents);
     return { list, red };
@@ -1052,13 +1087,13 @@ export async function collectPageSnapshot(
 
   const mainResult = options.frameId
     ? { list: [] as ContentBlock[], red: [] as BrowserPageRedaction[] }
-    : buildBlocksFromAx(mainNodes);
+    : buildBlocksFromAx(mainNodes, sensitiveSets[0] ?? new Set());
   const blocks: ContentBlock[] = [...mainResult.list];
   const redactionSet = new Set<BrowserPageRedaction>(mainResult.red);
 
   // 合入子帧 AXTree 文本
-  for (const { frame, nodes } of childFrameNodes) {
-    const childResult = buildBlocksFromAx(nodes);
+  for (const [index, { frame, nodes }] of childFrameNodes.entries()) {
+    const childResult = buildBlocksFromAx(nodes, sensitiveSets[index + 1] ?? new Set());
     for (const r of childResult.red) redactionSet.add(r);
     if (childResult.list.length > 0) {
       blocks.push({

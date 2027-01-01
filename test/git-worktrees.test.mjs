@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameS
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { fileConflictConfirmation } from '../src/storage/file-conflict-preview.ts';
 
 test('独立工作树取当前文件而不更改 index，合并冲突需确认', async t => {
   const { GitWorktrees } = await import('../src/storage/git-worktrees.ts');
@@ -14,6 +15,7 @@ test('独立工作树取当前文件而不更改 index，合并冲突需确认',
   const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
   git('init', '-q');
   writeFileSync(join(root, 'a.txt'), '暂存');
+  writeFileSync(join(root, 'b.txt'), 'B 基线');
   writeFileSync(join(root, '.gitignore'), 'tracked.txt\nignored.txt\n');
   writeFileSync(join(root, 'tracked.txt'), '已暂存的忽略文件');
   writeFileSync(join(root, 'ignored.txt'), '未暂存的忽略文件');
@@ -28,28 +30,58 @@ test('独立工作树取当前文件而不更改 index，合并冲突需确认',
   assert.equal(readFileSync(join(worktreePath, 'tracked.txt'), 'utf8'), '工作区最新内容');
   assert.equal(existsSync(join(worktreePath, 'ignored.txt')), false);
   writeFileSync(join(worktreePath, 'a.txt'), '工作树');
-  writeFileSync(join(worktreePath, 'b.txt'), '新增');
+  writeFileSync(join(worktreePath, 'b.txt'), '工作树 B');
   assert.deepEqual((await trees.diffWorktree(worktreePath, baseTree)).map(file => file.filePath), ['a.txt', 'b.txt']);
   writeFileSync(join(worktreePath, 'a.txt'), '验收后篡改');
   await assert.rejects(trees.mergeWorktree(root, worktreePath, baseTree, true), { code: 40001 });
   writeFileSync(join(worktreePath, 'a.txt'), '工作树');
   writeFileSync(join(root, 'a.txt'), '主工作区');
+  writeFileSync(join(root, 'b.txt'), '主工作区 B');
+  let preview;
   await assert.rejects(trees.mergeWorktree(root, worktreePath, baseTree, false), error => {
     assert.equal(error.code, 40901);
     assert.equal(error.data.kind, 'worktree_merge');
     assert.equal(error.data.currentLabel, '主工作区当前内容');
     assert.equal(error.data.incomingLabel, 'Worktree 待合入内容');
-    assert.equal(error.data.files[0].filePath, 'a.txt');
-    assert.equal(error.data.files[0].current.textPreview, '主工作区');
-    assert.equal(error.data.files[0].incoming.textPreview, '工作树');
-    assert.match(error.data.files[0].diffText, /-主工作区/u);
-    assert.match(error.data.files[0].diffText, /\+工作树/u);
+    assert.deepEqual(error.data.files.map(file => file.filePath), ['a.txt', 'b.txt']);
+    const [a, b] = error.data.files;
+    assert.equal(a.current.textPreview, '主工作区');
+    assert.equal(a.incoming.textPreview, '工作树');
+    assert.match(a.diffText, /-主工作区/u);
+    assert.match(a.diffText, /\+工作树/u);
+    assert.equal(b.current.textPreview, '主工作区 B');
+    assert.equal(b.incoming.textPreview, '工作树 B');
+    preview = error.data.files;
     return true;
   });
-  assert.equal(existsSync(join(root, 'b.txt')), false);
-  assert.deepEqual(await trees.mergeWorktree(root, worktreePath, baseTree, true), ['a.txt', 'b.txt']);
+  assert.equal(readFileSync(join(root, 'a.txt'), 'utf8'), '主工作区');
+  assert.equal(readFileSync(join(root, 'b.txt'), 'utf8'), '主工作区 B');
+  const confirmation = fileConflictConfirmation(preview);
+  await assert.rejects(trees.mergeWorktree(root, worktreePath, baseTree, true), { code: 40901 });
+  writeFileSync(join(root, 'a.txt'), '确认预览后再次修改');
+  await assert.rejects(trees.mergeWorktree(root, worktreePath, baseTree, true, { confirmation }), error => {
+    assert.equal(error.code, 40901);
+    assert.deepEqual(error.data.files.map(file => file.filePath), ['a.txt', 'b.txt']);
+    assert.equal(error.data.files[0].current.textPreview, '确认预览后再次修改');
+    assert.notEqual(error.data.files[0].current.sha256, preview[0].current.sha256);
+    return true;
+  });
+  assert.equal(readFileSync(join(root, 'a.txt'), 'utf8'), '确认预览后再次修改');
+  assert.equal(readFileSync(join(root, 'b.txt'), 'utf8'), '主工作区 B');
+  let fresh;
+  await assert.rejects(trees.mergeWorktree(root, worktreePath, baseTree, false), error => {
+    fresh = error.data.files;
+    return true;
+  });
+  assert.deepEqual(
+    await trees.mergeWorktree(root, worktreePath, baseTree, true, {
+      confirmation: fileConflictConfirmation(fresh),
+    }),
+    ['a.txt', 'b.txt'],
+  );
   assert.equal(existsSync(worktreePath), false);
   assert.equal(readFileSync(join(root, 'a.txt'), 'utf8'), '工作树');
+  assert.equal(readFileSync(join(root, 'b.txt'), 'utf8'), '工作树 B');
   assert.deepEqual(readFileSync(join(root, '.git', 'index')), index);
   assert.equal(git('branch', '--list', worktreeBranch), '');
 });

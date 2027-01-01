@@ -10,6 +10,7 @@ import { NATIVE_HARNESS } from '../../shared/contract.ts';
 import type {
   AttachmentInput, AttachmentMeta, AutonomousTurnSnapshot, CollaborationMode, ContextDeliveryDiagnosticSummary,
   ContextUsageObservation, HandoffFallbackReason, HandoffMode,
+  FileConflictConfirmation,
   HarnessHandoffOutcome, HarnessHandoffResultPayload, HarnessId, HarnessSwitchedPayload, Input, MessageInput, ModelProvider,
   MessageReplyReference,
   Publish, ReasoningLevel, Role, ToolGroupId,
@@ -3605,13 +3606,13 @@ export class SessionRouter {
     this.native.loop.recordSnapshot(sessionId, turnId, snapshot, source);
   }
 
-  async revertSnapshot(snapshotId: string, force = false) {
+  async revertSnapshot(snapshotId: string, force = false, confirmation?: FileConflictConfirmation) {
     const id = this.snapshots.snapshotSession(snapshotId);
     const session = this.store.session(id);
     const rootPath = this.store.workspace(session.workspaceId).rootPath;
     const targets = this.snapshots.restoreTargets(id, { snapshotId });
     return this.withRestoreLock(id, rootPath, targets, `snapshot:${snapshotId}`, () => {
-      return this.snapshots.revert(snapshotId, force);
+      return this.snapshots.revert(snapshotId, force, confirmation);
     });
   }
 
@@ -3624,27 +3625,31 @@ export class SessionRouter {
       const current = this.store.checkpoint(checkpointId);
       if (!current?.afterTree || current.sessionId !== id) throw new ApiError(40401, '检查点不存在');
       if (input.filePath !== undefined) {
-        return this.checkpoints.revertFile(checkpointId, input.filePath, input.force === true);
+        return this.checkpoints.revertFile(checkpointId, input.filePath, input.force === true, input.confirmation);
       }
       const checkpointPaths = current.files.map(file => resolve(current.repoRoot, file.filePath))
         .map(path => scope ? relative(scope, path) : path);
-      const snapshots = this.snapshots.prepareTurnRestore(id, current.turnId, input.force === true, true, checkpointPaths);
-      const result = await this.checkpoints.revertTurn(id, current.turnId, input.force === true, snapshots);
+      const snapshots = this.snapshots.prepareTurnRestore(
+        id, current.turnId, input.force === true, true, checkpointPaths, input.confirmation,
+      );
+      const result = await this.checkpoints.revertTurn(
+        id, current.turnId, input.force === true, snapshots, input.confirmation,
+      );
       return { ...result, turnId: current.turnId, revertedIds: snapshots.revertedIds };
     });
   }
 
-  async revertTurn(id: string, turnId: string, force: boolean) {
+  async revertTurn(id: string, turnId: string, force: boolean, confirmation?: FileConflictConfirmation) {
     const session = this.store.session(id);
     const scope = this.store.workspace(session.workspaceId).rootPath;
     const targets = this.snapshots.restoreTargets(id, { turnId });
     return this.withRestoreLock(id, scope, targets, `restore:${turnId}`, async () => {
       const record = this.store.turnCheckpoint(id, turnId);
-      if (!record) return this.snapshots.revertTurn(id, turnId, force);
+      if (!record) return this.snapshots.revertTurn(id, turnId, force, confirmation);
       const checkpointPaths = record.files.map(file => resolve(record.repoRoot, file.filePath))
         .map(path => scope ? relative(scope, path) : path);
-      const snapshots = this.snapshots.prepareTurnRestore(id, turnId, force, true, checkpointPaths);
-      const result = await this.checkpoints.revertTurn(id, turnId, force, snapshots);
+      const snapshots = this.snapshots.prepareTurnRestore(id, turnId, force, true, checkpointPaths, confirmation);
+      const result = await this.checkpoints.revertTurn(id, turnId, force, snapshots, confirmation);
       return { ...result, turnId, revertedIds: snapshots.revertedIds };
     });
   }
