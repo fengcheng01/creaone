@@ -120,7 +120,12 @@ export async function fixture(t, respond = () => '已完成', options = {}) {
     let status = null;
     try {
       const response = await fetch(runtime.config.baseUrl + path, {
-        method, headers: { Authorization: 'Bearer ' + runtime.config.token, 'Content-Type': 'application/json' },
+        method,
+        headers: {
+          Authorization: 'Bearer ' + runtime.config.token,
+          'Content-Type': 'application/json',
+          Connection: 'close',
+        },
         body: JSON.stringify(body),
       });
       status = response.status;
