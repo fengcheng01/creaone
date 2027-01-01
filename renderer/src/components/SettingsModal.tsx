@@ -59,7 +59,7 @@ const SEARCH_ALIASES: Partial<Record<SettingsTabType, string>> = {
   preferences: "电脑操作 截图 视觉 数据库 存储 草稿 托盘",
   appearance: "动画 动效 字号 主题",
   shortcuts: "热键 唤起",
-  mcp: "IDEA 订阅 导入 工具服务器",
+  mcp: "IDEA 工具服务器 连接",
   about: "检查更新 下载"
 };
 

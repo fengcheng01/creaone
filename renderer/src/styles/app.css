@@ -5799,7 +5799,7 @@ html[data-reduced-motion="on"] {
 }
 
 /* ============================================================
-   7. Wave 1 扩展样式：Subagent 轨迹、自动压缩、表格/ECharts 图表、评审清单与团队配置包
+   7. Wave 1 扩展样式：Subagent 轨迹、自动压缩、表格/ECharts 图表、评审清单
    ============================================================ */
 
 /* 自动换窗摘要高亮 */
@@ -6210,40 +6210,6 @@ html[data-reduced-motion="on"] {
 .review-item-text.done {
   text-decoration: line-through;
   color: var(--text-muted);
-}
-
-/* 团队配置包管理区 */
-.team-bundle-card {
-  border-color: rgba(194, 120, 18, 0.35);
-  background: linear-gradient(180deg, var(--amber-soft) 0%, var(--bg-elevated) 44px);
-}
-
-.team-bundle-safe-note {
-  font-size: var(--ui-font-detail);
-  color: var(--text-secondary);
-  background: var(--bg-shell);
-  border: 1px solid var(--border-hairline);
-  border-radius: var(--radius-sm);
-  padding: 6px 9px;
-}
-
-.team-bundle-url-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.team-bundle-result {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-  font-size: var(--ui-font-detail);
-  color: var(--green);
-  background: var(--green-soft);
-  border-radius: var(--radius-sm);
-  padding: 6px 9px;
 }
 
 /* ============================================================
@@ -6861,68 +6827,10 @@ html[data-reduced-motion="off"] {
   cursor: pointer;
 }
 
-.about-install-details > summary {
-  cursor: pointer;
-  list-style: none;
-}
-
-.about-install-details > summary::-webkit-details-marker {
-  display: none;
-}
-
-.about-install-details > summary::after {
-  content: "⌄";
-  color: var(--text-muted);
-  transition: transform 140ms ease-out;
-}
-
-.about-install-details[open] > summary::after {
-  transform: rotate(180deg);
-}
-
-.about-install-details > summary:focus-visible,
 .security-guardrail-details > summary:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
   border-radius: 6px;
-}
-
-.about-install-details-body {
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-  padding-top: 2px;
-}
-
-.about-guide-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
-}
-
-.about-guide-box {
-  background: var(--bg-shell);
-  border: 1px solid var(--border-hairline);
-  border-radius: var(--radius-sm);
-  padding: 9px 11px;
-  font-size: var(--ui-font-control);
-  color: var(--text-secondary);
-  line-height: 1.55;
-}
-
-.about-guide-box strong {
-  display: block;
-  margin-bottom: 6px;
-  color: var(--text-primary);
-  font-size: var(--ui-font-sm);
-}
-
-.about-guide-box ol {
-  margin: 0;
-  padding-left: 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
 }
 
 /* 输入框左下角场景下拉选择器 */

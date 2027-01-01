@@ -60,14 +60,18 @@ test("自由流程待确认通知会带入会话并定位到对应运行和节�
   assert.match(dagStudio, /setTab\("run"\)/);
 });
 
-test("权限规则和首次安装放行指引收进按需展开区域", () => {
+test("权限规则保留按需展开，MCP 团队配置包与无签名放行指引不再展示", () => {
+  const mcp = read("../src/components/settings/McpServersTab.tsx");
   assert.match(modelsSecurity, /<details className="security-guardrail-details">/);
   assert.match(modelsSecurity, /强制拒绝 \{HARD_DENY_GUARDRAILS\.length\} 条/);
-  assert.match(aboutUpdate, /<details className="ext-card about-install-details">/);
   assert.doesNotMatch(modelsSecurity, /<details className="security-guardrail-details" open/);
-  assert.doesNotMatch(aboutUpdate, /<details className="ext-card about-install-details" open/);
   assert.match(appCss, /\.security-guardrail-details > summary/);
-  assert.match(appCss, /\.about-install-details > summary/);
+  assert.doesNotMatch(aboutUpdate, /about-install-details|首次安装无签名放行指引|Run anyway|Open Anyway/);
+  assert.match(aboutUpdate, /UpdateInstallConfirmDialog/);
+  assert.doesNotMatch(mcp, /team-bundle-card|团队配置包|syncTeamBundle|refreshTeamBundleConfig/);
+  assert.match(mcp, /<IdeaMcpCard/);
+  assert.match(mcp, /testMcpServer/);
+  assert.doesNotMatch(appCss, /\.about-install-details|\.team-bundle-card/);
 });
 
 test("运行视图用单次流转信号替换无限虚线，并尊重减少动态效果", () => {
