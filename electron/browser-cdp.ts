@@ -106,7 +106,7 @@ export function urlChallenge(url: string) {
 }
 
 type FrameTreeNode = {
-  frame: { id: string; name?: string; url?: string };
+  frame: { id: string; loaderId?: string; name?: string; url?: string };
   childFrames?: FrameTreeNode[];
 };
 
@@ -138,6 +138,51 @@ async function listChildFrames(send: SendCommand): Promise<Array<{ frameId: stri
   } catch {
     return [];
   }
+}
+
+function frameTreeSignature(tree: FrameTreeNode | undefined) {
+  if (!tree) return undefined;
+  const frames: string[] = [];
+  const visit = (node: FrameTreeNode) => {
+    frames.push([node.frame.id, node.frame.loaderId ?? '', node.frame.url ?? ''].join('\0'));
+    for (const child of node.childFrames ?? []) visit(child);
+  };
+  visit(tree);
+  return frames.join('\n');
+}
+
+async function observeFrameTree(send: SendCommand): Promise<{
+  tree?: FrameTreeNode;
+  signature?: string;
+}> {
+  try {
+    const result = await send<{ frameTree?: FrameTreeNode }>('Page.getFrameTree');
+    return { tree: result?.frameTree, signature: frameTreeSignature(result?.frameTree) };
+  } catch {
+    return {};
+  }
+}
+
+async function currentPageMeta(
+  send: SendCommand,
+  fallback: { url: string; title: string },
+  frameTree: FrameTreeNode | undefined,
+) {
+  try {
+    const { result } = await send<{ result?: { value?: { url?: unknown; title?: unknown } } }>('Runtime.evaluate', {
+      expression: '({ url: location.href, title: document.title })',
+      returnByValue: true,
+    });
+    const value = result?.value;
+    if (typeof value?.url === 'string' && typeof value?.title === 'string') {
+      return { url: value.url, title: value.title.slice(0, 1024) };
+    }
+  } catch {
+    // 导航切换执行上下文时回退到新 frame 的地址，不沿用旧页面标题。
+  }
+  const url = typeof frameTree?.frame.url === 'string' && frameTree.frame.url
+    ? frameTree.frame.url : fallback.url;
+  return { url, title: url === fallback.url ? fallback.title : '' };
 }
 
 async function inspectDomChallengeInFrames(send: SendCommand): Promise<string | null> {
@@ -382,6 +427,7 @@ function sensitiveDomAttributes(node: DomNode) {
 /**
  * Chromium 的真实 AXTree 不保证提供 input 的 type/autocomplete。读取输入值前，
  * 回到 DOM.describeNode 核对原生属性，不能只信任模拟 AX 节点里的 properties。
+ * 节点已失效、属性缺失或查询失败时无法证明该值可以读取，默认同样隐藏。
  */
 async function sensitiveDomBackendNodes(send: SendCommand, nodes: readonly AxNode[]) {
   const ids = [...new Set(nodes.flatMap(node => {
@@ -392,7 +438,9 @@ async function sensitiveDomBackendNodes(send: SendCommand, nodes: readonly AxNod
   const result = new Set<number>();
   await Promise.all(ids.map(async backendNodeId => {
     const described = await send<{ node: DomNode }>('DOM.describeNode', { backendNodeId }).catch(() => undefined);
-    if (described?.node && sensitiveDomAttributes(described.node)) result.add(backendNodeId);
+    if (!described?.node || !Array.isArray(described.node.attributes) || sensitiveDomAttributes(described.node)) {
+      result.add(backendNodeId);
+    }
   }));
   return result;
 }
@@ -1047,13 +1095,14 @@ async function collectDomSupplemental(send: SendCommand): Promise<DomSupplementa
   }
 }
 
-export async function collectPageSnapshot(
+async function collectPageSnapshotOnce(
   send: SendCommand,
   page: { url: string; title: string },
   options: { includeValues?: boolean; frameId?: string } = {},
+  frameTree?: FrameTreeNode,
 ): Promise<CollectedPageSnapshot> {
   const { nodes: mainNodes } = await send<{ nodes: AxNode[] }>('Accessibility.getFullAXTree');
-  const childFrames = await listChildFrames(send);
+  const childFrames = flattenChildFrames(frameTree);
   const frameInfos: BrowserPageFrameInfo[] = [];
   const childFrameNodes: Array<{ frame: { frameId: string; name: string; url: string }; nodes: AxNode[] }> = [];
   for (const frame of childFrames) {
@@ -1254,6 +1303,25 @@ export async function collectPageSnapshot(
     ...(domSupplemental ? { loading: domSupplemental.loading } : {}),
     ...(domSupplemental?.scrollContainers?.length ? { scrollContainers: domSupplemental.scrollContainers } : {}),
   };
+}
+
+export async function collectPageSnapshot(
+  send: SendCommand,
+  page: { url: string; title: string },
+  options: { includeValues?: boolean; frameId?: string } = {},
+): Promise<CollectedPageSnapshot> {
+  let pageMeta = page;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const before = await observeFrameTree(send);
+    if (attempt > 0) pageMeta = await currentPageMeta(send, page, before.tree);
+    const snapshot = await collectPageSnapshotOnce(send, pageMeta, options, before.tree);
+    const after = await observeFrameTree(send);
+    const stable = before.signature === undefined
+      ? after.signature === undefined
+      : before.signature === after.signature;
+    if (stable) return snapshot;
+  }
+  throw new ApiError(40901, '页面在读取期间发生变化，请重新读取网页');
 }
 
 function hasReliableMeta(

@@ -470,6 +470,9 @@ test('页面读取兼容数字输入框和滑块的数值类型', async () => {
     if (method === 'Accessibility.getFullAXTree') return { nodes };
     if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
     if (method === 'DOM.getBoxModel') return { model: { border: border(20, 40 + params.backendNodeId * 40, 200, 28) } };
+    if (method === 'DOM.describeNode') {
+      return { node: { localName: 'input', attributes: ['type', params.backendNodeId === 2 ? 'number' : 'range'] } };
+    }
     throw new Error('Unexpected CDP command ' + method);
   };
   const page = await collectPageContent(send, {
@@ -498,6 +501,10 @@ test('表单默认只返回标签与状态，显式开启后才包含未提交�
     if (method === 'Accessibility.getFullAXTree') return { nodes };
     if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
     if (method === 'DOM.getBoxModel') return { model: { border: border(20, params.backendNodeId * 40, 200, 28) } };
+    if (method === 'DOM.describeNode') {
+      return { node: { localName: 'input', attributes: params.backendNodeId === 2
+        ? ['type', 'text', 'autocomplete', 'off'] : ['type', 'range'] } };
+    }
     throw new Error('Unexpected CDP command ' + method);
   };
   const page = { url: 'https://example.test/form', title: '表单' };
@@ -532,6 +539,12 @@ test('密码与一次性验证码即使在显式读取值时也始终脱敏', as
     if (method === 'Accessibility.getFullAXTree') return { nodes };
     if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
     if (method === 'DOM.getBoxModel') return { model: { border: border(20, params.backendNodeId * 40, 220, 28) } };
+    if (method === 'DOM.describeNode') {
+      const attributes = params.backendNodeId === 1 ? ['type', 'password']
+        : params.backendNodeId === 2 ? ['type', 'text', 'autocomplete', 'one-time-code']
+          : ['type', 'text', 'autocomplete', 'off'];
+      return { node: { localName: 'input', attributes } };
+    }
     throw new Error('Unexpected CDP command ' + method);
   };
   const included = await collectPageContent(send, {
@@ -575,6 +588,92 @@ test('AXTree 未暴露属性时仍按真实 DOM 的 type 与 autocomplete 脱敏
     '[输入框] 备注：可读取备注',
   ].join('\n'));
   assert.doesNotMatch(included.text, /dom-password-secret|619284/u);
+});
+
+test('无法核对真实 DOM 属性时默认隐藏字段值，已确认的普通备注仍可读取', async () => {
+  const nodes = [
+    { backendDOMNodeId: 1, ignored: false, role: { value: 'textbox' }, name: { value: '验证码' },
+      value: { value: '无法核对属性的验证码' } },
+    { backendDOMNodeId: 2, ignored: false, role: { value: 'textbox' }, name: { value: '备注' },
+      value: { value: '可读取的普通备注' } },
+  ];
+  const send = async (method, params) => {
+    if (method === 'Accessibility.getFullAXTree') return { nodes };
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
+    if (method === 'DOM.getBoxModel') return { model: { border: border(20, params.backendNodeId * 40, 220, 28) } };
+    if (method === 'DOM.describeNode') {
+      if (params.backendNodeId === 1) throw new Error('节点已失效');
+      return { node: { localName: 'input', attributes: ['type', 'text', 'autocomplete', 'off'] } };
+    }
+    throw new Error('Unexpected CDP command ' + method);
+  };
+  const included = await collectPageContent(send, {
+    url: 'https://example.test/form', title: '表单',
+  }, { includeValues: true });
+  assert.equal(included.text, [
+    '[输入框] 验证码：••••••',
+    '[输入框] 备注：可读取的普通备注',
+  ].join('\n'));
+  assert.doesNotMatch(included.text, /无法核对属性的验证码/u);
+});
+
+test('读取期间页面导航会丢弃旧 AXTree 并按新文档重新读取', async () => {
+  let generation = 0;
+  let mainTrees = 0;
+  const oldNodes = [
+    { backendDOMNodeId: 1, ignored: false, role: { value: 'textbox' }, name: { value: '一次性验证码' },
+      value: { value: '旧页面验证码 648219' } },
+    { backendDOMNodeId: 2, ignored: false, role: { value: 'textbox' }, name: { value: '备注' },
+      value: { value: '旧页面备注' } },
+  ];
+  const newNodes = [
+    { backendDOMNodeId: 11, ignored: false, role: { value: 'textbox' }, name: { value: '一次性验证码' },
+      value: { value: '新页面验证码 915734' } },
+    { backendDOMNodeId: 12, ignored: false, role: { value: 'textbox' }, name: { value: '备注' },
+      value: { value: '导航后的普通备注' } },
+  ];
+  const send = async (method, params) => {
+    if (method === 'Page.getFrameTree') {
+      return { frameTree: { frame: {
+        id: 'main', loaderId: 'loader-' + generation,
+        url: 'https://example.test/' + (generation ? 'next' : 'old'),
+      } } };
+    }
+    if (method === 'Accessibility.getFullAXTree') {
+      mainTrees += 1;
+      if (generation === 0 && mainTrees === 1) {
+        generation = 1;
+        return { nodes: oldNodes };
+      }
+      return { nodes: newNodes };
+    }
+    if (method === 'Runtime.evaluate') {
+      if (String(params?.expression).includes('location.href')) {
+        return { result: { value: { url: 'https://example.test/next', title: '跳转后的页面' } } };
+      }
+      return { result: { value: {
+        loading: false, tables: [], tableBindings: [], scrollContainers: [], iframeSections: [],
+        visibleTextFallback: '',
+      } } };
+    }
+    if (method === 'DOM.describeNode') {
+      const sensitive = params.backendNodeId === 1 || params.backendNodeId === 11;
+      return { node: { localName: 'input', attributes: sensitive
+        ? ['type', 'text', 'autocomplete', 'one-time-code']
+        : ['type', 'text', 'autocomplete', 'off'] } };
+    }
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
+    if (method === 'DOM.getBoxModel') return { model: { border: border(20, params.backendNodeId * 40, 220, 28) } };
+    throw new Error('Unexpected CDP command ' + method);
+  };
+  const snapshot = await collectPageSnapshot(send, {
+    url: 'https://example.test/old', title: '旧页面',
+  }, { includeValues: true });
+  assert.equal(mainTrees, 2);
+  assert.equal(snapshot.url, 'https://example.test/next');
+  assert.equal(snapshot.title, '跳转后的页面');
+  assert.match(snapshot.text, /\[输入框\] 备注：导航后的普通备注/u);
+  assert.doesNotMatch(snapshot.text, /旧页面备注|648219|915734/u);
 });
 
 test('contenteditable 草稿按实际可编辑区域脱敏，默认读取和搜索都不命中', async () => {
