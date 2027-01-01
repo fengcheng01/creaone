@@ -1,3 +1,4 @@
+import { needsPanelDrawer } from "./utils/sessionOverview";
 /**
  * CreaOne 桌面端主应用根组件
  * 组装自定义标题栏、三栏工作台、设置弹窗与全局 Toast 容器
@@ -60,7 +61,7 @@ const WorkbenchShell: React.FC = () => {
   const [rightPanelWidth, setRightPanelWidth] = useState<number | null>(readStoredRightPanelWidth);
   const panelResizeRef = useRef<{ pointerId: number; startX: number; width: number } | null>(null);
   const leftCollapsed = hidden || (narrow && !rightCollapsed);
-  const panelOverlay = viewportWidth <= 810 && !rightCollapsed && mainView === "chat";
+  const panelOverlay = needsPanelDrawer(viewportWidth) && !rightCollapsed && mainView === "chat";
   const activeSidebarWidth = leftCollapsed ? 0 : expandedSidebarWidth(viewportWidth);
   const panelWidthBounds = rightPanelWidthBounds(viewportWidth, activeSidebarWidth);
   const currentPanelWidth = rightPanelWidth === null
@@ -267,7 +268,7 @@ const WorkbenchShell: React.FC = () => {
                 onDoubleClick={resetPanelWidth}
                 onKeyDown={handlePanelResizeKey}
               ><span aria-hidden="true">⋮</span></button>}
-              <ErrorBoundary scope="右侧面板"><Suspense fallback={null}><RightPanel /></Suspense></ErrorBoundary>
+              <ErrorBoundary scope="右侧面板"><Suspense fallback={null}><RightPanel overlay={panelOverlay} /></Suspense></ErrorBoundary>
             </>}
           </DeliverableProvider>}
         </div>

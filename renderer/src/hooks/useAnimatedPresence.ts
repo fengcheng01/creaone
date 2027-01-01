@@ -10,7 +10,7 @@
  * - 严禁用于审批提示条、流式正文、代码块、长列表或实时统计数值。
  */
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 export function isReducedMotionPreferred(): boolean {
   if (typeof document === "undefined") return true;
@@ -49,6 +49,15 @@ export function useAnimatedPresence(open: boolean, exitMs = 115): AnimatedPresen
       setPhase(effectivePhase);
     }
   }
+
+  // Chromium 可能到下一帧才清除 inert 子树中的焦点，退场提交时立即移出。
+  useLayoutEffect(() => {
+    if (effectivePhase !== "closing") return;
+    const focused = document.activeElement;
+    if (focused instanceof HTMLElement && focused.closest('[data-state="closing"][inert]')) {
+      focused.blur();
+    }
+  }, [effectivePhase]);
 
   useEffect(() => {
     const clearTimer = () => {

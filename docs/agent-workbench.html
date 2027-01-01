@@ -83,7 +83,7 @@ dialog{background:var(--bg);color:var(--ink);border:1px solid var(--line);width:
 @keyframes enter{from{opacity:.5;transform:translateY(4px)}}@keyframes pop{from{opacity:.3;transform:scale(.977) translateY(7px)}}@keyframes spin{to{transform:rotate(360deg)}}@keyframes rise{from{transform:scaleY(.1)}}
 @media(max-height:800px){.stream .reading{padding-top:22px}.agent{margin:20px 0 8px}.trace{margin:8px 0}.approval{padding:13px 15px}.approval pre{margin:9px 0}.approval .row:last-child{margin-top:10px}.composer textarea{min-height:45px}.tele{padding:7px 4px 10px}.section{padding:16px 0}.steps li{padding-bottom:15px}.side .label{margin-top:8px}.identity{height:58px}}
 @container work (max-width:1060px){.side{position:absolute;inset:0 auto 0 0;z-index:6;width:254px}.shade{display:block;position:absolute;inset:0;background:#0e18283d;z-index:5}.showmob{display:flex}.reading{padding-inline:22px}.top{padding:0 14px}}
-@container work (max-width:810px){.inspector,.inspector.wide{position:absolute;right:0;top:0;bottom:0;width:min(94%,410px);z-index:4;box-shadow:-16px 0 55px #162d4026}.top{gap:6px}.top .crumb,.top .icon+span,.top .mhide,.mhide{display:none}.reading{padding-inline:16px}.ask{font-size:14px}.composer .btn{padding:0 5px;font-size:12px}.agent{margin-top:20px}.approval{padding:14px}.approval .row{flex-wrap:wrap}.approval .btn{padding:0 8px;min-width:54px}.tele{gap:10px}.sheet{padding:22px 16px}.tabs{gap:17px}.item,.list{padding:13px 11px;gap:8px}.sheet .item{flex-wrap:wrap}.node{width:min(210px,78vw)}.rail{flex-direction:column;gap:15px}.rail:before{border:0;background:var(--heavy);width:1px;left:50%}.response{font-size:14px}.top .btn{padding:0 4px}.top h3{flex:1}.trace button .mono{font-size:11px}.wide .tabs{gap:18px}.empty h1{font-size:22px}}
+@container work (max-width:960px){.inspector,.inspector.wide{position:absolute;right:0;top:0;bottom:0;width:min(94%,410px);z-index:4;box-shadow:-16px 0 55px #162d4026}.top{gap:6px}.top .crumb,.top .icon+span,.top .mhide,.mhide{display:none}.reading{padding-inline:16px}.ask{font-size:14px}.composer .btn{padding:0 5px;font-size:12px}.agent{margin-top:20px}.approval{padding:14px}.approval .row{flex-wrap:wrap}.approval .btn{padding:0 8px;min-width:54px}.tele{gap:10px}.sheet{padding:22px 16px}.tabs{gap:17px}.item,.list{padding:13px 11px;gap:8px}.sheet .item{flex-wrap:wrap}.node{width:min(210px,78vw)}.rail{flex-direction:column;gap:15px}.rail:before{border:0;background:var(--heavy);width:1px;left:50%}.response{font-size:14px}.top .btn{padding:0 4px}.top h3{flex:1}.trace button .mono{font-size:11px}.wide .tabs{gap:18px}.empty h1{font-size:22px}}
 #app{container:work / inline-size}
 @media(max-width:920px){#bar .extra{display:none}#bar{padding:0 10px;gap:6px}.catalog .dialogbody{grid-template-columns:repeat(2,minmax(0,1fr))}.both #compare{grid-template-columns:1fr}.explain{padding-top:9px;font-size:14px}}
 @media(max-width:695px){#bar{grid-template-columns:1fr auto;height:100px;grid-template-rows:44px 44px}#bar .u416-tl{grid-row:2;grid-column:1/-1;justify-self:center}#bar .end{grid-row:1;grid-column:2;gap:2px}#bar .end .btn{padding:0 6px}#stage{height:calc(100dvh - 100px)}#pages{padding:0 3px;gap:6px;font-size:13px}#bar .divider{display:none}.catalog .dialogbody{grid-template-columns:1fr;gap:0}.dialogbody{padding:8px 16px 18px}#bar .end .icon{width:27px}#bar .end .btn span{display:none}}
@@ -436,7 +436,7 @@ const entries=[
 
 
 const entry=k=>entries.find(e=>e[0]===k),name=k=>entry(k)[1],group=n=>entries.filter(e=>e[2]===n).map(e=>e[0]);
-let page='chat',mode=2,showLeft=innerWidth>1060,showRight=innerWidth>810,panel='progress',state='pending',model='GPT-5.4',effort=1,policy='标准审批',project='Atlas Web',drafts={},sent={},queue=[],extraTasks=[],checks=[true,true,false,false],archived=false,paused=false,activeFile=0,takeover=true,filters={},selected=0,options={},rolled=false,handed=false,returnPage='chat',returnSelection=0,stepTimer,attached='',guided='',failNext=false;
+let page='chat',mode=2,showLeft=innerWidth>1060,showRight=innerWidth>960,panel='progress',state='pending',model='GPT-5.4',effort=1,policy='标准审批',project='Atlas Web',drafts={},sent={},queue=[],extraTasks=[],checks=[true,true,false,false],archived=false,paused=false,activeFile=0,takeover=true,filters={},selected=0,options={},rolled=false,handed=false,returnPage='chat',returnSelection=0,stepTimer,attached='',guided='',failNext=false;
 const modes=$$('.u416-tab'),tabline=$('.u416-tl'),thumb=$('.u416-th');
 const sessions=['优化登录页交互','统一导航栏样式','首页性能分析','整理本周迭代记录'],files=['LoginForm.tsx','login.css','login.test.ts'],sum=[['42','12'],['18','6'],['26','0']];
 const short=n=>String(n).padStart(2,0);
@@ -457,7 +457,7 @@ function setMode(n,focus=false){
 modes.forEach((t,i)=>t.onclick=()=>setMode(i));
 tabline.onkeydown=e=>{let n={ArrowRight:(mode+1)%3,ArrowLeft:(mode+2)%3,Home:0,End:2}[e.key];if(n!==undefined){e.preventDefault();setMode(n,true)}};
 function layoutCompare(){if(mode===1)app.style.transform='scale('+($('#rightbox').clientWidth/1320)+')';else app.style.transform=''}
-window.addEventListener('resize',()=>{layoutCompare();if((innerWidth<=1060&&showLeft)||(innerWidth<=810&&showRight&&page==='chat')){showLeft=innerWidth>1060;showRight=innerWidth>810;render()}});
+window.addEventListener('resize',()=>{layoutCompare();if((innerWidth<=1060&&showLeft)||(innerWidth<=960&&showRight&&page==='chat')){showLeft=innerWidth>1060;showRight=innerWidth>960;render()}});
 function render(){
  renderBar();let data=entry(page),img='<img src="'+shots[page]+'" alt="CreaOne 2.0.20 · '+name(page)+' 原界面" />';
  if(app.parentElement!==stage)stage.insertBefore(app,$('#compare'));
@@ -474,7 +474,7 @@ function go(k){
  if(!entry(k))return;if(['picker','tools','policy','find'].includes(k)&&['chat','new','bot',...group(4)].includes(page)){returnPage=page;returnSelection=selected}
  modal.close();page=k;showLeft=innerWidth>1060;
  if(group(4).includes(k)){panel=k;showRight=true;selected=0}
- if(k==='chat'){panel='progress';showRight=innerWidth>810;selected=0}
+ if(k==='chat'){panel='progress';showRight=innerWidth>960;selected=0}
  if(['new','bot'].includes(k))showRight=false;
  render();stage.scrollTop=0
 }

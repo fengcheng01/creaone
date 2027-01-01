@@ -1949,23 +1949,21 @@ button.overview-line:hover { color: var(--accent); }
 }
 
 /* 窄窗口独占右侧内容，避免把正文和输入区压到不足一行。 */
-@media (max-width: 810px) {
-  .workspace-layout:has(.panel-scrim) {
-    position: relative;
-    grid-template-columns: 0 minmax(0, 1fr) 0;
-  }
-  .workspace-layout .panel-scrim {
-    position: absolute;
-    inset: 0;
-    z-index: 4;
-    background: rgb(10 23 32 / 28%);
-  }
-  .workspace-layout:has(.panel-scrim) .right-panel {
-    grid-area: auto;
-    position: absolute;
-    inset: 0 0 0 auto;
-    width: min(440px, calc(100% - 48px));
-    z-index: 5;
-    box-shadow: var(--shadow-lg);
-  }
+.workspace-layout:has(.panel-scrim) {
+  position: relative;
+  grid-template-columns: 0 minmax(0, 1fr) 0;
+}
+.workspace-layout .panel-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  background: rgb(10 23 32 / 28%);
+}
+.workspace-layout:has(.panel-scrim) .right-panel {
+  grid-area: auto;
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: min(440px, calc(100% - 48px));
+  z-index: 5;
+  box-shadow: var(--shadow-lg);
 }

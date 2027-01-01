@@ -88,6 +88,7 @@ window.runAttentionUxScenarios = async () => {
   tabs[0].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true, cancelable: true }));
   check(document.activeElement === tabs.at(-1), "工作面板方向键可循环定位");
   check(tabs[0].getAttribute("aria-pressed") === "true", "只移动焦点不自动切换面板");
+  check(find(".session-overview summary span")?.textContent === "待审批", "概览状态匹配审批卡");
   const approvalJump = find(".session-overview button.btn");
   check(approvalJump?.textContent.includes("待确认"), "会话概览提供审批定位入口");
   approvalJump.click();

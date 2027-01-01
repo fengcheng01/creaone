@@ -1,3 +1,5 @@
+import { useSessionActivity } from "./TaskCenter";
+import { sessionOverviewStatus } from "../utils/sessionOverview";
 /**
  * 右侧按需上下文面板组件
  * Tab 1：代码快照列表、Unified Diff 着色对比、单文件/整轮一键撤销及 40901 冲突确认弹窗
@@ -95,10 +97,9 @@ type TableChartDiscovery = {
   numericColumns: string[];
 };
 
-export const RightPanel: React.FC = () => {
+export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false }) => {
   const {
     rightTab: selectedTab,
-    rightCollapsed,
     activeHarness,
     activePermissionMode,
     sessionStats,
@@ -163,19 +164,21 @@ export const RightPanel: React.FC = () => {
     openOrchestratorStudio
   } = useWorkbench();
   useEffect(() => {
-    if (rightCollapsed) return;
-    const small = window.matchMedia("(max-width: 810px)");
-    const focusPanel = () => {
-      if (small.matches && !document.querySelector("dialog[open]")) {
-        document.querySelector<HTMLButtonElement>("#right-work-panel .right-tab.active")?.focus({ preventScroll: true });
-      }
-    };
-    focusPanel();
-    small.addEventListener("change", focusPanel);
-    return () => small.removeEventListener("change", focusPanel);
-  }, [rightCollapsed]);
+    if (overlay && !document.querySelector("dialog[open]")) {
+      document.querySelector<HTMLButtonElement>("#right-work-panel .right-tab.active")?.focus({ preventScroll: true });
+    }
+  }, [overlay]);
 
   const synced = runtimeStatus === "online" && !loadingSessionData && approvalLoadState === "ready";
+  const activity = useSessionActivity(activeSession?.id ?? "");
+  const overviewStatus = sessionOverviewStatus({
+    recoveryCount: activity?.recoveryCount ?? 0,
+    handoff: Boolean(browserState?.handoffRequired),
+    synced,
+    approvals: pendingApprovals.length,
+    paused: Boolean(messageQueue?.paused),
+    running: isStreaming || hasActiveWorkflow
+  });
   const activeTab = deliverable ? "files" : selectedTab;
   const rightTab = deliverable ? "file" : selectedTab;
 
@@ -876,9 +879,8 @@ export const RightPanel: React.FC = () => {
               {activeSession && (
                 <details className="session-overview" key={activeSession.id} open={!diffFocusRequest}>
                   <summary>会话概览
-                    <span className={pendingApprovals.length ? "needs-action" : ""}>
-                      {!synced ? "状态未同步" : pendingApprovals.length ? "待确认" :
-                        isStreaming || hasActiveWorkflow ? "运行中" : "空闲"}
+                    <span className={overviewStatus === "运行中" || overviewStatus === "空闲" ? "" : "needs-action"}>
+                      {overviewStatus}
                     </span>
                   </summary>
                   <div className="overview-line">
@@ -895,7 +897,7 @@ export const RightPanel: React.FC = () => {
                   )}
                   {synced && pendingApprovals.length > 0 && (
                     <button className="btn btn-subtle" onClick={() => {
-                      if (window.matchMedia("(max-width: 810px)").matches) toggleRightPanel();
+                      if (overlay) toggleRightPanel();
                       requestAnimationFrame(() => {
                         const card = document.querySelector<HTMLElement>(".approval-card-dock");
                         if (card) {
