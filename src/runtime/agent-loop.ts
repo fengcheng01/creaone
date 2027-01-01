@@ -1450,7 +1450,10 @@ export class AgentLoop {
         providerId: selection.provider.id,
         modelSource: 'native' as const,
       };
-      const startedEventId = this.appendEvent(sessionId, 'system', 'turn_started', started);
+      // 恢复以缺少开始事件判定未派发，携带交接项时必须先确认落库。
+      const startedEventId = turn.handoffSelectionIds?.length && this.writer
+        ? await this.writer.enqueueAppend(sessionId, 'system', 'turn_started', started).persisted
+        : this.appendEvent(sessionId, 'system', 'turn_started', started);
       this.publish('turn_started', started, undefined, startedEventId);
       const handoffPrefix = options.beforeTurn ? await options.beforeTurn() : options.handoffPrefix;
       signal.throwIfAborted();

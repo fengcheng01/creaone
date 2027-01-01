@@ -7,8 +7,8 @@ const chatStage = readFileSync(new URL("../src/components/ChatStage.tsx", import
 
 test("交接送达未知待核对项在对话区可见，并提供明确重选与放弃入口", () => {
   assert.match(chatStage, /<HandoffPausedBanner/u);
-  assert.match(banner, /getHandoffCard\(sessionId, harnessId\)/u);
-  assert.match(banner, /item\.status === "paused"/u);
+  assert.match(banner, /getPausedHandoffs\(sessionId, harnessId\)/u);
+  assert.match(banner, /entry\.status === "paused"/u);
   assert.match(banner, /送达未知，已暂停待核对，不会自动重发/u);
   // 重选复用交接确认 API 的 reselect，放弃复用取消 API，均非自动重发。
   assert.match(banner, /confirmHandoffSelection\(sessionId, \{ harnessId, kind: "reselect", id: item\.id \}\)/u);

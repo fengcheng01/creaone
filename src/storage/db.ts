@@ -1864,10 +1864,18 @@ export class Store extends DatabaseConnection {
     ).map(row => this.handoffSelectionValue(row));
   }
 
+  private supersedeHandoffChoices(sessionId: string, harnessId: HarnessId) {
+    this.run(`UPDATE session_handoff_selections SET status='cancelled'
+      WHERE session_id=? AND harness_id=? AND status='pending'`, sessionId, harnessId);
+    // 保留在途项的回执和待核对能力，仅阻止确知未送达时再次自动注入。
+    this.run(`UPDATE session_handoff_selections
+      SET payload_json=json_set(payload_json,'$.supersededWhileSending',1)
+      WHERE session_id=? AND harness_id=? AND status='sending'`, sessionId, harnessId);
+  }
+
   replacePendingHandoffSelection(selection: StoredHandoffSelection) {
     this.transaction(() => {
-      this.run("UPDATE session_handoff_selections SET status='cancelled' " +
-        "WHERE session_id=? AND harness_id=? AND status='pending'", selection.sessionId, selection.harnessId);
+      this.supersedeHandoffChoices(selection.sessionId, selection.harnessId);
       this.run('INSERT INTO session_handoff_selections VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
         selection.id, selection.sessionId, selection.harnessId, selection.kind, selection.sourceSeq, selection.round,
         selection.sourceTurnId ?? null, selection.label, selection.preview, JSON.stringify(selection.payload),
@@ -1933,9 +1941,9 @@ export class Store extends DatabaseConnection {
           : current.status === 'sending' ? '交接内容已随本轮消息发出，正在等待接收确认'
             : current.status === 'delivered' ? '交接内容已送达' : '交接内容已取消');
       }
-      this.run("UPDATE session_handoff_selections SET status='cancelled' " +
-        "WHERE session_id=? AND harness_id=? AND status='pending'", sessionId, harnessId);
-      this.run("UPDATE session_handoff_selections SET status='pending', turn_id=NULL " +
+      this.supersedeHandoffChoices(sessionId, harnessId);
+      this.run("UPDATE session_handoff_selections SET status='pending', turn_id=NULL, " +
+        "payload_json=json_remove(payload_json,'$.supersededWhileSending') " +
         "WHERE session_id=? AND harness_id=? AND id=? AND status='paused'", sessionId, harnessId, id);
     });
   }
@@ -1963,17 +1971,21 @@ export class Store extends DatabaseConnection {
    * 保证游标证据只可能来自该轮本身而非后续轮次。
    */
   private settleSendingHandoffSelections(scope: string, params: string[]) {
+    // 仅明确被替代的旧项不再自动恢复，旧库批量对账产生的 pending 彼此独立。
+    const restore = `UPDATE session_handoff_selections SET status=CASE
+      WHEN json_extract(payload_json,'$.supersededWhileSending')=1 THEN 'cancelled'
+      ELSE 'pending' END, turn_id=NULL`;
     this.transaction(() => {
       this.run(`UPDATE session_handoff_selections SET status='delivered', delivered_at=?
         WHERE status='sending'${scope} AND turn_id IS NOT NULL AND ${deliveredTurnEvidence}`,
       now(), ...params);
-      this.run(`UPDATE session_handoff_selections SET status='pending', turn_id=NULL
+      this.run(`${restore}
         WHERE status='sending'${scope} AND turn_id IS NOT NULL
           AND ${confirmedNotDeliveredEvidence}`, ...params);
       this.run(`UPDATE session_handoff_selections SET status='paused'
         WHERE status='sending'${scope} AND turn_id IS NOT NULL
           AND (${startedTurnEvidence} OR ${outcomeUnknownTurnEvidence})`, ...params);
-      this.run(`UPDATE session_handoff_selections SET status='pending', turn_id=NULL
+      this.run(`${restore}
         WHERE status='sending'${scope}`, ...params);
     });
   }

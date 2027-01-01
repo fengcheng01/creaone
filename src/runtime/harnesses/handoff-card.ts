@@ -222,7 +222,7 @@ function publicAttachment(
   };
 }
 
-function publicSelection({ payload: _payload, ...selection }: StoredHandoffSelection): SessionHandoffSelection {
+export function publicSelection({ payload: _payload, ...selection }: StoredHandoffSelection): SessionHandoffSelection {
   return selection;
 }
 

@@ -1598,3 +1598,17 @@ test('旧编排报告启动补写不结算新轮次，未结算与 outcome_unkno
   restarted.resumeAfterRestart();
   assert.deepEqual(f.started, ['同轮次结算后自动启动'], '重复恢复仍不得启动被拦队列');
 });
+
+test('停止终态已提交但暂停尚未写入时，重启仍须手动继续', t => {
+  const f = queueUnitFixture(t);
+  const sessionId = f.session.id;
+  const scope = { sessionId, turnId: 'stopped' };
+  f.queues.add(sessionId, { content: '不能自动发送' });
+  f.store.append(sessionId, 'system', 'turn_started', scope);
+  f.store.append(sessionId, 'system', 'turn_completed', { ...scope, finishReason: 'aborted' });
+  const restarted = restartQueues(f);
+  restarted.resumeAfterRestart();
+  assert.deepEqual(f.started, []);
+  assert.match(restarted.get(sessionId).paused, /已停止/u);
+  assert.equal(restarted.get(sessionId).items.length, 1);
+});

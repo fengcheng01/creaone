@@ -824,6 +824,12 @@ class CreaOneApiClient {
     return this.request<SessionHandoffOption[]>(`/sessions/${encodeURIComponent(sessionId)}/handoff-options`);
   }
 
+  public getPausedHandoffs(sessionId: string, harnessId: HarnessId) {
+    return this.request<SessionHandoffCard["pending"]>(
+      `/sessions/${encodeURIComponent(sessionId)}/handoff-card?harnessId=${encodeURIComponent(harnessId)}&view=paused`
+    );
+  }
+
   public getHandoffCard(sessionId: string, harnessId: HarnessId): Promise<SessionHandoffCard> {
     return this.request<SessionHandoffCard>(
       `/sessions/${encodeURIComponent(sessionId)}/handoff-card?harnessId=${encodeURIComponent(harnessId)}`

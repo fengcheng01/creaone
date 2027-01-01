@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { apiClient } from "../api/client";
 import type { HarnessId, SessionHandoffSelection } from "../types/contract";
 
@@ -18,24 +18,27 @@ export function HandoffPausedBanner({ sessionId, harnessId, isStreaming }: Props
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const revision = useRef(0);
   const refresh = useCallback(async () => {
+    const current = ++revision.current;
     try {
-      const card = await apiClient.getHandoffCard(sessionId, harnessId);
-      setPaused(card.pending.filter((item) => item.status === "paused"));
+      const items = await apiClient.getPausedHandoffs(sessionId, harnessId);
+      if (current === revision.current) setPaused(items);
     } catch {
       // 卡片读取失败不打断对话；下次会话/引擎/轮次变化时再核对。
-      setPaused([]);
+      if (current === revision.current) setPaused([]);
     }
   }, [sessionId, harnessId]);
 
   useEffect(() => {
-    if (isStreaming) return;
-    void refresh();
-  }, [refresh, isStreaming]);
+    if (!isStreaming && busyId === null) void refresh();
+    return () => { revision.current++; };
+  }, [refresh, isStreaming, busyId]);
 
   if (!paused.length) return null;
 
   const act = async (item: SessionHandoffSelection, action: "reselect" | "discard") => {
+    revision.current++;
     setBusyId(item.id);
     setError(null);
     try {
@@ -45,7 +48,6 @@ export function HandoffPausedBanner({ sessionId, harnessId, isStreaming }: Props
       setPaused(card.pending.filter((entry) => entry.status === "paused"));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "交接项处置失败，请重试");
-      void refresh();
     } finally {
       setBusyId(null);
     }

@@ -521,12 +521,13 @@ export class MessageQueues {
     // 导入历史不写轮次事件、不是未决任务；延迟补写的 historical 旧错误不作结算。
     // 已被后续已结算轮次越过的旧未决证据不再拦截（用户已手动继续）。
     type Settlement = {
+      finishReason: string | null;
       type: string;
       interrupted: number | string | null;
       outcomeStatus: string | null;
       errorCategory: string | null;
     };
-    const settlementColumns = `type, json_extract(payload_json,'$.interrupted') AS interrupted,
+    const settlementColumns = `type, json_extract(payload_json,'$.finishReason') AS finishReason, json_extract(payload_json,'$.interrupted') AS interrupted,
               json_extract(payload_json,'$.outcomeStatus') AS outcomeStatus,
               json_extract(payload_json,'$.errorCategory') AS errorCategory`;
     const settlementKind = `(type='turn_completed'
@@ -564,6 +565,9 @@ export class MessageQueues {
         ? '应用已重启，上一轮已中断，请核对后继续队列'
         : '应用已重启，上一条消息已落库但轮次未结算，请核对后继续队列';
     }
+    if (settlement?.type === 'turn_completed' && settlement.finishReason === 'aborted') {
+      return '应用已重启，上一轮已停止，请确认后继续队列';
+    }
     if (settlement?.type === 'turn_error'
       && (settlement.interrupted === 1 || settlement.interrupted === 'true')) {
       return '应用已重启，上一轮已中断，请核对后继续队列';
@@ -588,6 +592,9 @@ export class MessageQueues {
          ORDER BY seq DESC LIMIT 1`,
         sessionId, anchor.seq,
       );
+      if (unanchored?.type === 'turn_completed' && unanchored.finishReason === 'aborted') {
+        return '应用已重启，上一轮已停止，请确认后继续队列';
+      }
       if (unanchored?.type === 'turn_error'
         && (unanchored.interrupted === 1 || unanchored.interrupted === 'true')) {
         return '应用已重启，上一轮已中断，请核对后继续队列';

@@ -123,6 +123,9 @@ export class ExchangeRateService {
           date?: unknown;
           base?: unknown;
         };
+        if (json?.base !== undefined && json.base !== 'USD') {
+          throw new Error('汇率响应的基准货币不是 USD');
+        }
         const rawRate = json?.rates?.CNY;
         if (typeof rawRate !== 'number' || !Number.isFinite(rawRate) || rawRate <= 0 || rawRate > 1000) {
           throw new Error('汇率响应缺少有效的 USD→CNY 数值');

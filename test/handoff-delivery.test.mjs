@@ -820,6 +820,7 @@ test('外部轮次未送达即失败时，交接项随终态同一事务结算�
   let session;
   let currentTurnId;
   let statusAtTerminal;
+  let startedAtDispatch;
   const fakeExternal = {
     id: 'codex',
     name: 'Codex',
@@ -827,6 +828,7 @@ test('外部轮次未送达即失败时，交接项随终态同一事务结算�
     capabilities: { canBeMaster: false },
     async probe(config) { return { id: 'codex', defaultModel: config.defaultModel || 'fake-model' }; },
     async run(_request, callbacks) {
+      startedAtDispatch = store.get("SELECT seq FROM events WHERE session_id=? AND type='turn_started'", session.id);
       callbacks.bind('unsent-thread');
       throw new Error('发送前断线');
     },
@@ -885,6 +887,7 @@ test('外部轮次未送达即失败时，交接项随终态同一事务结算�
   for (let attempt = 0; attempt < 200 && statusAtTerminal === undefined; attempt++) {
     await new Promise(resolve => setTimeout(resolve, 10));
   }
+  assert.ok(startedAtDispatch, '实际派发前必须已有持久化开始事件');
   assert.equal(statusAtTerminal, 'paused',
     'turn_error 发布时交接项必须已原子结算为待核对，不能仍停留在 sending');
   assert.equal(store.handoffSelection(session.id, 'codex', 'terminal-release-selection')?.status, 'paused');
@@ -972,6 +975,8 @@ test('明确未发送回 pending 自动重注，普通断线保留待核对不�
   assert.equal((await sendAndWait('普通断线')).type, 'turn_error');
   assert.deepEqual((await cardPending()).map(item => [item.id, item.status]),
     [[selection.id, 'paused']], '普通断线应保留待核对');
+  const paused = await api(`/sessions/${sessionId}/handoff-card?harnessId=codex&view=paused`);
+  assert.deepEqual(paused.data, await cardPending());
   assert.equal((await sendAndWait('断线后继续')).type, 'turn_completed');
   assert.doesNotMatch(requests.at(-1).handoffPrefix, new RegExp(excerpt, 'u'),
     '送达未知不得自动重发');
@@ -979,4 +984,31 @@ test('明确未发送回 pending 自动重注，普通断线保留待核对不�
     { harnessId: 'codex', id: selection.id });
   assert.equal(discarded.code, 0, discarded.message);
   assert.deepEqual(await cardPending(), []);
+});
+
+test('发送期间的新选择优先于未送达旧项，重启对账与轮末释放一致', t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-handoff-newer-'));
+  const store = new Store(home);
+  t.after(() => {
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  for (const restart of [false, true]) {
+    const { id: sessionId } = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: '新选择' });
+    const select = id => store.replacePendingHandoffSelection({
+      id, sessionId, harnessId: 'codex', kind: 'excerpt', sourceSeq: 1, round: 1,
+      label: id, preview: id, payload: { excerpt: id }, status: 'pending', createdAt: new Date().toISOString(),
+    });
+    const oldId = 'old-' + restart;
+    const newId = 'new-' + restart;
+    select(oldId);
+    store.claimPendingHandoffSelections(sessionId, 'codex', [oldId], 'sending-turn');
+    select(newId);
+    if (restart) store.recoverSendingHandoffSelections();
+    else {
+      store.append(sessionId, 'system', 'turn_error', { turnId: 'sending-turn', confirmedZeroExecution: true });
+      store.releaseSendingHandoffSelections(sessionId, [oldId], 'sending-turn');
+    }
+    assert.deepEqual(store.pendingHandoffSelections(sessionId, 'codex').map(item => item.id), [newId]);
+  }
 });

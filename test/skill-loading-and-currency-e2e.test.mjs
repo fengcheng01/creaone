@@ -250,3 +250,18 @@ test('P2-1 独立复现：运行中关闭常规插件拒绝 load_skill，且非 
   extraStatus = 'ready';
   assert.equal((await spec.run({ skill: 'extra-skill' })).ok, true);
 });
+
+test('非美元基准响应不能覆盖已有美元汇率', async t => {
+  const homeDir = mkdtempSync(join(tmpdir(), 'creaone-rate-base-'));
+  t.after(() => rmSync(homeDir, { recursive: true, force: true }));
+  let base = 'USD';
+  const service = new ExchangeRateService({
+    homeDir, fetchImpl: async () => Response.json({ base, rates: { CNY: base === 'USD' ? 7 : 8 } }),
+  });
+  await service.refresh();
+  base = 'EUR';
+  await service.refresh();
+  const status = service.getStatus({ exchangeRateMode: 'auto' });
+  assert.match(status.lastError, /USD/u);
+  assert.equal(status.rates.find(rate => rate.from === 'USD').rate, 7);
+});

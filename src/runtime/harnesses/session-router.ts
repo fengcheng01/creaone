@@ -57,7 +57,7 @@ import type { OrchestratorMcpServer } from '../orchestrator-mcp.ts';
 import type { OrchestratorContext, OrchestratorEngine } from '../orchestrator.ts';
 import { formatSessionTitleContext, SessionTitleService } from '../session-title.ts';
 import { formatOrchestrationPrompt } from '../workflow-pipeline.ts';
-import { buildSessionHandoffCard, resolveHandoffSelection, selectedHandoffAttachments, selectedHandoffContext } from './handoff-card.ts';
+import { buildSessionHandoffCard, publicSelection, resolveHandoffSelection, selectedHandoffAttachments, selectedHandoffContext } from './handoff-card.ts';
 import type { WorkflowReportOrigin } from './handoff-card.ts';
 import { contextUsageObservation, qualifyContextUsage } from './context-usage.ts';
 import { HandoffBuilder, handoffMaxBytes, resumeFitsContextWindow } from './handoff.ts';
@@ -445,6 +445,12 @@ export class SessionRouter {
       if (outcome === 'delivered') record();
     }).catch(() => {});
     return result;
+  }
+
+  pausedHandoffs(id: string, harnessId: HarnessId) {
+    this.registry.get(harnessId);
+    return this.store.pendingHandoffSelections(id, harnessId)
+      .filter(item => item.status === 'paused').map(publicSelection);
   }
 
   handoffCard(id: string, harnessId: HarnessId): SessionHandoffCard {
@@ -2744,14 +2750,17 @@ export class SessionRouter {
     };
     let failure: Omit<StreamEvents['turn_error'], 'sessionId' | 'turnId'> | undefined;
     let token: string | undefined;
-    const startedEventId = this.appendEvent(sessionId, 'system', 'turn_started', started);
-    this.publish('turn_started', started, undefined, startedEventId);
-    if (options.skillUnavailable.length) {
-      const unavailable = { ...scope, skills: options.skillUnavailable };
-      const unavailableEventId = this.appendEvent(sessionId, 'system', 'skill_unavailable', unavailable);
-      this.publish('skill_unavailable', unavailable, undefined, unavailableEventId);
-    }
     try {
+      // 恢复以缺少开始事件判定未派发，携带交接项时必须先确认落库。
+      const startedEventId = options.selectedIds.length && this.writer
+        ? await this.writer.enqueueAppend(sessionId, 'system', 'turn_started', started).persisted
+        : this.appendEvent(sessionId, 'system', 'turn_started', started);
+      this.publish('turn_started', started, undefined, startedEventId);
+      if (options.skillUnavailable.length) {
+        const unavailable = { ...scope, skills: options.skillUnavailable };
+        const unavailableEventId = this.appendEvent(sessionId, 'system', 'skill_unavailable', unavailable);
+        this.publish('skill_unavailable', unavailable, undefined, unavailableEventId);
+      }
       const contextAssemblyStartedAt = performance.now();
       try {
         request.handoffPrefix = await before();

@@ -333,7 +333,9 @@ export async function handleSessionsRoutes(ctx: SessionsRouteContext): Promise<b
       assertSessionAvailable(id);
       const harnessId = url.searchParams.get('harnessId') ?? '';
       if (!harnessId) throw badRequest();
-      send(res, agent.handoffCard(id, harnessId));
+      send(res, url.searchParams.get('view') === 'paused'
+        ? agent.pausedHandoffs(id, harnessId)
+        : agent.handoffCard(id, harnessId));
       return true;
     }
     if (method === 'POST' && action === 'handoff-confirm') {

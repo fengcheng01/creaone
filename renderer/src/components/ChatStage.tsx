@@ -2904,6 +2904,7 @@ export const ChatStage: React.FC = () => {
       )}
       {activeSession && (
         <HandoffPausedBanner
+          key={JSON.stringify([activeSession.id, activeHarness])}
           sessionId={activeSession.id}
           harnessId={activeHarness}
           isStreaming={isStreaming}
