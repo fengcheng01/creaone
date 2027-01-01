@@ -62,7 +62,7 @@ test("独立概览纳入真实右栏标签，协作任务只统计实际状态",
   assert.deepEqual(summarizeAgentTasks([
     { status: "queued" }, { status: "running" }, { status: "completed" },
     { status: "merged" }, { status: "failed" }, { status: "cancelled" },
-  ]), { queued: 1, running: 1, completed: 2 });
+  ]), { queued: 1, running: 1, completed: 2, failed: 1 });
   const panel = readFileSync(new URL("../src/components/RightPanel.tsx", import.meta.url), "utf8");
   assert.ok(panel.indexOf('{ id: "overview", label: "概览" }') < panel.indexOf('{ id: "diff", label: "变更" }'));
   assert.match(panel, /sessionStats.sessionCostSummary/);
@@ -309,9 +309,14 @@ test("文件冲突先校验并展示两侧新内容，没有比较结果时不�
 
   const panel = readFileSync(new URL("../src/components/RightPanel.tsx", import.meta.url), "utf8");
   assert.match(panel, /<FileConflictCompare preview=\{conflictAction\.preview\}/);
-  assert.match(panel, /disabled=\{confirmingConflict \|\| !conflictAction\.preview\?\.files\.length\}/);
+  // 冲突弹窗为原生模态 FileConflictDialog：busy 锁取消/Esc，无可比内容时 confirmDisabled。
+  assert.match(panel, /<FileConflictDialog/);
+  assert.match(panel, /busy=\{confirmingConflict\}/);
+  assert.match(panel, /confirmDisabled=\{!conflictAction\.preview\?\.files\.length\}/);
   assert.match(panel, /const confirmation = fileConflictConfirmation\(pending\.preview\)/);
-  assert.match(panel, /disabled=\{confirmingConflict\}[\s\S]{0,180}if \(!confirmingConflict\) setConflictAction\(null\)/);
+  const conflictDialog = readFileSync(new URL("../src/components/FileConflictDialog.tsx", import.meta.url), "utf8");
+  assert.match(conflictDialog, /showModal\(\)/);
+  assert.match(conflictDialog, /cancelRef\.current\?\.focus\(\)/);
   assert.match(panel, /setConflictAction\(result\.conflict/);
   assert.match(panel, /没有取得可比较的新内容，本次先阻止强制覆盖/);
   const compare = readFileSync(new URL("../src/components/FileConflictCompare.tsx", import.meta.url), "utf8");
@@ -325,7 +330,9 @@ test("文件冲突先校验并展示两侧新内容，没有比较结果时不�
   assert.match(studio, /import \{ FileConflictCompare \} from "\.\.\/FileConflictCompare"/);
   assert.match(studio, /preview: res\.preview/);
   assert.match(studio, /<FileConflictCompare preview=\{conflictPrompt\.preview\} \/>/);
-  assert.match(studio, /disabled=\{revertingCheckpointId !== null \|\| !conflictPrompt\.preview\?\.files\.length\}/);
+  assert.match(studio, /<FileConflictDialog/);
+  assert.match(studio, /busy=\{revertingCheckpointId !== null\}/);
+  assert.match(studio, /confirmDisabled=\{!conflictPrompt\.preview\?\.files\.length\}/);
   assert.match(studio, /const confirmation = fileConflictConfirmation\(pending\.preview\)/);
   assert.match(studio, /setConflictPrompt\(result\.conflict[\s\S]*preview: result\.preview/);
 });

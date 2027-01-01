@@ -841,7 +841,8 @@ export const HarnessesTab: React.FC = () => {
               <Select.Option value="unauthenticated">未认证 · {statusCounts.unauthenticated}</Select.Option>
             </Select>
           </div>
-          <div className="harness-list" role="listbox" aria-label="Agent 引擎">
+          <div className="harness-list" role="listbox" aria-label="Agent 引擎"
+            onKeyDown={event => focusAdjacentButton(event, "vertical")}>
             {filteredHarnesses.map(item => {
               const status = harnessStatus(item);
               const current = activeHarness === item.id;
@@ -852,7 +853,7 @@ export const HarnessesTab: React.FC = () => {
                   key={item.id}
                   type="button"
                   role="option"
-                  aria-selected={selected}
+                  aria-selected={selected} tabIndex={selected ? 0 : -1}
                   className={`harness-list-item ${selected ? "is-selected" : ""}`}
                   onClick={() => setSelectedHarnessId(item.id)}
                 >
@@ -1008,11 +1009,11 @@ export const HarnessesTab: React.FC = () => {
               )}
 
               <div className="harness-detail-tabs" onKeyDown={focusAdjacentButton} role="tablist" aria-label="引擎配置区域">
-                <button type="button" role="tab" aria-selected={detailSection === "model"}
+                <button type="button" role="tab" aria-selected={detailSection === "model"} tabIndex={detailSection === "model" ? 0 : -1}
                   onClick={() => setDetailSection("model")}>模型配置</button>
-                <button type="button" role="tab" aria-selected={detailSection === "launch"}
+                <button type="button" role="tab" aria-selected={detailSection === "launch"} tabIndex={detailSection === "launch" ? 0 : -1}
                   onClick={() => setDetailSection("launch")}>启动配置</button>
-                <button type="button" role="tab" aria-selected={detailSection === "diagnostics"}
+                <button type="button" role="tab" aria-selected={detailSection === "diagnostics"} tabIndex={detailSection === "diagnostics" ? 0 : -1}
                   onClick={() => setDetailSection("diagnostics")}>能力与诊断</button>
               </div>
 

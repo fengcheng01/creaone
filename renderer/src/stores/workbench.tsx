@@ -24,6 +24,7 @@ import {
 } from "../utils/workspaceReorder";
 import { sanitizeOutgoingEngineFields } from "../utils/assistantRouting";
 import { clearTurnCostFromStats, setGlobalCostDisplayContext } from "../utils/costFormat";
+import { clearSessionPanelState } from "../utils/sessionWorkspaceState";
 /**
  * CreaOne 工作台全局状态管理（React Context + Actions）
  * 负责协调本地 Runtime 连接、工作空间/会话切换、SSE 实时流归并、审批交互、快照回滚与设置同步
@@ -383,7 +384,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [deliverable, setDeliverable] = useState<DeliverableSelection | null>(null);
   const deliverableOpenIdRef = useRef(0);
   const closeDeliverable = useCallback(() => setDeliverable(null), []);
-  const [rightTab, setRightTab] = useState<RightTabType>("diff");
+  const [rightTab, setRightTab] = useState<RightTabType>("overview");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabType>("plugins");
   const [storageRequest, setStorageRequest] = useState<{
@@ -4194,6 +4195,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     async (sessionId: string) => {
       try {
         await apiClient.deleteSession(sessionId);
+        clearSessionPanelState(localStorage, sessionId);
         sessionMessageCacheRef.current!.delete(sessionId);
         hydratedSessionIdsRef.current.delete(sessionId);
         sessionTurnRuntimeRef.current!.deleteSession(sessionId);

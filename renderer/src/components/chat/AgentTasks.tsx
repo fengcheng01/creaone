@@ -237,7 +237,7 @@ const TaskDetail = memo(function TaskDetail({ task, stage, current, diffs, appro
       <div className="agent-task-tabs" onKeyDown={focusAdjacentButton} role="tablist">
         {DETAIL_TABS.map(item => {
           const count = item.id === "approvals" ? taskApprovals.length : item.id === "diff" ? task.files.length : 0;
-          return <button key={item.id} type="button" role="tab" aria-selected={tab === item.id}
+          return <button key={item.id} type="button" role="tab" aria-selected={tab === item.id} tabIndex={tab === item.id ? 0 : -1}
             className={`agent-task-tab${tab === item.id ? " is-active" : ""}`} onClick={() => setTab(item.id)}>
             {item.label}{count > 0 && <span className="agent-task-tab-count">{count}</span>}
             {item.id === "approvals" && pendingApprovals.length > 0 && <i className="agent-task-pulse" aria-label={`${pendingApprovals.length} 项待确认`} />}

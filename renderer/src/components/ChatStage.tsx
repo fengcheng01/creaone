@@ -3983,7 +3983,20 @@ export const ChatStage: React.FC<{ covered?: boolean }> = ({ covered = false }) 
               {" · Enter 排队"}{messageQueue?.paused && "（队列已暂停）"}
             </div>
           )}
-          <div id="composer-instructions" className="composer-instructions">
+          {/* aria-describedby 指向常驻 sr-only 文本，矮窗/视觉行隐藏时读屏仍播报；
+              视觉说明只在聚焦输入区或异常状态时出现，常态少一行。 */}
+          <span id="composer-instructions" className="sr-only">
+            {runtimeStatus !== "online" ? "本地服务未连接" : loadingSessionData ? "正在加载会话" :
+              composerDraftOnlyHint || (isStopping ? "正在停止" : needsModel ? "请先配置模型" :
+                hasUploadingAttachments ? "正在上传附件" : composerBudget.sendBlocked ? "请先处理预算限制" :
+                shouldQueue ? "Enter 加入队列" : preservePausedQueue ? "Enter 仅发送本条，队列保持暂停" :
+                orchestrateBarOpen ? "Enter 发起编排" : "Enter 发送")} · Shift + Enter 换行
+          </span>
+          <div aria-hidden="true" className={"composer-instructions" + (
+            runtimeStatus !== "online" || loadingSessionData || composerDraftOnlyHint ||
+            isStopping || needsModel || hasUploadingAttachments || composerBudget.sendBlocked
+              ? " is-important" : ""
+          )}>
             {runtimeStatus !== "online" ? "本地服务未连接" : loadingSessionData ? "正在加载会话" :
               composerDraftOnlyHint || (isStopping ? "正在停止" : needsModel ? "请先配置模型" :
                 hasUploadingAttachments ? "正在上传附件" : composerBudget.sendBlocked ? "请先处理预算限制" :

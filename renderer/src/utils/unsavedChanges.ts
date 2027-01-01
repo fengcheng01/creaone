@@ -51,6 +51,28 @@ export async function confirmDiscardUnsavedChanges(group?: string): Promise<bool
   return confirmDiscardLabels(pendingUnsavedLabels(group));
 }
 
+/**
+ * 串行化「离开当前界面」类异步确认：确认弹窗打开期间的第二次请求直接拒绝，
+ * 避免连续点击两个分类时确认排队、确认后连跳两次。异常后自动释放。
+ */
+export function createExclusiveAsyncGate() {
+  let busy = false;
+  return {
+    async run<T>(action: () => Promise<T>): Promise<T | false> {
+      if (busy) return false;
+      busy = true;
+      try {
+        return await action();
+      } finally {
+        busy = false;
+      }
+    },
+    get busy() {
+      return busy;
+    },
+  };
+}
+
 /** 单个表单内部取消只确认自己的草稿，不牵连其他已挂载界面。 */
 export async function confirmDiscardOwnUnsavedChanges(label: string): Promise<boolean> {
   return confirmDiscardLabels([label]);

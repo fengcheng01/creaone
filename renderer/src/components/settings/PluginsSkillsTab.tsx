@@ -385,7 +385,7 @@ export const PluginsSkillsTab: React.FC = () => {
         <div className="filter-pills" onKeyDown={focusAdjacentButton} role="tablist" aria-label="Skill 来源筛选">
           <button
             type="button"
-            role="tab" aria-selected={sourceFilter === "all"}
+            role="tab" aria-selected={sourceFilter === "all"} tabIndex={sourceFilter === "all" ? 0 : -1}
             className={`filter-pill ${sourceFilter === "all" ? "active" : ""}`}
             onClick={() => setSourceFilter("all")}
           >
@@ -393,7 +393,7 @@ export const PluginsSkillsTab: React.FC = () => {
           </button>
           <button
             type="button"
-            role="tab" aria-selected={sourceFilter === "builtin"}
+            role="tab" aria-selected={sourceFilter === "builtin"} tabIndex={sourceFilter === "builtin" ? 0 : -1}
             className={`filter-pill ${sourceFilter === "builtin" ? "active" : ""}`}
             onClick={() => setSourceFilter("builtin")}
           >
@@ -401,7 +401,7 @@ export const PluginsSkillsTab: React.FC = () => {
           </button>
           <button
             type="button"
-            role="tab" aria-selected={sourceFilter === "discovered"}
+            role="tab" aria-selected={sourceFilter === "discovered"} tabIndex={sourceFilter === "discovered" ? 0 : -1}
             className={`filter-pill ${sourceFilter === "discovered" ? "active" : ""}`}
             onClick={() => setSourceFilter("discovered")}
           >
@@ -409,7 +409,7 @@ export const PluginsSkillsTab: React.FC = () => {
           </button>
           <button
             type="button"
-            role="tab" aria-selected={sourceFilter === "local"}
+            role="tab" aria-selected={sourceFilter === "local"} tabIndex={sourceFilter === "local" ? 0 : -1}
             className={`filter-pill ${sourceFilter === "local" ? "active" : ""}`}
             onClick={() => setSourceFilter("local")}
           >

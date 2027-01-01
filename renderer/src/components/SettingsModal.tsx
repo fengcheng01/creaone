@@ -19,7 +19,8 @@ import { OrchestrationTab } from "./settings/OrchestrationTab";
 import { AboutUpdateTab } from "./settings/AboutUpdateTab";
 import { AppearanceTab } from "./settings/AppearanceTab";
 import { ShortcutsTab } from "./settings/ShortcutsTab";
-import { confirmDiscardUnsavedChanges } from "../utils/unsavedChanges";
+import { confirmDiscardUnsavedChanges, createExclusiveAsyncGate } from "../utils/unsavedChanges";
+import { searchSettingsItems, type SettingsSearchItem } from "../utils/settingsSearch";
 
 const MODAL_TABS: Array<{ id: SettingsTabType; label: string; icon: LucideIcon }> = [
   { id: "models", label: "模型服务", icon: KeyRound },
@@ -63,11 +64,34 @@ const SEARCH_ALIASES: Partial<Record<SettingsTabType, string>> = {
   about: "检查更新 下载"
 };
 
+/** 跳页后定位到设置项：找内容区最小的含锚点文案元素，滚动、高亮并聚焦其控件。 */
+function highlightSettingsAnchor(anchor: string, attempts = 0) {
+  const body = document.querySelector(".settings-dialog .modal-body");
+  const candidates = body
+    ? Array.from(body.querySelectorAll<HTMLElement>("*")).filter(el =>
+        el.children.length <= 3 && el.textContent?.includes(anchor))
+    : [];
+  const target = candidates.sort((a, b) =>
+    (a.textContent?.length ?? 0) - (b.textContent?.length ?? 0))[0];
+  if (!target) {
+    if (attempts < 10) window.setTimeout(() => highlightSettingsAnchor(anchor, attempts + 1), 60);
+    return;
+  }
+  target.scrollIntoView({ block: "center" });
+  target.classList.add("settings-search-highlight");
+  window.setTimeout(() => target.classList.remove("settings-search-highlight"), 2400);
+  const focusable = target.matches("button, input, select, textarea, [tabindex]")
+    ? target
+    : target.querySelector<HTMLElement>("button, input, select, textarea, [tabindex]");
+  focusable?.focus({ preventScroll: true });
+}
+
 export const SettingsModal: React.FC = () => {
   const { settingsOpen, settingsTab, closeSettings, setSettingsTab, updateCheckResult } = useWorkbench();
   const [query, setQuery] = React.useState("");
   const dialogRef = useRef<HTMLDialogElement>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
+  const leaveGateRef = useRef(createExclusiveAsyncGate());
 
   useEffect(() => {
     if (!settingsOpen) { setQuery(""); return; }
@@ -87,20 +111,37 @@ export const SettingsModal: React.FC = () => {
 
   if (!settingsOpen) return null;
 
+  // 所有离开路径（切分类、搜索回车、关闭/Esc/遮罩）共用同一未保存确认与串行门禁，
+  // 确认打开期间的第二次请求被拒绝，避免排队后连跳两次或静默丢草稿。
   const requestClose = async () => {
-    if (await confirmDiscardUnsavedChanges("settings")) closeSettings();
+    await leaveGateRef.current.run(async () => {
+      if (await confirmDiscardUnsavedChanges("settings")) closeSettings();
+    });
   };
-  const requestTab = async (next: SettingsTabType) => {
-    if (next === settingsTab) return;
-    if (await confirmDiscardUnsavedChanges("settings")) {
-      setSettingsTab(next);
+  const requestTab = async (next: SettingsTabType, anchor?: string) => {
+    if (next === settingsTab) {
       setQuery("");
+      if (anchor) highlightSettingsAnchor(anchor);
+      return;
     }
+    await leaveGateRef.current.run(async () => {
+      if (await confirmDiscardUnsavedChanges("settings")) {
+        setSettingsTab(next);
+        setQuery("");
+        if (anchor) window.setTimeout(() => highlightSettingsAnchor(anchor), 60);
+      }
+    });
   };
+  const requestItem = (item: SettingsSearchItem) => void requestTab(item.tab, item.anchor);
 
   const matches = MODAL_TABS.filter(tab =>
     [tab.label, MODAL_TAB_DESCS[tab.id], SEARCH_ALIASES[tab.id]].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
+  const itemMatches = searchSettingsItems(query);
   const currentTabMeta = MODAL_TABS.find((t) => t.id === settingsTab) ?? MODAL_TABS[0];
+  // 过滤时保留当前分类并标注，避免导航与内容对不上。
+  const navTabs = query && !matches.some(tab => tab.id === settingsTab)
+    ? [currentTabMeta, ...matches]
+    : matches;
 
   return (
     <dialog
@@ -127,14 +168,29 @@ export const SettingsModal: React.FC = () => {
                 event.preventDefault();
                 setQuery("");
               }
-              if (event.key === "Enter" && matches.length) {
+              if (event.key === "Enter" && (itemMatches.length || matches.length)) {
                 event.preventDefault();
-                setSettingsTab(matches[0].id);
-                setQuery("");
+                if (itemMatches.length) requestItem(itemMatches[0]);
+                else void requestTab(matches[0].id);
               }
             }} />
-          {!matches.length && <span role="status" className="settings-section">无匹配设置</span>}
-          {matches.map((tab) => (
+          {query && itemMatches.length > 0 && (
+            <div className="settings-search-results" role="group" aria-label="匹配的设置项">
+              {itemMatches.slice(0, 6).map(item => (
+                <button key={item.tab + item.label} type="button" className="settings-search-result"
+                  onClick={() => requestItem(item)}>
+                  <span>{item.label}</span>
+                  <small>{MODAL_TABS.find(tab => tab.id === item.tab)?.label}</small>
+                </button>
+              ))}
+            </div>
+          )}
+          {query && !matches.length && !itemMatches.length && (
+            <span role="status" className="settings-section settings-search-empty">
+              无匹配设置。试试：字号、托盘、快捷键、MCP 共享
+            </span>
+          )}
+          {navTabs.map((tab) => (
             <React.Fragment key={tab.id}>
               {!query && headings[tab.id] && <span className="settings-section">{headings[tab.id]}</span>}
               <button
@@ -144,6 +200,7 @@ export const SettingsModal: React.FC = () => {
                 onClick={() => void requestTab(tab.id)}
               >
                 <tab.icon size={15} /><span>{tab.label}</span>
+                {query && settingsTab === tab.id && <small className="settings-current-badge">当前</small>}
                 {tab.id === "about" && updateCheckResult?.hasUpdate && (
                   <span className="modal-tab-dot" title="发现可用新版本" />
                 )}

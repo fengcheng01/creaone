@@ -40,8 +40,8 @@ html[data-theme="dark"] .titlebar .titlebar-view-switcher {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 28px;
+  width: 32px;
+  height: 32px;
   padding: 0;
   border-radius: 6px;
   color: var(--text-secondary);
@@ -1769,7 +1769,10 @@ html[data-theme="dark"] .prov-row.active {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
-/* 工作台共享色板。保留字体、窗口尺寸和自定义外观通道。 */
+/* 工作台共享色板（青绿提案，覆盖 tokens.css 同名变量，靠导入顺序胜出）。
+   青绿是否正式替换品牌色待 Tang 决策（P1-7）：决策前保持现状、勿扩大覆盖范围；
+   若确认替换，应把整套语义 token（含 --on-accent/amber/red/green）迁回 tokens.css
+   并删除本段；若否决，删除本段即回退 tokens.css 旧色。自定义外观仅字体通道，不受影响。 */
 :root {
   --bg-shell: #f6f7f7;
   --bg-panel: #fff;
@@ -1798,33 +1801,32 @@ html[data-theme="dark"] {
   --border-strong: #484f56;
 }
 
-/* 顶部导航在所有窗口尺寸保持纯图标；侧栏操作名可按空间展示。 */
+/* 顶部导航在所有窗口尺寸保持纯图标（Tang 指定），含义靠 tooltip 与 aria-label；
+   侧栏操作名常显，不再按窗口高度开关，避免拖动高度时布局跳变。 */
 .nav-caption { display: none; }
-@media (min-height: 590px) {
-  .sidebar .sidebar-top-row { flex-direction: column; align-items: stretch; }
-  .sidebar .sidebar-top-row .search-box { flex: none; }
-  .sidebar .sidebar-top-row .new-chat-btn {
-    order: -1;
-    width: 100%;
-    justify-content: flex-start;
-    padding: 0 10px;
-    gap: 8px;
-    color: var(--text-primary);
-    background: var(--bg-panel);
-    border: 1px solid var(--border-strong);
-    box-shadow: var(--shadow-sm);
-    font-size: var(--ui-font-md);
-  }
-  .sidebar .sidebar-top-row .new-chat-btn:hover:enabled { border-color: var(--accent); background: var(--accent-soft); }
-  .sidebar-top-row kbd.nav-caption {
-    margin-left: auto;
-    color: var(--text-muted);
-    font: var(--ui-font-detail) var(--font-sans);
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .sidebar-top-row .nav-caption { display: inline; white-space: nowrap; }
+.sidebar .sidebar-top-row { flex-direction: column; align-items: stretch; }
+.sidebar .sidebar-top-row .search-box { flex: none; }
+.sidebar .sidebar-top-row .new-chat-btn {
+  order: -1;
+  width: 100%;
+  justify-content: flex-start;
+  padding: 0 10px;
+  gap: 8px;
+  color: var(--text-primary);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-sm);
+  font-size: var(--ui-font-md);
 }
+.sidebar .sidebar-top-row .new-chat-btn:hover:enabled { border-color: var(--accent); background: var(--accent-soft); }
+.sidebar-top-row kbd.nav-caption {
+  margin-left: auto;
+  color: var(--text-muted);
+  font: var(--ui-font-detail) var(--font-sans);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sidebar-top-row .nav-caption { display: inline; white-space: nowrap; }
 .sidebar .sidebar-footer-row .sidebar-import-btn {
   width: auto;
   gap: 6px;
@@ -1865,7 +1867,7 @@ html[data-theme="dark"] {
   padding: 9px 9px 3px;
   white-space: nowrap;
 }
-.settings-dialog .modal-nav .modal-tab { padding-block: 7px; }
+.settings-dialog .modal-nav .modal-tab { padding-block: 7px; min-height: 32px; }
 .settings-dialog .modal-nav .modal-tab.active { background: var(--accent-soft); color: var(--accent-hover); }
 @media (max-width: 860px) {
   .settings-section:not([role]) { display: none; }
@@ -1881,16 +1883,21 @@ html[data-theme="dark"] {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; margin: -1px;
+  overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+}
 .composer-instructions {
+  display: none;
   text-align: right;
   color: var(--text-muted);
   font-size: var(--ui-font-detail);
   padding: 0 4px;
 }
+.composer-box:focus-within .composer-instructions,
+.composer-instructions.is-important { display: block; }
 .composer-key-hint + .composer-instructions { display: none; }
-@media (max-height: 660px) {
-  .composer-instructions { display: none; }
-}
+.composer-key-hint + .composer-instructions.is-important { display: block; }
 .composer-actions .send-btn:enabled { background: var(--accent); color: var(--on-accent); }
 .composer-actions .send-btn:enabled:hover { background: var(--accent-hover); }
 .approval-card-dock:not(.risk-l3) {
@@ -1990,4 +1997,49 @@ button.overview-line:hover { color: var(--accent); }
   width: min(440px, calc(100% - 48px));
   z-index: 5;
   box-shadow: var(--shadow-lg);
+}
+
+/* 设置项级搜索结果与跳页高亮 */
+.settings-search-results { display: grid; gap: 2px; padding: 6px 0 2px; }
+.settings-search-result {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  min-height: 32px; padding: 6px 9px; border: 1px solid transparent; border-radius: 8px;
+  background: transparent; color: var(--text-primary); cursor: pointer; text-align: left;
+  font-size: var(--ui-font-sm);
+}
+.settings-search-result:hover, .settings-search-result:focus-visible {
+  background: var(--accent-soft); border-color: var(--border-hairline);
+}
+.settings-search-result small { color: var(--text-muted); flex: none; }
+.settings-search-empty { white-space: normal; line-height: 1.5; }
+.settings-current-badge {
+  margin-left: auto; padding: 1px 6px; border-radius: 99px;
+  background: var(--accent-soft); color: var(--accent-hover); font-size: var(--ui-font-xs);
+}
+.settings-search-highlight {
+  outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px;
+  transition: outline-color 300ms ease;
+}
+
+/* 顶部工具栏图标 tooltip 规范：图标-only 不常驻文字；hover 约 400ms 出现，
+   键盘 focus-visible 立即出现；靠右图标向左展开避免出界；文案与 aria-label 一致
+   （状态型图标 tooltip 可带状态后缀）。 */
+.titlebar { position: relative; z-index: 60; }
+.titlebar [data-tooltip] { position: relative; }
+.titlebar [data-tooltip]::after {
+  content: attr(data-tooltip);
+  position: absolute; top: calc(100% + 8px); left: 50%;
+  transform: translateX(-50%);
+  padding: 5px 9px; border-radius: 7px; white-space: nowrap;
+  background: var(--text-primary); color: var(--bg-panel);
+  font-size: var(--ui-font-detail); line-height: 1.4;
+  opacity: 0; pointer-events: none; z-index: 1200;
+  transition: opacity 120ms ease 400ms;
+}
+.titlebar .tb-right [data-tooltip]::after { left: auto; right: 0; transform: none; }
+.titlebar [data-tooltip]:hover::after,
+.titlebar [data-tooltip]:focus-visible::after { opacity: 1; }
+.titlebar [data-tooltip]:focus-visible::after { transition-delay: 0ms; }
+@media (prefers-reduced-motion: reduce) {
+  .titlebar [data-tooltip]::after { transition: none; }
 }

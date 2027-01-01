@@ -495,7 +495,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
           <button
             type="button"
             role="tab"
-            aria-selected={runtimeTab === "trace"}
+            aria-selected={runtimeTab === "trace"} tabIndex={runtimeTab === "trace" ? 0 : -1}
             className={`studio-drawer-tab ${runtimeTab === "trace" ? "active" : ""}`}
             onClick={() => selectRuntimeTab("trace")}
             aria-label="三泳道轨迹"
@@ -506,7 +506,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
           <button
             type="button"
             role="tab"
-            aria-selected={runtimeTab === "output"}
+            aria-selected={runtimeTab === "output"} tabIndex={runtimeTab === "output" ? 0 : -1}
             className={`studio-drawer-tab ${runtimeTab === "output" ? "active" : ""}`}
             onClick={() => selectRuntimeTab("output")}
             aria-label="实时输出"
@@ -517,7 +517,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
           <button
             type="button"
             role="tab"
-            aria-selected={runtimeTab === "diff"}
+            aria-selected={runtimeTab === "diff"} tabIndex={runtimeTab === "diff" ? 0 : -1}
             className={`studio-drawer-tab ${runtimeTab === "diff" ? "active" : ""}`}
             onClick={() => selectRuntimeTab("diff")}
             aria-label="变更与 Diff"
@@ -528,7 +528,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
           <button
             type="button"
             role="tab"
-            aria-selected={runtimeTab === "diagnosis"}
+            aria-selected={runtimeTab === "diagnosis"} tabIndex={runtimeTab === "diagnosis" ? 0 : -1}
             className={`studio-drawer-tab ${runtimeTab === "diagnosis" ? "active" : ""}`}
             onClick={() => selectRuntimeTab("diagnosis")}
             aria-label="运行路径对照"

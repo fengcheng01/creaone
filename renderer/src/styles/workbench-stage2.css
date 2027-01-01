@@ -42,7 +42,10 @@
 .overview-eyebrow { color: var(--text-muted); font-size: var(--ui-font-xs); }
 .overview-status-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--text-muted); box-shadow: 0 0 0 5px color-mix(in srgb, var(--text-muted) 14%, transparent); }
 .overview-status-dot.is-ready { background: var(--accent); }
-.overview-status-dot.is-attention { background: #d58a29; }
+/* 状态点为非文本指示：琥珀 #a86a12 白底 4.43:1、红 #b3261e 白底 6.54:1，均 ≥3:1；
+   状态同时有文字标题，圆点不单独承载含义。 */
+.overview-status-dot.is-attention { background: #a86a12; }
+.overview-status-dot.is-danger { background: #b3261e; }
 .overview-status-dot.is-stale { background: var(--text-muted); }
 
 .overview-identity { display: grid; justify-content: stretch; gap: 3px; padding: 12px 14px; border: 1px solid var(--border-hairline); border-radius: 12px; background: var(--bg-shell); }
@@ -75,6 +78,7 @@
 .overview-links span { color: var(--text-muted); }
 .overview-task-counts { display: flex; flex-wrap: wrap; gap: 6px; }
 .overview-task-counts span { padding: 3px 8px; border-radius: 99px; background: var(--bg-shell); color: var(--text-secondary); font-size: var(--ui-font-xs); }
+.overview-task-counts span.is-failed { color: #b3261e; font-weight: 600; }
 
 .table-export-scope {
   display: flex;
@@ -100,7 +104,7 @@
   background: var(--bg-shell);
 }
 .table-filter-preset-chip button {
-  min-height: 26px;
+  min-height: 32px;
   padding: 2px 8px;
   border: 0;
   background: transparent;
@@ -187,6 +191,12 @@
   max-height: min(88vh, 900px);
   overflow: auto;
 }
+dialog.conflict-dialog {
+  margin: auto;
+  color: var(--text-primary);
+  font: var(--ui-font-md)/1.55 var(--font-sans);
+}
+dialog.conflict-dialog::backdrop { background: rgba(14, 14, 16, 0.48); }
 .conflict-dialog-copy {
   margin-top: 10px;
   color: var(--text-secondary);
@@ -215,6 +225,7 @@
   background: var(--bg-shell);
 }
 .conflict-view-switch button {
+  min-height: 32px;
   padding: 4px 10px;
   border: 0;
   border-radius: 6px;
@@ -404,4 +415,32 @@
 @media (max-width: 720px) {
   .conflict-sides { grid-template-columns: 1fr; }
   .conflict-compare-summary { align-items: flex-start; flex-direction: column; }
+}
+
+/* 变更页一行状态条（链回概览）与概览无会话空态 */
+.overview-status-strip {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  min-height: 36px; padding: 8px 4px; margin-bottom: 6px;
+  border: none; border-bottom: 1px solid var(--border-hairline);
+  background: transparent; color: var(--text-primary); cursor: pointer;
+  font-size: var(--ui-font-control); font-weight: 600; text-align: left;
+}
+.overview-status-strip .needs-action { color: var(--amber); font-weight: 500; }
+.overview-status-strip span:last-child { margin-left: auto; color: var(--text-muted); }
+.overview-empty { justify-items: start; }
+.overview-empty h3 { margin: 0; font-size: 17px; }
+.overview-empty p { margin: 0; color: var(--text-secondary); line-height: 1.6; }
+
+/* 概览窄宽（抽屉约 440px）：facts 单列、费用省略号+title 全文，避免卡片不等高撑爆 */
+.session-overview-page { container-type: inline-size; }
+.overview-cost { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.overview-identity span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@container (max-width: 480px) {
+  .overview-facts { grid-template-columns: 1fr; }
+  .overview-facts > div {
+    grid-template-columns: 1fr auto; align-items: center;
+    min-height: 0; padding: 8px 12px;
+  }
+  .overview-facts dd { margin-top: 0; font-size: 15px; text-align: right; }
+  .overview-links { grid-template-columns: 1fr; }
 }

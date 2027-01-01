@@ -275,7 +275,7 @@ export const ExternalSessionImportDialog: React.FC<ExternalSessionImportDialogPr
               key={tab.id}
               type="button"
               role="tab"
-              aria-selected={harnessId === tab.id}
+              aria-selected={harnessId === tab.id} tabIndex={harnessId === tab.id ? 0 : -1}
               className={harnessId === tab.id ? "active" : ""}
               title={tab.hint}
               onClick={() => chooseHarness(tab.id)}

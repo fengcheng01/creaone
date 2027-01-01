@@ -269,6 +269,9 @@ html[data-theme="dark"] .win-btn.close:hover {
 .icon-btn {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  min-width: 32px;
+  min-height: 32px;
   gap: 5px;
   padding: 4px 8px;
   border-radius: var(--radius-sm);
@@ -4097,6 +4100,7 @@ html[data-theme="dark"] .model-source-badge.builtin {
 .right-tabs .right-tab { padding-inline: 6px; }
 
 .right-tab {
+  min-height: 32px;
   padding: 6px 8px;
   border-radius: 8px;
   font-size: var(--ui-font-md);
