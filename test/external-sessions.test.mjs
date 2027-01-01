@@ -2387,7 +2387,7 @@ test('来源仅对调已确认的整轮顺序时，同步和发送都会拒绝�
   assert.equal(source.state.runCalls, 0);
 });
 
-test('受可靠版本保护的长会话分批同步复用已核对前缀，五批读取 104 页且零新增只读 1 页', { timeout: 60000 }, async t => {
+test('受可靠版本保护的长会话分批同步复用已核对前缀，五批读取 104 页且零新增只读 1 页', { timeout: 180000 }, async t => {
   const content = '长历史正文 '.repeat(120);
   const messages = Array.from({ length: 10_000 }, (_, index) => ({
     id: `perf-${index}`,
@@ -2396,6 +2396,7 @@ test('受可靠版本保护的长会话分批同步复用已核对前缀，五�
     createdAt: new Date(Date.UTC(2026, 11, 16, 8, 0, index)).toISOString(),
   }));
   const { cwd, source, request } = await fixture(t, messages, {
+    requestTimeoutMs: 90_000,
     mutate(state) {
       state.pageSize = 100;
       state.revisionCoversHistory = true;

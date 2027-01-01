@@ -276,6 +276,7 @@ export class TurnDiagnosticsMeter {
   readonly taskTier: TaskExecutionTier;
   readonly officeIntent?: OfficeTaskIntent;
   readonly startedAt: number;
+  private readonly clock: () => number;
   private readonly active = new Map<Phase, number>();
   private readonly durations = {
     setupMs: 0, modelRequestMs: 0, providerWaitMs: 0, approvalWaitMs: 0, handoffMs: 0,
@@ -304,10 +305,16 @@ export class TurnDiagnosticsMeter {
   private reasoningTokens: number | null = null;
   private estimated = false;
 
-  constructor(taskTier: TaskExecutionTier, officeIntent?: OfficeTaskIntent, startedAt = performance.now()) {
+  constructor(
+    taskTier: TaskExecutionTier,
+    officeIntent?: OfficeTaskIntent,
+    startedAt?: number,
+    clock: () => number = () => performance.now(),
+  ) {
     this.taskTier = taskTier;
     this.officeIntent = officeIntent;
-    this.startedAt = startedAt;
+    this.clock = clock;
+    this.startedAt = startedAt ?? this.clock();
   }
 
   private advance(now: number) {
@@ -318,11 +325,11 @@ export class TurnDiagnosticsMeter {
     this.cursor = next;
   }
 
-  begin(phase: Phase, now = performance.now()) {
+  begin(phase: Phase, now = this.clock()) {
     this.advance(now);
     this.active.set(phase, (this.active.get(phase) ?? 0) + 1);
     let ended = false;
-    return (end = performance.now()) => {
+    return (end = this.clock()) => {
       if (ended) return;
       ended = true;
       this.advance(end);
@@ -396,13 +403,13 @@ export class TurnDiagnosticsMeter {
     this.retries++;
   }
 
-  beginModelRequest(retry: boolean, now = performance.now()) {
+  beginModelRequest(retry: boolean, now = this.clock()) {
     this.modelRequests++;
     if (retry) this.retries++;
     return this.begin(retry ? 'retryMs' : 'modelRequestMs', now);
   }
 
-  beginTool(name: string, retry = false, started = performance.now()) {
+  beginTool(name: string, retry = false, started = this.clock()) {
     this.toolCalls++;
     if (retry) this.retries++;
     const validation = name === 'office_verify_docx' || name === 'run_project_action' || name === 'desktop_wait';
@@ -410,10 +417,10 @@ export class TurnDiagnosticsMeter {
     // 单条回执只扣自己的人工等待，不能拿整个轮次的并行等待作差。
     let waitingMs = 0;
     const wait = (phase: 'approvalWaitMs' | 'handoffMs') => {
-      const start = performance.now();
+      const start = this.clock();
       const stop = this.begin(phase, start);
       return () => {
-        const now = performance.now();
+        const now = this.clock();
         waitingMs += now - start;
         stop(now);
       };
@@ -424,8 +431,8 @@ export class TurnDiagnosticsMeter {
       onValidation: () => this.begin('validationMs'),
       onAction: () => { this.desktopActions++; },
       onScreenshot: () => { this.desktopScreenshots++; },
-      elapsedMs: () => Math.max(0, Math.round(performance.now() - started - waitingMs)),
-      finish: (ok: boolean, now = performance.now()) => {
+      elapsedMs: () => Math.max(0, Math.round(this.clock() - started - waitingMs)),
+      finish: (ok: boolean, now = this.clock()) => {
         if (!ok) this.toolFailures++;
         end(now);
       },
@@ -510,7 +517,7 @@ export class TurnDiagnosticsMeter {
     firstOutputAt?: number;
     modelRequestsReported?: boolean;
   }): TurnTelemetrySummary {
-    this.advance(options.now ?? performance.now());
+    this.advance(options.now ?? this.clock());
     const runtimeElapsedMs = this.cursor;
     const queueWaitMs = Math.round(this.queueWaitMs);
     const categorizedMs = phasePriority.reduce((sum, phase) => sum + this.durations[phase], 0);

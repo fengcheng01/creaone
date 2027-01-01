@@ -2147,25 +2147,34 @@ test('人工接管等待与工具执行分开计量，取消交还也正确结�
   const rig = await createDesktopRig(t);
   const setupScope = userScope(rig.session.id);
   const { observation } = await rig.bind(setupScope);
-  const meter = new TurnDiagnosticsMeter('standard', undefined, performance.now());
+  let now = 1_000;
+  const meter = new TurnDiagnosticsMeter('standard', undefined, now, () => now);
   const tool = meter.beginTool('desktop_request_handoff');
+  let handoffStarted = false;
+  const startHandoffWait = tool.onHandoff;
+  tool.onHandoff = () => {
+    handoffStarted = true;
+    return startHandoffWait();
+  };
   const scope = { ...setupScope, timing: tool };
   const pending = rig.manager.requestHandoff(scope, { windowBindingId: observation.windowBindingId, reason: '请人工检查' });
-  for (let i = 0; i < 100 && !rig.manager.publicState(rig.session.id).handoffRequired; i++) {
+  for (let i = 0; i < 100 && (!rig.manager.publicState(rig.session.id).handoffRequired || !handoffStarted); i++) {
     await new Promise(resolve => setTimeout(resolve, 5));
   }
   assert.equal(rig.manager.publicState(rig.session.id).handoffRequired, true);
-  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.equal(handoffStarted, true);
+  now += 120;
   rig.manager.resolveHandoff(rig.session.id, 'cancel');
   await assert.rejects(pending, error => code(error) === 'cancelled');
+  now += 15;
   tool.finish(false);
   const summary = meter.snapshot({ progressInterventions: 0, lastContextTokens: 0 });
   assert.equal(summary.toolCalls, 1);
   assert.equal(summary.toolFailures, 1);
   assert.equal(summary.approvals, 0);
-  assert.ok(summary.handoffMs >= 100, '人工接管等待应单独累计');
-  assert.ok(summary.toolDurationMs < summary.handoffMs, '工具执行耗时不能包含人工接管等待');
-  assert.ok(summary.handoffMs + summary.toolDurationMs <= summary.totalElapsedMs);
+  assert.equal(summary.handoffMs, 120, '人工接管等待应单独累计');
+  assert.equal(summary.toolDurationMs, 15, '工具执行耗时不能包含人工接管等待');
+  assert.equal(summary.totalElapsedMs, 135);
 });
 
 test('统一自适应调度：默认支持 delta/分页/8 步微批与自动附带最新观察，重传 targetRef 不重复弹窗', { timeout: 30000 }, async t => {
