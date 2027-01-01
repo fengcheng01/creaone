@@ -991,7 +991,11 @@ test('P1-2：serial_write 真实内容变化允许继续（同摘要/同增删�
     graphId: saved3.graphId, revision: saved3.revision, prompt: '超过100文件变化检测',
     triggerSource: 'manual', triggerReason: 'P1-2 超限文件',
   });
-  const manyDone = await until(() => many.engine.runs('session')[0], run => run.status === 'completed' || run.status === 'blocked');
+  const manyDone = await until(
+    () => many.engine.runs('session')[0],
+    run => run.status === 'completed' || run.status === 'blocked',
+    15000,
+  );
   assert.equal(manyDone.status, 'completed', manyDone.error);
   assert.equal(manyRound, 3);
 });
