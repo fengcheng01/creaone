@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { RotateCcw, Trash2 } from "lucide-react";
 import { useWorkbench } from "../../stores/workbench";
+import { useUnsavedChangesGuard } from "../../hooks/useUnsavedChangesGuard";
 import { DEFAULT_GLOBAL_SHORTCUT } from "../../types/contract";
 import {
   APP_SHORTCUT_IDS,
@@ -79,6 +80,7 @@ export const ShortcutsTab: React.FC = () => {
   const dirty = APP_SHORTCUT_IDS.some(
     (id) => editedIds.has(id) && effectiveDraft[id] !== appShortcuts[id]
   );
+  useUnsavedChangesGuard(dirty || globalEdited, "快捷键草稿", "settings");
   const blocked = hasAppShortcutErrors(errors);
   const shortcutHostAvailable = Boolean(window.creaoneHost);
 

@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Binary, HardDrive, History, File, FileArchive, FileCode2, FileImage, Files, FileSpreadsheet, FileText, FileVideo, FolderOpen, RefreshCw, Search } from "lucide-react";
 import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
+import { useSessionScopedState, isBoolean, isFiniteInteger, isString } from "../hooks/useSessionScopedState";
 import type { FileCatalog } from "../types/contract";
 import {
   categories, directoryFilterKey, directoryOptions, fileCategory, fileSize, parentDirectory,
@@ -45,16 +46,16 @@ export function FileCatalogPanel({ sessionId }: { sessionId: string }) {
   const { storageRequest, consumeStorageRequest } = useWorkbench();
   const run = useExternalAction();
   const { catalog, busy, error, refresh, setRefresh } = useSessionCatalog(sessionId);
-  const [query, setQuery] = useState("");
-  const [category, setCategory] = useState("");
-  const [directory, setDirectory] = useState("");
-  const [showDeleted, setShowDeleted] = useState(false);
+  const [query, setQuery] = useSessionScopedState(sessionId, "file-query", "", isString);
+  const [category, setCategory] = useSessionScopedState(sessionId, "file-category", "", isString);
+  const [directory, setDirectory] = useSessionScopedState(sessionId, "file-directory", "", isString);
+  const [showDeleted, setShowDeleted] = useSessionScopedState(sessionId, "file-show-deleted", false, isBoolean);
   const [storage, setStorage] = useState(false);
   const [storageScope, setStorageScope] = useState<"session" | "all">("session");
   const [storageSelection, setStorageSelection] = useState<string[]>();
   const [storageExpandFiles, setStorageExpandFiles] = useState(false);
   const [storageNonce, setStorageNonce] = useState(0);
-  const [limit, setLimit] = useState(pageSize);
+  const [limit, setLimit] = useSessionScopedState(sessionId, "file-limit", pageSize, isFiniteInteger);
 
   useEffect(() => {
     if (!storageRequest || storageRequest.sessionId !== sessionId) return;
@@ -73,8 +74,8 @@ export function FileCatalogPanel({ sessionId }: { sessionId: string }) {
     [catalog?.deleted]
   );
   useEffect(() => {
-    if (directory && !directories.some(option => option.key === directory)) setDirectory("");
-  }, [directory, directories]);
+    if (catalog && directory && !directories.some(option => option.key === directory)) setDirectory("");
+  }, [catalog, directory, directories]);
   const matches = useMemo(() => {
     const needle = query.trim().replaceAll("\\", "/").toLowerCase();
     return files?.filter(({ path }) =>

@@ -67,6 +67,7 @@ import {
   resolveContextWindow
 } from "../../utils/modelContext";
 import { buildModelKey, useWorkbench } from "../../stores/workbench";
+import { useUnsavedChangesGuard } from "../../hooks/useUnsavedChangesGuard";
 import { ComputerUseCard } from "./ComputerUseCard";
 import { formatProcessMemoryDiagnostic } from "../../../../common/process-diagnostics";
 import {
@@ -309,6 +310,12 @@ export const ModelsSecurityTab: React.FC = () => {
   const [utilityVisionResults, setUtilityVisionResults] = useState<Record<string, VisionCheckReport>>({});
   const currentUtilityKeyRef = useRef("");
   const providerConfigEpochRef = useRef(0);
+  useUnsavedChangesGuard(
+    Boolean(manualRateDraft.trim()) || Object.keys(ctxOverrideDrafts).length > 0 ||
+      Object.keys(specDrafts).length > 0 || Object.keys(pricingDrafts).length > 0,
+    "模型规格、价格或汇率草稿",
+    "settings",
+  );
 
   const [savingDefaultPerm, setSavingDefaultPerm] = useState(false);
   const currentDefaultPermission = normalizeDefaultPermissionMode(agentConfig.defaultPermissionMode);
@@ -413,6 +420,18 @@ export const ModelsSecurityTab: React.FC = () => {
   const [modelsText, setModelsText] = useState("");
   const [isDefaultModel, setIsDefaultModel] = useState(false);
   const [savingModel, setSavingModel] = useState(false);
+  const modelFormBaselineRef = useRef({
+    providerName: "", apiType: "openai-compatible" as ApiType, baseUrl: "", apiKey: "", modelsText: "", isDefaultModel: false,
+  });
+  const modelFormDirty = modelFormOpen && (
+    providerName !== modelFormBaselineRef.current.providerName ||
+    apiType !== modelFormBaselineRef.current.apiType ||
+    baseUrl !== modelFormBaselineRef.current.baseUrl ||
+    apiKey !== modelFormBaselineRef.current.apiKey ||
+    modelsText !== modelFormBaselineRef.current.modelsText ||
+    isDefaultModel !== modelFormBaselineRef.current.isDefaultModel
+  );
+  const confirmModelFormLeave = useUnsavedChangesGuard(modelFormDirty, "模型供应商配置", "settings");
 
   // 表单内模型拉取状态
   const [discoveringForm, setDiscoveringForm] = useState(false);
@@ -880,14 +899,23 @@ export const ModelsSecurityTab: React.FC = () => {
     setEditingModelId(undefined);
     const defaultPreset =
       MODEL_PROVIDER_PRESETS.find((p) => p.id === "deepseek") ?? MODEL_PROVIDER_PRESETS[0];
+    const nextDefaultModel = models.length === 0;
+    modelFormBaselineRef.current = {
+      providerName: defaultPreset.name, apiType: defaultPreset.apiType, baseUrl: defaultPreset.baseUrl,
+      apiKey: "", modelsText: defaultPreset.models.join(", "), isDefaultModel: nextDefaultModel,
+    };
     applyModelPreset(defaultPreset);
     setApiKey("");
-    setIsDefaultModel(models.length === 0);
+    setIsDefaultModel(nextDefaultModel);
     setFormDiscoveredModels(null);
     setModelFormOpen(true);
   };
 
   const openEditModelForm = (provider: ModelProvider) => {
+    modelFormBaselineRef.current = {
+      providerName: provider.name, apiType: provider.apiType, baseUrl: provider.baseUrl,
+      apiKey: "", modelsText: provider.models.join(", "), isDefaultModel: provider.isDefault,
+    };
     setEditingModelId(provider.id);
     setSelectedPresetId("custom");
     setPresetHint("");
@@ -902,6 +930,9 @@ export const ModelsSecurityTab: React.FC = () => {
   };
 
   const loopback = isLoopbackBaseUrl(baseUrl);
+  const requestCloseModelForm = async () => {
+    if (await confirmModelFormLeave()) setModelFormOpen(false);
+  };
   const currentFormModelIds = useMemo(() => parseModelIdList(modelsText), [modelsText]);
 
   const handleDiscoverInForm = async () => {
@@ -2819,7 +2850,7 @@ export const ModelsSecurityTab: React.FC = () => {
           role="dialog"
           aria-modal="true"
           aria-label={editingModelId ? "编辑模型供应商" : "新增模型供应商"}
-          onClick={() => setModelFormOpen(false)}
+          onClick={() => void requestCloseModelForm()}
         >
           <form
             className="model-form-modal-card"
@@ -2832,7 +2863,7 @@ export const ModelsSecurityTab: React.FC = () => {
                 type="button"
                 className="icon-btn"
                 aria-label="关闭"
-                onClick={() => setModelFormOpen(false)}
+                onClick={() => void requestCloseModelForm()}
               >
                 <X size={16} />
               </button>
@@ -2990,7 +3021,7 @@ export const ModelsSecurityTab: React.FC = () => {
             </div>
 
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, borderTop: "1px solid var(--border-hairline)", paddingTop: 10 }}>
-              <button type="button" className="btn btn-subtle" onClick={() => setModelFormOpen(false)}>
+              <button type="button" className="btn btn-subtle" onClick={() => void requestCloseModelForm()}>
                 取消
               </button>
               <button type="submit" className="btn btn-accent" disabled={savingModel}>

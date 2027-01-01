@@ -1,3 +1,23 @@
+import type { AgentTaskStatus } from "../types/contract";
+
+export interface SessionOverviewTaskCounts {
+  queued: number;
+  running: number;
+  completed: number;
+}
+
+export function summarizeAgentTasks(
+  tasks: ReadonlyArray<{ status: AgentTaskStatus }>,
+): SessionOverviewTaskCounts {
+  const counts: SessionOverviewTaskCounts = { queued: 0, running: 0, completed: 0 };
+  for (const task of tasks) {
+    if (task.status === "queued") counts.queued += 1;
+    else if (task.status === "running") counts.running += 1;
+    else if (task.status === "completed" || task.status === "merged") counts.completed += 1;
+  }
+  return counts;
+}
+
 export function sessionOverviewStatus(state: {
   handoff: boolean;
   recoveryCount: number;

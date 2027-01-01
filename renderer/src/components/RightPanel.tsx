@@ -17,7 +17,7 @@ import { ArrowDown, ArrowUp, ArrowUpDown, Download, RefreshCw, X } from "lucide-
 import { Select } from "./ui/Select";
 import { implementationGroups } from "../../../common/workflow-routing";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
   AgentTaskDraft,
   BrowserMode,
@@ -53,12 +53,23 @@ import { deliverableSelectionKey } from "../utils/deliverableState";
 import { FileCatalogPanel } from "./FileCatalog";
 import { RecoveryPanel } from "./RecoveryPanel";
 import { TaskDraftDialog } from "./TaskDraftDialog";
+import { SessionOverviewPanel } from "./SessionOverviewPanel";
+import { summarizeAgentTasks } from "../utils/sessionOverview";
+import { useCostDisplay } from "../hooks/useCostDisplay";
+import { formatMultiCurrencyCostSummary } from "../utils/costFormat";
+import { useSessionScopedState, isBoolean, isFiniteInteger, isSortState, isString } from "../hooks/useSessionScopedState";
+import {
+  readSessionPanelState,
+  reconcileScopedCollectionIndex,
+  writeSessionPanelState,
+} from "../utils/sessionWorkspaceState";
 
 const EChartsTablePreview = React.lazy(() =>
   import("./TablePreviewChart").then(module => ({ default: module.TablePreviewChart }))
 );
 
 const RIGHT_TABS: Array<{ id: RightTabType; label: string }> = [
+  { id: "overview", label: "概览" },
   { id: "diff", label: "变更" },
   { id: "files", label: "产物" },
   { id: "table", label: "表格" },
@@ -96,6 +107,19 @@ type TableChartDiscovery = {
   chart?: TablePreviewChart;
   numericColumns: string[];
 };
+
+const isRightTab = (value: unknown): value is RightTabType =>
+  typeof value === "string" && RIGHT_TABS.some(tab => tab.id === value);
+const isNullableString = (value: unknown): value is string | null => value === null || typeof value === "string";
+const isBooleanRecord = (value: unknown): value is Record<string, boolean> =>
+  typeof value === "object" && value !== null && !Array.isArray(value) &&
+  Object.values(value).every(isBoolean);
+const isChartSelection = (value: unknown): value is TableChartSelection =>
+  typeof value === "object" && value !== null &&
+  typeof (value as TableChartSelection).scope === "string" &&
+  ((value as TableChartSelection).type === undefined || ["bar", "line", "pie"].includes(String((value as TableChartSelection).type))) &&
+  ((value as TableChartSelection).labelKey === undefined || typeof (value as TableChartSelection).labelKey === "string") &&
+  ((value as TableChartSelection).valueKey === undefined || typeof (value as TableChartSelection).valueKey === "string");
 
 export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false }) => {
   const {
@@ -147,6 +171,7 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
     savingWorkBrowserPreference,
     setWorkBrowserPreference,
     activeHarnessInfo,
+    selectedHarnessModelId,
     openBrowserUrl,
     observeBrowser,
     actBrowser,
@@ -163,6 +188,7 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
     approveWorkflow,
     openOrchestratorStudio
   } = useWorkbench();
+  const costDisplay = useCostDisplay();
   useEffect(() => {
     if (overlay && !document.querySelector("dialog[open]")) {
       document.querySelector<HTMLButtonElement>("#right-work-panel .right-tab.active")?.focus({ preventScroll: true });
@@ -179,6 +205,8 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
     paused: Boolean(messageQueue?.paused),
     running: isStreaming || hasActiveWorkflow
   });
+  const overviewTasks = summarizeAgentTasks(sessionTasks);
+  const overviewModel = selectedHarnessModelId || activeHarnessInfo.defaultModel || "默认模型";
   const activeTab = deliverable ? "files" : selectedTab;
   const rightTab = deliverable ? "file" : selectedTab;
 
@@ -187,7 +215,10 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
   const [submittingMiniGate, setSubmittingMiniGate] = useState(false);
 
   const [showDeliveryPaths, setShowDeliveryPaths] = useState(false);
-  const [selectedDiffKey, setSelectedDiffKey] = useState<string | null>(null);
+  const stateSessionId = activeSession?.id ?? "";
+  const [selectedDiffKey, setSelectedDiffKey] = useSessionScopedState<string | null>(
+    stateSessionId, "diff-selected", null, isNullableString,
+  );
   const [focusedTurnId, setFocusedTurnId] = useState<string | null>(null);
   const [busyRevertId, setBusyRevertId] = useState<string | null>(null);
   const [conflictAction, setConflictAction] = useState<ConflictPendingAction | null>(null);
@@ -200,17 +231,21 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
   const [deliveryLogExpanded, setDeliveryLogExpanded] = useState(false);
 
   // 表格与图表状态
-  const [selectedTableIndex, setSelectedTableIndex] = useState(0);
-  const [tableSearch, setTableSearch] = useState("");
-  const [sortState, setSortState] = useState<{ column: string; dir: "asc" | "desc" } | null>(null);
+  const [selectedTableIndex, setSelectedTableIndex] = useSessionScopedState(stateSessionId, "table-index", 0, isFiniteInteger);
+  const [tableSearch, setTableSearch] = useSessionScopedState(stateSessionId, "table-search", "", isString);
+  const [sortState, setSortState] = useSessionScopedState<{ column: string; dir: "asc" | "desc" } | null>(
+    stateSessionId, "table-sort", null, isSortState,
+  );
   const [exportingExcel, setExportingExcel] = useState(false);
   const [lastExcelPath, setLastExcelPath] = useState<string | null>(null);
-  const [chartSelection, setChartSelection] = useState<TableChartSelection>({ scope: "" });
+  const [chartSelection, setChartSelection] = useSessionScopedState<TableChartSelection>(
+    stateSessionId, "table-chart", { scope: "" }, isChartSelection,
+  );
   const [chartDiscovery, setChartDiscovery] = useState<TableChartDiscovery>({ scope: "", numericColumns: [] });
   const [fullChartKey, setFullChartKey] = useState<string | null>(null);
 
   // 评审清单状态
-  const [selectedReviewIndex, setSelectedReviewIndex] = useState(0);
+  const [selectedReviewIndex, setSelectedReviewIndex] = useSessionScopedState(stateSessionId, "review-index", 0, isFiniteInteger);
   const [newItemLevel, setNewItemLevel] = useState<ReviewItemLevel>("边界");
   const [newItemText, setNewItemText] = useState("");
   const [exportingWord, setExportingWord] = useState(false);
@@ -220,22 +255,63 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
   const [selectedBrowserMode, setSelectedBrowserMode] = useState<BrowserMode>("work");
   const [browserUrlInput, setBrowserUrlInput] = useState("");
   const [editingBrowserUrl, setEditingBrowserUrl] = useState(false);
-  const [elementsCollapsed, setElementsCollapsed] = useState(false);
-  const [elementFilter, setElementFilter] = useState("");
+  const [elementsCollapsed, setElementsCollapsed] = useSessionScopedState(stateSessionId, "browser-elements-collapsed", false, isBoolean);
+  const [elementFilter, setElementFilter] = useSessionScopedState(stateSessionId, "browser-element-filter", "", isString);
   const [confirmClearWork, setConfirmClearWork] = useState(false);
   const [previewZoomOpen, setPreviewZoomOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
 
-  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  const [expandedGroups, setExpandedGroups] = useSessionScopedState<Record<string, boolean>>(
+    stateSessionId, "diff-expanded", {}, isBooleanRecord,
+  );
+  const tableCountRef = useRef<{ sessionId: string; count: number } | null>(null);
+  const reviewCountRef = useRef<{ sessionId: string; count: number } | null>(null);
+  const restoredTableSelectionRef = useRef(false);
+  const restoredReviewSelectionRef = useRef(false);
+  const tabSessionRef = useRef<string | null>(null);
+  const skipTabPersistRef = useRef(true);
+
+  useLayoutEffect(() => {
+    if (!stateSessionId || tabSessionRef.current === stateSessionId) return;
+    tabSessionRef.current = stateSessionId;
+    skipTabPersistRef.current = true;
+    const storedTab = readSessionPanelState<RightTabType | null>(
+      localStorage, stateSessionId, "right-tab", null,
+      (value): value is RightTabType | null => value === null || isRightTab(value),
+    );
+    if (storedTab) {
+      setRightTab(storedTab);
+    } else if (isRightTab(selectedTab)) {
+      // 首次访问也记录当前标签，避免下一次切换后沿用另一个会话的选择。
+      writeSessionPanelState(localStorage, stateSessionId, "right-tab", selectedTab);
+    }
+    restoredTableSelectionRef.current = readSessionPanelState<number | null>(
+      localStorage, stateSessionId, "table-index", null,
+      (value): value is number => typeof value === "number",
+    ) !== null;
+    restoredReviewSelectionRef.current = readSessionPanelState<number | null>(
+      localStorage, stateSessionId, "review-index", null,
+      (value): value is number => typeof value === "number",
+    ) !== null;
+  }, [stateSessionId, selectedTab, setRightTab]);
+
   useEffect(() => {
-    setExpandedGroups({});
+    if (!stateSessionId || tabSessionRef.current !== stateSessionId) return;
+    if (skipTabPersistRef.current) {
+      skipTabPersistRef.current = false;
+      return;
+    }
+    writeSessionPanelState(localStorage, stateSessionId, "right-tab", selectedTab);
+  }, [stateSessionId, selectedTab]);
+
+  useEffect(() => {
     setFocusedTurnId(null);
-    setSelectedDiffKey(null);
     setDeliveryLogExpanded(false);
   }, [activeSession?.id]);
 
   /** 变更文件列表更新时，若当前展开的文件已不存在则清除选择（默认不展开，点击文件时才就地展开） */
   useEffect(() => {
-    if (selectedDiffKey && !diffTimeline.items.some((s) => s.key === selectedDiffKey)) {
+    if (diffTimeline.items.length > 0 && selectedDiffKey && !diffTimeline.items.some((s) => s.key === selectedDiffKey)) {
       setSelectedDiffKey(null);
     }
   }, [diffTimeline.items, selectedDiffKey]);
@@ -244,14 +320,14 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
   useEffect(() => {
     setLastExcelPath(null);
     setFullChartKey(null);
-    if (tablePreviews.length > 0) {
-      setSelectedTableIndex(tablePreviews.length - 1);
-      setSortState(null);
-      setTableSearch("");
-    } else {
-      setSelectedTableIndex(0);
-    }
-  }, [activeSession?.id, tablePreviews.length]);
+    const count = tablePreviews.length;
+    const nextIndex = reconcileScopedCollectionIndex(
+      tableCountRef.current, stateSessionId, count, selectedTableIndex,
+      restoredTableSelectionRef.current,
+    );
+    if (nextIndex !== null && nextIndex !== selectedTableIndex) setSelectedTableIndex(nextIndex);
+    tableCountRef.current = { sessionId: stateSessionId, count };
+  }, [stateSessionId, tablePreviews.length, selectedTableIndex, setSelectedTableIndex]);
 
   // 消费本轮变更定位请求：只匹配当前会话的 turnId 分组，绝不回退选中最新一组。
   useEffect(() => {
@@ -299,13 +375,15 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
   }, [tableFocusRequest, rightTab, activeSession?.id, tablePreviews, tablePreviewEventIds, tablePreviewTurnIds, clearTableFocusRequest, pushToast]);
 
   useEffect(() => {
-    if (reviewChecklists.length > 0) {
-      setSelectedReviewIndex(reviewChecklists.length - 1);
-      setLastWordPath(null);
-    } else {
-      setSelectedReviewIndex(0);
-    }
-  }, [reviewChecklists.length]);
+    setLastWordPath(null);
+    const count = reviewChecklists.length;
+    const nextIndex = reconcileScopedCollectionIndex(
+      reviewCountRef.current, stateSessionId, count, selectedReviewIndex,
+      restoredReviewSelectionRef.current,
+    );
+    if (nextIndex !== null && nextIndex !== selectedReviewIndex) setSelectedReviewIndex(nextIndex);
+    reviewCountRef.current = { sessionId: stateSessionId, count };
+  }, [stateSessionId, reviewChecklists.length, selectedReviewIndex, setSelectedReviewIndex]);
 
   /** 同步服务端浏览器模式与地址栏显示 */
   useEffect(() => {
@@ -334,6 +412,15 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
   useEffect(() => {
     setPreviewZoomOpen(false);
   }, [browserState?.screenshotDataUrl]);
+
+  useEffect(() => {
+    if (!moreOpen) return;
+    const close = (event: PointerEvent) => {
+      if (!(event.target as Element | null)?.closest(".right-more-wrap")) setMoreOpen(false);
+    };
+    window.addEventListener("pointerdown", close);
+    return () => window.removeEventListener("pointerdown", close);
+  }, [moreOpen]);
 
   /** 切换双会话浏览器模式：若当前会话已接入桌面浏览器且未处于接管中，立即同步切换后端分区 */
   const handleSwitchBrowserMode = (nextMode: BrowserMode) => {
@@ -794,70 +881,105 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
     }
   };
 
+  const renderRightTab = (tab: typeof RIGHT_TABS[number], inMenu = false) => {
+    let badge = "";
+    let countText = "";
+    let dotTone: "" | "live" | "waiting" = "";
+    let hasContent = tab.id === "files" || tab.id === "browser" || (tab.id === "orchestration" && hasOverview);
+    if (tab.id === "diff" && diffTimeline.totalFiles > 0) {
+      badge = " · " + diffTimeline.totalFiles + " 条变更记录";
+      countText = activeTab === "diff" ? "" : String(diffTimeline.totalFiles);
+      hasContent = true;
+    } else if (tab.id === "table" && tablePreviews.length > 0) {
+      badge = " (" + tablePreviews.length + ")";
+      countText = String(tablePreviews.length);
+      hasContent = true;
+    } else if (tab.id === "review" && reviewStats.total > 0) {
+      badge = " (" + reviewStats.done + "/" + reviewStats.total + ")";
+      countText = reviewStats.done + "/" + reviewStats.total;
+      hasContent = true;
+    } else if (tab.id === "browser") {
+      if (browserState?.handoffRequired) {
+        badge = " · 待接管";
+        dotTone = "waiting";
+      } else if (browserState?.isOpen) {
+        badge = " · 运行中";
+        dotTone = "live";
+      }
+    } else if (tab.id === "orchestration" && latestWorkflowRun) {
+      hasContent = true;
+      if (workflowApprovalAttention.active) {
+        badge = " · " + workflowApprovalAttention.label;
+        dotTone = "waiting";
+      } else if (hasActiveWorkflow) {
+        badge = " · R" + latestWorkflowRun.round;
+        dotTone = "live";
+      }
+    }
+    return (
+      <button
+        key={(inMenu ? "menu-" : "tab-") + tab.id}
+        type="button"
+        role={inMenu ? "menuitemradio" : undefined}
+        aria-checked={inMenu ? activeTab === tab.id : undefined}
+        className={"right-tab " + (activeTab === tab.id ? "active " : "") + (!hasContent ? "is-empty " : "") +
+          (tab.id === "browser" && browserState?.handoffRequired ? "handoff-alert " : "") +
+          (tab.id === "orchestration" && hasActiveWorkflow ? "orch-live-tab" : "")}
+        aria-pressed={inMenu ? undefined : activeTab === tab.id}
+        title={tab.label + badge}
+        onClick={() => {
+          closeDeliverable();
+          setRightTab(tab.id);
+          if (inMenu) setMoreOpen(false);
+        }}
+      >
+        <span>{tab.label}</span>
+        {countText && <span className="right-tab-count" aria-label={badge}>{countText}</span>}
+        {!countText && dotTone && <span className={"tab-indicator " + dotTone} aria-label={badge} />}
+      </button>
+    );
+  };
+  const promotedBrowser = Boolean(browserState?.handoffRequired);
+  const primaryRightTabs = RIGHT_TABS.filter(tab =>
+    tab.id === "overview" || tab.id === "diff" || tab.id === "files" || (promotedBrowser && tab.id === "browser"),
+  );
+  const moreRightTabs = RIGHT_TABS.filter(tab => !primaryRightTabs.some(primary => primary.id === tab.id));
+  const secondaryActive = moreRightTabs.some(tab => tab.id === activeTab);
+
   return (
     <>
       <aside id="right-work-panel" className="right-panel">
         {/* 工作面板导航 */}
         <div className="right-panel-heading">
           <div className="right-tabs" onKeyDown={focusAdjacentButton}>
-            {RIGHT_TABS.map((tab) => {
-              let badge = "";
-              let countText = "";
-              let dotTone: "" | "live" | "waiting" = "";
-              let hasContent = tab.id === "files" || tab.id === "browser" || (tab.id === "orchestration" && hasOverview);
-              if (tab.id === "diff" && diffTimeline.totalFiles > 0) {
-                badge = ` · ${diffTimeline.totalFiles} 条变更记录`;
-                countText = activeTab === "diff" ? "" : String(diffTimeline.totalFiles);
-                hasContent = true;
-              } else if (tab.id === "table" && tablePreviews.length > 0) {
-                badge = ` (${tablePreviews.length})`;
-                countText = String(tablePreviews.length);
-                hasContent = true;
-              } else if (tab.id === "review" && reviewStats.total > 0) {
-                badge = ` (${reviewStats.done}/${reviewStats.total})`;
-                countText = `${reviewStats.done}/${reviewStats.total}`;
-                hasContent = true;
-              } else if (tab.id === "browser") {
-                if (browserState?.handoffRequired) {
-                  badge = " · 待接管";
-                  dotTone = "waiting";
-                } else if (browserState?.isOpen) {
-                  badge = " · 运行中";
-                  dotTone = "live";
-                }
-              } else if (tab.id === "orchestration" && latestWorkflowRun) {
-                hasContent = true;
-                if (workflowApprovalAttention.active) {
-                  badge = ` · ${workflowApprovalAttention.label}`;
-                  dotTone = "waiting";
-                } else if (hasActiveWorkflow) {
-                  badge = ` · R${latestWorkflowRun.round}`;
-                  dotTone = "live";
-                }
-              }
-              return (
+            {primaryRightTabs.map(tab => renderRightTab(tab))}
+            {moreRightTabs.length > 0 && (
+              <div className="right-more-wrap">
                 <button
-                  key={tab.id}
                   type="button"
-                  className={`right-tab ${activeTab === tab.id ? "active" : ""} ${
-                    !hasContent ? "is-empty" : ""
-                  } ${
-                    tab.id === "browser" && browserState?.handoffRequired ? "handoff-alert" : ""
-                  } ${
-                    tab.id === "orchestration" && hasActiveWorkflow ? "orch-live-tab" : ""
-                  }`}
-                  aria-pressed={activeTab === tab.id}
-                  title={tab.label + badge}
-                  onClick={() => { closeDeliverable(); setRightTab(tab.id); }}
+                  className={"right-tab right-more-trigger " + (secondaryActive ? "active" : "")}
+                  aria-haspopup="menu"
+                  aria-expanded={moreOpen}
+                  onClick={() => {
+                    setMoreOpen(open => !open);
+                    if (!moreOpen) requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(".right-tools-menu .right-tab")?.focus());
+                  }}
+                  onKeyDown={event => {
+                    if (event.key !== "Escape" || !moreOpen) return;
+                    event.preventDefault();
+                    setMoreOpen(false);
+                    event.currentTarget.focus();
+                  }}
                 >
-                  <span>{tab.label}</span>
-                  {countText && <span className="right-tab-count" aria-label={badge}>{countText}</span>}
-                  {!countText && dotTone && (
-                    <span className={`tab-indicator ${dotTone}`} aria-label={badge} />
-                  )}
+                  <span>更多</span>{secondaryActive && <span className="tab-indicator live" aria-label="当前工具在更多菜单中" />}
                 </button>
-              );
-            })}
+                {moreOpen && (
+                  <div className="right-tools-menu" role="menu" aria-label="更多工作工具" onKeyDown={focusAdjacentButton}>
+                    {moreRightTabs.map(tab => renderRightTab(tab, true))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
           <button type="button" className="icon-btn" aria-label="收起工作面板" title="收起工作面板" onClick={() => {
             toggleRightPanel();
@@ -872,6 +994,46 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
         </div>}
         <div className="right-content" key={deliverable ? "file" : "tabs"} hidden={rightTab === "files"}>
           {deliverable && <DeliverablePanel key={deliverableSelectionKey(deliverable)} file={deliverable} close={closeDeliverable} />}
+          {rightTab === "overview" && activeSession && (
+            <SessionOverviewPanel
+              status={overviewStatus}
+              attention={overviewStatus !== "运行中" && overviewStatus !== "空闲"}
+              harnessLabel={resolveHarnessDisplayMeta(activeHarness, harnesses).shortLabel}
+              modelLabel={overviewModel}
+              workspaceName={activeSession.workspaceName}
+              permissionLabel={resolvePermissionModeMeta(activePermissionMode).label}
+              synced={synced}
+              context={synced && sessionStats.lastContextTokens > 0 && sessionStats.contextWindow > 0
+                ? {
+                    used: sessionStats.lastContextTokens,
+                    window: sessionStats.contextWindow,
+                    estimated: Boolean(sessionStats.contextEstimated),
+                  }
+                : undefined}
+              steps={sessionStats.steps}
+              rounds={sessionStats.rounds}
+              changedFiles={diffTimeline.totalFiles}
+              cost={formatMultiCurrencyCostSummary(sessionStats.sessionCostSummary, costDisplay)}
+              queueCount={messageQueue?.items.length ?? 0}
+              queuePaused={Boolean(messageQueue?.paused)}
+              approvalCount={pendingApprovals.length}
+              handoff={Boolean(browserState?.handoffRequired)}
+              tasks={overviewTasks}
+              onApprovals={() => {
+                if (overlay) toggleRightPanel();
+                requestAnimationFrame(() => {
+                  const card = document.querySelector<HTMLElement>(".approval-card-dock");
+                  card?.scrollIntoView({ block: "nearest" });
+                  card?.focus({ preventScroll: true });
+                });
+              }}
+              onReview={() => setRightTab("review")}
+              onBrowser={() => setRightTab("browser")}
+              onOrchestration={() => setRightTab("orchestration")}
+              onDiff={() => setRightTab("diff")}
+              onFiles={() => setRightTab("files")}
+            />
+          )}
           {/* Tab 1: 代码与 Diff（完整对接 /snapshots 与撤销接口） */}
           {rightTab === "diff" && (
             <>

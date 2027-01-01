@@ -14,6 +14,7 @@ import type {
 } from "../../types/contract";
 import { apiClient } from "../../api/client";
 import { useWorkbench } from "../../stores/workbench";
+import { useUnsavedChangesGuard } from "../../hooks/useUnsavedChangesGuard";
 import { Switch } from "../ui/Switch";
 import { IdeaMcpCard } from "./IdeaMcpCard";
 import {
@@ -126,6 +127,27 @@ export const McpServersTab: React.FC = () => {
   const commandInputRef = useRef<HTMLInputElement | null>(null);
   const urlInputRef = useRef<HTMLInputElement | null>(null);
   const formErrorRef = useRef<HTMLDivElement | null>(null);
+  const formBaselineRef = useRef({
+    name: "", transport: "stdio" as McpTransport, command: "", argsText: "", envText: "",
+    url: "", headersText: "", riskLevel: "L3" as RiskLevel, enabled: true,
+  });
+  const formDirty = formOpen && (
+    name !== formBaselineRef.current.name ||
+    transport !== formBaselineRef.current.transport ||
+    command !== formBaselineRef.current.command ||
+    argsText !== formBaselineRef.current.argsText ||
+    envText !== formBaselineRef.current.envText ||
+    url !== formBaselineRef.current.url ||
+    headersText !== formBaselineRef.current.headersText ||
+    riskLevel !== formBaselineRef.current.riskLevel ||
+    enabled !== formBaselineRef.current.enabled
+  );
+  const confirmLeave = useUnsavedChangesGuard(formDirty, "MCP 服务配置", "settings");
+  useUnsavedChangesGuard(
+    bundleUrl !== (teamBundleConfig?.subscriptionUrl ?? "") || Boolean(pasteJsonText.trim()),
+    "MCP 配置包草稿",
+    "settings",
+  );
 
   // 测试与工具列表折叠状态
   const [testingId, setTestingId] = useState<string | null>(null);
@@ -142,6 +164,11 @@ export const McpServersTab: React.FC = () => {
   };
 
   const openNewForm = () => {
+    const baseline = {
+      name: "", transport: "stdio" as McpTransport, command: "", argsText: "", envText: "",
+      url: "", headersText: "", riskLevel: "L3" as RiskLevel, enabled: true,
+    };
+    formBaselineRef.current = baseline;
     setEditingId(undefined);
     setName("");
     setTransport("stdio");
@@ -158,11 +185,16 @@ export const McpServersTab: React.FC = () => {
   };
 
   const openEditForm = (srv: McpServer) => {
+    const nextArgsText = srv.args?.length === 1 && /\s/u.test(srv.args[0]) ? `"${srv.args[0]}"` : (srv.args ?? []).join("\n");
+    formBaselineRef.current = {
+      name: srv.name, transport: srv.transport, command: srv.command ?? "", argsText: nextArgsText,
+      envText: "", url: srv.url ?? "", headersText: "", riskLevel: srv.riskLevel, enabled: srv.enabled,
+    };
     setEditingId(srv.id);
     setName(srv.name);
     setTransport(srv.transport);
     setCommand(srv.command ?? "");
-    setArgsText(srv.args?.length === 1 && /\s/u.test(srv.args[0]) ? `"${srv.args[0]}"` : (srv.args ?? []).join("\n"));
+    setArgsText(nextArgsText);
     setEnvText("");
     setUrl(srv.url ?? "");
     setHeadersText("");
@@ -333,10 +365,11 @@ export const McpServersTab: React.FC = () => {
             <button
               type="button"
               className="icon-btn"
-              onClick={() => {
+              onClick={() => void confirmLeave().then(confirmed => {
+                if (!confirmed) return;
                 setFormOpen(false);
                 setFormErrors({});
-              }}
+              })}
             >
               取消
             </button>

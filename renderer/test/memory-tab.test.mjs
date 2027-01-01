@@ -49,13 +49,21 @@ function createHookRuntime() {
       };
       return [slot.value, setState];
     },
+    useRef(initial) {
+      const index = cursor++;
+      if (!(index in slots)) slots[index] = { current: initial };
+      return slots[index];
+    },
+    useEffect() {},
   };
 }
 
 const HOOKS_MODULE = `
 const runtime = () => globalThis.__memoryTabHooks;
 export const useState = (...args) => runtime().useState(...args);
-export default { useState };
+export const useRef = (...args) => runtime().useRef(...args);
+export const useEffect = (...args) => runtime().useEffect(...args);
+export default { useState, useRef, useEffect };
 `;
 
 const JSX_MODULE = `
@@ -80,6 +88,16 @@ const VIRTUAL_MODULES = {
   "react/jsx-runtime": JSX_MODULE,
   "../ui/Select": SELECT_MOCK,
   "../../stores/workbench": "export const useWorkbench = () => globalThis.__memoryTabWorkbench;",
+  "../../hooks/useUnsavedChangesGuard": `
+    export const useUnsavedChangesGuard = (dirty, label) => {
+      globalThis.__memoryTabGuardState = { dirty, label };
+      return async () => {
+        if (!globalThis.__memoryTabGuardState?.dirty) return true;
+        globalThis.__memoryTabLeavePrompts += 1;
+        return globalThis.__memoryTabLeaveDecision;
+      };
+    };
+  `,
 };
 
 async function loadMemoryTab(t) {
@@ -157,9 +175,12 @@ test("真实 MemoryTab：编辑与保存按钮使用互异 key，点击编辑进
       toasts.push({ message, tone });
     },
   };
+  globalThis.__memoryTabLeavePrompts = 0;
+  globalThis.__memoryTabLeaveDecision = true;
   t.after(() => {
     delete globalThis.__memoryTabHooks;
     delete globalThis.__memoryTabWorkbench;
+    delete globalThis.__memoryTabGuardState;
   });
 
   runtime.mount(MemoryTab);
@@ -187,21 +208,47 @@ test("真实 MemoryTab：编辑与保存按钮使用互异 key，点击编辑进
   assert.equal(titleInput.props.form, formId);
   assert.equal(titleInput.props.value, "初始标题");
   assert.equal(contentArea.props.value, "初始记忆内容");
+  assert.equal(globalThis.__memoryTabGuardState.dirty, false, "仅打开编辑不应被判定为有未保存修改");
 
-  // 点击「取消」退出编辑态，不调用 updateMemory。
+  // 未改动时点击「取消」直接退出编辑态，不询问也不调用 updateMemory。
   const cancelButton = findAll(runtime.tree, node => node.type === "button" && textContent(node) === "取消")[0];
   assert.ok(cancelButton);
   cancelButton.props.onClick();
+  await Promise.resolve();
   assert.equal(updates.length, 0);
+  assert.equal(globalThis.__memoryTabLeavePrompts, 0, "未改动表单离开不应弹出放弃确认");
   assert.equal(findAll(runtime.tree, node => node.type === "textarea").length, 0, "取消后应退出编辑态");
 
-  // 再次进入编辑态，修改内容并显式提交表单。
+  // 再次进入编辑态，修改后判定为未保存；拒绝离开必须保留输入与编辑态。
   const editButtonAgain = findAll(runtime.tree, node => node.type === "button" && textContent(node) === "编辑")[0];
   editButtonAgain.props.onClick();
   const nextTitle = findAll(runtime.tree, node => node.type === "input" && node.props?.["aria-label"] === "记忆标题")[0];
   const nextContent = findAll(runtime.tree, node => node.type === "textarea")[0];
   nextTitle.props.onChange({ target: { value: "更新后的标题" } });
   nextContent.props.onChange({ target: { value: "更新后的内容" } });
+  assert.equal(globalThis.__memoryTabGuardState.dirty, true, "编辑内容后应提示未保存");
+  globalThis.__memoryTabLeaveDecision = false;
+  const modifiedCancel = findAll(runtime.tree, node => node.type === "button" && textContent(node) === "取消")[0];
+  modifiedCancel.props.onClick();
+  await Promise.resolve();
+  assert.equal(globalThis.__memoryTabLeavePrompts, 1);
+  assert.equal(findAll(runtime.tree, node => node.type === "textarea").length, 1, "继续编辑应保留表单");
+  assert.equal(findAll(runtime.tree, node => node.type === "textarea")[0].props.value, "更新后的内容");
+
+  // 确认放弃后退出，不写入本地记忆；随后重新进入并显式保存。
+  globalThis.__memoryTabLeaveDecision = true;
+  modifiedCancel.props.onClick();
+  await Promise.resolve();
+  assert.equal(globalThis.__memoryTabLeavePrompts, 2);
+  assert.equal(findAll(runtime.tree, node => node.type === "textarea").length, 0);
+  assert.equal(updates.length, 0);
+
+  const editButtonForSave = findAll(runtime.tree, node => node.type === "button" && textContent(node) === "编辑")[0];
+  editButtonForSave.props.onClick();
+  const titleForSave = findAll(runtime.tree, node => node.type === "input" && node.props?.["aria-label"] === "记忆标题")[0];
+  const contentForSave = findAll(runtime.tree, node => node.type === "textarea")[0];
+  titleForSave.props.onChange({ target: { value: "更新后的标题" } });
+  contentForSave.props.onChange({ target: { value: "更新后的内容" } });
   const nextForm = findAll(runtime.tree, node => node.type === "form" && node.props?.id === formId)[0];
   await nextForm.props.onSubmit({ preventDefault() {} });
 

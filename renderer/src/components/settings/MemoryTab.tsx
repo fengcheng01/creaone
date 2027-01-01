@@ -4,9 +4,10 @@
  */
 
 import { Select } from "../ui/Select";
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import type { MemoryItem } from "../../types/contract";
 import { useWorkbench } from "../../stores/workbench";
+import { useUnsavedChangesGuard } from "../../hooks/useUnsavedChangesGuard";
 
 const smallButtonStyle: React.CSSProperties = { padding: "2px 8px", fontSize: "var(--ui-font-xs)" };
 
@@ -25,6 +26,31 @@ export const MemoryTab: React.FC = () => {
   const [editContent, setEditContent] = useState("");
   const [savingEdit, setSavingEdit] = useState(false);
   const [busyMemoryId, setBusyMemoryId] = useState<string | null>(null);
+  const createBaselineRef = useRef<{ title: string; content: string; scope: "user" | "project"; pinned: boolean }>({
+    title: "", content: "", scope: "user", pinned: false,
+  });
+  const editBaselineRef = useRef({ title: "", content: "" });
+  const createDirty = memoryFormOpen && (
+    memTitle !== createBaselineRef.current.title ||
+    memContent !== createBaselineRef.current.content ||
+    memScope !== createBaselineRef.current.scope ||
+    memPinned !== createBaselineRef.current.pinned
+  );
+  const editDirty = Boolean(editingId) && (
+    editTitle !== editBaselineRef.current.title ||
+    editContent !== editBaselineRef.current.content
+  );
+  const confirmCreateLeave = useUnsavedChangesGuard(createDirty, "记忆条目", "settings");
+  const confirmEditLeave = useUnsavedChangesGuard(editDirty, "记忆条目", "settings");
+
+  const openCreateForm = () => {
+    setMemScope("user");
+    setMemTitle("");
+    setMemContent("");
+    setMemPinned(false);
+    createBaselineRef.current = { title: "", content: "", scope: "user", pinned: false };
+    setMemoryFormOpen(true);
+  };
 
   const handleCreateMemory = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -57,6 +83,7 @@ export const MemoryTab: React.FC = () => {
   };
 
   const startEdit = (memory: MemoryItem) => {
+    editBaselineRef.current = { title: memory.title, content: memory.content };
     setEditingId(memory.id);
     setEditTitle(memory.title);
     setEditContent(memory.content);
@@ -103,7 +130,7 @@ export const MemoryTab: React.FC = () => {
           个人记忆跨空间自动注入；项目记忆仅在当前工作空间（
           <code>{activeWorkspace?.name ?? "未选"}</code>）生效。常驻记忆优先注入，停用的记忆保留但不再注入。
         </span>
-        <button type="button" className="btn btn-accent" onClick={() => setMemoryFormOpen(true)}>
+        <button type="button" className="btn btn-accent" onClick={openCreateForm}>
           + 新增记忆
         </button>
       </div>
@@ -112,7 +139,9 @@ export const MemoryTab: React.FC = () => {
         <form className="ext-card" onSubmit={handleCreateMemory} style={{ borderColor: "var(--accent)" }}>
           <div className="ext-top">
             <strong>新增记忆条目</strong>
-            <button type="button" className="icon-btn" onClick={() => setMemoryFormOpen(false)}>
+            <button type="button" className="icon-btn" onClick={() => void confirmCreateLeave().then(confirmed => {
+              if (confirmed) setMemoryFormOpen(false);
+            })}>
               取消
             </button>
           </div>
@@ -223,7 +252,9 @@ export const MemoryTab: React.FC = () => {
                         className="btn btn-subtle"
                         style={smallButtonStyle}
                         disabled={savingEdit}
-                        onClick={() => setEditingId(null)}
+                        onClick={() => void confirmEditLeave().then(confirmed => {
+                          if (confirmed) setEditingId(null);
+                        })}
                       >
                         取消
                       </button>

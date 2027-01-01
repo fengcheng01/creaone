@@ -1,0 +1,102 @@
+import type { SessionOverviewTaskCounts } from "../utils/sessionOverview";
+import "../styles/workbench-stage2.css";
+
+export interface SessionOverviewPanelProps {
+  status: string;
+  attention: boolean;
+  harnessLabel: string;
+  modelLabel: string;
+  workspaceName: string;
+  permissionLabel: string;
+  synced: boolean;
+  context?: { used: number; window: number; estimated: boolean };
+  steps: number;
+  rounds: number;
+  changedFiles: number;
+  cost: string;
+  queueCount: number;
+  queuePaused: boolean;
+  approvalCount: number;
+  handoff: boolean;
+  tasks: SessionOverviewTaskCounts;
+  onApprovals: () => void;
+  onReview: () => void;
+  onBrowser: () => void;
+  onOrchestration: () => void;
+  onDiff: () => void;
+  onFiles: () => void;
+}
+
+export function SessionOverviewPanel({
+  status, attention, harnessLabel, modelLabel, workspaceName, permissionLabel, synced,
+  context, steps, rounds, changedFiles, cost, queueCount, queuePaused, approvalCount,
+  handoff, tasks, onApprovals, onReview, onBrowser, onOrchestration, onDiff, onFiles,
+}: SessionOverviewPanelProps) {
+  const contextRatio = context && context.window > 0
+    ? Math.max(0, Math.min(100, Math.round(context.used / context.window * 100)))
+    : null;
+  return (
+    <section className="session-overview-page" aria-label="当前会话概览">
+      <header className="overview-hero">
+        <div>
+          <span className="overview-eyebrow">当前会话</span>
+          <h3>{status}</h3>
+        </div>
+        <span className={"overview-status-dot " + (attention ? "is-attention" : synced ? "is-ready" : "is-stale")} aria-hidden="true" />
+      </header>
+
+      <div className="overview-identity">
+        <strong>{modelLabel || "默认模型"}</strong>
+        <span>{harnessLabel} · {workspaceName}</span>
+      </div>
+
+      <dl className="overview-facts">
+        <div><dt>已记录步骤</dt><dd>{steps}<small>{rounds > 0 ? " · " + rounds + " 轮" : ""}</small></dd></div>
+        <div><dt>会话变更</dt><dd>{changedFiles}<small> 个文件</small></dd></div>
+        <div><dt>{synced ? "会话费用" : "费用待同步"}</dt><dd>{synced ? cost : "待同步"}</dd></div>
+      </dl>
+
+      <div className="overview-detail-row">
+        <span>权限</span><strong>{permissionLabel}</strong>
+      </div>
+      {context ? (
+        <div className="overview-context">
+          <div><span>上下文</span><strong>{context.estimated ? "约 " : ""}{context.used.toLocaleString()} / {context.window.toLocaleString()}</strong></div>
+          <div className="overview-context-track" role="progressbar" aria-label="上下文占用" aria-valuemin={0} aria-valuemax={100} aria-valuenow={contextRatio ?? 0}>
+            <span style={{ width: (contextRatio ?? 0) + "%" }} />
+          </div>
+        </div>
+      ) : (
+        <div className="overview-detail-row"><span>上下文</span><strong>{synced ? "尚未上报" : "待同步"}</strong></div>
+      )}
+
+      {(approvalCount > 0 || handoff || queueCount > 0 || queuePaused) && (
+        <section className="overview-attention" aria-label="需要处理">
+          <h4>现在需要处理</h4>
+          {approvalCount > 0 && <button type="button" className="overview-action-primary" onClick={onApprovals}>查看待审批操作 <span>{approvalCount} 项</span></button>}
+          {handoff && <button type="button" className="overview-action-primary" onClick={onBrowser}>接管工作浏览器 <span>等待人工操作</span></button>}
+          {queueCount > 0 && <p>{queuePaused ? "队列已暂停" : "等待发送"} · {queueCount} 条</p>}
+        </section>
+      )}
+
+      <section className="overview-section">
+        <h4>会话工具</h4>
+        <div className="overview-links">
+          <button type="button" onClick={onDiff}>查看变更 <span>→</span></button>
+          <button type="button" onClick={onFiles}>打开产物 <span>→</span></button>
+          <button type="button" onClick={onReview}>评审清单 <span>→</span></button>
+          <button type="button" onClick={onOrchestration}>编排与诊断 <span>→</span></button>
+        </div>
+      </section>
+
+      {(tasks.queued + tasks.running + tasks.completed) > 0 && (
+        <section className="overview-section">
+          <h4>协作任务</h4>
+          <div className="overview-task-counts">
+            <span>运行 {tasks.running}</span><span>排队 {tasks.queued}</span><span>已完成 {tasks.completed}</span>
+          </div>
+        </section>
+      )}
+    </section>
+  );
+}

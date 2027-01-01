@@ -7,6 +7,7 @@ import { Select } from "../ui/Select";
 import React, { useState } from "react";
 import type { RightTabType, SceneConfig } from "../../types/contract";
 import { useWorkbench } from "../../stores/workbench";
+import { useUnsavedChangesGuard } from "../../hooks/useUnsavedChangesGuard";
 
 const RIGHT_TAB_OPTIONS: Array<{ value: RightTabType; label: string }> = [
   { value: "diff", label: "代码与 Diff" },
@@ -51,6 +52,18 @@ export const ScenesConfigTab: React.FC = () => {
   // 3. 删除自定义场景二次确认状态
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const editingScene = scenes.find(scene => scene.id === editingSceneId);
+  const createDirty = createOpen && Boolean(
+    newId.trim() || newLabel.trim() || newShortLabel.trim() || newDescription.trim() ||
+    newToolsBadge.trim() || newInstruction.trim()
+  );
+  const editDirty = Boolean(editingScene) && (
+    editLabel !== editingScene?.label || editShortLabel !== editingScene?.shortLabel ||
+    editDescription !== editingScene?.description || editToolsBadge !== editingScene?.toolsBadge ||
+    editRightTab !== editingScene?.defaultRightTab || editInstruction !== editingScene?.instruction
+  );
+  const confirmCreateLeave = useUnsavedChangesGuard(createDirty, "场景模板", "settings");
+  const confirmEditLeave = useUnsavedChangesGuard(editDirty, "场景模板", "settings");
 
   const resetCreateForm = () => {
     setNewId("");
@@ -126,7 +139,17 @@ export const ScenesConfigTab: React.FC = () => {
         <button
           type="button"
           className={`btn ${createOpen ? "btn-subtle" : "btn-accent"}`}
-          onClick={() => setCreateOpen((v) => !v)}
+          onClick={() => {
+            if (!createOpen) {
+              setCreateOpen(true);
+              return;
+            }
+            void confirmCreateLeave().then(confirmed => {
+              if (!confirmed) return;
+              resetCreateForm();
+              setCreateOpen(false);
+            });
+          }}
         >
           {createOpen ? "收起表单" : "＋ 新增自定义场景"}
         </button>
@@ -223,10 +246,11 @@ export const ScenesConfigTab: React.FC = () => {
             <button
               type="button"
               className="btn btn-subtle"
-              onClick={() => {
+              onClick={() => void confirmCreateLeave().then(confirmed => {
+                if (!confirmed) return;
                 resetCreateForm();
                 setCreateOpen(false);
-              }}
+              })}
             >
               取消
             </button>
@@ -315,7 +339,9 @@ export const ScenesConfigTab: React.FC = () => {
                   />
                 </label>
                 <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-                  <button type="button" className="btn btn-subtle" onClick={() => setEditingSceneId(null)}>
+                  <button type="button" className="btn btn-subtle" onClick={() => void confirmEditLeave().then(confirmed => {
+                    if (confirmed) setEditingSceneId(null);
+                  })}>
                     取消
                   </button>
                   <button type="submit" className="btn btn-accent" disabled={savingEdit}>

@@ -4,6 +4,7 @@
 
 import React, { useEffect, useMemo, useState } from "react";
 import { useWorkbench } from "../../stores/workbench";
+import { useUnsavedChangesGuard } from "../../hooks/useUnsavedChangesGuard";
 import {
   formatReleaseNotes,
   formatPlatformLabel,
@@ -58,6 +59,11 @@ export const AboutUpdateTab: React.FC = () => {
       setAutoCheckInput(updateConfig.autoCheckOnStartup);
     }
   }, [updateConfig]);
+  useUnsavedChangesGuard(
+    Boolean(updateConfig) && autoCheckInput !== updateConfig?.autoCheckOnStartup,
+    "更新检查偏好",
+    "settings",
+  );
 
   const currentVersionText = formatVersionTag(
     updateCheckResult?.currentVersion ?? health?.version ?? platformInfo?.version

@@ -4,7 +4,7 @@ import { needsPanelDrawer } from "./utils/sessionOverview";
  * 组装自定义标题栏、三栏工作台、设置弹窗与全局 Toast 容器
  */
 
-import React, { lazy, Suspense, useEffect, useRef, useState } from "react";
+import React, { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { WorkbenchProvider, useWorkbench } from "./stores/workbench";
 import { TitleBar } from "./components/TitleBar";
 import { TaskCenter, TaskCenterMainView } from "./components/TaskCenter";
@@ -30,9 +30,10 @@ const RightPanel = lazy(() => import("./components/RightPanel").then((m) => ({ d
 
 const RIGHT_PANEL_WIDTH_KEY = "creaone:right-panel-width";
 
-function readStoredRightPanelWidth(): number | null {
+function readStoredRightPanelWidth(sessionId?: string): number | null {
   try {
-    const stored = Number(window.localStorage.getItem(RIGHT_PANEL_WIDTH_KEY));
+    const key = sessionId ? RIGHT_PANEL_WIDTH_KEY + ":" + encodeURIComponent(sessionId) : RIGHT_PANEL_WIDTH_KEY;
+    const stored = Number(window.localStorage.getItem(key));
     return Number.isFinite(stored) && stored > 0 ? stored : null;
   } catch {
     return null;
@@ -48,7 +49,8 @@ const WorkbenchShell: React.FC = () => {
     createSession,
     runtimeStatus,
     appShortcuts,
-    osStyle
+    osStyle,
+    activeSession
   } = useWorkbench();
   // 首次展开后保留面板，避免折叠时丢失表格筛选和未提交的编辑。
   const [panelOpened, setPanelOpened] = useState(!rightCollapsed);
@@ -58,7 +60,8 @@ const WorkbenchShell: React.FC = () => {
   const [hidden, setHidden] = useState(false);
   const [narrow, setNarrow] = useState(() => window.matchMedia("(max-width: 1120px)").matches);
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
-  const [rightPanelWidth, setRightPanelWidth] = useState<number | null>(readStoredRightPanelWidth);
+  const [rightPanelWidth, setRightPanelWidth] = useState<number | null>(() => readStoredRightPanelWidth(activeSession?.id));
+  const widthSessionRef = useRef(activeSession?.id);
   const panelResizeRef = useRef<{ pointerId: number; startX: number; width: number } | null>(null);
   const leftCollapsed = hidden || (narrow && !rightCollapsed);
   const panelOverlay = needsPanelDrawer(viewportWidth) && !rightCollapsed && mainView === "chat";
@@ -75,14 +78,28 @@ const WorkbenchShell: React.FC = () => {
     return () => media.removeEventListener("change", resize);
   }, []);
 
+  useLayoutEffect(() => {
+    const sessionId = activeSession?.id;
+    widthSessionRef.current = sessionId;
+    if (!sessionId) return;
+    const stored = readStoredRightPanelWidth(sessionId);
+    if (stored !== null) setRightPanelWidth(stored);
+  }, [activeSession?.id]);
+
   useEffect(() => {
     if (rightPanelWidth === null) return;
     try {
       window.localStorage.setItem(RIGHT_PANEL_WIDTH_KEY, String(rightPanelWidth));
+      if (widthSessionRef.current === activeSession?.id && activeSession?.id) {
+        window.localStorage.setItem(
+          RIGHT_PANEL_WIDTH_KEY + ":" + encodeURIComponent(activeSession.id),
+          String(rightPanelWidth),
+        );
+      }
     } catch {
       // 存储不可用时仍允许本次调整宽度。
     }
-  }, [rightPanelWidth]);
+  }, [rightPanelWidth, activeSession?.id]);
 
   useEffect(() => {
     const updateViewportWidth = () => setViewportWidth(window.innerWidth);
@@ -98,6 +115,9 @@ const WorkbenchShell: React.FC = () => {
     setRightPanelWidth(null);
     try {
       window.localStorage.removeItem(RIGHT_PANEL_WIDTH_KEY);
+      if (activeSession?.id) {
+        window.localStorage.removeItem(RIGHT_PANEL_WIDTH_KEY + ":" + encodeURIComponent(activeSession.id));
+      }
     } catch {
       // 忽略存储不可用。
     }

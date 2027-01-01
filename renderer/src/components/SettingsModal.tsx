@@ -19,6 +19,7 @@ import { OrchestrationTab } from "./settings/OrchestrationTab";
 import { AboutUpdateTab } from "./settings/AboutUpdateTab";
 import { AppearanceTab } from "./settings/AppearanceTab";
 import { ShortcutsTab } from "./settings/ShortcutsTab";
+import { confirmDiscardUnsavedChanges } from "../utils/unsavedChanges";
 
 const MODAL_TABS: Array<{ id: SettingsTabType; label: string; icon: LucideIcon }> = [
   { id: "models", label: "模型服务", icon: KeyRound },
@@ -86,6 +87,17 @@ export const SettingsModal: React.FC = () => {
 
   if (!settingsOpen) return null;
 
+  const requestClose = async () => {
+    if (await confirmDiscardUnsavedChanges("settings")) closeSettings();
+  };
+  const requestTab = async (next: SettingsTabType) => {
+    if (next === settingsTab) return;
+    if (await confirmDiscardUnsavedChanges("settings")) {
+      setSettingsTab(next);
+      setQuery("");
+    }
+  };
+
   const matches = MODAL_TABS.filter(tab =>
     [tab.label, MODAL_TAB_DESCS[tab.id], SEARCH_ALIASES[tab.id]].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
   const currentTabMeta = MODAL_TABS.find((t) => t.id === settingsTab) ?? MODAL_TABS[0];
@@ -97,10 +109,10 @@ export const SettingsModal: React.FC = () => {
       aria-labelledby="settings-title"
       onCancel={(event) => {
         event.preventDefault();
-        closeSettings();
+        void requestClose();
       }}
       onClick={(event) => {
-        if (event.target === event.currentTarget) closeSettings();
+        if (event.target === event.currentTarget) void requestClose();
       }}
     >
       <div className={`modal-shell${settingsTab === "harnesses" ? " is-harness-settings" : ""}`}>
@@ -129,7 +141,7 @@ export const SettingsModal: React.FC = () => {
                 type="button"
                 className={`modal-tab ${settingsTab === tab.id ? "active" : ""}`}
                 aria-current={settingsTab === tab.id ? "page" : undefined}
-                onClick={() => { setSettingsTab(tab.id); setQuery(""); }}
+                onClick={() => void requestTab(tab.id)}
               >
                 <tab.icon size={15} /><span>{tab.label}</span>
                 {tab.id === "about" && updateCheckResult?.hasUpdate && (
@@ -147,7 +159,7 @@ export const SettingsModal: React.FC = () => {
               <span className="modal-head-title">{currentTabMeta.label}</span>
               <span className="modal-head-desc">{MODAL_TAB_DESCS[currentTabMeta.id]}</span>
             </div>
-            <button type="button" className="icon-btn" aria-label="关闭设置" onClick={closeSettings}>
+            <button type="button" className="icon-btn" aria-label="关闭设置" onClick={() => void requestClose()}>
               <X size={17} />
             </button>
           </div>

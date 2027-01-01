@@ -14,6 +14,7 @@ import {
 } from "../../types/contract";
 import { computeSkillSourceCounts } from "../../utils/skills";
 import { useWorkbench } from "../../stores/workbench";
+import { useUnsavedChangesGuard } from "../../hooks/useUnsavedChangesGuard";
 import { Switch } from "../ui/Switch";
 
 type SkillSourceFilter = "all" | "builtin" | "discovered" | "local";
@@ -71,6 +72,17 @@ export const PluginsSkillsTab: React.FC = () => {
   const [skillScene, setSkillScene] = useState<SceneType>("coding");
   const [skillContentMd, setSkillContentMd] = useState("");
   const [savingSkill, setSavingSkill] = useState(false);
+  const skillBaselineRef = useRef({ name: "", scene: "coding" as SceneType, contentMd: "" });
+  const skillDirty = skillFormOpen && (
+    skillName !== skillBaselineRef.current.name ||
+    skillScene !== skillBaselineRef.current.scene ||
+    skillContentMd !== skillBaselineRef.current.contentMd
+  );
+  const confirmLeave = useUnsavedChangesGuard(
+    skillDirty,
+    "自定义 Skill",
+    "settings",
+  );
 
   // 本机 Skill 扫描、筛选与搜索状态
   const [scanningSkills, setScanningSkills] = useState(false);
@@ -102,16 +114,19 @@ export const PluginsSkillsTab: React.FC = () => {
   }, [skills, sourceFilter, skillSearch]);
 
   const openNewSkillForm = () => {
+    const nextContent = "# 自定义工作法\n\n1. 先梳理现状与边界条件\n2. 给出可验证的修改方案\n";
+    skillBaselineRef.current = { name: "", scene: "coding", contentMd: nextContent };
     setEditingSkillId(undefined);
     setSkillName("");
     setSkillScene("coding");
-    setSkillContentMd("# 自定义工作法\n\n1. 先梳理现状与边界条件\n2. 给出可验证的修改方案\n");
+    setSkillContentMd(nextContent);
     setSkillFormOpen(true);
   };
 
   const openEditSkillForm = (skillId: string) => {
     const found = skills.find((s) => s.id === skillId);
     if (!found) return;
+    skillBaselineRef.current = { name: found.name, scene: found.scene, contentMd: found.contentMd };
     setEditingSkillId(found.id);
     setSkillName(found.name);
     setSkillScene(found.scene);
@@ -249,7 +264,9 @@ export const PluginsSkillsTab: React.FC = () => {
         <form className="ext-card" onSubmit={handleSaveSkill} style={{ borderColor: "var(--accent)" }}>
           <div className="ext-top">
             <strong>{editingSkillId ? "编辑自定义 Skill" : "新建本地自定义 Skill"}</strong>
-            <button type="button" className="icon-btn" onClick={() => setSkillFormOpen(false)}>
+            <button type="button" className="icon-btn" onClick={() => void confirmLeave().then(confirmed => {
+              if (confirmed) setSkillFormOpen(false);
+            })}>
               取消
             </button>
           </div>

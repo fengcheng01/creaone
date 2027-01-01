@@ -179,7 +179,18 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
   const [narrowStep, setNarrowStep] = useState<"groups" | "models">("groups");
   const [kbIndex, setKbIndex] = useState(0);
   const [hoveredDetail, setHoveredDetail] = useState<string>("");
+  const [reasoningPreview, setReasoningPreview] = useState<ReasoningLevel>(reasoningLevel);
   const [specsByKey, setSpecsByKey] = useState<Record<string, UnifiedModelSpecItem>>({});
+
+  useEffect(() => {
+    if (open) setReasoningPreview(reasoningLevel);
+  }, [open, reasoningLevel, browsingHarnessId, selectedHarnessModelId, selectedHarnessModelSource]);
+
+  const effectiveReasoningPreview: ReasoningLevel =
+    reasoningPreview === "auto" || supportedReasoningLevels.includes(reasoningPreview as Exclude<ReasoningLevel, "auto">)
+      ? reasoningPreview
+      : "auto";
+  const reasoningPreviewDirty = effectiveReasoningPreview !== reasoningLevel;
   // 弹层打开时非阻塞加载最新统一规格与价格，仅用于悬停详情，不占据主界面宽度。
   useEffect(() => {
     if (!open) return;
@@ -1174,21 +1185,25 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
             <span className="model-popover-reasoning-label">推理强度</span>
             <div className="model-popover-reasoning-pills" onKeyDown={focusAdjacentButton}>
               {(["auto", ...supportedReasoningLevels] as ReasoningLevel[]).map((level) => {
-                const active = reasoningLevel === level;
+                const active = effectiveReasoningPreview === level;
                 return (
                   <button
                     key={level}
                     type="button"
                     aria-pressed={active}
+                    aria-label={REASONING_LABELS[level] + "，预览"}
                     className={`model-popover-reasoning-pill ${active ? "active" : ""}`}
                     title={REASONING_OPTION_LABELS[level]}
-                    onClick={() => setReasoningLevel(level)}
+                    onClick={() => setReasoningPreview(level)}
                   >
                     {REASONING_LABELS[level]}
                   </button>
                 );
               })}
             </div>
+            {reasoningPreviewDirty && (
+              <span className="reasoning-preview-note">仅预览</span>
+            )}
           </div>
         ) : browsingHarnessId !== activeHarness ? (
           <span className="dual-em-foot-note handoff">
@@ -1209,6 +1224,20 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
           管理模型 ›
         </button>
       </div>
+      {reasoningPreviewDirty && (
+        <div className="reasoning-apply-bar" role="status">
+          <span>将推理强度设为「{REASONING_LABELS[effectiveReasoningPreview]}」，应用到下一轮</span>
+          <button type="button" className="btn btn-subtle" onClick={() => setReasoningPreview(reasoningLevel)}>取消</button>
+          <button
+            type="button"
+            className="btn btn-accent"
+            onClick={() => {
+              setReasoningLevel(effectiveReasoningPreview);
+              setReasoningPreview(effectiveReasoningPreview);
+            }}
+          >应用</button>
+        </div>
+      )}
     </div>,
         document.body
       )}

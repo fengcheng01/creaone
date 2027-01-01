@@ -24,6 +24,8 @@ import {
 } from "lucide-react";
 import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
+import { useUnsavedChangesGuard } from "../hooks/useUnsavedChangesGuard";
+import { confirmDiscardUnsavedChanges } from "../utils/unsavedChanges";
 import { createLiveOpenHandler } from "../utils/projectControlLive";
 import type {
   AssistantActionDraft,
@@ -246,6 +248,30 @@ function AssistantSettingsDialog({
   const [proactiveEnabled, setProactiveEnabled] = useState(profile.proactiveEnabled);
   const [memoryUpkeepEnabled, setMemoryUpkeepEnabled] = useState(profile.memoryUpkeepEnabled);
   const [saving, setSaving] = useState(false);
+  const chosenDefault = modelChoices.find((item) => item.value === defaultModelValue) ?? modelChoices[0];
+  const chosenDefaultSpec: AssistantEngineSpec = chosenDefault?.spec ?? {
+    harnessId: defaultHarnessId,
+    providerId: "",
+    modelId: "",
+    modelSource: "default",
+  };
+  const snap = initialSnapshotRef.current;
+  const settingsDirty =
+    name.trim() !== snap.name || stylePrompt.trim() !== snap.stylePrompt ||
+    permissionCap !== snap.permissionCap ||
+    authorizedIds.length !== snap.authorizedWorkspaceIds.length ||
+    authorizedIds.some((id) => !snap.authorizedWorkspaceIds.includes(id)) ||
+    chosenDefaultSpec.harnessId !== snap.defaultHarnessId ||
+    chosenDefaultSpec.providerId !== snap.defaultProviderId ||
+    chosenDefaultSpec.modelId !== snap.defaultModelId ||
+    chosenDefaultSpec.modelSource !== snap.defaultModelSource ||
+    ambientMemoryEnabled !== snap.ambientMemoryEnabled ||
+    proactiveEnabled !== snap.proactiveEnabled ||
+    memoryUpkeepEnabled !== snap.memoryUpkeepEnabled;
+  useUnsavedChangesGuard(settingsDirty, "个人助手设置", "assistant-settings");
+  const requestClose = async () => {
+    if (await confirmDiscardUnsavedChanges("assistant-settings")) onClose();
+  };
 
   const toggleWorkspace = (id: string) => {
     setAuthorizedIds((prev) =>
@@ -308,11 +334,13 @@ function AssistantSettingsDialog({
   };
 
   return (
-    <div className="modal-backdrop" role="presentation" onClick={(e) => e.target === e.currentTarget && onClose()}>
+    <div className="modal-backdrop" role="presentation" onClick={(e) => {
+      if (e.target === e.currentTarget) void requestClose();
+    }}>
       <section className="pa-dialog" role="dialog" aria-modal="true" aria-label="个人助手设置">
         <header className="pa-dialog-head">
           <h3>助手设置 · {profile.name}</h3>
-          <button type="button" className="pa-icon-btn" aria-label="关闭设置" onClick={onClose}>
+          <button type="button" className="pa-icon-btn" aria-label="关闭设置" onClick={() => void requestClose()}>
             <X size={16} />
           </button>
         </header>
@@ -457,7 +485,7 @@ function AssistantSettingsDialog({
             </div>
           </div>
           <footer className="pa-dialog-foot">
-            <button type="button" className="btn btn-subtle" onClick={onClose}>取消</button>
+            <button type="button" className="btn btn-subtle" onClick={() => void requestClose()}>取消</button>
             <button type="submit" className="btn btn-accent" disabled={saving}>{saving ? "保存中…" : "保存设置"}</button>
           </footer>
         </form>
@@ -503,6 +531,32 @@ export function PersonalAssistantPage() {
   const [newTopicTitle, setNewTopicTitle] = useState("");
   const [newTopicWorkspaceId, setNewTopicWorkspaceId] = useState("");
   const [selectedDraftWorkspace, setSelectedDraftWorkspace] = useState<Record<string, string>>({});
+  const editingMemoryBaselineRef = useRef<{ title: string; content: string; kind: AssistantMemoryKind } | null>(null);
+  const editingMemoryDirty = Boolean(
+    editingMemory && editingMemoryBaselineRef.current && (
+      editingMemory.title !== editingMemoryBaselineRef.current.title ||
+      editingMemory.content !== editingMemoryBaselineRef.current.content ||
+      editingMemory.kind !== editingMemoryBaselineRef.current.kind
+    ),
+  );
+  const pageDraftsDirty = Boolean(newMemoryTitle.trim() || newMemoryContent.trim() || newTopicTitle.trim());
+  useUnsavedChangesGuard(pageDraftsDirty, "助手记忆或话题草稿", "assistant-page");
+  const confirmEditMemoryLeave = useUnsavedChangesGuard(editingMemoryDirty, "助手记忆编辑", "assistant-page");
+  const beginEditMemory = async (memory: { id: string; title: string; content: string; kind: AssistantMemoryKind; revision: number }) => {
+    if (editingMemoryDirty && !(await confirmEditMemoryLeave())) return;
+    editingMemoryBaselineRef.current = { title: memory.title, content: memory.content, kind: memory.kind };
+    setEditingMemory(memory);
+  };
+  const requestAssistantTab = async (next: typeof tab) => {
+    if (next === tab) return;
+    if (!(await confirmDiscardUnsavedChanges("assistant-page"))) return;
+    editingMemoryBaselineRef.current = null;
+    setEditingMemory(null);
+    setNewMemoryTitle("");
+    setNewMemoryContent("");
+    setNewTopicTitle("");
+    setTab(next);
+  };
   const refreshTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
   // G07：严格分离全页刷新版本（loadAllSeqRef）与单任务刷新版本（taskSeqRef / taskVersionByIdRef），避免单任务事件吞掉全页新草案。
@@ -774,6 +828,7 @@ export function PersonalAssistantPage() {
         title: editingMemory.title.trim(),
         content: editingMemory.content.trim(),
       });
+      editingMemoryBaselineRef.current = null;
       setEditingMemory(null);
       pushToast("记忆已更新");
       await loadMemoriesOnly(memoryQuery);
@@ -895,16 +950,16 @@ export function PersonalAssistantPage() {
       )}
 
       <div className="pa-tabs" onKeyDown={focusAdjacentButton} role="tablist" aria-label="个人助手空间">
-        <button type="button" role="tab" className="pa-tab" aria-selected={tab === "topics"} onClick={() => setTab("topics")}>
+        <button type="button" role="tab" className="pa-tab" aria-selected={tab === "topics"} onClick={() => void requestAssistantTab("topics")}>
           <MessageSquare size={14} aria-hidden="true" /> 话题与底座 ({topics.length})
         </button>
-        <button type="button" role="tab" className="pa-tab" aria-selected={tab === "memory"} onClick={() => setTab("memory")}>
+        <button type="button" role="tab" className="pa-tab" aria-selected={tab === "memory"} onClick={() => void requestAssistantTab("memory")}>
           <Sparkles size={14} aria-hidden="true" /> 记忆 ({memories.length})
         </button>
-        <button type="button" role="tab" className="pa-tab" aria-selected={tab === "watches"} onClick={() => setTab("watches")}>
+        <button type="button" role="tab" className="pa-tab" aria-selected={tab === "watches"} onClick={() => void requestAssistantTab("watches")}>
           <Clock3 size={14} aria-hidden="true" /> 跟进与提醒 ({watches.length})
         </button>
-        <button type="button" role="tab" className="pa-tab" aria-selected={tab === "drafts"} onClick={() => setTab("drafts")}>
+        <button type="button" role="tab" className="pa-tab" aria-selected={tab === "drafts"} onClick={() => void requestAssistantTab("drafts")}>
           <CheckCircle2 size={14} aria-hidden="true" /> 活动与待确认 {pendingDraftCount > 0 ? `(${pendingDraftCount})` : ""}
         </button>
       </div>
@@ -1099,7 +1154,15 @@ export function PersonalAssistantPage() {
                                 />
                                 <div className="pa-row-actions">
                                   <button type="button" className="btn btn-accent" onClick={() => void handleSaveEditMemory()}>保存</button>
-                                  <button type="button" className="btn btn-subtle" onClick={() => setEditingMemory(null)}>取消</button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-subtle"
+                                    onClick={() => void confirmEditMemoryLeave().then(confirmed => {
+                                      if (!confirmed) return;
+                                      editingMemoryBaselineRef.current = null;
+                                      setEditingMemory(null);
+                                    })}
+                                  >取消</button>
                                 </div>
                               </div>
                             ) : (
@@ -1120,7 +1183,7 @@ export function PersonalAssistantPage() {
                                   <button
                                     type="button"
                                     className="btn btn-subtle"
-                                    onClick={() => setEditingMemory({ id: mem.id, title: mem.title, content: mem.content, kind: mem.kind, revision: mem.revision })}
+                                    onClick={() => void beginEditMemory(mem)}
                                   >
                                     编辑
                                   </button>

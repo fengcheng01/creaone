@@ -84,10 +84,12 @@ window.runAttentionUxScenarios = async () => {
   // 问题 2：普通待审批时，草稿保留，发送、排队与引导行为一致暂停。
   check(all(".approval-dock-wrap .approval-card").length === 1, "底部只有单一停靠审批卡");
   const tabs = all(".right-tabs .right-tab");
-  tabs[0].focus();
-  tabs[0].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true, cancelable: true }));
-  check(document.activeElement === tabs.at(-1), "工作面板方向键可循环定位");
-  check(tabs[0].getAttribute("aria-pressed") === "true", "只移动焦点不自动切换面板");
+  const activeTab = tabs.find(tab => tab.getAttribute("aria-pressed") === "true");
+  activeTab.focus();
+  activeTab.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true, cancelable: true }));
+  const previousTab = tabs[(tabs.indexOf(activeTab) - 1 + tabs.length) % tabs.length];
+  check(document.activeElement === previousTab, "工作面板方向键可循环定位");
+  check(activeTab.getAttribute("aria-pressed") === "true", "只移动焦点不自动切换面板");
   check(find(".session-overview summary span")?.textContent === "待审批", "概览状态匹配审批卡");
   const approvalJump = find(".session-overview button.btn");
   check(approvalJump?.textContent.includes("待确认"), "会话概览提供审批定位入口");

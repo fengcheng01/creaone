@@ -1,0 +1,81 @@
+.session-overview-page {
+  display: grid;
+  gap: 16px;
+  padding: 4px 2px 24px;
+}
+
+.right-more-wrap { position: relative; }
+.right-more-trigger .tab-indicator { margin-left: 1px; }
+.right-tools-menu {
+  position: absolute;
+  top: calc(100% + 5px);
+  right: 0;
+  z-index: 24;
+  display: grid;
+  min-width: 172px;
+  padding: 5px;
+  border: 1px solid var(--border-strong);
+  border-radius: 11px;
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-md);
+}
+.right-tools-menu .right-tab {
+  width: 100%;
+  height: 34px;
+  justify-content: space-between;
+  padding-inline: 10px;
+  text-align: left;
+}
+.right-tools-menu .right-tab.active { background: var(--accent-soft); }
+
+.overview-hero,
+.overview-identity,
+.overview-detail-row,
+.overview-context > div:first-child {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.overview-hero h3 { margin: 3px 0 0; font-size: 20px; letter-spacing: -0.02em; }
+.overview-eyebrow { color: var(--text-muted); font-size: var(--ui-font-xs); }
+.overview-status-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--text-muted); box-shadow: 0 0 0 5px color-mix(in srgb, var(--text-muted) 14%, transparent); }
+.overview-status-dot.is-ready { background: var(--accent); }
+.overview-status-dot.is-attention { background: #d58a29; }
+.overview-status-dot.is-stale { background: var(--text-muted); }
+
+.overview-identity { display: grid; justify-content: stretch; gap: 3px; padding: 12px 14px; border: 1px solid var(--border-hairline); border-radius: 12px; background: var(--bg-shell); }
+.overview-identity strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--ui-font-size); }
+.overview-identity span { color: var(--text-secondary); font-size: var(--ui-font-detail); }
+
+.overview-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 0; }
+.overview-facts > div { display: grid; align-content: space-between; min-height: 76px; padding: 10px 12px; border: 1px solid var(--border-hairline); border-radius: 10px; }
+.overview-facts dt { color: var(--text-secondary); font-size: var(--ui-font-xs); }
+.overview-facts dd { margin: 4px 0 0; font-size: 17px; font-weight: 650; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.overview-facts small { color: var(--text-secondary); font-size: 11px; font-weight: 450; }
+
+.overview-detail-row { min-height: 34px; color: var(--text-secondary); font-size: var(--ui-font-detail); }
+.overview-detail-row strong { color: var(--text-primary); font-weight: 550; }
+.overview-context { display: grid; gap: 7px; font-size: var(--ui-font-detail); }
+.overview-context-track { height: 4px; overflow: hidden; border-radius: 99px; background: var(--border-hairline); }
+.overview-context-track span { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width 180ms var(--ease-standard); }
+
+.overview-attention { display: grid; gap: 8px; padding: 12px; border: 1px solid color-mix(in srgb, #d58a29 35%, var(--border-hairline)); border-radius: 12px; background: color-mix(in srgb, #d58a29 7%, var(--bg-panel)); }
+.overview-attention h4,
+.overview-section h4 { margin: 0; font-size: var(--ui-font-xs); color: var(--text-secondary); font-weight: 550; }
+.overview-attention p { margin: 0; color: var(--text-secondary); font-size: var(--ui-font-detail); }
+.overview-action-primary { display: flex; justify-content: space-between; gap: 10px; padding: 9px 10px; border: 1px solid var(--border-hairline); border-radius: 8px; background: var(--bg-panel); color: var(--text-primary); cursor: pointer; text-align: left; }
+.overview-action-primary:hover { border-color: var(--accent); }
+.overview-action-primary span { color: var(--text-secondary); }
+.overview-section { display: grid; gap: 8px; }
+.overview-links { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.overview-links button { display: flex; justify-content: space-between; padding: 9px 10px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--text-primary); cursor: pointer; text-align: left; }
+.overview-links button:hover { background: var(--bg-shell); border-color: var(--border-hairline); }
+.overview-links span { color: var(--text-muted); }
+.overview-task-counts { display: flex; flex-wrap: wrap; gap: 6px; }
+.overview-task-counts span { padding: 3px 8px; border-radius: 99px; background: var(--bg-shell); color: var(--text-secondary); font-size: var(--ui-font-xs); }
+
+@media (prefers-reduced-motion: reduce) {
+  .overview-context-track span { transition: none; }
+}

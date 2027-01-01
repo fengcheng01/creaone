@@ -18,6 +18,7 @@ import type {
 } from "../../types/contract";
 import { apiClient } from "../../api/client";
 import { useWorkbench } from "../../stores/workbench";
+import { useUnsavedChangesGuard } from "../../hooks/useUnsavedChangesGuard";
 import { resolveHarnessDisplayMeta } from "../../utils/harness";
 import { Switch } from "../ui/Switch";
 import {
@@ -127,6 +128,7 @@ export const OrchestrationTab: React.FC = () => {
     () => JSON.stringify(draft) !== JSON.stringify(orchestrationProfile),
     [draft, orchestrationProfile]
   );
+  useUnsavedChangesGuard(isDirty, "多 Agent 编排规则", "settings");
 
   const handleSelectPreset = (preset: OrchestrationPreset) => {
     setDraft((prev) => applyOrchestrationPreset(prev, preset));
