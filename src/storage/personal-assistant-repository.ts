@@ -30,7 +30,7 @@ import {
   type AssistantWatchPatch,
   type AssistantWatchTriggerResult,
 } from '../shared/personal-assistant.ts';
-import { nextScheduleDue, type ScheduleRule } from '../shared/project-control.ts';
+import { nextScheduleDue, type AcceptanceCriterion, type ScheduleRule } from '../shared/project-control.ts';
 import type { Store } from './db.ts';
 
 const nowIso = () => new Date().toISOString();
@@ -252,6 +252,28 @@ export function normalizeOptionalText(value: unknown): string | null {
   return trimmed ? trimmed : null;
 }
 
+/** 将助手提供的验收文本固化为全新未验证清单，禁止在创建时带入既有结论或证据。 */
+function normalizeAssistantAcceptanceCriteria(value: unknown): AcceptanceCriterion[] {
+  if (!Array.isArray(value)) return [];
+  return value.slice(0, 50).flatMap((item, index) => {
+    const text = typeof item === 'string'
+      ? item.trim()
+      : item && typeof item === 'object' && typeof (item as { text?: unknown }).text === 'string'
+        ? (item as { text: string }).text.trim()
+        : '';
+    if (!text) return [];
+    const required = typeof item === 'object' && item !== null
+      && (item as { required?: unknown }).required === false ? false : true;
+    return [{
+      id: `assistant-criterion-${index + 1}`,
+      text,
+      required,
+      status: 'unverified' as const,
+      evidenceRefs: [],
+    }];
+  });
+}
+
 /** 计算个人助手工具自动幂等键摘要（与 assistant-tools.ts 单一来源共用，用于旧库无 _originWorkspaceId 等价证明）。 */
 export function computeProjectTaskAutoDigest(fields: {
   topicId: string | null;
@@ -263,6 +285,7 @@ export function computeProjectTaskAutoDigest(fields: {
   modelSource: string | null;
   reasoning: string | null;
   description: string;
+  acceptanceCriteria?: string[];
 }): string {
   const canonical = stableJson(fields);
   return createHash('sha256').update(canonical).digest('hex').slice(0, 24);
@@ -277,6 +300,7 @@ export interface ProjectTaskDigestCore {
   modelId: string | null;
   modelSource: string | null;
   reasoning: string | null;
+  acceptanceCriteria?: string[];
 }
 
 /**
@@ -327,6 +351,7 @@ export function enumerateProjectTaskEquivalentDigests(
           modelSource: normalizedModelSource,
           reasoning: normalizedReasoning,
           description: desc,
+          ...(core.acceptanceCriteria?.length ? { acceptanceCriteria: core.acceptanceCriteria } : {}),
         });
         if (seen.has(digest)) continue;
         seen.add(digest);
@@ -373,6 +398,7 @@ interface ProjectTaskOriginCore {
   modelId: string | null;
   modelSource: string | null;
   reasoning: string | null;
+  acceptanceCriteria?: string[];
   hasOriginWs: boolean;
   hasOriginDesc: boolean;
   effectiveDescription: string;
@@ -407,6 +433,8 @@ function extractProjectTaskOriginCore(rec: {
     : (typeof rec.payload.description === 'string' ? rec.payload.description : '');
   const trimmedRaw = rawDescription.trim();
   const trimmedTitle = rec.title.trim();
+  const acceptanceCriteria = normalizeAssistantAcceptanceCriteria(rec.payload.acceptanceCriteria)
+    .map(item => item.text);
   // L02：凡正文与标题等价（包括未填描述与显式将标题填入正文），均允许兼容历史空正文自动键。
   const allowEmptyLegacyDesc = Boolean(
     parsedKey
@@ -428,6 +456,7 @@ function extractProjectTaskOriginCore(rec: {
     modelId: pickStr('_originModelId', 'modelId'),
     modelSource: pickStr('_originModelSource', 'modelSource'),
     reasoning: pickStr('_originReasoning', 'reasoning'),
+    ...(acceptanceCriteria.length ? { acceptanceCriteria } : {}),
     hasOriginWs,
     hasOriginDesc,
     effectiveDescription,
@@ -536,6 +565,7 @@ function areProjectTaskDraftsEquivalent(
     || coreA.modelId !== coreB.modelId
     || coreA.modelSource !== coreB.modelSource
     || coreA.reasoning !== coreB.reasoning
+    || stableJson(coreA.acceptanceCriteria ?? []) !== stableJson(coreB.acceptanceCriteria ?? [])
   ) {
     return false;
   }
@@ -3512,6 +3542,7 @@ export class PersonalAssistantRepository {
                   && draftCore.modelId === coreB.modelId
                   && draftCore.modelSource === coreB.modelSource
                   && draftCore.reasoning === coreB.reasoning
+              && stableJson(draftCore.acceptanceCriteria ?? []) === stableJson(coreB.acceptanceCriteria ?? [])
                   && draftCore.effectiveDescription === coreB.effectiveDescription;
                 if (!sameCore) return false;
                 const otherSource = classifyLegacyProjectTaskKeySource(other, r, {
@@ -3618,6 +3649,7 @@ export class PersonalAssistantRepository {
               && draftCore.modelId === coreB.modelId
               && draftCore.modelSource === coreB.modelSource
               && draftCore.reasoning === coreB.reasoning
+              && stableJson(draftCore.acceptanceCriteria ?? []) === stableJson(coreB.acceptanceCriteria ?? [])
               && draftCore.effectiveDescription === coreB.effectiveDescription
             );
           });
@@ -3767,6 +3799,8 @@ export class PersonalAssistantRepository {
     const reasoning = mergedPayload.reasoning === 'auto' || mergedPayload.reasoning === 'low'
       || mergedPayload.reasoning === 'medium' || mergedPayload.reasoning === 'high'
       ? mergedPayload.reasoning : profile.defaultReasoning;
+    const acceptanceCriteria = normalizeAssistantAcceptanceCriteria(mergedPayload.acceptanceCriteria);
+    const acceptanceCriteriaJson = JSON.stringify(acceptanceCriteria);
     // R05：显式 autoStart === false 时仅创建待办任务卡，绝不生成可投递的 run 或 outbox。
     if (!shouldAutoStart) {
       this.store.run(
@@ -3774,9 +3808,9 @@ export class PersonalAssistantRepository {
           id, workspace_id, title, description, priority, status, assignee_kind, assignee_id,
           active_run_id, linked_session_id, acceptance_criteria_json, source_kind, source_ref,
           dedupe_key, revision, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, 'normal', 'todo', 'agent', ?, NULL, NULL, '[]', 'assistant', ?, ?, 1, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, 'normal', 'todo', 'agent', ?, NULL, NULL, ?, 'assistant', ?, ?, 1, ?, ?)`,
         taskId, targetWorkspaceId, draft.title, description,
-        harnessId, draft.id, draft.idempotencyKey, now, now,
+        harnessId, acceptanceCriteriaJson, draft.id, draft.idempotencyKey, now, now,
       );
       this.store.run(
         `INSERT INTO project_task_events(id, task_id, kind, message, metadata_json, created_at)
@@ -3806,9 +3840,9 @@ export class PersonalAssistantRepository {
         id, workspace_id, title, description, priority, status, assignee_kind, assignee_id,
         active_run_id, linked_session_id, acceptance_criteria_json, source_kind, source_ref,
         dedupe_key, revision, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, 'normal', 'queued', 'agent', ?, ?, NULL, '[]', 'assistant', ?, ?, 1, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, 'normal', 'queued', 'agent', ?, ?, NULL, ?, 'assistant', ?, ?, 1, ?, ?)`,
       taskId, targetWorkspaceId, draft.title, description,
-      harnessId, runId, draft.id, draft.idempotencyKey, now, now,
+      harnessId, runId, acceptanceCriteriaJson, draft.id, draft.idempotencyKey, now, now,
     );
     this.store.run(
       `INSERT INTO project_task_events(id, task_id, kind, message, metadata_json, created_at)
@@ -3885,6 +3919,7 @@ export class PersonalAssistantRepository {
       description: input.description,
       autoStart: input.autoStart,
       directExecute: true,
+      ...(input.acceptanceCriteria.length ? { acceptanceCriteria: input.acceptanceCriteria } : {}),
       ...(input.harnessId ? { harnessId: input.harnessId } : {}),
       ...(input.providerId ? { providerId: input.providerId } : {}),
       ...(input.modelId ? { modelId: input.modelId } : {}),
@@ -4050,6 +4085,7 @@ export class PersonalAssistantRepository {
       primaryKey: string;
       legacyKeys: Array<{ key: string; descriptionValue: string; directFlag: boolean }>;
       summaryForDraft: string;
+      acceptanceCriteria?: string[];
       harnessId?: string;
       providerId?: string;
       modelId?: string;
@@ -4073,6 +4109,9 @@ export class PersonalAssistantRepository {
     const normalizedReasoning = normalizeOptionalText(input.reasoning) as 'auto' | 'low' | 'medium' | 'high' | null;
     const enginePayload: Record<string, unknown> = {
       description: input.effectiveDescription,
+      ...(input.acceptanceCriteria?.length
+        ? { acceptanceCriteria: normalizeAssistantAcceptanceCriteria(input.acceptanceCriteria) }
+        : {}),
       ...(normalizedHarnessId ? { harnessId: normalizedHarnessId } : {}),
       ...(normalizedProviderId ? { providerId: normalizedProviderId } : {}),
       ...(normalizedModelId ? { modelId: normalizedModelId } : {}),

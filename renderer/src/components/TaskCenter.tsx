@@ -24,6 +24,10 @@ import {
 } from "../../../common/task-history";
 import { apiClient } from "../api/client";
 import { rememberTaskFocus } from "../utils/taskFocus";
+import {
+  confirmLeaveStudio as confirmRegisteredLeaveStudio,
+  hasStudioLeaveHandler,
+} from "../utils/studioLeaveGuard";
 import { useWorkbench } from "../stores/workbench";
 import { useWorkbenchWindowState } from "../stores/workbenchVisibility";
 import { formatStepTime } from "../utils/chatUi";
@@ -249,6 +253,7 @@ export function TaskCenterMainView() {
 
 export async function confirmLeaveStudio(): Promise<boolean> {
   if (!document.querySelector('.studio-root[data-unsaved="true"]')) return true;
+  if (hasStudioLeaveHandler()) return confirmRegisteredLeaveStudio();
   return confirmAction({
     title: "放弃未保存的修改？",
     description: "编排有尚未保存的修改。确定放弃修改并离开吗？",
@@ -312,6 +317,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     selectSession, openOrchestratorStudio, openDagStudio, setMainView, pushToast, rightCollapsed, setRightTab,
     toggleRightPanel } = useWorkbench();
   const [rows, setRows] = useState<SessionActivity[]>([]);
+  const [activitySyncedAt, setActivitySyncedAt] = useState<string | null>(null);
   const [dismissed, setDismissed] = useState<DismissedTaskAttention>(() => readDismissedTaskAttention());
   const [stale, setStale] = useState(false);
   const [visible, setVisible] = useState(false);
@@ -444,8 +450,8 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     if (!online) {
-      activityLoadedRef.current = false;
-      setRows([]);
+      // 保留最近一次成功同步的任务快照；界面会明确标为离线结果，连接恢复后自动替换。
+      if (activityLoadedRef.current) setStale(true);
       return;
     }
     // 窗口隐藏后不拉取完整活动列表；待审批提醒改由主进程按运行时事件独立发送。
@@ -465,6 +471,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
         if (disposed) return;
         activityLoadedRef.current = true;
         setStale(false);
+        setActivitySyncedAt(new Date().toISOString());
         setRows((prev) => JSON.stringify(prev) === JSON.stringify(next) ? prev : next);
         updateDismissed((current) => pruneDismissedTaskAttention(current, next));
       } catch {
@@ -754,6 +761,15 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
       if (historyExportRequestId.current === exportId) setHistoryExporting(false);
     }
   };
+  const cancelHistoryExport = () => {
+    if (!historyExporting) return;
+    historyExportAbortRef.current?.abort();
+    historyExportAbortRef.current = null;
+    historyExportRequestId.current++;
+    setHistoryExporting(false);
+    setSavedHistory("");
+    setExportError("已取消本次导出，筛选条件已保留。若系统保存窗口已经打开，请在该窗口取消保存。");
+  };
   const closeQueueDetails = () => {
     queueRequest.current++;
     expandedQueueRef.current = null;
@@ -837,6 +853,11 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
           : !historyExportCount ? "当前筛选没有可导出的历史任务"
             : historyExporting ? "正在读取完整筛选结果"
               : `导出当前筛选的全部 ${historyExportCount} 条历史任务`;
+  const historyTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "本机时区";
+  const historyBoundaryFormat = new Intl.DateTimeFormat("zh-CN", {
+    month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+    hourCycle: "h23", timeZoneName: "shortOffset"
+  });
   const summary = view === "current" && taskCenterOpen && online && !stale
     ? summarizeActivity(shownCurrent) : null;
   const historySummary = view === "history" && matchingHistory ? matchingHistory.summary : null;
@@ -1371,7 +1392,17 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                   aria-label="导出当前筛选的全部历史任务"
                   title={historyExportTitle}
                   onClick={() => void exportHistory()}><Download size={13} />{historyExporting ? "正在导出…" : "导出 CSV"}</button>
+                {historyExporting && <button type="button" className="task-inline-retry"
+                  disabled={!online} onClick={cancelHistoryExport}>取消导出</button>}
               </div>
+            </div>
+          )}
+          {view === "history" && matchingHistory && (
+            <div className="task-history-scope" role="note">
+              <span>本机时区 <strong>{historyTimeZone}</strong></span>
+              <span>样本 <strong>{historyBoundaryFormat.format(new Date(matchingHistory.from))}</strong>
+                {" 至 "}<strong>{historyBoundaryFormat.format(new Date(matchingHistory.generatedAt))}</strong></span>
+              <span>范围：当前筛选下的已结束任务{matchingHistory.truncated ? "（结果已截断，可继续加载或收窄条件导出）" : ""}</span>
             </div>
           )}
           {view === "history" && savedHistory && <div role="status" className="task-export-result">{savedHistory}</div>}
@@ -1437,6 +1468,16 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
               </span>
             </div>
           )}
+          {view === "current" && (stale || !online) && (
+            <div className="task-activity-offline" role="status">
+              <span>
+                {online
+                  ? `同步暂时中断${activitySyncedAt ? `，显示 ${new Date(activitySyncedAt).toLocaleString("zh-CN")} 的上次结果` : ""}`
+                  : `连接已断开${activitySyncedAt ? `，显示 ${new Date(activitySyncedAt).toLocaleString("zh-CN")} 的上次结果` : "，尚无可用缓存"}`}
+              </span>
+              <strong>连接恢复后自动刷新</strong>
+            </div>
+          )}
           {view === "history" && matchingHistory && (
             trend.some(point => point.taskCount > 0)
               ? <HistoryTrend points={trend} />
@@ -1444,8 +1485,8 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
           )}
           <div className="task-rows">
             {view === "current" ? (
-              stale || !online ? <p>暂时无法同步，连接恢复后将自动更新。</p>
-                : shownCurrent.length === 0 ? <p>{searching ? "没有符合条件的搜索和筛选结果。"
+              shownCurrent.length === 0 ? <p>{searching ? "没有符合条件的搜索和筛选结果。"
+                  : stale || !online ? "还没有上次同步的任务，连接恢复后会显示最新结果。"
                   : filter === "attention" ? "当前没有需要处理的任务。"
                     : filter === "all" ? "发送第一条消息后，可在这里跟踪进度。" : "没有符合条件的任务"}</p>
                 : shownCurrent.map((r) => {

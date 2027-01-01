@@ -14,6 +14,7 @@ import {
 import { AssistantSidebarSection } from "./AssistantSidebarSection";
 import { TaskButton, SessionStatus, useTaskActivityState } from "./TaskCenter";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { UpdateInstallConfirmDialog } from "./UpdateInstallConfirmDialog";
 import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
 import {
@@ -298,10 +299,12 @@ export const Sidebar: React.FC = () => {
     updateRollbackBannerDismissed,
     dismissUpdateRollback,
     installAppUpdate,
-    openUpdatePackage
+    openUpdatePackage,
+    platformInfo
   } = useWorkbench();
 
   const activeUpdate = appUpdateDownload;
+  const [pendingUpdateAction, setPendingUpdateAction] = useState<"install" | "open" | null>(null);
   const updateTask = updateTaskView(activeUpdate, updateCheckResult);
   const updateFlowPhase =
     activeUpdate && activeUpdate.phase !== "idle" && activeUpdate.phase !== "ready"
@@ -1199,7 +1202,7 @@ export const Sidebar: React.FC = () => {
                   <button
                     type="button"
                     className="update-banner-action"
-                    onClick={() => void (activeUpdate.requiresManualInstall ? openUpdatePackage() : installAppUpdate())}
+                    onClick={() => setPendingUpdateAction(activeUpdate.requiresManualInstall ? "open" : "install")}
                   >
                     {activeUpdate.requiresManualInstall ? "打开安装包 →" : "重启并安装 →"}
                   </button>
@@ -1263,6 +1266,25 @@ export const Sidebar: React.FC = () => {
           }}
         />
       )}
+
+      <UpdateInstallConfirmDialog
+        open={pendingUpdateAction !== null}
+        action={pendingUpdateAction ?? "install"}
+        download={activeUpdate}
+        result={updateCheckResult}
+        platformText={platformInfo?.platform === "darwin"
+          ? "macOS ARM64"
+          : platformInfo?.platform === "win32"
+            ? "Windows x64"
+            : platformInfo?.platform ?? "当前桌面平台"}
+        onCancel={() => setPendingUpdateAction(null)}
+        onConfirm={() => {
+          const action = pendingUpdateAction;
+          setPendingUpdateAction(null);
+          if (action === "open") void openUpdatePackage();
+          else if (action === "install") void installAppUpdate();
+        }}
+      />
 
       <ExternalSessionImportDialog open={importDialogOpen} onClose={() => setImportDialogOpen(false)} />
 

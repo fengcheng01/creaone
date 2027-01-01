@@ -128,6 +128,19 @@ export const OrchestrationTab: React.FC = () => {
     () => JSON.stringify(draft) !== JSON.stringify(orchestrationProfile),
     [draft, orchestrationProfile]
   );
+  const changedRoles = useMemo(
+    () => ORCHESTRATION_ROLE_ORDER.filter(role =>
+      JSON.stringify(draft.roles[role]) !== JSON.stringify(orchestrationProfile.roles[role])),
+    [draft.roles, orchestrationProfile.roles],
+  );
+  const changedGlobalRules = useMemo(() => [
+    draft.requirePlanApproval !== orchestrationProfile.requirePlanApproval ? "计划审批" : "",
+    draft.useWorktreeForParallel !== orchestrationProfile.useWorktreeForParallel ? "并行工作树" : "",
+    draft.haltOnContractConflict !== orchestrationProfile.haltOnContractConflict ? "契约冲突熔断" : "",
+    draft.haltOnRepeatedError !== orchestrationProfile.haltOnRepeatedError ? "重复错误熔断" : "",
+    draft.injectIntoMasterPrompt !== orchestrationProfile.injectIntoMasterPrompt ? "Master 提示词注入" : "",
+    JSON.stringify(draft.autonomous) !== JSON.stringify(orchestrationProfile.autonomous) ? "自主协同" : "",
+  ].filter(Boolean), [draft, orchestrationProfile]);
   useUnsavedChangesGuard(isDirty, "多 Agent 编排规则", "settings");
 
   const handleSelectPreset = (preset: OrchestrationPreset) => {
@@ -198,6 +211,7 @@ export const OrchestrationTab: React.FC = () => {
       return;
     }
 
+    const submittedKey = JSON.stringify(draft);
     setSaving(true);
     try {
       const payload: OrchestrationProfile = {
@@ -208,7 +222,11 @@ export const OrchestrationTab: React.FC = () => {
       const saved = await updateOrchestrationProfile(payload);
       if (saved) {
         syncedProfileRef.current = saved;
-        setDraft(cloneOrchestrationProfile(saved));
+        if (JSON.stringify(draftRef.current) === submittedKey) {
+          setDraft(cloneOrchestrationProfile(saved));
+        } else {
+          pushToast("发送时的规则已保存，保存期间的新修改仍保留为未保存草稿", "info");
+        }
       }
     } finally {
       setSaving(false);
@@ -639,6 +657,19 @@ export const OrchestrationTab: React.FC = () => {
       </div>
 
       {/* 4. 底部保存操作栏 */}
+      {isDirty && (
+        <div className="orch-save-impact" role="status">
+          <strong>保存前影响预览</strong>
+          {changedRoles.length > 0 && (
+            <span>
+              角色：{changedRoles.map(role =>
+                orchestrationRoleMeta(role, implementationMode).label).join("、")}
+            </span>
+          )}
+          {changedGlobalRules.length > 0 && <span>规则：{changedGlobalRules.join("、")}</span>}
+          <small>只影响后续新启动或续行的运行；已经在途运行沿用启动时冻结的配置。</small>
+        </div>
+      )}
       <div className="orch-save-bar">
         <span style={{ fontSize: "var(--ui-font-sm)", color: isDirty ? "var(--amber)" : "var(--text-secondary)" }}>
           {isDirty ? "存在未保存的编排规则修改" : "当前编排规则已与本地配置库同步"}

@@ -1340,20 +1340,26 @@ test('P1 自然语言提醒工具 manageWatch 契约推导、矛盾拦截与 nor
       timezone: 'UTC', rule: { scheduleType: 'daily', time: '09:00' },
     },
   );
-  assert.equal(daily.watch.checkMode, 'lightweight_probe');
-  assert.equal(daily.watch.notifyPolicy, 'always');
-  assert.equal(daily.watch.stopPolicy, 'manual');
-  assert.equal(daily.watch.watchCondition.reminderOnly, true);
+  assert.equal(daily.pendingConfirmation, true);
+  assert.equal(daily.applied, false);
+  assert.equal(daily.draft.draftKind, 'periodic');
+  assert.equal(svc.listWatches().length, 0, '草案确认前不得创建或启用真实提醒');
+  assert.match(daily.draft.summary, /每天 09:00.*时区：UTC.*确认后才会启用/u);
+  const dailyWatch = svc.confirmDraft(daily.draft.id, { expectedRevision: daily.draft.revision }).watch;
+  assert.equal(dailyWatch.checkMode, 'lightweight_probe');
+  assert.equal(dailyWatch.notifyPolicy, 'always');
+  assert.equal(dailyWatch.stopPolicy, 'manual');
+  assert.equal(dailyWatch.watchCondition.reminderOnly, true);
 
   // 假时钟连跑两天，均成功触发提醒、不拉模型、且不首次即停。
   fakeNow = new Date('2026-12-28T09:00:00.000Z');
   const day1 = await svc.tickWatches();
   assert.equal(day1.triggered, 1);
-  assert.equal(svc.repository.getWatch(daily.watch.id).enabled, true, '每天重复提醒不得首次即停');
+  assert.equal(svc.repository.getWatch(dailyWatch.id).enabled, true, '每天重复提醒不得首次即停');
   fakeNow = new Date('2026-12-29T09:00:00.000Z');
   const day2 = await svc.tickWatches();
   assert.equal(day2.triggered, 1);
-  assert.equal(svc.repository.getWatch(daily.watch.id).enabled, true);
+  assert.equal(svc.repository.getWatch(dailyWatch.id).enabled, true);
 
   // 条件守望默认 once_on_trigger + on_anomaly。
   const condWatch = tools.manageWatch(
@@ -1364,9 +1370,10 @@ test('P1 自然语言提醒工具 manageWatch 契约推导、矛盾拦截与 nor
       watchCondition: { probeType: 'file_exists', path: 'flag.txt' },
     },
   );
-  assert.equal(condWatch.watch.checkMode, 'lightweight_probe');
-  assert.equal(condWatch.watch.notifyPolicy, 'on_anomaly');
-  assert.equal(condWatch.watch.stopPolicy, 'once_on_trigger');
+  const condConfirmed = svc.confirmDraft(condWatch.draft.id, { expectedRevision: condWatch.draft.revision }).watch;
+  assert.equal(condConfirmed.checkMode, 'lightweight_probe');
+  assert.equal(condConfirmed.notifyPolicy, 'on_anomaly');
+  assert.equal(condConfirmed.stopPolicy, 'once_on_trigger');
 
   // 矛盾意图必须 40001 拦截。
   assert.throws(() => tools.manageWatch(
@@ -2062,7 +2069,7 @@ test('P0-03、P1-01、P1-02、P1-05、P1-06、P1-07、P1-08 综合复现回归',
   assert.equal(store.get('SELECT state FROM execution_outbox WHERE id=?', trigOk.outboxId).state, 'dispatched');
   assert.ok(capturedSSE.some(ev => ev.type === 'assistant_message' && ev.data.sessionId === homeTopic.sessionId));
 
-  // P1-05：全局暂停下工具诚实返回 globalPaused；同轮等价单次提醒幂等去重；单次触发后 enabled=false。
+  // P1-05：新提醒先形成草案；全局暂停如实返回；同轮等价单次提醒幂等去重；确认后才启用并在触发后结束。
   assistant.updateProfile({ proactiveEnabled: false });
   const r1 = tools.manageWatch(
     { sessionId: homeTopic.sessionId, turnId: 't-once' },
@@ -2074,17 +2081,21 @@ test('P0-03、P1-01、P1-02、P1-05、P1-06、P1-07、P1-08 综合复现回归',
   );
   assert.equal(r1.globalPaused, true);
   assert.equal(r2.duplicate, true, '同轮等价提醒必须幂等去重');
+  assert.equal(r1.pendingConfirmation, true);
+  assert.equal(r2.draft.id, r1.draft.id);
+  assert.equal(assistant.repository.getWatch(r1.draft.id), null);
+  const r1Watch = assistant.confirmDraft(r1.draft.id, { expectedRevision: r1.draft.revision }).watch;
 
   // 全局关闭时推进时间不推进 next_due_at。
-  const beforeDue = r1.watch.nextDueAt;
+  const beforeDue = r1Watch.nextDueAt;
   fakeNow = new Date('2026-12-28T11:05:00.000Z');
   await assistant.tickWatches();
-  assert.equal(assistant.repository.getWatch(r1.watch.id).nextDueAt, beforeDue);
+  assert.equal(assistant.repository.getWatch(r1Watch.id).nextDueAt, beforeDue);
 
   // 开启全局开关触发单次提醒后，enabled=false 且 nextDueAt=null。
   assistant.updateProfile({ proactiveEnabled: true });
   await assistant.tickWatches();
-  const endedOnce = assistant.repository.getWatch(r1.watch.id);
+  const endedOnce = assistant.repository.getWatch(r1Watch.id);
   assert.equal(endedOnce.enabled, false);
   assert.equal(endedOnce.nextDueAt, null);
 
@@ -2359,7 +2370,7 @@ test('R03/R04/R05/R07/R10：守望幂等冲突与 activeNow、草案摘要指纹
   const homeTopic = assistant.ensureHomeTopic();
   assistant.updateProfile({ authorizedWorkspaceIds: [wsA.id, wsB.id], permissionCap: 'standard', proactiveEnabled: true });
 
-  // R03：撤销 A 后用同键在 B 创建不同条件守望必须抛 40901 且不泄露 A；暂停态等价重放工具返回 activeNow=false。
+  // R03：撤销 A 后用同键在 B 创建不同条件守望必须抛 40901 且不泄露 A；工具创建先返回待确认草案。
   const w1 = assistant.createWatch({
     kind: 'watch', title: 'A 旧守望', prompt: '旧指令', workspaceId: wsA.id, originTopicId: homeTopic.sessionId,
     rule: { scheduleType: 'daily', time: '09:00' }, idempotencyKey: 'shared-watch-key',
@@ -2389,8 +2400,21 @@ test('R03/R04/R05/R07/R10：守望幂等冲突与 activeNow、草案摘要指纹
       idempotencyKey: 'paused-watch-key',
     },
   );
-  assert.equal(replayTool.duplicate, true);
+  assert.equal(replayTool.pendingConfirmation, true);
+  assert.equal(replayTool.duplicate, false);
   assert.equal(replayTool.activeNow, false);
+  assert.equal(assistant.repository.getWatch(replayTool.draft.id), null);
+  const replayAgain = tools.manageWatch(
+    { sessionId: homeTopic.sessionId, turnId: 'r03-turn', workspaceId: wsB.id },
+    {
+      action: 'create', kind: 'watch', title: '暂停守望', prompt: '提示', workspaceId: wsB.id,
+      rule: { scheduleType: 'daily', time: '09:00' }, timezone: 'Asia/Shanghai',
+      stopPolicy: 'manual', checkMode: 'lightweight_probe', notifyPolicy: 'always', catchUpPolicy: 'latest',
+      idempotencyKey: 'paused-watch-key',
+    },
+  );
+  assert.equal(replayAgain.duplicate, true);
+  assert.equal(replayAgain.draft.id, replayTool.draft.id);
   assert.ok(w1.id);
 
   // R04：空载荷改 summary 必须报 40901；等价重放返回重复；无指纹老行同样兼容冲突检查。
@@ -2489,6 +2513,57 @@ test('R03/R04/R05/R07/R10：守望幂等冲突与 activeNow、草案摘要指纹
   usage = assistant.getUsage(fixedNow);
   assert.equal(usage.costIncomplete, true);
   assert.equal(usage.costUsd, null);
+});
+
+test('助手任务草案携带验收条件，确认前可核对且落库时统一为未验证', async t => {
+  const home = makeTempDir();
+  const workspaceRoot = makeTempDir();
+  const store = new Store(home);
+  const assistant = new PersonalAssistantService({ store });
+  const tools = new AssistantToolController(() => assistant);
+  const topic = assistant.ensureHomeTopic();
+  const workspace = store.createWorkspace({ name: '验收项目', kind: 'coding', rootPath: workspaceRoot });
+  assistant.updateProfile({
+    authorizedWorkspaceIds: [workspace.id],
+    permissionCap: 'standard',
+    proactiveEnabled: true,
+  });
+  t.after(async () => {
+    await assistant.close();
+    store.close();
+    removeTempDir(workspaceRoot);
+    removeTempDir(home);
+  });
+
+  const pending = tools.requestProjectTask(
+    { sessionId: topic.sessionId, turnId: 't-acceptance' },
+    {
+      workspaceId: null,
+      title: '补齐导入报告',
+      description: '实现导入预览并保留失败项。',
+      acceptanceCriteria: ['失败项保留在原始位置', '导出包含筛选范围'],
+    },
+  );
+  assert.equal(pending.status, 'awaiting_confirmation');
+  assert.deepEqual(
+    pending.draft.payload.acceptanceCriteria.map(item => [item.id, item.text, item.status]),
+    [
+      ['assistant-criterion-1', '失败项保留在原始位置', 'unverified'],
+      ['assistant-criterion-2', '导出包含筛选范围', 'unverified'],
+    ],
+  );
+  const confirmed = assistant.confirmDraft(pending.draft.id, {
+    expectedRevision: pending.draft.revision,
+    workspaceId: workspace.id,
+  });
+  const task = new ProjectControlRepository(store).taskDetail(confirmed.taskId);
+  assert.deepEqual(
+    task.acceptanceCriteria.map(item => [item.text, item.required, item.status, item.evidenceRefs.length]),
+    [
+      ['失败项保留在原始位置', true, 'unverified', 0],
+      ['导出包含筛选范围', true, 'unverified', 0],
+    ],
+  );
 });
 
 test('R06：全局关闭 proactiveEnabled 时 reschedule 不再空转 tickWatches，恢复后可重排触发', async t => {

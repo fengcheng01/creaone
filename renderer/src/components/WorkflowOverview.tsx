@@ -3,7 +3,12 @@ import { ArrowUpRight, Check, ChevronRight, CircleCheck, CircleX, Clock3, FileTe
 import { workflowDeliveryEvidence } from "../../../common/workflow-delivery";
 import type { WorkflowRun } from "../types/contract";
 import { acceptanceChecks } from "../utils/acceptanceChecks";
-import { resolveWorkflowPhaseSteps, resolveWorkflowStatusMeta } from "../utils/orchestration";
+import {
+  orchestrationRoleMeta,
+  resolveWorkflowCurrentPhaseLabel,
+  resolveWorkflowPhaseSteps,
+  resolveWorkflowStatusMeta,
+} from "../utils/orchestration";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { FileLink } from "./Deliverable";
 import { useSessionCatalog } from "./FileCatalog";
@@ -37,10 +42,17 @@ export function ChangePath({ path, additions, deletions }: { path: string; addit
 }
 
 export function WorkflowOverview({ run, title, onStudio, onTopology, approval }: {
-  run: WorkflowRun; title: string; onStudio(): void; onTopology(): void; approval: string;
+  run: WorkflowRun; title: string; onStudio(nodeId?: string): void; onTopology(): void; approval: string;
 }) {
   const evidence = useMemo(() => workflowDeliveryEvidence(run), [run]);
   const status = resolveWorkflowStatusMeta(run.status, run.haltReason);
+  const diagnosticStage = [...run.stages].reverse().find(stage =>
+    !stage.invalidatedAt && (stage.status === "running" || stage.status === "failed")) ??
+    [...run.stages].reverse().find(stage => !stage.invalidatedAt);
+  const diagnosticNodeId = diagnosticStage
+    ? run.graphSnapshot?.nodes.find(node => node.id === diagnosticStage.nodeId || node.role === diagnosticStage.role)?.id
+      ?? diagnosticStage.nodeId
+    : undefined;
   return <>
     <section>
       <header><strong className="overview-prompt" title={run.prompt}>{title || run.prompt}</strong>
@@ -58,8 +70,25 @@ export function WorkflowOverview({ run, title, onStudio, onTopology, approval }:
         <p>{run.prompt}</p>
         {run.specMd && <div className="msg-prose"><MarkdownRenderer localPreview content={run.specMd} /></div>}
       </details>
+      {diagnosticStage && (
+        <dl className="overview-diagnostic-target">
+          <div><dt>运行</dt><dd title={run.id}>{run.id}</dd></div>
+          <div><dt>阶段</dt><dd>{resolveWorkflowCurrentPhaseLabel(run.currentPhase, run.status)}</dd></div>
+          <div>
+            <dt>角色</dt>
+            <dd>{orchestrationRoleMeta(
+              diagnosticStage.role,
+              run.profileSnapshot.implementationMode ?? "standard",
+            ).label}</dd>
+          </div>
+          <div>
+            <dt>尝试</dt>
+            <dd title={diagnosticStage.attemptId}>{diagnosticStage.attemptId || `第 ${diagnosticStage.round} 轮`}</dd>
+          </div>
+        </dl>
+      )}
       <header><small>{evidence.label} · {evidence.acceptance.label}</small>
-        <button type="button" onClick={onStudio}>查看运行详情 <ArrowUpRight size={14} /></button>
+        <button type="button" onClick={() => onStudio(diagnosticNodeId)}>查看运行详情 <ArrowUpRight size={14} /></button>
       </header>
     </section>
     <CheckList rows={acceptanceChecks(evidence)} reviewing={run.status === "reviewing" && evidence.review.state === "missing"} />

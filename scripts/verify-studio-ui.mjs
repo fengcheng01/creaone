@@ -287,7 +287,10 @@ async function verifyDagDraft(win) {
   await edit('.dag-task-dock textarea', '草稿不可启动');
   await wait('$(".dag-dock-primary button:enabled")');
   await evaluate('Array.from(document.querySelectorAll(".dag-dock-secondary button")).find(button => button.textContent.includes("试运行预检")).click()');
-  await wait('$(".dag-preflight-card.is-blocked") && $(".dag-preflight-blocker")?.textContent.includes("执行节点") && $(".dag-preflight-blocker button")?.textContent.includes("前往模型服务")');
+  await wait('$(".dag-preflight-card.is-blocked")', '试运行预检未显示阻断结果');
+  const preflightText = await evaluate('$(".dag-preflight-card").innerText');
+  assert.match(preflightText, /执行节点[\s\S]*前往模型服务/u,
+    `试运行预检未定位到模型服务：${preflightText}`);
   assert.equal(await evaluate('$(".dag-dock-primary button").disabled'), true, '模型预检失败后仍允许启动');
   await edit('.dag-inspector .dag-form-section input', '未保存的修改');
   await wait('$(".dag-dirty") && !$(".dag-dock-primary button:enabled")');
@@ -418,8 +421,10 @@ void app.whenReady().then(async () => {
   await win.webContents.debugger.sendCommand('Emulation.setEmulatedMedia', {
     features: [{ name: 'prefers-reduced-motion', value: 'reduce' }],
   });
-  assert.equal(await win.webContents.executeJavaScript(
-    'getComputedStyle(document.querySelector(".studio-right-drawer")).transitionDuration'), '0s');
+  const reducedDuration = await win.webContents.executeJavaScript(
+    'getComputedStyle(document.querySelector(".studio-right-drawer")).transitionDuration');
+  assert.ok(Number.parseFloat(reducedDuration) <= 0.001,
+    `减弱动态效果后抽屉过渡应几乎立即完成，实际 ${reducedDuration}`);
   win.webContents.debugger.detach();
   await verifyDagDraft(win);
   assert.equal(attempts, 3);

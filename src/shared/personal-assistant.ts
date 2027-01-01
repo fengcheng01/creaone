@@ -181,6 +181,8 @@ export const assistantProjectTaskCreateSchema = z.object({
   topicId: z.string().trim().min(1).max(256).nullable().optional(),
   title: z.string().trim().min(1).max(256),
   description: z.string().trim().max(50_000).default(''),
+  /** 用户确认前可逐条核对的验收条件；确认时统一写为未验证、无既有证据。 */
+  acceptanceCriteria: z.array(z.string().trim().min(1).max(2_000)).max(50).default([]),
   idempotencyKey: z.string().trim().min(1).max(256),
   autoStart: z.boolean().default(true),
   harnessId: z.string().trim().min(1).max(128).optional(),

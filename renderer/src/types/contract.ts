@@ -76,6 +76,7 @@ export type {
   PreviewResource, PreviewTicketResult,
   ProjectActionPresetSummary, ProjectActionResult, ProjectActionStatus, ProjectActionTestStats,
   ReasoningLevel, ExplicitReasoningLevel, ResolveBrowserHandoffInput, RevertCheckpointInput, RevertCheckpointResult,
+  FileConflictPreview, FileConflictPreviewData, FileConflictSide, RevertSkippedFile,
   ReviewChecklistPayload, RightTabType, RuntimeConfig, SaveWorkspaceProjectActionsInput, SceneConfig,
   SceneType, Session, SessionHandoffAttachment, SessionHandoffCard, SessionHandoffCodeReference,
   SessionHandoffExcerpt, SessionHandoffOption,

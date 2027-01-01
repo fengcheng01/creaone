@@ -514,14 +514,18 @@ function pageRedactions(nodes: AxNode[], parents: Map<string, AxNode>): BrowserP
   ];
 }
 
-function isPasswordNode(node: AxNode, parents: Map<string, AxNode>): boolean {
+function isSensitiveNode(node: AxNode, parents: Map<string, AxNode>): boolean {
   let current: AxNode | undefined = node;
   while (current) {
     const role = (current.role?.value ?? '').toLowerCase();
     if (role === 'password' || role === 'passwordtext') return true;
-    const isProtected = current.properties?.some(item =>
-      (item.name === 'protected' && (item.value.value === true || item.value.value === 'true'))
-      || (item.name === 'inputType' && String(item.value.value).toLowerCase() === 'password'));
+    const isProtected = current.properties?.some(item => {
+      const value = String(item.value.value ?? '').toLowerCase();
+      return (item.name === 'protected' && (item.value.value === true || value === 'true'))
+        || (item.name === 'inputType' && (value === 'password' || value === 'one-time-code'))
+        || ((item.name === 'autocomplete' || item.name === 'htmlAttribute')
+          && /(?:one[-_ ]?time[-_ ]?code|current-password|new-password)/u.test(value));
+    });
     if (isProtected) return true;
     current = current.parentId ? parents.get(current.parentId) : undefined;
   }
@@ -533,7 +537,7 @@ function contentBlock(node: AxNode, order: number, parents: Map<string, AxNode>,
   const role = node.role?.value ?? '';
   const name = normalizePageText(node.name?.value);
   const rawValue = includeValues ? normalizePageText(node.value?.value) : '';
-  const value = rawValue && isPasswordNode(node, parents) ? '••••••' : rawValue;
+  const value = rawValue && isSensitiveNode(node, parents) ? '••••••' : rawValue;
   if (!includeValues && editableText(node, parents) && !Object.hasOwn(controlLabels, role)) return undefined;
   if (role === 'StaticText') {
     if (!name) return undefined;

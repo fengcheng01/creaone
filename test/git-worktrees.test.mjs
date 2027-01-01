@@ -34,7 +34,18 @@ test('独立工作树取当前文件而不更改 index，合并冲突需确认',
   await assert.rejects(trees.mergeWorktree(root, worktreePath, baseTree, true), { code: 40001 });
   writeFileSync(join(worktreePath, 'a.txt'), '工作树');
   writeFileSync(join(root, 'a.txt'), '主工作区');
-  await assert.rejects(trees.mergeWorktree(root, worktreePath, baseTree, false), { code: 40901 });
+  await assert.rejects(trees.mergeWorktree(root, worktreePath, baseTree, false), error => {
+    assert.equal(error.code, 40901);
+    assert.equal(error.data.kind, 'worktree_merge');
+    assert.equal(error.data.currentLabel, '主工作区当前内容');
+    assert.equal(error.data.incomingLabel, 'Worktree 待合入内容');
+    assert.equal(error.data.files[0].filePath, 'a.txt');
+    assert.equal(error.data.files[0].current.textPreview, '主工作区');
+    assert.equal(error.data.files[0].incoming.textPreview, '工作树');
+    assert.match(error.data.files[0].diffText, /-主工作区/u);
+    assert.match(error.data.files[0].diffText, /\+工作树/u);
+    return true;
+  });
   assert.equal(existsSync(join(root, 'b.txt')), false);
   assert.deepEqual(await trees.mergeWorktree(root, worktreePath, baseTree, true), ['a.txt', 'b.txt']);
   assert.equal(existsSync(worktreePath), false);

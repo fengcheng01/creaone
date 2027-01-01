@@ -26,7 +26,10 @@ import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
 import { useUnsavedChangesGuard } from "../hooks/useUnsavedChangesGuard";
 import { confirmDiscardUnsavedChanges } from "../utils/unsavedChanges";
+import { confirmAction } from "../utils/appDialog";
 import { createLiveOpenHandler } from "../utils/projectControlLive";
+import { rememberTaskFocus } from "../utils/taskFocus";
+import { ConfirmDialog } from "./ConfirmDialog";
 import type {
   AssistantActionDraft,
   AssistantEngineSpec,
@@ -50,6 +53,8 @@ import {
   resolveAssistantSpecMeta,
 } from "../utils/assistantRouting";
 import { formatWatchNextDue, resolveWatchStatusLabel } from "../utils/assistantWatchFormat";
+import { topicsAffectedByMemory } from "../utils/assistantMemoryImpact";
+import { assistantTaskDraftPreview } from "../utils/assistantDraftPreview";
 import { EngineBrandIcon, ModelBrandIcon, ProviderBrandIcon } from "./icons/ModelBrandIcon";
 import { resolveModelBrand, resolveProviderBrand } from "./icons/brandResolve";
 
@@ -284,6 +289,26 @@ function AssistantSettingsDialog({
     if (!name.trim()) {
       pushToast("助手名称不能为空", "error");
       return;
+    }
+    const addedWorkspaceIds = authorizedIds.filter(id => !snap.authorizedWorkspaceIds.includes(id));
+    const expandsAccess = addedWorkspaceIds.length > 0 ||
+      (snap.permissionCap === "read_only" && permissionCap === "standard");
+    if (expandsAccess) {
+      const addedNames = addedWorkspaceIds.map(id =>
+        projectWorkspaces.find(workspace => workspace.id === id)?.name ?? id);
+      const confirmed = await confirmAction({
+        title: "扩大个人助手访问范围？",
+        description: [
+          addedNames.length ? `本次新增项目：${addedNames.join("、")}` : "",
+          snap.permissionCap === "read_only" && permissionCap === "standard"
+            ? "权限上限将从只读保护调整为标准审批。" : "",
+          "保存后，后续轮次可按新范围读取或派发任务；撤销项目会立即停用关联提醒并清理待处理授权范围。",
+        ].filter(Boolean).join("\n"),
+        confirmLabel: "确认扩大并保存",
+        cancelLabel: "返回检查",
+        tone: "primary",
+      });
+      if (!confirmed) return;
     }
     setSaving(true);
     try {
@@ -522,6 +547,8 @@ export function PersonalAssistantPage() {
     workbench.setAssistantActiveTab?.(next);
   }, [workbench]);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [deleteMemoryTarget, setDeleteMemoryTarget] = useState<AssistantMemory | null>(null);
+  const [deletingMemory, setDeletingMemory] = useState(false);
   const [memoryQuery, setMemoryQuery] = useState("");
   const [editingMemory, setEditingMemory] = useState<{ id: string; title: string; content: string; kind: AssistantMemoryKind; revision: number } | null>(null);
   const [newMemoryTitle, setNewMemoryTitle] = useState("");
@@ -837,6 +864,27 @@ export function PersonalAssistantPage() {
     }
   };
 
+  const deleteMemory = async () => {
+    if (!deleteMemoryTarget || deletingMemory) return;
+    setDeletingMemory(true);
+    try {
+      await apiClient.deleteAssistantMemory(deleteMemoryTarget.id);
+      setDeleteMemoryTarget(null);
+      pushToast("记忆已删除，后续轮次不再注入");
+      await loadMemoriesOnly(memoryQuery);
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : "删除记忆失败，原记录未改动", "error");
+    } finally {
+      setDeletingMemory(false);
+    }
+  };
+
+  const locateProjectTask = (taskId: string) => {
+    rememberTaskFocus(taskId);
+    window.dispatchEvent(new CustomEvent("creaone:focus-task", { detail: { taskId } }));
+    setMainView("tasks");
+  };
+
   const handleConfirmDraft = async (draft: AssistantActionDraft) => {
     // P1-08：与聊天内联卡片保持一致，使用 ?? 而不是 ||，显式清空不得回退原项目。
     const wsId = (selectedDraftWorkspace[draft.id] ?? draft.workspaceId ?? "").trim() || null;
@@ -853,7 +901,14 @@ export function PersonalAssistantPage() {
         expectedRevision: draft.revision,
         workspaceId: wsId,
       });
-      pushToast(res.duplicate ? "该草案已处理（幂等保护，未重复执行）" : "已确认并启动");
+      if (res.duplicate && res.taskId && draft.draftKind === "project_task") {
+        pushToast("该草案已处理，已定位到原有任务", "info");
+        locateProjectTask(res.taskId);
+        return;
+      }
+      pushToast(res.duplicate
+        ? "该草案已处理（幂等保护，未重复执行）"
+        : draft.draftKind === "project_task" ? "已确认并启动" : "提醒计划已确认并保存");
       await loadAll();
     } catch (error) {
       pushToast(error instanceof Error ? error.message : "确认草案失败", "error");
@@ -873,6 +928,9 @@ export function PersonalAssistantPage() {
   const pendingDraftCount = drafts.filter((d) => d.status === "pending").length;
   const authorizedWorkspaces = (profile?.authorizedWorkspaceIds ?? [])
     .map((id) => ({ id, name: workspaceMap.get(id) ?? id }));
+  const affectedTopics = deleteMemoryTarget
+    ? topicsAffectedByMemory(deleteMemoryTarget, topics)
+    : [];
   const defaultSpec: AssistantEngineSpec | null = profile
     ? {
         harnessId: profile.defaultHarnessId,
@@ -1197,7 +1255,7 @@ export function PersonalAssistantPage() {
                                   <button
                                     type="button"
                                     className="btn btn-subtle"
-                                    onClick={() => void apiClient.deleteAssistantMemory(mem.id).then(() => loadMemoriesOnly(memoryQuery)).catch((err) => pushToast(err instanceof Error ? err.message : "删除记忆失败", "error"))}
+                                    onClick={() => setDeleteMemoryTarget(mem)}
                                   >
                                     <Trash2 size={13} aria-hidden="true" /> 删除
                                   </button>
@@ -1250,7 +1308,16 @@ export function PersonalAssistantPage() {
                               <button
                                 type="button"
                                 className="btn btn-subtle"
-                                onClick={() => void apiClient.updateAssistantWatch(w.id, { enabled: !w.enabled, expectedRevision: w.revision }).then(loadAll)}
+                                onClick={() => void apiClient.updateAssistantWatch(w.id, {
+                                  enabled: !w.enabled,
+                                  expectedRevision: w.revision,
+                                }).then(async () => {
+                                  pushToast(w.enabled ? "已暂停该提醒，上次结果已保留" : "已恢复该提醒");
+                                  await loadAll();
+                                }).catch(error => pushToast(
+                                  error instanceof Error ? error.message : "更新提醒状态失败，原状态未改动",
+                                  "error",
+                                ))}
                               >
                                 {w.enabled ? "暂停" : "启用"}
                               </button>
@@ -1284,16 +1351,27 @@ export function PersonalAssistantPage() {
                         <p className="pa-empty">暂无待确认草案。</p>
                       ) : (
                         <div className="pa-list">
-                          {pendingDrafts.map((d) => (
-                            <div key={d.id} className="pa-row pa-row-stack">
+                          {pendingDrafts.map((d) => {
+                            const taskPreview = d.draftKind === "project_task"
+                              ? assistantTaskDraftPreview(d.payload)
+                              : null;
+                            return <div key={d.id} className="pa-row pa-row-stack">
                               <div className="pa-draft-meta">
                                 <div className="pa-row-title">
                                   <strong>{d.title}</strong>
                                   <span className="pa-badge is-accent">待确认</span>
                                 </div>
-                                <span className="pa-muted">{d.status} · v{d.revision}</span>
+                                <span className="pa-muted">待确认 · v{d.revision}</span>
                               </div>
                               <div className="pa-row-body">{d.summary}</div>
+                              {taskPreview?.description && (
+                                <div className="pa-draft-description">{taskPreview.description}</div>
+                              )}
+                              {taskPreview && taskPreview.criteria.length > 0 && (
+                                <ol className="pa-draft-criteria" aria-label="待确认验收条件">
+                                  {taskPreview.criteria.map((item, index) => <li key={`${index}-${item}`}>{item}</li>)}
+                                </ol>
+                              )}
                               <div className="pa-row-sub">
                                 <span>幂等键：{d.idempotencyKey}</span>
                               </div>
@@ -1323,8 +1401,8 @@ export function PersonalAssistantPage() {
                                   取消
                                 </button>
                               </div>
-                            </div>
-                          ))}
+                            </div>;
+                          })}
                         </div>
                       )}
                     </section>
@@ -1358,6 +1436,17 @@ export function PersonalAssistantPage() {
                                     <span>项目：{d.workspaceId ? (workspaceMap.get(d.workspaceId) ?? d.workspaceId) : "未指定"}</span>
                                     {d.resultEntityId && <span>任务 ID：{d.resultEntityId}</span>}
                                   </div>
+                                  {d.resultEntityId && (
+                                    <div className="pa-row-actions">
+                                      <button
+                                        type="button"
+                                        className="btn btn-subtle"
+                                        onClick={() => locateProjectTask(taskId)}
+                                      >
+                                        查看任务
+                                      </button>
+                                    </div>
+                                  )}
                                 </div>
                               );
                             })}
@@ -1454,6 +1543,40 @@ export function PersonalAssistantPage() {
           )}
         </div>
       </div>
+
+      {deleteMemoryTarget && (
+        <ConfirmDialog
+          title={`删除记忆「${deleteMemoryTarget.title}」？`}
+          description="删除后，后续轮次将不再注入这条记忆；已有历史消息不会被改写，也无法撤销删除。"
+          detail={(
+            <div className="pa-delete-impact">
+              <strong>受影响的当前话题（{affectedTopics.length}）</strong>
+              {affectedTopics.length > 0 ? (
+                <ul>
+                  {affectedTopics.slice(0, 8).map(topic => (
+                    <li key={topic.sessionId}>
+                      {topic.title || "未命名话题"}
+                      {topic.workspaceId ? ` · ${workspaceMap.get(topic.workspaceId) ?? topic.workspaceId}` : " · 个人范围"}
+                    </li>
+                  ))}
+                  {affectedTopics.length > 8 && <li>另有 {affectedTopics.length - 8} 个话题</li>}
+                </ul>
+              ) : <p>当前没有绑定话题；新建话题也不会再读取这条记忆。</p>}
+              <p>
+                共享范围：{deleteMemoryTarget.scope === "personal"
+                  ? "全部个人话题"
+                  : `仅项目 ${workspaceMap.get(deleteMemoryTarget.scope) ?? deleteMemoryTarget.scope}`}
+              </p>
+            </div>
+          )}
+          confirmLabel="确认删除"
+          cancelLabel="保留记忆"
+          tone="danger"
+          busy={deletingMemory}
+          onConfirm={() => void deleteMemory()}
+          onCancel={() => setDeleteMemoryTarget(null)}
+        />
+      )}
 
       {settingsOpen && profile && (
         <AssistantSettingsDialog

@@ -14,6 +14,7 @@ import {
   openExternalSafe,
   updateTaskView
 } from "../../utils/browserUpdate";
+import { UpdateInstallConfirmDialog } from "../UpdateInstallConfirmDialog";
 
 const UPDATE_STEPS = ["下载", "校验", "安装", "重启"];
 
@@ -53,6 +54,7 @@ export const AboutUpdateTab: React.FC = () => {
 
   const [autoCheckInput, setAutoCheckInput] = useState(true);
   const [openingExternal, setOpeningExternal] = useState(false);
+  const [pendingUpdateAction, setPendingUpdateAction] = useState<"install" | "open" | null>(null);
 
   useEffect(() => {
     if (updateConfig) {
@@ -272,6 +274,18 @@ export const AboutUpdateTab: React.FC = () => {
             </div>
           )}
 
+          <div className="about-verification-details" aria-label="更新校验说明">
+            <div><span>更新来源</span><strong>由部署方配置的 HTTPS 更新源</strong></div>
+            <div><span>平台匹配</span><strong>{platformText} · 版本与架构由当前清单筛选</strong></div>
+            <div><span>完整性</span><strong>安装包须匹配清单 SHA-256；正式包要求 Ed25519 清单验签</strong></div>
+            {downloadAsset?.sha256 && (
+              <div>
+                <span>目标摘要</span>
+                <code title={downloadAsset.sha256}>{downloadAsset.sha256.slice(0, 16)}…</code>
+              </div>
+            )}
+          </div>
+
           {(updateCheckResult.hasUpdate || updateBlockedReason) && releaseNotes.items.length > 0 && (
             <div className="about-release-block">
               <div className="about-release-title">更新日志</div>
@@ -341,14 +355,14 @@ export const AboutUpdateTab: React.FC = () => {
                   <div className="about-update-progress-row">
                     {downloadState.requiresManualInstall ? (
                       <>
-                        <button type="button" className="btn btn-accent" onClick={() => void openUpdatePackage()}>
+                        <button type="button" className="btn btn-accent" onClick={() => setPendingUpdateAction("open")}>
                           📦 打开安装包
                         </button>
                         <span className="about-update-hint">自动安装没有完成，请手动运行已下载的安装包</span>
                       </>
                     ) : (
                       <>
-                        <button type="button" className="btn btn-accent" onClick={() => void installAppUpdate()}>
+                        <button type="button" className="btn btn-accent" onClick={() => setPendingUpdateAction("install")}>
                           ⟳ 重启并安装
                         </button>
                         <span className="about-update-hint">{stageText}</span>
@@ -461,6 +475,21 @@ export const AboutUpdateTab: React.FC = () => {
           </div>
         </div>
       </details>
+
+      <UpdateInstallConfirmDialog
+        open={pendingUpdateAction !== null}
+        action={pendingUpdateAction ?? "install"}
+        download={downloadState}
+        result={updateCheckResult}
+        platformText={platformText}
+        onCancel={() => setPendingUpdateAction(null)}
+        onConfirm={() => {
+          const action = pendingUpdateAction;
+          setPendingUpdateAction(null);
+          if (action === "open") void openUpdatePackage();
+          else if (action === "install") void installAppUpdate();
+        }}
+      />
     </>
   );
 };

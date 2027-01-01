@@ -131,6 +131,7 @@ import type {
   WorkflowRun,
   Workspace
 } from "../types/contract";
+import type { ConflictOperationResult } from "../utils/fileConflictPreview";
 import type { useAppearance } from "./useAppearance";
 import type { TaskProgress } from "./taskProgress";
 import type { ChatFeed } from "./chatFeed";
@@ -370,23 +371,23 @@ export interface WorkbenchContextValue extends ReturnType<typeof useAppearance> 
   mergeAgentTask: (
     taskId: string,
     force?: boolean
-  ) => Promise<{ conflict?: boolean; message?: string; merged?: boolean }>;
+  ) => Promise<ConflictOperationResult & { merged?: boolean }>;
   discardAgentTask: (taskId: string) => Promise<boolean>;
   /** 只读预览受管工作树里的试改；不改动工作树或主工作区。 */
   previewTaskDraft: (taskId: string) => Promise<DraftPreview>;
   /** 用户确认后把试改冻结为候选；预览过期等错误原样抛出，由对话框提示重新预览。 */
   submitTaskDraft: (taskId: string, input: DraftSubmitInput) => Promise<DraftSubmitResult>;
-  revertSingleSnapshot: (snapshotId: string, force?: boolean) => Promise<{ conflict?: boolean; message?: string }>;
-  revertTurnSnapshots: (turnId: string, force?: boolean) => Promise<{ conflict?: boolean; message?: string }>;
+  revertSingleSnapshot: (snapshotId: string, force?: boolean) => Promise<ConflictOperationResult>;
+  revertTurnSnapshots: (turnId: string, force?: boolean) => Promise<ConflictOperationResult>;
   revertCheckpoint: (
     checkpointId: string,
     filePath?: string,
     force?: boolean
-  ) => Promise<{ conflict?: boolean; message?: string }>;
+  ) => Promise<ConflictOperationResult>;
   tablePreviews: TablePreviewPayload[];
   reviewChecklists: SavedReview[];
   savingReview: boolean;
-  toggleReviewItem: (checklistIndex: number, itemId: string) => void;
+  toggleReviewItem: (checklistIndex: number, itemId: string) => Promise<boolean>;
   addReviewItem: (checklistIndex: number, level: ReviewItemLevel, text: string) => Promise<boolean>;
   exportExcelArtifact: (payload: ExportExcelInput) => Promise<ExportArtifactResult | null>;
   exportWordArtifact: (payload: ExportWordInput) => Promise<ExportArtifactResult | null>;

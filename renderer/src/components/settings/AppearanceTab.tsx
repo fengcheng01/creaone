@@ -10,6 +10,7 @@ import { useWorkbench } from "../../stores/workbench";
 import { Switch } from "../ui/Switch";
 import { Select } from "../ui/Select";
 import { FontPicker, useFontCatalog } from "./FontPicker";
+import { ConfirmDialog } from "../ConfirmDialog";
 import "../../styles/appearance.css";
 
 const labels = { ui: "界面", content: "内容", code: "代码" };
@@ -88,6 +89,7 @@ function Preview({ profile }: { profile: TypographyProfile }) {
 
 export function AppearanceTab() {
   const { theme, appearance, setAppearance, appearanceSaved } = useWorkbench();
+  const [confirmResetAll, setConfirmResetAll] = useState(false);
   const { fonts } = useFontCatalog();
   const installed = useMemo(() => fonts && new Set(fonts.map(f => f.family.toLowerCase())), [fonts]);
   const { separateLightDark: separate, advancedExpanded: expanded } = appearance;
@@ -175,7 +177,20 @@ export function AppearanceTab() {
     <footer className="ap-footer">
       <span role="status">{appearanceSaved ? "已实时保存" : "无法保存，仅本次生效"} · {mode}</span>
       <button type="button" className="ap-button" onClick={() => edit(DEFAULT_TYPOGRAPHY_PROFILE)}>重置当前模式</button>
-      <button type="button" className="ap-button" onClick={() => setAppearance(DEFAULT_APPEARANCE_SETTINGS)}>全部恢复默认</button>
+      <button type="button" className="ap-button" onClick={() => setConfirmResetAll(true)}>全部恢复默认</button>
     </footer>
+    {confirmResetAll && <ConfirmDialog
+      title="全部恢复默认外观？"
+      description={separate
+        ? "将同时恢复浅色与深色两套字体、字号和字重，并关闭深浅分设。外观主题、减少动态效果和高级区域展开状态也会回到默认。"
+        : "将恢复界面、内容和代码的字体、字号与字重，并关闭深浅分设。外观主题、减少动态效果和高级区域展开状态也会回到默认。"}
+      detail={<span>只影响本机外观偏好，不会修改对话、任务或工作区内容。当前更改会实时保存，确认后不提供撤销。</span>}
+      confirmLabel="恢复全部默认"
+      onCancel={() => setConfirmResetAll(false)}
+      onConfirm={() => {
+        setConfirmResetAll(false);
+        setAppearance(DEFAULT_APPEARANCE_SETTINGS);
+      }}
+    />}
   </>;
 }

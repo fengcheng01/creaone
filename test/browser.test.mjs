@@ -180,6 +180,52 @@ test('人工接管开始后拒绝关闭网页并保留接管状态', async () =>
   await manager.close();
 });
 
+test('交还给 Agent 后自动重新观察，并使用新的观察目标交回后续动作', async () => {
+  const browser = memoryBrowser();
+  const manager = new BrowserManager({
+    session: id => ({ id }),
+    append() {},
+  }, () => {}, browser);
+  const scope = { sessionId: 'handoff-observe', turnId: 'turn-1', signal: new AbortController().signal };
+  await manager.open(scope.sessionId, 'https://example.test/login', 'work');
+  const pending = manager.handoff(scope, '人工处理登录');
+  await new Promise(resolve => setImmediate(resolve));
+  const oldObservation = manager.get(scope.sessionId).lastObservationId;
+  const returned = await manager.resolve(scope.sessionId, 'resume');
+  assert.equal(returned.handoffRequired, false);
+  assert.ok(returned.lastObservationId);
+  assert.notEqual(returned.lastObservationId, oldObservation);
+  assert.equal(returned.elements.length, 1);
+  assert.equal((await pending).lastObservationId, returned.lastObservationId);
+  await manager.close();
+});
+
+test('交还成功但自动观察失败时保留交还结果并明确提示刷新', async () => {
+  const base = memoryBrowser();
+  let failObserve = false;
+  const browser = {
+    ...base,
+    observe: (...args) => failObserve
+      ? Promise.reject(new Error('页面暂时没有响应'))
+      : base.observe(...args),
+  };
+  const manager = new BrowserManager({
+    session: id => ({ id }),
+    append() {},
+  }, () => {}, browser);
+  const scope = { sessionId: 'handoff-observe-fail', turnId: 'turn-1', signal: new AbortController().signal };
+  await manager.open(scope.sessionId, 'https://example.test/login', 'work');
+  const pending = manager.handoff(scope, '人工处理登录');
+  await new Promise(resolve => setImmediate(resolve));
+  failObserve = true;
+  const returned = await manager.resolve(scope.sessionId, 'resume');
+  assert.equal(returned.handoffRequired, false);
+  assert.equal(returned.lastObservationId, null);
+  assert.match(returned.error ?? '', /自动重新观察失败.*页面暂时没有响应.*手动刷新/u);
+  assert.equal((await pending).error, returned.error);
+  await manager.close();
+});
+
 test('浏览器工具按插件装配，经过审批、人工接管和中止，子代理工具保持只读', { timeout: 15_000 }, async t => {
   const isSubagent = body => body.messages[0].content.includes('CreaOne 只读子代理');
   const { api, session, connect, fake, browser } = await setup(t, ({ body, task, toolCount, write }) => {
@@ -507,7 +553,8 @@ test('页面需要人工处理时动作没有发出：如实返回未发出，�
   const result = await pending;
   assert.equal(result.receipt.state, 'not_dispatched');
   assert.match(result.receipt.error, /人工处理/u);
-  assert.match(result.next, /重新 browser_observe/u);
+  assert.ok(result.observation?.observationId);
+  assert.match(result.next, /已由用户处理并重新观察.*最新 observationId/u);
   assert.equal(reachedPage.length, 0);
 });
 

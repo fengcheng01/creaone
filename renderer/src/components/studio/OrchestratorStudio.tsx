@@ -12,9 +12,11 @@ import { Select } from "../ui/Select";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { UsageBadge } from "../UsageBadge";
 import { ConfirmDialog } from "../ConfirmDialog";
+import { FileConflictCompare } from "../FileConflictCompare";
 import { apiClient } from "../../api/client";
 import { ChevronLeft, ChevronRight, PanelLeft, PanelRight } from "lucide-react";
 import type {
+  FileConflictPreviewData,
   OrchestrationPreflightResult,
   ProjectActionId,
   ProjectActionPresetSummary,
@@ -58,6 +60,9 @@ import {
 import { WorkflowRecoveryPanel } from "./WorkflowRecoveryPanel";
 import { DagStudioOverlay } from "./DagStudioOverlay";
 import { workflowRunInterrupted } from "../../../../common/workflow-recovery";
+import { editableGraphKey, reconcileGraphSave } from "../../utils/studioGraphDraft";
+import { chooseOption } from "../../utils/appDialog";
+import { confirmLeaveStudio, registerStudioLeaveHandler } from "../../utils/studioLeaveGuard";
 import {
   summarizeWorkflowReviewIssues,
   toWorkflowReviewIssueView,
@@ -205,6 +210,11 @@ export const OrchestratorStudio: React.FC = () => {
     cloneGraphRecord(activeServerGraph)
   );
   const [isDirty, setIsDirty] = useState(false);
+  const dirtyRef = useRef(false);
+  const setDraftDirty = useCallback((dirty: boolean) => {
+    dirtyRef.current = dirty;
+    setIsDirty(dirty);
+  }, []);
   const [savingGraph, setSavingGraph] = useState(false);
 
   const [railOpen, setRailOpen] = useState(false);
@@ -255,6 +265,7 @@ export const OrchestratorStudio: React.FC = () => {
     checkpointId: string;
     filePath?: string;
     message: string;
+    preview?: FileConflictPreviewData;
   } | null>(null);
 
   // 新建副本与快捷启动弹窗状态
@@ -282,7 +293,7 @@ export const OrchestratorStudio: React.FC = () => {
   useEffect(() => {
     if (!isDirty || draftGraph.id !== activeServerGraph.id) {
       setDraftGraph(cloneGraphRecord(activeServerGraph));
-      setIsDirty(false);
+      setDraftDirty(false);
     }
   }, [activeServerGraph, draftGraph.id, isDirty]);
 
@@ -484,6 +495,14 @@ export const OrchestratorStudio: React.FC = () => {
     [focusCanvasNode]
   );
 
+  const commitDraftGraph = useCallback((next: WorkflowGraphRecord, dirty = true) => {
+    const cloned = cloneGraphRecord(next);
+    draftGraphRef.current = cloned;
+    setDraftGraph(cloned);
+    if (dirty) setDraftDirty(true);
+    return cloned;
+  }, [setDraftDirty]);
+
   /** 持久化保存当前草稿图至服务端 */
   const persistDraftGraph = useCallback(
     async (graphToSave: WorkflowGraphRecord, silentInvalid = false): Promise<boolean> => {
@@ -496,17 +515,39 @@ export const OrchestratorStudio: React.FC = () => {
       }
       setSavingGraph(true);
       try {
-        const updated = await updateWorkflowGraph(graphToSave.id, {
-          ...(graphToSave.builtin ? {} : { name: graphToSave.name }),
-          description: graphToSave.description,
-          nodes: reviewChecks(graphToSave).length ? withReviewChecks(graphToSave, reviewChecks(graphToSave)).nodes : graphToSave.nodes,
-          edges: graphToSave.edges,
-          execution: graphToSave.execution,
+        const checks = reviewChecks(graphToSave);
+        const requestedKey = editableGraphKey(graphToSave);
+        const sentGraph = {
+          ...cloneGraphRecord(graphToSave),
+          ...(checks.length ? { nodes: withReviewChecks(graphToSave, checks).nodes } : {}),
+        };
+        const sentKey = editableGraphKey(sentGraph);
+        const updated = await updateWorkflowGraph(sentGraph.id, {
+          ...(sentGraph.builtin ? {} : { name: sentGraph.name }),
+          description: sentGraph.description,
+          nodes: sentGraph.nodes,
+          edges: sentGraph.edges,
+          execution: sentGraph.execution,
           activate: true
         });
         if (updated) {
-          setDraftGraph(cloneGraphRecord(updated));
-          setIsDirty(false);
+          const current = draftGraphRef.current;
+          const reconciled = reconcileGraphSave(
+            current,
+            sentGraph,
+            updated,
+            [sentKey, requestedKey],
+          );
+          if (reconciled.apply) {
+            const saved = cloneGraphRecord(reconciled.graph);
+            draftGraphRef.current = saved;
+            setDraftGraph(saved);
+            setDraftDirty(false);
+          } else if (reconciled.newerEdits) {
+            // 保存请求在途时继续编辑：保留较新的草稿，绝不让旧响应覆盖它。
+            setDraftDirty(true);
+            pushToast("发送时的版本已保存，保存期间的新修改仍保留为未保存草稿", "info");
+          }
           return true;
         }
         return false;
@@ -516,6 +557,31 @@ export const OrchestratorStudio: React.FC = () => {
     },
     [pushToast, updateWorkflowGraph]
   );
+
+  const confirmReplaceDraft = useCallback(async (): Promise<boolean> => {
+    if (!dirtyRef.current) return true;
+    const choice = await chooseOption({
+      title: "编排有尚未保存的修改",
+      description: "可以保存当前草稿后离开，也可以明确放弃。保存期间继续产生的修改会保留在草稿中并阻止离开。",
+      options: [
+        { id: "save", label: "保存并离开", description: "保存当前画布并同步到服务端" },
+        { id: "discard", label: "放弃修改并离开", description: "恢复上次保存的版本，不保存当前草稿" },
+      ],
+      cancelLabel: "继续编辑",
+    });
+    if (!choice) return false;
+    if (choice === "discard") return true;
+    if (choice !== "save") return false;
+    const saved = await persistDraftGraph(draftGraphRef.current, false);
+    if (!saved) return false;
+    if (dirtyRef.current) {
+      pushToast("保存期间又产生了新修改，当前草稿已保留，请再次确认离开", "info");
+      return false;
+    }
+    return true;
+  }, [persistDraftGraph, pushToast]);
+
+  useEffect(() => registerStudioLeaveHandler(confirmReplaceDraft), [confirmReplaceDraft]);
 
   /** 节点拖拽移动回调（松手 commit 时仅在副作用层触发一次持久化，避免 StrictMode 双次 PATCH） */
   const handleMoveNode = useCallback(
@@ -531,13 +597,13 @@ export const OrchestratorStudio: React.FC = () => {
         void persistDraftGraph(next, true);
         return;
       }
-      setDraftGraph((prev) => ({
-        ...prev,
-        nodes: prev.nodes.map((n) => (n.id === nodeId ? { ...n, x, y } : n))
-      }));
-      setIsDirty(true);
+      const current = draftGraphRef.current;
+      commitDraftGraph({
+        ...current,
+        nodes: current.nodes.map((n) => (n.id === nodeId ? { ...n, x, y } : n))
+      });
     },
-    [persistDraftGraph]
+    [commitDraftGraph, persistDraftGraph]
   );
 
   /** 端口连线新增回调 */
@@ -548,26 +614,25 @@ export const OrchestratorStudio: React.FC = () => {
         return;
       }
       const nextEdge = createDraftGraphEdge(fromNodeId, toNodeId, draftGraph.edges);
-      setDraftGraph((prev) => ({
-        ...prev,
-        edges: [...prev.edges, nextEdge]
-      }));
-      setIsDirty(true);
+      commitDraftGraph({
+        ...draftGraphRef.current,
+        edges: [...draftGraphRef.current.edges, nextEdge]
+      });
       setSelected({ kind: "edge", id: nextEdge.id });
       pushToast("已创建新连线，记得点击「保存拓扑」同步配置");
     },
-    [draftGraph.edges, pushToast]
+    [commitDraftGraph, draftGraph.edges, pushToast]
   );
 
   /** 恢复标准工程排布 */
   const handleAutoLayout = useCallback(() => {
-    setDraftGraph((prev) => ({
-      ...prev,
-      nodes: autoLayoutStandardGraph(prev.nodes, !!prev.execution)
-    }));
-    setIsDirty(true);
+    const current = draftGraphRef.current;
+    commitDraftGraph({
+      ...current,
+      nodes: autoLayoutStandardGraph(current.nodes, !!current.execution)
+    });
     pushToast("已恢复标准工程级自动排布");
-  }, [pushToast]);
+  }, [commitDraftGraph, pushToast]);
 
   /** 添加新画布节点 */
   const handleAddNode = useCallback(
@@ -577,25 +642,24 @@ export const OrchestratorStudio: React.FC = () => {
         return;
       }
       const nextNode = createDraftGraphNode(kind, draftGraph.nodes);
-      setDraftGraph((prev) => ({
-        ...prev,
-        nodes: [...prev.nodes, nextNode]
-      }));
-      setIsDirty(true);
+      commitDraftGraph({
+        ...draftGraphRef.current,
+        nodes: [...draftGraphRef.current.nodes, nextNode]
+      });
       focusCanvasNode(nextNode.id);
       pushToast(`已添加节点「${nextNode.title}」`);
     },
-    [draftGraph.nodes, focusCanvasNode, pushToast]
+    [commitDraftGraph, draftGraph.nodes.length, focusCanvasNode, pushToast]
   );
 
   /** 更新单节点属性 */
   const handleUpdateNode = useCallback((nodeId: string, patch: Partial<WorkflowGraphNode>) => {
-    setDraftGraph((prev) => ({
-      ...prev,
-      nodes: prev.nodes.map((n) => (n.id === nodeId ? { ...n, ...patch } : n))
-    }));
-    setIsDirty(true);
-  }, []);
+    const current = draftGraphRef.current;
+    commitDraftGraph({
+      ...current,
+      nodes: current.nodes.map((n) => (n.id === nodeId ? { ...n, ...patch } : n))
+    });
+  }, [commitDraftGraph]);
 
   /** 保存单个节点配置并立即持久化（运行时/设计态均可用，并同步到编排 profile） */
   const handleSaveNodeConfig = useCallback(
@@ -605,13 +669,12 @@ export const OrchestratorStudio: React.FC = () => {
         ...current,
         nodes: current.nodes.map((n) => (n.id === nodeId ? { ...n, ...patch } : n))
       };
-      draftGraphRef.current = next;
-      setDraftGraph(next);
+      commitDraftGraph(next);
       const ok = await persistDraftGraph(next);
       if (ok) pushToast("已保存该节点配置（引擎 / 模型 / 思考等级）");
       else pushToast("节点配置保存失败", "error");
     },
-    [persistDraftGraph, pushToast]
+    [commitDraftGraph, persistDraftGraph, pushToast]
   );
 
   /** 删除单节点及其关联连线 */
@@ -621,68 +684,68 @@ export const OrchestratorStudio: React.FC = () => {
         pushToast("拓扑图至少需保留 1 个节点", "error");
         return;
       }
-      setDraftGraph((prev) => reviewChecks(prev).some(n => n.id === nodeId)
-        ? withReviewChecks(prev, reviewChecks(prev).filter(n => n.id !== nodeId)) : ({
-        ...prev,
-        nodes: prev.nodes.filter((n) => n.id !== nodeId),
-        edges: prev.edges.filter((e) => e.from !== nodeId && e.to !== nodeId)
+      const current = draftGraphRef.current;
+      commitDraftGraph(reviewChecks(current).some(n => n.id === nodeId)
+        ? withReviewChecks(current, reviewChecks(current).filter(n => n.id !== nodeId)) : ({
+        ...current,
+        nodes: current.nodes.filter((n) => n.id !== nodeId),
+        edges: current.edges.filter((e) => e.from !== nodeId && e.to !== nodeId)
       }));
-      setIsDirty(true);
       handleSelect(null);
       pushToast("已移除节点及其关联连线");
     },
-    [draftGraph.nodes.length, handleSelect, pushToast]
+    [commitDraftGraph, draftGraph.nodes.length, handleSelect, pushToast]
   );
 
   /** 更新连线属性 */
   const handleUpdateEdge = useCallback((edgeId: string, patch: Partial<WorkflowGraphEdge>) => {
-    setDraftGraph((prev) => ({
-      ...prev,
-      edges: prev.edges.map((e) => (e.id === edgeId ? { ...e, ...patch } : e))
-    }));
-    setIsDirty(true);
-  }, []);
+    const current = draftGraphRef.current;
+    commitDraftGraph({
+      ...current,
+      edges: current.edges.map((e) => (e.id === edgeId ? { ...e, ...patch } : e))
+    });
+  }, [commitDraftGraph]);
 
   /** 删除连线 */
   const handleDeleteEdge = useCallback(
     (edgeId: string) => {
-      setDraftGraph((prev) => ({
-        ...prev,
-        edges: prev.edges.filter((e) => e.id !== edgeId)
-      }));
-      setIsDirty(true);
+      const current = draftGraphRef.current;
+      commitDraftGraph({
+        ...current,
+        edges: current.edges.filter((e) => e.id !== edgeId)
+      });
       handleSelect(null);
       pushToast("已删除连线");
     },
-    [handleSelect, pushToast]
+    [commitDraftGraph, handleSelect, pushToast]
   );
 
   /** 切换激活图模板 */
   const handleActivateGraph = useCallback(
     async (graphId: string) => {
       if (graphId === draftGraph.id && !isDirty) return;
+      if (dirtyRef.current && !(await confirmReplaceDraft())) return;
       const res = await activateWorkflowGraph(graphId);
       if (res) {
-        setDraftGraph(cloneGraphRecord(res.graph));
-        setIsDirty(false);
+        commitDraftGraph(res.graph, false);
         const defaultNode = res.graph.nodes[2] ?? res.graph.nodes[0];
         if (defaultNode) {
           handleSelect({ kind: "node", id: defaultNode.id });
         }
       }
     },
-    [activateWorkflowGraph, draftGraph.id, handleSelect, isDirty]
+    [activateWorkflowGraph, commitDraftGraph, confirmReplaceDraft, draftGraph.id, handleSelect, isDirty]
   );
 
   /** 重置内置图为默认 7 节点 10 边结构 */
   const handleResetBuiltinGraph = useCallback(async () => {
     if (!draftGraph.builtin) return;
+    if (dirtyRef.current && !(await confirmReplaceDraft())) return;
     const reset = await resetWorkflowGraph(draftGraph.id);
     if (reset) {
-      setDraftGraph(cloneGraphRecord(reset));
-      setIsDirty(false);
+      commitDraftGraph(reset, false);
     }
-  }, [draftGraph.builtin, draftGraph.id, resetWorkflowGraph]);
+  }, [commitDraftGraph, confirmReplaceDraft, draftGraph.builtin, draftGraph.id, resetWorkflowGraph]);
 
   /** 删除自定义图副本 */
   const handleDeleteCustomGraph = async () => {
@@ -691,7 +754,7 @@ export const OrchestratorStudio: React.FC = () => {
     try {
       if (await deleteWorkflowGraph(deleteTarget.id)) {
         setDeletedCopy(deleteTarget);
-        setIsDirty(false);
+        setDraftDirty(false);
         setDeleteTarget(null);
       }
     } finally {
@@ -730,7 +793,7 @@ export const OrchestratorStudio: React.FC = () => {
       });
       if (created) {
         setDraftGraph(cloneGraphRecord(created));
-        setIsDirty(false);
+        setDraftDirty(false);
         setCloneModalOpen(false);
         setCloneNameInput("");
         setCloneDescInput("");
@@ -805,7 +868,8 @@ export const OrchestratorStudio: React.FC = () => {
           setConflictPrompt({
             checkpointId,
             filePath,
-            message: res.message || "目标文件已被外部修改，是否强制覆盖回滚该 Checkpoint？"
+            message: res.message || "目标文件已被外部修改，是否强制覆盖回滚该 Checkpoint？",
+            preview: res.preview
           });
         }
       } finally {
@@ -816,19 +880,26 @@ export const OrchestratorStudio: React.FC = () => {
   );
 
   const handleConfirmForceCheckpoint = async () => {
-    if (!conflictPrompt) return;
-    const cpId = conflictPrompt.checkpointId;
-    setConflictPrompt(null);
-    setRevertingCheckpointId(cpId);
+    if (!conflictPrompt || revertingCheckpointId || !conflictPrompt.preview?.files.length) return;
+    const pending = conflictPrompt;
+    setRevertingCheckpointId(pending.checkpointId);
     try {
-      await revertCheckpoint(cpId, conflictPrompt.filePath, true);
+      const result = await revertCheckpoint(pending.checkpointId, pending.filePath, true);
+      setConflictPrompt(result.conflict
+        ? {
+          ...pending,
+          message: result.message || pending.message,
+          preview: result.preview
+        }
+        : null);
     } finally {
       setRevertingCheckpointId(null);
     }
   };
 
   /** 跳转到对话工作台右侧 Diff 面板 */
-  const handleJumpToRightDiff = useCallback(() => {
+  const handleJumpToRightDiff = useCallback(async () => {
+    if (!(await confirmLeaveStudio())) return;
     setRightTab("diff");
     if (rightCollapsed) toggleRightPanel();
     closeOrchestratorStudio();
@@ -869,7 +940,7 @@ export const OrchestratorStudio: React.FC = () => {
               value={draftGraph.name}
               onChange={(e) => {
                 setDraftGraph((prev) => ({ ...prev, name: e.target.value }));
-                setIsDirty(true);
+                setDraftDirty(true);
               }}
               aria-label="自定义编排图名称"
             />
@@ -1798,27 +1869,47 @@ export const OrchestratorStudio: React.FC = () => {
 
       {/* 40901 Checkpoint 强制覆盖回滚确认弹窗 */}
       {conflictPrompt && (
-        <div className="modal-backdrop" onClick={() => setConflictPrompt(null)}>
-          <div className="dialog-card" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-backdrop" onClick={() => {
+          if (revertingCheckpointId === null) setConflictPrompt(null);
+        }}>
+          <div className="dialog-card conflict-dialog" role="dialog" aria-modal="true"
+            aria-labelledby="studio-file-conflict-title" onClick={(e) => e.stopPropagation()}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <strong style={{ color: "var(--amber)" }}>⚠ 检测到文件外部修改冲突 (40901)</strong>
+              <strong id="studio-file-conflict-title" style={{ color: "var(--amber)" }}>
+                ⚠ 检测到文件外部修改冲突 (40901)
+              </strong>
               <button
                 type="button"
                 className="icon-btn"
                 aria-label="关闭"
                 title="关闭"
+                disabled={revertingCheckpointId !== null}
                 onClick={() => setConflictPrompt(null)}
               >
                 ✕
               </button>
             </div>
-            <p style={{ fontSize: "var(--ui-font-control)", color: "var(--text-secondary)", lineHeight: 1.6 }}>
-              {conflictPrompt.message}
+            <div className="conflict-dialog-copy">
+              <p>{conflictPrompt.message}</p>
+              {conflictPrompt.filePath && (
+                <p style={{ marginTop: 6, fontFamily: "var(--font-mono)", fontSize: "var(--ui-font-detail)" }}>
+                  目标文件：{conflictPrompt.filePath}
+                </p>
+              )}
+            </div>
+            {conflictPrompt.preview?.files.length
+              ? <FileConflictCompare preview={conflictPrompt.preview} />
+              : <div className="conflict-preview-unavailable" role="alert">
+                没有取得可比较的新内容，本次先阻止强制覆盖。请关闭后重试；文件仍保持原样。
+              </div>}
+            <p className="conflict-destructive-note">
+              确认后将用上方待写入内容覆盖当前文件，手工编辑会丢失。
             </p>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
               <button
                 type="button"
                 className="btn btn-subtle"
+                disabled={revertingCheckpointId !== null}
                 onClick={() => setConflictPrompt(null)}
               >
                 取消回滚
@@ -1826,9 +1917,10 @@ export const OrchestratorStudio: React.FC = () => {
               <button
                 type="button"
                 className="btn btn-danger"
+                disabled={revertingCheckpointId !== null || !conflictPrompt.preview?.files.length}
                 onClick={() => void handleConfirmForceCheckpoint()}
               >
-                确认强制覆盖回滚
+                {revertingCheckpointId !== null ? "正在写入…" : "确认强制覆盖回滚"}
               </button>
             </div>
           </div>

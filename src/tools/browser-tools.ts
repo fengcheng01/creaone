@@ -82,6 +82,12 @@ export interface BrowserActResult {
 export function browserToolSpecs(manager: BrowserManager, scope: BrowserToolScope) {
   const { sessionId } = scope;
   const page = ({ url, title }: BrowserSessionState) => ({ url, title });
+  const observation = (state: BrowserSessionState) => state.lastObservationId
+    ? {
+      observationId: state.lastObservationId,
+      elements: compactBrowserElements(state.elements),
+    }
+    : undefined;
   async function checked(state: BrowserSessionState) {
     if (state.error) throw new ApiError(50001, state.error);
     return state.handoffReason ? manager.handoff(scope, state.handoffReason) : state;
@@ -177,13 +183,18 @@ export function browserToolSpecs(manager: BrowserManager, scope: BrowserToolScop
       schema: browserActSchema,
       run: async (input: z.infer<typeof browserActSchema>): Promise<BrowserActResult> => {
         const result = (state: BrowserSessionState | undefined, receipt: BrowserActionReceipt): BrowserActResult => {
-          const observation = receipt.state === 'dispatched' && state?.lastObservationId
-            ? { observationId: state.lastObservationId, elements: compactBrowserElements(state.elements) }
-            : undefined;
+          // 一般“未发出”动作会把旧观察消耗掉；人工交还后运行时已自动重新观察，这时可以直接附带
+          // 新观察，免去模型再空跑一次 browser_observe。其他场景仍不把旧观察冒充成有效观察。
+          const freshObservation = state ? observation(state) : undefined;
+          const freshAfterHandoff = receipt.state === 'not_dispatched' &&
+            Boolean(state?.lastObservationId) && /人工处理|交还/u.test(receipt.error ?? '');
+          const observed = receipt.state === 'dispatched' || freshAfterHandoff ? freshObservation : undefined;
           const wait = receipt.waitMatched !== undefined
             ? { matched: receipt.waitMatched, timedOut: !receipt.waitMatched, elapsedMs: receipt.waitElapsedMs ?? 0 }
             : undefined;
-          const next = observation
+          const next = freshAfterHandoff
+            ? '页面已由用户处理并重新观察；原动作没有发出，请使用最新 observationId 重试。'
+            : observed
             ? wait?.timedOut
               ? '动作已发出，但等待条件超时；已附带当前页面观察，请结合最新 elements 确认结果后继续。'
               : '动作已发出，已附带最新页面观察，可直接使用 observation.observationId 继续操作。'
@@ -192,7 +203,7 @@ export function browserToolSpecs(manager: BrowserManager, scope: BrowserToolScop
               : browserActGuidance[receipt.state];
           return {
             url: state?.url ?? '', title: state?.title ?? '', receipt, next,
-            ...(observation ? { observation } : {}),
+            ...(observed ? { observation: observed } : {}),
             ...(wait ? { wait } : {}),
             ...(state?.error ? { error: state.error } : {}),
           };
@@ -227,7 +238,17 @@ export function browserToolSpecs(manager: BrowserManager, scope: BrowserToolScop
     browser_request_human_handoff: {
       description: '请用户在置顶窗口完成登录、双重认证或验证码，并等待交还。',
       schema: browserHandoffSchema,
-      run: async ({ reason }: z.infer<typeof browserHandoffSchema>) => page(await manager.handoff(scope, reason)),
+      run: async ({ reason }: z.infer<typeof browserHandoffSchema>) => {
+        const state = await manager.handoff(scope, reason);
+        const observed = observation(state);
+        return {
+          ...page(state),
+          ...(observed ? { observation: observed } : {}),
+          next: observed
+            ? '用户已交还，运行时已重新观察，可直接使用 observation.observationId 继续。'
+            : '用户已交还，但自动观察没有生成可用目标，请先 browser_observe。',
+        };
+      },
       assess: () => ({ riskLevel: 'L1' as const, commandOrPath: '请求工作浏览器人工接管' }),
     },
   };

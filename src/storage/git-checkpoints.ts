@@ -6,17 +6,32 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileInfo, hostPathProtection, isPortablePathSegment, within } from '../platform/paths.ts';
 import { cliCommand, resolveCliExecutable } from '../platform/process.ts';
 import type {
-  GitCheckpointFile, HarnessId, RevertCheckpointResult, RevertSkippedDetail, RevertSkippedReason,
+  FileConflictPreview, FileConflictPreviewData, GitCheckpointFile, HarnessId, RevertCheckpointResult,
+  RevertSkippedFile,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { CheckpointRecord, Store } from './db.ts';
 import { readFileState, replaceFile } from './snapshots.ts';
+import { conflictPreview } from './file-conflict-preview.ts';
 
 const maxBlob = 128 * 1024 * 1024;
 const previewLimit = 16_000;
 const defaultPreviewBudgetMs = 10_000;
 const previewOmitted = '变更文件较多，已省略差异预览';
-const conflict = () => new ApiError(40901, '文件已被外部修改，是否确认覆盖回滚？');
+function rollbackConflictPreview(files: FileConflictPreview[]): FileConflictPreviewData {
+  return {
+    kind: 'rollback',
+    currentLabel: '当前磁盘内容',
+    incomingLabel: '确认回滚后将写入',
+    files,
+  };
+}
+const conflict = (files: FileConflictPreview[] = []) => new ApiError(
+  40901,
+  '文件已被外部修改，是否确认覆盖回滚？',
+  undefined,
+  files.length ? rollbackConflictPreview(files) : undefined,
+);
 function gitFailure(error?: unknown, operation = 'Git 检查点操作') {
   let detail = '';
   if (error !== undefined) {
@@ -470,7 +485,7 @@ export type CheckpointOwnership = {
 };
 export type RevertCompanion = {
   revertedFiles: string[];
-  skippedFiles: { filePath: string; reason: RevertSkippedReason; detail?: RevertSkippedDetail }[];
+  skippedFiles: RevertSkippedFile[];
   revertedIds?: string[];
   apply(): void;
   rollback(): void;
@@ -965,7 +980,7 @@ export class GitCheckpoints {
     companion?: RevertCompanion): Promise<RevertCheckpointResult> {
     if (filePath !== undefined && !record.files.some(file => file.filePath === filePath)) throw new ApiError(40401, '检查点文件不存在');
     const active = record.files.filter(file => !file.reverted && (filePath === undefined || file.filePath === filePath));
-    const skippedFiles: { filePath: string; reason: RevertSkippedReason; detail?: RevertSkippedDetail }[] = [];
+    const skippedFiles: RevertSkippedFile[] = [];
     const result = { reverted: false, checkpointId: record.id, ...(filePath !== undefined && { filePath }),
       revertedFiles: [] as string[], ...(skippedFiles.length ? { skippedFiles } : {}) };
     if (!active.length) {
@@ -1005,24 +1020,29 @@ export class GitCheckpoints {
       const expected = after.get(key);
       const original = before.get(key);
       if (expected?.mode === '160000' || original?.mode === '160000') throw new ApiError(40301, '检查点无法回滚 Git 子模块');
-      if (!force && process.platform !== 'win32' && typeof file.modeAfter === 'number' &&
-          (!current || current.link || current.mode !== file.modeAfter)) {
-        throw new ApiError(40901, '文件权限已被外部修改，是否确认覆盖回滚？' + key);
-      }
-      if (!force) {
-        const actual = current?.link ? createHash(expected?.hash.length === 64 ? 'sha256' : 'sha1')
-          .update('blob ' + current.bytes.length + '\0').update(current.bytes).digest('hex')
-          : current ? (await git(repo, ['hash-object', '--path=' + key, '--stdin'], { input: current.bytes })).toString('utf8').trim() : undefined;
-        if (actual !== expected?.hash || Boolean(current?.link) !== (expected?.mode === '120000')) {
-          throw new ApiError(40901, '文件已被外部修改，是否确认覆盖回滚？' + key);
-        }
-      }
       const link = original?.mode === '120000' ? true as const : undefined;
       const next = original ? {
         bytes: await git(repo, link ? ['cat-file', 'blob', original.hash]
           : ['cat-file', '--filters', '--path=' + key, original.hash]),
         mode: restoredMode(original.mode === '100755', current, file.modeBefore), link,
       } : null;
+      const compare = current?.link || next?.link
+        ? []
+        : [conflictPreview(key, current, next)];
+      if (!force && process.platform !== 'win32' && typeof file.modeAfter === 'number' &&
+          (!current || current.link || current.mode !== file.modeAfter)) {
+        throw new ApiError(40901, '文件权限已被外部修改，是否确认覆盖回滚？' + key, undefined,
+          compare.length ? rollbackConflictPreview(compare) : undefined);
+      }
+      if (!force) {
+        const actual = current?.link ? createHash(expected?.hash.length === 64 ? 'sha256' : 'sha1')
+          .update('blob ' + current.bytes.length + '\0').update(current.bytes).digest('hex')
+          : current ? (await git(repo, ['hash-object', '--path=' + key, '--stdin'], { input: current.bytes })).toString('utf8').trim() : undefined;
+        if (actual !== expected?.hash || Boolean(current?.link) !== (expected?.mode === '120000')) {
+          throw new ApiError(40901, '文件已被外部修改，是否确认覆盖回滚？' + key, undefined,
+            compare.length ? rollbackConflictPreview(compare) : undefined);
+        }
+      }
       plan.push({ key, path, current, next });
     }
     if (!plan.length) {
@@ -1056,8 +1076,11 @@ export class GitCheckpoints {
       this.store.transaction(() => {
         for (const item of plan) {
           const path = safeTarget(repo, scope, item.key, this.home);
-          if (!sameState(fileState(path), item.current)) {
-            throw new ApiError(40901, '文件已被外部修改，是否确认覆盖回滚？' + item.key);
+          const current = fileState(path);
+          if (!sameState(current, item.current)) {
+            const preview = current?.link || item.next?.link ? [] : [conflictPreview(item.key, current, item.next)];
+            throw new ApiError(40901, '文件已被外部修改，是否确认覆盖回滚？' + item.key, undefined,
+              preview.length ? rollbackConflictPreview(preview) : undefined);
           }
           applyFile(path, item.next, created);
           applied.push(item);

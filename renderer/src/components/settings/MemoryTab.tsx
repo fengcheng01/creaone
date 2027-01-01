@@ -8,6 +8,7 @@ import React, { useRef, useState } from "react";
 import type { MemoryItem } from "../../types/contract";
 import { useWorkbench } from "../../stores/workbench";
 import { useUnsavedChangesGuard } from "../../hooks/useUnsavedChangesGuard";
+import { confirmAction } from "../../utils/appDialog";
 
 const smallButtonStyle: React.CSSProperties = { padding: "2px 8px", fontSize: "var(--ui-font-xs)" };
 
@@ -295,7 +296,13 @@ export const MemoryTab: React.FC = () => {
                         type="button"
                         className="btn btn-subtle"
                         style={smallButtonStyle}
-                        onClick={() => void deleteMemory(mem.id)}
+                        onClick={() => void confirmAction({
+                          title: `删除记忆「${mem.title}」？`,
+                          description: `${mem.scope === "user" ? "个人记忆会用于后续所有符合条件的会话" : "这条项目记忆会用于当前项目后续轮次"}。删除后不再注入上下文，已有历史消息不会改写。`,
+                          confirmLabel: "确认删除",
+                          cancelLabel: "保留记忆",
+                          tone: "danger",
+                        }).then(confirmed => { if (confirmed) void deleteMemory(mem.id); })}
                       >
                         删除
                       </button>

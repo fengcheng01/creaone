@@ -1210,9 +1210,46 @@ export type RevertCheckpointResult = {
   checkpointId: string;
   filePath?: string;
   revertedFiles: string[];
-  skippedFiles?: { filePath: string; reason: RevertSkippedReason; detail?: RevertSkippedDetail }[];
+  skippedFiles?: RevertSkippedFile[];
   partial?: boolean;
 };
+
+export interface FileConflictSide {
+  state: 'file' | 'missing';
+  size: number;
+  binary: boolean;
+  sha256: string;
+  /** 仅文本且大小受控时给出首段内容。 */
+  textPreview?: string;
+  truncated?: boolean;
+}
+
+export interface FileConflictPreview {
+  filePath: string;
+  current: FileConflictSide;
+  incoming: FileConflictSide;
+  additions: number;
+  deletions: number;
+  diffText: string;
+  diffTruncated: boolean;
+  reason?: string;
+}
+
+export interface RevertSkippedFile {
+  filePath: string;
+  reason: RevertSkippedReason;
+  detail?: RevertSkippedDetail;
+  /** 外部修改冲突在决定强制覆盖前展示的比较内容。 */
+  conflict?: FileConflictPreview;
+}
+
+/** 40901 强制覆盖确认的结构化载荷，不包含目标根路径或用户主目录。 */
+export interface FileConflictPreviewData {
+  kind: 'rollback' | 'worktree_merge';
+  currentLabel: string;
+  incomingLabel: string;
+  files: FileConflictPreview[];
+}
 
 export interface GitCheckpointFile {
   filePath: string;

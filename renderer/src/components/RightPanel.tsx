@@ -13,7 +13,7 @@ import { focusAdjacentButton } from "../utils/buttonNavigation";
 import { WorktreeActions } from "./WorktreeActions";
 import { ChangePath, RelatedFiles, WorkflowOverview } from "./WorkflowOverview";
 import { WorkflowIcon } from "./ui/WorkflowIcon";
-import { ArrowDown, ArrowUp, ArrowUpDown, Download, RefreshCw, X } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpDown, BookmarkPlus, Download, RefreshCw, X } from "lucide-react";
 import { Select } from "./ui/Select";
 import { implementationGroups } from "../../../common/workflow-routing";
 
@@ -21,6 +21,7 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "re
 import type {
   AgentTaskDraft,
   BrowserMode,
+  FileConflictPreviewData,
   ReviewChecklistItem,
   ReviewItemLevel,
   RightTabType,
@@ -53,6 +54,7 @@ import { deliverableSelectionKey } from "../utils/deliverableState";
 import { FileCatalogPanel } from "./FileCatalog";
 import { RecoveryPanel } from "./RecoveryPanel";
 import { TaskDraftDialog } from "./TaskDraftDialog";
+import { FileConflictCompare } from "./FileConflictCompare";
 import { SessionOverviewPanel } from "./SessionOverviewPanel";
 import { summarizeAgentTasks } from "../utils/sessionOverview";
 import { useCostDisplay } from "../hooks/useCostDisplay";
@@ -63,6 +65,11 @@ import {
   reconcileScopedCollectionIndex,
   writeSessionPanelState,
 } from "../utils/sessionWorkspaceState";
+import {
+  isTableFilterPresets,
+  upsertTableFilterPreset,
+  type TableFilterPreset,
+} from "../utils/tableFilterPresets";
 
 const EChartsTablePreview = React.lazy(() =>
   import("./TablePreviewChart").then(module => ({ default: module.TablePreviewChart }))
@@ -89,11 +96,11 @@ const REVIEW_LEVEL_CLASS: Record<ReviewItemLevel, string> = {
 
 /** 冲突二次确认待执行动作 */
 type ConflictPendingAction =
-  | { kind: "single_snapshot"; snapshotId: string; filePath: string; message: string }
-  | { kind: "turn_snapshot"; turnId: string; message: string }
-  | { kind: "single_checkpoint"; checkpointId: string; filePath: string; message: string }
-  | { kind: "turn_checkpoint"; checkpointId: string; turnId: string; message: string }
-  | { kind: "worktree_merge"; taskId: string; taskRole: string; worktreeBranch?: string; message: string };
+  | { kind: "single_snapshot"; snapshotId: string; filePath: string; message: string; preview?: FileConflictPreviewData }
+  | { kind: "turn_snapshot"; turnId: string; message: string; preview?: FileConflictPreviewData }
+  | { kind: "single_checkpoint"; checkpointId: string; filePath: string; message: string; preview?: FileConflictPreviewData }
+  | { kind: "turn_checkpoint"; checkpointId: string; turnId: string; message: string; preview?: FileConflictPreviewData }
+  | { kind: "worktree_merge"; taskId: string; taskRole: string; worktreeBranch?: string; message: string; preview?: FileConflictPreviewData };
 
 type TableChartSelection = {
   scope: string;
@@ -120,6 +127,7 @@ const isChartSelection = (value: unknown): value is TableChartSelection =>
   ((value as TableChartSelection).type === undefined || ["bar", "line", "pie"].includes(String((value as TableChartSelection).type))) &&
   ((value as TableChartSelection).labelKey === undefined || typeof (value as TableChartSelection).labelKey === "string") &&
   ((value as TableChartSelection).valueKey === undefined || typeof (value as TableChartSelection).valueKey === "string");
+const EMPTY_TABLE_PRESETS: TableFilterPreset[] = [];
 
 export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false }) => {
   const {
@@ -222,6 +230,7 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
   const [focusedTurnId, setFocusedTurnId] = useState<string | null>(null);
   const [busyRevertId, setBusyRevertId] = useState<string | null>(null);
   const [conflictAction, setConflictAction] = useState<ConflictPendingAction | null>(null);
+  const [confirmingConflict, setConfirmingConflict] = useState(false);
   const [draftTask, setDraftTask] = useState<{
     taskId: string;
     taskRole?: string;
@@ -241,6 +250,10 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
   const [chartSelection, setChartSelection] = useSessionScopedState<TableChartSelection>(
     stateSessionId, "table-chart", { scope: "" }, isChartSelection,
   );
+  const [tablePresets, setTablePresets] = useSessionScopedState<TableFilterPreset[]>(
+    stateSessionId, "table-presets", EMPTY_TABLE_PRESETS, isTableFilterPresets,
+  );
+  const [tablePresetName, setTablePresetName] = useState("");
   const [chartDiscovery, setChartDiscovery] = useState<TableChartDiscovery>({ scope: "", numericColumns: [] });
   const [fullChartKey, setFullChartKey] = useState<string | null>(null);
 
@@ -248,6 +261,10 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
   const [selectedReviewIndex, setSelectedReviewIndex] = useSessionScopedState(stateSessionId, "review-index", 0, isFiniteInteger);
   const [newItemLevel, setNewItemLevel] = useState<ReviewItemLevel>("边界");
   const [newItemText, setNewItemText] = useState("");
+  const [reviewWriteFailure, setReviewWriteFailure] = useState<{
+    checklistId: string;
+    itemId: string;
+  } | null>(null);
   const [exportingWord, setExportingWord] = useState(false);
   const [lastWordPath, setLastWordPath] = useState<string | null>(null);
 
@@ -259,6 +276,7 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
   const [elementFilter, setElementFilter] = useSessionScopedState(stateSessionId, "browser-element-filter", "", isString);
   const [confirmClearWork, setConfirmClearWork] = useState(false);
   const [previewZoomOpen, setPreviewZoomOpen] = useState(false);
+  const orchestrationScrollRestoredRef = useRef<string | null>(null);
   const [moreOpen, setMoreOpen] = useState(false);
 
   const [expandedGroups, setExpandedGroups] = useSessionScopedState<Record<string, boolean>>(
@@ -500,6 +518,39 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
         unit: displayBaseChart?.valueKey === chartValueKey ? displayBaseChart.unit : undefined
       }
     : null;
+  const activeTablePresets = tablePresets.filter(preset => preset.scope === chartScope);
+  const saveTablePreset = () => {
+    if (!chartScope) return;
+    const name = tablePresetName.trim() || `筛选 ${activeTablePresets.length + 1}`;
+    const preset: TableFilterPreset = {
+      id: typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`,
+      scope: chartScope,
+      name,
+      search: tableSearch,
+      sort: sortState,
+      chart: resolvedChart
+        ? {
+            scope: chartScope,
+            type: resolvedChart.type,
+            labelKey: resolvedChart.labelKey,
+            valueKey: resolvedChart.valueKey,
+          }
+        : { scope: chartScope },
+      range: chartRange,
+    };
+    setTablePresets(current => upsertTableFilterPreset(current, preset));
+    setTablePresetName("");
+  };
+  const applyTablePreset = (presetId: string) => {
+    const preset = activeTablePresets.find(item => item.id === presetId);
+    if (!preset || preset.scope !== chartScope) return;
+    setTableSearch(preset.search);
+    setSortState(preset.sort);
+    setChartSelection(preset.chart);
+    setFullChartKey(preset.range === "all" && preset.search.trim()
+      ? JSON.stringify([preset.scope, preset.search.trim()])
+      : null);
+  };
   const numericSet = new Set<string>(activeTable ? tableNumericColumns(activeTable) : []);
   for (const value of [
     ...(currentChartDiscovery?.numericColumns ?? []),
@@ -555,6 +606,7 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
   useEffect(() => {
     setNewItemText("");
     setLastWordPath(null);
+    setReviewWriteFailure(null);
   }, [activeSession?.id, activeReview?.checklistId]);
 
   const reviewStats = useMemo(() => {
@@ -578,6 +630,11 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
     });
   };
 
+  const saveReviewToggle = async (checklistId: string, index: number, itemId: string) => {
+    const ok = await toggleReviewItem(index, itemId);
+    setReviewWriteFailure(ok ? null : { checklistId, itemId });
+  };
+
   /** 执行单文件撤销（兼容快照与 Git Checkpoint） */
   const handleRevertSingleItem = async (item: UnifiedDiffFileItem, force = false) => {
     setBusyRevertId(item.key);
@@ -589,7 +646,8 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
             kind: "single_checkpoint",
             checkpointId: item.checkpointId,
             filePath: item.filePath,
-            message: res.message || "文件已被外部修改，是否确认强制覆盖回滚？"
+            message: res.message || "文件已被外部修改，是否确认强制覆盖回滚？",
+            preview: res.preview
           });
         }
       } else if (item.snapshotId) {
@@ -599,7 +657,8 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
             kind: "single_snapshot",
             snapshotId: item.snapshotId,
             filePath: item.filePath,
-            message: res.message || "文件已被外部修改，是否确认强制覆盖回滚？"
+            message: res.message || "文件已被外部修改，是否确认强制覆盖回滚？",
+            preview: res.preview
           });
         }
       }
@@ -622,7 +681,8 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
             kind: "turn_checkpoint",
             checkpointId: grp.checkpointId,
             turnId: grp.turnId,
-            message: res.message || "本轮存在已被外部修改的文件，是否确认整轮强制覆盖回滚？"
+            message: res.message || "本轮存在已被外部修改的文件，是否确认整轮强制覆盖回滚？",
+            preview: res.preview
           });
         }
       } else {
@@ -631,7 +691,8 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
           setConflictAction({
             kind: "turn_snapshot",
             turnId: grp.turnId,
-            message: res.message || "本轮存在已被外部修改的文件，是否确认整轮强制覆盖回滚？"
+            message: res.message || "本轮存在已被外部修改的文件，是否确认整轮强制覆盖回滚？",
+            preview: res.preview
           });
         }
       }
@@ -655,7 +716,8 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
           taskId: grp.taskId,
           taskRole: grp.taskRole || "子任务",
           worktreeBranch: grp.worktreeBranch,
-          message: res.message || "主工作区存在冲突文件，是否确认强制覆盖合并？"
+          message: res.message || "主工作区存在冲突文件，是否确认强制覆盖合并？",
+          preview: res.preview
         });
       }
     } finally {
@@ -692,45 +754,61 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
 
   /** 冲突确认后强制执行覆盖回滚或 Worktree 合并 */
   const handleConfirmForceRevert = async () => {
-    if (!conflictAction) return;
+    if (!conflictAction || confirmingConflict) return;
     const pending = conflictAction;
-    setConflictAction(null);
+    setConfirmingConflict(true);
     if (pending.kind === "single_snapshot") {
       setBusyRevertId(`snap:${pending.snapshotId}`);
       try {
-        await revertSingleSnapshot(pending.snapshotId, true);
+        const result = await revertSingleSnapshot(pending.snapshotId, true);
+        setConflictAction(result.conflict
+          ? { ...pending, message: result.message || pending.message, preview: result.preview }
+          : null);
       } finally {
         setBusyRevertId(null);
       }
     } else if (pending.kind === "turn_snapshot") {
       setBusyRevertId(`snap:${pending.turnId}`);
       try {
-        await revertTurnSnapshots(pending.turnId, true);
+        const result = await revertTurnSnapshots(pending.turnId, true);
+        setConflictAction(result.conflict
+          ? { ...pending, message: result.message || pending.message, preview: result.preview }
+          : null);
       } finally {
         setBusyRevertId(null);
       }
     } else if (pending.kind === "single_checkpoint") {
       setBusyRevertId(`cp:${pending.checkpointId}:${pending.filePath}`);
       try {
-        await revertCheckpoint(pending.checkpointId, pending.filePath, true);
+        const result = await revertCheckpoint(pending.checkpointId, pending.filePath, true);
+        setConflictAction(result.conflict
+          ? { ...pending, message: result.message || pending.message, preview: result.preview }
+          : null);
       } finally {
         setBusyRevertId(null);
       }
     } else if (pending.kind === "worktree_merge") {
       setBusyRevertId(`wt:${pending.taskId}`);
       try {
-        await mergeAgentTask(pending.taskId, true);
+        const result = await mergeAgentTask(pending.taskId, true);
+        setConflictAction(result.conflict
+          ? { ...pending, message: result.message || pending.message, preview: result.preview }
+          : null);
       } finally {
         setBusyRevertId(null);
       }
     } else {
       setBusyRevertId(`cp:${pending.checkpointId}`);
       try {
-        await revertCheckpoint(pending.checkpointId, undefined, true);
+        const result = await revertCheckpoint(pending.checkpointId, undefined, true);
+        setConflictAction(result.conflict
+          ? { ...pending, message: result.message || pending.message, preview: result.preview }
+          : null);
       } finally {
         setBusyRevertId(null);
       }
     }
+    setConfirmingConflict(false);
   };
 
   /** 导出当前表格为 .xlsx */
@@ -829,6 +907,38 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
   );
   const overviewKey = latestWorkflowRun?.id ?? activeSession?.id;
   const hasOverview = Boolean(latestWorkflowRun || worktrees.length);
+
+  useEffect(() => {
+    if (selectedTab !== "orchestration" || !stateSessionId || loadingSessionData) return;
+    if (orchestrationScrollRestoredRef.current === stateSessionId) return;
+    orchestrationScrollRestoredRef.current = stateSessionId;
+    const scrollTop = readSessionPanelState(
+      sessionStorage,
+      stateSessionId,
+      "orchestration-scroll",
+      0,
+      isFiniteInteger,
+    );
+    if (!scrollTop) return;
+    const frame = window.requestAnimationFrame(() => {
+      const scroller = document.querySelector<HTMLElement>(".right-content");
+      if (scroller) scroller.scrollTop = scrollTop;
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [loadingSessionData, selectedTab, stateSessionId]);
+
+  const openWorkflowDiagnostics = (runId: string, nodeId?: string) => {
+    if (!stateSessionId) return;
+    const scroller = document.querySelector<HTMLElement>(".right-content");
+    writeSessionPanelState(
+      sessionStorage,
+      stateSessionId,
+      "orchestration-scroll",
+      Math.max(0, Math.round(scroller?.scrollTop ?? 0)),
+    );
+    openOrchestratorStudio("runtime", nodeId, runId);
+  };
+
   const showTopology = !hasOverview || topologyFor === overviewKey;
   const worktreeActions = (group: UnifiedDiffTurnGroup) => (
     <WorktreeActions key={group.taskDraft?.candidateTree ?? group.key} group={group} busy={busyRevertId !== null}
@@ -1233,6 +1343,53 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
                     </div>
                   )}
 
+                  <p className="table-export-scope" role="status">
+                    <strong>导出范围</strong>
+                    当前筛选与排序后的源表全部 {remote?.indices.length ?? localRows.length} 行
+                    {chartSearch ? `；图表当前${showFullChart ? "查看全表" : "跟随筛选"}` : "；图表查看全表"}
+                  </p>
+
+                  <div className="table-filter-presets" aria-label="表格筛选预设">
+                    <div className="table-filter-preset-save">
+                      <BookmarkPlus size={14} aria-hidden="true" />
+                      <input
+                        className="form-input"
+                        aria-label="筛选预设名称"
+                        value={tablePresetName}
+                        maxLength={40}
+                        placeholder="给当前筛选、排序和图表命名"
+                        onChange={event => setTablePresetName(event.target.value)}
+                        onKeyDown={event => {
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            saveTablePreset();
+                          }
+                        }}
+                      />
+                      <button type="button" className="btn btn-subtle" onClick={saveTablePreset}>
+                        保存当前
+                      </button>
+                    </div>
+                    {activeTablePresets.length > 0 && (
+                      <div className="table-filter-preset-list">
+                        {activeTablePresets.map(preset => (
+                          <span key={preset.id} className="table-filter-preset-chip">
+                            <button type="button" title="应用此预设" onClick={() => applyTablePreset(preset.id)}>
+                              {preset.name}
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`删除预设 ${preset.name}`}
+                              onClick={() => setTablePresets(current => current.filter(item => item.id !== preset.id))}
+                            >
+                              <X size={11} aria-hidden="true" />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
                   {lastExcelPath && (
                     <div role="status" className="export-path-banner" title={lastExcelPath}>
                       ✓ 已导出 Excel：<FileLink path={lastExcelPath}>{lastExcelPath.split(/[\\/]/u).pop()}</FileLink>
@@ -1400,6 +1557,25 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
                       />
                     </div>
                   </div>
+                  {reviewWriteFailure?.checklistId === activeReview.checklistId && (
+                    <div role="alert" className="review-write-failure">
+                      <span>保存失败，已保留原勾选状态，未把未落盘的更改计入完成数。</span>
+                      <button
+                        type="button"
+                        className="btn btn-subtle"
+                        disabled={savingReview}
+                        onClick={() => {
+                          const index = reviewChecklists.findIndex(list =>
+                            list.checklistId === reviewWriteFailure.checklistId);
+                          if (index >= 0) {
+                            void saveReviewToggle(reviewWriteFailure.checklistId, index, reviewWriteFailure.itemId);
+                          }
+                        }}
+                      >
+                        {savingReview ? "正在重试…" : "重试保存"}
+                      </button>
+                    </div>
+                  )}
                 </>
               ) : (
                 <div className="phase-placeholder" style={{ marginBottom: 10 }}>
@@ -1459,7 +1635,11 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
                                 type="checkbox"
                                 checked={item.done}
                                 disabled={savingReview}
-                                onChange={() => toggleReviewItem(safeReviewIdx, item.id)}
+                                onChange={() => void saveReviewToggle(
+                                  activeReview.checklistId,
+                                  safeReviewIdx,
+                                  item.id,
+                                )}
                               />
                               <span className={`review-item-text ${item.done ? "done" : ""}`}>
                                 {item.text}
@@ -1899,7 +2079,7 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
             <div className="workflow-overview" key={activeSession.id}>
               {latestWorkflowRun && <WorkflowOverview key={latestWorkflowRun.id} run={latestWorkflowRun} title={activeSession.title}
                 approval={workflowApprovalAttention.label} onTopology={() => setTopologyFor(latestWorkflowRun.id)}
-                onStudio={() => openOrchestratorStudio("runtime", null, latestWorkflowRun.id)} />}
+                onStudio={nodeId => openWorkflowDiagnostics(latestWorkflowRun.id, nodeId)} />}
               {worktrees.map(group => (
                 <section key={group.key}>
                   <header><strong>工作树改动 · {group.items.length}</strong>
@@ -2241,10 +2421,13 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
 
       {/* 40901 外部修改冲突强制覆盖确认弹窗 */}
       {conflictAction && (
-        <div className="modal-backdrop" onClick={() => setConflictAction(null)}>
-          <div className="dialog-card" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-backdrop" onClick={() => {
+          if (!confirmingConflict) setConflictAction(null);
+        }}>
+          <div className="dialog-card conflict-dialog" role="dialog" aria-modal="true"
+            aria-labelledby="file-conflict-title" onClick={(e) => e.stopPropagation()}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <strong style={{ color: "var(--amber)" }}>
+              <strong id="file-conflict-title" style={{ color: "var(--amber)" }}>
                 {conflictAction.kind === "worktree_merge"
                   ? "⚠ 检测到 Worktree 合并文件冲突 (40901)"
                   : "⚠ 检测到文件外部修改冲突 (40901)"}
@@ -2253,7 +2436,7 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
                 ✕
               </button>
             </div>
-            <div style={{ fontSize: "var(--ui-font-control)", color: "var(--text-secondary)", lineHeight: 1.6 }}>
+            <div className="conflict-dialog-copy">
               <p>{conflictAction.message}</p>
               {(conflictAction.kind === "single_snapshot" || conflictAction.kind === "single_checkpoint") && (
                 <p style={{ marginTop: 6, fontFamily: "var(--font-mono)", fontSize: "var(--ui-font-detail)" }}>
@@ -2266,22 +2449,31 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
                   {conflictAction.worktreeBranch ? ` (${conflictAction.worktreeBranch})` : ""}
                 </p>
               )}
-              <p style={{ marginTop: 6 }}>
-                {conflictAction.kind === "worktree_merge"
-                  ? "主工作区文件在子任务创建后发生了变化，强制覆盖合并将直接以该 Worktree 的改动覆盖主工作区冲突文件。"
-                  : "当前磁盘内容与记录的基线版本不一致，强制覆盖将丢失您在此之后对文件做出的手动编辑。"}
-              </p>
             </div>
+            {conflictAction.preview?.files.length
+              ? <FileConflictCompare preview={conflictAction.preview} />
+              : <div className="conflict-preview-unavailable" role="alert">
+                没有取得可比较的新内容，本次先阻止强制覆盖。请关闭后重试；文件仍保持原样。
+              </div>}
+            <p className="conflict-destructive-note">
+              {conflictAction.kind === "worktree_merge"
+                ? "确认后将以 Worktree 待合入内容覆盖主工作区的冲突文件。"
+                : "确认后将用上方待写入内容覆盖当前文件，手工编辑会丢失。"}
+            </p>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-              <button type="button" className="btn btn-subtle" onClick={() => setConflictAction(null)}>
+              <button type="button" className="btn btn-subtle" disabled={confirmingConflict}
+                onClick={() => setConflictAction(null)}>
                 {conflictAction.kind === "worktree_merge" ? "取消合并" : "取消回滚"}
               </button>
               <button
                 type="button"
                 className="btn btn-danger"
+                disabled={confirmingConflict || !conflictAction.preview?.files.length}
                 onClick={() => void handleConfirmForceRevert()}
               >
-                {conflictAction.kind === "worktree_merge" ? "确认强制覆盖合并" : "确认强制覆盖回滚"}
+                {confirmingConflict
+                  ? "正在写入…"
+                  : conflictAction.kind === "worktree_merge" ? "确认强制覆盖合并" : "确认强制覆盖回滚"}
               </button>
             </div>
           </div>

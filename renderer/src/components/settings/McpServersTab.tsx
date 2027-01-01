@@ -17,6 +17,7 @@ import { useWorkbench } from "../../stores/workbench";
 import { useUnsavedChangesGuard } from "../../hooks/useUnsavedChangesGuard";
 import { Switch } from "../ui/Switch";
 import { IdeaMcpCard } from "./IdeaMcpCard";
+import { ConfirmDialog } from "../ConfirmDialog";
 import {
   parseArgsText,
   validateMcpServerForm,
@@ -151,6 +152,7 @@ export const McpServersTab: React.FC = () => {
 
   // 测试与工具列表折叠状态
   const [testingId, setTestingId] = useState<string | null>(null);
+  const [pendingDeleteMcpId, setPendingDeleteMcpId] = useState<string | null>(null);
   const [expandedToolsMap, setExpandedToolsMap] = useState<Record<string, boolean>>({});
 
   const clearFormError = (field: McpFormErrorField) => {
@@ -325,6 +327,9 @@ export const McpServersTab: React.FC = () => {
 
   // 内置 IDEA 服务使用专用卡片管理；保留在 MCP 列表里会导致重复开关和误删。
   const visibleMcpServers = mcpServers.filter((srv) => srv.id !== "builtin-idea");
+  const pendingDeleteMcp = pendingDeleteMcpId
+    ? visibleMcpServers.find(server => server.id === pendingDeleteMcpId)
+    : undefined;
 
   return (
     <>
@@ -591,6 +596,11 @@ export const McpServersTab: React.FC = () => {
               </div>
 
               <div className="skill-path-line">
+                作用范围：全局 · 新建与后续会话；支持共享的 Agent 引擎按当前能力复用
+                {" · "}来源：{srv.pluginId ? "随插件安装" : "手动配置"}
+              </div>
+
+              <div className="skill-path-line">
                 {srv.status !== "connected" && srv.lastSuccessAt ? "缓存" : "发现"} {srv.tools.length} 个工具 · 最近成功刷新 {srv.lastSuccessAt
                   ? new Date(srv.lastSuccessAt).toLocaleString("zh-CN") : "暂无记录"}
               </div>
@@ -639,7 +649,7 @@ export const McpServersTab: React.FC = () => {
                   type="button"
                   className="btn btn-danger"
                   style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)", marginLeft: "auto" }}
-                  onClick={() => void deleteMcpServer(srv.id)}
+                  onClick={() => setPendingDeleteMcpId(srv.id)}
                 >
                   删除
                 </button>
@@ -765,6 +775,31 @@ export const McpServersTab: React.FC = () => {
           </div>
         )}
       </div>
+      {pendingDeleteMcp && <ConfirmDialog
+        tone="danger"
+        title={`删除 MCP 服务「${pendingDeleteMcp.name}」？`}
+        description="删除会移除这份连接配置、工具缓存与共享设置，当前及后续会话不再使用这些工具。已有对话记录不会被删除。"
+        detail={<div className="extension-impact-confirm">
+          <p>连接：{TRANSPORT_LABELS[pendingDeleteMcp.transport]} · {pendingDeleteMcp.enabled ? "当前启用" : "当前停用"}</p>
+          <p>作用范围：全局；支持共享的 Agent 引擎按当前能力复用。</p>
+          <p>将移除 {pendingDeleteMcp.tools.length} 个已发现工具{pendingDeleteMcp.pluginId ? "，来源为随插件安装。" : "，来源为手动配置。"}</p>
+          {pendingDeleteMcp.tools.length > 0 && <p className="mcp-delete-tool-names">
+            {pendingDeleteMcp.tools.slice(0, 12).map(tool => tool.name).join("、")}
+            {pendingDeleteMcp.tools.length > 12 ? ` 等 ${pendingDeleteMcp.tools.length} 个` : ""}
+          </p>}
+        </div>}
+        confirmLabel={testingId === `delete:${pendingDeleteMcp.id}` ? "删除中…" : "确认删除"}
+        busy={testingId === `delete:${pendingDeleteMcp.id}`}
+        onConfirm={() => {
+          const id = pendingDeleteMcp.id;
+          setTestingId(`delete:${id}`);
+          void deleteMcpServer(id).finally(() => {
+            setTestingId(null);
+            setPendingDeleteMcpId(null);
+          });
+        }}
+        onCancel={() => setPendingDeleteMcpId(null)}
+      />}
     </>
   );
 };

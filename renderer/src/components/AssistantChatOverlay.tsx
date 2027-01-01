@@ -43,6 +43,8 @@ import {
 import { formatWatchNextDue, resolveWatchStatusLabel } from "../utils/assistantWatchFormat";
 import { createLiveOpenHandler } from "../utils/projectControlLive";
 import { rememberTaskFocus } from "../utils/taskFocus";
+import { assistantTaskDraftPreview } from "../utils/assistantDraftPreview";
+import { confirmAction } from "../utils/appDialog";
 
 const taskStatusText: Record<string, string> = {
   todo: "待处理",
@@ -277,6 +279,24 @@ export const AssistantChatHeader: React.FC<{
     if (!authChanged && draftPermCap === base.permissionCap) {
       setAuthOpen(false);
       return;
+    }
+    const addedWorkspaceIds = draftAuthIds.filter(id => !base.authorizedWorkspaceIds.includes(id));
+    if (addedWorkspaceIds.length > 0 || (base.permissionCap === "read_only" && draftPermCap === "standard")) {
+      const addedNames = addedWorkspaceIds.map(id =>
+        projectWorkspaces.find(workspace => workspace.id === id)?.name ?? id);
+      const confirmed = await confirmAction({
+        title: "扩大个人助手访问范围？",
+        description: [
+          addedNames.length ? `本次新增项目：${addedNames.join("、")}` : "",
+          base.permissionCap === "read_only" && draftPermCap === "standard"
+            ? "权限上限将从只读保护调整为标准审批。" : "",
+          "保存后生效；撤销项目会立即暂停相关提醒并清理待处理授权范围。",
+        ].filter(Boolean).join("\n"),
+        confirmLabel: "确认扩大并保存",
+        cancelLabel: "返回检查",
+        tone: "primary",
+      });
+      if (!confirmed) return;
     }
     setSaving(true);
     try {
@@ -677,7 +697,16 @@ export const AssistantTopicInlineCards: React.FC<{ sessionId: string }> = ({ ses
         workspaceId: chosenWs || null,
       });
       if (!mountedRef.current) return;
-      pushToast(res.duplicate ? "该草案已确认（幂等保护，未重复执行）" : "已确认并开始执行");
+      if (res.duplicate && res.taskId && draft.draftKind === "project_task") {
+        pushToast("该草案已确认，已定位到原有任务", "info");
+        rememberTaskFocus(res.taskId);
+        window.dispatchEvent(new CustomEvent("creaone:focus-task", { detail: { taskId: res.taskId } }));
+        setMainView("tasks");
+        return;
+      }
+      pushToast(res.duplicate
+        ? "该草案已处理（幂等保护，未重复执行）"
+        : draft.draftKind === "project_task" ? "已确认并开始执行" : "提醒计划已确认并保存");
       await loadCards();
     } catch (error) {
       if (!mountedRef.current) return;
@@ -764,6 +793,9 @@ export const AssistantTopicInlineCards: React.FC<{ sessionId: string }> = ({ ses
       {pendingDrafts.map((draft) => {
         const value = selectedWsByDraft[draft.id] ?? draft.workspaceId ?? "";
         const busy = busyId === draft.id;
+        const taskPreview = draft.draftKind === "project_task"
+          ? assistantTaskDraftPreview(draft.payload)
+          : null;
         return (
           <article key={draft.id} className="pa-action-card is-pending">
             <div className="pa-action-card-head">
@@ -772,6 +804,14 @@ export const AssistantTopicInlineCards: React.FC<{ sessionId: string }> = ({ ses
               <span className="pa-card-meta">v{draft.revision}</span>
             </div>
             <p className="pa-action-card-desc">{draft.summary}</p>
+            {taskPreview?.description && (
+              <p className="pa-action-card-desc pa-draft-description">{taskPreview.description}</p>
+            )}
+            {taskPreview && taskPreview.criteria.length > 0 && (
+              <ol className="pa-draft-criteria" aria-label="待确认验收条件">
+                {taskPreview.criteria.map((item, index) => <li key={`${index}-${item}`}>{item}</li>)}
+              </ol>
+            )}
             {draft.draftKind === "project_task" && (
               <label className="pa-inline-select">
                 <span>目标项目</span>
@@ -796,7 +836,7 @@ export const AssistantTopicInlineCards: React.FC<{ sessionId: string }> = ({ ses
                 onClick={() => void handleConfirm(draft)}
               >
                 <CheckCircle2 size={13} aria-hidden="true" />
-                确认并执行
+                {draft.draftKind === "project_task" ? "确认并执行" : "确认并启用"}
               </button>
               <button
                 type="button"

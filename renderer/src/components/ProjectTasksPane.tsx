@@ -200,8 +200,9 @@ function CreateTaskDialog({ defaultWorkspaceId, parentTask, onClose, onCreated }
   const [dueAt, setDueAt] = useState("");
   const [criteriaRows, setCriteriaRows] = useState<EditableCriterionRow[]>([]);
   const [busy, setBusy] = useState(false);
+  const submitLockRef = useRef(false);
   const submit = async () => {
-    if (!title.trim() || !workspaceId || busy) return;
+    if (!title.trim() || !workspaceId || submitLockRef.current) return;
     let dueAtIso: string | undefined;
     if (dueAt.trim()) {
       const parsed = parseLocalDateTimeToIso(dueAt);
@@ -211,6 +212,7 @@ function CreateTaskDialog({ defaultWorkspaceId, parentTask, onClose, onCreated }
       }
       dueAtIso = parsed.iso;
     }
+    submitLockRef.current = true;
     setBusy(true);
     try {
       const criteria = serializeCriterionRows(criteriaRows);
@@ -226,6 +228,7 @@ function CreateTaskDialog({ defaultWorkspaceId, parentTask, onClose, onCreated }
     } catch (error) {
       pushToast(error instanceof Error ? error.message : "创建任务失败", "error");
     } finally {
+      submitLockRef.current = false;
       setBusy(false);
     }
   };
@@ -252,29 +255,32 @@ function CreateTaskDialog({ defaultWorkspaceId, parentTask, onClose, onCreated }
             placeholder="描述目标、复现步骤、边界条件与不要改动的范围"
             onChange={event => setDescription(event.target.value)} />
         </label>
-        <div className="pc-row">
-          <label className="pc-field">
-            <span>工作空间 <em>*</em></span>
-            <select value={workspaceId} onChange={event => setWorkspaceId(event.target.value)}>
-              {workspaces.map(workspace => <option key={workspace.id} value={workspace.id}>{workspace.name}</option>)}
-            </select>
-          </label>
-          <label className="pc-field">
-            <span>优先级</span>
-            <select value={priority} onChange={event => setPriority(event.target.value as typeof priority)}>
-              <option value="low">低</option><option value="normal">普通</option>
-              <option value="high">高</option><option value="urgent">紧急</option>
-            </select>
-          </label>
-          <label className="pc-field">
-            <span>截止时间 · {localTz}</span>
-            <input type="datetime-local" value={dueAt} onChange={event => setDueAt(event.target.value)} />
-          </label>
-        </div>
+        <label className="pc-field">
+          <span>项目工作空间 <em>*</em></span>
+          <select value={workspaceId} onChange={event => setWorkspaceId(event.target.value)}>
+            {workspaces.map(workspace => <option key={workspace.id} value={workspace.id}>{workspace.name}</option>)}
+          </select>
+        </label>
         <div className="pc-field">
           <span>验收条件（每条独立编号，同名条件也可分别验收）</span>
           <CriteriaRowEditor rows={criteriaRows} disabled={busy} onChange={setCriteriaRows} />
         </div>
+        <details className="pc-field pc-task-advanced">
+          <summary>优先级与截止时间（可选）</summary>
+          <div className="pc-row">
+            <label className="pc-field">
+              <span>优先级</span>
+              <select value={priority} onChange={event => setPriority(event.target.value as typeof priority)}>
+                <option value="low">低</option><option value="normal">普通</option>
+                <option value="high">高</option><option value="urgent">紧急</option>
+              </select>
+            </label>
+            <label className="pc-field">
+              <span>截止时间 · {localTz}</span>
+              <input type="datetime-local" value={dueAt} onChange={event => setDueAt(event.target.value)} />
+            </label>
+          </div>
+        </details>
         <footer>
           <button type="button" disabled={busy} onClick={onClose}>取消</button>
           <button type="button" className="primary" disabled={busy || !title.trim() || !workspaceId} onClick={() => void submit()}>

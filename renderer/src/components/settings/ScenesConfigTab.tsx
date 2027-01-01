@@ -5,9 +5,11 @@
 
 import { Select } from "../ui/Select";
 import React, { useState } from "react";
-import type { RightTabType, SceneConfig } from "../../types/contract";
+import { BUILTIN_SCENES, type RightTabType, type SceneConfig } from "../../types/contract";
 import { useWorkbench } from "../../stores/workbench";
 import { useUnsavedChangesGuard } from "../../hooks/useUnsavedChangesGuard";
+import { ConfirmDialog } from "../ConfirmDialog";
+import { diffSceneTemplate } from "../../utils/sceneTemplateDiff";
 
 const RIGHT_TAB_OPTIONS: Array<{ value: RightTabType; label: string }> = [
   { value: "diff", label: "代码与 Diff" },
@@ -48,6 +50,8 @@ export const ScenesConfigTab: React.FC = () => {
   const [editRightTab, setEditRightTab] = useState<RightTabType>("diff");
   const [editInstruction, setEditInstruction] = useState("");
   const [savingEdit, setSavingEdit] = useState(false);
+  const [resetSceneTarget, setResetSceneTarget] = useState<SceneConfig | null>(null);
+  const [resettingScene, setResettingScene] = useState(false);
 
   // 3. 删除自定义场景二次确认状态
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -126,6 +130,26 @@ export const ScenesConfigTab: React.FC = () => {
       }
     } finally {
       setSavingEdit(false);
+    }
+  };
+
+  const resetBuiltinScene = async () => {
+    if (!resetSceneTarget || resettingScene) return;
+    const defaults = BUILTIN_SCENES.find(scene => scene.id === resetSceneTarget.id);
+    if (!defaults) return;
+    setResettingScene(true);
+    try {
+      const updated = await updateSceneConfig(resetSceneTarget.id, {
+        label: defaults.label,
+        shortLabel: defaults.shortLabel,
+        description: defaults.description,
+        toolsBadge: defaults.toolsBadge,
+        defaultRightTab: defaults.defaultRightTab,
+        instruction: defaults.instruction,
+      });
+      if (updated) setResetSceneTarget(null);
+    } finally {
+      setResettingScene(false);
     }
   };
 
@@ -265,6 +289,8 @@ export const ScenesConfigTab: React.FC = () => {
       {scenes.map((sc) => {
         const isEditing = editingSceneId === sc.id;
         const isCurrent = activeScene === sc.id;
+        const builtinDefault = sc.isBuiltin ? BUILTIN_SCENES.find(scene => scene.id === sc.id) : undefined;
+        const changedFields = builtinDefault ? diffSceneTemplate(sc, builtinDefault) : [];
         return (
           <div key={sc.id} className="ext-card">
             {isEditing ? (
@@ -382,6 +408,16 @@ export const ScenesConfigTab: React.FC = () => {
                     >
                       编辑
                     </button>
+                    {builtinDefault && changedFields.length > 0 && (
+                      <button
+                        type="button"
+                        className="btn btn-subtle"
+                        style={{ padding: "3px 8px", fontSize: "var(--ui-font-detail)" }}
+                        onClick={() => setResetSceneTarget(sc)}
+                      >
+                        恢复内置模板
+                      </button>
+                    )}
                     {!sc.isBuiltin &&
                       (confirmDeleteId === sc.id ? (
                         <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
@@ -439,6 +475,35 @@ export const ScenesConfigTab: React.FC = () => {
           </div>
         );
       })}
+
+      {resetSceneTarget && (() => {
+        const defaults = BUILTIN_SCENES.find(scene => scene.id === resetSceneTarget.id);
+        if (!defaults) return null;
+        const changes = diffSceneTemplate(resetSceneTarget, defaults);
+        return (
+          <ConfirmDialog
+            title={`恢复内置模板「${defaults.label}」？`}
+            description="以下差异会恢复为随应用版本提供的内置内容，当前自定义文案将被替换。"
+            detail={(
+              <div className="scene-reset-diff">
+                {changes.map(change => (
+                  <section key={change.field}>
+                    <strong>{change.label}</strong>
+                    <p><del>{change.current || "（空）"}</del></p>
+                    <p><ins>{change.next}</ins></p>
+                  </section>
+                ))}
+              </div>
+            )}
+            confirmLabel="确认恢复内置内容"
+            cancelLabel="保留当前模板"
+            tone="danger"
+            busy={resettingScene}
+            onConfirm={() => void resetBuiltinScene()}
+            onCancel={() => setResetSceneTarget(null)}
+          />
+        );
+      })()}
     </>
   );
 };

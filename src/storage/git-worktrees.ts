@@ -5,14 +5,28 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileInfo, hostPathProtection, within, workspacePath } from '../platform/paths.ts';
 import { ApiError } from '../shared/errors.ts';
-import type { MergeFileState } from '../shared/contract.ts';
+import type { FileConflictPreview, FileConflictPreviewData, MergeFileState } from '../shared/contract.ts';
 import {
   captureTree, changedFiles, detectGitRepo, ensureRepoIdentity, entries, git, readRepoIdentity, resolveGitCommonDir,
 } from './git-checkpoints.ts';
 export { ensureRepoIdentity, readRepoIdentity, resolveGitCommonDir };
 import { readFileState, replaceFile } from './snapshots.ts';
+import { conflictPreview } from './file-conflict-preview.ts';
 
-const conflict = () => new ApiError(40901, '主工作区存在冲突文件，是否确认强制覆盖合并？');
+function mergeConflictPreview(files: FileConflictPreview[]): FileConflictPreviewData {
+  return {
+    kind: 'worktree_merge',
+    currentLabel: '主工作区当前内容',
+    incomingLabel: 'Worktree 待合入内容',
+    files,
+  };
+}
+const conflict = (files: FileConflictPreview[] = []) => new ApiError(
+  40901,
+  '主工作区存在冲突文件，是否确认强制覆盖合并？',
+  undefined,
+  files.length ? mergeConflictPreview(files) : undefined,
+);
 const denied = () => new ApiError(40301, '工作树目标路径包含链接、Git 元数据或未授权的文件');
 const text = (bytes: Buffer) => bytes.toString('utf8').trim();
 const maxFileBytes = 128 * 1024 * 1024;
@@ -577,16 +591,18 @@ export class GitWorktrees {
       const worker = afterEntries.get(key);
       if ([original, worker].some(entry => entry && !/^100(?:644|755)$/u.test(entry.mode))) throw denied();
       const old = state(path);
-      if (!force) {
-        const actual = old && text(await git(repoRoot, ['hash-object', '--path=' + key, '--stdin'], { input: old.bytes }));
-        const modeChanged = old && original && process.platform !== 'win32' &&
-          Boolean(old.mode & 0o100) !== (original.mode === '100755');
-        if ((actual || undefined) !== original?.hash || modeChanged) throw conflict();
-      }
       const next = worker ? {
         bytes: await git(repoRoot, ['cat-file', '--filters', '--path=' + key, worker.hash]),
         mode: worker.mode === '100755' ? 0o755 : 0o644,
       } : null;
+      if (!force) {
+        const actual = old && text(await git(repoRoot, ['hash-object', '--path=' + key, '--stdin'], { input: old.bytes }));
+        const modeChanged = old && original && process.platform !== 'win32' &&
+          Boolean(old.mode & 0o100) !== (original.mode === '100755');
+        if ((actual || undefined) !== original?.hash || modeChanged) {
+          throw conflict([conflictPreview(key, old, next)]);
+        }
+      }
       plan.push({ key, path, old, next });
     }
     const created = new Set<string>();
@@ -616,7 +632,9 @@ export class GitWorktrees {
     try {
       for (const [index, item] of plan.entries()) {
         const path = target(repoRoot, item.key);
-        if (!same(state(path), item.old)) throw conflict();
+        if (!same(state(path), item.old)) {
+          throw conflict([conflictPreview(item.key, state(path), item.next)]);
+        }
         apply(path, item.next);
         applied.push(item);
         // 新建文件遵循进程 umask，同步更新预期状态为真实落盘权限，避免非默认 umask 下 DAG 核对必败。

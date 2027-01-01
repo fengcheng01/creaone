@@ -17,6 +17,21 @@ function canonicalJson(value: unknown): string {
 function stableDigest(value: unknown): string {
   return createHash('sha256').update(canonicalJson(value)).digest('hex').slice(0, 24);
 }
+
+function describeScheduleRule(rule: z.infer<typeof scheduleRuleSchema>): string {
+  switch (rule.scheduleType) {
+    case 'daily':
+      return `每天 ${rule.time}`;
+    case 'weekdays':
+      return `工作日 ${rule.time}`;
+    case 'weekly':
+      return `每周 ${rule.weekdays.join('、')} ${rule.time}`;
+    case 'once':
+      return `单次 ${rule.runAt}`;
+    case 'interval':
+      return `每 ${rule.everyMinutes} 分钟`;
+  }
+}
 import {
   assistantCheckModeSchema,
   assistantMemoryKindSchema,
@@ -76,6 +91,7 @@ const watchManageSchema = z.object({
 const projectTaskToolSchema = z.object({
   title: z.string().trim().min(1).max(256),
   description: z.string().trim().max(50_000).default(''),
+  acceptanceCriteria: z.array(z.string().trim().min(1).max(2_000)).max(50).default([]),
   /** 目标项目必须显式传入；缺省时在多授权项目场景下自动生成待确认选项目草案，绝不盲猜首个项目。 */
   workspaceId: z.string().trim().min(1).max(256).nullable().optional(),
   idempotencyKey: z.string().trim().min(1).max(256).optional(),
@@ -253,6 +269,7 @@ export class AssistantToolController {
 
     // P1-05：默认幂等键覆盖完整规范化条件，同轮等价重复创建自动去重，不同条件可并存。
     const effectiveTimezone = input.timezone ?? profile.timezone;
+    const rule = input.rule ?? { scheduleType: 'daily' as const, time: '09:00' };
     const defaultWatchKey = `watch:${context.turnId}:${stableDigest({
       topicId: context.sessionId,
       kind,
@@ -267,37 +284,52 @@ export class AssistantToolController {
       catchUpPolicy,
       watchCondition,
     })}`;
-    const { watch, duplicate } = svc.createWatch({
-      kind,
-      title: input.title,
-      prompt: input.prompt,
-      workspaceId: targetWorkspaceId,
-      originTopicId: context.sessionId,
-      rule: input.rule,
-      timezone: effectiveTimezone,
-      stopPolicy,
-      watchCondition,
-      checkMode,
-      notifyPolicy,
-      catchUpPolicy,
-      enabled: true,
-      idempotencyKey: input.idempotencyKey ?? defaultWatchKey,
-    });
+    const watchKey = input.idempotencyKey ?? defaultWatchKey;
     const globalPaused = !profile.proactiveEnabled;
-    const activeNow = Boolean(watch.enabled && profile.proactiveEnabled);
-    const notice = !watch.enabled
-      ? '该守望当前处于已暂停或已结束状态，尚未运行'
-      : globalPaused
-        ? '已保存，尚未启用：请先在个人助手设置中开启主动提醒开关'
-        : undefined;
+    const scheduleLabel = describeScheduleRule(rule);
+    const summary = [
+      `计划：${scheduleLabel}`,
+      `时区：${effectiveTimezone}`,
+      `范围：${targetWorkspaceId ? '已授权项目' : '个人范围'}`,
+      `检查：${checkMode === 'full_turn' ? '完整只读轮次' : '轻量探针'}`,
+      `通知：${notifyPolicy === 'always' ? '每次通知' : '仅异常通知'}`,
+      '确认后才会启用',
+      ...(globalPaused ? ['主动提醒当前已暂停'] : []),
+    ].join(' · ');
+    // 新提醒/守望必须先形成可核对的持久化草案，用户确认后才创建并启用真实计划。
+    const { draft, duplicate } = svc.createDraft({
+      topicId: context.sessionId,
+      originMessageId: context.turnId,
+      workspaceId: targetWorkspaceId ?? null,
+      draftKind: kind,
+      title: input.title,
+      summary,
+      payload: {
+        prompt: input.prompt,
+        rule,
+        timezone: effectiveTimezone,
+        workspaceId: targetWorkspaceId ?? null,
+        originTopicId: context.sessionId,
+        stopPolicy,
+        watchCondition,
+        checkMode,
+        notifyPolicy,
+        catchUpPolicy,
+        enabled: true,
+      },
+      idempotencyKey: watchKey,
+    });
     return {
-      applied: true,
-      activeNow,
-      globalPaused,
-      ...(notice ? { notice } : {}),
+      applied: false,
+      pendingConfirmation: true,
       action: 'create',
       duplicate,
-      watch,
+      draft,
+      activeNow: false,
+      globalPaused,
+      notice: globalPaused
+        ? '已生成待确认草案。主动提醒当前已暂停；确认后计划仍不会运行，需先在助手设置中开启主动提醒。'
+        : '已生成待确认草案；用户确认后才会创建并启用提醒，不要提前声称已经启用。',
     };
   }
 
@@ -329,6 +361,7 @@ export class AssistantToolController {
       modelId: normalizedModelId,
       modelSource: normalizedModelSource,
       reasoning: normalizedReasoning,
+      ...(input.acceptanceCriteria.length ? { acceptanceCriteria: input.acceptanceCriteria } : {}),
     };
     // H02/J01/L01/L02：统一规范空值后再计算主摘要，并通过共享枚举补齐旧空串模型/供应商与旧空正文等价键。
     const primaryKey = `proj:${context.turnId}:req:${computeProjectTaskAutoDigest({
@@ -341,6 +374,7 @@ export class AssistantToolController {
       modelSource: normalizedModelSource,
       reasoning: normalizedReasoning,
       description: effectiveTaskPrompt,
+      ...(input.acceptanceCriteria.length ? { acceptanceCriteria: input.acceptanceCriteria } : {}),
     })}`;
     const legacyKeys: Array<{ key: string; descriptionValue: string; directFlag: boolean }> = [];
     const seenLegacyKeys = new Set<string>([primaryKey]);
@@ -376,6 +410,7 @@ export class AssistantToolController {
       primaryKey,
       legacyKeys,
       summaryForDraft,
+      ...(input.acceptanceCriteria.length ? { acceptanceCriteria: input.acceptanceCriteria } : {}),
       ...(normalizedHarnessId ? { harnessId: normalizedHarnessId } : {}),
       ...(normalizedProviderId ? { providerId: normalizedProviderId } : {}),
       ...(normalizedModelId ? { modelId: normalizedModelId } : {}),
@@ -406,12 +441,12 @@ export function assistantToolSpecs(
       run: () => controller.listWatches(context),
     },
     creaone_assistant_watch_manage: {
-      description: '创建、暂停、恢复或删除提醒/守望/周期检查。纯重复提醒传 reminderOnly:true 或 kind:"periodic"（不拉模型、默认 manual+always）；条件守望传 kind:"watch" 与 watchCondition.probeType（默认 once_on_trigger+on_anomaly）；需要模型实际检查时传 checkMode:"full_turn" 并明确 notifyPolicy（"on_anomaly" 仅异常通知，"always" 每次通知）。',
+      description: '创建、暂停、恢复或删除提醒/守望/周期检查。创建操作只生成持久化待确认草案，必须由用户在卡片中确认后才会启用，不得提前声称已启用。纯重复提醒传 reminderOnly:true 或 kind:"periodic"（不拉模型、默认 manual+always）；条件守望传 kind:"watch" 与 watchCondition.probeType（默认 once_on_trigger+on_anomaly）；需要模型实际检查时传 checkMode:"full_turn" 并明确 notifyPolicy（"on_anomaly" 仅异常通知，"always" 每次通知）。',
       schema: watchManageSchema,
       run: (input: z.infer<typeof watchManageSchema>) => controller.manageWatch(context, input),
     },
     creaone_assistant_project_task: {
-      description: '向已授权项目直接交办工程任务。目标明确且已授权时直接幂等启动；目标不明或权限不足时生成持久化待确认草案供用户在卡片内选定。',
+      description: '向已授权项目直接交办工程任务。用 acceptanceCriteria 列出可逐条验收的条件；目标明确且已授权时直接幂等启动，目标不明或权限不足时生成持久化待确认草案供用户核对项目、正文与验收条件。',
       schema: projectTaskToolSchema,
       run: (input: z.infer<typeof projectTaskToolSchema>) => controller.requestProjectTask(context, input),
     },

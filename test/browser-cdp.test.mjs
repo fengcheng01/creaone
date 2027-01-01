@@ -517,6 +517,34 @@ test('表单默认只返回标签与状态，显式开启后才包含未提交�
   assert.match(included.text, /\[滑块\] 强度：80/u);
 });
 
+test('密码与一次性验证码即使在显式读取值时也始终脱敏', async () => {
+  const nodes = [
+    { backendDOMNodeId: 1, ignored: false, role: { value: 'textbox' }, name: { value: '登录密码' },
+      value: { value: 'ordinary-secret-value' },
+      properties: [{ name: 'protected', value: { value: true } }] },
+    { backendDOMNodeId: 2, ignored: false, role: { value: 'textbox' }, name: { value: '一次性验证码' },
+      value: { value: '748219' },
+      properties: [{ name: 'autocomplete', value: { value: 'one-time-code' } }] },
+    { backendDOMNodeId: 3, ignored: false, role: { value: 'textbox' }, name: { value: '备注' },
+      value: { value: '可以读取的普通输入' } },
+  ];
+  const send = async (method, params) => {
+    if (method === 'Accessibility.getFullAXTree') return { nodes };
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
+    if (method === 'DOM.getBoxModel') return { model: { border: border(20, params.backendNodeId * 40, 220, 28) } };
+    throw new Error('Unexpected CDP command ' + method);
+  };
+  const included = await collectPageContent(send, {
+    url: 'https://example.test/login', title: '登录',
+  }, { includeValues: true });
+  assert.equal(included.text, [
+    '[输入框] 登录密码：••••••',
+    '[输入框] 一次性验证码：••••••',
+    '[输入框] 备注：可以读取的普通输入',
+  ].join('\n'));
+  assert.doesNotMatch(included.text, /ordinary-secret-value|748219/u);
+});
+
 test('contenteditable 草稿按实际可编辑区域脱敏，默认读取和搜索都不命中', async () => {
   const nodes = [
     { nodeId: 'normal', backendDOMNodeId: 1, ignored: false,

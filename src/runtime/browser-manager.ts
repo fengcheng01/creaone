@@ -388,25 +388,46 @@ export class BrowserManager {
       if (!pending) return context.state;
       let state = context.state;
       let outcome = action;
+      let resolutionError: unknown;
       try {
         state = await this.host().resolveHandoff(id, state.mode, action);
       } catch (error) {
         outcome = 'cancel';
-        throw error;
-      } finally {
-        context.pending = undefined;
-        const current = { ...withoutObservation(state), handoffReason: null };
+        resolutionError = error;
+        state = {
+          ...withoutObservation(state),
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+      context.pending = undefined;
+      let current: BrowserSessionState = { ...withoutObservation(state), handoffReason: null };
+      if (outcome === 'resume') {
         try {
-          state = this.update(context, current, pending.turnId);
-          if (this.sessions.get(id) === context) {
-            const event = { sessionId: id, action: outcome, url: state.url };
-            const eventId = this.appendEvent(id, 'browser_handoff_resolved', event, pending.turnId);
-            this.publish('browser_handoff_resolved', event, pending.turnId, eventId);
-          }
-        } finally {
-          pending.finish(outcome, state);
+          const observed = await this.host().observe(id, current.mode);
+          current = {
+            ...observed,
+            handoffReason: observed.handoffReason ?? null,
+            error: observed.error ?? (observed.handoffReason
+              ? `交还后重新观察发现页面仍需要处理：${observed.handoffReason}`
+              : null),
+          };
+        } catch (error) {
+          // 交还本身已经成功。自动观察失败必须如实告诉调用方和界面，不能把它误报成交还失败，
+          // 也不能留下看似可用的旧观察；用户或 Agent 可以显式刷新后继续。
+          current = {
+            ...current,
+            error: `已交还，但自动重新观察失败：${error instanceof Error ? error.message : String(error)}。请手动刷新观察。`,
+          };
         }
       }
+      state = this.update(context, current, pending.turnId);
+      if (this.sessions.get(id) === context) {
+        const event = { sessionId: id, action: outcome, url: state.url };
+        const eventId = this.appendEvent(id, 'browser_handoff_resolved', event, pending.turnId);
+        this.publish('browser_handoff_resolved', event, pending.turnId, eventId);
+      }
+      pending.finish(outcome, state);
+      if (resolutionError !== undefined) throw resolutionError;
       return state;
     });
   }

@@ -16,6 +16,7 @@ import { computeSkillSourceCounts } from "../../utils/skills";
 import { useWorkbench } from "../../stores/workbench";
 import { useUnsavedChangesGuard } from "../../hooks/useUnsavedChangesGuard";
 import { Switch } from "../ui/Switch";
+import { ConfirmDialog } from "../ConfirmDialog";
 
 type SkillSourceFilter = "all" | "builtin" | "discovered" | "local";
 
@@ -64,6 +65,7 @@ export const PluginsSkillsTab: React.FC = () => {
   const [installingZip, setInstallingZip] = useState(false);
   const [reloadingPlugins, setReloadingPlugins] = useState(false);
   const [deletingPluginId, setDeletingPluginId] = useState<string | null>(null);
+  const [pendingDeletePluginId, setPendingDeletePluginId] = useState<string | null>(null);
 
   // Skill 新建/编辑表单状态
   const [skillFormOpen, setSkillFormOpen] = useState(false);
@@ -90,6 +92,10 @@ export const PluginsSkillsTab: React.FC = () => {
   const [skillSearch, setSkillSearch] = useState("");
 
   const pluginMap = useMemo(() => new Map(plugins.map((p) => [p.id, p])), [plugins]);
+  const pendingDeletePlugin = pendingDeletePluginId ? pluginMap.get(pendingDeletePluginId) : undefined;
+  const pendingDeleteSkills = pendingDeletePlugin
+    ? skills.filter(skill => skill.pluginId === pendingDeletePlugin.id)
+    : [];
 
   /** 按来源统计 Skill 数量 */
   const skillCounts = useMemo(() => computeSkillSourceCounts(skills), [skills]);
@@ -208,6 +214,7 @@ export const PluginsSkillsTab: React.FC = () => {
       await deletePlugin(id);
     } finally {
       setDeletingPluginId(null);
+      setPendingDeletePluginId(null);
     }
   };
 
@@ -345,7 +352,7 @@ export const PluginsSkillsTab: React.FC = () => {
                     className="btn btn-danger"
                     style={{ padding: "2px 8px", fontSize: "var(--ui-font-xs)" }}
                     disabled={deletingPluginId === p.id}
-                    onClick={() => void handleDeletePlugin(p.id)}
+                    onClick={() => setPendingDeletePluginId(p.id)}
                   >
                     {deletingPluginId === p.id ? "卸载中…" : "卸载"}
                   </button>
@@ -512,6 +519,21 @@ export const PluginsSkillsTab: React.FC = () => {
           );
         })
       )}
+      {pendingDeletePlugin && <ConfirmDialog
+        tone="danger"
+        title={`卸载插件「${pendingDeletePlugin.name}」？`}
+        description="卸载后会移除插件文件及其关联 Skills，后续轮次不再加载；已有对话记录和普通文件不会被删除。"
+        detail={<div className="extension-impact-confirm">
+          <p>来源：{SOURCE_LABELS[pendingDeletePlugin.source] ?? pendingDeletePlugin.source} · v{pendingDeletePlugin.version}</p>
+          <p>将同时移除 {pendingDeleteSkills.length} 个关联 Skill{pendingDeleteSkills.length ? "：" : "。"}</p>
+          {pendingDeleteSkills.length > 0 && <ul>{pendingDeleteSkills.map(skill =>
+            <li key={skill.id}>{skill.name}{skill.enabled ? "（当前启用）" : "（当前停用）"}</li>)}</ul>}
+        </div>}
+        confirmLabel={deletingPluginId === pendingDeletePlugin.id ? "卸载中…" : "确认卸载"}
+        busy={deletingPluginId === pendingDeletePlugin.id}
+        onConfirm={() => void handleDeletePlugin(pendingDeletePlugin.id)}
+        onCancel={() => setPendingDeletePluginId(null)}
+      />}
     </>
   );
 };

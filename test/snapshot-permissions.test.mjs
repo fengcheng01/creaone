@@ -185,3 +185,28 @@ test('普通快照撤销已删除文件时按原权限恢复', {
     process.umask(previousUmask);
   }
 });
+
+test('外部修改后的回滚先返回当前内容与待恢复内容的比较预览', t => {
+  const { root, session, snapshots } = fixture(t);
+  const path = join(root, 'conflict.txt');
+  writeFileSync(path, '交付基线\n');
+  const snapshot = snapshots.write(session.id, 'conflict-turn', root, path, 'Agent 修改\n');
+  if (snapshot.id === null) assert.fail('应生成普通快照');
+  writeFileSync(path, '用户后来补充的新内容\n');
+
+  assert.throws(() => snapshots.revert(snapshot.id, false), error => {
+    assert.equal(error.code, 40901);
+    assert.equal(error.data.kind, 'rollback');
+    assert.equal(error.data.currentLabel, '当前磁盘内容');
+    assert.equal(error.data.incomingLabel, '确认回滚后将写入');
+    assert.equal(error.data.files.length, 1);
+    const [file] = error.data.files;
+    assert.equal(file.filePath, 'conflict.txt');
+    assert.equal(file.current.textPreview, '用户后来补充的新内容\n');
+    assert.equal(file.incoming.textPreview, '交付基线\n');
+    assert.match(file.diffText, /-用户后来补充的新内容/u);
+    assert.match(file.diffText, /\+交付基线/u);
+    return true;
+  });
+  assert.equal(readFileSync(path, 'utf8'), '用户后来补充的新内容\n');
+});

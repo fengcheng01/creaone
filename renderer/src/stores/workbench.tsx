@@ -151,6 +151,11 @@ import {
 import { mergeDiffTimeline } from "../utils/diffTimeline";
 import { deriveDeliveryCardState } from "../utils/deliveryCard";
 import {
+  fileConflictPreviewData,
+  rollbackPreviewFromSkipped,
+  type ConflictOperationResult
+} from "../utils/fileConflictPreview";
+import {
   normalizeDefaultPermissionMode,
   normalizePermissionMode,
   resolveNewSessionPermissionMode,
@@ -5943,10 +5948,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   /** 单文件快照撤销，处理 40901 外部修改冲突 */
   const revertSingleSnapshot = useCallback(
-    async (snapshotId: string, force = false): Promise<{ conflict?: boolean; message?: string }> => {
+    async (snapshotId: string, force = false): Promise<ConflictOperationResult> => {
       try {
         const result = await apiClient.revertSnapshot(snapshotId, force);
         await refreshSnapshots();
+        const preview = rollbackPreviewFromSkipped(result.skippedFiles);
+        if (preview) {
+          return { conflict: true, message: "文件已被外部修改，请先比较新内容再决定是否覆盖回滚。", preview };
+        }
         if (result.skippedFiles?.length) {
           pushToast(skippedRevertToast(result.skippedFiles));
         } else if (result.reverted) {
@@ -5957,7 +5966,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return {};
       } catch (err) {
         if (err instanceof ApiError && (err.code === 40901 || err.status === 409)) {
-          return { conflict: true, message: err.message };
+          return { conflict: true, message: err.message, preview: fileConflictPreviewData(err.data) };
         }
         const msg = err instanceof Error ? err.message : "撤销快照失败";
         pushToast(msg, "error");
@@ -5969,11 +5978,21 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   /** 整轮撤销（兼容快照与 Git Checkpoint），处理 40901 外部修改冲突 */
   const revertTurnSnapshots = useCallback(
-    async (turnId: string, force = false): Promise<{ conflict?: boolean; message?: string }> => {
+    async (turnId: string, force = false): Promise<ConflictOperationResult> => {
       if (!activeSessionId) return {};
       try {
         const result = await apiClient.revertTurn(activeSessionId, turnId, force);
         await Promise.all([refreshSnapshots(), refreshCheckpoints()]);
+        const preview = rollbackPreviewFromSkipped(result.skippedFiles);
+        if (preview) {
+          return {
+            conflict: true,
+            message: result.revertedFiles?.length
+              ? `已回滚 ${result.revertedFiles.length} 个文件。其余文件已被外部修改，请比较后决定是否覆盖。`
+              : "文件已被外部修改，请先比较新内容再决定是否覆盖回滚。",
+            preview
+          };
+        }
         if (result.skippedFiles?.length) {
           pushToast(
             result.revertedFiles?.length
@@ -5986,7 +6005,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return {};
       } catch (err) {
         if (err instanceof ApiError && (err.code === 40901 || err.status === 409)) {
-          return { conflict: true, message: err.message };
+          return { conflict: true, message: err.message, preview: fileConflictPreviewData(err.data) };
         }
         const msg = err instanceof Error ? err.message : "整轮撤销失败";
         pushToast(msg, "error");
@@ -6002,7 +6021,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       checkpointId: string,
       filePath?: string,
       force = false
-    ): Promise<{ conflict?: boolean; message?: string }> => {
+    ): Promise<ConflictOperationResult> => {
       if (!activeSessionId) return {};
       try {
         const result = await apiClient.revertCheckpoint(activeSessionId, checkpointId, {
@@ -6010,6 +6029,16 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           force
         });
         await refreshCheckpoints();
+        const preview = rollbackPreviewFromSkipped(result.skippedFiles);
+        if (preview) {
+          return {
+            conflict: true,
+            message: result.revertedFiles?.length
+              ? `已回滚 ${result.revertedFiles.length} 个文件。其余文件已被外部修改，请比较后决定是否覆盖。`
+              : "文件已被外部修改，请先比较新内容再决定是否覆盖回滚。",
+            preview
+          };
+        }
         pushToast(result.skippedFiles?.length
           ? result.revertedFiles?.length
             ? `已回滚 ${result.revertedFiles.length} 个文件，${skippedRevertToast(result.skippedFiles)}`
@@ -6020,7 +6049,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return {};
       } catch (err) {
         if (err instanceof ApiError && (err.code === 40901 || err.status === 409)) {
-          return { conflict: true, message: err.message };
+          return { conflict: true, message: err.message, preview: fileConflictPreviewData(err.data) };
         }
         const msg = err instanceof Error ? err.message : "回滚 Git Checkpoint 失败";
         pushToast(msg, "error");
@@ -6071,7 +6100,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     async (
       taskId: string,
       force = false
-    ): Promise<{ conflict?: boolean; message?: string; merged?: boolean }> => {
+    ): Promise<ConflictOperationResult & { merged?: boolean }> => {
       if (!activeSessionId) return {};
       try {
         const res = await apiClient.mergeSessionTask(activeSessionId, taskId, { force });
@@ -6092,7 +6121,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return { merged: res.merged };
       } catch (err) {
         if (err instanceof ApiError && (err.code === 40901 || err.status === 409)) {
-          return { conflict: true, message: err.message };
+          return { conflict: true, message: err.message, preview: fileConflictPreviewData(err.data) };
         }
         const msg = err instanceof Error ? err.message : "合并 Worktree 改动失败";
         pushToast(msg, "error");
@@ -6931,7 +6960,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const toggleReviewItem = useCallback((index: number, itemId: string) => {
     const list = reviewChecklists[index];
     const item = list?.items.find((entry) => entry.id === itemId);
-    if (list && item) void saveReview({ op: "set", checklistId: list.checklistId, itemId, done: !item.done });
+    if (list && item) {
+      return saveReview({ op: "set", checklistId: list.checklistId, itemId, done: !item.done });
+    }
+    return Promise.resolve(false);
   }, [reviewChecklists, saveReview]);
 
   const addReviewItem = useCallback(
