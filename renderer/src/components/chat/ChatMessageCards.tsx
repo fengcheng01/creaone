@@ -645,7 +645,7 @@ export const PendingApprovalCard: React.FC<{
       data-approval-id={approval.approvalId}
       tabIndex={-1}
       aria-label={`待确认操作：${approval.title || approval.toolName}`}
-      aria-busy={submitting || undefined}
+      aria-busy={submitting || pendingDecision !== null || undefined}
     >
       <div className="approval-top">
         <span className="approval-title">

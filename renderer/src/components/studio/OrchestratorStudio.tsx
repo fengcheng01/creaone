@@ -6,6 +6,7 @@
  * - 右栏：属性检查器（双向同步编排配置）与三泳道轨迹 / 实时输出 / Diff & Checkpoint 回滚抽屉
  */
 
+import { focusAdjacentButton } from "../../utils/buttonNavigation";
 import { WorkflowIcon } from "../ui/WorkflowIcon";
 import { Select } from "../ui/Select";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -881,7 +882,7 @@ export const OrchestratorStudio: React.FC = () => {
         </div>
 
         {/* 中央模式切换胶囊：设计态 vs 运行态 */}
-        <nav className="studio-mode-switcher" role="tablist" aria-label="编排指挥台模式">
+        <nav className="studio-mode-switcher" onKeyDown={focusAdjacentButton} role="tablist" aria-label="编排指挥台模式">
           <button
             type="button"
             role="tab"

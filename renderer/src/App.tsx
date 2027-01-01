@@ -60,6 +60,7 @@ const WorkbenchShell: React.FC = () => {
   const [rightPanelWidth, setRightPanelWidth] = useState<number | null>(readStoredRightPanelWidth);
   const panelResizeRef = useRef<{ pointerId: number; startX: number; width: number } | null>(null);
   const leftCollapsed = hidden || (narrow && !rightCollapsed);
+  const panelOverlay = viewportWidth <= 810 && !rightCollapsed && mainView === "chat";
   const activeSidebarWidth = leftCollapsed ? 0 : expandedSidebarWidth(viewportWidth);
   const panelWidthBounds = rightPanelWidthBounds(viewportWidth, activeSidebarWidth);
   const currentPanelWidth = rightPanelWidth === null
@@ -159,6 +160,12 @@ const WorkbenchShell: React.FC = () => {
     const shortcut = (event: KeyboardEvent) => {
       if (event.isComposing || event.repeat || event.defaultPrevented ||
           document.querySelector("dialog[open], .modal-backdrop, .doc-viewer-overlay, .attachment-lightbox")) return;
+      if (panelOverlay && event.key === "Escape" && !document.querySelector('[role="listbox"], [role="menu"]')) {
+        event.preventDefault();
+        toggleRightPanel();
+        document.querySelector<HTMLButtonElement>(".panel-switch")?.focus();
+        return;
+      }
       if (shortcutMatchesEvent(appShortcuts.searchSessions, event, osStyle)) {
         event.preventDefault();
         showSidebar();
@@ -169,11 +176,13 @@ const WorkbenchShell: React.FC = () => {
         });
       } else if (shortcutMatchesEvent(appShortcuts.findMessages, event, osStyle) && !settingsOpen) {
         event.preventDefault();
+        if (panelOverlay) toggleRightPanel();
         const finder = document.querySelector<HTMLButtonElement>(".main-stage .message-find");
         finder?.click();
       } else if (shortcutMatchesEvent(appShortcuts.newSession, event, osStyle)) {
         event.preventDefault();
         if (runtimeStatus === "online") {
+          if (panelOverlay) toggleRightPanel();
           void createSession().then((session) => {
             if (session) document.querySelector<HTMLTextAreaElement>(".composer-input")?.focus();
           });
@@ -187,6 +196,7 @@ const WorkbenchShell: React.FC = () => {
     createSession,
     runtimeStatus,
     narrow,
+    panelOverlay,
     rightCollapsed,
     toggleRightPanel,
     settingsOpen,
@@ -230,10 +240,15 @@ const WorkbenchShell: React.FC = () => {
             </ErrorBoundary>
           ) : <DeliverableProvider>
             <ErrorBoundary scope="对话">
-              <ChatStage />
+              <ChatStage covered={panelOverlay} />
             </ErrorBoundary>
             {(panelOpened || !rightCollapsed) && <>
-              {!rightCollapsed && <button
+              {panelOverlay && <button type="button" className="panel-scrim" tabIndex={-1}
+                aria-label="返回对话" onClick={() => {
+                  toggleRightPanel();
+                  document.querySelector<HTMLButtonElement>(".panel-switch")?.focus();
+                }} />}
+              {!rightCollapsed && !panelOverlay && <button
                 type="button"
                 className="u101-sep right-panel-resizer"
                 role="separator"

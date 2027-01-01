@@ -1,3 +1,4 @@
+import { focusAdjacentButton } from "../utils/buttonNavigation";
 import { isolatedValue } from "../utils/chartDisplay";
 import { formatMultiCurrencyCostSummary, hasCostSummaryData } from "../utils/costFormat";
 import { useCostDisplay } from "../hooks/useCostDisplay";
@@ -1286,7 +1287,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
               <X size={17} />
             </button>
           </header>
-          <div className="task-view-tabs" role="group" aria-label="任务中心视图">
+          <div className="task-view-tabs" onKeyDown={focusAdjacentButton} role="group" aria-label="任务中心视图">
             <button aria-pressed={view === "cards"}
               onClick={() => { setView("cards"); setFilter("all"); }}>
               <ClipboardList size={14} />任务清单

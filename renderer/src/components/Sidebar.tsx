@@ -326,10 +326,17 @@ export const Sidebar: React.FC = () => {
     || shouldShowUpdateBanner(updateCheckResult, updateBannerDismissed);
 
   // 新建工作空间弹窗状态
+  const spaceDialog = useRef<HTMLDialogElement>(null);
   const [spaceModalOpen, setSpaceModalOpen] = useState(false);
   const [spaceKind, setSpaceKind] = useState<WorkspaceKind>("coding");
   const [spaceName, setSpaceName] = useState("");
   const [spaceRootPath, setSpaceRootPath] = useState("");
+  useEffect(() => {
+    if (!spaceModalOpen) return;
+    const dialog = spaceDialog.current;
+    dialog?.showModal();
+    return () => dialog?.close();
+  }, [spaceModalOpen]);
   const [submittingSpace, setSubmittingSpace] = useState(false);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [attentionCollapsed, setAttentionCollapsed] = useState(false);
@@ -410,7 +417,8 @@ export const Sidebar: React.FC = () => {
 
   // 全文检索只过滤侧栏。会话上下文、草稿键与设置始终使用完整列表。
   const query = searchQuery.trim();
-  const [matches, setMatches] = useState<{ query: string; ids: Set<string> } | null>(null);
+  const [searchAttempt, setSearchAttempt] = useState(0);
+  const [matches, setMatches] = useState<{ query: string; ids: Set<string>; failed?: boolean } | null>(null);
   const allSessions = useMemo(() => workspaceSessions.filter(session => !session.assistantTopicKind), [workspaceSessions]);
   const sessionCount = allSessions.length;
   useEffect(() => {
@@ -426,7 +434,7 @@ export const Sidebar: React.FC = () => {
         if (!signal.aborted) setMatches({ query, ids: new Set(list.map((s) => s.id)) });
       } catch (err) {
         if (signal.aborted) return;
-        setMatches({ query, ids: new Set() });
+        setMatches({ query, ids: new Set(), failed: true });
         pushToast(err instanceof Error ? err.message : "搜索会话失败", "error");
       }
     }, 150);
@@ -434,7 +442,7 @@ export const Sidebar: React.FC = () => {
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [query, runtimeStatus, sessionCount, pushToast]);
+  }, [query, runtimeStatus, sessionCount, pushToast, searchAttempt]);
 
   const sessions = useMemo(() => query
     ? allSessions.filter((s) => matches?.query === query && matches.ids.has(s.id))
@@ -858,6 +866,8 @@ export const Sidebar: React.FC = () => {
             title={`在当前空间新建对话${newSessionShortcut ? `（${newSessionShortcut}）` : ""}`}
           >
             <Plus size={16} strokeWidth={2.2} />
+            <span className="nav-caption">新建对话</span>
+            {newSessionShortcut && <kbd className="nav-caption">{newSessionShortcut}</kbd>}
           </button>
         </div>
         <TaskButton />
@@ -987,7 +997,15 @@ export const Sidebar: React.FC = () => {
             </button>
           </div>
           {query && !sessions.length ? (
-            <p className="nav-empty">{matches?.query === query ? "没有匹配的会话" : "正在搜索…"}</p>
+            <div className="nav-empty" role="status">
+              {runtimeStatus !== "online" ? "服务未连接，暂时无法搜索" :
+                matches?.query !== query ? "正在搜索…" : matches.failed ? (
+                  <>搜索失败 <button type="button" className="btn btn-subtle" onClick={() => {
+                    setMatches(null);
+                    setSearchAttempt(value => value + 1);
+                  }}>重试</button></>
+                ) : "没有匹配的会话"}
+            </div>
           ) : !bySpace ? (
             visibleUnpinnedSessions.length
               ? visibleUnpinnedSessions.map((session) => renderSession(session))
@@ -1215,7 +1233,7 @@ export const Sidebar: React.FC = () => {
               aria-label="导入 Agent 会话"
               title="导入 Claude Code 或 Codex 的本机会话"
             >
-              <History size={15} />
+              <History size={15} /><span className="nav-caption">导入会话</span>
             </button>
           </div>
         </div>
@@ -1250,7 +1268,14 @@ export const Sidebar: React.FC = () => {
 
       {/* 新建工作空间弹窗 */}
       {spaceModalOpen && (
-        <div className="modal-backdrop" onClick={() => setSpaceModalOpen(false)}>
+        <dialog className="workspace-dialog" ref={spaceDialog} aria-label="新建工作空间"
+          onCancel={event => {
+            event.preventDefault();
+            if (!submittingSpace) setSpaceModalOpen(false);
+          }}
+          onClick={event => {
+            if (event.target === event.currentTarget && !submittingSpace) setSpaceModalOpen(false);
+          }}>
           <form
             className="dialog-card"
             onClick={(e) => e.stopPropagation()}
@@ -1258,7 +1283,7 @@ export const Sidebar: React.FC = () => {
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <strong>新建工作空间</strong>
-              <button type="button" className="icon-btn" aria-label="关闭" title="关闭" onClick={() => setSpaceModalOpen(false)}>
+              <button type="button" className="icon-btn" aria-label="关闭" title="关闭" disabled={submittingSpace} onClick={() => setSpaceModalOpen(false)}>
                 ✕
               </button>
             </div>
@@ -1318,7 +1343,7 @@ export const Sidebar: React.FC = () => {
             </div>
 
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-              <button type="button" className="btn btn-subtle" onClick={() => setSpaceModalOpen(false)}>
+              <button type="button" className="btn btn-subtle" disabled={submittingSpace} onClick={() => setSpaceModalOpen(false)}>
                 取消
               </button>
               <button type="submit" className="btn btn-accent" disabled={submittingSpace}>
@@ -1326,7 +1351,7 @@ export const Sidebar: React.FC = () => {
               </button>
             </div>
           </form>
-        </div>
+        </dialog>
       )}
       {workspaceDragView && createPortal(
         <div

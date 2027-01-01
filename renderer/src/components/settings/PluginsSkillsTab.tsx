@@ -1,3 +1,4 @@
+import { focusAdjacentButton } from "../../utils/buttonNavigation";
 /**
  * 设置中心 Tab 1：插件与技能管理面板
  * 支持内置插件启停、扫描本机已安装 SKILL.md、来源筛选、关键词检索及每条 Skill 独立启停控制
@@ -357,9 +358,10 @@ export const PluginsSkillsTab: React.FC = () => {
 
       {/* Skills 筛选栏与列表 */}
       <div className="skill-toolbar">
-        <div className="filter-pills" role="tablist" aria-label="Skill 来源筛选">
+        <div className="filter-pills" onKeyDown={focusAdjacentButton} role="tablist" aria-label="Skill 来源筛选">
           <button
             type="button"
+            role="tab" aria-selected={sourceFilter === "all"}
             className={`filter-pill ${sourceFilter === "all" ? "active" : ""}`}
             onClick={() => setSourceFilter("all")}
           >
@@ -367,6 +369,7 @@ export const PluginsSkillsTab: React.FC = () => {
           </button>
           <button
             type="button"
+            role="tab" aria-selected={sourceFilter === "builtin"}
             className={`filter-pill ${sourceFilter === "builtin" ? "active" : ""}`}
             onClick={() => setSourceFilter("builtin")}
           >
@@ -374,6 +377,7 @@ export const PluginsSkillsTab: React.FC = () => {
           </button>
           <button
             type="button"
+            role="tab" aria-selected={sourceFilter === "discovered"}
             className={`filter-pill ${sourceFilter === "discovered" ? "active" : ""}`}
             onClick={() => setSourceFilter("discovered")}
           >
@@ -381,6 +385,7 @@ export const PluginsSkillsTab: React.FC = () => {
           </button>
           <button
             type="button"
+            role="tab" aria-selected={sourceFilter === "local"}
             className={`filter-pill ${sourceFilter === "local" ? "active" : ""}`}
             onClick={() => setSourceFilter("local")}
           >

@@ -6,6 +6,8 @@
  * Tab 4：Electron 内置双会话 CDP 工作浏览器（work / ephemeral 隔离）与人工接管面板
  */
 
+import { resolvePermissionModeMeta } from "../utils/permissions";
+import { focusAdjacentButton } from "../utils/buttonNavigation";
 import { WorktreeActions } from "./WorktreeActions";
 import { ChangePath, RelatedFiles, WorkflowOverview } from "./WorkflowOverview";
 import { WorkflowIcon } from "./ui/WorkflowIcon";
@@ -96,6 +98,15 @@ type TableChartDiscovery = {
 export const RightPanel: React.FC = () => {
   const {
     rightTab: selectedTab,
+    rightCollapsed,
+    activeHarness,
+    activePermissionMode,
+    sessionStats,
+    approvalLoadState,
+    runtimeStatus,
+    loadingSessionData,
+    isStreaming,
+    messageQueue,
     deliverable,
     closeDeliverable,
     setRightTab,
@@ -151,6 +162,20 @@ export const RightPanel: React.FC = () => {
     approveWorkflow,
     openOrchestratorStudio
   } = useWorkbench();
+  useEffect(() => {
+    if (rightCollapsed) return;
+    const small = window.matchMedia("(max-width: 810px)");
+    const focusPanel = () => {
+      if (small.matches && !document.querySelector("dialog[open]")) {
+        document.querySelector<HTMLButtonElement>("#right-work-panel .right-tab.active")?.focus({ preventScroll: true });
+      }
+    };
+    focusPanel();
+    small.addEventListener("change", focusPanel);
+    return () => small.removeEventListener("change", focusPanel);
+  }, [rightCollapsed]);
+
+  const synced = runtimeStatus === "online" && !loadingSessionData && approvalLoadState === "ready";
   const activeTab = deliverable ? "files" : selectedTab;
   const rightTab = deliverable ? "file" : selectedTab;
 
@@ -771,7 +796,7 @@ export const RightPanel: React.FC = () => {
       <aside id="right-work-panel" className="right-panel">
         {/* 工作面板导航 */}
         <div className="right-panel-heading">
-          <div className="right-tabs">
+          <div className="right-tabs" onKeyDown={focusAdjacentButton}>
             {RIGHT_TABS.map((tab) => {
               let badge = "";
               let countText = "";
@@ -831,7 +856,10 @@ export const RightPanel: React.FC = () => {
               );
             })}
           </div>
-          <button type="button" className="icon-btn" aria-label="收起工作面板" title="收起工作面板" onClick={toggleRightPanel}>
+          <button type="button" className="icon-btn" aria-label="收起工作面板" title="收起工作面板" onClick={() => {
+            toggleRightPanel();
+            document.querySelector<HTMLButtonElement>(".panel-switch")?.focus();
+          }}>
             <X size={16} />
           </button>
         </div>
@@ -845,6 +873,52 @@ export const RightPanel: React.FC = () => {
           {rightTab === "diff" && (
             <>
               {activeSession && <RecoveryPanel key={activeSession.id} sessionId={activeSession.id} />}
+              {activeSession && (
+                <details className="session-overview" key={activeSession.id} open={!diffFocusRequest}>
+                  <summary>会话概览
+                    <span className={pendingApprovals.length ? "needs-action" : ""}>
+                      {!synced ? "状态未同步" : pendingApprovals.length ? "待确认" :
+                        isStreaming || hasActiveWorkflow ? "运行中" : "空闲"}
+                    </span>
+                  </summary>
+                  <div className="overview-line">
+                    <strong>{resolveHarnessDisplayMeta(activeHarness, harnesses).shortLabel}</strong>
+                    <span>{activeSession.workspaceName}</span>
+                  </div>
+                  <div className="overview-line">权限<span>{resolvePermissionModeMeta(activePermissionMode).label}</span></div>
+                  {synced && sessionStats.lastContextTokens > 0 && sessionStats.contextWindow > 0 && (
+                    <div className="overview-line">上下文
+                      <span>{sessionStats.contextEstimated ? "约 " : ""}
+                        {sessionStats.lastContextTokens.toLocaleString()} / {sessionStats.contextWindow.toLocaleString()}
+                      </span>
+                    </div>
+                  )}
+                  {synced && pendingApprovals.length > 0 && (
+                    <button className="btn btn-subtle" onClick={() => {
+                      if (window.matchMedia("(max-width: 810px)").matches) toggleRightPanel();
+                      requestAnimationFrame(() => {
+                        const card = document.querySelector<HTMLElement>(".approval-card-dock");
+                        if (card) {
+                          card.scrollIntoView({ block: "nearest" });
+                          card.focus({ preventScroll: true });
+                        } else pushToast("请在对话输入区上方查看审批", "info");
+                      });
+                    }}>查看待确认操作 · {pendingApprovals.length}</button>
+                  )}
+                  {synced && messageQueue && messageQueue.items.length > 0 &&
+                    <p>{messageQueue.paused ? "队列已暂停" : "等待发送"} · {messageQueue.items.length} 条</p>}
+                  {reviewStats.total > 0 &&
+                    <button className="overview-line" onClick={() => setRightTab("review")}>
+                      评审进度 <span>{reviewStats.done} / {reviewStats.total} →</span>
+                    </button>}
+                  {browserState?.handoffRequired &&
+                    <button className="btn btn-subtle" onClick={() => setRightTab("browser")}>浏览器等待接管</button>}
+                  {latestWorkflowRun &&
+                    <button className="overview-line" onClick={() => setRightTab("orchestration")}>
+                      编排 <span>查看运行详情 →</span>
+                    </button>}
+                </details>
+              )}
               <div className="change-heading">
                 <strong>会话变更</strong>
                 <span>{diffTimeline.totalFiles} 条记录 · {diffTimeline.groups.length} 组</span>
@@ -953,7 +1027,7 @@ export const RightPanel: React.FC = () => {
                   <button
                     type="button"
                     className="btn result-export"
-                    title="导出 Excel (.xlsx)"
+                    title={tablePage.status || tablePage.preview ? "正在加载数据" : `按当前筛选与排序导出全部 ${remote?.indices.length ?? localRows.length} 行 (.xlsx)`}
                     disabled={exportingExcel || !activeSession || !!tablePage.status || !!tablePage.preview}
                     onClick={() => void handleExportExcel()}
                   >
@@ -996,7 +1070,7 @@ export const RightPanel: React.FC = () => {
                   )}
 
                   {lastExcelPath && (
-                    <div className="export-path-banner" title={lastExcelPath}>
+                    <div role="status" className="export-path-banner" title={lastExcelPath}>
                       ✓ 已导出 Excel：<FileLink path={lastExcelPath}>{lastExcelPath.split(/[\\/]/u).pop()}</FileLink>
                     </div>
                   )}
@@ -1107,7 +1181,7 @@ export const RightPanel: React.FC = () => {
                 <button
                   type="button"
                   className="btn result-export"
-                  title="导出 Word (.docx)"
+                  title="导出完整评审清单 (.docx)，含未完成项"
                   disabled={!activeReview || exportingWord || savingReview || !activeSession}
                   onClick={() => void handleExportWord()}
                 >
@@ -1139,7 +1213,7 @@ export const RightPanel: React.FC = () => {
               )}
 
               {lastWordPath && (
-                <div className="export-path-banner" style={{ marginBottom: 10 }} title={lastWordPath}>
+                <div role="status" className="export-path-banner" style={{ marginBottom: 10 }} title={lastWordPath}>
                   ✓ 已导出 Word：<FileLink path={lastWordPath}>{lastWordPath.split(/[\\/]/u).pop()}</FileLink>
                 </div>
               )}
@@ -1353,7 +1427,7 @@ export const RightPanel: React.FC = () => {
                 </p>
 
                 {/* 双会话模式切换分段开关 */}
-                <div className="browser-mode-switch" role="tablist" aria-label="浏览器会话隔离模式">
+                <div className="browser-mode-switch" onKeyDown={focusAdjacentButton} role="tablist" aria-label="浏览器会话隔离模式">
                   <button
                     type="button"
                     role="tab"

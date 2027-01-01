@@ -1735,3 +1735,237 @@ html[data-theme="dark"] .prov-row.active {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+/* 工作台共享色板。保留字体、窗口尺寸和自定义外观通道。 */
+:root {
+  --bg-shell: #f6f7f7;
+  --bg-panel: #fff;
+  --bg-muted: #eef1f2;
+  --text-primary: #1e252b;
+  --text-secondary: #535e68;
+  --text-muted: #656e78;
+  --accent: #087866;
+  --accent-hover: #066656;
+  --accent-soft: #e4f3ef;
+  --border-hairline: #e6e8eb;
+  --border-strong: #d7dbdf;
+}
+html[data-theme="dark"] {
+  --bg-shell: #15181b;
+  --bg-panel: #1b1e22;
+  --bg-elevated: #23272c;
+  --bg-muted: #2b3035;
+  --text-primary: #edf2f5;
+  --text-secondary: #b3bbc5;
+  --text-muted: #a5afba;
+  --accent: #66d6bb;
+  --accent-hover: #9ae6d4;
+  --accent-soft: #173831;
+  --border-hairline: #32373c;
+  --border-strong: #484f56;
+}
+
+/* 宽窗露出操作名，窄窗保留原有图标与可访问名称。 */
+.view-caption, .nav-caption { display: none; }
+@media (min-width: 1061px) {
+  .titlebar .titlebar-view-tab {
+    width: auto;
+    padding-inline: 10px;
+    gap: 6px;
+    font-size: var(--ui-font-control);
+    white-space: nowrap;
+  }
+  .view-caption { display: inline; }
+}
+@media (min-height: 590px) {
+  .sidebar .sidebar-top-row { flex-direction: column; align-items: stretch; }
+  .sidebar .sidebar-top-row .search-box { flex: none; }
+  .sidebar .sidebar-top-row .new-chat-btn {
+    order: -1;
+    width: 100%;
+    justify-content: flex-start;
+    padding: 0 10px;
+    gap: 8px;
+    color: var(--text-primary);
+    background: var(--bg-panel);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-sm);
+    font-size: var(--ui-font-md);
+  }
+  .sidebar .sidebar-top-row .new-chat-btn:hover:enabled { border-color: var(--accent); background: var(--accent-soft); }
+  .sidebar-top-row kbd.nav-caption {
+    margin-left: auto;
+    color: var(--text-muted);
+    font: var(--ui-font-detail) var(--font-sans);
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .sidebar-top-row .nav-caption { display: inline; white-space: nowrap; }
+}
+.sidebar .sidebar-footer-row .sidebar-import-btn {
+  width: auto;
+  gap: 6px;
+  padding-inline: 7px;
+  font-size: var(--ui-font-sm);
+  white-space: nowrap;
+}
+.sidebar-import-btn .nav-caption { display: inline; }
+.sidebar .session-item.active, .sidebar .session-item.active:hover {
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+}
+.workspace-dialog {
+  margin: auto;
+  padding: 0;
+  color: var(--text-primary);
+  background: transparent;
+  border: none;
+  width: min(460px, calc(100vw - 32px));
+}
+.workspace-dialog::backdrop { background: rgb(12 21 30 / 42%); }
+
+/* 设置内容保持挂载，搜索只过滤目录。 */
+.settings-search {
+  flex: none;
+  width: 100%;
+  min-width: 0;
+  padding: 7px 9px;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font: inherit;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+}
+.settings-section {
+  color: var(--text-muted);
+  font-size: var(--ui-font-sm);
+  padding: 9px 9px 3px;
+  white-space: nowrap;
+}
+.settings-dialog .modal-nav .modal-tab { padding-block: 7px; }
+.settings-dialog .modal-nav .modal-tab.active { background: var(--accent-soft); color: var(--accent-hover); }
+@media (max-width: 860px) {
+  .settings-section:not([role]) { display: none; }
+  .settings-search { width: 124px; }
+}
+
+.composer-wrap .composer-box {
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  box-shadow: 0 4px 18px rgb(12 27 38 / 5%), var(--shadow-sm);
+}
+.composer-wrap .composer-box:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.composer-instructions {
+  text-align: right;
+  color: var(--text-muted);
+  font-size: var(--ui-font-detail);
+  padding: 0 4px;
+}
+.composer-key-hint + .composer-instructions { display: none; }
+@media (max-height: 660px) {
+  .composer-instructions { display: none; }
+}
+.composer-actions .send-btn:enabled { background: var(--accent); color: var(--on-accent); }
+.composer-actions .send-btn:enabled:hover { background: var(--accent-hover); }
+.approval-card-dock:not(.risk-l3) {
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-sm);
+  border-radius: 14px;
+  background: var(--bg-panel);
+}
+.approval-card-dock .cmd-box {
+  background: var(--bg-shell);
+  border-radius: 8px;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+.approval-card-dock .approval-actions .btn { min-height: 32px; }
+.approval-card-dock[aria-busy=true] button:disabled { cursor: progress; }
+
+.session-overview {
+  border-bottom: 1px solid var(--border-hairline);
+  padding: 10px 4px;
+  margin-bottom: 10px;
+  font-size: var(--ui-font-control);
+}
+.session-overview summary { cursor: pointer; font-weight: 600; }
+.session-overview summary span { float: right; color: var(--text-secondary); font-weight: 500; }
+.session-overview summary .needs-action { color: var(--amber); }
+.overview-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  gap: 10px;
+  padding: 8px 0;
+  color: var(--text-secondary);
+}
+.overview-line span { overflow-wrap: anywhere; }
+button.overview-line:hover { color: var(--accent); }
+.right-panel .right-tabs button.active,
+.task-page-body .task-view-tabs button[aria-pressed=true],
+.pc-status-tabs button[aria-pressed=true],
+.pa-tabs .pa-tab[aria-selected=true],
+.studio-mode-switcher .studio-mode-tab.active {
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+  border-color: transparent;
+  box-shadow: inset 0 -2px var(--accent);
+}
+.task-page-body .task-view-tabs, .pa-tabs { overflow-x: auto; }
+.task-page-body .task-view-tabs button, .pa-tabs .pa-tab { flex: none; }
+.task-rows .task-row, .pc-task-row, .pa-list .pa-row { border-radius: 9px; }
+.pc-task-row.selected { background: var(--accent-soft); }
+.studio-topbar, .dag-topbar, .pa-page-head {
+  border-bottom: 1px solid var(--border-hairline);
+}
+.studio-node-card, .dag-node { box-shadow: var(--shadow-sm); }
+.studio-node-card:focus-within, .dag-node.is-selected { border-color: var(--accent); }
+
+/* 不改变拖动节点、窗口拖拽区或流式消息的定位。 */
+:where(button, input, textarea, select, summary):focus-visible,
+.approval-card-dock:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  html:not([data-reduced-motion="on"]) :is(.modal-tab, .task-view-tabs button,
+    .pa-tab, .dag-button, .pc-status-tabs button, .model-popover-reasoning-pill) {
+    transition: background-color 140ms var(--ease), color 140ms var(--ease), scale 160ms var(--ease);
+  }
+  html:not([data-reduced-motion="on"]) :is(.modal-tab, .task-view-tabs button,
+    .pa-tab, .dag-button, .pc-status-tabs button, .model-popover-reasoning-pill):active:enabled {
+    scale: .97;
+    transition-duration: 80ms;
+  }
+}
+
+.titlebar .titlebar-find { display: none; }
+@media (min-width: 1061px) {
+  .titlebar .titlebar-find { display: inline-flex; }
+  .app-shell:has(.titlebar-find) .main-stage .message-find { display: none; }
+}
+
+/* 窄窗口独占右侧内容，避免把正文和输入区压到不足一行。 */
+@media (max-width: 810px) {
+  .workspace-layout:has(.panel-scrim) {
+    position: relative;
+    grid-template-columns: 0 minmax(0, 1fr) 0;
+  }
+  .workspace-layout .panel-scrim {
+    position: absolute;
+    inset: 0;
+    z-index: 4;
+    background: rgb(10 23 32 / 28%);
+  }
+  .workspace-layout:has(.panel-scrim) .right-panel {
+    grid-area: auto;
+    position: absolute;
+    inset: 0 0 0 auto;
+    width: min(440px, calc(100% - 48px));
+    z-index: 5;
+    box-shadow: var(--shadow-lg);
+  }
+}

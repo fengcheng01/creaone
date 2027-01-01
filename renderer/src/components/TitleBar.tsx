@@ -4,7 +4,7 @@
  */
 
 import React, { useLayoutEffect, useRef, useState } from "react";
-import { ChevronRight, GitBranch, MessageSquare, Moon, PanelLeft, PanelRight, Settings2, Sun, Workflow } from "lucide-react";
+import { ChevronRight, GitBranch, MessageSquare, Moon, PanelLeft, PanelRight, Search, Settings2, Sun, Workflow } from "lucide-react";
 import { TaskButton, confirmLeaveStudio } from "./TaskCenter";
 import brandIcon from "../../../build/icon.png";
 import { useWorkbench } from "../stores/workbench";
@@ -36,6 +36,7 @@ export const TitleBar: React.FC<{
     reconnectRuntime,
     activeWorkspace,
     activeSession,
+    sourceTask,
     activeScene,
     scenes,
     diffTimeline,
@@ -284,6 +285,12 @@ export const TitleBar: React.FC<{
         </div>
 
         <div className="tb-right">
+          {mainView === "chat" && activeSession && !sourceTask && (
+            <button type="button" className="icon-btn titlebar-find" aria-label="会话内查找" title="会话内查找"
+              onClick={() => document.querySelector<HTMLButtonElement>(".main-stage .message-find")?.click()}>
+              <Search size={16} />
+            </button>
+          )}
           <nav ref={viewSwitcherRef} className="titlebar-view-switcher has-indicator" role="tablist" aria-label="主工作区视图">
             <span
               className={`titlebar-view-indicator${indicator.ready ? " is-ready" : ""}${activeViewKey === null ? " is-hidden" : ""}`}
@@ -305,7 +312,7 @@ export const TitleBar: React.FC<{
               onClick={() => selectMainView("chat")}
               onKeyDown={handleViewTabKeyDown}
             >
-              <MessageSquare size={16} />
+              <MessageSquare size={16} /><span className="view-caption">对话</span>
             </button>
             <button
               type="button"
@@ -331,7 +338,7 @@ export const TitleBar: React.FC<{
                   }`}
                 />
               )}
-              <Workflow size={16} />
+              <Workflow size={16} /><span className="view-caption">编排</span>
             </button>
             <button
               type="button"
@@ -344,7 +351,7 @@ export const TitleBar: React.FC<{
               onClick={() => selectMainView("dag")}
               onKeyDown={handleViewTabKeyDown}
             >
-              <GitBranch size={16} />
+              <GitBranch size={16} /><span className="view-caption">自由流程</span>
             </button>
           </nav>
           {mainView === "chat" && (

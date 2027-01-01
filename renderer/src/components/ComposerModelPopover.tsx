@@ -9,6 +9,7 @@
  * - 窄视口（< 560px）自动退化为单栏分级列表，支持 ↑/↓、Enter、Esc 与打开自动滚动定位。
  */
 
+import { focusAdjacentButton } from "../utils/buttonNavigation";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ChevronDown, ChevronLeft, Search } from "lucide-react";
@@ -869,6 +870,7 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
       onReturnFocus?.();
       return;
     }
+    if (event.nativeEvent.isComposing) return;
     if (!visibleItems.length) return;
     if (event.key === "ArrowDown") {
       event.preventDefault();
@@ -1170,7 +1172,7 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
         {browsingHarnessId === activeHarness && supportedReasoningLevels.length > 0 ? (
           <div className="model-popover-reasoning" role="group" aria-label="推理强度">
             <span className="model-popover-reasoning-label">推理强度</span>
-            <div className="model-popover-reasoning-pills">
+            <div className="model-popover-reasoning-pills" onKeyDown={focusAdjacentButton}>
               {(["auto", ...supportedReasoningLevels] as ReasoningLevel[]).map((level) => {
                 const active = reasoningLevel === level;
                 return (

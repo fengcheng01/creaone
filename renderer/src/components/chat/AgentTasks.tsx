@@ -1,3 +1,4 @@
+import { focusAdjacentButton } from "../../utils/buttonNavigation";
 import React, { memo, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ArrowDown, ChevronDown, Square } from "lucide-react";
 import type { AgentTaskRecord, ApprovalCardItem, HarnessInfo, WorkflowStageRecord } from "../../types/contract";
@@ -233,7 +234,7 @@ const TaskDetail = memo(function TaskDetail({ task, stage, current, diffs, appro
         {task.worktreeBranch && <span>· <code>{task.worktreeBranch}</code></span>}
       </div>
       <p className="agent-task-prompt">{task.taskPrompt}</p>
-      <div className="agent-task-tabs" role="tablist">
+      <div className="agent-task-tabs" onKeyDown={focusAdjacentButton} role="tablist">
         {DETAIL_TABS.map(item => {
           const count = item.id === "approvals" ? taskApprovals.length : item.id === "diff" ? task.files.length : 0;
           return <button key={item.id} type="button" role="tab" aria-selected={tab === item.id}

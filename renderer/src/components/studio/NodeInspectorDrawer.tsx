@@ -4,6 +4,7 @@
  * 运行态：三泳道执行时间轴（Input / Model / Tool）、实时流式输出与变更 Diff / Git Checkpoint 回滚
  */
 
+import { focusAdjacentButton } from "../../utils/buttonNavigation";
 import { Select } from "../ui/Select";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
@@ -490,7 +491,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
       </div>
 
       {mode === "runtime" && (
-        <div className="studio-drawer-tabs" role="tablist" aria-label="节点观测子面板">
+        <div className="studio-drawer-tabs" onKeyDown={focusAdjacentButton} role="tablist" aria-label="节点观测子面板">
           <button
             type="button"
             role="tab"

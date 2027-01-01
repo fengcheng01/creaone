@@ -83,6 +83,17 @@ window.runAttentionUxScenarios = async () => {
 
   // 问题 2：普通待审批时，草稿保留，发送、排队与引导行为一致暂停。
   check(all(".approval-dock-wrap .approval-card").length === 1, "底部只有单一停靠审批卡");
+  const tabs = all(".right-tabs .right-tab");
+  tabs[0].focus();
+  tabs[0].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true, cancelable: true }));
+  check(document.activeElement === tabs.at(-1), "工作面板方向键可循环定位");
+  check(tabs[0].getAttribute("aria-pressed") === "true", "只移动焦点不自动切换面板");
+  const approvalJump = find(".session-overview button.btn");
+  check(approvalJump?.textContent.includes("待确认"), "会话概览提供审批定位入口");
+  approvalJump.click();
+  await waitFor(() => document.activeElement === find(".approval-card-dock"), "审批卡获得焦点");
+  check(document.activeElement === find(".approval-card-dock"), "概览跳到唯一审批卡，不聚焦授权按钮");
+  check(!window.__uxControl.state.approvalPosts.length, "定位操作不提交审批");
   const composer = find(".composer-input");
   composer.focus();
   const setDraft = value => {
@@ -115,6 +126,8 @@ window.runAttentionUxScenarios = async () => {
   check(window.__uxControl.state.approvalPosts.length === 1, "重复点击或重拉不会自动重交审批");
   await waitFor(() => find(".approval-dock-sync")?.textContent.includes("暂时无法确认服务端待确认列表"), "持续 500 后核对横幅明确说明已暂停审批与发送", 15000);
   check(find(".send-btn").disabled, "核对失败态下发送按钮仍禁用");
+  check(find(".session-overview summary")?.textContent.includes("未同步") &&
+    !find(".session-overview button.btn"), "核对失败不能显示空闲或旧审批");
   setDraft("核对期间的草稿");
   await sleep(30);
   check(composer.value === "核对期间的草稿", "核对失败态下输入内容保留为草稿");

@@ -1,3 +1,4 @@
+import { focusAdjacentButton } from "../../utils/buttonNavigation";
 /**
  * 设置中心「Agent 引擎」Tab
  * 展示 CreaOne 内置、Claude Code、Codex、Pi Agent、内置 ACP（DeepSeek Harness / OpenCode / Antigravity / Qoder）与自定义本地 ACP 引擎的探测状态、版本号、认证状态与能力标签，
@@ -1006,7 +1007,7 @@ export const HarnessesTab: React.FC = () => {
                 </div>
               )}
 
-              <div className="harness-detail-tabs" role="tablist" aria-label="引擎配置区域">
+              <div className="harness-detail-tabs" onKeyDown={focusAdjacentButton} role="tablist" aria-label="引擎配置区域">
                 <button type="button" role="tab" aria-selected={detailSection === "model"}
                   onClick={() => setDetailSection("model")}>模型配置</button>
                 <button type="button" role="tab" aria-selected={detailSection === "launch"}

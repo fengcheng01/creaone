@@ -48,13 +48,28 @@ const MODAL_TAB_DESCS: Record<SettingsTabType, string> = {
   about: "查看当前版本、签名校验与自动更新状态"
 };
 
+const headings: Partial<Record<SettingsTabType, string>> = {
+  models: "基础配置", appearance: "使用习惯", plugins: "工具与协作", about: "应用"
+};
+
+const SEARCH_ALIASES: Partial<Record<SettingsTabType, string>> = {
+  models: "API Key 密钥 价格 上下文 Magpie",
+  harnesses: "Pi CLI 共享 ACP",
+  preferences: "电脑操作 截图 视觉 数据库 存储 草稿 托盘",
+  appearance: "动画 动效 字号 主题",
+  shortcuts: "热键 唤起",
+  mcp: "IDEA 订阅 导入 工具服务器",
+  about: "检查更新 下载"
+};
+
 export const SettingsModal: React.FC = () => {
   const { settingsOpen, settingsTab, closeSettings, setSettingsTab, updateCheckResult } = useWorkbench();
+  const [query, setQuery] = React.useState("");
   const dialogRef = useRef<HTMLDialogElement>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
-    if (!settingsOpen) return;
+    if (!settingsOpen) { setQuery(""); return; }
     const dialog = dialogRef.current;
     if (!dialog) return;
     const active = document.activeElement;
@@ -71,6 +86,8 @@ export const SettingsModal: React.FC = () => {
 
   if (!settingsOpen) return null;
 
+  const matches = MODAL_TABS.filter(tab =>
+    [tab.label, MODAL_TAB_DESCS[tab.id], SEARCH_ALIASES[tab.id]].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
   const currentTabMeta = MODAL_TABS.find((t) => t.id === settingsTab) ?? MODAL_TABS[0];
 
   return (
@@ -90,19 +107,36 @@ export const SettingsModal: React.FC = () => {
         {/* 左侧导航 Tab */}
         <nav className="modal-nav" aria-label="设置分类">
           <h2 id="settings-title" className="modal-nav-title">设置</h2>
-          {MODAL_TABS.map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              className={`modal-tab ${settingsTab === tab.id ? "active" : ""}`}
-              aria-current={settingsTab === tab.id ? "page" : undefined}
-              onClick={() => setSettingsTab(tab.id)}
-            >
-              <tab.icon size={15} /><span>{tab.label}</span>
-              {tab.id === "about" && updateCheckResult?.hasUpdate && (
-                <span className="modal-tab-dot" title="发现可用新版本" />
-              )}
-            </button>
+          <input className="settings-search" type="search" aria-label="搜索设置" placeholder="搜索设置"
+            value={query} onChange={event => setQuery(event.target.value)}
+            onKeyDown={event => {
+              if (event.nativeEvent.isComposing) return;
+              if (event.key === "Escape" && query) {
+                event.preventDefault();
+                setQuery("");
+              }
+              if (event.key === "Enter" && matches.length) {
+                event.preventDefault();
+                setSettingsTab(matches[0].id);
+                setQuery("");
+              }
+            }} />
+          {!matches.length && <span role="status" className="settings-section">无匹配设置</span>}
+          {matches.map((tab) => (
+            <React.Fragment key={tab.id}>
+              {!query && headings[tab.id] && <span className="settings-section">{headings[tab.id]}</span>}
+              <button
+                type="button"
+                className={`modal-tab ${settingsTab === tab.id ? "active" : ""}`}
+                aria-current={settingsTab === tab.id ? "page" : undefined}
+                onClick={() => { setSettingsTab(tab.id); setQuery(""); }}
+              >
+                <tab.icon size={15} /><span>{tab.label}</span>
+                {tab.id === "about" && updateCheckResult?.hasUpdate && (
+                  <span className="modal-tab-dot" title="发现可用新版本" />
+                )}
+              </button>
+            </React.Fragment>
           ))}
         </nav>
 

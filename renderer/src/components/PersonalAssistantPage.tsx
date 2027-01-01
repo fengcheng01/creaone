@@ -4,6 +4,7 @@
  * 与工作台、设置中心共用轻量化视觉语言与统一厂商/引擎/模型图标体系。
  */
 
+import { focusAdjacentButton } from "../utils/buttonNavigation";
 import { formatDisplayAmount, formatMultiCurrencyCostSummary, hasCostSummaryData } from "../utils/costFormat";
 import { useCostDisplay } from "../hooks/useCostDisplay";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -705,6 +706,7 @@ export function PersonalAssistantPage() {
     };
   }, [loadAll, enqueueTaskFetch]);
 
+  const homeTopic = topics.find(topic => topic.topicKind === "home");
   const openTopic = async (sessionId: string) => {
     await selectSession(sessionId);
     setMainView("chat");
@@ -892,7 +894,7 @@ export function PersonalAssistantPage() {
         </div>
       )}
 
-      <div className="pa-tabs" role="tablist" aria-label="个人助手空间">
+      <div className="pa-tabs" onKeyDown={focusAdjacentButton} role="tablist" aria-label="个人助手空间">
         <button type="button" role="tab" className="pa-tab" aria-selected={tab === "topics"} onClick={() => setTab("topics")}>
           <MessageSquare size={14} aria-hidden="true" /> 话题与底座 ({topics.length})
         </button>
@@ -1150,7 +1152,11 @@ export function PersonalAssistantPage() {
               {tab === "watches" && (
                 <div className="pa-section">
                   {watches.length === 0 ? (
-                    <p className="pa-empty">暂无提醒或条件守望计划。在对话中直接说“下一版发布后提醒我”即可创建。</p>
+                    <div className="pa-empty">
+                      <p>暂无提醒或条件守望计划。在对话中直接说“下一版发布后提醒我”即可创建。</p>
+                      {homeTopic && <button type="button" className="btn btn-subtle"
+                        onClick={() => void openTopic(homeTopic.sessionId)}>进入主对话</button>}
+                    </div>
                   ) : (
                     <div className="pa-list">
                       {watches.map((w) => {

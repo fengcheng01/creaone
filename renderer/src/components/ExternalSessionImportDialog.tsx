@@ -1,3 +1,4 @@
+import { focusAdjacentButton } from "../utils/buttonNavigation";
 import { Select } from "./ui/Select";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -268,7 +269,7 @@ export const ExternalSessionImportDialog: React.FC<ExternalSessionImportDialogPr
           </button>
         </header>
 
-        <div className="external-import-tabs" role="tablist" aria-label="选择外部 Agent">
+        <div className="external-import-tabs" onKeyDown={focusAdjacentButton} role="tablist" aria-label="选择外部 Agent">
           {harnessTabs.map((tab) => (
             <button
               key={tab.id}

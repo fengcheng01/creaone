@@ -1,3 +1,4 @@
+import { focusAdjacentButton } from "../utils/buttonNavigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle, Archive, ArrowDown, ArrowUp, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Pencil, Play, Plus,
@@ -836,7 +837,7 @@ export function ProjectTasksPane() {
           </button>
         </div>
       </div>
-      <div className="pc-status-tabs" role="group" aria-label="按状态筛选">
+      <div className="pc-status-tabs" onKeyDown={focusAdjacentButton} role="group" aria-label="按状态筛选">
         {statusFilters.map(item => (
           <button key={item.value} type="button" aria-pressed={status === item.value}
             onClick={() => { clearFocusTarget(); setStatus(item.value); setSelectedId(null); }}>
@@ -852,7 +853,14 @@ export function ProjectTasksPane() {
             <div className="pc-empty">
               <CircleDashed size={26} />
               <strong>{query || status !== "all" ? "没有符合条件的任务卡" : "还没有任务卡"}</strong>
-              <span>无需先创建会话，直接记录待办并指派 Agent。</span>
+              {query || status !== "all" ? (
+                <button type="button" className="pc-ghost" onClick={() => {
+                  clearFocusTarget();
+                  setQuery("");
+                  setStatus("all");
+                  setSelectedId(null);
+                }}>清除搜索与状态筛选</button>
+              ) : <span>无需先创建会话，直接记录待办并指派 Agent。</span>}
               <button type="button" className="primary" onClick={() => setCreateOpen(true)}><Plus size={15} />新建任务卡</button>
             </div>
           ) : grouped ? groupedItems.map(([groupStatus, group]) => {

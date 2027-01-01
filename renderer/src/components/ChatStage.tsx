@@ -322,7 +322,7 @@ const personalStarters = [
   ...projectStarters.slice(1)
 ];
 
-export const ChatStage: React.FC = () => {
+export const ChatStage: React.FC<{ covered?: boolean }> = ({ covered = false }) => {
   const {
     runtimeStatus,
     reconnectRuntime,
@@ -1816,6 +1816,12 @@ export const ChatStage: React.FC = () => {
       return;
     }
     if (!guidanceReady) return;
+    if (!canGuide) {
+      pushToast(steeringSupported
+        ? "引擎尚未就绪，草稿已保留，请稍后再引导"
+        : "当前引擎不支持本轮引导，草稿已保留。如需排队请按 Enter", "info");
+      return;
+    }
     const content = composeMessageWithQuotes(inputText, replyQuotes);
     const restoredText = inputText;
     const restoredQuotes = [...replyQuotes];
@@ -2096,7 +2102,11 @@ export const ChatStage: React.FC = () => {
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     // 中文输入法组合输入态期间不拦截键盘导航与回车
-    if (e.nativeEvent.isComposing) return;
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+    if (e.repeat && e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      return;
+    }
 
     if (shortcutMatchesEvent(appShortcuts.guideTurn, e.nativeEvent, osStyle)) {
       e.preventDefault();
@@ -2887,7 +2897,7 @@ export const ChatStage: React.FC = () => {
 
   return (
     <TaskContext.Provider value={taskContext}>
-    <main className={`main-stage ${welcome ? "welcome" : ""}`} data-view-transition="">
+    <main className={`main-stage ${welcome ? "welcome" : ""}`} data-view-transition="" inert={covered}>
       {/* Prompt Cache 延迟生效提示条 */}
       {cacheDirty && (
         <div className="cache-notice">
@@ -3778,6 +3788,7 @@ export const ChatStage: React.FC = () => {
             <textarea
               ref={textareaRef}
               className="composer-input"
+              aria-describedby="composer-instructions"
               aria-label="任务指令"
               title={
                 composerDraftOnlyHint
@@ -3788,7 +3799,7 @@ export const ChatStage: React.FC = () => {
                       ? `${guideShortcutLabel} 引导本轮；Enter 加入下一轮队列；Shift + Enter 换行`
                       : "Enter 加入下一轮队列；Shift + Enter 换行"
                     : guideShortcutLabel
-                      ? `当前引擎不支持中途引导；Enter 或 ${guideShortcutLabel} 加入下一轮队列；Shift + Enter 换行`
+                      ? `当前引擎不支持中途引导；${guideShortcutLabel} 保留草稿；Enter 排队；Shift + Enter 换行`
                       : "当前引擎不支持中途引导；Enter 加入下一轮队列；Shift + Enter 换行"
                   : "Enter 发送，Shift + Enter 换行，支持拖入或粘贴文件"
               }
@@ -3962,7 +3973,7 @@ export const ChatStage: React.FC = () => {
             </div>
           )}
 
-          {isStreaming && !isStopping && shouldQueue && (steeringSupported || hasActiveWorkflow || messageQueue?.paused || inputText.trim() || hasAttachments) && (
+          {!composerDraftOnly && isStreaming && !isStopping && shouldQueue && (steeringSupported || hasActiveWorkflow || messageQueue?.paused || inputText.trim() || hasAttachments) && (
             <div className="composer-key-hint">
               {hasActiveWorkflow ? "编排执行中" : !steeringSupported ? "当前引擎不支持引导"
                 : hasAttachments ? "附件只能排队" : selectedSkillId || inputText.trim().startsWith("/")
@@ -3972,6 +3983,13 @@ export const ChatStage: React.FC = () => {
               {" · Enter 排队"}{messageQueue?.paused && "（队列已暂停）"}
             </div>
           )}
+          <div id="composer-instructions" className="composer-instructions">
+            {runtimeStatus !== "online" ? "本地服务未连接" : loadingSessionData ? "正在加载会话" :
+              composerDraftOnlyHint || (isStopping ? "正在停止" : needsModel ? "请先配置模型" :
+                hasUploadingAttachments ? "正在上传附件" : composerBudget.sendBlocked ? "请先处理预算限制" :
+                shouldQueue ? "Enter 加入队列" : preservePausedQueue ? "Enter 仅发送本条，队列保持暂停" :
+                orchestrateBarOpen ? "Enter 发起编排" : "Enter 发送")} · Shift + Enter 换行
+          </div>
           <div className="composer-bar">
             <div className="composer-tools">
               <div className="composer-tools-row">
