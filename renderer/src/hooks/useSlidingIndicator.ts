@@ -2,14 +2,28 @@
  * 通用共享滑动指示器 Hook
  * 仅在激活项变化或容器尺寸变更时测量一次，空闲态零定时器与零 rAF。
  */
-import { useLayoutEffect, useState, type DependencyList, type RefObject } from "react";
-import { computeSlidingIndicatorMetrics } from "../utils/slidingIndicator";
+import { useLayoutEffect, useState, type CSSProperties, type DependencyList, type RefObject } from "react";
+import { buildSlidingContainerProps, computeSlidingIndicatorMetrics } from "../utils/slidingIndicator";
 
 export interface SlidingIndicatorState {
   left: number;
   width: number;
   ready: boolean;
   visible: boolean;
+}
+
+/** 转为可直接展开到容器节点上的 React props（零额外子节点侵入）。 */
+export function slidingContainerProps(state: SlidingIndicatorState): {
+  "data-indicator-ready": "true" | "false";
+  "data-indicator-visible": "true" | "false";
+  style: CSSProperties;
+} {
+  const props = buildSlidingContainerProps(state);
+  return {
+    "data-indicator-ready": props["data-indicator-ready"] as "true" | "false",
+    "data-indicator-visible": props["data-indicator-visible"] as "true" | "false",
+    style: props.style as CSSProperties,
+  };
 }
 
 export function useSlidingIndicator(

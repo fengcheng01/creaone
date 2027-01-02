@@ -241,4 +241,7 @@
   - `FileConflictCompare`：文件冲突「逐行差异 / 两侧内容」切换接入共享滑动底板；
   - `TaskCenter`：历史时间范围分段器接入共享滑动底板；
   - `SettingsModal` & `CommandPalette`：搜索无结果空态升级为可点击快捷建议芯片（`.search-suggest-chip`），彻底消除操作死胡同。
-- **验证边界说明**：本记录包含本地 `typecheck`、`lint`、`renderer` 全量 763 项单元/守卫测试与完整 `npm run build` 生产构建通过记录。隔离目录试跑 `scripts/verify-studio-ui.mjs` 时，因既有脚本第 46 行仍查询旧文案 `[aria-label="切换侧栏"]`（而 `TitleBar.tsx` 在 `main` 上已是动态 `"展开侧栏" / "收起侧栏"`），脚本在首步即报错退出，未改动无关验证脚本，故不将 `verify-studio-ui.mjs` 计为通过证据；仍需后续在真实 Electron / Windows / macOS 平台验收。
+- **零 DOM 侵入升级与真窗口回归**：
+  - 将共享滑动指示器从内部 `<span>` 升级为 `.crea-sliding-tabs::before` 伪元素方案（配合 `slidingContainerProps` 写入 `data-indicator-ready` / `data-indicator-visible` / CSS 变量），彻底不破坏 `:first-child` / `:last-child` 选择器与既有语义结构；
+  - 同步更新 `scripts/verify-studio-ui.mjs` 过期侧栏标签选择器（兼容 `.sidebar-toggle`），并补充命令中枢 `⌘⇧P` 弹窗、搜索空态建议芯片直达设置中心、设置生效模式徽标与任务中心/编排模式滑动指示器真实测量断言。
+- **验证边界说明**：本记录包含本地 `typecheck`、`lint`、`renderer` 全量 763 项单元/守卫测试、完整 `npm run build` 生产构建，以及隔离目录真实 Electron 真窗口 `scripts/verify-studio-ui.mjs` 全部通过（exit 0，覆盖 634 / 639 / 660 / 1280px 视口、命令中枢、搜索建议芯片、设置直达徽标、滑动指示器、任务导出与自由编排草稿/连线/窄窗聚焦）。不含远端 CI 及 Windows / macOS 正式候选包实机验收证据。

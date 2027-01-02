@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { FileConflictPreviewData, FileConflictSide } from "../types/contract";
 import { focusAdjacentButton } from "../utils/buttonNavigation";
-import { useSlidingIndicator } from "../hooks/useSlidingIndicator";
+import { slidingContainerProps, useSlidingIndicator } from "../hooks/useSlidingIndicator";
 
 function formatSize(size: number) {
   if (size < 1024) return `${size} B`;
@@ -48,15 +48,7 @@ export function FileConflictCompare({ preview }: { preview: FileConflictPreviewD
   return <div className="conflict-compare">
     <div className="conflict-compare-summary">
       <span><strong>{preview.files.length}</strong> 个冲突文件</span>
-      <div ref={viewSwitchRef} className="conflict-view-switch crea-sliding-tabs" role="tablist" aria-label="冲突内容查看方式" onKeyDown={focusAdjacentButton}>
-        <span
-          className={`crea-sliding-indicator${viewIndicator.ready ? " is-ready" : ""}${!viewIndicator.visible ? " is-hidden" : ""}`}
-          aria-hidden="true"
-          style={{
-            "--indicator-x": `${viewIndicator.left}px`,
-            "--indicator-w": `${viewIndicator.width}px`,
-          } as React.CSSProperties}
-        />
+      <div ref={viewSwitchRef} className="conflict-view-switch crea-sliding-tabs" {...slidingContainerProps(viewIndicator)} role="tablist" aria-label="冲突内容查看方式" onKeyDown={focusAdjacentButton}>
         <button type="button" role="tab" aria-selected={mode === "diff"} tabIndex={mode === "diff" ? 0 : -1} className={mode === "diff" ? "active" : ""}
           onClick={() => setMode("diff")}>逐行差异</button>
         <button type="button" role="tab" aria-selected={mode === "sides"} tabIndex={mode === "sides" ? 0 : -1} className={mode === "sides" ? "active" : ""}

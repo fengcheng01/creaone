@@ -4,7 +4,7 @@ import { focusAdjacentButton } from "../utils/buttonNavigation";
 import { isolatedValue } from "../utils/chartDisplay";
 import { formatMultiCurrencyCostSummary, hasCostSummaryData } from "../utils/costFormat";
 import { useCostDisplay } from "../hooks/useCostDisplay";
-import { useSlidingIndicator } from "../hooks/useSlidingIndicator";
+import { slidingContainerProps, useSlidingIndicator } from "../hooks/useSlidingIndicator";
 import { Select } from "./ui/Select";
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { confirmAction } from "../utils/appDialog";
@@ -1373,15 +1373,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
               <X size={17} />
             </button>
           </header>
-          <div ref={taskTabsRef} className="task-view-tabs crea-sliding-tabs" onKeyDown={focusAdjacentButton} role="group" aria-label="任务中心视图">
-            <span
-              className={`crea-sliding-indicator${taskIndicator.ready ? " is-ready" : ""}${!taskIndicator.visible ? " is-hidden" : ""}`}
-              aria-hidden="true"
-              style={{
-                "--indicator-x": `${taskIndicator.left}px`,
-                "--indicator-w": `${taskIndicator.width}px`,
-              } as React.CSSProperties}
-            />
+          <div ref={taskTabsRef} className="task-view-tabs crea-sliding-tabs" {...slidingContainerProps(taskIndicator)} onKeyDown={focusAdjacentButton} role="group" aria-label="任务中心视图">
             <button aria-pressed={view === "cards"}
               onClick={() => { setView("cards"); setFilter("all"); }}>
               <ClipboardList size={14} />任务清单
@@ -1444,15 +1436,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
           </div>
           {view === "history" && (
             <div className="task-history-controls">
-              <div ref={historyRangeRef} className="task-history-ranges crea-sliding-tabs" role="group" aria-label="历史时间范围">
-                <span
-                  className={`crea-sliding-indicator${historyRangeIndicator.ready ? " is-ready" : ""}${!historyRangeIndicator.visible ? " is-hidden" : ""}`}
-                  aria-hidden="true"
-                  style={{
-                    "--indicator-x": `${historyRangeIndicator.left}px`,
-                    "--indicator-w": `${historyRangeIndicator.width}px`,
-                  } as React.CSSProperties}
-                />
+              <div ref={historyRangeRef} className="task-history-ranges crea-sliding-tabs" {...slidingContainerProps(historyRangeIndicator)} role="group" aria-label="历史时间范围">
                 {taskHistoryRanges.map(item => (
                   <button key={item.id} aria-pressed={range === item.id} onClick={() => {
                     if (range === item.id) return;

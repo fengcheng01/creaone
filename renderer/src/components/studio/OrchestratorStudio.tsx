@@ -15,7 +15,7 @@ import { ConfirmDialog } from "../ConfirmDialog";
 import { FileConflictCompare } from "../FileConflictCompare";
 import { FileConflictDialog } from "../FileConflictDialog";
 import { fileConflictConfirmation } from "../../utils/fileConflictPreview";
-import { useSlidingIndicator } from "../../hooks/useSlidingIndicator";
+import { slidingContainerProps, useSlidingIndicator } from "../../hooks/useSlidingIndicator";
 import { apiClient } from "../../api/client";
 import { ChevronLeft, ChevronRight, PanelLeft, PanelRight } from "lucide-react";
 import type {
@@ -963,15 +963,7 @@ export const OrchestratorStudio: React.FC = () => {
         </div>
 
         {/* 中央模式切换胶囊：设计态 vs 运行态 */}
-        <nav ref={studioModeRef} className="studio-mode-switcher crea-sliding-tabs" onKeyDown={focusAdjacentButton} role="tablist" aria-label="编排指挥台模式">
-          <span
-            className={`crea-sliding-indicator${studioModeIndicator.ready ? " is-ready" : ""}${!studioModeIndicator.visible ? " is-hidden" : ""}`}
-            aria-hidden="true"
-            style={{
-              "--indicator-x": `${studioModeIndicator.left}px`,
-              "--indicator-w": `${studioModeIndicator.width}px`,
-            } as React.CSSProperties}
-          />
+        <nav ref={studioModeRef} className="studio-mode-switcher crea-sliding-tabs" {...slidingContainerProps(studioModeIndicator)} onKeyDown={focusAdjacentButton} role="tablist" aria-label="编排指挥台模式">
           <button
             type="button"
             role="tab"

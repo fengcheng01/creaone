@@ -17,7 +17,7 @@ import { ConfirmDialog } from "./ConfirmDialog";
 import { UpdateInstallConfirmDialog } from "./UpdateInstallConfirmDialog";
 import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
-import { useSlidingIndicator } from "../hooks/useSlidingIndicator";
+import { slidingContainerProps, useSlidingIndicator } from "../hooks/useSlidingIndicator";
 import {
   formatUpdateProgress,
   formatUpdateStageText,
@@ -905,15 +905,7 @@ export const Sidebar: React.FC = () => {
           <span className="sidebar-order-status" role="status" aria-live="polite">
             {workspaceOrderAnnouncement}
           </span>
-          {!query && <div ref={filterRowRef} className="session-filter-row crea-sliding-tabs" role="group" aria-label="会话筛选">
-            <span
-              className={`crea-sliding-indicator${filterIndicator.ready ? " is-ready" : ""}${!filterIndicator.visible ? " is-hidden" : ""}`}
-              aria-hidden="true"
-              style={{
-                "--indicator-x": `${filterIndicator.left}px`,
-                "--indicator-w": `${filterIndicator.width}px`,
-              } as React.CSSProperties}
-            />
+          {!query && <div ref={filterRowRef} className="session-filter-row crea-sliding-tabs" {...slidingContainerProps(filterIndicator)} role="group" aria-label="会话筛选">
             {(["all", "recent", "pinned"] as const).map(key => (
               <button type="button" key={key} aria-pressed={filter === key} onClick={() => setSessionFilter(key)}>
                 {{ all: "全部", recent: "最近", pinned: "置顶" }[key]}

@@ -7,7 +7,7 @@
 import { focusAdjacentButton } from "../utils/buttonNavigation";
 import { formatDisplayAmount, formatMultiCurrencyCostSummary, hasCostSummaryData } from "../utils/costFormat";
 import { useCostDisplay } from "../hooks/useCostDisplay";
-import { useSlidingIndicator } from "../hooks/useSlidingIndicator";
+import { slidingContainerProps, useSlidingIndicator } from "../hooks/useSlidingIndicator";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Bot,
@@ -1050,15 +1050,7 @@ export function PersonalAssistantPage() {
         </div>
       )}
 
-      <div ref={paTabsRef} className="pa-tabs crea-sliding-tabs" onKeyDown={focusAdjacentButton} role="tablist" aria-label="个人助手空间">
-        <span
-          className={`crea-sliding-indicator${paIndicator.ready ? " is-ready" : ""}${!paIndicator.visible ? " is-hidden" : ""}`}
-          aria-hidden="true"
-          style={{
-            "--indicator-x": `${paIndicator.left}px`,
-            "--indicator-w": `${paIndicator.width}px`,
-          } as React.CSSProperties}
-        />
+      <div ref={paTabsRef} className="pa-tabs crea-sliding-tabs" {...slidingContainerProps(paIndicator)} onKeyDown={focusAdjacentButton} role="tablist" aria-label="个人助手空间">
         <button type="button" role="tab" className="pa-tab" aria-selected={tab === "topics"} tabIndex={tab === "topics" ? 0 : -1} onClick={() => void requestAssistantTab("topics")}>
           <MessageSquare size={14} aria-hidden="true" /> 话题与底座 ({topics.length})
         </button>

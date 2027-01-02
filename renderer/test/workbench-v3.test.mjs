@@ -7,7 +7,7 @@ import {
   filterCommandPaletteEntries,
   resolveSettingsSaveMode,
 } from "../src/utils/commandPalette.ts";
-import { computeSlidingIndicatorMetrics } from "../src/utils/slidingIndicator.ts";
+import { buildSlidingContainerProps, computeSlidingIndicatorMetrics } from "../src/utils/slidingIndicator.ts";
 import { SETTINGS_SEARCH_ITEMS } from "../src/utils/settingsSearch.ts";
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
@@ -26,6 +26,17 @@ test("共享滑动指示器几何计算：无效或零宽返回 null，正常返
     width: 64,
     ready: true,
   });
+  assert.deepEqual(
+    buildSlidingContainerProps({ left: 24, width: 72, ready: true, visible: true }),
+    {
+      "data-indicator-ready": "true",
+      "data-indicator-visible": "true",
+      style: {
+        "--indicator-x": "24px",
+        "--indicator-w": "72px",
+      },
+    },
+  );
 });
 
 test("全局命令中枢：汇总视图/操作/会话/设置直达，待审批会话排在前面", () => {
@@ -103,7 +114,7 @@ test("v3 组件与样式守卫：原生模态、IME 保护、减弱动效与原�
   const motionCss = read("../src/styles/motion.css");
   assert.match(motionCss, /crea-shake-x/);
   assert.match(motionCss, /crea-shimmer/);
-  assert.match(motionCss, /crea-sliding-indicator/);
+  assert.match(motionCss, /crea-sliding-tabs::before/);
 });
 
 test("阶段 B/C 接入守卫：推理滑动条、侧栏筛选角标、任务阻塞行动带、助手角标与 DAG 微交互", () => {
@@ -151,6 +162,8 @@ test("收官系列守卫：全站滑动底板统一与搜索空态可点击建�
   assert.match(cmdk, /search-suggest-chip/);
 
   const v3Css = read("../src/styles/workbench-v3.css");
+  assert.match(v3Css, /\.crea-sliding-tabs::before/);
+  assert.doesNotMatch(v3Css, /\.crea-sliding-indicator/);
   assert.match(v3Css, /\.studio-mode-switcher\.crea-sliding-tabs/);
   assert.match(v3Css, /\.conflict-view-switch\.crea-sliding-tabs/);
   assert.match(v3Css, /\.task-history-ranges\.crea-sliding-tabs/);

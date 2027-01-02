@@ -476,7 +476,7 @@ html[data-reduced-motion="on"] :is(
 }
 
 html[data-reduced-motion="on"] .titlebar .titlebar-view-indicator,
-html[data-reduced-motion="on"] .crea-sliding-indicator,
+html[data-reduced-motion="on"] .crea-sliding-tabs::before,
 html[data-reduced-motion="on"] .group-collapse svg,
 html[data-reduced-motion="on"] .activity-chevron,
 html[data-reduced-motion="on"] .trace-panel-collapse,

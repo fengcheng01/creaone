@@ -43,7 +43,7 @@ async function checkUI(width) {
   const check = (value, message) => { if (!value) throw new Error(message); };
   await wait(() => innerWidth === width && $('.titlebar-view-tab'), '未进入工作台');
   if (width === 634) {
-    const sidebar = $('[aria-label="切换侧栏"]');
+    const sidebar = $('.sidebar-toggle') || $('[aria-label="切换侧栏"]');
     // 634px 窄窗口下，右下角不应残留“已切换会话引擎为”成功 Toast 遮挡发送按钮。
     const sendBtn = $('.send-btn');
     if (sendBtn) {
@@ -69,8 +69,28 @@ async function checkUI(width) {
     await sleep(300);
     sidebar.click();
     await sleep(350);
+    // 验证 v3 命令中枢、搜索空态快捷建议芯片与设置生效模式徽标
+    const cmdkTrigger = $('.titlebar-cmdk');
+    check(Boolean(cmdkTrigger), '缺少顶栏命令中枢纯图标入口');
+    cmdkTrigger.click();
+    await wait(() => $('.cmdk-dialog[open]'), '命令中枢未打开');
+    const cmdkInput = $('.cmdk-search-input');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(cmdkInput, '不存在的设置项xyz');
+    cmdkInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await wait(() => $('.cmdk-empty-suggestions .search-suggest-chip'), '命令中枢缺少可点击建议芯片');
+    $('.cmdk-empty-suggestions .search-suggest-chip').click();
+    await wait(() => $('.cmdk-item'), '点击建议芯片后未筛出命令结果');
+    $('.cmdk-item').click();
+    await wait(() => $('.settings-dialog[open] .settings-save-mode-badge'), '命令中枢直达设置后未显示生效模式徽标');
+    $('.settings-dialog [aria-label="关闭设置"]').click();
+    await wait(() => !$('.settings-dialog[open]'), '设置弹窗未关闭');
+
     $('button[aria-label="任务中心"]').click();
     await wait(() => $('.task-main-view'), '任务中心未打开');
+    await wait(() => {
+      const tabs = $('.task-view-tabs.crea-sliding-tabs');
+      return tabs && tabs.getAttribute('data-indicator-visible') === 'true' && parseFloat(getComputedStyle(tabs).getPropertyValue('--indicator-w')) > 0;
+    }, '任务中心滑动指示器未正确测量');
     const height = $('.task-main-view').offsetHeight;
     $('.task-view-tabs button:last-child').click();
     await wait(() => $('.task-history-export:enabled'), '导出未就绪');
@@ -87,6 +107,10 @@ async function checkUI(width) {
     $('[aria-label="关闭任务中心"]').click();
     $('[data-view="orchestrator"]').click();
     await wait(() => $('.studio-node-card'), '未进入画布');
+    await wait(() => {
+      const modeNav = $('.studio-mode-switcher.crea-sliding-tabs');
+      return modeNav && modeNav.getAttribute('data-indicator-visible') === 'true' && parseFloat(getComputedStyle(modeNav).getPropertyValue('--indicator-w')) > 0;
+    }, '编排模式滑动指示器未正确测量');
     $('.studio-mode-tab:first-child').click();
     await wait(() => $('.studio-preset-name'), '编排模板未加载');
     const names = Array.from(document.querySelectorAll('.studio-preset-name'), el => el.textContent);

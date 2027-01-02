@@ -1,12 +1,13 @@
 /* CreaOne 工作台 v3 视觉与微交互增强样式层
    严格只消费 tokens.css 已定义的语义变量，不在此文件重定义任何语义 token。 */
 
-/* 1. 通用共享滑动指示器（类似 motion.dev layoutId 的连续位移与宽度形变） */
+/* 1. 通用共享滑动指示器（伪元素实现，零 DOM 子节点侵入，保留 :first-child / :last-child） */
 .crea-sliding-tabs {
   position: relative;
 }
 
-.crea-sliding-indicator {
+.crea-sliding-tabs::before {
+  content: "";
   position: absolute;
   top: 3px;
   bottom: 3px;
@@ -21,14 +22,14 @@
   width: var(--indicator-w, 0px);
 }
 
-.crea-sliding-indicator.is-ready {
+.crea-sliding-tabs[data-indicator-ready="true"]::before {
   transition:
     transform var(--motion-panel) var(--ease-spring),
     width var(--motion-panel) var(--ease-standard),
     opacity var(--motion-fast) var(--ease-standard);
 }
 
-.crea-sliding-indicator.is-hidden {
+.crea-sliding-tabs[data-indicator-visible="false"]::before {
   opacity: 0;
   pointer-events: none;
 }
@@ -93,7 +94,7 @@
   background: var(--bg-shell);
 }
 
-.right-panel .right-tabs.crea-sliding-tabs > .crea-sliding-indicator {
+.right-panel .right-tabs.crea-sliding-tabs::before {
   top: 4px;
   bottom: 4px;
 }
@@ -349,7 +350,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .crea-sliding-indicator,
+  .crea-sliding-tabs::before,
   .titlebar [data-tooltip]::after,
   .cmdk-dialog[open],
   .cmdk-dialog[open]::backdrop,
@@ -363,7 +364,7 @@
 }
 
 html[data-reduced-motion="on"] :is(
-  .crea-sliding-indicator,
+  .crea-sliding-tabs::before,
   .titlebar [data-tooltip]::after,
   .overview-status-pill.is-thinking,
   .reasoning-apply-bar,
@@ -385,7 +386,7 @@ html[data-reduced-motion="on"] :is(
   gap: 2px;
 }
 
-.model-popover-reasoning-pills.crea-sliding-tabs > .crea-sliding-indicator {
+.model-popover-reasoning-pills.crea-sliding-tabs::before {
   top: 2px;
   bottom: 2px;
   border-radius: 6px;
@@ -435,7 +436,7 @@ html[data-reduced-motion="on"] :is(
   gap: 2px;
 }
 
-.session-filter-row.crea-sliding-tabs > .crea-sliding-indicator {
+.session-filter-row.crea-sliding-tabs::before {
   top: 2px;
   bottom: 2px;
   border-radius: 6px;
@@ -582,7 +583,7 @@ html[data-reduced-motion="on"] :is(
   gap: 2px;
 }
 
-.studio-mode-switcher.crea-sliding-tabs > .crea-sliding-indicator {
+.studio-mode-switcher.crea-sliding-tabs::before {
   top: 2px;
   bottom: 2px;
   border-radius: 7px;
@@ -614,7 +615,7 @@ html[data-reduced-motion="on"] :is(
   gap: 2px;
 }
 
-.conflict-view-switch.crea-sliding-tabs > .crea-sliding-indicator {
+.conflict-view-switch.crea-sliding-tabs::before {
   top: 2px;
   bottom: 2px;
   border-radius: 6px;
@@ -648,7 +649,7 @@ html[data-reduced-motion="on"] :is(
   gap: 2px;
 }
 
-.task-history-ranges.crea-sliding-tabs > .crea-sliding-indicator {
+.task-history-ranges.crea-sliding-tabs::before {
   top: 2px;
   bottom: 2px;
   border-radius: 6px;

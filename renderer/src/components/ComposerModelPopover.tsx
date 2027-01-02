@@ -26,7 +26,7 @@ import { apiClient } from "../api/client";
 import { formatModelPriceTag } from "../utils/costFormat";
 import { useCostDisplay } from "../hooks/useCostDisplay";
 import { useAnimatedPresence } from "../hooks/useAnimatedPresence";
-import { useSlidingIndicator } from "../hooks/useSlidingIndicator";
+import { slidingContainerProps, useSlidingIndicator } from "../hooks/useSlidingIndicator";
 import type { SwitchSessionHarnessOptions } from "../utils/harnessModelSelection";
 import { resolveHandoffModeLabel, resolveHarnessDisplayMeta } from "../utils/harness";
 import { REASONING_LABELS, REASONING_OPTION_LABELS } from "../utils/reasoning";
@@ -1190,15 +1190,7 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
         {browsingHarnessId === activeHarness && supportedReasoningLevels.length > 0 ? (
           <div className="model-popover-reasoning" role="group" aria-label="推理强度">
             <span className="model-popover-reasoning-label">推理强度</span>
-            <div ref={reasoningPillsRef} className="model-popover-reasoning-pills crea-sliding-tabs" onKeyDown={focusAdjacentButton}>
-              <span
-                className={`crea-sliding-indicator${reasoningIndicator.ready ? " is-ready" : ""}${!reasoningIndicator.visible ? " is-hidden" : ""}`}
-                aria-hidden="true"
-                style={{
-                  "--indicator-x": `${reasoningIndicator.left}px`,
-                  "--indicator-w": `${reasoningIndicator.width}px`,
-                } as React.CSSProperties}
-              />
+            <div ref={reasoningPillsRef} className="model-popover-reasoning-pills crea-sliding-tabs" {...slidingContainerProps(reasoningIndicator)} onKeyDown={focusAdjacentButton}>
               {(["auto", ...supportedReasoningLevels] as ReasoningLevel[]).map((level) => {
                 const active = effectiveReasoningPreview === level;
                 return (
