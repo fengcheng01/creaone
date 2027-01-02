@@ -380,3 +380,76 @@ test("复审P2-5 顶部当前选中图标 tooltip 不被旧 active::after 规则
   assert.match(titleBar, /data-tooltip="对话"/);
   assert.match(titleBar, /aria-label="对话"/);
 });
+
+// ---- PR #10 复审收尾 P1：场景默认右栏冷启动（配置晚到） ----
+import { resolveFirstVisitRightTabResolution } from "../src/utils/sessionWorkspaceState.ts";
+
+test("复审收尾P1 配置晚到：加载中暂定概览不结算，就绪后落用户配置的评审", () => {
+  // 冷启动：办公场景出厂默认表格、用户已改评审，但配置接口未返回时
+  // 只能看到出厂值；此时不得误判「未配置」并结算为概览。
+  const pending = resolveFirstVisitRightTabResolution(null, {
+    scenesLoaded: false,
+    sceneDefaultTab: "table",
+    sceneDefaultConfigured: false,
+  });
+  assert.deepEqual(pending, { tab: "overview", settled: false });
+  // 配置 500ms 后到达：办公默认已改为评审（主动配置）→ 落评审并结算
+  const ready = resolveFirstVisitRightTabResolution(null, {
+    scenesLoaded: true,
+    sceneDefaultTab: "review",
+    sceneDefaultConfigured: true,
+  });
+  assert.deepEqual(ready, { tab: "review", settled: true });
+  // 正常路径守卫：配置就绪且为普通会话（出厂默认）仍落概览并结算
+  assert.deepEqual(
+    resolveFirstVisitRightTabResolution(null, {
+      scenesLoaded: true,
+      sceneDefaultTab: "table",
+      sceneDefaultConfigured: false,
+    }),
+    { tab: "overview", settled: true },
+  );
+});
+
+test("复审收尾P1 迟到配置不覆盖手动选择/已存选择/明确工具定位", () => {
+  // 用户在配置到达前已手动选了变更：迟到配置不得把人跳走
+  assert.deepEqual(
+    resolveFirstVisitRightTabResolution(null, {
+      scenesLoaded: true,
+      manualTab: "diff",
+      sceneDefaultTab: "review",
+      sceneDefaultConfigured: true,
+    }),
+    { tab: "diff", settled: true },
+  );
+  // 已存选择在加载中即可结算，不等配置、也不被迟到配置覆盖
+  assert.deepEqual(
+    resolveFirstVisitRightTabResolution("browser", { scenesLoaded: false }),
+    { tab: "browser", settled: true },
+  );
+  assert.deepEqual(
+    resolveFirstVisitRightTabResolution("browser", {
+      scenesLoaded: true,
+      sceneDefaultTab: "review",
+      sceneDefaultConfigured: true,
+    }),
+    { tab: "browser", settled: true },
+  );
+  // 明确工具定位优先于一切，加载中同样立即结算
+  assert.deepEqual(
+    resolveFirstVisitRightTabResolution("browser", {
+      scenesLoaded: false,
+      explicitTab: "table",
+      sceneDefaultTab: "review",
+      sceneDefaultConfigured: true,
+    }),
+    { tab: "table", settled: true },
+  );
+  // 接线守卫：workbench 暴露场景配置就绪信号，RightPanel 消费它再结算落点
+  const workbench = readSource("../src/stores/workbench.tsx");
+  assert.match(workbench, /scenesLoaded/);
+  assert.match(workbench, /setScenesLoaded\(true\)/);
+  const rightPanel = readSource("../src/components/RightPanel.tsx");
+  assert.match(rightPanel, /scenesLoaded/);
+  assert.match(rightPanel, /resolveFirstVisitRightTabResolution/);
+});

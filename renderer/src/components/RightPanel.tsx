@@ -67,7 +67,7 @@ import {
   isUserConfiguredSceneDefault,
   readSessionPanelState,
   reconcileScopedCollectionIndex,
-  resolveFirstVisitRightTab,
+  resolveFirstVisitRightTabResolution,
   writeSessionPanelState,
 } from "../utils/sessionWorkspaceState";
 import { BUILTIN_SCENES, resolveSceneMeta } from "../types/contract";
@@ -204,6 +204,7 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
     openOrchestratorStudio,
     createSession,
     scenes,
+    scenesLoaded,
     storageRequest
   } = useWorkbench();
   const costDisplay = useCostDisplay();
@@ -329,51 +330,113 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
   const reviewCountRef = useRef<{ sessionId: string; count: number } | null>(null);
   const restoredTableSelectionRef = useRef(false);
   const restoredReviewSelectionRef = useRef(false);
-  const tabSessionRef = useRef<string | null>(null);
-  const skipTabPersistRef = useRef(true);
+  // 首次访问落点解析状态：settled 前只是暂定落点。冷启动时场景配置
+  // （全局配置接口）可能晚于首帧到达，未就绪时 scenes 只是出厂兜底，
+  // 不得把「未知是否主动配置」误判为未配置并结算为概览；配置就绪后
+  // 重新解析。手动选择/已存选择/明确工具定位一旦出现即结算，
+  // 迟到配置不得覆盖。
+  const tabResolutionRef = useRef<{
+    sessionId: string;
+    storedTab: RightTabType | null;
+    appliedTab: RightTabType | null;
+    settled: boolean;
+  } | null>(null);
+  // 本组件程序化设置的落点不落盘冒充用户选择；标记在 persist effect
+  // 消费后即清除，避免吞掉随后真实的手动切换。
+  const ownTabRef = useRef<{ sessionId: string; tab: RightTabType } | null>(null);
+  const persistSessionRef = useRef<string | null>(null);
 
   useLayoutEffect(() => {
-    if (!stateSessionId || tabSessionRef.current === stateSessionId) return;
-    tabSessionRef.current = stateSessionId;
-    skipTabPersistRef.current = true;
-    const storedTab = readSessionPanelState<RightTabType | null>(
-      localStorage, stateSessionId, "right-tab", null,
-      (value): value is RightTabType | null => value === null || isRightTab(value),
-    );
-    // 首次访问落点：明确工具定位请求 > 本会话已存选择 > 用户主动配置的场景
-    // 默认面板 > 概览（普通会话产品默认值）。不继承上个会话标签、也不落盘
-    // 冒充本会话选择；用户手动切换后才由下方 effect 按会话保存。
-    const sceneConfig = resolveSceneMeta(activeSession?.scene, scenes);
+    if (!stateSessionId) return;
+    let resolution = tabResolutionRef.current;
+    if (!resolution || resolution.sessionId !== stateSessionId) {
+      resolution = {
+        sessionId: stateSessionId,
+        storedTab: readSessionPanelState<RightTabType | null>(
+          localStorage, stateSessionId, "right-tab", null,
+          (value): value is RightTabType | null => value === null || isRightTab(value),
+        ),
+        appliedTab: null,
+        settled: false,
+      };
+      tabResolutionRef.current = resolution;
+      restoredTableSelectionRef.current = readSessionPanelState<number | null>(
+        localStorage, stateSessionId, "table-index", null,
+        (value): value is number => typeof value === "number",
+      ) !== null;
+      restoredReviewSelectionRef.current = readSessionPanelState<number | null>(
+        localStorage, stateSessionId, "review-index", null,
+        (value): value is number => typeof value === "number",
+      ) !== null;
+    }
+    if (resolution.settled) return;
     const explicitTab = diffFocusRequest?.sessionId === stateSessionId ? "diff" as const
       : tableFocusRequest?.sessionId === stateSessionId ? "table" as const
       : storageRequest?.sessionId === stateSessionId ? "files" as const
       : null;
-    setRightTab(resolveFirstVisitRightTab(storedTab, {
+    // 暂定期内面板被外部改动（手动点击标题栏图标、工具直达、切换场景等）：
+    // 视为已选定并结算，迟到配置不再跳面板。
+    if (!explicitTab && resolution.appliedTab !== null && selectedTab !== resolution.appliedTab) {
+      resolution.settled = true;
+      return;
+    }
+    // 首次访问落点：明确工具定位请求 > 本会话已存选择 > 用户主动配置的场景
+    // 默认面板 > 概览（普通会话产品默认值）。不继承上个会话标签、也不落盘
+    // 冒充本会话选择；用户手动切换后才由下方 effect 按会话保存。
+    const sceneConfig = resolveSceneMeta(activeSession?.scene, scenes);
+    const next = resolveFirstVisitRightTabResolution(resolution.storedTab, {
       explicitTab,
+      scenesLoaded,
       sceneDefaultTab: sceneConfig.defaultRightTab,
       sceneDefaultConfigured: isUserConfiguredSceneDefault(
         sceneConfig,
         BUILTIN_SCENES.find(scene => scene.id === sceneConfig.id)?.defaultRightTab,
       ),
-    }));
-    restoredTableSelectionRef.current = readSessionPanelState<number | null>(
-      localStorage, stateSessionId, "table-index", null,
-      (value): value is number => typeof value === "number",
-    ) !== null;
-    restoredReviewSelectionRef.current = readSessionPanelState<number | null>(
-      localStorage, stateSessionId, "review-index", null,
-      (value): value is number => typeof value === "number",
-    ) !== null;
-  }, [stateSessionId, selectedTab, setRightTab]);
+    });
+    resolution.appliedTab = next.tab;
+    resolution.settled = next.settled;
+    if (next.tab !== selectedTab) {
+      ownTabRef.current = { sessionId: stateSessionId, tab: next.tab };
+      setRightTab(next.tab);
+    }
+  }, [stateSessionId, selectedTab, setRightTab, scenes, scenesLoaded, activeSession?.scene,
+    diffFocusRequest, tableFocusRequest, storageRequest]);
 
   useEffect(() => {
-    if (!stateSessionId || tabSessionRef.current !== stateSessionId) return;
-    if (skipTabPersistRef.current) {
-      skipTabPersistRef.current = false;
-      return;
+    if (!stateSessionId) return;
+    const resolution = tabResolutionRef.current;
+    if (!resolution || resolution.sessionId !== stateSessionId) return;
+    const own = ownTabRef.current;
+    ownTabRef.current = null;
+    if (persistSessionRef.current !== stateSessionId) {
+      // 切会话后的首个 passive 阶段可能仍带着上个会话的面板值，
+      // 程序化落点尚未应用到 selectedTab：等应用后的渲染再判断，
+      // 绝不把旧面板写进新会话。
+      if (own?.sessionId === stateSessionId && own.tab !== selectedTab) {
+        ownTabRef.current = own;
+        return;
+      }
+      persistSessionRef.current = stateSessionId;
+      // 首次落点（暂定或已结算）不落盘冒充本会话选择。
+      if (selectedTab === resolution.appliedTab) return;
+    }
+    // 本组件程序化应用的落点（如配置就绪后跳评审）不落盘。
+    if (own?.sessionId === stateSessionId && own.tab === selectedTab) return;
+    // 外部/手动改动同样结算暂定落点，随后按会话保存该选择。
+    if (!resolution.settled && resolution.appliedTab !== null && selectedTab !== resolution.appliedTab) {
+      resolution.settled = true;
     }
     writeSessionPanelState(localStorage, stateSessionId, "right-tab", selectedTab);
   }, [stateSessionId, selectedTab]);
+
+  // 本面板内的手动选面板：立即结算暂定落点并落盘（含点选当前面板，
+  // 此时 selectedTab 不变、persist effect 不会触发），迟到配置不覆盖。
+  const selectRightTab = (tab: RightTabType) => {
+    const resolution = tabResolutionRef.current;
+    if (resolution && resolution.sessionId === stateSessionId) resolution.settled = true;
+    if (stateSessionId) writeSessionPanelState(localStorage, stateSessionId, "right-tab", tab);
+    setRightTab(tab);
+  };
 
   useEffect(() => {
     setFocusedTurnId(null);
@@ -1017,7 +1080,7 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
     const group = worktrees.find(group => group.items.some(item => item.key === key));
     if (group) setExpandedGroups(prev => ({ ...prev, [group.key]: true }));
     setSelectedDiffKey(key);
-    setRightTab("diff");
+    selectRightTab("diff");
     requestAnimationFrame(() => document.querySelector(".right-content .diff-file-row.active")?.scrollIntoView({ block: "center" }));
   };
   const workflowApprovalAttention = resolveWorkflowApprovalAttention(
@@ -1107,7 +1170,7 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
         title={tab.label + badge}
         onClick={() => {
           closeDeliverable();
-          setRightTab(tab.id);
+          selectRightTab(tab.id);
           // 选中后菜单卸载，焦点回触发器（带当前工具指示），不落到 body。
           if (inMenu) closeMoreMenu(true);
         }}
@@ -1244,11 +1307,11 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
                   card?.focus({ preventScroll: true });
                 });
               }}
-              onReview={() => setRightTab("review")}
-              onBrowser={() => setRightTab("browser")}
-              onOrchestration={() => setRightTab("orchestration")}
-              onDiff={() => setRightTab("diff")}
-              onFiles={() => setRightTab("files")}
+              onReview={() => selectRightTab("review")}
+              onBrowser={() => selectRightTab("browser")}
+              onOrchestration={() => selectRightTab("orchestration")}
+              onDiff={() => selectRightTab("diff")}
+              onFiles={() => selectRightTab("files")}
             />
           )}
           {/* Tab 1: 代码与 Diff（完整对接 /snapshots 与撤销接口） */}
@@ -1257,7 +1320,7 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
               {activeSession && <RecoveryPanel key={"recovery-" + activeSession.id} sessionId={activeSession.id} />}
               {activeSession && (
                 <button type="button" key={"overview-strip-" + activeSession.id}
-                  className="overview-status-strip" onClick={() => setRightTab("overview")}>
+                  className="overview-status-strip" onClick={() => selectRightTab("overview")}>
                   <span>会话概览</span>
                   <span className={overviewStatus === "运行中" || overviewStatus === "空闲" ? "" : "needs-action"}>
                     {overviewStatus}
@@ -2170,7 +2233,7 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
                   {worktreeActions(group)}
                 </section>
               ))}
-              <RelatedFiles key={activeSession.id} sessionId={activeSession.id} onFiles={() => setRightTab("files")} />
+              <RelatedFiles key={activeSession.id} sessionId={activeSession.id} onFiles={() => selectRightTab("files")} />
             </div>
           )}
           {rightTab === "orchestration" && showTopology && (

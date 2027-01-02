@@ -47,6 +47,20 @@ export interface FirstVisitRightTabContext<T extends string> {
   sceneDefaultTab?: T | null;
   /** 该默认右栏是否为用户主动配置（自定义场景或改过内置默认）；出厂默认不覆盖概览。 */
   sceneDefaultConfigured?: boolean;
+  /**
+   * 场景配置是否已从服务端加载就绪。冷启动时 scenes 只是出厂兜底，
+   * 未就绪（false）时「未主动配置」是未知而非已知，不得据此结算落点；
+   * 未传（undefined）按已就绪处理，兼容既有调用。
+   */
+  scenesLoaded?: boolean;
+  /** 用户已手动选定的面板；迟到配置不得覆盖。 */
+  manualTab?: T | null;
+}
+
+export interface FirstVisitRightTabResolution<T extends string> {
+  tab: T | "overview";
+  /** false 表示暂定落点（配置未就绪），配置到达后须重新解析。 */
+  settled: boolean;
 }
 
 /**
@@ -59,10 +73,27 @@ export function resolveFirstVisitRightTab<T extends string>(
   stored: T | null,
   context: FirstVisitRightTabContext<T> = {},
 ): T | "overview" {
-  if (context.explicitTab) return context.explicitTab;
-  if (stored) return stored;
-  if (context.sceneDefaultConfigured && context.sceneDefaultTab) return context.sceneDefaultTab;
-  return "overview";
+  return resolveFirstVisitRightTabResolution(stored, context).tab;
+}
+
+/**
+ * 带结算状态的首次访问落点解析，优先级：
+ * 明确工具定位请求 > 用户手动选择 > 已存选择 > 用户主动配置的场景默认 > 概览。
+ * 只有落点依赖场景配置、而配置尚未加载就绪时才返回未结算的暂定概览；
+ * 其余情况（含普通会话出厂默认）一律结算，迟到配置不再跳面板。
+ */
+export function resolveFirstVisitRightTabResolution<T extends string>(
+  stored: T | null,
+  context: FirstVisitRightTabContext<T> = {},
+): FirstVisitRightTabResolution<T> {
+  if (context.explicitTab) return { tab: context.explicitTab, settled: true };
+  if (context.manualTab) return { tab: context.manualTab, settled: true };
+  if (stored) return { tab: stored, settled: true };
+  if (context.scenesLoaded === false) return { tab: "overview", settled: false };
+  if (context.sceneDefaultConfigured && context.sceneDefaultTab) {
+    return { tab: context.sceneDefaultTab, settled: true };
+  }
+  return { tab: "overview", settled: true };
 }
 
 /**

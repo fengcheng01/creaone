@@ -223,6 +223,8 @@ export interface WorkbenchContextValue extends ReturnType<typeof useAppearance> 
   activeScene: SceneType;
   activePermissionMode: PermissionMode;
   scenes: SceneConfig[];
+  /** 场景配置是否已从服务端完整加载（false 时 scenes 只是出厂兜底）。 */
+  scenesLoaded: boolean;
   agentConfig: AgentRuntimeConfig;
   createCustomScene: (input: CreateSceneInput) => Promise<SceneConfig | null>;
   updateSceneConfig: (id: string, patch: UpdateSceneInput) => Promise<SceneConfig | null>;

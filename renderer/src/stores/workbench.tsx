@@ -409,6 +409,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [activeScene, setActiveScene] = useState<SceneType>("coding");
   const [activePermissionMode, setActivePermissionMode] = useState<PermissionMode>("standard");
   const [scenes, setScenes] = useState<SceneConfig[]>(BUILTIN_SCENES);
+  // 场景配置是否已从服务端完整加载：冷启动 scenes 只是出厂兜底，未就绪时
+  // 「用户未配置场景默认」是未知，右栏不得据此结算首次落点（见 RightPanel）。
+  const [scenesLoaded, setScenesLoaded] = useState(false);
   const [agentConfig, setAgentConfig] = useState<AgentRuntimeConfig>(DEFAULT_AGENT_CONFIG);
   const [sessionGroupMode, setSessionGroupMode] = useState<SessionGroupMode>("space");
   const [collapsedSpaces, setCollapsedSpaces] = useState<Record<string, boolean>>({});
@@ -1395,7 +1398,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     if (sceneList && sceneList.length > 0) {
       setScenes(sceneList);
       scenesRef.current = sceneList;
+      setScenesLoaded(true);
     }
+    // 场景列表拉取失败/为空时不置就绪：保留未知状态，待下次成功加载再结算，
+    // 不把出厂兜底误判为用户未配置。
     if (agentCfg) {
       const normalizedConfig: AgentRuntimeConfig = {
         ...agentCfg,
@@ -8434,6 +8440,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     activeScene,
     activePermissionMode,
     scenes,
+    scenesLoaded,
     agentConfig,
     createCustomScene,
     updateSceneConfig,

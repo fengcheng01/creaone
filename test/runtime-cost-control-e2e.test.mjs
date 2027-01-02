@@ -42,13 +42,13 @@ async function apiJson(runtime, path, options = {}) {
   return { status: res.status, json, envelope, text, headers: res.headers };
 }
 
-async function waitUntil(fn, timeoutMs = 5000, stepMs = 20) {
+async function waitUntil(fn, timeoutMs = 5000, stepMs = 20, describe) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (await fn()) return;
     await new Promise(r => setTimeout(r, stepMs));
   }
-  throw new Error('等待条件超时');
+  throw new Error(describe ? describe() : '等待条件超时');
 }
 
 function createFakeNativeClaudeAdapter(onRun) {
@@ -722,8 +722,10 @@ test('第四轮P1-1回归：已完成普通任务中文续发（继续/继续执
     });
     cbs.emit('text_delta', { delta: `ok-${n}` });
   });
+  let dbPoll;
   t.after(async () => {
     if (runtime) await runtime.close();
+    dbPoll?.close();
     rmSync(home, { recursive: true, force: true });
   });
 
@@ -737,14 +739,32 @@ test('第四轮P1-1回归：已完成普通任务中文续发（继续/继续执
     body: JSON.stringify({ workspaceId: PERSONAL_WORKSPACE_ID, harnessId: 'claude-code' }),
   })).json.id;
 
+  // 等待真实轮次终态再发下一轮：适配器已运行（seq）、会话锚点已标记
+  // completed（该标记在轮次从活跃表移除之后写入）、账本请求数已结算到
+  // 预期值，三者齐备才证明上一轮真正结束。固定 sleep 在慢机器上会与
+  // 终态结算竞争，下一轮被 403「请等待当前轮次完成」拒绝。
+  dbPoll = new Store(home);
+  const waitTurnSettled = async (expectedSeq, expectedRequests) => {
+    let last = '未采样';
+    await waitUntil(async () => {
+      const anchor = dbPoll.loadSessionActiveLogicalTask(s1);
+      const snap = anchor
+        ? await apiJson(runtime, `/task-budgets/${encodeURIComponent(anchor.logicalTaskId)}`)
+        : null;
+      const requests = snap?.json?.used?.generationRequests;
+      last = `seq=${seq}/${expectedSeq} anchorState=${anchor?.state ?? '无'} ` +
+        `logicalTaskId=${anchor?.logicalTaskId ?? '无'} generationRequests=${requests ?? '无'}/${expectedRequests}`;
+      return seq === expectedSeq && anchor?.state === 'completed' && requests === expectedRequests;
+    }, 15000, 50, () => `等待第 ${expectedSeq} 轮真实终态超时（最后采样：${last}）`);
+  };
+
   // 第 1 轮完成
   const r1 = await apiJson(runtime, `/sessions/${s1}/messages`, {
     method: 'POST',
     body: JSON.stringify({ content: '开始任务', harnessId: 'claude-code', modelId: 'claude-sonnet-4-5' }),
   });
   assert.equal(r1.status, 200);
-  await waitUntil(() => seq === 1);
-  await new Promise(r => setTimeout(r, 120));
+  await waitTurnSettled(1, 1);
 
   const dbCheck = new Store(home);
   const firstLogicalId = dbCheck.loadSessionActiveLogicalTask(s1)?.logicalTaskId;
@@ -759,8 +779,7 @@ test('第四轮P1-1回归：已完成普通任务中文续发（继续/继续执
       body: JSON.stringify({ content: text, harnessId: 'claude-code', modelId: 'claude-sonnet-4-5' }),
     });
     assert.equal(res.status, 200, res.text);
-    await waitUntil(() => seq === idx + 2);
-    await new Promise(r => setTimeout(r, 100));
+    await waitTurnSettled(idx + 2, idx + 2);
   }
   const snapAfterZh = await apiJson(runtime, `/task-budgets/${encodeURIComponent(firstLogicalId)}`);
   assert.equal(snapAfterZh.status, 200);
@@ -784,8 +803,7 @@ test('第四轮P1-1回归：已完成普通任务中文续发（继续/继续执
     body: JSON.stringify({ content: '全新任务', harnessId: 'claude-code', modelId: 'claude-sonnet-4-5' }),
   });
   assert.equal(afterNewTask.status, 200);
-  await waitUntil(() => seq === 5);
-  await new Promise(r => setTimeout(r, 120));
+  await waitTurnSettled(5, 1);
 
   const dbAfterNew = new Store(home);
   const newLogicalId = dbAfterNew.loadSessionActiveLogicalTask(s1)?.logicalTaskId;
