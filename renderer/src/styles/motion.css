@@ -420,3 +420,18 @@ html[data-reduced-motion="on"] .u433-sw::after {
     scroll-behavior: auto !important;
   }
 }
+
+:is(.sidebar button.session-item, .settings-search-result, .overview-action-primary, .overview-links button):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  background-color: var(--accent-soft);
+}
+.send-btn[aria-busy="true"] { cursor: progress; }
+@media (prefers-reduced-motion: no-preference) {
+  :is(.overview-action-primary, .overview-links button, .settings-search-result) {
+    transition: background-color 120ms ease, transform 90ms ease;
+  }
+  :is(.overview-action-primary, .overview-links button, .settings-search-result):enabled:active {
+    transform: scale(.98);
+  }
+}

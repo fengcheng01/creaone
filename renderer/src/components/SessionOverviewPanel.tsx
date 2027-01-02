@@ -20,11 +20,11 @@ export interface SessionOverviewPanelProps {
   queueCount: number;
   queuePaused: boolean;
   approvalCount: number;
-  approvalsSynced: boolean;
+  recoveryCount: number;
   handoff: boolean;
   tasks: SessionOverviewTaskCounts;
   onApprovals: () => void;
-  onRecheckApprovals: () => void;
+  onRecheckApprovals?: () => void;
   onReview: () => void;
   onBrowser: () => void;
   onOrchestration: () => void;
@@ -35,7 +35,7 @@ export interface SessionOverviewPanelProps {
 export function SessionOverviewPanel({
   status, tone, failureActionLabel, onFailure, harnessLabel, modelLabel, workspaceName,
   permissionLabel, synced, context, steps, rounds, changedFiles, cost, queueCount,
-  queuePaused, approvalCount, approvalsSynced, handoff, tasks, onApprovals,
+  queuePaused, approvalCount, recoveryCount, handoff, tasks, onApprovals,
   onRecheckApprovals, onReview, onBrowser, onOrchestration, onDiff, onFiles,
 }: SessionOverviewPanelProps) {
   const contextRatio = context && context.window > 0
@@ -51,6 +51,31 @@ export function SessionOverviewPanel({
         <span className={"overview-status-dot is-" + tone} aria-hidden="true" />
       </header>
 
+      {(onRecheckApprovals || recoveryCount > 0 || (synced && approvalCount > 0) || handoff || queueCount > 0 || queuePaused || failureActionLabel) && (
+        <section className="overview-attention" aria-label="需要处理">
+          <h4>现在需要处理</h4>
+          {failureActionLabel && onFailure && <button type="button" className="overview-action-primary" onClick={onFailure}>{failureActionLabel} <span>在对话区查看</span></button>}
+          {recoveryCount > 0 && <button type="button" className="overview-action-primary" onClick={onDiff}>核对写入 <span>{recoveryCount} 项</span></button>}
+          {onRecheckApprovals
+            ? <button type="button" className="overview-action-primary" onClick={onRecheckApprovals}>重新核对审批状态 <span>待同步</span></button>
+            : synced && approvalCount > 0 && <button type="button" className="overview-action-primary" onClick={onApprovals}>查看待审批操作 <span>{approvalCount} 项</span></button>}
+          {handoff && <button type="button" className="overview-action-primary" onClick={onBrowser}>接管工作浏览器 <span>等待人工操作</span></button>}
+          {queueCount > 0
+            ? <p>{queuePaused ? "队列已暂停" : "等待发送"} · {queueCount} 条</p>
+            : queuePaused && <p>队列已暂停 · 当前没有等待发送的消息</p>}
+        </section>
+      )}
+
+      {(tasks.queued + tasks.running + tasks.completed + tasks.failed) > 0 && (
+        <section className="overview-section">
+          <h4>协作任务</h4>
+          <div className="overview-task-counts">
+            <span>运行 {tasks.running}</span><span>排队 {tasks.queued}</span>
+            <span>已完成 {tasks.completed}</span>
+            {tasks.failed > 0 && <span className="is-failed">失败 {tasks.failed}</span>}
+          </div>
+        </section>
+      )}
       <div className="overview-identity">
         <strong title={modelLabel || "默认模型"}>{modelLabel || "默认模型"}</strong>
         <span title={harnessLabel + " · " + workspaceName}>{harnessLabel} · {workspaceName}</span>
@@ -77,20 +102,6 @@ export function SessionOverviewPanel({
         <div className="overview-detail-row"><span>上下文</span><strong>{synced ? "尚未上报" : "待同步"}</strong></div>
       )}
 
-      {(!approvalsSynced || approvalCount > 0 || handoff || queueCount > 0 || queuePaused || failureActionLabel) && (
-        <section className="overview-attention" aria-label="需要处理">
-          <h4>现在需要处理</h4>
-          {failureActionLabel && onFailure && <button type="button" className="overview-action-primary" onClick={onFailure}>{failureActionLabel} <span>在对话区查看</span></button>}
-          {!approvalsSynced
-            ? <button type="button" className="overview-action-primary" onClick={onRecheckApprovals}>重新核对审批状态 <span>待同步</span></button>
-            : approvalCount > 0 && <button type="button" className="overview-action-primary" onClick={onApprovals}>查看待审批操作 <span>{approvalCount} 项</span></button>}
-          {handoff && <button type="button" className="overview-action-primary" onClick={onBrowser}>接管工作浏览器 <span>等待人工操作</span></button>}
-          {queueCount > 0
-            ? <p>{queuePaused ? "队列已暂停" : "等待发送"} · {queueCount} 条</p>
-            : queuePaused && <p>队列已暂停 · 当前没有等待发送的消息</p>}
-        </section>
-      )}
-
       <section className="overview-section">
         <h4>会话工具</h4>
         <div className="overview-links">
@@ -101,16 +112,6 @@ export function SessionOverviewPanel({
         </div>
       </section>
 
-      {(tasks.queued + tasks.running + tasks.completed + tasks.failed) > 0 && (
-        <section className="overview-section">
-          <h4>协作任务</h4>
-          <div className="overview-task-counts">
-            <span>运行 {tasks.running}</span><span>排队 {tasks.queued}</span>
-            <span>已完成 {tasks.completed}</span>
-            {tasks.failed > 0 && <span className="is-failed">失败 {tasks.failed}</span>}
-          </div>
-        </section>
-      )}
     </section>
   );
 }

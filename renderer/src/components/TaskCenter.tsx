@@ -1067,7 +1067,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   };
 
   const changeQueue = async (sessionId: string, change: Input<"queueEdit">, successMessage: string) => {
-    if (queueBusyRef.current) return null;
+    if (!online || stale || queueBusyRef.current) return null;
     queueBusyRef.current = true;
     setQueueBusy({ sessionId, action: change.op + ("direction" in change ? `:${change.direction}` : "") });
     try {
@@ -1087,7 +1087,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
 
   const toggleQueue = async (row: SessionActivity) => {
     const action = queueActionMeta(row, Boolean(queueBusy));
-    if (!action || action.disabled || row.queueRevision === undefined || queueBusyRef.current) return;
+    if (!online || stale || !action || action.disabled || row.queueRevision === undefined || queueBusyRef.current) return;
     queueBusyRef.current = true;
     setQueueBusy({ sessionId: row.sessionId, action: "toggle" });
     try {
@@ -1475,7 +1475,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                   ? `同步暂时中断${activitySyncedAt ? `，显示 ${new Date(activitySyncedAt).toLocaleString("zh-CN")} 的上次结果` : ""}`
                   : `连接已断开${activitySyncedAt ? `，显示 ${new Date(activitySyncedAt).toLocaleString("zh-CN")} 的上次结果` : "，尚无可用缓存"}`}
               </span>
-              <strong>连接恢复后自动刷新</strong>
+              <strong>队列操作已锁定，连接恢复后自动刷新</strong>
             </div>
           )}
           {view === "history" && matchingHistory && (
@@ -1557,7 +1557,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                           <span>队列</span>
                         </button>}
                         {action && <button type="button" className={`task-queue-action ${r.queuePaused ? "paused" : ""}`}
-                          disabled={action.disabled} title={editingAny ? "请先保存或取消当前编辑" : action.title}
+                          disabled={!online || stale || action.disabled} title={!online || stale ? "同步后可操作" : editingAny ? "请先保存或取消当前编辑" : action.title}
                           aria-label={`${action.label}：${r.session.title}`}
                           onClick={() => void toggleQueue(r)}>
                           {action.op === "resume" ? <Play size={13} /> : <Pause size={13} />}
@@ -1603,7 +1603,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                                       const editing = queueEditing?.sessionId === r.sessionId && queueEditing.itemId === item.id;
                                       const title = queueItemTitle(item);
                                       const meta = queueItemMeta(item, detail.paused);
-                                      const itemLocked = Boolean(queueBusy) || Boolean(queueEditing);
+                                      const itemLocked = !online || stale || Boolean(queueBusy) || Boolean(queueEditing);
                                       return (
                                         <li key={item.id} className="task-queue-item">
                                           <span className="task-queue-index">{index + 1}</span>
@@ -1627,7 +1627,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                                                 <button type="button" disabled={Boolean(queueBusy)}
                                                   onClick={() => setQueueEditing(null)}>取消</button>
                                                 <button type="button" className="task-queue-save"
-                                                  disabled={Boolean(queueBusy) || !queueEditing.content.trim()}
+                                                  disabled={!online || stale || Boolean(queueBusy) || !queueEditing.content.trim()}
                                                   onClick={() => void saveQueueEdit(detail)}>保存</button>
                                               </div>
                                             </div>
@@ -1706,7 +1706,8 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                     : r.workflowStatus === "cancelled" ? "编排已取消" : "编排任务"
                   : "对话";
                 return (
-                  <button key={r.id} className="task-row" onClick={() => jumpHistory(r)}>
+                  <div key={r.id} className="task-row-shell">
+                  <button className="task-row" onClick={() => jumpHistory(r)}>
                     <span className={`task-state ${r.status}`}>{labels[r.status]}</span>
                     <span>
                       <strong>{title}</strong>
@@ -1722,6 +1723,16 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                     })}</time>
                     <ArrowUpRight size={15} />
                   </button>
+                  {r.promptExcerpt && <button type="button" className="btn btn-subtle"
+                    title="仅复制需求摘要，可能不含完整原文" onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(r.promptExcerpt);
+                        pushToast("已复制需求摘要");
+                      } catch {
+                        pushToast("复制失败，请打开原会话查看", "error");
+                      }
+                    }}>复制摘要</button>}
+                  </div>
                 );
               })}
           </div>

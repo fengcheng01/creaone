@@ -519,6 +519,28 @@ function AssistantSettingsDialog({
   );
 }
 
+function draftSchedulePreview(draft: AssistantActionDraft, timezone?: string) {
+  const zone = typeof draft.payload.timezone === "string" ? draft.payload.timezone : timezone;
+  if (!zone) return "等待加载时区";
+  const raw = draft.payload.rule ?? { scheduleType: "daily", time: "09:00" };
+  if (typeof raw !== "object") return "请核对计划规则";
+  const rule = raw as Record<string, unknown>;
+  const action = draft.draftKind === "watch" ? "检查" : "执行";
+  if (rule.scheduleType === "once" && typeof rule.runAt === "string") {
+    return Date.parse(rule.runAt) > Date.now()
+      ? `预计${action} ${formatWatchNextDue(rule.runAt, zone)}` : "请核对执行时间";
+  }
+  if (rule.scheduleType === "interval" && typeof rule.everyMinutes === "number") {
+    const start = typeof rule.startAt === "string" ? formatWatchNextDue(rule.startAt, zone) : "确认后";
+    return `${start} · 每 ${rule.everyMinutes} 分钟${action}`;
+  }
+  const days = rule.weekdays;
+  const frequency = rule.scheduleType === "daily" ? "每天" : rule.scheduleType === "weekdays" ? "工作日"
+    : rule.scheduleType === "weekly" && Array.isArray(days) && days.length && days.every(day => Number.isInteger(day) && day >= 0 && day <= 6)
+      ? "每周" + days.map(day => "日一二三四五六"[day]).join("、") : "";
+  return frequency && typeof rule.time === "string" ? `${frequency} ${rule.time} ${action} · ${zone}` : "请核对计划规则";
+}
+
 /** 个人 Bot 单页主组件。 */
 export function PersonalAssistantPage() {
   const workbench = useWorkbench();
@@ -883,6 +905,20 @@ export function PersonalAssistantPage() {
     rememberTaskFocus(taskId);
     window.dispatchEvent(new CustomEvent("creaone:focus-task", { detail: { taskId } }));
     setMainView("tasks");
+  };
+
+  const draftLock = useRef(false);
+  const [processingDraft, setProcessingDraft] = useState<string | null>(null);
+  const processDraft = async (draft: AssistantActionDraft, action: (draft: AssistantActionDraft) => Promise<void>) => {
+    if (draftLock.current) return;
+    draftLock.current = true;
+    setProcessingDraft(draft.id);
+    try {
+      await action(draft);
+    } finally {
+      draftLock.current = false;
+      setProcessingDraft(null);
+    }
   };
 
   const handleConfirmDraft = async (draft: AssistantActionDraft) => {
@@ -1361,9 +1397,12 @@ export function PersonalAssistantPage() {
                                   <strong>{d.title}</strong>
                                   <span className="pa-badge is-accent">待确认</span>
                                 </div>
-                                <span className="pa-muted">待确认 · v{d.revision}</span>
+                                <span className="pa-muted">{processingDraft === d.id ? "处理中…" : d.draftKind === "project_task" ? "确认后交办到所选项目" : "确认后启用提醒"}</span>
                               </div>
                               <div className="pa-row-body">{d.summary}</div>
+                              {d.draftKind !== "project_task" && <div className="pa-row-sub">
+                                {draftSchedulePreview(d, profile?.timezone)}
+                              </div>}
                               {taskPreview?.description && (
                                 <div className="pa-draft-description">{taskPreview.description}</div>
                               )}
@@ -1373,12 +1412,13 @@ export function PersonalAssistantPage() {
                                 </ol>
                               )}
                               <div className="pa-row-sub">
-                                <span>幂等键：{d.idempotencyKey}</span>
+                                <details><summary>草案详情</summary>版本 {d.revision} · 幂等键：{d.idempotencyKey}</details>
                               </div>
                               <div className="pa-toolbar">
                                 {d.draftKind === "project_task" && (
                                   <select
                                     className="pa-select"
+                                    disabled={Boolean(processingDraft)}
                                     value={selectedDraftWorkspace[d.id] ?? d.workspaceId ?? ""}
                                     onChange={(e) => setSelectedDraftWorkspace((prev) => ({ ...prev, [d.id]: e.target.value }))}
                                     aria-label="选择目标项目"
@@ -1392,12 +1432,12 @@ export function PersonalAssistantPage() {
                                 <button
                                   type="button"
                                   className="btn btn-accent"
-                                  disabled={d.draftKind === "project_task" && !(selectedDraftWorkspace[d.id] ?? d.workspaceId ?? "").trim()}
-                                  onClick={() => void handleConfirmDraft(d)}
+                                  disabled={Boolean(processingDraft) || (d.draftKind === "project_task" && !(selectedDraftWorkspace[d.id] ?? d.workspaceId ?? "").trim())}
+                                  onClick={() => void processDraft(d, handleConfirmDraft)}
                                 >
                                   {d.draftKind === "project_task" ? "确认并执行" : "确认并启用"}
                                 </button>
-                                <button type="button" className="btn btn-subtle" onClick={() => void handleCancelDraft(d)}>
+                                <button type="button" className="btn btn-subtle" disabled={Boolean(processingDraft)} onClick={() => void processDraft(d, handleCancelDraft)}>
                                   取消
                                 </button>
                               </div>
@@ -1528,7 +1568,7 @@ export function PersonalAssistantPage() {
                                   <span className="pa-badge">{d.status} · v{d.revision}</span>
                                 </div>
                                 <div className="pa-row-sub">
-                                  <span>幂等键：{d.idempotencyKey}</span>
+                                  <details><summary>草案详情</summary>版本 {d.revision} · 幂等键：{d.idempotencyKey}</details>
                                 </div>
                               </div>
                             </div>

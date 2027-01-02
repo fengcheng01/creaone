@@ -104,14 +104,16 @@ window.runAttentionUxScenarios = async () => {
   moreTrigger.focus();
   moreTrigger.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
   check(document.activeElement === primaryTabs[0], "“更多”展开菜单项不混入主标签循环");
-  if (find(".right-tools-menu")) moreTrigger.click();
+
   await waitFor(() => !find(".right-tools-menu"), "“更多”菜单可关闭");
   check(find(".overview-hero h3")?.textContent === "待审批", "概览状态匹配审批卡");
   const approvalJump = all(".session-overview-page button")
     .find(button => button.textContent.includes("查看待审批操作"));
   check(Boolean(approvalJump), "会话概览提供审批定位入口");
+  workbench.setSourceTask({ sessionId: "s-a", path: "notes.txt", turnId: "turn-a1", callId: "call-a1" });
+  await waitFor(() => find(".source-task") && !find(".approval-card-dock"), "来源任务隐藏审批停靠区");
   approvalJump.click();
-  await waitFor(() => document.activeElement === find(".approval-card-dock"), "审批卡获得焦点");
+  await waitFor(() => !find(".source-task") && document.activeElement === find(".approval-card-dock"), "返回对话并聚焦审批卡");
   check(document.activeElement === find(".approval-card-dock"), "概览跳到唯一审批卡，不聚焦授权按钮");
   check(!window.__uxControl.state.approvalPosts.length, "定位操作不提交审批");
   const composer = find(".composer-input");

@@ -170,8 +170,8 @@ test("「停止当前轮并发送」只在更多菜单里提供，不绑定快�
     chatStage.indexOf("const handleFilesSelected"));
   assert.ok(!keyDown.includes("handleStopAndSend"), "停止当前轮并发送不得绑定快捷键");
   assert.equal(chatStage.split("void handleStopAndSend()").length - 1, 1, "只能从菜单项触发");
-  assert.match(chatStage, /aria-label=\{shouldQueue \? "加入队列"/u, "不支持引导时主操作仍是加入队列");
-  assert.match(chatStage, /title=\{shouldQueue \? "加入队列 \(Enter\)"/u);
+  assert.match(chatStage, /aria-label=\{composerDraftOnly \? "仅保留草稿" : sending \? "正在发送" : shouldQueue \? "加入队列"/u, "不支持引导时主操作仍是加入队列");
+  assert.match(chatStage, /title=\{composerDraftOnlyHint \?\? \(shouldQueue \? "加入队列 \(Enter\)"/u);
   // 菜单项置灰时说明原因，而不是静默不可点。
   assert.match(chatStage, /title=\{stopAndSendHint\}/u);
   assert.match(styles, /\.composer-more-menu\s*\{/u);

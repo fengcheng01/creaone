@@ -651,3 +651,22 @@ html[data-reduced-motion="on"] {
   color: var(--text-muted);
 }
 .sidebar-settings-link { width: 100%; }
+
+.sidebar .nav-group-title[hidden] { display: none; }
+.session-filter-row { display: flex; flex-wrap: wrap; gap: 2px; padding: 4px 8px; }
+.session-filter-row button {
+  flex: 1 0 auto;
+  padding: 5px 4px;
+  border-radius: 7px;
+  font-size: var(--ui-font-xs);
+  color: var(--text-secondary);
+}
+.session-filter-row button:hover { background: var(--bg-shell); }
+.session-filter-row button[aria-pressed=true] { background: var(--accent-soft); color: var(--accent); }
+
+@media (max-width: 680px) {
+  .app-shell .titlebar { gap: 4px; padding-inline: 6px; }
+  .titlebar .tb-left { width: auto; min-width: 0; gap: 4px; }
+  .titlebar .brand-mark, .titlebar .tb-center { display: none; }
+  .titlebar .tb-right { margin-left: auto; gap: 2px; }
+}

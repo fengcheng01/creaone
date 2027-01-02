@@ -4646,8 +4646,9 @@ export const ChatStage: React.FC<{ covered?: boolean }> = ({ covered = false }) 
                 <button
                   type="button"
                   className="send-btn"
-                  aria-label={shouldQueue ? "加入队列" : preservePausedQueue ? "仅发送这条，不恢复队列" : orchestrateBarOpen ? "发起编排" : "发送"}
-                  title={shouldQueue ? "加入队列 (Enter)" : preservePausedQueue ? "仅发送这条，原暂停队列保持不变 (Enter)" : orchestrateBarOpen ? "发起编排" : "发送 (Enter)"}
+                  aria-busy={sending}
+                  aria-label={composerDraftOnly ? "仅保留草稿" : sending ? "正在发送" : shouldQueue ? "加入队列" : preservePausedQueue ? "仅发送这条，不恢复队列" : orchestrateBarOpen ? "发起编排" : "发送"}
+                  title={composerDraftOnlyHint ?? (shouldQueue ? "加入队列 (Enter)" : preservePausedQueue ? "仅发送这条，原暂停队列保持不变 (Enter)" : orchestrateBarOpen ? "发起编排" : "发送 (Enter)")}
                   disabled={
                     runtimeStatus !== "online" ||
                     sessionInteractionBlocked ||

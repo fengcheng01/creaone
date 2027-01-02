@@ -420,6 +420,8 @@ export const Sidebar: React.FC = () => {
 
   // 全文检索只过滤侧栏。会话上下文、草稿键与设置始终使用完整列表。
   const query = searchQuery.trim();
+  const [sessionFilter, setSessionFilter] = useState<"all" | "recent" | "pinned">("all");
+  const filter = query ? "all" : sessionFilter;
   const [searchAttempt, setSearchAttempt] = useState(0);
   const [matches, setMatches] = useState<{ query: string; ids: Set<string>; failed?: boolean } | null>(null);
   const allSessions = useMemo(() => workspaceSessions.filter(session => !session.assistantTopicKind), [workspaceSessions]);
@@ -450,14 +452,16 @@ export const Sidebar: React.FC = () => {
   const sessions = useMemo(() => query
     ? allSessions.filter((s) => matches?.query === query && matches.ids.has(s.id))
     : allSessions, [allSessions, query, matches]);
+  const recentSessions = useMemo(() => filter === "recent"
+    ? [...sessions].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)) : [], [filter, sessions]);
   const { pinned: pinnedSessions, unpinned: unpinnedSessions } = useMemo(
     () => partitionPinnedSessions(sessions),
     [sessions]
   );
   // 活动快照未同步时，待确认列表可能是不完整或过期快照：绝不据此去重隐藏原会话行或置顶区。
   const attentionItems = useMemo(
-    () => (query || activityStale ? [] : pendingItems.slice(0, ATTENTION_PREVIEW_LIMIT)),
-    [pendingItems, query, activityStale]
+    () => (filter !== "all" || query || activityStale ? [] : pendingItems.slice(0, ATTENTION_PREVIEW_LIMIT)),
+    [pendingItems, query, activityStale, filter]
   );
   const attentionIds = useMemo(
     () => new Set(!attentionCollapsed ? attentionItems.map(item => item.session.id) : []),
@@ -823,7 +827,7 @@ export const Sidebar: React.FC = () => {
     <SessionRow key={session.id} session={session}
       isActive={activeSession?.id === session.id}
       sceneShortLabel={resolveSceneMeta(session.scene, scenes).shortLabel}
-      showWorkspaceName={!inPinnedSection && !bySpace}
+      showWorkspaceName={!inPinnedSection && (!bySpace || filter === "recent")}
       inPinnedSection={inPinnedSection}
       onSelect={(id) => void selectSession(id)}
       onRename={renameSession}
@@ -853,7 +857,14 @@ export const Sidebar: React.FC = () => {
             <input id="session-search" type="text" value={searchQuery} maxLength={512}
               onChange={(e) => setSearchQuery(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Escape" && !e.nativeEvent.isComposing) setSearchQuery("");
+                if (e.nativeEvent.isComposing) return;
+                if (e.key === "Escape") setSearchQuery("");
+                if (query && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+                  const rows = sidebarScrollRef.current?.querySelectorAll<HTMLButtonElement>("button.session-item");
+                  if (!rows?.length) return;
+                  e.preventDefault();
+                  rows[e.key === "ArrowDown" ? 0 : rows.length - 1].focus();
+                }
               }}
               placeholder="搜索会话…" aria-label="搜索会话标题或内容" />
             {searchQuery ? (
@@ -875,11 +886,27 @@ export const Sidebar: React.FC = () => {
         </div>
         <TaskButton />
         <AssistantSidebarSection />
-        <div className="sidebar-scroll" ref={sidebarScrollRef}>
+        <div className="sidebar-scroll" ref={sidebarScrollRef} onKeyDown={event => {
+          if (!query || event.nativeEvent.isComposing || !(event.target instanceof HTMLButtonElement)
+            || !event.target.matches("button.session-item") || !["ArrowDown", "ArrowUp", "Escape"].includes(event.key)) return;
+          event.preventDefault();
+          const rows = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button.session-item"));
+          const next = rows.indexOf(event.target) + (event.key === "ArrowDown" ? 1 : -1);
+          if (event.key === "Escape" || !rows[next]) document.getElementById("session-search")?.focus();
+          else rows[next].focus();
+        }}>
           <span className="sidebar-order-status" role="status" aria-live="polite">
             {workspaceOrderAnnouncement}
           </span>
-          {!query && (activityStale || attentionItems.length > 0) && (
+          {!query && <div className="session-filter-row" role="group" aria-label="会话筛选">
+            {(["all", "recent", "pinned"] as const).map(key => (
+              <button type="button" key={key} aria-pressed={filter === key} onClick={() => setSessionFilter(key)}>
+                {{ all: "全部", recent: "最近", pinned: "置顶" }[key]}
+              </button>
+            ))}
+            <button type="button" onClick={() => openFilter("attention")}>需处理</button>
+          </div>}
+          {filter === "all" && !query && (activityStale || attentionItems.length > 0) && (
             <section className="attention-section" aria-label="待确认会话">
               <button
                 type="button"
@@ -981,7 +1008,7 @@ export const Sidebar: React.FC = () => {
               )}
             </section>
           )}
-          {visiblePinnedSessions.length > 0 && (
+          {filter !== "recent" && visiblePinnedSessions.length > 0 && (
             <section className="pinned-sessions-section" aria-label="置顶会话">
               <div className="pinned-section-title">置顶</div>
               <div className="pinned-sessions-list">
@@ -989,7 +1016,9 @@ export const Sidebar: React.FC = () => {
               </div>
             </section>
           )}
-          <div className="nav-group-title">
+          {filter === "pinned" && !visiblePinnedSessions.length && <p className="nav-empty">尚无置顶会话</p>}
+          {filter === "recent" && recentSessions.map(session => renderSession(session))}
+          <div className="nav-group-title" hidden={filter !== "all"}>
             <span>{query ? "搜索结果" : bySpace ? "工作空间" : "最近会话"}</span>
             <button title={bySpace ? "按时间排序" : "按空间分组"} aria-label={bySpace ? "按时间排序" : "按空间分组"}
               onClick={() => setSessionGroupMode(bySpace ? "time" : "space")}>
@@ -999,7 +1028,7 @@ export const Sidebar: React.FC = () => {
               <FolderPlus size={16} />
             </button>
           </div>
-          {query && !sessions.length ? (
+          {filter !== "all" ? null : query && !sessions.length ? (
             <div className="nav-empty" role="status">
               {runtimeStatus !== "online" ? "服务未连接，暂时无法搜索" :
                 matches?.query !== query ? "正在搜索…" : matches.failed ? (

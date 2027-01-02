@@ -396,7 +396,10 @@ test("助手新提醒先生成确认草案，确认前界面不声称已经开�
   assert.match(overlay, /提醒计划已确认并保存/);
   const page = readFileSync(new URL("../src/components/PersonalAssistantPage.tsx", import.meta.url), "utf8");
   assert.match(page, /draft\.draftKind === "project_task" \? "已确认并启动" : "提醒计划已确认并保存"/);
-  assert.match(page, /待确认 · v\{d\.revision\}/);
+  assert.match(page, /待确认<\/span>/);
+  assert.match(page, /版本 \{d\.revision\}/);
+  assert.match(page, /draftLock.current.*return/);
+  assert.match(page, /确认后启用提醒/);
 });
 
 test("最近任务断线后保留上次成功结果、同步时间与自动重连说明", () => {

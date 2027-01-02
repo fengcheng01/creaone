@@ -1,3 +1,4 @@
+import { focusAdjacentButton } from "../utils/buttonNavigation";
 /**
  * 设置与扩展中心模态弹窗组件
  */
@@ -195,14 +196,23 @@ export const SettingsModal: React.FC = () => {
                 event.preventDefault();
                 setQuery("");
               }
-              if (event.key === "Enter" && (itemMatches.length || matches.length)) {
+              if (event.key === "ArrowDown" && query.trim()) {
+                event.preventDefault();
+                event.currentTarget.closest("nav")?.querySelector<HTMLButtonElement>(".settings-search-result")?.focus();
+              }
+              if (event.key === "Enter" && query.trim() && (itemMatches.length || matches.length)) {
                 event.preventDefault();
                 if (itemMatches.length) requestItem(itemMatches[0]);
                 else void requestTab(matches[0].id);
               }
             }} />
           {query && itemMatches.length > 0 && (
-            <div className="settings-search-results" role="group" aria-label="匹配的设置项">
+            <div className="settings-search-results" role="group" aria-label="匹配的设置项" onKeyDown={event => {
+              if (event.key === "ArrowUp" && event.target === event.currentTarget.firstElementChild) {
+                event.preventDefault();
+                event.currentTarget.closest("nav")?.querySelector<HTMLInputElement>(".settings-search")?.focus();
+              } else focusAdjacentButton(event, "vertical");
+            }}>
               {itemMatches.slice(0, 6).map(item => (
                 <button key={item.tab + item.label} type="button" className="settings-search-result"
                   onClick={() => requestItem(item)}>

@@ -143,6 +143,7 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
     sessionStats,
     approvalLoadState,
     recheckApprovals,
+    setSourceTask,
     runtimeStatus,
     loadingSessionData,
     isStreaming,
@@ -1194,7 +1195,12 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
       <aside id="right-work-panel" className="right-panel">
         {/* 工作面板导航 */}
         <div className="right-panel-heading">
-          <div className="right-tabs" onKeyDown={focusAdjacentButton}>
+          <div className="right-tabs" onKeyDown={event => {
+            focusAdjacentButton(event);
+            if (moreOpen && event.defaultPrevented && document.activeElement !== moreTriggerRef.current) {
+              setMoreOpen(false);
+            }
+          }}>
             {primaryRightTabs.map(tab => renderRightTab(tab))}
             {moreRightTabs.length > 0 && (
               <div className="right-more-wrap" onBlur={event => {
@@ -1298,14 +1304,16 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
               queueCount={messageQueue?.items.length ?? 0}
               queuePaused={Boolean(messageQueue?.paused)}
               approvalCount={pendingApprovals.length}
-              approvalsSynced={synced}
+              recoveryCount={activityStale ? 0 : activity?.recoveryCount ?? 0}
               handoff={Boolean(browserState?.handoffRequired)}
               tasks={overviewTasks}
-              onRecheckApprovals={recheckApprovals}
+              onRecheckApprovals={runtimeStatus === "online" && !loadingSessionData && approvalLoadState === "error" ? recheckApprovals : undefined}
               onApprovals={() => {
+                setSourceTask(null);
                 if (overlay) toggleRightPanel();
                 requestAnimationFrame(() => {
                   const card = document.querySelector<HTMLElement>(".approval-card-dock");
+                  if (!card) pushToast("审批状态已变化，请重新核对", "info");
                   card?.scrollIntoView({ block: "nearest" });
                   card?.focus({ preventScroll: true });
                 });
