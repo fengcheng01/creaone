@@ -4,7 +4,7 @@
  */
 
 import React, { useLayoutEffect, useRef, useState } from "react";
-import { ChevronRight, GitBranch, MessageSquare, Moon, PanelLeft, PanelRight, Search, Settings2, Sun, Workflow } from "lucide-react";
+import { ChevronRight, Command, GitBranch, MessageSquare, Moon, PanelLeft, PanelRight, Search, Settings2, Sun, Workflow } from "lucide-react";
 import { TaskButton, confirmLeaveStudio } from "./TaskCenter";
 import brandIcon from "../../../build/icon.png";
 import { useWorkbench } from "../stores/workbench";
@@ -15,9 +15,10 @@ import { requestLeaveDagStudio } from "../utils/dagStudioNavigation";
 export const TitleBar: React.FC<{
   leftCollapsed: boolean;
   onToggleLeft: () => void;
+  onOpenCommandPalette?: () => void;
   /** 窄窗抽屉打开时标题栏不可达，避免焦点走到遮罩之后。 */
   inert?: boolean;
-}> = ({ leftCollapsed, onToggleLeft, inert = false }) => {
+}> = ({ leftCollapsed, onToggleLeft, onOpenCommandPalette, inert = false }) => {
   const {
     theme,
     mainView,
@@ -42,6 +43,7 @@ export const TitleBar: React.FC<{
     activeScene,
     scenes,
     diffTimeline,
+    osStyle,
     deliveryCard,
     tablePreviews,
     reviewChecklists,
@@ -287,6 +289,17 @@ export const TitleBar: React.FC<{
         </div>
 
         <div className="tb-right">
+          {onOpenCommandPalette && (
+            <button
+              type="button"
+              className="icon-btn titlebar-cmdk"
+              aria-label="命令中枢"
+              data-tooltip={`命令中枢 (${osStyle === "mac" ? "⌘⇧P" : "Ctrl+Shift+P"})`}
+              onClick={onOpenCommandPalette}
+            >
+              <Command size={16} />
+            </button>
+          )}
           {mainView === "chat" && activeSession && !sourceTask && (
             <button type="button" className="icon-btn titlebar-find" aria-label="会话内查找" data-tooltip="会话内查找"
               onClick={() => document.querySelector<HTMLButtonElement>(".main-stage .message-find")?.click()}>

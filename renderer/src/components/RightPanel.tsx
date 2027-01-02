@@ -11,6 +11,7 @@ import { overviewStatusTone, sessionOverviewStatus } from "../utils/sessionOverv
 import { resolvePermissionModeMeta } from "../utils/permissions";
 import { focusAdjacentButton } from "../utils/buttonNavigation";
 import { restoreFocusAfterRender } from "../utils/keyboardLayers";
+import { slidingContainerProps, useSlidingIndicator } from "../hooks/useSlidingIndicator";
 import { WorktreeActions } from "./WorktreeActions";
 import { ChangePath, RelatedFiles, WorkflowOverview } from "./WorkflowOverview";
 import { WorkflowIcon } from "./ui/WorkflowIcon";
@@ -1189,13 +1190,19 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
   );
   const moreRightTabs = RIGHT_TABS.filter(tab => !primaryRightTabs.some(primary => primary.id === tab.id));
   const secondaryActive = moreRightTabs.some(tab => tab.id === activeTab);
+  const rightTabsRef = useRef<HTMLDivElement>(null);
+  const rightIndicator = useSlidingIndicator(
+    rightTabsRef,
+    ":scope > .right-tab.active",
+    [activeTab, promotedBrowser, primaryRightTabs.length],
+  );
 
   return (
     <>
       <aside id="right-work-panel" className="right-panel">
         {/* 工作面板导航 */}
         <div className="right-panel-heading">
-          <div className="right-tabs" onKeyDown={event => {
+          <div ref={rightTabsRef} className="right-tabs crea-sliding-tabs" {...slidingContainerProps(rightIndicator)} onKeyDown={event => {
             focusAdjacentButton(event);
             if (moreOpen && event.defaultPrevented && document.activeElement !== moreTriggerRef.current) {
               setMoreOpen(false);

@@ -1,0 +1,726 @@
+/* CreaOne 工作台 v3 视觉与微交互增强样式层
+   严格只消费 tokens.css 已定义的语义变量，不在此文件重定义任何语义 token。 */
+
+/* 1. 通用共享滑动指示器（伪元素实现，零 DOM 子节点侵入，保留 :first-child / :last-child） */
+.crea-sliding-tabs {
+  position: relative;
+}
+
+.crea-sliding-tabs::before {
+  content: "";
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 0;
+  border-radius: 7px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-sm);
+  pointer-events: none;
+  z-index: 0;
+  transform: translate3d(var(--indicator-x, 0px), 0, 0);
+  width: var(--indicator-w, 0px);
+}
+
+.crea-sliding-tabs[data-indicator-ready="true"]::before {
+  transition:
+    transform var(--motion-panel) var(--ease-spring),
+    width var(--motion-panel) var(--ease-standard),
+    opacity var(--motion-fast) var(--ease-standard);
+}
+
+.crea-sliding-tabs[data-indicator-visible="false"]::before {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* 任务中心分段器滑动底板适配 */
+.task-view-tabs.crea-sliding-tabs {
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--bg-muted);
+  border: none;
+  gap: 2px;
+}
+
+.task-view-tabs.crea-sliding-tabs > button {
+  position: relative;
+  z-index: 1;
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.task-view-tabs.crea-sliding-tabs > button[aria-pressed="true"] {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+/* 个人助手 4 标签滑动底板适配 */
+.pa-tabs.crea-sliding-tabs {
+  position: relative;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg-muted);
+  border-bottom: none;
+  gap: 2px;
+  width: fit-content;
+  max-width: 100%;
+}
+
+.pa-tabs.crea-sliding-tabs > .pa-tab {
+  position: relative;
+  z-index: 1;
+  border-radius: 7px;
+  border-bottom: none;
+  background: transparent;
+}
+
+.pa-tabs.crea-sliding-tabs > .pa-tab[aria-selected="true"] {
+  background: transparent;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+/* 右侧工作面板标签滑动底板适配 */
+.right-panel .right-tabs.crea-sliding-tabs {
+  position: relative;
+  align-items: center;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-shell);
+}
+
+.right-panel .right-tabs.crea-sliding-tabs::before {
+  top: 4px;
+  bottom: 4px;
+}
+
+.right-panel .right-tabs.crea-sliding-tabs > .right-tab {
+  position: relative;
+  z-index: 1;
+  border-radius: 7px;
+  background: transparent;
+  border-color: transparent;
+}
+
+.right-panel .right-tabs.crea-sliding-tabs > .right-tab.active {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+/* 2. 高频图标按钮热区底线（≥32×32px）与顶栏 Tooltip 微位移优化 */
+.icon-btn:not(.compact) {
+  min-width: 32px;
+  min-height: 32px;
+}
+
+.titlebar [data-tooltip]::after {
+  transform: translate3d(-50%, -3px, 0);
+  transition:
+    opacity 130ms var(--ease-standard) 350ms,
+    transform 130ms var(--ease-standard) 350ms;
+}
+
+.titlebar .tb-right [data-tooltip]::after {
+  transform: translate3d(0, -3px, 0);
+}
+
+.titlebar [data-tooltip]:hover::after,
+.titlebar [data-tooltip]:focus-visible::after {
+  transform: translate3d(-50%, 0, 0);
+}
+
+.titlebar .tb-right [data-tooltip]:hover::after,
+.titlebar .tb-right [data-tooltip]:focus-visible::after {
+  transform: translate3d(0, 0, 0);
+}
+
+.titlebar [data-tooltip]:focus-visible::after {
+  transition-delay: 0ms;
+}
+
+/* 3. 设置中心头部生效模式徽标（区分实时生效与显式保存） */
+.settings-save-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: var(--ui-font-xs);
+  font-weight: 600;
+  white-space: nowrap;
+  margin-left: 8px;
+}
+
+.settings-save-mode-badge.is-instant {
+  background: var(--green-soft);
+  color: var(--green);
+}
+
+.settings-save-mode-badge.is-explicit {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+/* 4. 会话概览动态状态胶囊（仅运行态赋予微光扫过） */
+.overview-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px 4px 12px;
+  border-radius: 999px;
+  background: var(--bg-muted);
+  color: var(--text-primary);
+}
+
+.overview-status-pill.is-thinking {
+  background: linear-gradient(
+    90deg,
+    var(--accent-soft) 0%,
+    var(--bg-muted) 50%,
+    var(--accent-soft) 100%
+  );
+  color: var(--accent);
+}
+
+.overview-status-pill.is-attention {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.overview-status-pill.is-danger {
+  background: var(--red-soft);
+  color: var(--red);
+}
+
+.overview-status-pill.is-ready {
+  background: var(--green-soft);
+  color: var(--green);
+}
+
+.overview-status-pill.is-stale {
+  background: var(--bg-muted);
+  color: var(--text-secondary);
+}
+
+/* 5. 全局命令中枢弹窗（CommandPalette · ⌘⇧P） */
+.cmdk-dialog {
+  width: min(580px, calc(100vw - 32px));
+  max-width: 580px;
+  margin: 12vh auto auto;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+}
+
+.cmdk-dialog::backdrop {
+  background: rgba(16, 20, 24, 0.36);
+}
+
+.cmdk-dialog[open] {
+  animation: crea-dialog-enter 190ms var(--ease-spring) both;
+}
+
+.cmdk-dialog[open]::backdrop {
+  animation: crea-backdrop-enter 150ms var(--ease-standard) both;
+}
+
+.cmdk-search-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+}
+
+.cmdk-search-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: var(--ui-font-md);
+}
+
+.cmdk-search-input::placeholder {
+  color: var(--text-muted);
+}
+
+.cmdk-kbd {
+  flex: none;
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-muted);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: var(--ui-font-xs);
+}
+
+.cmdk-results {
+  max-height: min(420px, 56vh);
+  overflow: auto;
+  padding: 6px 8px 8px;
+}
+
+.cmdk-group-label {
+  padding: 8px 10px 4px;
+  font-size: var(--ui-font-xs);
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.cmdk-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  font-size: var(--ui-font-sm);
+}
+
+.cmdk-item-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.cmdk-item-label {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.cmdk-item-sub {
+  color: var(--text-muted);
+  font-size: var(--ui-font-xs);
+  flex: none;
+}
+
+.cmdk-item:hover,
+.cmdk-item.is-selected {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.cmdk-item:hover .cmdk-item-sub,
+.cmdk-item.is-selected .cmdk-item-sub {
+  color: var(--accent);
+}
+
+.cmdk-empty {
+  padding: 28px 16px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: var(--ui-font-sm);
+}
+
+.cmdk-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--border-hairline);
+  background: var(--bg-shell);
+  color: var(--text-muted);
+  font-size: var(--ui-font-xs);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .crea-sliding-tabs::before,
+  .titlebar [data-tooltip]::after,
+  .cmdk-dialog[open],
+  .cmdk-dialog[open]::backdrop,
+  .overview-status-pill.is-thinking,
+  .reasoning-apply-bar,
+  .dag-button,
+  .dag-icon-button {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+html[data-reduced-motion="on"] :is(
+  .crea-sliding-tabs::before,
+  .titlebar [data-tooltip]::after,
+  .overview-status-pill.is-thinking,
+  .reasoning-apply-bar,
+  .dag-button,
+  .dag-icon-button
+) {
+  transition: none !important;
+  animation: none !important;
+}
+
+/* 6. 阶段 B/C 增强：LeiBox 推理滑动轨道、侧栏筛选底板与任务阻塞行动带 */
+.model-popover-reasoning-pills.crea-sliding-tabs {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--bg-muted);
+  gap: 2px;
+}
+
+.model-popover-reasoning-pills.crea-sliding-tabs::before {
+  top: 2px;
+  bottom: 2px;
+  border-radius: 6px;
+}
+
+.model-popover-reasoning-pills.crea-sliding-tabs > .model-popover-reasoning-pill {
+  position: relative;
+  z-index: 1;
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.model-popover-reasoning-pills.crea-sliding-tabs > .model-popover-reasoning-pill.active {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.reasoning-preview-note {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--amber-soft);
+  color: var(--amber);
+  font-size: var(--ui-font-xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.reasoning-apply-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  animation: crea-group-reveal var(--motion-menu) var(--ease-standard) both;
+}
+
+/* 侧栏筛选滑动底板与待处理数字角标 */
+.session-filter-row.crea-sliding-tabs {
+  position: relative;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--bg-muted);
+  gap: 2px;
+}
+
+.session-filter-row.crea-sliding-tabs::before {
+  top: 2px;
+  bottom: 2px;
+  border-radius: 6px;
+}
+
+.session-filter-row.crea-sliding-tabs > button {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.session-filter-row.crea-sliding-tabs > button[aria-pressed="true"] {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.sidebar-filter-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--amber-soft);
+  color: var(--amber);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.attention-section {
+  border-radius: 10px;
+  background: var(--amber-soft);
+  border: 1px solid transparent;
+}
+
+/* 输入指挥台聚焦柔光与轨迹/审批柔和分层 */
+.composer-box:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.approval-dock-wrap {
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-sm);
+}
+
+.trace-read-group > summary {
+  border-radius: 9px;
+}
+
+/* 任务中心顶部「需我处理」阻塞行动带 */
+.task-blocking-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 8px 0 4px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: var(--amber-soft);
+  color: var(--text-primary);
+}
+
+.task-blocking-copy {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.task-blocking-pill {
+  flex: none;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--bg-panel);
+  color: var(--amber);
+  font-size: var(--ui-font-xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.task-blocking-title {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: var(--ui-font-sm);
+  font-weight: 500;
+}
+
+.task-blocking-cta {
+  flex: none;
+  min-height: 28px;
+  padding: 0 10px;
+  font-size: var(--ui-font-xs);
+}
+
+/* 个人助手待确认草案角标 */
+.pa-tab-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--amber-soft);
+  color: var(--amber);
+  font-size: var(--ui-font-xs);
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+/* 编排与自由流程 DAG 统一压感与问题节点高亮 */
+.dag-button:active:not(:disabled),
+.dag-icon-button:active:not(:disabled) {
+  transform: scale(0.95);
+  transition: transform var(--motion-press) var(--ease-press);
+}
+
+.dag-node.is-error,
+.dag-node.has-issue {
+  border-color: var(--red);
+  box-shadow: 0 0 0 3px var(--red-soft);
+}
+
+/* 7. 收官系列：编排模式、冲突对比与历史时间范围共享滑动底板 + 可点击搜索建议芯片 */
+.studio-mode-switcher.crea-sliding-tabs {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--bg-muted);
+  gap: 2px;
+}
+
+.studio-mode-switcher.crea-sliding-tabs::before {
+  top: 2px;
+  bottom: 2px;
+  border-radius: 7px;
+}
+
+.studio-mode-switcher.crea-sliding-tabs > .studio-mode-tab {
+  position: relative;
+  z-index: 1;
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.studio-mode-switcher.crea-sliding-tabs > .studio-mode-tab.active {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.conflict-view-switch.crea-sliding-tabs {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--bg-muted);
+  gap: 2px;
+}
+
+.conflict-view-switch.crea-sliding-tabs::before {
+  top: 2px;
+  bottom: 2px;
+  border-radius: 6px;
+}
+
+.conflict-view-switch.crea-sliding-tabs > button {
+  position: relative;
+  z-index: 1;
+  min-height: 28px;
+  padding: 0 10px;
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.conflict-view-switch.crea-sliding-tabs > button.active {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.task-history-ranges.crea-sliding-tabs {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--bg-muted);
+  gap: 2px;
+}
+
+.task-history-ranges.crea-sliding-tabs::before {
+  top: 2px;
+  bottom: 2px;
+  border-radius: 6px;
+}
+
+.task-history-ranges.crea-sliding-tabs > button {
+  position: relative;
+  z-index: 1;
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.task-history-ranges.crea-sliding-tabs > button[aria-pressed="true"] {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.settings-search-suggestions,
+.cmdk-empty-suggestions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.cmdk-empty-suggestions {
+  justify-content: center;
+}
+
+.search-suggest-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-size: var(--ui-font-xs);
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color var(--motion-hover-out) var(--ease-standard),
+    border-color var(--motion-hover-out) var(--ease-standard),
+    color var(--motion-hover-in) var(--ease-standard),
+    transform var(--motion-hover-out) var(--ease-spring);
+}
+
+.search-suggest-chip:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  transition-duration: var(--motion-hover-in);
+}
+
+.search-suggest-chip:active {
+  transform: scale(0.95);
+  transition-duration: var(--motion-press);
+  transition-timing-function: var(--ease-press);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .search-suggest-chip {
+    transition: none !important;
+  }
+}
+
+html[data-reduced-motion="on"] .search-suggest-chip {
+  transition: none !important;
+}

@@ -138,6 +138,20 @@
   }
 }
 
+/* LeiBox 风格失败轻抖反馈（保留草稿，仅提示本次提交未通过） */
+@keyframes crea-shake-x {
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  22% { transform: translate3d(-4px, 0, 0); }
+  48% { transform: translate3d(4px, 0, 0); }
+  74% { transform: translate3d(-2.5px, 0, 0); }
+}
+
+/* 运行态低对比微光扫过（仅用于实时状态胶囊，禁用在长正文/列表） */
+@keyframes crea-shimmer {
+  0% { background-position: 100% 0; }
+  100% { background-position: -100% 0; }
+}
+
 /* ================= 1. 页面切换与设置内容微过渡 ================= */
 [data-view-transition] {
   /* 仅用 backwards，避免动画结束后永久保留 transform 给内部 fixed 弹层创建新包含块。 */
@@ -307,7 +321,7 @@ html[data-theme="dark"] .titlebar .titlebar-view-switcher.has-indicator .titleba
   animation: crea-dialog-enter 200ms var(--ease-standard) both;
 }
 
-/* ================= 6. 按钮按压、开关与任务短状态微过渡 ================= */
+/* ================= 6. 按钮按压、非对称 Hover 与任务短状态微过渡 ================= */
 :is(
   .btn,
   .send-btn,
@@ -315,17 +329,22 @@ html[data-theme="dark"] .titlebar .titlebar-view-switcher.has-indicator .titleba
   .guide-btn,
   .titlebar-view-tab,
   .right-tab,
+  .pa-tab,
+  .task-view-tabs button,
   .msg-action-btn,
   .msg-assistant-action-btn,
   .composer-plus-item,
-  .modal-tab
+  .modal-tab,
+  .overview-action-primary,
+  .overview-links button,
+  .settings-search-result
 ):not(:disabled):not([aria-busy="true"]) {
   transition:
-    background-color var(--motion-fast) var(--ease-standard),
-    border-color var(--motion-fast) var(--ease-standard),
-    color var(--motion-fast) var(--ease-standard),
+    background-color var(--motion-hover-out) var(--ease-standard),
+    border-color var(--motion-hover-out) var(--ease-standard),
+    color var(--motion-hover-in) var(--ease-standard),
     opacity var(--motion-fast) var(--ease-standard),
-    transform var(--motion-fast) var(--ease-press);
+    transform var(--motion-hover-out) var(--ease-spring);
 }
 
 :is(
@@ -335,14 +354,64 @@ html[data-theme="dark"] .titlebar .titlebar-view-switcher.has-indicator .titleba
   .guide-btn,
   .titlebar-view-tab,
   .right-tab,
+  .pa-tab,
+  .task-view-tabs button,
   .msg-action-btn,
-  .msg-assistant-action-btn
+  .msg-assistant-action-btn,
+  .composer-plus-item,
+  .modal-tab,
+  .overview-action-primary,
+  .overview-links button,
+  .settings-search-result
+):hover:not(:disabled):not([aria-busy="true"]) {
+  transition-duration: var(--motion-hover-in);
+}
+
+:is(
+  .btn,
+  .send-btn,
+  .stop-btn,
+  .guide-btn,
+  .titlebar-view-tab,
+  .right-tab,
+  .pa-tab,
+  .task-view-tabs button,
+  .msg-action-btn,
+  .msg-assistant-action-btn,
+  .overview-action-primary,
+  .overview-links button,
+  .settings-search-result
 ):active:not(:disabled):not([aria-busy="true"]) {
-  transform: scale(0.975);
+  transform: scale(0.965);
+  transition-duration: var(--motion-press);
+  transition-timing-function: var(--ease-press);
+}
+
+:is(.icon-btn, .more-btn):not(:disabled):not([aria-busy="true"]) {
+  transition:
+    background-color var(--motion-hover-out) var(--ease-standard),
+    color var(--motion-hover-in) var(--ease-standard),
+    opacity var(--motion-fast) var(--ease-standard),
+    transform var(--motion-hover-out) var(--ease-spring);
+}
+
+:is(.icon-btn, .more-btn):hover:not(:disabled):not([aria-busy="true"]) {
+  transition-duration: var(--motion-hover-in);
 }
 
 :is(.icon-btn, .more-btn):active:not(:disabled):not([aria-busy="true"]) {
-  transform: scale(0.93);
+  transform: scale(0.925);
+  transition-duration: var(--motion-press);
+  transition-timing-function: var(--ease-press);
+}
+
+[data-feedback="error"] {
+  animation: crea-shake-x 240ms var(--ease-standard);
+}
+
+.live-status-pill.is-thinking {
+  background-size: 200% 100%;
+  animation: crea-shimmer 2.1s ease-in-out infinite;
 }
 
 .activity-chevron {
@@ -397,12 +466,17 @@ html[data-reduced-motion="on"] :is(
   .confirm-dialog[open],
   .usage-dialog[open],
   .usage-dialog[open]::backdrop,
-  .turn-status-swap
+  .cmdk-dialog[open],
+  .cmdk-dialog[open]::backdrop,
+  .turn-status-swap,
+  .live-status-pill.is-thinking,
+  [data-feedback="error"]
 ) {
   animation: none !important;
 }
 
 html[data-reduced-motion="on"] .titlebar .titlebar-view-indicator,
+html[data-reduced-motion="on"] .crea-sliding-tabs::before,
 html[data-reduced-motion="on"] .group-collapse svg,
 html[data-reduced-motion="on"] .activity-chevron,
 html[data-reduced-motion="on"] .trace-panel-collapse,

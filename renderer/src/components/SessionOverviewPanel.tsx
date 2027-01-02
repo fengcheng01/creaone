@@ -46,9 +46,11 @@ export function SessionOverviewPanel({
       <header className="overview-hero">
         <div>
           <span className="overview-eyebrow">当前会话</span>
-          <h3>{status}</h3>
+          <div className={`overview-status-pill live-status-pill is-${tone}${status === "运行中" ? " is-thinking" : ""}`}>
+            <span className={"overview-status-dot is-" + tone} aria-hidden="true" />
+            <h3>{status}</h3>
+          </div>
         </div>
-        <span className={"overview-status-dot is-" + tone} aria-hidden="true" />
       </header>
 
       {(onRecheckApprovals || recoveryCount > 0 || (synced && approvalCount > 0) || handoff || queueCount > 0 || queuePaused || failureActionLabel) && (

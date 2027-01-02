@@ -15,6 +15,7 @@ import { ConfirmDialog } from "../ConfirmDialog";
 import { FileConflictCompare } from "../FileConflictCompare";
 import { FileConflictDialog } from "../FileConflictDialog";
 import { fileConflictConfirmation } from "../../utils/fileConflictPreview";
+import { slidingContainerProps, useSlidingIndicator } from "../../hooks/useSlidingIndicator";
 import { apiClient } from "../../api/client";
 import { ChevronLeft, ChevronRight, PanelLeft, PanelRight } from "lucide-react";
 import type {
@@ -242,6 +243,12 @@ export const OrchestratorStudio: React.FC = () => {
   const runtimeViewSeqRef = useRef(0);
   // 记录画布内部点击同步到 store 的节点 ID，避免内部选区变化反推画布平移居中
   const internalSelectedNodeIdRef = useRef<string | null>(null);
+  const studioModeRef = useRef<HTMLElement>(null);
+  const studioModeIndicator = useSlidingIndicator(
+    studioModeRef,
+    ".studio-mode-tab.active",
+    [studioMode, hasActiveWorkflow],
+  );
 
   // 运行态观测状态与草稿同步引用（避免在状态更新函数内发起网络持久化副作用）
   const [selectedRunId, setSelectedRunId] = useState<string | null>(() => studioSelectedRunId);
@@ -956,7 +963,7 @@ export const OrchestratorStudio: React.FC = () => {
         </div>
 
         {/* 中央模式切换胶囊：设计态 vs 运行态 */}
-        <nav className="studio-mode-switcher" onKeyDown={focusAdjacentButton} role="tablist" aria-label="编排指挥台模式">
+        <nav ref={studioModeRef} className="studio-mode-switcher crea-sliding-tabs" {...slidingContainerProps(studioModeIndicator)} onKeyDown={focusAdjacentButton} role="tablist" aria-label="编排指挥台模式">
           <button
             type="button"
             role="tab"

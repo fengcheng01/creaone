@@ -4,6 +4,7 @@ import { focusAdjacentButton } from "../utils/buttonNavigation";
 import { isolatedValue } from "../utils/chartDisplay";
 import { formatMultiCurrencyCostSummary, hasCostSummaryData } from "../utils/costFormat";
 import { useCostDisplay } from "../hooks/useCostDisplay";
+import { slidingContainerProps, useSlidingIndicator } from "../hooks/useSlidingIndicator";
 import { Select } from "./ui/Select";
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { confirmAction } from "../utils/appDialog";
@@ -371,11 +372,23 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const [reuseId, setReuseId] = useState<string | null>(null);
   const [visible, setVisible] = useState(false);
   const [view, setView] = useState<TaskCenterView>("current");
+  const taskTabsRef = useRef<HTMLDivElement>(null);
+  const taskIndicator = useSlidingIndicator(
+    taskTabsRef,
+    'button[aria-pressed="true"]',
+    [view, visible, mainView],
+  );
   const [filter, setFilter] = useState<Status | "all" | "attention">("all");
   const [returnSession, setReturnSession] = useState<string | null>(null);
   const [sourceSession, setSourceSession] = useState<{ id: string; title: string; scrollTop: number } | null>(null);
   const [search, setSearch] = useState("");
   const [range, setRange] = useState<TaskHistoryRange>("7d");
+  const historyRangeRef = useRef<HTMLDivElement>(null);
+  const historyRangeIndicator = useSlidingIndicator(
+    historyRangeRef,
+    'button[aria-pressed="true"]',
+    [range, view],
+  );
   const [historyIssueFilter, setHistoryIssueFilter] = useState<TaskHistoryIssue | "all">("all");
   const [historyQuery, setHistoryQuery] = useState("");
   const [history, setHistory] = useState<TaskHistory | null>(null);
@@ -1360,7 +1373,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
               <X size={17} />
             </button>
           </header>
-          <div className="task-view-tabs" onKeyDown={focusAdjacentButton} role="group" aria-label="任务中心视图">
+          <div ref={taskTabsRef} className="task-view-tabs crea-sliding-tabs" {...slidingContainerProps(taskIndicator)} onKeyDown={focusAdjacentButton} role="group" aria-label="任务中心视图">
             <button aria-pressed={view === "cards"}
               onClick={() => { setView("cards"); setFilter("all"); }}>
               <ClipboardList size={14} />任务清单
@@ -1378,6 +1391,26 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
               <History size={14} />历史与趋势
             </button>
           </div>
+          {attention.length > 0 && !(view === "current" && filter === "attention") && (
+            <div className="task-blocking-banner" role="region" aria-label="需我处理的阻塞任务">
+              <div className="task-blocking-copy">
+                <span className="task-blocking-pill">需我处理 · {attention.length} 项</span>
+                <span className="task-blocking-title">
+                  {attention[0]?.session.title || attention[0]?.session.workspaceName || "存在待审批或待核对任务"}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-accent task-blocking-cta"
+                onClick={() => {
+                  setView("current");
+                  setFilter("attention");
+                }}
+              >
+                前往处理 →
+              </button>
+            </div>
+          )}
           {view === "cards" ? <ProjectTasksPane /> : <>
           <div className="task-search">
             <Search size={14} aria-hidden="true" />
@@ -1403,7 +1436,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
           </div>
           {view === "history" && (
             <div className="task-history-controls">
-              <div role="group" aria-label="历史时间范围">
+              <div ref={historyRangeRef} className="task-history-ranges crea-sliding-tabs" {...slidingContainerProps(historyRangeIndicator)} role="group" aria-label="历史时间范围">
                 {taskHistoryRanges.map(item => (
                   <button key={item.id} aria-pressed={range === item.id} onClick={() => {
                     if (range === item.id) return;
