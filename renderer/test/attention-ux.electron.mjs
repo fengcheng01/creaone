@@ -114,6 +114,16 @@ const mockPreload = `
       if (state.failActivity) return fail("模拟活动接口离线");
       return ok(activityRows());
     }
+    if (path === "/activity/history") return ok({
+      range: "7d", query: "", status: "all", issue: "all", from: "2020-01-01T00:00:00Z", generatedAt: now,
+      summary: { total: 1, completed: 1, calls: 1, tokens: 20, medianMs: 50, successRate: 100 },
+      counts: { all: 1, completed: 1, failed: 0, interrupted: 0, cancelled: 0 }, trend: [],
+      records: [{ id: "s-a:old", sessionId: "s-a", turnId: "old", sessionTitle: "历史任务",
+        promptExcerpt: "需求摘要", workspaceName: "creaone-web", updatedAt: now, status: "completed" }],
+    });
+    if (path === "/sessions/s-a/source-turn" && url.searchParams.get("turnId") === "old") {
+      return ok([{ sessionId: "s-a", type: "user_message", payload: { turnId: "old", content: "完整需求正文" } }]);
+    }
     if (path === "/scenes") return ok([
       { id: "coding", label: "编程", defaultRightTab: "diff" },
       { id: "office", label: "办公", defaultRightTab: "table" },
@@ -154,6 +164,8 @@ const mockPreload = `
     });
     if (path === "/extensions") return ok({ plugins: [], skills: [] });
     if (path === "/harnesses") return ok([]);
+    if (path.startsWith("/app/storage")) return new Response("storage unavailable", { status: 503 });
+    if (path === "/computer-use") return ok({ config: { enabled: false }, host: { available: false, permissions: {} }, grants: [] });
     if (path === "/bots") return ok([]);
     if (path.startsWith("/mcp/stream")) return new Response("", { status: 200, headers: { "Content-Type": "text/event-stream" } });
     return ok([]);

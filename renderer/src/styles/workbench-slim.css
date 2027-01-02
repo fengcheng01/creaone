@@ -2015,3 +2015,22 @@ button.overview-line:hover { color: var(--accent); }
 @media (prefers-reduced-motion: reduce) {
   .titlebar [data-tooltip]::after { transition: none; }
 }
+
+.trace-read-group > summary, .preferences-advanced > summary {
+  cursor: pointer;
+  padding: 9px 12px;
+  border-radius: 8px;
+  color: var(--text-secondary);
+  font-size: var(--ui-font-sm);
+  background: var(--bg-muted);
+}
+.trace-read-group > summary:hover, .preferences-advanced > summary:hover {
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+.preferences-advanced { margin-top: 18px; }
+.draft-cleanup { border-inline-start: 3px solid var(--red); padding-inline-start: 12px; }
+.history-reuse { display: grid; gap: 10px; margin: 0 8px 12px; padding: 12px; border-radius: 12px; background: var(--bg-muted); }
+.history-reuse p { margin: 0; color: var(--text-secondary); font-size: var(--ui-font-sm); }
+.history-reuse textarea { width: 100%; min-width: 0; resize: vertical; padding: 10px; color: var(--text-primary); background: var(--bg-elevated); border: 1px solid var(--border-hairline); border-radius: 8px; }
+.history-reuse > div { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }

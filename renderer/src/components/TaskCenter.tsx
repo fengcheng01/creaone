@@ -1,3 +1,5 @@
+import { readHistoryPrompt } from "../utils/historyPrompt";
+import { MAX_PERSIST_DRAFT_TEXT_LENGTH } from "../utils/composerDraft";
 import { focusAdjacentButton } from "../utils/buttonNavigation";
 import { isolatedValue } from "../utils/chartDisplay";
 import { formatMultiCurrencyCostSummary, hasCostSummaryData } from "../utils/costFormat";
@@ -312,6 +314,52 @@ export function TaskButton({ compact = false }: { compact?: boolean }) {
   );
 }
 
+function HistoryReuse({ row, openChat }: { row: TaskHistoryRecord; openChat: () => void }) {
+  const { pushToast, fillEmptyDraft } = useWorkbench();
+  const [text, setText] = useState("");
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  const { id, sessionId, turnId, workflowId } = row;
+  useEffect(() => {
+    const controller = new AbortController();
+    setError("");
+    setText("");
+    void readHistoryPrompt(apiClient, row, controller.signal).then(value => {
+      if (!controller.signal.aborted) setText(value);
+    }).catch(err => {
+      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : "读取失败");
+    });
+    return () => controller.abort();
+  }, [id, sessionId, turnId, workflowId, attempt]);
+
+  const reuse = () => {
+    if (!fillEmptyDraft(sessionId, text)) {
+      pushToast("原会话不可用或已有草稿，请复制原文后手动合并", "info");
+      return;
+    }
+    openChat();
+  };
+  return <section className="history-reuse" aria-label="复用需求">
+    {error ? <div role="alert">{error} <button type="button" className="btn btn-subtle"
+      onClick={() => setAttempt(n => n + 1)}>重试</button></div>
+      : !text ? <span role="status">正在读取需求原文…</span> : <>
+        <p>仅复用文字，不带入原任务附件或执行配置。填入后可编辑，不会自动发送。</p>
+        <textarea readOnly aria-label="需求原文" rows={5} value={text} />
+        <div>
+          <button type="button" className="btn btn-subtle" onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(text);
+              pushToast("已复制需求原文");
+            } catch { pushToast("复制失败，请手动选择原文复制", "error"); }
+          }}>复制原文</button>
+          {text.length <= MAX_PERSIST_DRAFT_TEXT_LENGTH
+            ? <button type="button" className="btn btn-accent" onClick={reuse}>填入原会话草稿</button>
+            : <span>原文较长，请复制后分段使用</span>}
+        </div>
+      </>}
+  </section>;
+}
+
 export function TaskCenter({ children }: { children: React.ReactNode }) {
   const { mainView, runtimeStatus, runtimeBaseUrl, sessions, activeSession, loadingSessionData,
     selectSession, openOrchestratorStudio, openDagStudio, setMainView, pushToast, rightCollapsed, setRightTab,
@@ -320,6 +368,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const [activitySyncedAt, setActivitySyncedAt] = useState<string | null>(null);
   const [dismissed, setDismissed] = useState<DismissedTaskAttention>(() => readDismissedTaskAttention());
   const [stale, setStale] = useState(false);
+  const [reuseId, setReuseId] = useState<string | null>(null);
   const [visible, setVisible] = useState(false);
   const [view, setView] = useState<TaskCenterView>("current");
   const [filter, setFilter] = useState<Status | "all" | "attention">("all");
@@ -378,6 +427,9 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const queueBusyRef = useRef(false);
   const activityLoadedRef = useRef(false);
   const taskCenterOpen = visible || mainView === "tasks";
+  useEffect(() => {
+    if (!taskCenterOpen || view !== "history") setReuseId(null);
+  }, [taskCenterOpen, view]);
   const historySessionIds = useMemo(() => new Set(sessions.map(session => session.id)), [sessions]);
   const historySessionIdsRef = useRef<ReadonlySet<string>>(historySessionIds);
   historySessionIdsRef.current = historySessionIds;
@@ -1706,7 +1758,8 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                     : r.workflowStatus === "cancelled" ? "编排已取消" : "编排任务"
                   : "对话";
                 return (
-                  <div key={r.id} className="task-row-shell">
+                  <div key={JSON.stringify([r.sessionId, r.turnId, r.id])}>
+                  <div className="task-row-shell">
                   <button className="task-row" onClick={() => jumpHistory(r)}>
                     <span className={`task-state ${r.status}`}>{labels[r.status]}</span>
                     <span>
@@ -1723,15 +1776,15 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                     })}</time>
                     <ArrowUpRight size={15} />
                   </button>
-                  {r.promptExcerpt && <button type="button" className="btn btn-subtle"
-                    title="仅复制需求摘要，可能不含完整原文" onClick={async () => {
-                      try {
-                        await navigator.clipboard.writeText(r.promptExcerpt);
-                        pushToast("已复制需求摘要");
-                      } catch {
-                        pushToast("复制失败，请打开原会话查看", "error");
-                      }
-                    }}>复制摘要</button>}
+                  <button type="button" className="btn btn-subtle" aria-expanded={reuseId === r.id}
+                    onClick={() => setReuseId(current => current === r.id ? null : r.id)}>
+                    {reuseId === r.id ? "收起" : "复用"}
+                  </button>
+                  </div>
+                  {reuseId === r.id && <HistoryReuse row={r} openChat={() => {
+                    setReuseId(null);
+                    enqueueNavigation({ sessionId: r.sessionId });
+                  }} />}
                   </div>
                 );
               })}

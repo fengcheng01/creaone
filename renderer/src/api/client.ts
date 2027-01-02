@@ -1970,10 +1970,10 @@ class CreaOneApiClient {
     });
   }
 
-  public listDagRuns(sessionId?: string): Promise<DagWorkflowRun[]> {
+  public listDagRuns(sessionId?: string, signal?: AbortSignal): Promise<DagWorkflowRun[]> {
     return this.request<DagWorkflowRun[]>(sessionId
       ? `/sessions/${encodeURIComponent(sessionId)}/dags`
-      : '/dag-runs');
+      : '/dag-runs', { signal });
   }
 
   public getDagRecovery(runId: string): Promise<{

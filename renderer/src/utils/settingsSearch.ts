@@ -24,6 +24,7 @@ export const SETTINGS_SEARCH_ITEMS: SettingsSearchItem[] = [
   { id: "default-engine", label: "新会话默认引擎", tab: "preferences", keywords: "默认引擎 新会话 引擎" },
   { id: "approval-policy", label: "新会话审批策略", tab: "preferences", keywords: "审批策略 权限 完整访问 新会话" },
   { id: "computer-use", label: "电脑操作", tab: "preferences", keywords: "电脑操作 截图 视觉 computer use" },
+  { id: "draft-cleanup", label: "清空输入框草稿", tab: "preferences", keywords: "高级设置 草稿 清空草稿 清空全部草稿 删除" },
   { id: "database-storage", label: "数据库与存储", tab: "preferences", keywords: "数据库 存储 清理 空间" },
   { id: "subagent-concurrency", label: "子代理并发上限", tab: "orchestration", keywords: "代理 worker 并发 子任务" },
   { id: "plan-approval", label: "计划审批", tab: "orchestration", keywords: "审批 编排 角色池" },

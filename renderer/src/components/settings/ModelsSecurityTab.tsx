@@ -1553,8 +1553,10 @@ export const ModelsSecurityTab: React.FC = () => {
         </form>
       </section>
 
-      <section className="sg-section">
-        <div className="sg-title">存储与诊断</div>
+      <details className="preferences-advanced">
+        <summary>高级设置 · 存储与诊断</summary>
+        <section className="sg-section">
+        <div className="sg-title">运行诊断</div>
         <div className="sg-row is-column">
           <div className="sg-row-top">
             <div className="sg-info">
@@ -1626,7 +1628,8 @@ export const ModelsSecurityTab: React.FC = () => {
           <DatabaseStorage />
         </div>
 
-        <div className="sg-row">
+        <div className="sg-title">数据清理</div>
+        <div className="sg-row draft-cleanup" data-setting-id="draft-cleanup" tabIndex={-1}>
           <div className="sg-info">
             <div className="sg-label">
               <span>输入框草稿</span>
@@ -1641,13 +1644,20 @@ export const ModelsSecurityTab: React.FC = () => {
               type="button"
               className="btn btn-danger"
               style={{ padding: "4px 10px", fontSize: "var(--ui-font-detail)" }}
-              onClick={clearAllDrafts}
+              onClick={async () => {
+                if (await confirmAction({
+                  title: "清空所有会话的草稿？",
+                  description: "将移除本机所有未发送的文字、引用和附件草稿，无法撤销。已上传的文件会保留。",
+                  confirmLabel: "清空全部草稿", cancelLabel: "保留草稿", tone: "danger",
+                })) clearAllDrafts();
+              }}
             >
               清空全部草稿
             </button>
           </div>
         </div>
-      </section>
+        </section>
+      </details>
     </>
   );
 

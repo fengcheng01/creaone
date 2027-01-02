@@ -1,3 +1,4 @@
+import { composerTextStore } from "../src/stores/composerDrafts";
 import React, { useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { useAnimatedPresence } from "../src/hooks/useAnimatedPresence";
@@ -7,6 +8,7 @@ import { TitleBar } from "../src/components/TitleBar";
 import { DeliverableProvider } from "../src/components/Deliverable";
 import { Sidebar } from "../src/components/Sidebar";
 import { ChatStage } from "../src/components/ChatStage";
+import { SettingsModal } from "../src/components/SettingsModal";
 import { RightPanel } from "../src/components/RightPanel";
 import { SessionStatsReadout } from "../src/components/chat/ChatMessageCards";
 import { clearLocalStreamRate, setSessionTelemetry } from "../src/stores/streamRate";
@@ -35,6 +37,7 @@ function Shell() {
           </DeliverableProvider>
         </div>
       )}
+      {workbench.settingsOpen && <SettingsModal />}
       <AppDialogHost />
     </div>
   );
@@ -406,6 +409,41 @@ window.runAttentionUxScenarios = async () => {
   find(".task-main-view .task-dismiss-action.is-dismissed").click();
   await waitFor(() => find(".task-open")?.textContent.includes("1 失败"), "恢复异常后分类摘要重新计入");
 
+  buttonsByText("历史与趋势")[0].click();
+  await clickWhenEnabled(() => buttonsByText("复用")[0], "历史任务可复用");
+  await waitFor(() => find(".history-reuse textarea")?.value === "完整需求正文", "读取精确轮次原文");
+  const currentId = workbench.activeSession.id;
+  workbench.clearAllDrafts();
+  workbench.setSelectedSkillId("skill-test");
+  check(!workbench.fillEmptyDraft(currentId, "覆盖技能"), "保留技能草稿");
+  workbench.clearAllDrafts();
+  workbench.addAttachments([{ id: "attachment-test", kind: "file", path: "/test.txt", name: "test.txt" }]);
+  check(!workbench.fillEmptyDraft(currentId, "覆盖附件"), "保留附件草稿");
+  workbench.clearAllDrafts();
+  composerTextStore.setQuotes(currentId, [{ id: "quote", text: "引用", truncated: false }]);
+  check(!workbench.fillEmptyDraft(currentId, "覆盖引用"), "保留引用草稿");
+  workbench.clearAllDrafts();
+  check(workbench.fillEmptyDraft("s-a", "已有草稿"), "原会话为空时可以填入");
+  check(!workbench.fillEmptyDraft("s-a", "覆盖草稿"), "已有草稿禁止覆盖");
+  workbench.clearAllDrafts();
+  const posts = window.__uxControl.state.messagePosts.length;
+  buttonsByText("填入原会话草稿")[0].click();
+  await waitFor(() => workbench.activeSession?.id === "s-a" && find(".composer-input")?.value === "完整需求正文",
+    "复用原文回到原会话输入区");
+  check(window.__uxControl.state.messagePosts.length === posts, "复用不自动提交");
+  let renderError;
+  window.addEventListener("error", event => { renderError = event.error || new Error(event.message); });
+  workbench.openSettings("preferences");
+  await waitFor(() => { if (renderError) throw renderError; return find(".preferences-advanced"); }, "加载高级设置");
+  check(!find(".preferences-advanced").open, "诊断与清理默认收起");
+  const searchInput = find(".settings-search");
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(searchInput, "清空草稿");
+  searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+  await clickWhenEnabled(() => find(".settings-search-result"), "从搜索进入草稿清理");
+  await waitFor(() => document.activeElement === find(".draft-cleanup"), "定位清理行，不聚焦危险按钮");
+  find(".draft-cleanup button").click();
+  await clickWhenEnabled(() => buttonsByText("保留草稿")[0], "可取消清空全部草稿");
+  check(find(".composer-input").value === "完整需求正文", "取消清理保留草稿");
   root.unmount();
   return { ok: true, checks };
 };

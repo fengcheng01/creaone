@@ -91,3 +91,18 @@ export function activityRows(
   unplaced.forEach(addApproval);
   return rows;
 }
+
+// 在当前可见页内分组，保留原始行与步骤编号，交错调用和审批都是分界点。
+const readTools = new Set(["read_file", "list_dir", "search_files", "search_text"]);
+export function groupReadActivity(rows: ActivityRow[]) {
+  const groups: { tool: string | null; rows: ActivityRow[] }[] = [];
+  for (const row of rows) {
+    const step = row.kind === "step" && row.part === "both" ? row.step : null;
+    const tool = step && "toolName" in step && step.status === "done" && step.ok !== false &&
+      !step.mcp && readTools.has(step.toolName) ? step.toolName : null;
+    const previous = groups.at(-1);
+    if (tool && previous?.tool === tool) previous.rows.push(row);
+    else groups.push({ tool, rows: [row] });
+  }
+  return groups;
+}

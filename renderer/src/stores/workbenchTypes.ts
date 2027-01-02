@@ -287,6 +287,7 @@ export interface WorkbenchContextValue extends ReturnType<typeof useAppearance> 
   retryAttachment: (id: string) => Promise<void>;
   enqueueAttachmentFiles: (files: File[]) => Promise<EnqueueAttachmentFilesResult>;
   uploadStandaloneAttachmentFiles: (files: File[], options: StandaloneUploadOptions) => Promise<StandaloneUploadResult>;
+  fillEmptyDraft: (sessionId: string, text: string) => boolean;
   clearAllDrafts: () => void;
   selectedSkillId: string | null;
   setSelectedSkillId: (skillId: string | null) => void;

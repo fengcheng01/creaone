@@ -1021,6 +1021,15 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [commitAttachmentDrafts, commitSelectedSkillDrafts]
   );
 
+  const fillEmptyDraft = useCallback((sessionId: string, text: string) => {
+    if (!text.trim() || !sessionsRef.current.some(session => session.id === sessionId) ||
+        composerTextStore.getText(sessionId) || composerTextStore.getQuotes(sessionId).length ||
+        composerTextStore.getTruncatedFromLength(sessionId) !== null ||
+        attachmentDraftsRef.current[sessionId]?.length || selectedSkillDraftsRef.current[sessionId]) return false;
+    composerTextStore.setText(sessionId, text);
+    return true;
+  }, []);
+
   /** 清空全部本机草稿（文本 + 附件 + localStorage） */
   const clearAllDrafts = useCallback(() => {
     composerTextStore.clearAll();
@@ -8497,6 +8506,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     retryAttachment,
     enqueueAttachmentFiles,
     uploadStandaloneAttachmentFiles,
+    fillEmptyDraft,
     clearAllDrafts,
     selectedSkillId,
     setSelectedSkillId,

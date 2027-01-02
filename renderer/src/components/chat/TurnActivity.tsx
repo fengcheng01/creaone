@@ -22,7 +22,7 @@ import {
   formatStepTime, toolAction, summarizeToolArgs, type PartitionedApprovals
 } from "../../utils/chatUi";
 import { shouldFollowChatBottom } from "../../utils/chatScroll";
-import { activityRows } from "../../utils/turnActivity";
+import { activityRows, groupReadActivity } from "../../utils/turnActivity";
 import {
   describeMcpCapabilitySource,
   describeSkillCapabilityOrigin,
@@ -68,6 +68,7 @@ interface PanelProps {
   id: string;
   recent: boolean;
   rows: ReturnType<typeof activityRows>;
+  compactReads: boolean;
   historyLimit: number;
   setLimit: (limit: number) => void;
   header: React.ReactNode;
@@ -138,7 +139,14 @@ class ActivityPanel extends React.Component<PanelProps, { first: number; count: 
         {header}
         {first > 0 && <button type="button" className="trace-args-toggle trace-earlier"
           onClick={this.earlier}>显示更早的 {Math.min(pageSize, first)} 条 · 共 {first} 条未显示</button>}
-        {rows.slice(first, endIndex).map(renderRow)}
+        {this.props.compactReads ? groupReadActivity(rows.slice(first, endIndex)).map(group =>
+          group.tool && group.rows.length >= 3 ? (
+            <details key={group.rows[0].key} className="trace-read-group">
+              <summary>{toolAction(group.tool)} · {group.rows.length} 次成功</summary>
+              {group.rows.map(renderRow)}
+            </details>
+          ) : group.rows.map(renderRow)
+        ) : rows.slice(first, endIndex).map(renderRow)}
         {remaining > 0 && (recent
           ? <button type="button" className="trace-args-toggle" onClick={() => this.latest(pageSize)}>回到最新活动</button>
           : <button type="button" className="trace-args-toggle"
@@ -476,6 +484,7 @@ export const TurnActivity = memo(function TurnActivity({
       )}
       {panelPresence.mounted && <div ref={panelCollapseRef} className="trace-panel-collapse" {...panelPresence.props}>
       <ActivityPanel key={pinned ? String(filtering) : "history"} id={panelId}
+        compactReads={!live && !sourceCall && !filtering && !filterCapOnly}
         recent={pinned} rows={rows} historyLimit={Math.max(limit, sourceIndex + 1, loadedEvents.length)} setLimit={setLimit} header={<>
         {computerUseSummary.hasComputerUse && computerUseSummary.toolCount > 0 && (
           <div className="computer-use-summary-strip" role="region" aria-label="电脑操作执行摘要">
