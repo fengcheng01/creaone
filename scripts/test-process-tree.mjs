@@ -14,6 +14,31 @@ export const WINDOWS_PROCESS_SNAPSHOT_SCRIPT = [
     "ConvertTo-Json -Compress",
 ].join('; ');
 
+export const WINDOWS_PROCESS_TERMINATION_SCRIPT = [
+  "$ErrorActionPreference = 'SilentlyContinue'",
+  "$targets = @([Console]::In.ReadToEnd() | ConvertFrom-Json)",
+  "$results = @()",
+  "foreach ($target in $targets) {",
+  "$process = $null",
+  "try {",
+  "$process = [System.Diagnostics.Process]::GetProcessById([int]$target.pid)",
+  "$expected = [DateTimeOffset]::Parse([string]$target.startTime)",
+  "$actual = [DateTimeOffset]$process.StartTime.ToUniversalTime()",
+  "if ($actual.ToUnixTimeMilliseconds() -ne $expected.ToUnixTimeMilliseconds()) {" +
+    "$results += [pscustomobject]@{pid=[int]$target.pid;outcome='identity-mismatch'};continue}",
+  "$process.Kill()",
+  "$exited = $process.WaitForExit(2000)",
+  "$results += [pscustomobject]@{pid=[int]$target.pid;" +
+    "outcome=$(if($exited){'terminated'}else{'termination-pending'})}",
+  "} catch {",
+  "$results += [pscustomobject]@{pid=[int]$target.pid;outcome='error';message=$_.Exception.Message}",
+  "} finally {",
+  "if ($process) {$process.Dispose()}",
+  "}",
+  "}",
+  "ConvertTo-Json -InputObject @($results) -Compress",
+].join('\n');
+
 function wait(milliseconds) {
   return new Promise(resolvePromise => setTimeout(resolvePromise, milliseconds));
 }
@@ -182,6 +207,10 @@ function liveRecords(snapshot, tracked) {
     });
 }
 
+export function selectWindowsTerminationTargets(snapshot, tracked) {
+  return liveRecords(snapshot, tracked);
+}
+
 function relatedProcesses(snapshot, roots, processGroups) {
   const selected = new Set(roots.map(record => record.pid));
   const activeGroups = new Set(roots
@@ -314,52 +343,60 @@ export function trackProcessTree(rootPid, options = {}) {
         const live = liveRecords(initial, tracked);
         if (!live.length) return;
 
-        const taskkillFailures = new Map();
-        const taskkill = async (pid, tree = false) => {
-          const result = await runProcessCommand('taskkill.exe', [
-            '/PID', String(pid), ...(tree ? ['/T'] : []), '/F',
-          ], { timeoutMs: 10_000 });
+        const terminationFailures = new Map();
+        const terminateVerifiedHandles = async records => {
+          const targets = records.map(record => ({
+            pid: record.pid,
+            startTime: record.startTime,
+          }));
+          const result = await runProcessCommand(
+            'powershell.exe',
+            ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_PROCESS_TERMINATION_SCRIPT],
+            { input: JSON.stringify(targets), timeoutMs: 10_000 },
+          );
           if (!result || result.status !== 0) {
-            taskkillFailures.set(pid, {
+            terminationFailures.set(records.map(record => record.pid).join(','), {
               status: result?.status ?? null,
               signal: result?.signal ?? null,
               error: result?.stderr?.trim().slice(0, 500) || '命令超时或未返回结果',
             });
+            return;
           }
-        };
-        const forceKillRemaining = async records => {
-          const root = records.find(record => record.pid === rootPid);
-          if (root) await taskkill(root.pid, true);
-          for (const record of records) {
-            if (record.pid !== rootPid) await taskkill(record.pid);
+          let outcomes;
+          try {
+            const parsed = JSON.parse(result.stdout);
+            outcomes = Array.isArray(parsed) ? parsed : [parsed];
+          } catch {
+            terminationFailures.set(records.map(record => record.pid).join(','), {
+              status: result.status,
+              signal: result.signal,
+              error: `无法解析终止结果：${result.stdout.trim().slice(0, 500)}`,
+            });
+            return;
           }
-          // taskkill 可能因短暂退出竞态或系统负载返回非零；按已记录且校验启动时间的
-          // PID 使用 Node 的 TerminateProcess 路径兜底，再重新扫描确认。
-          for (const record of records) {
-            try {
-              signalProcess(record.pid, 'SIGKILL');
-            } catch (error) {
-              if (error?.code !== 'ESRCH') taskkillFailures.set(record.pid, {
-                status: null,
-                signal: 'SIGKILL',
-                error: error?.message || String(error),
+          for (const outcome of outcomes) {
+            if (outcome.outcome !== 'terminated') {
+              terminationFailures.set(String(outcome.pid), {
+                status: result.status,
+                signal: null,
+                error: outcome.message || outcome.outcome,
               });
             }
           }
         };
         const terminateWindowsTree = async () => {
-          let pending = liveRecords(initial, tracked);
+          let pending = selectWindowsTerminationTargets(initial, tracked);
           for (let attempt = 0; attempt < 4; attempt++) {
             if (!pending.length) return;
-            await forceKillRemaining(pending);
+            await terminateVerifiedHandles(pending);
             await wait(50);
             const current = await refresh({ scanOwner: true });
             if (!current) throw new Error(`无法读取测试进程树：pid=${rootPid}`);
-            pending = liveRecords(current, tracked);
+            pending = selectWindowsTerminationTargets(current, tracked);
           }
           if (!pending.length) return;
           const survivors = pending.map(record => record.pid).join(',') || String(rootPid);
-          const failures = [...taskkillFailures.entries()]
+          const failures = [...terminationFailures.entries()]
             .map(([pid, failure]) =>
               `pid=${pid}:status=${failure.status ?? 'null'}/signal=${failure.signal ?? 'null'}:${failure.error}`)
             .join('; ');
@@ -375,7 +412,7 @@ export function trackProcessTree(rootPid, options = {}) {
             if (!late.length) return;
 
             if (process.platform === 'win32') {
-              await forceKillRemaining(late);
+              await terminateVerifiedHandles(late);
               const result = await waitForTrackedExit(processSnapshot, tracked, 2_000);
               if (result.alive.length || result.unreadable) {
                 const survivors = result.alive.map(record => record.pid).join(',')

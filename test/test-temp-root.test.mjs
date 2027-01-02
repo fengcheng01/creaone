@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { runCommandWithTempRoot } from '../scripts/run-tests-with-temp.mjs';
 import {
-  WINDOWS_PROCESS_SNAPSHOT_SCRIPT, runProcessCommand,
+  WINDOWS_PROCESS_SNAPSHOT_SCRIPT, WINDOWS_PROCESS_TERMINATION_SCRIPT,
+  runProcessCommand, selectWindowsTerminationTargets,
 } from '../scripts/test-process-tree.mjs';
 import {
   createTestRunTempRoot, measureDirectory, removeTestRunTempRoot, resolveTestTempBase, testTempEnvironment,
@@ -41,6 +42,10 @@ test('测试临时根目录按平台读取配置，CI 只使用 Runner 临时目
 
 test('进程快照命令分隔完整且命令执行不阻塞事件循环', async () => {
   assert.match(WINDOWS_PROCESS_SNAPSHOT_SCRIPT, /\$ErrorActionPreference\s*=\s*'SilentlyContinue';\s*Get-CimInstance/u);
+  assert.match(WINDOWS_PROCESS_TERMINATION_SCRIPT, /GetProcessById/u);
+  assert.match(WINDOWS_PROCESS_TERMINATION_SCRIPT, /ToUnixTimeMilliseconds/u);
+  assert.match(WINDOWS_PROCESS_TERMINATION_SCRIPT, /\.Kill\(\)/u);
+  assert.doesNotMatch(WINDOWS_PROCESS_TERMINATION_SCRIPT, /taskkill/iu);
   const source = readFileSync(new URL('../scripts/test-process-tree.mjs', import.meta.url), 'utf8');
   assert.doesNotMatch(source, /\bspawnSync\b/u, '进程扫描不得使用会阻塞事件循环的同步子进程');
 
@@ -58,6 +63,76 @@ test('进程快照命令分隔完整且命令执行不阻塞事件循环', async
   } finally {
     clearInterval(timer);
   }
+});
+
+test('Windows 终止目标在 PID 被无关进程复用后不会命中新进程', () => {
+  const original = {
+    pid: 4242, parentPid: 1, processGroupId: 0, state: '',
+    startTime: '2027-01-02T10:00:00.100Z', command: 'old-test-worker',
+  };
+  const sibling = {
+    pid: 4243, parentPid: 4242, processGroupId: 0, state: '',
+    startTime: '2027-01-02T10:00:00.200Z', command: 'old-detached-worker',
+  };
+  const reusedPid = {
+    ...original,
+    startTime: '2027-01-02T10:00:01.100Z',
+    command: 'unrelated-user-process',
+  };
+  const tracked = new Map([[original.pid, original], [sibling.pid, sibling]]);
+
+  assert.deepEqual(
+    selectWindowsTerminationTargets([reusedPid, sibling], tracked).map(record => record.pid),
+    [sibling.pid],
+    '同一 PID 的新进程不能进入终止列表，只有仍匹配原身份的进程可以继续终止',
+  );
+  assert.deepEqual(
+    selectWindowsTerminationTargets([], tracked),
+    [],
+    '原测试进程已经退出时不会仅凭旧 PID 再次发出终止指令',
+  );
+  assert.match(WINDOWS_PROCESS_TERMINATION_SCRIPT, /identity-mismatch/u,
+    '真实 Windows 终止命令还必须在取得进程句柄后再次核对启动时间');
+});
+
+test('Windows 终止命令只终止启动时间匹配的进程句柄', {
+  timeout: 15_000,
+  skip: process.platform !== 'win32' ? '仅在真实 Windows 进程句柄上验证' : false,
+}, async t => {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+  t.after(() => {
+    try { child.kill('SIGKILL'); } catch {}
+  });
+
+  const snapshotResult = await runProcessCommand(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_PROCESS_SNAPSHOT_SCRIPT],
+    { timeoutMs: 5_000 },
+  );
+  assert.equal(snapshotResult?.status, 0);
+  const parsedSnapshot = JSON.parse(snapshotResult.stdout);
+  const records = Array.isArray(parsedSnapshot) ? parsedSnapshot : [parsedSnapshot];
+  const record = records.find(item => Number(item.ProcessId) === child.pid);
+  assert.ok(record?.START, '应能从 Windows 进程快照取得子进程创建时间');
+
+  const terminate = startTime => runProcessCommand(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_PROCESS_TERMINATION_SCRIPT],
+    { input: JSON.stringify([{ pid: child.pid, startTime }]), timeoutMs: 5_000 },
+  );
+  const stale = await terminate(new Date(Date.parse(record.START) + 60_000).toISOString());
+  assert.equal(stale?.status, 0);
+  const staleResult = JSON.parse(stale.stdout);
+  assert.equal((Array.isArray(staleResult) ? staleResult : [staleResult])[0]?.outcome, 'identity-mismatch');
+  assert.doesNotThrow(() => process.kill(child.pid, 0), '创建时间不匹配时不得终止复用 PID 的进程');
+
+  const matched = await terminate(record.START);
+  assert.equal(matched?.status, 0);
+  const matchedResult = JSON.parse(matched.stdout);
+  assert.equal((Array.isArray(matchedResult) ? matchedResult : [matchedResult])[0]?.outcome, 'terminated');
 });
 
 test('每次运行使用唯一根目录，子环境互相隔离且清理不触碰同级目录', t => {
