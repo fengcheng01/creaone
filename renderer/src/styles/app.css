@@ -15980,7 +15980,7 @@ html[data-reduced-motion="on"] {
 
 /* 自动：柔和强调态 */
 .composer-collab-trigger.tone-auto {
-  border-color: rgba(52, 84, 197, 0.28);
+  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
   background: var(--accent-soft);
   color: var(--accent);
 }
@@ -15996,7 +15996,7 @@ html[data-reduced-motion="on"] {
 .composer-collab-trigger.tone-parallel {
   border-color: var(--accent);
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   font-weight: 600;
 }
 
@@ -16010,7 +16010,7 @@ html[data-reduced-motion="on"] {
   border-color: var(--border-hairline);
 }
 
-.composer-collab-trigger.tone-auto:disabled:hover { background: var(--accent-soft); border-color: rgba(52, 84, 197, 0.28); }
+.composer-collab-trigger.tone-auto:disabled:hover { background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 28%, transparent); }
 .composer-collab-trigger.tone-single:disabled:hover { background: var(--bg-muted); }
 .composer-collab-trigger.tone-parallel:disabled:hover { background: var(--accent); border-color: var(--accent); }
 
@@ -16019,10 +16019,9 @@ html[data-reduced-motion="on"] {
 .composer-scene-opt.collab-opt.active { background: var(--accent-soft); }
 .composer-scene-opt.collab-opt.tone-single.active { background: var(--bg-muted); }
 .composer-scene-opt.collab-opt.tone-single.active .scene-opt-title span:first-child { color: var(--text-secondary); }
-.composer-scene-opt.collab-opt.tone-parallel.active { background: rgba(52, 84, 197, 0.16); }
+.composer-scene-opt.collab-opt.tone-parallel.active { background: color-mix(in srgb, var(--accent) 16%, transparent); }
 
-html[data-theme="dark"] .composer-collab-trigger.tone-auto { border-color: rgba(126, 154, 255, 0.32); }
-html[data-theme="dark"] .composer-collab-trigger.tone-parallel { color: #10131a; }
+html[data-theme="dark"] .composer-collab-trigger.tone-auto { border-color: color-mix(in srgb, var(--accent) 32%, transparent); }
 
 /* 主 Agent 已结束而后台 Worker 仍在运行 */
 .background-workers {

@@ -1,49 +1,50 @@
-/* 对话工作台与编排共用的界面令牌
-   注意：bg/text/accent/border 一组变量当前被 workbench-slim.css 末尾的青绿工作台色板
-   以导入顺序覆盖（见该文件同名段注释）。青绿是否正式替换品牌色待 Tang 决策；
-   决策前改这组变量请改覆盖段、勿只改此处（改了不生效），本文件旧值保留作回退。 */
+/* 对话工作台与编排共用的界面令牌。
+   青绿为正式品牌色（2027-01-02 Tang 决策，P1-7）：全部语义 token 只在本文件
+   定义（浅/深两主题齐全），组件样式只消费 var()，不得再以覆盖层重定义；
+   组件局部变量（dag/ux/studio 前缀、布局宽度）留在各自组件文件。
+   自定义外观仅字体通道（--ui/--content/--code-font-* 由外观系统运行时注入）。 */
 
 :root {
   color-scheme: light;
 
-  /* 背景层级令牌（浅色主题） */
-  --bg-shell: #f5f5f5;
+  /* 背景层级令牌（浅色主题，青绿品牌色） */
+  --bg-shell: #f6f7f7;
   --bg-panel: #ffffff;
   --bg-elevated: #ffffff;
-  --bg-muted: #ededed;
+  --bg-muted: #eef1f2;
   --bg-selected: var(--bg-panel);
-  --chart-fill: rgba(52, 84, 197, 0.08);
-  --chart-bar: #dedede;
-  --bg-hover: rgba(24, 23, 21, 0.045);
+  --chart-fill: rgba(8, 120, 102, 0.08);
+  --chart-bar: #d3dbd8;
+  --bg-hover: rgba(30, 37, 43, 0.045);
 
   /* 边框令牌 */
-  --border-hairline: rgba(0, 0, 0, 0.075);
-  --border-strong: #dadada;
+  --border-hairline: #e6e8eb;
+  --border-strong: #d7dbdf;
 
   /* 文本层级令牌 */
-  --text-primary: #181818;
-  --text-secondary: #4e4e4e;
-  --text-muted: #666666;
+  --text-primary: #1e252b;
+  --text-secondary: #535e68;
+  --text-muted: #656e78;
 
-  /* 品牌与语义功能色 */
-  --accent: #3454c5;
-  --accent-soft: rgba(52, 84, 197, 0.07);
-  --accent-hover: #2744af;
-  --green: #237453;
-  --green-soft: rgba(29, 122, 86, 0.11);
-  --amber: #915a16;
-  --amber-soft: rgba(194, 120, 18, 0.12);
-  --red: #ac3935;
-  --red-soft: rgba(201, 59, 48, 0.11);
+  /* 品牌与语义功能色（green/amber/red 按青绿色系饱和度推导，soft 为同色低透明） */
+  --accent: #087866;
+  --accent-soft: #e4f3ef;
+  --accent-hover: #066656;
+  --green: #177245;
+  --green-soft: rgba(23, 114, 69, 0.11);
+  --amber: #8a5a12;
+  --amber-soft: rgba(138, 90, 18, 0.12);
+  --red: #ad3833;
+  --red-soft: rgba(173, 56, 51, 0.11);
   /* 实心语义底上的前景色（保证亮/暗模式 WCAG 对比度） */
   --on-accent: #ffffff;
   --on-green: #ffffff;
   --on-red: #ffffff;
 
   /* 阴影层次 */
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
-  --shadow-md: 0 4px 16px rgba(0, 0, 0, 0.06);
-  --shadow-lg: 0 20px 56px rgba(24, 23, 21, 0.16);
+  --shadow-sm: 0 1px 2px rgba(30, 37, 43, 0.04);
+  --shadow-md: 0 4px 16px rgba(30, 37, 43, 0.06);
+  --shadow-lg: 0 20px 56px rgba(30, 37, 43, 0.16);
 
   /* 字体栈（离线优雅回退系统字体） */
   --ui-font-size: 13.5px;
@@ -91,36 +92,36 @@
   --motion-shift-dialog: 6px;
 }
 
-/* 石墨暗色主题令牌（精密曜石三阶表面） */
+/* 深色主题令牌（青绿品牌色，深青灰三阶表面） */
 html[data-theme="dark"] {
   color-scheme: dark;
 
-  --bg-shell: #101010;
-  --bg-panel: #191919;
-  --bg-elevated: #242424;
-  --bg-muted: #292929;
+  --bg-shell: #15181b;
+  --bg-panel: #1b1e22;
+  --bg-elevated: #23272c;
+  --bg-muted: #2b3035;
   --bg-selected: var(--bg-muted);
-  --chart-fill: rgba(136, 165, 255, 0.14);
-  --chart-bar: #525252;
-  --bg-hover: rgba(236, 240, 250, 0.06);
-  --border-hairline: rgba(255, 255, 255, 0.08);
-  --border-strong: #404040;
-  --text-primary: #f5f5f5;
-  --text-secondary: #c9c9c9;
-  --text-muted: #a5a5a5;
-  --accent: #88a5ff;
-  --accent-soft: rgba(136, 165, 255, 0.1);
-  --accent-hover: #6389f5;
-  --green: #72bd95;
-  --green-soft: rgba(56, 201, 144, 0.14);
-  --amber: #e7aa4c;
-  --amber-soft: rgba(231, 170, 76, 0.14);
-  --red: #ef6a67;
-  --red-soft: rgba(239, 106, 103, 0.14);
+  --chart-fill: rgba(102, 214, 187, 0.14);
+  --chart-bar: #525c63;
+  --bg-hover: rgba(237, 242, 245, 0.06);
+  --border-hairline: #32373c;
+  --border-strong: #484f56;
+  --text-primary: #edf2f5;
+  --text-secondary: #b3bbc5;
+  --text-muted: #a5afba;
+  --accent: #66d6bb;
+  --accent-soft: #173831;
+  --accent-hover: #9ae6d4;
+  --green: #63c98d;
+  --green-soft: rgba(99, 201, 141, 0.14);
+  --amber: #e3a94e;
+  --amber-soft: rgba(227, 169, 78, 0.14);
+  --red: #ef7268;
+  --red-soft: rgba(239, 114, 104, 0.14);
   /* 暗色高亮度实心底使用深色文字 */
-  --on-accent: #0e1426;
-  --on-green: #07261a;
-  --on-red: #240909;
+  --on-accent: #06231d;
+  --on-green: #06231a;
+  --on-red: #2a0d0b;
   --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.30);
   --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.44);
   --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.66);

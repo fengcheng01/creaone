@@ -2,7 +2,7 @@
  * CreaOne 工作台、设置中心与模型交互统一轻量化样式表。
  *
  * 设计约束：
- * - 全部沿用 tokens.css 的浅色 / 石墨暗色变量与三套用户字体通道；
+ * - 全部沿用 tokens.css 的青绿品牌色浅/深主题变量与三套用户字体通道；
  * - 统一 4/8px 间距网格、轻分隔线与克制圆角，减少大卡片和重复按钮；
  * - 不修改原 app.css / navigation.css / workbench.css 的核心布局契约。
  */
@@ -1769,38 +1769,6 @@ html[data-theme="dark"] .prov-row.active {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
-/* 工作台共享色板（青绿提案，覆盖 tokens.css 同名变量，靠导入顺序胜出）。
-   青绿是否正式替换品牌色待 Tang 决策（P1-7）：决策前保持现状、勿扩大覆盖范围；
-   若确认替换，应把整套语义 token（含 --on-accent/amber/red/green）迁回 tokens.css
-   并删除本段；若否决，删除本段即回退 tokens.css 旧色。自定义外观仅字体通道，不受影响。 */
-:root {
-  --bg-shell: #f6f7f7;
-  --bg-panel: #fff;
-  --bg-muted: #eef1f2;
-  --text-primary: #1e252b;
-  --text-secondary: #535e68;
-  --text-muted: #656e78;
-  --accent: #087866;
-  --accent-hover: #066656;
-  --accent-soft: #e4f3ef;
-  --border-hairline: #e6e8eb;
-  --border-strong: #d7dbdf;
-}
-html[data-theme="dark"] {
-  --bg-shell: #15181b;
-  --bg-panel: #1b1e22;
-  --bg-elevated: #23272c;
-  --bg-muted: #2b3035;
-  --text-primary: #edf2f5;
-  --text-secondary: #b3bbc5;
-  --text-muted: #a5afba;
-  --accent: #66d6bb;
-  --accent-hover: #9ae6d4;
-  --accent-soft: #173831;
-  --border-hairline: #32373c;
-  --border-strong: #484f56;
-}
-
 /* 顶部导航在所有窗口尺寸保持纯图标（Tang 指定），含义靠 tooltip 与 aria-label；
    侧栏操作名常显，不再按窗口高度开关，避免拖动高度时布局跳变。 */
 .nav-caption { display: none; }

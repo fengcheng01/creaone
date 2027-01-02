@@ -15,7 +15,7 @@ const read = (rel) => readFileSync(join(root, rel), "utf8");
 test("tokens.css 亮/暗双模式均定义实底语义前景色令牌", () => {
   const tokens = read("src/styles/tokens.css");
   assert.match(tokens, /:root\s*\{[\s\S]*--on-accent:\s*#ffffff;[\s\S]*--on-green:\s*#ffffff;[\s\S]*--on-red:\s*#ffffff;/);
-  assert.match(tokens, /html\[data-theme="dark"\]\s*\{[\s\S]*--on-accent:\s*#0e1426;[\s\S]*--on-green:\s*#07261a;[\s\S]*--on-red:\s*#240909;/);
+  assert.match(tokens, /html\[data-theme="dark"\]\s*\{[\s\S]*--on-accent:\s*#06231d;[\s\S]*--on-green:\s*#06231a;[\s\S]*--on-red:\s*#2a0d0b;/);
 });
 
 test("app.css 不再引用未定义变量且不再残留旧品牌橙红色", () => {
