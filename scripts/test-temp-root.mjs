@@ -70,5 +70,12 @@ export function measureDirectory(root) {
 }
 
 export function removeTestRunTempRoot(root) {
-  rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  rmSync(root, {
+    recursive: true,
+    force: true,
+    // Windows 在测试进程退出后仍可能短暂持有日志、数据库或 Chromium 文件句柄。
+    // 仅重试文件系统释放窗口，不放宽测试命令自身的超时。
+    maxRetries: process.platform === 'win32' ? 20 : 5,
+    retryDelay: 100,
+  });
 }

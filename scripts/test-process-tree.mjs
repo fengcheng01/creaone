@@ -1,6 +1,15 @@
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 
 const defaultPollMs = 200;
+const processSnapshotTimeoutMs = 5_000;
+const maxProcessSnapshotBytes = 8 * 1024 * 1024;
+
+export const WINDOWS_PROCESS_SNAPSHOT_SCRIPT = [
+  "$ErrorActionPreference = 'SilentlyContinue'",
+  "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine," +
+    "@{Name='START';Expression={ if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString('o') } else { '' } }} | " +
+    "ConvertTo-Json -Compress",
+].join('; ');
 
 function wait(milliseconds) {
   return new Promise(resolvePromise => setTimeout(resolvePromise, milliseconds));
@@ -18,21 +27,64 @@ function normalizeProcess(record) {
   };
 }
 
-function processSnapshot() {
-  if (process.platform === 'win32') {
-    const script = [
-      "$ErrorActionPreference='SilentlyContinue'",
-      "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine," +
-        "@{Name='START';Expression={$_.CreationDate.ToUniversalTime().ToString('o')}} |",
-      'ConvertTo-Json -Compress',
-    ].join(' ');
-    const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-      encoding: 'utf8',
-      timeout: 5_000,
-      maxBuffer: 8 * 1024 * 1024,
+export function runProcessCommand(command, args, options = {}) {
+  const timeoutMs = options.timeoutMs ?? processSnapshotTimeoutMs;
+  const maxBytes = options.maxBytes ?? maxProcessSnapshotBytes;
+  const input = options.input;
+  return new Promise(resolveResult => {
+    const child = spawn(command, args, {
+      env: options.env ?? process.env,
+      stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
-    if (result.status !== 0 || !result.stdout.trim()) return null;
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let timer;
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolveResult(result);
+    };
+    const append = (current, chunk) => {
+      if (current.length + chunk.length > maxBytes) {
+        child.kill();
+        finish(null);
+        return current;
+      }
+      return current + chunk;
+    };
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', chunk => {
+      if (!settled) stdout = append(stdout, chunk);
+    });
+    child.stderr?.on('data', chunk => {
+      if (!settled) stderr = append(stderr, chunk);
+    });
+    child.once('error', () => finish(null));
+    child.once('close', (status, signal) => finish({
+      status: status ?? (signal ? null : 1),
+      signal: signal ?? null,
+      stdout,
+      stderr,
+    }));
+    timer = setTimeout(() => {
+      child.kill();
+      finish(null);
+    }, timeoutMs);
+    if (input !== undefined) child.stdin?.end(input);
+  });
+}
+
+async function processSnapshot() {
+  if (process.platform === 'win32') {
+    const result = await runProcessCommand(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_PROCESS_SNAPSHOT_SCRIPT],
+    );
+    if (!result || result.status !== 0 || !result.stdout.trim()) return null;
     try {
       const parsed = JSON.parse(result.stdout);
       return (Array.isArray(parsed) ? parsed : [parsed]).map(normalizeProcess);
@@ -40,13 +92,10 @@ function processSnapshot() {
       return null;
     }
   }
-  const result = spawnSync('ps', ['-axo', 'pid=,ppid=,pgid=,stat=,etime=,lstart=,command='], {
-    encoding: 'utf8',
-    timeout: 5_000,
-    maxBuffer: 8 * 1024 * 1024,
+  const result = await runProcessCommand('ps', ['-axo', 'pid=,ppid=,pgid=,stat=,etime=,lstart=,command='], {
     env: { ...process.env, LC_ALL: 'C' },
   });
-  if (result.status !== 0) return null;
+  if (!result || result.status !== 0) return null;
   return result.stdout.split(/\r?\n/u).flatMap(line => {
     const match = line.match(
       /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(\S+\s+\S+\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/u,
@@ -63,7 +112,7 @@ function processSnapshot() {
   });
 }
 
-function ownerProcessIds(ownerToken) {
+async function ownerProcessIds(ownerToken) {
   if (!ownerToken || process.platform === 'win32') return new Set();
   const marker = `CREAONE_TEST_PROCESS_OWNER=${ownerToken}`;
   const script = [
@@ -73,14 +122,11 @@ function ownerProcessIds(ownerToken) {
     "| awk '{print $1}'",
     '|| true',
   ].join(' ');
-  const result = spawnSync('sh', ['-c', script], {
-    encoding: 'utf8',
-    timeout: 5_000,
-    maxBuffer: 8 * 1024 * 1024,
+  const result = await runProcessCommand('sh', ['-c', script], {
     input: `${marker}\n`,
     env: { ...process.env, LC_ALL: 'C' },
   });
-  if (result.status !== 0) return new Set();
+  if (!result || result.status !== 0) return new Set();
   return new Set(result.stdout.split(/\r?\n/u).flatMap(line => {
     const match = line.match(/^\s*(\d+)\b/u);
     return match ? [Number(match[1])] : [];
@@ -137,7 +183,7 @@ function relatedProcesses(snapshot, roots, processGroups) {
 async function waitForTrackedExit(snapshotFn, tracked, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   while (true) {
-    const snapshot = snapshotFn();
+    const snapshot = await snapshotFn();
     if (!snapshot) {
       if (Date.now() >= deadline) return { alive: [...tracked.values()], unreadable: true };
     } else {
@@ -168,12 +214,16 @@ export function trackProcessTree(rootPid, options = {}) {
   let rootIdentity = null;
   let termination = null;
   let timer = null;
+  let pollInFlight = false;
+  let refreshChain = Promise.resolve();
 
   const currentRoot = snapshot => snapshot.find(record => record.pid === rootPid);
-  const refresh = ({ scanOwner = false } = {}) => {
-    const snapshot = processSnapshot();
+  const refreshOnce = async ({ scanOwner = false } = {}) => {
+    const [snapshot, ownedPids] = await Promise.all([
+      processSnapshot(),
+      scanOwner ? ownerProcessIds(ownerToken) : Promise.resolve(new Set()),
+    ]);
     if (!snapshot) return null;
-    const ownedPids = scanOwner ? ownerProcessIds(ownerToken) : new Set();
     if (!rootIdentity) {
       const root = currentRoot(snapshot);
       if (root) {
@@ -210,10 +260,26 @@ export function trackProcessTree(rootPid, options = {}) {
     }
     return snapshot;
   };
+  const refresh = (options = {}) => {
+    const next = refreshChain
+      .catch(() => undefined)
+      .then(() => refreshOnce(options));
+    refreshChain = next.catch(() => undefined);
+    return next;
+  };
 
   const startTimer = () => {
-    refresh();
-    timer = setInterval(refresh, pollMs);
+    const poll = () => {
+      if (pollInFlight || termination) return;
+      pollInFlight = true;
+      void refresh()
+        .catch(() => undefined)
+        .finally(() => {
+          pollInFlight = false;
+        });
+    };
+    poll();
+    timer = setInterval(poll, pollMs);
     timer.unref?.();
   };
 
@@ -221,29 +287,27 @@ export function trackProcessTree(rootPid, options = {}) {
     if (termination) return termination;
     termination = (async () => {
       try {
-        const initial = refresh({ scanOwner: true });
+        const initial = await refresh({ scanOwner: true });
         if (!initial) throw new Error(`无法读取测试进程树：pid=${rootPid}`);
         const live = liveRecords(initial, tracked);
         if (!live.length) return;
 
-        const taskkill = (pid, tree = false) => spawnSync('taskkill.exe', [
-          '/PID', String(pid), ...(tree ? ['/T'] : []), '/F',
-        ], {
-          encoding: 'utf8',
-          timeout: 10_000,
-          windowsHide: true,
-        });
+        const taskkill = async (pid, tree = false) => {
+          await runProcessCommand('taskkill.exe', [
+            '/PID', String(pid), ...(tree ? ['/T'] : []), '/F',
+          ], { timeoutMs: 10_000 });
+        };
         const reapLateOwnedProcesses = async () => {
           for (let attempt = 0; attempt < 3; attempt++) {
-            const snapshot = refresh({ scanOwner: true });
+            const snapshot = await refresh({ scanOwner: true });
             if (!snapshot) throw new Error(`无法读取测试进程树：pid=${rootPid}`);
             const late = liveRecords(snapshot, tracked);
             if (!late.length) return;
 
             if (process.platform === 'win32') {
-              if (late.some(record => record.pid === rootPid)) taskkill(rootPid, true);
+              if (late.some(record => record.pid === rootPid)) await taskkill(rootPid, true);
               for (const record of late) {
-                if (record.pid !== rootPid) taskkill(record.pid);
+                if (record.pid !== rootPid) await taskkill(record.pid);
               }
               const result = await waitForTrackedExit(processSnapshot, tracked, 2_000);
               if (result.alive.length || result.unreadable) {
@@ -268,7 +332,7 @@ export function trackProcessTree(rootPid, options = {}) {
             let stableRounds = 0;
             while (stableRounds < 3) {
               const before = lateStopped.size;
-              const current = refresh({ scanOwner: true });
+              const current = await refresh({ scanOwner: true });
               if (!current) throw new Error(`无法读取测试进程树：pid=${rootPid}`);
               stopLate(relatedProcesses(
                 current,
@@ -291,9 +355,9 @@ export function trackProcessTree(rootPid, options = {}) {
         };
 
         if (process.platform === 'win32') {
-          if (live.some(record => record.pid === rootPid)) taskkill(rootPid, true);
+          if (live.some(record => record.pid === rootPid)) await taskkill(rootPid, true);
           for (const record of live) {
-            if (record.pid !== rootPid) taskkill(record.pid);
+            if (record.pid !== rootPid) await taskkill(record.pid);
           }
           const result = await waitForTrackedExit(processSnapshot, tracked, 2_000);
           if (result.alive.length || result.unreadable) {
@@ -318,7 +382,7 @@ export function trackProcessTree(rootPid, options = {}) {
         let stableRounds = 0;
         while (stableRounds < 3) {
           const before = stopped.size;
-          const snapshot = refresh();
+          const snapshot = await refresh();
           if (!snapshot) throw new Error(`无法读取测试进程树：pid=${rootPid}`);
           stop(relatedProcesses(snapshot, liveRecords(snapshot, tracked), processGroups));
           stableRounds = stopped.size === before ? stableRounds + 1 : 0;
@@ -329,7 +393,7 @@ export function trackProcessTree(rootPid, options = {}) {
         for (const record of stopped.values()) signalProcess(record.pid, 'SIGCONT');
         let result = await waitForTrackedExit(processSnapshot, stopped, 1_000);
         if (result.alive.length) {
-          refresh();
+          await refresh();
           for (const record of stopped.values()) signalProcess(record.pid, 'SIGKILL');
           result = await waitForTrackedExit(processSnapshot, stopped, 2_000);
         }

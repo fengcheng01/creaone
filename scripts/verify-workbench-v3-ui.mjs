@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { app, BrowserWindow, ipcMain } from "electron";
@@ -8,9 +8,16 @@ import { Store } from "../electron/dist/src/storage/db.js";
 import { ExchangeRateService } from "../electron/dist/src/runtime/exchange-rate-service.js";
 import { ModelsDevCatalog } from "../electron/dist/src/runtime/models-dev-catalog.js";
 import { startRuntime } from "../electron/dist/src/runtime/server.js";
+import { removeTestRunTempRoot } from "./test-temp-root.mjs";
 
-const home = realpathSync.native(mkdtempSync(join(tmpdir(), "creaone-workbench-v3-ui-")));
-const screenshot = suffix => `/tmp/creaone-workbench-v3-${suffix}.png`;
+const suppliedHome = process.env.CREAONE_WORKBENCH_V3_HOME?.trim();
+const home = realpathSync.native(
+  suppliedHome || mkdtempSync(join(tmpdir(), "creaone-workbench-v3-ui-")),
+);
+const ownsHome = !suppliedHome;
+const screenshotDirectory = join(home, "screenshots");
+mkdirSync(screenshotDirectory, { recursive: true });
+const screenshot = suffix => join(screenshotDirectory, `creaone-workbench-v3-${suffix}.png`);
 app.setPath("userData", home);
 app.setPath("sessionData", home);
 app.on("window-all-closed", () => {});
@@ -75,6 +82,14 @@ function deferredRuntimeFixtures() {
 }
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+async function waitForAnimationFrames(win, count = 2) {
+  await evaluate(win, `(async () => {
+    for (let index = 0; index < ${count}; index++) {
+      await new Promise(requestAnimationFrame);
+    }
+  })()`);
+}
 
 async function evaluate(win, expression) {
   return win.webContents.executeJavaScript(expression, true);
@@ -535,7 +550,8 @@ void app.whenReady().then(async () => {
   }
 
   win = new BrowserWindow({
-    show: false,
+    // Windows 隐藏窗口会降低动画与截图帧调度稳定性；验收窗口在 Windows 上保持可见。
+    show: process.platform === "win32",
     width: 1280,
     height: 800,
     useContentSize: true,
@@ -563,6 +579,7 @@ void app.whenReady().then(async () => {
   await setTheme(win, "light");
   await openAssistant(win);
   await sleep(500);
+  await waitForAnimationFrames(win, 3);
   await win.webContents.capturePage().then(image => image.toPNG())
     .then(buffer => writeFileSync(screenshot("light"), buffer));
   await commandPalettePass(win, "浅色", { full: true });
@@ -586,6 +603,7 @@ void app.whenReady().then(async () => {
   })()`);
   await waitFor(win, 'document.querySelector(".cmdk-item.is-selected")', "深色命令搜索结果未出现");
   await sleep(260);
+  await waitForAnimationFrames(win, 3);
   await win.webContents.capturePage().then(image => image.toPNG())
     .then(buffer => writeFileSync(screenshot("dark-command"), buffer));
   await evaluate(win, `document.querySelector(".cmdk-dialog").dispatchEvent(
@@ -607,7 +625,7 @@ void app.whenReady().then(async () => {
     botRapidSwitchesPerTheme: 32,
     badgeTransitions: ["0→9", "9→10"],
     narrowWindowZoom: "860x640 @ 125%",
-    screenshots: [screenshot("light"), screenshot("dark-command")],
+    screenshotsCaptured: 2,
     fixtureRequests: fixtures.counts(),
   }, null, 2));
 }).catch(error => {
@@ -615,7 +633,11 @@ void app.whenReady().then(async () => {
   process.exitCode = 1;
 }).finally(async () => {
   try {
-    win?.destroy();
+    if (win && !win.isDestroyed()) {
+      const closed = new Promise(resolveClosed => win.once("closed", resolveClosed));
+      win.destroy();
+      await Promise.race([closed, sleep(3_000)]);
+    }
   } catch (error) {
     console.error("销毁 Electron 验证窗口失败", error);
     process.exitCode = 1;
@@ -626,11 +648,13 @@ void app.whenReady().then(async () => {
     console.error("关闭验证 Runtime 失败", error);
     process.exitCode = 1;
   }
-  try {
-    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  } catch (error) {
-    console.error("清理验证临时目录失败", error);
-    process.exitCode = 1;
+  if (ownsHome) {
+    try {
+      removeTestRunTempRoot(home);
+    } catch (error) {
+      console.error("清理验证临时目录失败", error);
+      process.exitCode = 1;
+    }
   }
   app.exit(process.exitCode ?? 0);
 });

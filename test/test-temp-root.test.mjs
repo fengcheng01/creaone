@@ -6,6 +6,9 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { runCommandWithTempRoot } from '../scripts/run-tests-with-temp.mjs';
 import {
+  WINDOWS_PROCESS_SNAPSHOT_SCRIPT, runProcessCommand,
+} from '../scripts/test-process-tree.mjs';
+import {
   createTestRunTempRoot, measureDirectory, removeTestRunTempRoot, resolveTestTempBase, testTempEnvironment,
 } from '../scripts/test-temp-root.mjs';
 
@@ -34,6 +37,27 @@ test('测试临时根目录按平台读取配置，CI 只使用 Runner 临时目
   assert.equal(windowsEnvironment.CREAONE_TEST_TMP_ROOT, 'D:\\isolated-run');
   const ownedEnvironment = testTempEnvironment('/isolated-run', {}, 'darwin', { ownerToken: 'fixture-owner' });
   assert.equal(ownedEnvironment.CREAONE_TEST_PROCESS_OWNER, 'fixture-owner');
+});
+
+test('进程快照命令分隔完整且命令执行不阻塞事件循环', async () => {
+  assert.match(WINDOWS_PROCESS_SNAPSHOT_SCRIPT, /\$ErrorActionPreference\s*=\s*'SilentlyContinue';\s*Get-CimInstance/u);
+  const source = readFileSync(new URL('../scripts/test-process-tree.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(source, /\bspawnSync\b/u, '进程扫描不得使用会阻塞事件循环的同步子进程');
+
+  let ticks = 0;
+  const timer = setInterval(() => {
+    ticks += 1;
+  }, 10);
+  try {
+    const result = await runProcessCommand(process.execPath, [
+      '-e', 'setTimeout(() => process.stdout.write("snapshot-ready"), 120)',
+    ], { timeoutMs: 2_000 });
+    assert.equal(result?.status, 0);
+    assert.equal(result?.stdout, 'snapshot-ready');
+    assert.ok(ticks >= 3, `异步子进程执行期间事件循环只推进了 ${ticks} 次`);
+  } finally {
+    clearInterval(timer);
+  }
 });
 
 test('每次运行使用唯一根目录，子环境互相隔离且清理不触碰同级目录', t => {
@@ -333,7 +357,12 @@ test('测试命令超时会回收独立子进程后再清理临时目录', { tim
   assert.deepEqual(result.storage.remaining, { directories: 0, files: 0, bytes: 0 });
 });
 
-test('终止回调新建的独立子进程也会在删除目录前按归属标记回收', { timeout: 15_000 }, async t => {
+test('终止回调新建的独立子进程也会在删除目录前按归属标记回收', {
+  timeout: 15_000,
+  skip: process.platform === 'win32'
+    ? 'Windows taskkill /F 不运行 POSIX SIGTERM 回调，独立子进程回收由取消、超时与退出用例覆盖'
+    : false,
+}, async t => {
   const { base, env } = isolatedBase(t);
   const script = createSignalSpawnProbe(base);
   const marker = join(base, 'signal-spawn-marker.txt');
