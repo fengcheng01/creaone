@@ -64,25 +64,52 @@ const SEARCH_ALIASES: Partial<Record<SettingsTabType, string>> = {
   about: "检查更新 下载"
 };
 
-/** 跳页后定位到设置项：找内容区最小的含锚点文案元素，滚动、高亮并聚焦其控件。 */
-function highlightSettingsAnchor(anchor: string, attempts = 0) {
+/**
+ * 跳页后按稳定设置项 ID 定位：先自动展开所属折叠区域（details 或
+ * aria-controls 控制的 hidden 区，如外观「高级」），等展开渲染后再
+ * 滚动、高亮并聚焦命中控件；不靠文案猜测位置。
+ */
+function locateSettingsItem(settingId: string, attempts = 0) {
   const body = document.querySelector(".settings-dialog .modal-body");
-  const candidates = body
-    ? Array.from(body.querySelectorAll<HTMLElement>("*")).filter(el =>
-        el.children.length <= 3 && el.textContent?.includes(anchor))
-    : [];
-  const target = candidates.sort((a, b) =>
-    (a.textContent?.length ?? 0) - (b.textContent?.length ?? 0))[0];
-  if (!target) {
-    if (attempts < 10) window.setTimeout(() => highlightSettingsAnchor(anchor, attempts + 1), 60);
+  const target = body?.querySelector<HTMLElement>(
+    `[data-setting-id="${CSS.escape(settingId)}"]`,
+  );
+  if (!body || !target) {
+    if (attempts < 10) window.setTimeout(() => locateSettingsItem(settingId, attempts + 1), 60);
+    return;
+  }
+  let expanded = false;
+  for (let el = target.parentElement; el && el !== body; el = el.parentElement) {
+    if (el instanceof HTMLDetailsElement && !el.open) {
+      el.open = true;
+      expanded = true;
+    }
+    if (el.hidden && el.id) {
+      const toggle = body.querySelector<HTMLElement>(
+        `[aria-controls="${CSS.escape(el.id)}"][aria-expanded="false"]`,
+      );
+      if (toggle) {
+        toggle.click();
+        expanded = true;
+      }
+    }
+  }
+  if (expanded && attempts < 10) {
+    window.setTimeout(() => locateSettingsItem(settingId, attempts + 1), 60);
     return;
   }
   target.scrollIntoView({ block: "center" });
   target.classList.add("settings-search-highlight");
   window.setTimeout(() => target.classList.remove("settings-search-highlight"), 2400);
-  const focusable = target.matches("button, input, select, textarea, [tabindex]")
-    ? target
-    : target.querySelector<HTMLElement>("button, input, select, textarea, [tabindex]");
+  // 优先聚焦输入类控件本身（如字号数字框），其次才是行内按钮。
+  const candidates = target.matches("button, input, select, textarea, [tabindex]")
+    ? [target]
+    : [
+        ...target.querySelectorAll<HTMLElement>("input:not([type=hidden]), select, textarea"),
+        ...target.querySelectorAll<HTMLElement>("button, [tabindex]"),
+      ];
+  const focusable = candidates.find(el =>
+    !el.hasAttribute("disabled") && el.getClientRects().length > 0);
   focusable?.focus({ preventScroll: true });
 }
 
@@ -118,21 +145,21 @@ export const SettingsModal: React.FC = () => {
       if (await confirmDiscardUnsavedChanges("settings")) closeSettings();
     });
   };
-  const requestTab = async (next: SettingsTabType, anchor?: string) => {
+  const requestTab = async (next: SettingsTabType, settingId?: string) => {
     if (next === settingsTab) {
       setQuery("");
-      if (anchor) highlightSettingsAnchor(anchor);
+      if (settingId) locateSettingsItem(settingId);
       return;
     }
     await leaveGateRef.current.run(async () => {
       if (await confirmDiscardUnsavedChanges("settings")) {
         setSettingsTab(next);
         setQuery("");
-        if (anchor) window.setTimeout(() => highlightSettingsAnchor(anchor), 60);
+        if (settingId) window.setTimeout(() => locateSettingsItem(settingId), 60);
       }
     });
   };
-  const requestItem = (item: SettingsSearchItem) => void requestTab(item.tab, item.anchor);
+  const requestItem = (item: SettingsSearchItem) => void requestTab(item.tab, item.id);
 
   const matches = MODAL_TABS.filter(tab =>
     [tab.label, MODAL_TAB_DESCS[tab.id], SEARCH_ALIASES[tab.id]].join(" ").toLowerCase().includes(query.trim().toLowerCase()));

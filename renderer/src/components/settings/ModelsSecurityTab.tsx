@@ -1373,7 +1373,7 @@ export const ModelsSecurityTab: React.FC = () => {
     <>
       <section className="sg-section">
         <div className="sg-title">引擎与会话</div>
-        <div className="sg-row">
+        <div className="sg-row" data-setting-id="default-engine">
           <div className="sg-info">
             <div className="sg-label">
               <span>默认引擎</span>
@@ -1407,7 +1407,7 @@ export const ModelsSecurityTab: React.FC = () => {
 
       <section className="sg-section">
         <div className="sg-title">安全与权限</div>
-        <div className="sg-row is-column">
+        <div className="sg-row is-column" data-setting-id="approval-policy">
           <div className="sg-row-top">
             <div className="sg-info">
               <div className="sg-label">
@@ -1505,7 +1505,7 @@ export const ModelsSecurityTab: React.FC = () => {
             </label>
           </div>
         </div>
-        <form className="sg-row is-column" onSubmit={(event) => void handleSaveTrayLowMemory(event)}>
+        <form className="sg-row is-column" data-setting-id="tray-low-memory" onSubmit={(event) => void handleSaveTrayLowMemory(event)}>
           <div className="sg-row-top">
             <div className="sg-info">
               <div className="sg-label">
@@ -1622,7 +1622,7 @@ export const ModelsSecurityTab: React.FC = () => {
           )}
         </div>
 
-        <div style={{ paddingTop: 12 }}>
+        <div style={{ paddingTop: 12 }} data-setting-id="database-storage">
           <DatabaseStorage />
         </div>
 
@@ -1906,7 +1906,7 @@ export const ModelsSecurityTab: React.FC = () => {
   return (
     <>
       {/* 顶部工具条 */}
-      <div className="models-toolbar-row">
+      <div className="models-toolbar-row" data-setting-id="model-api-key">
         <span className="models-toolbar-note">
           API Key 在本机加密保存；本地网关可留空。
         </span>

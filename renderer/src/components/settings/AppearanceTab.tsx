@@ -20,10 +20,11 @@ const sizeDescriptions = {
   code: "调整聊天、文件预览和差异视图中的代码字号"
 };
 
-function Row({ label, description, status, note, children }: {
-  label: string; description: string; status?: FontAvailability; note?: ReactNode; children: ReactNode;
+function Row({ label, description, status, note, settingId, children }: {
+  label: string; description: string; status?: FontAvailability; note?: ReactNode;
+  settingId?: string; children: ReactNode;
 }) {
-  return <div className="ap-row">
+  return <div className="ap-row" data-setting-id={settingId}>
     <div className="ap-info">
       <div>{label}
         {status === "missing" && <span className="ap-badge missing">未安装，已回退</span>}
@@ -55,7 +56,8 @@ function SizeControl({ channel, value, change }: {
     setDraft(null);
     change(clampFontSize(channel, raw).value);
   }
-  return <Row label={label} description={sizeDescriptions[channel] + "（" + min + "–" + max + " px）"}>
+  const settingId = { ui: "ui-font-size", content: "content-font-size", code: undefined }[channel];
+  return <Row label={label} settingId={settingId} description={sizeDescriptions[channel] + "（" + min + "–" + max + " px）"}>
     <div className="ap-size">
       <button type="button" aria-label={"减小" + label} disabled={value <= min} onClick={() => commit(value - step)}><Minus size={13} /></button>
       <input type="number" aria-label={label} min={min} max={max} step={step} inputMode="decimal"
@@ -142,7 +144,7 @@ export function AppearanceTab() {
         <Segments label="选择要编辑的主题配置" options={themeNames} value={theme}
           change={themePreference => setAppearance(prev => ({ ...prev, themePreference }))} />
       </div>}
-      <Row label="外观主题" description="选择浅色、深色或跟随系统">
+      <Row label="外观主题" settingId="appearance-theme" description="选择浅色、深色或跟随系统">
         <Segments label="外观主题" options={{ system: "系统", ...themeNames }} value={appearance.themePreference}
           change={themePreference => setAppearance(prev => ({ ...prev, themePreference }))} />
       </Row>
@@ -156,7 +158,7 @@ export function AppearanceTab() {
         {(["ui", "content", "code"] as const).map(channel =>
           <SizeControl key={mode + channel} channel={channel} value={profile[`${channel}FontSize`]}
             change={value => edit({ [`${channel}FontSize`]: value })} />)}
-        <Row label="减少动态效果" description="减少动画效果或跟随系统">
+        <Row label="减少动态效果" settingId="reduced-motion" description="减少动画效果或跟随系统">
           <Segments label="减少动态效果" options={{ system: "系统", on: "开启", off: "关闭" }} value={appearance.reducedMotion}
             change={reducedMotion => setAppearance(prev => ({ ...prev, reducedMotion }))} />
         </Row>

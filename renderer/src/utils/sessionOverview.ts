@@ -33,6 +33,8 @@ export interface SessionOverviewState {
   stopping?: boolean;
   /** 已完成但结果尚未核验（交付卡 unverified）。 */
   unverified?: boolean;
+  /** 活动数据已过期（活动接口请求失败/离线）：旧快照状态按未知处理，不误导为确定结论。 */
+  activityStale?: boolean;
 }
 
 /**
@@ -42,7 +44,7 @@ export interface SessionOverviewState {
  */
 export function sessionOverviewStatus(state: SessionOverviewState) {
   if (state.handoff) return "待接管";
-  if (!state.synced) return "待核对 · 状态未同步";
+  if (!state.synced || state.activityStale) return "待核对 · 状态未同步";
   if (state.recoveryCount) return "待核对";
   if (state.approvals) return "待审批";
   if (state.activityStatus === "failed") return "失败";

@@ -1,4 +1,4 @@
-import { useSessionActivity } from "./TaskCenter";
+import { useSessionActivity, useTaskActivityState } from "./TaskCenter";
 import { overviewStatusTone, sessionOverviewStatus } from "../utils/sessionOverview";
 /**
  * 右侧按需上下文面板组件
@@ -10,6 +10,7 @@ import { overviewStatusTone, sessionOverviewStatus } from "../utils/sessionOverv
 
 import { resolvePermissionModeMeta } from "../utils/permissions";
 import { focusAdjacentButton } from "../utils/buttonNavigation";
+import { restoreFocusAfterRender } from "../utils/keyboardLayers";
 import { WorktreeActions } from "./WorktreeActions";
 import { ChangePath, RelatedFiles, WorkflowOverview } from "./WorkflowOverview";
 import { WorkflowIcon } from "./ui/WorkflowIcon";
@@ -63,11 +64,13 @@ import { useCostDisplay } from "../hooks/useCostDisplay";
 import { formatMultiCurrencyCostSummary } from "../utils/costFormat";
 import { useSessionScopedState, isBoolean, isFiniteInteger, isSortState, isString } from "../hooks/useSessionScopedState";
 import {
+  isUserConfiguredSceneDefault,
   readSessionPanelState,
   reconcileScopedCollectionIndex,
   resolveFirstVisitRightTab,
   writeSessionPanelState,
 } from "../utils/sessionWorkspaceState";
+import { BUILTIN_SCENES, resolveSceneMeta } from "../types/contract";
 import {
   isTableFilterPresets,
   upsertTableFilterPreset,
@@ -199,7 +202,9 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
     orchestrationProfile,
     approveWorkflow,
     openOrchestratorStudio,
-    createSession
+    createSession,
+    scenes,
+    storageRequest
   } = useWorkbench();
   const costDisplay = useCostDisplay();
   useEffect(() => {
@@ -214,6 +219,8 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
 
   const synced = runtimeStatus === "online" && !loadingSessionData && approvalLoadState === "ready";
   const activity = useSessionActivity(activeSession?.id ?? "");
+  // 与侧栏同源的新鲜度：活动接口失败/离线时旧快照按未知处理，概览明确标记未同步。
+  const { stale: activityStale } = useTaskActivityState();
   const overviewStatus = sessionOverviewStatus({
     recoveryCount: activity?.recoveryCount ?? 0,
     handoff: Boolean(browserState?.handoffRequired),
@@ -224,10 +231,11 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
     activityStatus: activity?.status,
     stopping: isStopping,
     unverified: deliveryCard.status === "unverified",
+    activityStale,
   });
-  const overviewFailureLabel = synced && activity?.status === "failed"
+  const overviewFailureLabel = synced && !activityStale && activity?.status === "failed"
     ? "查看失败原因"
-    : synced && activity?.status === "interrupted" ? "查看中断原因" : undefined;
+    : synced && !activityStale && activity?.status === "interrupted" ? "查看中断原因" : undefined;
   const openOverviewFailure = () => {
     if (overlay) toggleRightPanel();
     requestAnimationFrame(() => {
@@ -332,9 +340,22 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
       localStorage, stateSessionId, "right-tab", null,
       (value): value is RightTabType | null => value === null || isRightTab(value),
     );
-    // 首次访问落概览（产品默认值），不继承上个会话标签、也不落盘冒充本会话选择；
-    // 用户手动切换后才由下方 effect 按会话保存。
-    setRightTab(resolveFirstVisitRightTab(storedTab));
+    // 首次访问落点：明确工具定位请求 > 本会话已存选择 > 用户主动配置的场景
+    // 默认面板 > 概览（普通会话产品默认值）。不继承上个会话标签、也不落盘
+    // 冒充本会话选择；用户手动切换后才由下方 effect 按会话保存。
+    const sceneConfig = resolveSceneMeta(activeSession?.scene, scenes);
+    const explicitTab = diffFocusRequest?.sessionId === stateSessionId ? "diff" as const
+      : tableFocusRequest?.sessionId === stateSessionId ? "table" as const
+      : storageRequest?.sessionId === stateSessionId ? "files" as const
+      : null;
+    setRightTab(resolveFirstVisitRightTab(storedTab, {
+      explicitTab,
+      sceneDefaultTab: sceneConfig.defaultRightTab,
+      sceneDefaultConfigured: isUserConfiguredSceneDefault(
+        sceneConfig,
+        BUILTIN_SCENES.find(scene => scene.id === sceneConfig.id)?.defaultRightTab,
+      ),
+    }));
     restoredTableSelectionRef.current = readSessionPanelState<number | null>(
       localStorage, stateSessionId, "table-index", null,
       (value): value is number => typeof value === "number",
@@ -1166,7 +1187,9 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
           </div>
           <button type="button" className="icon-btn" aria-label="收起工作面板" title="收起工作面板" onClick={() => {
             toggleRightPanel();
-            document.querySelector<HTMLButtonElement>(".panel-switch")?.focus();
+            // 窄窗抽屉态触发器在 inert 标题栏中，解除 inert 后再恢复焦点。
+            restoreFocusAfterRender(() =>
+              document.querySelector<HTMLButtonElement>(".panel-switch"));
           }}>
             <X size={16} />
           </button>

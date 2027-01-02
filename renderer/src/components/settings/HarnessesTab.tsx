@@ -578,7 +578,7 @@ export const HarnessesTab: React.FC = () => {
 
   return (
     <>
-      <section className="ext-card harness-manager-head">
+      <section className="ext-card harness-manager-head" data-setting-id="agent-engines">
         <div className="ext-top harness-toolbar">
           <div>
             <strong>Agent 引擎</strong>

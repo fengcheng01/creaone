@@ -235,9 +235,148 @@ test("P1-8 设置搜索直达具体设置项（10 个高频项）", () => {
     const results = searchSettingsItems(query);
     assert.ok(results.length > 0, `搜「${query}」应有设置项结果`);
     assert.equal(results[0].tab, tab, `搜「${query}」首结果分类`);
-    assert.ok(results[0].anchor.length > 0);
+    assert.ok(results[0].id.length > 0);
   }
   // 无此设置时不虚构结果
   assert.deepEqual(searchSettingsItems("不存在的设置xyz"), []);
   assert.deepEqual(searchSettingsItems("  "), []);
+});
+
+// ---- PR #10 复审 5 点回归（P1 三点） ----
+import { readFileSync, readdirSync } from "node:fs";
+import { isUserConfiguredSceneDefault } from "../src/utils/sessionWorkspaceState.ts";
+import { SETTINGS_SEARCH_ITEMS } from "../src/utils/settingsSearch.ts";
+
+const readSource = path => readFileSync(new URL(path, import.meta.url), "utf8");
+
+test("复审P1-1 活动数据 stale 时概览标记未同步，不拿旧失败状态误导", () => {
+  // 活动接口失败后侧栏已隐藏旧状态，右栏概览必须同样按未知处理
+  assert.equal(
+    sessionOverviewStatus({ ...baseOverview, activityStatus: "failed", activityStale: true }),
+    "待核对 · 状态未同步",
+  );
+  assert.equal(
+    sessionOverviewStatus({ ...baseOverview, activityStatus: "running", running: true, activityStale: true }),
+    "待核对 · 状态未同步",
+  );
+  assert.equal(overviewStatusTone("待核对 · 状态未同步"), "stale");
+  // 正常路径守卫：数据新鲜时失败仍报失败、空闲仍报空闲
+  assert.equal(
+    sessionOverviewStatus({ ...baseOverview, activityStatus: "failed", activityStale: false }),
+    "失败",
+  );
+  assert.equal(sessionOverviewStatus({ ...baseOverview, activityStale: false }), "空闲");
+  // 接线守卫：RightPanel 必须消费 TaskCenter 的 stale 新鲜度，而非只读活动快照
+  const rightPanel = readSource("../src/components/RightPanel.tsx");
+  assert.match(rightPanel, /useTaskActivityState/);
+  assert.match(rightPanel, /activityStale/);
+});
+
+test("复审P1-2 设置搜索按稳定 ID 定位，每个索引项都有唯一 ID 且页面挂了对应锚点", () => {
+  const ids = SETTINGS_SEARCH_ITEMS.map(item => item.id);
+  assert.ok(ids.every(id => typeof id === "string" && id.length > 0), "每个设置项须有稳定 ID");
+  assert.equal(new Set(ids).size, ids.length, "设置项 ID 不得重复");
+  const componentsDir = new URL("../src/components/", import.meta.url);
+  const sources = [];
+  const walk = dir => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isDirectory()) walk(new URL(entry.name + "/", dir));
+      else if (entry.name.endsWith(".tsx")) sources.push(readFileSync(new URL(entry.name, dir), "utf8"));
+    }
+  };
+  walk(componentsDir);
+  const allSource = sources.join("\n");
+  for (const item of SETTINGS_SEARCH_ITEMS) {
+    assert.ok(
+      allSource.includes(`data-setting-id="${item.id}"`) || allSource.includes(`"${item.id}"`),
+      `设置项 ${item.id} 应在页面挂 data-setting-id 锚点`,
+    );
+  }
+  // 字号在外观「高级」折叠区内：定位机制须自动展开所属区域再聚焦，不再靠文案猜测
+  const modal = readSource("../src/components/SettingsModal.tsx");
+  assert.match(modal, /data-setting-id/);
+  assert.doesNotMatch(modal, /textContent\?\.includes\(anchor\)/);
+  assert.match(modal, /aria-controls|details/);
+  // 正常路径守卫：搜「字号」首结果仍是界面字号且带 ID
+  const fontSize = searchSettingsItems("字号")[0];
+  assert.equal(fontSize.tab, "appearance");
+  assert.equal(fontSize.id, "ui-font-size");
+});
+
+test("复审P1-3 场景默认右栏：普通会话默认概览，用户配置与明确工具定位不被覆盖", () => {
+  // 内置场景出厂默认（未主动配置）不覆盖概览落点
+  assert.equal(
+    resolveFirstVisitRightTab(null, { sceneDefaultTab: "diff", sceneDefaultConfigured: false }),
+    "overview",
+  );
+  // 用户主动配置的场景默认面板保留
+  assert.equal(
+    resolveFirstVisitRightTab(null, { sceneDefaultTab: "browser", sceneDefaultConfigured: true }),
+    "browser",
+  );
+  // 本会话已存选择优先于场景默认
+  assert.equal(
+    resolveFirstVisitRightTab("table", { sceneDefaultTab: "browser", sceneDefaultConfigured: true }),
+    "table",
+  );
+  // 明确工具定位请求（本轮变更/表格）优先于首次概览与已存选择
+  assert.equal(resolveFirstVisitRightTab(null, { explicitTab: "diff" }), "diff");
+  assert.equal(resolveFirstVisitRightTab("overview", { explicitTab: "table" }), "table");
+  // 正常路径守卫：无任何上下文仍是概览，已存选择仍恢复
+  assert.equal(resolveFirstVisitRightTab(null), "overview");
+  assert.equal(resolveFirstVisitRightTab("browser"), "browser");
+  // 「主动配置」判定：自定义场景算配置；内置改过默认面板算配置；内置出厂值不算
+  assert.equal(isUserConfiguredSceneDefault({ isBuiltin: false, defaultRightTab: "diff" }, undefined), true);
+  assert.equal(isUserConfiguredSceneDefault({ isBuiltin: true, defaultRightTab: "browser" }, "diff"), true);
+  assert.equal(isUserConfiguredSceneDefault({ isBuiltin: true, defaultRightTab: "diff" }, "diff"), false);
+  assert.equal(isUserConfiguredSceneDefault(undefined, "diff"), false);
+  // isBuiltin 未知（旧数据/部分字段）不默认成已配置
+  assert.equal(isUserConfiguredSceneDefault({ defaultRightTab: "diff" }, "diff"), false);
+  assert.equal(isUserConfiguredSceneDefault({ defaultRightTab: "browser" }, "diff"), true);
+});
+
+// ---- PR #10 复审 5 点回归（P2 两点） ----
+import { restoreFocusAfterRender } from "../src/utils/keyboardLayers.ts";
+
+test("复审P2-4 窄窗 Esc 关抽屉：解除 inert 后才恢复焦点到触发器", () => {
+  const frames = [];
+  const schedule = cb => frames.push(cb);
+  let inert = true;
+  let focused = 0;
+  const trigger = {
+    isConnected: true,
+    closest: selector => (selector === "[inert]" && inert ? {} : null),
+    focus: () => { focused += 1; },
+  };
+  restoreFocusAfterRender(() => trigger, schedule);
+  // 同步阶段（inert 尚未解除）不得抢焦，否则焦点停留在已收起的抽屉按钮上
+  assert.equal(focused, 0);
+  frames.shift()();
+  assert.equal(focused, 0, "inert 未解除时应等下一帧重试而非聚焦失败");
+  inert = false;
+  frames.shift()();
+  assert.equal(focused, 1, "inert 解除后焦点恢复到触发器");
+  // 正常路径守卫：目标不存在时不抛错、不无限重试
+  const frames2 = [];
+  restoreFocusAfterRender(() => null, cb => frames2.push(cb));
+  for (let i = 0; i < 10 && frames2.length; i++) frames2.shift()();
+  assert.equal(frames2.length, 0);
+  // 接线守卫：App 抽屉 Esc 关闭走该恢复路径，不再同步 focus inert 中的按钮
+  const app = readSource("../src/App.tsx");
+  assert.match(app, /restoreFocusAfterRender/);
+});
+
+test("复审P2-5 顶部当前选中图标 tooltip 不被旧 active::after 规则吞掉", () => {
+  const css = readSource("../src/styles/workbench-slim.css");
+  assert.doesNotMatch(
+    css,
+    /\.titlebar-view-tab\.active::after\s*\{\s*display:\s*none/,
+    "旧下划线抑制规则不得与 data-tooltip 共用 ::after 把选中图标 tooltip 一并隐藏",
+  );
+  assert.match(css, /\.titlebar \[data-tooltip\]:hover::after/);
+  assert.match(css, /\.titlebar \[data-tooltip\]:focus-visible::after/);
+  // 纯图标约束不变：选中标签仍是图标 + aria-label + data-tooltip，无常驻文字
+  const titleBar = readSource("../src/components/TitleBar.tsx");
+  assert.match(titleBar, /data-tooltip="对话"/);
+  assert.match(titleBar, /aria-label="对话"/);
 });

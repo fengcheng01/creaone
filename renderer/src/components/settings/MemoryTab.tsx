@@ -126,7 +126,7 @@ export const MemoryTab: React.FC = () => {
 
   return (
     <>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }} data-setting-id="memory">
         <span style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-muted)" }}>
           个人记忆跨空间自动注入；项目记忆仅在当前工作空间（
           <code>{activeWorkspace?.name ?? "未选"}</code>）生效。常驻记忆优先注入，停用的记忆保留但不再注入。

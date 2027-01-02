@@ -1,5 +1,5 @@
 import { needsPanelDrawer } from "./utils/sessionOverview";
-import { resolveEscapeLayer } from "./utils/keyboardLayers";
+import { resolveEscapeLayer, restoreFocusAfterRender } from "./utils/keyboardLayers";
 import { resolveFirstVisitPanelWidth } from "./utils/sessionWorkspaceState";
 /**
  * CreaOne 桌面端主应用根组件
@@ -193,7 +193,9 @@ const WorkbenchShell: React.FC = () => {
         if (layer === "drawer") {
           event.preventDefault();
           toggleRightPanel();
-          document.querySelector<HTMLButtonElement>(".panel-switch")?.focus();
+          // 触发器尚在 inert 标题栏中：等解除 inert 后再恢复焦点。
+          restoreFocusAfterRender(() =>
+            document.querySelector<HTMLButtonElement>(".panel-switch"));
         }
         return;
       }
@@ -282,7 +284,8 @@ const WorkbenchShell: React.FC = () => {
               {panelOverlay && <button type="button" className="panel-scrim" tabIndex={-1}
                 aria-label="返回对话" onClick={() => {
                   toggleRightPanel();
-                  document.querySelector<HTMLButtonElement>(".panel-switch")?.focus();
+                  restoreFocusAfterRender(() =>
+                    document.querySelector<HTMLButtonElement>(".panel-switch"));
                 }} />}
               {!rightCollapsed && !panelOverlay && <button
                 type="button"

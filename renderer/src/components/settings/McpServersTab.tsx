@@ -258,7 +258,7 @@ export const McpServersTab: React.FC = () => {
         </button>
       </div>
 
-      <div className="skill-path-line" role="status">
+      <div className="skill-path-line" role="status" data-setting-id="mcp-sharing">
         {activeHarnessInfo.name} · {activeHarnessInfo.id !== "creaone-native" && !activeHarnessInfo.available
           ? "引擎不可用，无法验证 MCP 共享"
           : !activeHarnessInfo.capabilities.canInjectMcp ? "暂不支持 CreaOne MCP 共享"

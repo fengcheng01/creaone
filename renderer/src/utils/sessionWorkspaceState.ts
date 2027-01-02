@@ -40,12 +40,44 @@ export function writeSessionPanelState<T>(
   }
 }
 
+export interface FirstVisitRightTabContext<T extends string> {
+  /** 明确工具定位请求的目标面板（如本轮变更/表格直达），优先于一切默认落点。 */
+  explicitTab?: T | null;
+  /** 当前会话场景配置的默认右栏。 */
+  sceneDefaultTab?: T | null;
+  /** 该默认右栏是否为用户主动配置（自定义场景或改过内置默认）；出厂默认不覆盖概览。 */
+  sceneDefaultConfigured?: boolean;
+}
+
 /**
- * 首次访问某会话（无存档）时的右栏落点：产品默认值概览，
- * 不继承上个会话的标签，也不把继承值落盘冒充该会话的选择。
+ * 首次访问某会话时的右栏落点，优先级：
+ * 明确工具定位请求 > 本会话已存选择 > 用户主动配置的场景默认面板 > 产品默认值概览。
+ * 普通会话（内置场景出厂默认）落概览，不继承上个会话的标签，
+ * 也不把默认落点落盘冒充该会话的选择。
  */
-export function resolveFirstVisitRightTab<T extends string>(stored: T | null): T | "overview" {
-  return stored ?? "overview";
+export function resolveFirstVisitRightTab<T extends string>(
+  stored: T | null,
+  context: FirstVisitRightTabContext<T> = {},
+): T | "overview" {
+  if (context.explicitTab) return context.explicitTab;
+  if (stored) return stored;
+  if (context.sceneDefaultConfigured && context.sceneDefaultTab) return context.sceneDefaultTab;
+  return "overview";
+}
+
+/**
+ * 场景默认右栏是否为用户主动配置：自定义场景由用户创建并选定面板；
+ * 内置场景只有改过出厂默认面板才算主动配置，仅改指令等其他字段不算。
+ */
+export function isUserConfiguredSceneDefault(
+  scene: { isBuiltin?: boolean; defaultRightTab: string } | undefined,
+  builtinDefaultTab: string | undefined,
+): boolean {
+  if (!scene) return false;
+  // 只有明确标记为自定义场景才算主动配置；isBuiltin 未知时不默认成已配置，
+  // 回退到与出厂默认面板比对。
+  if (scene.isBuiltin === false) return true;
+  return builtinDefaultTab !== undefined && scene.defaultRightTab !== builtinDefaultTab;
 }
 
 /** 首次访问的右栏宽度：无存档返回 null（用默认宽度），不沿用上个会话宽度。 */

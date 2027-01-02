@@ -272,7 +272,7 @@ export const OrchestrationTab: React.FC = () => {
           </div>
         </div>
 
-        <div className="orch-rounds-row">
+        <div className="orch-rounds-row" data-setting-id="subagent-concurrency">
           <div>
             <strong style={{ fontSize: "var(--ui-font-control)" }}>最大并发数</strong>
             <div style={{ fontSize: "var(--ui-font-detail)", color: "var(--text-secondary)" }}>
@@ -584,7 +584,7 @@ export const OrchestrationTab: React.FC = () => {
         </div>
 
         <div className="orch-policies-list">
-          <div className="orch-policy-item">
+          <div className="orch-policy-item" data-setting-id="plan-approval">
             <div>
               <div className="orch-policy-title">规划完成后等待人工确认门禁</div>
               <div className="orch-policy-desc">

@@ -143,7 +143,7 @@ export const AboutUpdateTab: React.FC = () => {
   return (
     <>
       {/* 1. 当前版本与运行环境总览 */}
-      <div className="ext-card about-hero-card">
+      <div className="ext-card about-hero-card" data-setting-id="check-update">
         <div className="ext-top">
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <div className="about-version-pill">{currentVersionText}</div>

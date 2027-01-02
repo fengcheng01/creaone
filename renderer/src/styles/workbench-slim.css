@@ -67,7 +67,8 @@ html[data-theme="dark"] .titlebar .titlebar-view-tab.active {
   background: var(--bg-elevated);
   border-color: rgba(255, 255, 255, 0.1);
 }
-.titlebar .titlebar-view-tab.active::after {
+/* 抑制旧下划线 ::after；带 data-tooltip 的选中图标 ::after 是 tooltip 本体，不得一并隐藏 */
+.titlebar .titlebar-view-tab.active:not([data-tooltip])::after {
   display: none;
 }
 .titlebar .titlebar-view-tab .studio-live-dot {
@@ -1996,7 +1997,10 @@ button.overview-line:hover { color: var(--accent); }
 .titlebar [data-tooltip] { position: relative; }
 .titlebar [data-tooltip]::after {
   content: attr(data-tooltip);
+  display: block;
   position: absolute; top: calc(100% + 8px); left: 50%;
+  /* 复位旧 active 下划线规则的 right/bottom/height，避免压扁选中图标的 tooltip */
+  right: auto; bottom: auto; height: auto;
   transform: translateX(-50%);
   padding: 5px 9px; border-radius: 7px; white-space: nowrap;
   background: var(--text-primary); color: var(--bg-panel);

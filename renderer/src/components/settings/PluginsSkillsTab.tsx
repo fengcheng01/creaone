@@ -232,7 +232,7 @@ export const PluginsSkillsTab: React.FC = () => {
         }}
       />
 
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }} data-setting-id="plugins-skills">
         <span style={{ fontSize: "var(--ui-font-sm)", color: "var(--text-muted)" }}>
           支持本地 <code>.zip</code> 插件热安装与故障隔离；新扫描本机 Skill 默认未启用，按需开启使用
         </span>
