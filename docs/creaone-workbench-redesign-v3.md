@@ -236,4 +236,9 @@
   - `TaskCenter`：新增顶部「需我处理 · N 项」阻塞行动带，一键直达待审批/待核对任务；
   - `PersonalAssistantPage`：「活动与待确认」标签突出待确认草案数字徽标；
   - `workbench-v3.css`：补齐输入指挥台聚焦柔光（`border-color: var(--accent)`）、审批坞与连续读取轨迹柔和分层、编排 DAG 统一压感与错误节点描边。
-- **验证边界说明**：本记录仅包含本地 `typecheck`、`lint`、`renderer` 单元/守卫测试与 `renderer` 生产构建结果，不含远端 CI、真实 Electron 窗口及 Windows / macOS 实机验收证据。
+- **收官系列（全站滑动统一 + 空态可点击建议）**：
+  - `OrchestratorStudio`：编排指挥台「设计 / 运行」模式切换接入共享滑动底板；
+  - `FileConflictCompare`：文件冲突「逐行差异 / 两侧内容」切换接入共享滑动底板；
+  - `TaskCenter`：历史时间范围分段器接入共享滑动底板；
+  - `SettingsModal` & `CommandPalette`：搜索无结果空态升级为可点击快捷建议芯片（`.search-suggest-chip`），彻底消除操作死胡同。
+- **验证边界说明**：本记录包含本地 `typecheck`、`lint`、`renderer` 全量 763 项单元/守卫测试与完整 `npm run build` 生产构建通过记录。隔离目录试跑 `scripts/verify-studio-ui.mjs` 时，因既有脚本第 46 行仍查询旧文案 `[aria-label="切换侧栏"]`（而 `TitleBar.tsx` 在 `main` 上已是动态 `"展开侧栏" / "收起侧栏"`），脚本在首步即报错退出，未改动无关验证脚本，故不将 `verify-studio-ui.mjs` 计为通过证据；仍需后续在真实 Electron / Windows / macOS 平台验收。

@@ -236,9 +236,21 @@ export const SettingsModal: React.FC = () => {
             </div>
           )}
           {query && !matches.length && !itemMatches.length && (
-            <span role="status" className="settings-section settings-search-empty">
-              无匹配设置。试试：字号、托盘、快捷键、MCP 共享
-            </span>
+            <div role="status" className="settings-section settings-search-empty">
+              <span>无匹配设置。试试：</span>
+              <div className="settings-search-suggestions">
+                {["字号", "托盘", "快捷键", "MCP 共享"].map((term) => (
+                  <button
+                    key={term}
+                    type="button"
+                    className="search-suggest-chip"
+                    onClick={() => setQuery(term)}
+                  >
+                    {term}
+                  </button>
+                ))}
+              </div>
+            </div>
           )}
           {navTabs.map((tab) => (
             <React.Fragment key={tab.id}>

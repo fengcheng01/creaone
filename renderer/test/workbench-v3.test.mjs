@@ -131,3 +131,28 @@ test("阶段 B/C 接入守卫：推理滑动条、侧栏筛选角标、任务阻
   assert.match(v3Css, /\.sidebar-filter-badge/);
   assert.match(v3Css, /\.pa-tab-badge/);
 });
+
+test("收官系列守卫：全站滑动底板统一与搜索空态可点击建议芯片", () => {
+  const studio = read("../src/components/studio/OrchestratorStudio.tsx");
+  assert.match(studio, /useSlidingIndicator/);
+  assert.match(studio, /studio-mode-switcher crea-sliding-tabs/);
+
+  const conflict = read("../src/components/FileConflictCompare.tsx");
+  assert.match(conflict, /useSlidingIndicator/);
+  assert.match(conflict, /conflict-view-switch crea-sliding-tabs/);
+
+  const taskCenter = read("../src/components/TaskCenter.tsx");
+  assert.match(taskCenter, /task-history-ranges crea-sliding-tabs/);
+
+  const settingsModal = read("../src/components/SettingsModal.tsx");
+  assert.match(settingsModal, /search-suggest-chip/);
+
+  const cmdk = read("../src/components/CommandPalette.tsx");
+  assert.match(cmdk, /search-suggest-chip/);
+
+  const v3Css = read("../src/styles/workbench-v3.css");
+  assert.match(v3Css, /\.studio-mode-switcher\.crea-sliding-tabs/);
+  assert.match(v3Css, /\.conflict-view-switch\.crea-sliding-tabs/);
+  assert.match(v3Css, /\.task-history-ranges\.crea-sliding-tabs/);
+  assert.match(v3Css, /\.search-suggest-chip/);
+});

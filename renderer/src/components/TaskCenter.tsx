@@ -383,6 +383,12 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const [sourceSession, setSourceSession] = useState<{ id: string; title: string; scrollTop: number } | null>(null);
   const [search, setSearch] = useState("");
   const [range, setRange] = useState<TaskHistoryRange>("7d");
+  const historyRangeRef = useRef<HTMLDivElement>(null);
+  const historyRangeIndicator = useSlidingIndicator(
+    historyRangeRef,
+    'button[aria-pressed="true"]',
+    [range, view],
+  );
   const [historyIssueFilter, setHistoryIssueFilter] = useState<TaskHistoryIssue | "all">("all");
   const [historyQuery, setHistoryQuery] = useState("");
   const [history, setHistory] = useState<TaskHistory | null>(null);
@@ -1438,7 +1444,15 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
           </div>
           {view === "history" && (
             <div className="task-history-controls">
-              <div role="group" aria-label="历史时间范围">
+              <div ref={historyRangeRef} className="task-history-ranges crea-sliding-tabs" role="group" aria-label="历史时间范围">
+                <span
+                  className={`crea-sliding-indicator${historyRangeIndicator.ready ? " is-ready" : ""}${!historyRangeIndicator.visible ? " is-hidden" : ""}`}
+                  aria-hidden="true"
+                  style={{
+                    "--indicator-x": `${historyRangeIndicator.left}px`,
+                    "--indicator-w": `${historyRangeIndicator.width}px`,
+                  } as React.CSSProperties}
+                />
                 {taskHistoryRanges.map(item => (
                   <button key={item.id} aria-pressed={range === item.id} onClick={() => {
                     if (range === item.id) return;

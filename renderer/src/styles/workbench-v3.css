@@ -570,3 +570,156 @@ html[data-reduced-motion="on"] :is(
   border-color: var(--red);
   box-shadow: 0 0 0 3px var(--red-soft);
 }
+
+/* 7. 收官系列：编排模式、冲突对比与历史时间范围共享滑动底板 + 可点击搜索建议芯片 */
+.studio-mode-switcher.crea-sliding-tabs {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--bg-muted);
+  gap: 2px;
+}
+
+.studio-mode-switcher.crea-sliding-tabs > .crea-sliding-indicator {
+  top: 2px;
+  bottom: 2px;
+  border-radius: 7px;
+}
+
+.studio-mode-switcher.crea-sliding-tabs > .studio-mode-tab {
+  position: relative;
+  z-index: 1;
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.studio-mode-switcher.crea-sliding-tabs > .studio-mode-tab.active {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.conflict-view-switch.crea-sliding-tabs {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--bg-muted);
+  gap: 2px;
+}
+
+.conflict-view-switch.crea-sliding-tabs > .crea-sliding-indicator {
+  top: 2px;
+  bottom: 2px;
+  border-radius: 6px;
+}
+
+.conflict-view-switch.crea-sliding-tabs > button {
+  position: relative;
+  z-index: 1;
+  min-height: 28px;
+  padding: 0 10px;
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.conflict-view-switch.crea-sliding-tabs > button.active {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.task-history-ranges.crea-sliding-tabs {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--bg-muted);
+  gap: 2px;
+}
+
+.task-history-ranges.crea-sliding-tabs > .crea-sliding-indicator {
+  top: 2px;
+  bottom: 2px;
+  border-radius: 6px;
+}
+
+.task-history-ranges.crea-sliding-tabs > button {
+  position: relative;
+  z-index: 1;
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.task-history-ranges.crea-sliding-tabs > button[aria-pressed="true"] {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.settings-search-suggestions,
+.cmdk-empty-suggestions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.cmdk-empty-suggestions {
+  justify-content: center;
+}
+
+.search-suggest-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-size: var(--ui-font-xs);
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color var(--motion-hover-out) var(--ease-standard),
+    border-color var(--motion-hover-out) var(--ease-standard),
+    color var(--motion-hover-in) var(--ease-standard),
+    transform var(--motion-hover-out) var(--ease-spring);
+}
+
+.search-suggest-chip:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  transition-duration: var(--motion-hover-in);
+}
+
+.search-suggest-chip:active {
+  transform: scale(0.95);
+  transition-duration: var(--motion-press);
+  transition-timing-function: var(--ease-press);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .search-suggest-chip {
+    transition: none !important;
+  }
+}
+
+html[data-reduced-motion="on"] .search-suggest-chip {
+  transition: none !important;
+}

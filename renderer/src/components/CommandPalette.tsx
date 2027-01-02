@@ -225,7 +225,23 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ open, onClose })
       <div className="cmdk-results" role="listbox" aria-label="命令结果">
         {grouped.length === 0 ? (
           <div className="cmdk-empty" role="status">
-            无匹配命令。试试：字号、主题、任务中心、托盘、MCP
+            <span>无匹配命令。试试：</span>
+            <div className="cmdk-empty-suggestions">
+              {["字号", "主题", "任务中心", "托盘", "MCP"].map((term) => (
+                <button
+                  key={term}
+                  type="button"
+                  className="search-suggest-chip"
+                  onClick={() => {
+                    setQuery(term);
+                    setActiveIndex(0);
+                    inputRef.current?.focus();
+                  }}
+                >
+                  {term}
+                </button>
+              ))}
+            </div>
           </div>
         ) : (
           grouped.map(({ group, items }) => (
