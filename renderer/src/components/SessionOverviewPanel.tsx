@@ -20,9 +20,11 @@ export interface SessionOverviewPanelProps {
   queueCount: number;
   queuePaused: boolean;
   approvalCount: number;
+  approvalsSynced: boolean;
   handoff: boolean;
   tasks: SessionOverviewTaskCounts;
   onApprovals: () => void;
+  onRecheckApprovals: () => void;
   onReview: () => void;
   onBrowser: () => void;
   onOrchestration: () => void;
@@ -33,8 +35,8 @@ export interface SessionOverviewPanelProps {
 export function SessionOverviewPanel({
   status, tone, failureActionLabel, onFailure, harnessLabel, modelLabel, workspaceName,
   permissionLabel, synced, context, steps, rounds, changedFiles, cost, queueCount,
-  queuePaused, approvalCount, handoff, tasks, onApprovals, onReview, onBrowser,
-  onOrchestration, onDiff, onFiles,
+  queuePaused, approvalCount, approvalsSynced, handoff, tasks, onApprovals,
+  onRecheckApprovals, onReview, onBrowser, onOrchestration, onDiff, onFiles,
 }: SessionOverviewPanelProps) {
   const contextRatio = context && context.window > 0
     ? Math.max(0, Math.min(100, Math.round(context.used / context.window * 100)))
@@ -75,11 +77,13 @@ export function SessionOverviewPanel({
         <div className="overview-detail-row"><span>上下文</span><strong>{synced ? "尚未上报" : "待同步"}</strong></div>
       )}
 
-      {(approvalCount > 0 || handoff || queueCount > 0 || queuePaused || failureActionLabel) && (
+      {(!approvalsSynced || approvalCount > 0 || handoff || queueCount > 0 || queuePaused || failureActionLabel) && (
         <section className="overview-attention" aria-label="需要处理">
           <h4>现在需要处理</h4>
           {failureActionLabel && onFailure && <button type="button" className="overview-action-primary" onClick={onFailure}>{failureActionLabel} <span>在对话区查看</span></button>}
-          {approvalCount > 0 && <button type="button" className="overview-action-primary" onClick={onApprovals}>查看待审批操作 <span>{approvalCount} 项</span></button>}
+          {!approvalsSynced
+            ? <button type="button" className="overview-action-primary" onClick={onRecheckApprovals}>重新核对审批状态 <span>待同步</span></button>
+            : approvalCount > 0 && <button type="button" className="overview-action-primary" onClick={onApprovals}>查看待审批操作 <span>{approvalCount} 项</span></button>}
           {handoff && <button type="button" className="overview-action-primary" onClick={onBrowser}>接管工作浏览器 <span>等待人工操作</span></button>}
           {queueCount > 0
             ? <p>{queuePaused ? "队列已暂停" : "等待发送"} · {queueCount} 条</p>

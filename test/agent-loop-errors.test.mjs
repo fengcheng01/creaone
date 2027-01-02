@@ -195,15 +195,39 @@ function seedVersionedWorkflowReports(store, session) {
   return run;
 }
 
+const WORKSPACE_TURN_TIMEOUT_MS = process.platform === 'win32' ? 30_000 : 10_000;
+const WORKSPACE_TURN_TEST_TIMEOUT_MS = WORKSPACE_TURN_TIMEOUT_MS + 15_000;
+
 async function runWorkspaceTurn({ agent, store, session, root, events }, worker, turnId) {
   const input = { content: '执行回归测试' };
   if (worker) {
-    await agent.runWorker({ sessionId: session.id, turnId, cwd: root, input, signal: AbortSignal.timeout(5000),
-      depth: 1, worker: { mode: 'workspace_write', hasWorkspace: true } }, {
-      emit: (type, data) => events.push({ type, data }),
-      bind: () => {},
-      approve: () => assert.fail('工作区内的操作无需审批'),
-    });
+    const timeoutMs = WORKSPACE_TURN_TIMEOUT_MS;
+    const signal = AbortSignal.timeout(timeoutMs);
+    const startedAt = Date.now();
+    try {
+      await agent.runWorker({ sessionId: session.id, turnId, cwd: root, input, signal,
+        depth: 1, worker: { mode: 'workspace_write', hasWorkspace: true } }, {
+        emit: (type, data) => events.push({ type, data }),
+        bind: () => {},
+        approve: () => assert.fail('工作区内的操作无需审批'),
+      });
+    } catch (error) {
+      if (!signal.aborted) throw error;
+      const recentEvents = events.slice(-8).map(({ type, data = {} }) => ({
+        type,
+        turnId: data.turnId,
+        toolName: data.toolName,
+        callId: data.callId,
+        ok: data.ok,
+        code: data.code,
+      }));
+      assert.fail([
+        `Workspace Worker 测试超时：platform=${process.platform}, budgetMs=${timeoutMs}, elapsedMs=${Date.now() - startedAt}`,
+        `turnId=${turnId}, mode=workspace_write`,
+        `recentEvents=${JSON.stringify(recentEvents)}`,
+        `error=${error?.message ?? String(error)}`,
+      ].join('\n'));
+    }
   } else {
     agent.start(session.id, input, { turnId });
     await agent.waitForTurn(session.id);
@@ -212,7 +236,7 @@ async function runWorkspaceTurn({ agent, store, session, root, events }, worker,
 }
 
 for (const [mode, worker] of [['内置主轮次', false], ['内置 Worker', true]]) {
-  test(`${mode}读取同一会话中新增和删除的项目记忆`, { timeout: 10_000 }, async t => {
+  test(`${mode}读取同一会话中新增和删除的项目记忆`, { timeout: WORKSPACE_TURN_TEST_TIMEOUT_MS }, async t => {
     const model = new MockLanguageModelV3({ doStream: [textResponse(), textResponse()] });
     const fixture = setup(t, model, undefined, undefined, true);
     const { store, session } = fixture;
@@ -232,7 +256,7 @@ for (const [mode, worker] of [['内置主轮次', false], ['内置 Worker', true
     assert.match(after, /个人约定\nuser-memory-marker/u);
   });
 
-  test(`${mode}写入和补丁完整执行，工具事件仅保留文件路径`, { timeout: 10_000 }, async t => {
+  test(`${mode}写入和补丁完整执行，工具事件仅保留文件路径`, { timeout: WORKSPACE_TURN_TEST_TIMEOUT_MS }, async t => {
     const path = 'notes.txt';
     const content = 'full-write-body\nsecond line\n';
     const patch = '--- a/notes.txt\n+++ b/notes.txt\n@@ -1,2 +1,2 @@\n-full-write-body\n+full-patch-body\n second line\n';

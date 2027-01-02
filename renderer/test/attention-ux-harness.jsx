@@ -83,16 +83,33 @@ window.runAttentionUxScenarios = async () => {
 
   // 问题 2：普通待审批时，草稿保留，发送、排队与引导行为一致暂停。
   check(all(".approval-dock-wrap .approval-card").length === 1, "底部只有单一停靠审批卡");
-  const tabs = all(".right-tabs .right-tab");
-  const activeTab = tabs.find(tab => tab.getAttribute("aria-pressed") === "true");
-  activeTab.focus();
-  activeTab.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true, cancelable: true }));
-  const previousTab = tabs[(tabs.indexOf(activeTab) - 1 + tabs.length) % tabs.length];
-  check(document.activeElement === previousTab, "工作面板方向键可循环定位");
+  const primaryTabs = all(".right-tabs > .right-tab");
+  const activeTab = primaryTabs.find(tab => tab.getAttribute("aria-pressed") === "true");
+  const moreTrigger = find(".right-more-trigger");
+  check(Boolean(activeTab && moreTrigger && primaryTabs.length >= 2), "工作面板包含主标签和嵌套的“更多”");
+  primaryTabs[0].focus();
+  primaryTabs[0].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true, cancelable: true }));
+  check(document.activeElement === moreTrigger, "主标签首项反向循环可定位包装层内的“更多”");
+  moreTrigger.focus();
+  moreTrigger.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+  check(document.activeElement === primaryTabs[0], "“更多”正向循环回到首个主标签");
+  primaryTabs.at(-1).focus();
+  primaryTabs.at(-1).dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+  check(document.activeElement === moreTrigger, "主标签末项正向循环定位嵌套的“更多”");
   check(activeTab.getAttribute("aria-pressed") === "true", "只移动焦点不自动切换面板");
-  check(find(".session-overview summary span")?.textContent === "待审批", "概览状态匹配审批卡");
-  const approvalJump = find(".session-overview button.btn");
-  check(approvalJump?.textContent.includes("待确认"), "会话概览提供审批定位入口");
+  moreTrigger.click();
+  await waitFor(() => find(".right-tools-menu .right-tab"), "“更多”菜单展开");
+  await waitFor(() => document.activeElement === find(".right-tools-menu .right-tab"),
+    "“更多”菜单完成首次聚焦");
+  moreTrigger.focus();
+  moreTrigger.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+  check(document.activeElement === primaryTabs[0], "“更多”展开菜单项不混入主标签循环");
+  if (find(".right-tools-menu")) moreTrigger.click();
+  await waitFor(() => !find(".right-tools-menu"), "“更多”菜单可关闭");
+  check(find(".overview-hero h3")?.textContent === "待审批", "概览状态匹配审批卡");
+  const approvalJump = all(".session-overview-page button")
+    .find(button => button.textContent.includes("查看待审批操作"));
+  check(Boolean(approvalJump), "会话概览提供审批定位入口");
   approvalJump.click();
   await waitFor(() => document.activeElement === find(".approval-card-dock"), "审批卡获得焦点");
   check(document.activeElement === find(".approval-card-dock"), "概览跳到唯一审批卡，不聚焦授权按钮");
@@ -129,13 +146,18 @@ window.runAttentionUxScenarios = async () => {
   check(window.__uxControl.state.approvalPosts.length === 1, "重复点击或重拉不会自动重交审批");
   await waitFor(() => find(".approval-dock-sync")?.textContent.includes("暂时无法确认服务端待确认列表"), "持续 500 后核对横幅明确说明已暂停审批与发送", 15000);
   check(find(".send-btn").disabled, "核对失败态下发送按钮仍禁用");
-  check(find(".session-overview summary")?.textContent.includes("未同步") &&
-    !find(".session-overview button.btn"), "核对失败不能显示空闲或旧审批");
+  const staleApprovalEntry = () => all(".session-overview-page button")
+    .find(button => button.textContent.includes("查看待审批操作"));
+  const overviewRecheck = () => all(".session-overview-page button")
+    .find(button => button.textContent.includes("重新核对审批状态"));
+  check(find(".overview-hero h3")?.textContent.includes("状态未同步") &&
+    !staleApprovalEntry() && Boolean(overviewRecheck()),
+  "核对失败隐藏旧审批入口，并引导重新核对");
   setDraft("核对期间的草稿");
   await sleep(30);
   check(composer.value === "核对期间的草稿", "核对失败态下输入内容保留为草稿");
   window.__uxControl.set({ failApprovalSubmit: false, failApprovalsGet: false });
-  await clickWhenEnabled(() => find(".approval-sync-retry"), "恢复后可点击重新检查");
+  await clickWhenEnabled(overviewRecheck, "恢复后可点击概览中的重新核对");
   await waitFor(() => workbench.approvalLoadState === "ready" && find(".approval-dock-wrap .approval-card"), "核对成功后回到可确认状态", 10000);
   check(all(".approval-dock-wrap .approval-card").length === 1, "服务端仍在挂起的审批重新出现在停靠区");
   check(window.__uxControl.state.approvalPosts.length === 1, "恢复核对后未自动重交原审批");

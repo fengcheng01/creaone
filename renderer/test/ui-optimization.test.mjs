@@ -10,7 +10,7 @@ import {
   createExclusiveAsyncGate,
   registerUnsavedChangesGuard,
 } from "../src/utils/unsavedChanges.ts";
-import { focusAdjacentButton } from "../src/utils/buttonNavigation.ts";
+import { collectNavigableButtons, focusAdjacentButton } from "../src/utils/buttonNavigation.ts";
 import { resolveEscapeLayer } from "../src/utils/keyboardLayers.ts";
 
 const baseOverview = {
@@ -131,17 +131,30 @@ test("P0-1 无脏草稿时离开确认直接放行（正常路径守卫）", asy
   }
 });
 
+function fakeNode(tagName, children = [], attributes = {}) {
+  return {
+    tagName,
+    children,
+    hidden: false,
+    disabled: false,
+    getAttribute: name => Object.hasOwn(attributes, name) ? attributes[name] : null,
+  };
+}
+
 function fakeButtonGroup(count) {
-  const focused = [];
-  const buttons = Array.from({ length: count }, (_, i) => ({
-    focus: () => focused.push(i),
+  let focused;
+  const buttons = Array.from({ length: count }, (_, index) => ({
+    ...fakeNode("BUTTON"),
+    focus: () => focused.push(index),
   }));
+  focused = [];
+  const currentTarget = fakeNode("DIV", buttons);
   const press = (key, index, orientation) => {
     let prevented = false;
     focusAdjacentButton({
       key,
       target: buttons[index],
-      currentTarget: { querySelectorAll: () => buttons },
+      currentTarget,
       nativeEvent: {},
       preventDefault: () => { prevented = true; },
       stopPropagation: () => {},
@@ -166,6 +179,41 @@ test("P1-3 纵向菜单支持上下/Home/End 且循环，横向组行为不变",
   assert.equal(row.press("ArrowLeft", 0), true);
   assert.equal(row.press("ArrowDown", 0), false);
   assert.deepEqual(row.focused, [0, 2]);
+});
+
+test("P2 横向标签组穿透包装层定位“更多”，并排除展开的菜单项", () => {
+  const focused = [];
+  const makeButton = label => ({
+    ...fakeNode("BUTTON"),
+    label,
+    focus: () => focused.push(label),
+  });
+  const overview = makeButton("概览");
+  const diff = makeButton("变更");
+  const more = makeButton("更多");
+  const menuItem = makeButton("浏览器");
+  const menu = fakeNode("DIV", [menuItem], { role: "menu" });
+  const moreWrap = fakeNode("DIV", [more, menu]);
+  const root = fakeNode("DIV", [overview, diff, moreWrap]);
+
+  assert.deepEqual(collectNavigableButtons(root), [overview, diff, more]);
+
+  const press = (key, target) => {
+    let prevented = false;
+    focusAdjacentButton({
+      key,
+      target,
+      currentTarget: root,
+      nativeEvent: {},
+      preventDefault: () => { prevented = true; },
+      stopPropagation: () => {},
+    });
+    assert.equal(prevented, true);
+  };
+  press("ArrowRight", diff);
+  press("ArrowRight", more);
+  press("ArrowLeft", overview);
+  assert.deepEqual(focused, ["更多", "概览", "更多"]);
 });
 
 test("P1-6 Esc 分层：弹窗>菜单>抽屉，逐层关闭不吞键", () => {

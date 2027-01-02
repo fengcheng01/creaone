@@ -142,6 +142,7 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
     activePermissionMode,
     sessionStats,
     approvalLoadState,
+    recheckApprovals,
     runtimeStatus,
     loadingSessionData,
     isStreaming,
@@ -1297,8 +1298,10 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
               queueCount={messageQueue?.items.length ?? 0}
               queuePaused={Boolean(messageQueue?.paused)}
               approvalCount={pendingApprovals.length}
+              approvalsSynced={synced}
               handoff={Boolean(browserState?.handoffRequired)}
               tasks={overviewTasks}
+              onRecheckApprovals={recheckApprovals}
               onApprovals={() => {
                 if (overlay) toggleRightPanel();
                 requestAnimationFrame(() => {
