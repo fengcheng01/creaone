@@ -226,14 +226,71 @@ export function trackProcessTree(rootPid, options = {}) {
         const live = liveRecords(initial, tracked);
         if (!live.length) return;
 
+        const taskkill = (pid, tree = false) => spawnSync('taskkill.exe', [
+          '/PID', String(pid), ...(tree ? ['/T'] : []), '/F',
+        ], {
+          encoding: 'utf8',
+          timeout: 10_000,
+          windowsHide: true,
+        });
+        const reapLateOwnedProcesses = async () => {
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const snapshot = refresh({ scanOwner: true });
+            if (!snapshot) throw new Error(`无法读取测试进程树：pid=${rootPid}`);
+            const late = liveRecords(snapshot, tracked);
+            if (!late.length) return;
+
+            if (process.platform === 'win32') {
+              if (late.some(record => record.pid === rootPid)) taskkill(rootPid, true);
+              for (const record of late) {
+                if (record.pid !== rootPid) taskkill(record.pid);
+              }
+              const result = await waitForTrackedExit(processSnapshot, tracked, 2_000);
+              if (result.alive.length || result.unreadable) {
+                const survivors = result.alive.map(record => record.pid).join(',')
+                  || String(rootPid);
+                throw new Error(`测试进程树未退出：pid=${survivors}`);
+              }
+              continue;
+            }
+
+            const lateStopped = new Map();
+            const stopLate = records => {
+              for (const record of records) {
+                if (lateStopped.has(record.pid)) continue;
+                lateStopped.set(record.pid, record);
+                signalProcess(record.pid, 'SIGSTOP');
+              }
+            };
+            const parentFirst = [...late].sort((left, right) =>
+              left.parentPid === right.pid ? 1 : right.parentPid === left.pid ? -1 : 0);
+            stopLate(parentFirst);
+            let stableRounds = 0;
+            while (stableRounds < 3) {
+              const before = lateStopped.size;
+              const current = refresh({ scanOwner: true });
+              if (!current) throw new Error(`无法读取测试进程树：pid=${rootPid}`);
+              stopLate(relatedProcesses(
+                current,
+                liveRecords(current, tracked),
+                processGroups,
+              ));
+              stableRounds = lateStopped.size === before ? stableRounds + 1 : 0;
+              await wait(20);
+            }
+
+            for (const record of lateStopped.values()) signalProcess(record.pid, 'SIGKILL');
+            const result = await waitForTrackedExit(processSnapshot, tracked, 2_000);
+            if (result.alive.length || result.unreadable) {
+              const survivors = result.alive.map(record => record.pid).join(',')
+                || String(rootPid);
+              throw new Error(`测试进程树未退出：pid=${survivors}`);
+            }
+          }
+          throw new Error(`测试进程树仍有归属进程存活：pid=${rootPid}`);
+        };
+
         if (process.platform === 'win32') {
-          const taskkill = (pid, tree = false) => spawnSync('taskkill.exe', [
-            '/PID', String(pid), ...(tree ? ['/T'] : []), '/F',
-          ], {
-            encoding: 'utf8',
-            timeout: 10_000,
-            windowsHide: true,
-          });
           if (live.some(record => record.pid === rootPid)) taskkill(rootPid, true);
           for (const record of live) {
             if (record.pid !== rootPid) taskkill(record.pid);
@@ -243,6 +300,7 @@ export function trackProcessTree(rootPid, options = {}) {
             const survivors = result.alive.map(record => record.pid).join(',') || String(rootPid);
             throw new Error(`测试进程树未退出：pid=${survivors}`);
           }
+          await reapLateOwnedProcesses();
           return;
         }
 
@@ -279,6 +337,7 @@ export function trackProcessTree(rootPid, options = {}) {
           const survivors = result.alive.map(record => record.pid).join(',') || String(rootPid);
           throw new Error(`测试进程树未退出：pid=${survivors}`);
         }
+        await reapLateOwnedProcesses();
       } finally {
         clearInterval(timer);
       }

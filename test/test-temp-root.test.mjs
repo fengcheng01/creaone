@@ -119,6 +119,39 @@ function createDetachedChildProbe(base) {
   return script;
 }
 
+function createSignalSpawnProbe(base) {
+  const script = join(base, 'signal-spawn-probe.cjs');
+  writeFileSync(script, [
+    "const fs = require('node:fs');",
+    "const path = require('node:path');",
+    "const { spawn } = require('node:child_process');",
+    'const root = process.env.CREAONE_TEST_TMP_ROOT;',
+    "if (process.argv[2] === 'child') {",
+    "  fs.writeFileSync(process.env.CREAONE_TEST_CHILD_PID, String(process.pid));",
+    "  process.on('SIGTERM', () => {});",
+    '  setInterval(() => {',
+    '    if (fs.existsSync(root)) return;',
+    "    fs.mkdirSync(root, { recursive: true });",
+    "    fs.writeFileSync(path.join(root, 'late-artifact.bin'), Buffer.alloc(31));",
+    "    fs.writeFileSync(process.env.CREAONE_TEST_LATE_MARKER, 'recreated');",
+    '  }, 50);',
+    '} else {',
+    '  process.on("SIGTERM", () => {',
+    "    const child = spawn(process.execPath, [__filename, 'child'], {",
+    "      detached: true, stdio: 'ignore', env: process.env,",
+    '    });',
+    "    fs.writeFileSync(process.env.CREAONE_TEST_CHILD_PID, String(child.pid));",
+    '    child.unref();',
+    '    process.exit(0);',
+    '  });',
+    '  fs.writeFileSync(process.env.CREAONE_TEST_MARKER, root);',
+    "  fs.writeFileSync(path.join(root, 'artifact.bin'), Buffer.alloc(29));",
+    '  setInterval(() => {}, 1000);',
+    '}',
+  ].join('\n'));
+  return script;
+}
+
 async function waitFor(predicate, timeoutMs = 5_000) {
   const deadline = Date.now() + timeoutMs;
   while (!predicate()) {
@@ -296,6 +329,46 @@ test('测试命令超时会回收独立子进程后再清理临时目录', { tim
   await new Promise(resolve => setTimeout(resolve, 500));
   assert.equal(existsSync(lateMarker), false, '超时后独立子进程重建了临时目录');
   assert.equal(existsSync(result.root), false);
+  assert.throws(() => process.kill(childPid, 0), { code: 'ESRCH' });
+  assert.deepEqual(result.storage.remaining, { directories: 0, files: 0, bytes: 0 });
+});
+
+test('终止回调新建的独立子进程也会在删除目录前按归属标记回收', { timeout: 15_000 }, async t => {
+  const { base, env } = isolatedBase(t);
+  const script = createSignalSpawnProbe(base);
+  const marker = join(base, 'signal-spawn-marker.txt');
+  const childPidMarker = join(base, 'signal-spawn-child-pid.txt');
+  const lateMarker = join(base, 'signal-spawn-late-marker.txt');
+  const controller = new AbortController();
+  let childPid;
+  const pending = runCommandWithTempRoot([process.execPath, script], {
+    env: {
+      ...env,
+      CREAONE_TEST_MARKER: marker,
+      CREAONE_TEST_CHILD_PID: childPidMarker,
+      CREAONE_TEST_LATE_MARKER: lateMarker,
+    },
+    signal: controller.signal,
+    report: () => {},
+  });
+  t.after(async () => {
+    controller.abort();
+    await pending.catch(() => undefined);
+    if (childPid) {
+      try { process.kill(childPid, 'SIGKILL'); } catch {}
+    }
+  });
+  await waitFor(() => existsSync(marker));
+  const root = readFileSync(marker, 'utf8');
+  controller.abort();
+  const result = await pending;
+  childPid = Number(readFileSync(childPidMarker, 'utf8'));
+
+  assert.equal(result.interrupted, true);
+  assert.equal(existsSync(root), false);
+  await new Promise(resolve => setTimeout(resolve, 500));
+  assert.equal(existsSync(lateMarker), false, '终止回调派生的子进程在清理后重建了临时目录');
+  assert.equal(existsSync(root), false);
   assert.throws(() => process.kill(childPid, 0), { code: 'ESRCH' });
   assert.deepEqual(result.storage.remaining, { directories: 0, files: 0, bytes: 0 });
 });
