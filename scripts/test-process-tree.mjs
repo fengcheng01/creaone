@@ -18,27 +18,79 @@ export const WINDOWS_PROCESS_SNAPSHOT_SCRIPT = [
 
 export const WINDOWS_PROCESS_TERMINATION_SCRIPT = [
   "$ErrorActionPreference = 'SilentlyContinue'",
-  "$targets = @([Console]::In.ReadToEnd() | ConvertFrom-Json)",
+  "Add-Type -TypeDefinition @'",
+  "using System;",
+  "using System.Runtime.InteropServices;",
+  "public static class CreaOneVerifiedProcess {",
+  "  private const uint PROCESS_TERMINATE = 0x0001;",
+  "  private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;",
+  "  private const uint SYNCHRONIZE = 0x00100000;",
+  "  private const uint WAIT_OBJECT_0 = 0;",
+  "  private const uint WAIT_TIMEOUT = 258;",
+  "  [StructLayout(LayoutKind.Sequential)]",
+  "  private struct FileTime { public uint Low; public uint High; }",
+  "  [DllImport(\"kernel32.dll\", SetLastError = true)]",
+  "  private static extern IntPtr OpenProcess(uint access, bool inheritHandle, int processId);",
+  "  [DllImport(\"kernel32.dll\", SetLastError = true)]",
+  "  [return: MarshalAs(UnmanagedType.Bool)]",
+  "  private static extern bool GetProcessTimes(IntPtr handle, out FileTime creation,",
+  "    out FileTime exit, out FileTime kernel, out FileTime user);",
+  "  [DllImport(\"kernel32.dll\", SetLastError = true)]",
+  "  [return: MarshalAs(UnmanagedType.Bool)]",
+  "  private static extern bool TerminateProcess(IntPtr handle, uint exitCode);",
+  "  [DllImport(\"kernel32.dll\", SetLastError = true)]",
+  "  private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);",
+  "  [DllImport(\"kernel32.dll\", SetLastError = true)]",
+  "  [return: MarshalAs(UnmanagedType.Bool)]",
+  "  private static extern bool CloseHandle(IntPtr handle);",
+  "  public static string TerminateIfMatched(int processId, long expectedStartTime, int waitMilliseconds) {",
+  "    IntPtr handle = OpenProcess(",
+  "      PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, false, processId);",
+  "    if (handle == IntPtr.Zero) return \"error:OpenProcess:\" + Marshal.GetLastWin32Error();",
+  "    try {",
+  "      FileTime creation;",
+  "      FileTime exit;",
+  "      FileTime kernel;",
+  "      FileTime user;",
+  "      if (!GetProcessTimes(handle, out creation, out exit, out kernel, out user))",
+  "        return \"error:GetProcessTimes:\" + Marshal.GetLastWin32Error();",
+  "      long actualStartTime = ((long)creation.High << 32) | creation.Low;",
+  "      if (actualStartTime != expectedStartTime) return \"identity-mismatch\";",
+  "      uint initialWait = WaitForSingleObject(handle, 0);",
+  "      if (initialWait == WAIT_OBJECT_0) return \"terminated\";",
+  "      if (initialWait == 0xffffffff)",
+  "        return \"error:WaitForSingleObject:\" + Marshal.GetLastWin32Error();",
+  "      if (!TerminateProcess(handle, 1))",
+  "        return \"error:TerminateProcess:\" + Marshal.GetLastWin32Error();",
+  "      uint waitResult = WaitForSingleObject(handle, (uint)waitMilliseconds);",
+  "      if (waitResult == WAIT_OBJECT_0) return \"terminated\";",
+  "      if (waitResult == WAIT_TIMEOUT) return \"termination-pending\";",
+  "      return \"error:WaitForSingleObject:\" + Marshal.GetLastWin32Error();",
+  "    } finally {",
+  "      CloseHandle(handle);",
+  "    }",
+  "  }",
+  "}",
+  "'@",
+  "$payload = [Console]::In.ReadToEnd() | ConvertFrom-Json",
   "$results = @()",
-  "foreach ($target in $targets) {",
-  "$process = $null",
+  "foreach ($target in $payload.targets) {",
   "try {",
-  "$process = [System.Diagnostics.Process]::GetProcessById([int]$target.pid)",
-  "$expected = [DateTimeOffset]::Parse([string]$target.startTime)",
-  "$actual = [DateTimeOffset]$process.StartTime.ToUniversalTime()",
-  "if ($actual.ToUnixTimeMilliseconds() -ne $expected.ToUnixTimeMilliseconds()) {" +
-    "$results += [pscustomobject]@{pid=[int]$target.pid;outcome='identity-mismatch'};continue}",
-  "$process.Kill()",
-  "$exited = $process.WaitForExit(2000)",
-  "$results += [pscustomobject]@{pid=[int]$target.pid;" +
-    "outcome=$(if($exited){'terminated'}else{'termination-pending'})}",
+  "$expectedOffset = [DateTimeOffset]::Parse([string]$target.startTime)",
+  "$expectedFileTime = $expectedOffset.UtcDateTime.ToFileTimeUtc()",
+  "$outcome = [CreaOneVerifiedProcess]::TerminateIfMatched(" +
+    "[int]$target.pid, [long]$expectedFileTime, 2000)",
+  "if ($outcome.StartsWith('error:')) {",
+  "$results += [pscustomobject]@{pid=[int]$target.pid;outcome='error';" +
+    "message=$outcome.Substring(6)}",
+  "} else {",
+  "$results += [pscustomobject]@{pid=[int]$target.pid;outcome=$outcome}",
+  "}",
   "} catch {",
   "$results += [pscustomobject]@{pid=[int]$target.pid;outcome='error';message=$_.Exception.Message}",
-  "} finally {",
-  "if ($process) {$process.Dispose()}",
   "}",
   "}",
-  "ConvertTo-Json -InputObject @($results) -Compress",
+  "foreach ($result in $results) {[Console]::Out.WriteLine(($result | ConvertTo-Json -Compress))}",
 ].join('\n');
 
 function wait(milliseconds) {
@@ -361,7 +413,7 @@ export function trackProcessTree(rootPid, options = {}) {
           const result = await runProcessCommand(
             'powershell.exe',
             ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_PROCESS_TERMINATION_SCRIPT],
-            { input: JSON.stringify(targets), timeoutMs: 10_000 },
+            { input: JSON.stringify({ targets }), timeoutMs: 10_000 },
           );
           if (!result || result.status !== 0) {
             terminationFailures.set(records.map(record => record.pid).join(','), {
@@ -373,8 +425,9 @@ export function trackProcessTree(rootPid, options = {}) {
           }
           let outcomes;
           try {
-            const parsed = JSON.parse(result.stdout);
-            outcomes = Array.isArray(parsed) ? parsed : [parsed];
+            outcomes = result.stdout.split(/\r?\n/u)
+              .filter(line => line.trim())
+              .map(line => JSON.parse(line));
           } catch {
             terminationFailures.set(records.map(record => record.pid).join(','), {
               status: result.status,

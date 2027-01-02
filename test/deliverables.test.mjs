@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
 import ExcelJS from 'exceljs';
@@ -741,7 +741,8 @@ test('中文、空格、括号路径 + 根目录同名文件：短文件名不�
   });
   await assert.rejects(
     resolveDeliverableWithJobs(store, home, id, 'demo.mp4', jobs, { messageId: outsideMsg.id, turnId: 'turn-paren-outside' }),
-    error => error instanceof DeliverableError && error.deliverableReason === 'needs_selection' && error.resolvedPath === outsideFile,
+    error => error instanceof DeliverableError && error.deliverableReason === 'needs_selection'
+      && resolve(error.resolvedPath) === resolve(outsideFile),
   );
 
   // 工作区外含 `&` 的目录且回复中使用换行与 `&amp;` 实体：短名必须指向外部文件而非根目录副本。
@@ -755,7 +756,8 @@ test('中文、空格、括号路径 + 根目录同名文件：短文件名不�
   });
   await assert.rejects(
     resolveDeliverableWithJobs(store, home, id, 'demo.mp4', jobs, { messageId: outsideAmpMsg.id, turnId: 'turn-amp-outside' }),
-    error => error instanceof DeliverableError && error.deliverableReason === 'needs_selection' && error.resolvedPath === outsideAmpFile,
+    error => error instanceof DeliverableError && error.deliverableReason === 'needs_selection'
+      && resolve(error.resolvedPath) === resolve(outsideAmpFile),
   );
 
   // Windows 盘符 + 中文 + 空格 + 括号/实体 `&amp;` + 换行 + 反斜线 + 标题：提取结果不得丢失反斜线或截断。

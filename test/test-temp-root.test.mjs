@@ -42,9 +42,12 @@ test('测试临时根目录按平台读取配置，CI 只使用 Runner 临时目
 
 test('进程快照命令分隔完整且命令执行不阻塞事件循环', async () => {
   assert.match(WINDOWS_PROCESS_SNAPSHOT_SCRIPT, /\$ErrorActionPreference\s*=\s*'SilentlyContinue';\s*Get-CimInstance/u);
-  assert.match(WINDOWS_PROCESS_TERMINATION_SCRIPT, /GetProcessById/u);
-  assert.match(WINDOWS_PROCESS_TERMINATION_SCRIPT, /ToUnixTimeMilliseconds/u);
-  assert.match(WINDOWS_PROCESS_TERMINATION_SCRIPT, /\.Kill\(\)/u);
+  assert.match(WINDOWS_PROCESS_TERMINATION_SCRIPT, /\$payload\.targets/u);
+  assert.match(WINDOWS_PROCESS_TERMINATION_SCRIPT, /OpenProcess/u);
+  assert.match(WINDOWS_PROCESS_TERMINATION_SCRIPT, /GetProcessTimes/u);
+  assert.match(WINDOWS_PROCESS_TERMINATION_SCRIPT, /TerminateProcess/u);
+  assert.match(WINDOWS_PROCESS_TERMINATION_SCRIPT, /CloseHandle/u);
+  assert.doesNotMatch(WINDOWS_PROCESS_TERMINATION_SCRIPT, /\.Kill\(\)/u);
   assert.doesNotMatch(WINDOWS_PROCESS_TERMINATION_SCRIPT, /taskkill/iu);
   const source = readFileSync(new URL('../scripts/test-process-tree.mjs', import.meta.url), 'utf8');
   assert.doesNotMatch(source, /\bspawnSync\b/u, '进程扫描不得使用会阻塞事件循环的同步子进程');
@@ -121,18 +124,18 @@ test('Windows 终止命令只终止启动时间匹配的进程句柄', {
   const terminate = startTime => runProcessCommand(
     'powershell.exe',
     ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_PROCESS_TERMINATION_SCRIPT],
-    { input: JSON.stringify([{ pid: child.pid, startTime }]), timeoutMs: 5_000 },
+    { input: JSON.stringify({ targets: [{ pid: child.pid, startTime }] }), timeoutMs: 5_000 },
   );
   const stale = await terminate(new Date(Date.parse(record.START) + 60_000).toISOString());
   assert.equal(stale?.status, 0);
-  const staleResult = JSON.parse(stale.stdout);
-  assert.equal((Array.isArray(staleResult) ? staleResult : [staleResult])[0]?.outcome, 'identity-mismatch');
+  const staleResult = stale.stdout.trim().split(/\r?\n/u).map(line => JSON.parse(line));
+  assert.equal(staleResult[0]?.outcome, 'identity-mismatch');
   assert.doesNotThrow(() => process.kill(child.pid, 0), '创建时间不匹配时不得终止复用 PID 的进程');
 
   const matched = await terminate(record.START);
   assert.equal(matched?.status, 0);
-  const matchedResult = JSON.parse(matched.stdout);
-  assert.equal((Array.isArray(matchedResult) ? matchedResult : [matchedResult])[0]?.outcome, 'terminated');
+  const matchedResult = matched.stdout.trim().split(/\r?\n/u).map(line => JSON.parse(line));
+  assert.equal(matchedResult[0]?.outcome, 'terminated');
 });
 
 test('每次运行使用唯一根目录，子环境互相隔离且清理不触碰同级目录', t => {
