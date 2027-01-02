@@ -1126,8 +1126,11 @@ test('后台 Worker 的审批等待只从自身回执扣除，不污染父轮次
   assert.ok(approvalResolvedAt > approvalRequestedAt, '后台审批应确实等待到人工放行');
   const result = workerEvents.find(event => event.type === 'tool_result' && event.data.callId === 'worker-approval');
   assert.equal(result.data.ok, true);
-  assert.ok(result.data.durationMs < 100,
-    '后台工具回执不能包含约 500ms 审批等待');
+  const observedApprovalWaitMs = approvalResolvedAt - approvalRequestedAt;
+  // 用本次真实审批等待做相对判定，既覆盖“把审批等待写进工具耗时”的回归，
+  // 也避免 Windows 全量并发时一次正常的调度延迟把固定 100ms 预算挤穿。
+  assert.ok(result.data.durationMs < observedApprovalWaitMs * 0.75,
+    `后台工具回执不能包含审批等待：duration=${result.data.durationMs}ms，wait=${observedApprovalWaitMs}ms`);
   assert.deepEqual(store.session(session.id).stats.lastTurnTelemetry, parentMetrics, '后台工具不能改写父轮次统计');
 });
 

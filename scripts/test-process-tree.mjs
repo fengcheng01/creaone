@@ -1,6 +1,8 @@
 import { spawn } from 'node:child_process';
 
-const defaultPollMs = 200;
+// Windows 每次快照都要启动 PowerShell；并发全量测试时高频扫描会挤占被测进程的 CPU。
+// POSIX 的 ps 成本较低，Windows 保留首次立即扫描，之后降低轮询频率。
+const defaultPollMs = process.platform === 'win32' ? 500 : 200;
 const processSnapshotTimeoutMs = 5_000;
 const maxProcessSnapshotBytes = 8 * 1024 * 1024;
 
@@ -191,7 +193,7 @@ async function waitForTrackedExit(snapshotFn, tracked, timeoutMs) {
       if (!alive.length) return { alive: [], unreadable: false };
       if (Date.now() >= deadline) return { alive, unreadable: false };
     }
-    await wait(50);
+    await wait(process.platform === 'win32' ? 200 : 50);
   }
 }
 
@@ -292,10 +294,58 @@ export function trackProcessTree(rootPid, options = {}) {
         const live = liveRecords(initial, tracked);
         if (!live.length) return;
 
+        const taskkillFailures = new Map();
         const taskkill = async (pid, tree = false) => {
-          await runProcessCommand('taskkill.exe', [
+          const result = await runProcessCommand('taskkill.exe', [
             '/PID', String(pid), ...(tree ? ['/T'] : []), '/F',
           ], { timeoutMs: 10_000 });
+          if (!result || result.status !== 0) {
+            taskkillFailures.set(pid, {
+              status: result?.status ?? null,
+              signal: result?.signal ?? null,
+              error: result?.stderr?.trim().slice(0, 500) || '命令超时或未返回结果',
+            });
+          }
+        };
+        const forceKillRemaining = async records => {
+          const root = records.find(record => record.pid === rootPid);
+          if (root) await taskkill(root.pid, true);
+          for (const record of records) {
+            if (record.pid !== rootPid) await taskkill(record.pid);
+          }
+          // taskkill 可能因短暂退出竞态或系统负载返回非零；按已记录且校验启动时间的
+          // PID 使用 Node 的 TerminateProcess 路径兜底，再重新扫描确认。
+          for (const record of records) {
+            try {
+              signalProcess(record.pid, 'SIGKILL');
+            } catch (error) {
+              if (error?.code !== 'ESRCH') taskkillFailures.set(record.pid, {
+                status: null,
+                signal: 'SIGKILL',
+                error: error?.message || String(error),
+              });
+            }
+          }
+        };
+        const terminateWindowsTree = async () => {
+          let pending = liveRecords(initial, tracked);
+          for (let attempt = 0; attempt < 4; attempt++) {
+            if (!pending.length) return;
+            await forceKillRemaining(pending);
+            await wait(50);
+            const current = await refresh({ scanOwner: true });
+            if (!current) throw new Error(`无法读取测试进程树：pid=${rootPid}`);
+            pending = liveRecords(current, tracked);
+          }
+          if (!pending.length) return;
+          const survivors = pending.map(record => record.pid).join(',') || String(rootPid);
+          const failures = [...taskkillFailures.entries()]
+            .map(([pid, failure]) =>
+              `pid=${pid}:status=${failure.status ?? 'null'}/signal=${failure.signal ?? 'null'}:${failure.error}`)
+            .join('; ');
+          throw new Error(
+            `测试进程树未退出：pid=${survivors}${failures ? `；终止诊断=${failures}` : ''}`,
+          );
         };
         const reapLateOwnedProcesses = async () => {
           for (let attempt = 0; attempt < 3; attempt++) {
@@ -305,10 +355,7 @@ export function trackProcessTree(rootPid, options = {}) {
             if (!late.length) return;
 
             if (process.platform === 'win32') {
-              if (late.some(record => record.pid === rootPid)) await taskkill(rootPid, true);
-              for (const record of late) {
-                if (record.pid !== rootPid) await taskkill(record.pid);
-              }
+              await forceKillRemaining(late);
               const result = await waitForTrackedExit(processSnapshot, tracked, 2_000);
               if (result.alive.length || result.unreadable) {
                 const survivors = result.alive.map(record => record.pid).join(',')
@@ -355,16 +402,7 @@ export function trackProcessTree(rootPid, options = {}) {
         };
 
         if (process.platform === 'win32') {
-          if (live.some(record => record.pid === rootPid)) await taskkill(rootPid, true);
-          for (const record of live) {
-            if (record.pid !== rootPid) await taskkill(record.pid);
-          }
-          const result = await waitForTrackedExit(processSnapshot, tracked, 2_000);
-          if (result.alive.length || result.unreadable) {
-            const survivors = result.alive.map(record => record.pid).join(',') || String(rootPid);
-            throw new Error(`测试进程树未退出：pid=${survivors}`);
-          }
-          await reapLateOwnedProcesses();
+          await terminateWindowsTree();
           return;
         }
 
