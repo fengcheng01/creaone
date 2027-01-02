@@ -22,6 +22,7 @@ import { AppearanceTab } from "./settings/AppearanceTab";
 import { ShortcutsTab } from "./settings/ShortcutsTab";
 import { confirmDiscardUnsavedChanges, createExclusiveAsyncGate } from "../utils/unsavedChanges";
 import { searchSettingsItems, type SettingsSearchItem } from "../utils/settingsSearch";
+import { resolveSettingsSaveMode } from "../utils/commandPalette";
 
 const MODAL_TABS: Array<{ id: SettingsTabType; label: string; icon: LucideIcon }> = [
   { id: "models", label: "模型服务", icon: KeyRound },
@@ -137,6 +138,17 @@ export const SettingsModal: React.FC = () => {
     };
   }, [settingsOpen, closeSettings]);
 
+  // 响应全局命令中枢发起的设置项精确定位请求。
+  useEffect(() => {
+    if (!settingsOpen) return;
+    const onLocate = (event: Event) => {
+      const settingId = (event as CustomEvent<{ settingId?: string }>).detail?.settingId;
+      if (settingId) locateSettingsItem(settingId);
+    };
+    window.addEventListener("creaone:locate-setting", onLocate);
+    return () => window.removeEventListener("creaone:locate-setting", onLocate);
+  }, [settingsOpen]);
+
   if (!settingsOpen) return null;
 
   // 所有离开路径（切分类、搜索回车、关闭/Esc/遮罩）共用同一未保存确认与串行门禁，
@@ -166,6 +178,7 @@ export const SettingsModal: React.FC = () => {
     [tab.label, MODAL_TAB_DESCS[tab.id], SEARCH_ALIASES[tab.id]].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
   const itemMatches = searchSettingsItems(query);
   const currentTabMeta = MODAL_TABS.find((t) => t.id === settingsTab) ?? MODAL_TABS[0];
+  const saveModeMeta = resolveSettingsSaveMode(currentTabMeta.id);
   // 过滤时保留当前分类并标注，避免导航与内容对不上。
   const navTabs = query && !matches.some(tab => tab.id === settingsTab)
     ? [currentTabMeta, ...matches]
@@ -250,7 +263,12 @@ export const SettingsModal: React.FC = () => {
         <div className="modal-main">
           <div className="modal-head">
             <div className="modal-head-copy">
-              <span className="modal-head-title">{currentTabMeta.label}</span>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                <span className="modal-head-title">{currentTabMeta.label}</span>
+                <span className={`settings-save-mode-badge is-${saveModeMeta.mode}`}>
+                  {saveModeMeta.label}
+                </span>
+              </div>
               <span className="modal-head-desc">{MODAL_TAB_DESCS[currentTabMeta.id]}</span>
             </div>
             <button type="button" className="icon-btn" aria-label="关闭设置" onClick={() => void requestClose()}>

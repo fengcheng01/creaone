@@ -1,0 +1,365 @@
+/* CreaOne 工作台 v3 视觉与微交互增强样式层
+   严格只消费 tokens.css 已定义的语义变量，不在此文件重定义任何语义 token。 */
+
+/* 1. 通用共享滑动指示器（类似 motion.dev layoutId 的连续位移与宽度形变） */
+.crea-sliding-tabs {
+  position: relative;
+}
+
+.crea-sliding-indicator {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 0;
+  border-radius: 7px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-sm);
+  pointer-events: none;
+  z-index: 0;
+  transform: translate3d(var(--indicator-x, 0px), 0, 0);
+  width: var(--indicator-w, 0px);
+}
+
+.crea-sliding-indicator.is-ready {
+  transition:
+    transform var(--motion-panel) var(--ease-spring),
+    width var(--motion-panel) var(--ease-standard),
+    opacity var(--motion-fast) var(--ease-standard);
+}
+
+.crea-sliding-indicator.is-hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* 任务中心分段器滑动底板适配 */
+.task-view-tabs.crea-sliding-tabs {
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--bg-muted);
+  border: none;
+  gap: 2px;
+}
+
+.task-view-tabs.crea-sliding-tabs > button {
+  position: relative;
+  z-index: 1;
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.task-view-tabs.crea-sliding-tabs > button[aria-pressed="true"] {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+/* 个人助手 4 标签滑动底板适配 */
+.pa-tabs.crea-sliding-tabs {
+  position: relative;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg-muted);
+  border-bottom: none;
+  gap: 2px;
+  width: fit-content;
+  max-width: 100%;
+}
+
+.pa-tabs.crea-sliding-tabs > .pa-tab {
+  position: relative;
+  z-index: 1;
+  border-radius: 7px;
+  border-bottom: none;
+  background: transparent;
+}
+
+.pa-tabs.crea-sliding-tabs > .pa-tab[aria-selected="true"] {
+  background: transparent;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+/* 右侧工作面板标签滑动底板适配 */
+.right-panel .right-tabs.crea-sliding-tabs {
+  position: relative;
+  align-items: center;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-shell);
+}
+
+.right-panel .right-tabs.crea-sliding-tabs > .crea-sliding-indicator {
+  top: 4px;
+  bottom: 4px;
+}
+
+.right-panel .right-tabs.crea-sliding-tabs > .right-tab {
+  position: relative;
+  z-index: 1;
+  border-radius: 7px;
+  background: transparent;
+  border-color: transparent;
+}
+
+.right-panel .right-tabs.crea-sliding-tabs > .right-tab.active {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+/* 2. 高频图标按钮热区底线（≥32×32px）与顶栏 Tooltip 微位移优化 */
+.icon-btn:not(.compact) {
+  min-width: 32px;
+  min-height: 32px;
+}
+
+.titlebar [data-tooltip]::after {
+  transform: translate3d(-50%, -3px, 0);
+  transition:
+    opacity 130ms var(--ease-standard) 350ms,
+    transform 130ms var(--ease-standard) 350ms;
+}
+
+.titlebar .tb-right [data-tooltip]::after {
+  transform: translate3d(0, -3px, 0);
+}
+
+.titlebar [data-tooltip]:hover::after,
+.titlebar [data-tooltip]:focus-visible::after {
+  transform: translate3d(-50%, 0, 0);
+}
+
+.titlebar .tb-right [data-tooltip]:hover::after,
+.titlebar .tb-right [data-tooltip]:focus-visible::after {
+  transform: translate3d(0, 0, 0);
+}
+
+.titlebar [data-tooltip]:focus-visible::after {
+  transition-delay: 0ms;
+}
+
+/* 3. 设置中心头部生效模式徽标（区分实时生效与显式保存） */
+.settings-save-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: var(--ui-font-xs);
+  font-weight: 600;
+  white-space: nowrap;
+  margin-left: 8px;
+}
+
+.settings-save-mode-badge.is-instant {
+  background: var(--green-soft);
+  color: var(--green);
+}
+
+.settings-save-mode-badge.is-explicit {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+/* 4. 会话概览动态状态胶囊（仅运行态赋予微光扫过） */
+.overview-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px 4px 12px;
+  border-radius: 999px;
+  background: var(--bg-muted);
+  color: var(--text-primary);
+}
+
+.overview-status-pill.is-thinking {
+  background: linear-gradient(
+    90deg,
+    var(--accent-soft) 0%,
+    var(--bg-muted) 50%,
+    var(--accent-soft) 100%
+  );
+  color: var(--accent);
+}
+
+.overview-status-pill.is-attention {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.overview-status-pill.is-danger {
+  background: var(--red-soft);
+  color: var(--red);
+}
+
+.overview-status-pill.is-ready {
+  background: var(--green-soft);
+  color: var(--green);
+}
+
+.overview-status-pill.is-stale {
+  background: var(--bg-muted);
+  color: var(--text-secondary);
+}
+
+/* 5. 全局命令中枢弹窗（CommandPalette · ⌘⇧P） */
+.cmdk-dialog {
+  width: min(580px, calc(100vw - 32px));
+  max-width: 580px;
+  margin: 12vh auto auto;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+}
+
+.cmdk-dialog::backdrop {
+  background: rgba(16, 20, 24, 0.36);
+}
+
+.cmdk-dialog[open] {
+  animation: crea-dialog-enter 190ms var(--ease-spring) both;
+}
+
+.cmdk-dialog[open]::backdrop {
+  animation: crea-backdrop-enter 150ms var(--ease-standard) both;
+}
+
+.cmdk-search-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+}
+
+.cmdk-search-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: var(--ui-font-md);
+}
+
+.cmdk-search-input::placeholder {
+  color: var(--text-muted);
+}
+
+.cmdk-kbd {
+  flex: none;
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-muted);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: var(--ui-font-xs);
+}
+
+.cmdk-results {
+  max-height: min(420px, 56vh);
+  overflow: auto;
+  padding: 6px 8px 8px;
+}
+
+.cmdk-group-label {
+  padding: 8px 10px 4px;
+  font-size: var(--ui-font-xs);
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.cmdk-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  font-size: var(--ui-font-sm);
+}
+
+.cmdk-item-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.cmdk-item-label {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.cmdk-item-sub {
+  color: var(--text-muted);
+  font-size: var(--ui-font-xs);
+  flex: none;
+}
+
+.cmdk-item:hover,
+.cmdk-item.is-selected {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.cmdk-item:hover .cmdk-item-sub,
+.cmdk-item.is-selected .cmdk-item-sub {
+  color: var(--accent);
+}
+
+.cmdk-empty {
+  padding: 28px 16px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: var(--ui-font-sm);
+}
+
+.cmdk-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--border-hairline);
+  background: var(--bg-shell);
+  color: var(--text-muted);
+  font-size: var(--ui-font-xs);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .crea-sliding-indicator,
+  .titlebar [data-tooltip]::after,
+  .cmdk-dialog[open],
+  .cmdk-dialog[open]::backdrop,
+  .overview-status-pill.is-thinking {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+html[data-reduced-motion="on"] :is(.crea-sliding-indicator, .titlebar [data-tooltip]::after, .overview-status-pill.is-thinking) {
+  transition: none !important;
+  animation: none !important;
+}

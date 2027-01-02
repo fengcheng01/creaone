@@ -12,6 +12,7 @@ import "./styles/select.css";
 import "./styles/prompt-polish.css";
 import "./styles/workbench.css";
 import "./styles/project-control.css";
+import "./styles/workbench-v3.css";
 import "./styles/workbench-slim.css";
 import "./styles/motion.css";
 import { App } from "./App";

@@ -7,6 +7,7 @@
 import { focusAdjacentButton } from "../utils/buttonNavigation";
 import { formatDisplayAmount, formatMultiCurrencyCostSummary, hasCostSummaryData } from "../utils/costFormat";
 import { useCostDisplay } from "../hooks/useCostDisplay";
+import { useSlidingIndicator } from "../hooks/useSlidingIndicator";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Bot,
@@ -568,6 +569,12 @@ export function PersonalAssistantPage() {
     setLocalTab(next);
     workbench.setAssistantActiveTab?.(next);
   }, [workbench]);
+  const paTabsRef = useRef<HTMLDivElement>(null);
+  const paIndicator = useSlidingIndicator(
+    paTabsRef,
+    '[aria-selected="true"]',
+    [tab, topics.length, memories.length, watches.length],
+  );
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [deleteMemoryTarget, setDeleteMemoryTarget] = useState<AssistantMemory | null>(null);
   const [deletingMemory, setDeletingMemory] = useState(false);
@@ -1043,7 +1050,15 @@ export function PersonalAssistantPage() {
         </div>
       )}
 
-      <div className="pa-tabs" onKeyDown={focusAdjacentButton} role="tablist" aria-label="个人助手空间">
+      <div ref={paTabsRef} className="pa-tabs crea-sliding-tabs" onKeyDown={focusAdjacentButton} role="tablist" aria-label="个人助手空间">
+        <span
+          className={`crea-sliding-indicator${paIndicator.ready ? " is-ready" : ""}${!paIndicator.visible ? " is-hidden" : ""}`}
+          aria-hidden="true"
+          style={{
+            "--indicator-x": `${paIndicator.left}px`,
+            "--indicator-w": `${paIndicator.width}px`,
+          } as React.CSSProperties}
+        />
         <button type="button" role="tab" className="pa-tab" aria-selected={tab === "topics"} tabIndex={tab === "topics" ? 0 : -1} onClick={() => void requestAssistantTab("topics")}>
           <MessageSquare size={14} aria-hidden="true" /> 话题与底座 ({topics.length})
         </button>

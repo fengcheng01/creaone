@@ -9,6 +9,7 @@ import { resolveFirstVisitPanelWidth } from "./utils/sessionWorkspaceState";
 import React, { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { WorkbenchProvider, useWorkbench } from "./stores/workbench";
 import { TitleBar } from "./components/TitleBar";
+import { CommandPalette } from "./components/CommandPalette";
 import { TaskCenter, TaskCenterMainView } from "./components/TaskCenter";
 import { PersonalAssistantPage } from "./components/PersonalAssistantPage";
 import { StorageReminderWatcher } from "./components/VersionTools";
@@ -56,6 +57,7 @@ const WorkbenchShell: React.FC = () => {
   } = useWorkbench();
   // 首次展开后保留面板，避免折叠时丢失表格筛选和未提交的编辑。
   const [panelOpened, setPanelOpened] = useState(!rightCollapsed);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   useEffect(() => {
     if (!rightCollapsed) setPanelOpened(true);
   }, [rightCollapsed]);
@@ -177,6 +179,20 @@ const WorkbenchShell: React.FC = () => {
     setHidden(false);
   };
 
+  // 全局命令中枢快捷键（⌘⇧P / Ctrl+Shift+P）：跨视图可用，不与会话搜索 ⌘K 冲突。
+  useEffect(() => {
+    const onGlobalCommandKey = (event: KeyboardEvent) => {
+      if (event.isComposing || event.repeat || event.defaultPrevented) return;
+      if (!shortcutMatchesEvent("CommandOrControl+Shift+P", event, osStyle)) return;
+      const otherDialog = document.querySelector("dialog[open]:not(.cmdk-dialog), .modal-backdrop, .doc-viewer-overlay, .attachment-lightbox");
+      if (otherDialog) return;
+      event.preventDefault();
+      setCommandPaletteOpen((prev) => !prev);
+    };
+    window.addEventListener("keydown", onGlobalCommandKey);
+    return () => window.removeEventListener("keydown", onGlobalCommandKey);
+  }, [osStyle]);
+
   useEffect(() => {
     if (mainView !== "chat") return;
     const shortcut = (event: KeyboardEvent) => {
@@ -241,7 +257,8 @@ const WorkbenchShell: React.FC = () => {
   return (
     <div className="app-shell">
       <TitleBar leftCollapsed={leftCollapsed} inert={panelOverlay}
-        onToggleLeft={() => leftCollapsed ? showSidebar() : setHidden(true)} />
+        onToggleLeft={() => leftCollapsed ? showSidebar() : setHidden(true)}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)} />
       <StorageReminderWatcher />
       {mainView === "studio" ? (
         <ErrorBoundary scope="编排画布">
@@ -312,6 +329,7 @@ const WorkbenchShell: React.FC = () => {
         </div>
       )}
       {settingsOpen && <ErrorBoundary scope="设置"><Suspense fallback={null}><SettingsModal /></Suspense></ErrorBoundary>}
+      <CommandPalette open={commandPaletteOpen} onClose={() => setCommandPaletteOpen(false)} />
       <ToastContainer />
       <AppDialogHost />
     </div>

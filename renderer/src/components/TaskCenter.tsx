@@ -4,6 +4,7 @@ import { focusAdjacentButton } from "../utils/buttonNavigation";
 import { isolatedValue } from "../utils/chartDisplay";
 import { formatMultiCurrencyCostSummary, hasCostSummaryData } from "../utils/costFormat";
 import { useCostDisplay } from "../hooks/useCostDisplay";
+import { useSlidingIndicator } from "../hooks/useSlidingIndicator";
 import { Select } from "./ui/Select";
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { confirmAction } from "../utils/appDialog";
@@ -371,6 +372,12 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const [reuseId, setReuseId] = useState<string | null>(null);
   const [visible, setVisible] = useState(false);
   const [view, setView] = useState<TaskCenterView>("current");
+  const taskTabsRef = useRef<HTMLDivElement>(null);
+  const taskIndicator = useSlidingIndicator(
+    taskTabsRef,
+    'button[aria-pressed="true"]',
+    [view, visible, mainView],
+  );
   const [filter, setFilter] = useState<Status | "all" | "attention">("all");
   const [returnSession, setReturnSession] = useState<string | null>(null);
   const [sourceSession, setSourceSession] = useState<{ id: string; title: string; scrollTop: number } | null>(null);
@@ -1360,7 +1367,15 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
               <X size={17} />
             </button>
           </header>
-          <div className="task-view-tabs" onKeyDown={focusAdjacentButton} role="group" aria-label="任务中心视图">
+          <div ref={taskTabsRef} className="task-view-tabs crea-sliding-tabs" onKeyDown={focusAdjacentButton} role="group" aria-label="任务中心视图">
+            <span
+              className={`crea-sliding-indicator${taskIndicator.ready ? " is-ready" : ""}${!taskIndicator.visible ? " is-hidden" : ""}`}
+              aria-hidden="true"
+              style={{
+                "--indicator-x": `${taskIndicator.left}px`,
+                "--indicator-w": `${taskIndicator.width}px`,
+              } as React.CSSProperties}
+            />
             <button aria-pressed={view === "cards"}
               onClick={() => { setView("cards"); setFilter("all"); }}>
               <ClipboardList size={14} />任务清单

@@ -11,6 +11,7 @@ import { overviewStatusTone, sessionOverviewStatus } from "../utils/sessionOverv
 import { resolvePermissionModeMeta } from "../utils/permissions";
 import { focusAdjacentButton } from "../utils/buttonNavigation";
 import { restoreFocusAfterRender } from "../utils/keyboardLayers";
+import { useSlidingIndicator } from "../hooks/useSlidingIndicator";
 import { WorktreeActions } from "./WorktreeActions";
 import { ChangePath, RelatedFiles, WorkflowOverview } from "./WorkflowOverview";
 import { WorkflowIcon } from "./ui/WorkflowIcon";
@@ -1189,18 +1190,32 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
   );
   const moreRightTabs = RIGHT_TABS.filter(tab => !primaryRightTabs.some(primary => primary.id === tab.id));
   const secondaryActive = moreRightTabs.some(tab => tab.id === activeTab);
+  const rightTabsRef = useRef<HTMLDivElement>(null);
+  const rightIndicator = useSlidingIndicator(
+    rightTabsRef,
+    ":scope > .right-tab.active",
+    [activeTab, promotedBrowser, primaryRightTabs.length],
+  );
 
   return (
     <>
       <aside id="right-work-panel" className="right-panel">
         {/* 工作面板导航 */}
         <div className="right-panel-heading">
-          <div className="right-tabs" onKeyDown={event => {
+          <div ref={rightTabsRef} className="right-tabs crea-sliding-tabs" onKeyDown={event => {
             focusAdjacentButton(event);
             if (moreOpen && event.defaultPrevented && document.activeElement !== moreTriggerRef.current) {
               setMoreOpen(false);
             }
           }}>
+            <span
+              className={`crea-sliding-indicator${rightIndicator.ready ? " is-ready" : ""}${!rightIndicator.visible ? " is-hidden" : ""}`}
+              aria-hidden="true"
+              style={{
+                "--indicator-x": `${rightIndicator.left}px`,
+                "--indicator-w": `${rightIndicator.width}px`,
+              } as React.CSSProperties}
+            />
             {primaryRightTabs.map(tab => renderRightTab(tab))}
             {moreRightTabs.length > 0 && (
               <div className="right-more-wrap" onBlur={event => {
