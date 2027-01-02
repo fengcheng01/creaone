@@ -1,11 +1,12 @@
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   createTestRunTempRoot, measureDirectory, removeTestRunTempRoot, testTempEnvironment,
 } from './test-temp-root.mjs';
-import { terminateProcessTree } from './run-full-tests.mjs';
+import { trackProcessTree } from './test-process-tree.mjs';
 
 function resolveSpawnCommand(commandArgs) {
   const [command, ...args] = commandArgs;
@@ -21,12 +22,16 @@ function resolveSpawnCommand(commandArgs) {
 }
 
 /**
- * 在唯一隔离临时根目录中执行一条命令。成功、失败或 AbortSignal 取消都会先终止测试进程树，
- * 再统计并删除本次创建的目录；不会触碰同级运行或用户目录。
+ * 在唯一隔离临时根目录中执行一条命令。成功、失败、超时或 AbortSignal 取消都会先终止并确认
+ * 本次测试归属的进程树全部退出，再统计并删除本次创建的目录；不会触碰同级运行或用户目录。
  */
 export async function runCommandWithTempRoot(commandArgs, options = {}) {
   if (!Array.isArray(commandArgs) || commandArgs.length === 0) {
     throw new Error('没有可执行的测试命令');
+  }
+  const timeoutMs = options.timeoutMs === undefined ? null : Number(options.timeoutMs);
+  if (timeoutMs !== null && (!Number.isFinite(timeoutMs) || timeoutMs <= 0)) {
+    throw new Error('测试命令超时必须为正数');
   }
   const platform = options.platform ?? process.platform;
   const baseEnvironment = options.env ?? process.env;
@@ -34,25 +39,47 @@ export async function runCommandWithTempRoot(commandArgs, options = {}) {
   const report = options.report ?? (line => console.error(line));
   const spawnCommand = resolveSpawnCommand(commandArgs);
   const signal = options.signal;
+  const ownerToken = randomUUID();
   let child;
+  let tracker;
   let termination;
   let interrupted = false;
+  let timedOut = false;
+  let timeoutTimer;
+  const startTermination = () => {
+    if (!termination && tracker) {
+      termination = tracker.terminate();
+      termination.catch(() => undefined);
+    }
+    return termination;
+  };
   const requestStop = () => {
     if (interrupted) return;
     interrupted = true;
-    if (child?.pid) termination ??= terminateProcessTree(child.pid);
+    startTermination();
+  };
+  const clearRunState = () => {
+    clearTimeout(timeoutTimer);
+    signal?.removeEventListener('abort', requestStop);
   };
 
   try {
     child = spawn(spawnCommand.command, spawnCommand.args, {
       cwd: options.cwd ?? process.cwd(),
-      env: testTempEnvironment(root, baseEnvironment, platform),
+      env: testTempEnvironment(root, baseEnvironment, platform, { ownerToken }),
       detached: platform !== 'win32',
       stdio: options.stdio ?? 'inherit',
       windowsHide: true,
     });
+    tracker = child.pid ? trackProcessTree(child.pid, { ownerToken }) : null;
     if (signal?.aborted) requestStop();
     else signal?.addEventListener('abort', requestStop, { once: true });
+    if (timeoutMs !== null) {
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        startTermination();
+      }, timeoutMs);
+    }
     const exit = await new Promise(resolveExit => {
       child.once('error', error => {
         report(`[test-temp] 测试进程启动失败：${error.message}`);
@@ -60,8 +87,8 @@ export async function runCommandWithTempRoot(commandArgs, options = {}) {
       });
       child.once('close', (code, exitSignal) => resolveExit({ code, signal: exitSignal }));
     });
-    signal?.removeEventListener('abort', requestStop);
-    await termination;
+    clearRunState();
+    await startTermination();
     const usage = measureDirectory(root);
     removeTestRunTempRoot(root);
     const remaining = measureDirectory(root);
@@ -73,11 +100,19 @@ export async function runCommandWithTempRoot(commandArgs, options = {}) {
       root,
       exit,
       interrupted,
+      timedOut,
       storage: { ...usage, cleaned: true, remaining },
     };
   } catch (error) {
-    signal?.removeEventListener('abort', requestStop);
-    await termination;
+    clearRunState();
+    if (tracker) {
+      startTermination();
+      try {
+        await termination;
+      } catch {
+        throw error;
+      }
+    }
     removeTestRunTempRoot(root);
     throw error;
   }

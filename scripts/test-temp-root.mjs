@@ -31,10 +31,16 @@ export function createTestRunTempRoot(options = {}) {
   return mkdtempSync(join(base, options.prefix || DEFAULT_PREFIX));
 }
 
-export function testTempEnvironment(root, baseEnvironment = process.env, platform = process.platform) {
+export function testTempEnvironment(
+  root,
+  baseEnvironment = process.env,
+  platform = process.platform,
+  options = {},
+) {
   return {
     ...baseEnvironment,
     CREAONE_TEST_TMP_ROOT: root,
+    ...(options.ownerToken && { CREAONE_TEST_PROCESS_OWNER: options.ownerToken }),
     ...(platform === 'win32'
       ? { TEMP: root, TMP: root }
       : { TMPDIR: root }),

@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import {
@@ -7,7 +8,7 @@ import {
 import {
   createTestRunTempRoot, measureDirectory, removeTestRunTempRoot, testTempEnvironment,
 } from './test-temp-root.mjs';
-import { terminateProcessTree } from './run-full-tests.mjs';
+import { trackProcessTree } from './test-process-tree.mjs';
 
 const allTargets = stabilityTargets(process.platform);
 const requested = String(process.env.CREAONE_STABILITY_TARGET_IDS || '').trim();
@@ -23,41 +24,54 @@ const results = [];
 const startedAt = new Date();
 let interruptedSignal = null;
 let activeChild = null;
-let activeTermination = null;
+let activeTracker = null;
 
 const stop = signal => {
   if (interruptedSignal) return;
   interruptedSignal = signal;
-  if (activeChild?.pid) activeTermination ??= terminateProcessTree(activeChild.pid);
+  activeTracker?.terminate();
 };
 const onSigint = () => stop('SIGINT');
 const onSigterm = () => stop('SIGTERM');
 process.once('SIGINT', onSigint);
 process.once('SIGTERM', onSigterm);
 
-function run(command, args, environment) {
-  return new Promise(resolve => {
+function run(command, args, environment, ownerToken) {
+  return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
       env: environment,
       detached: process.platform !== 'win32',
       stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
     });
     activeChild = child;
-    activeTermination = null;
+    const tracker = child.pid ? trackProcessTree(child.pid, { ownerToken }) : null;
+    activeTracker = tracker;
     let output = '';
+    let settled = false;
     const collect = chunk => {
       const text = String(chunk);
       output = (output + text).slice(-512 * 1024);
       process.stdout.write(text);
     };
+    const finish = async (exitCode, error) => {
+      if (settled) return;
+      settled = true;
+      try {
+        await tracker?.terminate();
+      } catch (terminationError) {
+        if (activeChild === child) activeChild = null;
+        if (activeTracker === tracker) activeTracker = null;
+        reject(terminationError);
+        return;
+      }
+      if (activeChild === child) activeChild = null;
+      if (activeTracker === tracker) activeTracker = null;
+      resolve({ exitCode, output: error ? error.message : output });
+    };
     child.stdout.on('data', collect);
     child.stderr.on('data', collect);
-    child.once('error', error => resolve({ exitCode: 1, output: error.message }));
-    child.once('close', async code => {
-      await activeTermination;
-      activeChild = null;
-      resolve({ exitCode: code ?? 1, output });
-    });
+    child.once('error', error => { void finish(1, error); });
+    child.once('close', code => { void finish(code ?? 1); });
   });
 }
 
@@ -68,20 +82,23 @@ try {
       const started = performance.now();
       const iterationStartedAt = new Date().toISOString();
       const tempRoot = createTestRunTempRoot();
+      const ownerToken = randomUUID();
       const args = ['--test', '--test-reporter=tap', '--test-name-pattern', target.pattern, target.file];
       let execution;
       let tempStorage;
-      try {
-        execution = await run(process.execPath, args, testTempEnvironment(tempRoot));
-      } finally {
-        const usage = measureDirectory(tempRoot);
-        removeTestRunTempRoot(tempRoot);
-        tempStorage = {
-          ...usage,
-          cleaned: true,
-          remaining: measureDirectory(tempRoot),
-        };
-      }
+      execution = await run(
+        process.execPath,
+        args,
+        testTempEnvironment(tempRoot, process.env, process.platform, { ownerToken }),
+        ownerToken,
+      );
+      const usage = measureDirectory(tempRoot);
+      removeTestRunTempRoot(tempRoot);
+      tempStorage = {
+        ...usage,
+        cleaned: true,
+        remaining: measureDirectory(tempRoot),
+      };
       const { exitCode, noMatch, failure } = classifyStabilityExecution(execution, target.pattern);
       const iterationReportPath = join(
         dirname(reportPath),

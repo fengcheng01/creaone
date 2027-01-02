@@ -68,7 +68,7 @@ test('全量测试逐文件隔离，失败与挂起文件保留输出、心跳�
   assert.deepEqual(report.tempStorage.remaining, { directories: 0, files: 0, bytes: 0 });
 });
 
-test('单文件超时会确认独立子进程退出后再清理临时目录', { timeout: 20_000 }, async t => {
+test('单文件正常、失败和超时都会确认独立子进程退出后再清理临时目录', { timeout: 20_000 }, async t => {
   const root = mkdtempSync(join(tmpdir(), 'creaone-full-tree-'));
   const tempBase = join(root, 'temp');
   mkdirSync(join(root, 'test'));
@@ -96,6 +96,23 @@ test('单文件超时会确认独立子进程退出后再清理临时目录', { 
     "  fs.writeFileSync(process.env.CREAONE_TEST_LATE_MARKER, 'late-write');",
     '}, 100);',
   ].join('\n'));
+  for (const [name, body] of [
+    ['normal', ''],
+    ['failed', "throw new Error('intentional detached-child failure');"],
+  ]) {
+    writeFileSync(join(root, 'test', `${name}.test.mjs`), [
+      "import { spawn } from 'node:child_process';",
+      "import test from 'node:test';",
+      "import { fileURLToPath } from 'node:url';",
+      `test('${name} file leaves a detached child', () => {`,
+      "  const child = spawn(process.execPath, [fileURLToPath(new URL('../detached-child.cjs', import.meta.url))], {",
+      "    detached: true, stdio: 'ignore', env: process.env,",
+      '  });',
+      '  child.unref();',
+      body,
+      '});',
+    ].filter(Boolean).join('\n'));
+  }
   writeFileSync(join(root, 'test', 'hang.test.mjs'), [
     "import { spawn } from 'node:child_process';",
     "import { existsSync } from 'node:fs';",
@@ -132,9 +149,9 @@ test('单文件超时会确认独立子进程退出后再清理临时目录', { 
   try {
     report = await runFullTests({
       root,
-      files: ['test/hang.test.mjs'],
+      files: ['test/normal.test.mjs', 'test/failed.test.mjs', 'test/hang.test.mjs'],
       timeoutMs: 1_000,
-      concurrency: 1,
+      concurrency: 3,
       heartbeatMs: 100,
     });
   } finally {
@@ -146,7 +163,7 @@ test('单文件超时会确认独立子进程退出后再清理临时目录', { 
     delete process.env.CREAONE_TEST_CHILD_READY;
   }
 
-  assert.equal(report.totals.timeout, 1);
+  assert.deepEqual(report.totals, { files: 3, passed: 1, failed: 1, timeout: 1, error: 0 });
   assert.equal(existsSync(childReady), true);
   assert.equal(report.tempStorage.cleaned, true);
   assert.deepEqual(report.tempStorage.remaining, { directories: 0, files: 0, bytes: 0 });

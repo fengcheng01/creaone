@@ -1,10 +1,14 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { trackProcessTree } from './test-process-tree.mjs';
 import {
   createTestRunTempRoot, measureDirectory, removeTestRunTempRoot, testTempEnvironment,
 } from './test-temp-root.mjs';
+
+export { terminateProcessTree } from './test-process-tree.mjs';
 
 const defaultFileTimeoutMs = 180_000;
 const defaultConcurrency = 4;
@@ -22,187 +26,6 @@ function positiveInteger(value, name) {
 function appendTail(current, chunk) {
   const next = current + String(chunk);
   return next.length > outputTailLimit ? next.slice(-outputTailLimit) : next;
-}
-
-function wait(milliseconds) {
-  return new Promise(resolvePromise => setTimeout(resolvePromise, milliseconds));
-}
-
-function processStillRunning(pid) {
-  if (!pid) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error?.code === 'EPERM';
-  }
-}
-
-function normalizeProcess(record) {
-  return {
-    pid: Number(record.PID ?? record.pid ?? record.ProcessId),
-    parentPid: Number(record.PPID ?? record.ppid ?? record.ParentProcessId),
-    processGroupId: Number(record.PGID ?? record.pgid ?? 0),
-    state: String(record.STAT ?? record.stat ?? ''),
-    elapsed: String(record.ELAPSED ?? record.etime ?? ''),
-    command: String(record.COMMAND ?? record.CommandLine ?? record.command ?? record.Name ?? ''),
-  };
-}
-
-function processSnapshot() {
-  if (process.platform === 'win32') {
-    const script = [
-      "$ErrorActionPreference='SilentlyContinue'",
-      'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine |',
-      'ConvertTo-Json -Compress',
-    ].join(' ');
-    const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-      encoding: 'utf8',
-      timeout: 5_000,
-      maxBuffer: 8 * 1024 * 1024,
-      windowsHide: true,
-    });
-    if (result.status !== 0 || !result.stdout.trim()) return [];
-    try {
-      const parsed = JSON.parse(result.stdout);
-      return (Array.isArray(parsed) ? parsed : [parsed]).map(normalizeProcess);
-    } catch {
-      return [];
-    }
-  }
-  const result = spawnSync('ps', ['-axo', 'pid=,ppid=,pgid=,stat=,etime=,command='], {
-    encoding: 'utf8',
-    timeout: 5_000,
-    maxBuffer: 8 * 1024 * 1024,
-  });
-  if (result.status !== 0) return [];
-  return result.stdout.split(/\r?\n/u).flatMap(line => {
-    const match = line.match(/^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.+)$/u);
-    return match ? [normalizeProcess({
-      pid: match[1],
-      ppid: match[2],
-      pgid: match[3],
-      stat: match[4],
-      etime: match[5],
-      command: match[6],
-    })] : [];
-  });
-}
-
-function descendantsOf(rootPid, processGroupId = null) {
-  if (!rootPid) return [];
-  const all = processSnapshot();
-  const selected = new Set([rootPid]);
-  if (processGroupId) {
-    for (const item of all) {
-      if (item.processGroupId === processGroupId) selected.add(item.pid);
-    }
-  }
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const item of all) {
-      if (!selected.has(item.pid) && selected.has(item.parentPid)) {
-        selected.add(item.pid);
-        changed = true;
-      }
-    }
-  }
-  return all.filter(item => selected.has(item.pid));
-}
-
-function signalProcess(pid, signal) {
-  try {
-    process.kill(pid, signal);
-  } catch (error) {
-    if (error?.code !== 'ESRCH') throw error;
-  }
-}
-
-async function waitForTrackedProcesses(records, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
-  while (true) {
-    const snapshot = processSnapshot();
-    const current = new Map(snapshot.map(record => [record.pid, record]));
-    const alive = records.filter(record => {
-      const latest = current.get(record.pid);
-      if (latest) return !latest.state.startsWith('Z');
-      return processStillRunning(record.pid);
-    });
-    if (!alive.length || Date.now() >= deadline) return alive;
-    await wait(50);
-  }
-}
-
-export async function terminateProcessTree(pid) {
-  if (!pid) return;
-  if (process.platform === 'win32') {
-    const initial = descendantsOf(pid);
-    if (processStillRunning(pid) && !initial.some(record => record.pid === pid)) {
-      throw new Error(`无法读取测试进程树：pid=${pid}`);
-    }
-    if (!initial.length) return;
-    spawnSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
-      encoding: 'utf8',
-      timeout: 10_000,
-      windowsHide: true,
-    });
-    for (const record of initial) {
-      if (record.pid === pid) continue;
-      spawnSync('taskkill.exe', ['/PID', String(record.pid), '/F'], {
-        encoding: 'utf8',
-        timeout: 10_000,
-        windowsHide: true,
-      });
-    }
-    const alive = await waitForTrackedProcesses(initial, 2_000);
-    if (alive.length) {
-      throw new Error(`测试进程树未退出：pid=${alive.map(record => record.pid).join(',')}`);
-    }
-    return;
-  }
-
-  const initial = descendantsOf(pid);
-  if (processStillRunning(pid) && !initial.some(record => record.pid === pid)) {
-    throw new Error(`无法读取测试进程树：pid=${pid}`);
-  }
-  if (!initial.length) return;
-
-  const processGroupId = initial.find(record => record.pid === pid)?.processGroupId;
-  const ownsProcessGroup = processGroupId === pid;
-  const known = new Map();
-  const stop = records => {
-    for (const record of records) {
-      if (known.has(record.pid)) continue;
-      known.set(record.pid, record);
-      signalProcess(record.pid, 'SIGSTOP');
-    }
-  };
-
-  // 先停住根进程，再逐层冻结后代，避免收集期间继续派生并脱离父进程关系。
-  stop(initial.filter(record => record.pid === pid));
-  stop(initial);
-  let stableRounds = 0;
-  while (stableRounds < 3) {
-    const before = known.size;
-    stop(descendantsOf(pid, ownsProcessGroup ? pid : null));
-    stableRounds = known.size === before ? stableRounds + 1 : 0;
-    await wait(20);
-  }
-
-  const tracked = [...known.values()];
-  for (const record of tracked) signalProcess(record.pid, 'SIGTERM');
-  for (const record of tracked) signalProcess(record.pid, 'SIGCONT');
-
-  let alive = await waitForTrackedProcesses(tracked, 1_000);
-  if (alive.length) {
-    for (const record of tracked) signalProcess(record.pid, 'SIGKILL');
-    alive = await waitForTrackedProcesses(tracked, 2_000);
-  }
-  if (alive.length) {
-    const survivors = alive.map(record => record.pid).join(',') || String(pid);
-    throw new Error(`测试进程树未退出：pid=${survivors}`);
-  }
 }
 
 function requestDiagnostic(child, timeoutMs = 1_500) {
@@ -248,6 +71,7 @@ async function runOneFile(file, options) {
   } = options;
   const startedAt = new Date();
   const started = performance.now();
+  const ownerToken = randomUUID();
   const childEnvironment = { ...process.env };
   delete childEnvironment.NODE_TEST_IPC;
   const child = spawn(process.execPath, ['--import', preloadUrl, resolve(root, file)], {
@@ -257,12 +81,13 @@ async function runOneFile(file, options) {
       NODE_TEST_CONTEXT: 'creaone-full-tests',
       NO_COLOR: '1',
       FORCE_COLOR: '0',
-    }),
+    }, process.platform, { ownerToken }),
     detached: process.platform !== 'win32',
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     windowsHide: true,
   });
-  onStart(file, child.pid);
+  const tracker = child.pid ? trackProcessTree(child.pid, { ownerToken }) : null;
+  onStart(file, child.pid, tracker);
 
   let stdout = '';
   let stderr = '';
@@ -281,6 +106,9 @@ async function runOneFile(file, options) {
     const finish = async (exitCode, signal, spawnError) => {
       if (finished || settling) return;
       settling = true;
+      clearTimeout(timeoutTimer);
+      clearTimeout(forceFinishTimer);
+      terminationWork ??= tracker?.terminate() ?? Promise.resolve();
       try {
         await terminationWork;
       } catch (error) {
@@ -333,15 +161,15 @@ async function runOneFile(file, options) {
     };
 
     const timeoutTimer = setTimeout(() => {
-      if (finished) return;
+      if (finished || settling) return;
       timedOut = true;
-      processes = descendantsOf(child.pid).slice(0, 80);
+      processes = tracker.records().slice(0, 80);
       console.error(
         `[full-tests] TIMEOUT ${file} after ${timeoutMs}ms; pid=${child.pid}; collecting diagnostics`,
       );
       terminationWork = (async () => {
         diagnostic = await requestDiagnostic(child);
-        await terminateProcessTree(child.pid);
+        await tracker.terminate();
       })();
       void terminationWork.then(() => {
         if (finished) return;
@@ -401,15 +229,18 @@ export async function runFullTests({
     while (!interruptedSignal && nextIndex < files.length) {
       const index = nextIndex++;
       const file = files[index];
-      active.set(file, { started: performance.now(), pid: null });
+      active.set(file, { started: performance.now(), pid: null, tracker: null });
       const result = await runOneFile(file, {
         root: normalizedRoot,
         timeoutMs,
         preloadUrl,
         tempRoot,
-        onStart: (_file, pid) => {
+        onStart: (_file, pid, tracker) => {
           const current = active.get(file);
-          if (current) current.pid = pid;
+          if (current) {
+            current.pid = pid;
+            current.tracker = tracker;
+          }
           console.log(`[full-tests] START ${file} pid=${pid}`);
         },
       });
@@ -424,9 +255,9 @@ export async function runFullTests({
     interruptedSignal = signal;
     console.error(`[full-tests] ${signal}: terminating ${active.size} active test process trees`);
     interruptTermination = Promise.all([...active.values()]
-      .map(item => item.pid)
+      .map(item => item.tracker)
       .filter(Boolean)
-      .map(pid => terminateProcessTree(pid)));
+      .map(tracker => tracker.terminate()));
   };
   const onSigint = () => onInterrupt('SIGINT');
   const onSigterm = () => onInterrupt('SIGTERM');
