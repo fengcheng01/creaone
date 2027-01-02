@@ -169,3 +169,69 @@ test("收官系列守卫：全站滑动底板统一与搜索空态可点击建�
   assert.match(v3Css, /\.task-history-ranges\.crea-sliding-tabs/);
   assert.match(v3Css, /\.search-suggest-chip/);
 });
+
+test("工作台 V3 实机修复守卫：命令搜索焦点克制、Bot 页签单一滑动底板", () => {
+  const v3Css = read("../src/styles/workbench-v3.css");
+  const slimCss = read("../src/styles/workbench-slim.css");
+  const projectCss = read("../src/styles/project-control.css");
+  const indicatorHook = read("../src/hooks/useSlidingIndicator.ts");
+  const assistant = read("../src/components/PersonalAssistantPage.tsx");
+
+  const globalFocusRule = ':where(button, input, textarea, select, summary):focus-visible,';
+  const globalFocusAt = slimCss.lastIndexOf(globalFocusRule);
+  assert.ok(globalFocusAt > 0, "不得删除全局焦点规则");
+  assert.ok(
+    slimCss.indexOf(".cmdk-search-input:focus-visible", globalFocusAt) > globalFocusAt,
+    "命令搜索局部覆盖必须位于全局 focus-visible 规则之后",
+  );
+  assert.match(v3Css, /\.cmdk-search-input\s*\{[\s\S]*?caret-color:\s*var\(--text-primary\)/u);
+  assert.match(v3Css, /\.cmdk-search-input:focus,\s*\n\.cmdk-search-input:focus-visible\s*\{[\s\S]*?outline:\s*none/u);
+  assert.match(
+    v3Css,
+    /\.cmdk-item:hover,\s*\n\.cmdk-item\.is-selected\s*\{[\s\S]*?background:\s*var\(--bg-hover\)[\s\S]*?color:\s*var\(--text-primary\)/u,
+  );
+  assert.match(v3Css, /@media \(forced-colors: active\)[\s\S]*?\.cmdk-search-input:focus-visible/u);
+  assert.match(v3Css, /@media \(forced-colors: active\)[\s\S]*?\.cmdk-item\.is-selected/u);
+
+  const paBase = v3Css.match(/\.pa-tabs\.crea-sliding-tabs > \.pa-tab\s*\{([^}]*)\}/u)?.[1] ?? "";
+  const paSelected = v3Css.match(
+    /\.pa-tabs\.crea-sliding-tabs > \.pa-tab\[aria-selected="true"\]\s*\{([^}]*)\}/u,
+  )?.[1] ?? "";
+  assert.match(paBase, /font-weight:\s*500/u);
+  assert.match(paBase, /box-shadow:\s*none/u);
+  assert.match(paSelected, /font-weight:\s*500/u);
+  assert.match(paSelected, /border(?:-color)?:\s*transparent|border(?:-color)?:\s*0/u);
+  assert.match(paSelected, /box-shadow:\s*none/u);
+  assert.doesNotMatch(paSelected, /accent-soft|inset 0 -2px/u);
+
+  const noPreferenceMotion = slimCss.match(
+    /@media \(prefers-reduced-motion: no-preference\)\s*\{([\s\S]*?)\n\}/u,
+  )?.[1] ?? "";
+  assert.doesNotMatch(noPreferenceMotion, /\.pa-tab/u);
+  assert.match(
+    slimCss,
+    /\.pa-tabs\.crea-sliding-tabs > \.pa-tab:active:enabled\s*\{[\s\S]*?scale:\s*none/u,
+  );
+  assert.match(
+    slimCss,
+    /\.pa-tabs\.crea-sliding-tabs > \.pa-tab\s*\{[\s\S]*?transition:\s*background-color[\s\S]*?\}/u,
+  );
+  assert.match(projectCss, /\.pa-page-scroll\s*\{[\s\S]*?scrollbar-gutter:\s*stable/u);
+  assert.match(
+    projectCss,
+    /\.pa-tab:focus-visible\s*\{[\s\S]*?outline:\s*2px solid var\(--text-primary\)[\s\S]*?outline-offset:\s*-2px[\s\S]*?box-shadow:\s*none/u,
+  );
+
+  assert.match(indicatorHook, /observer\?\.observe\(container\)/u);
+  assert.match(indicatorHook, /for \(const child of container\.children\)/u);
+  assert.match(indicatorHook, /observer\?\.observe\(child\)/u);
+  const assistantHook = assistant.slice(
+    assistant.indexOf("const paIndicator = useSlidingIndicator("),
+    assistant.indexOf("const [settingsOpen", assistant.indexOf("const paIndicator = useSlidingIndicator(")),
+  );
+  assert.match(assistantHook, /pendingDraftCount/u);
+  assert.match(
+    assistant,
+    /if \(setAssistantActiveTab\) setAssistantActiveTab\(next\);\s*\n\s*else setLocalTab\(next\);/u,
+  );
+});

@@ -563,17 +563,19 @@ export function PersonalAssistantPage() {
   const [visibleTaskCount, setVisibleTaskCount] = useState(24);
   const [initialLoading, setInitialLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const pendingDraftCount = drafts.filter((d) => d.status === "pending").length;
   const [localTab, setLocalTab] = useState<AssistantTab>(workbench.assistantActiveTab ?? "topics");
   const tab = workbench.assistantActiveTab ?? localTab;
+  const setAssistantActiveTab = workbench.setAssistantActiveTab;
   const setTab = useCallback((next: AssistantTab) => {
-    setLocalTab(next);
-    workbench.setAssistantActiveTab?.(next);
-  }, [workbench]);
+    if (setAssistantActiveTab) setAssistantActiveTab(next);
+    else setLocalTab(next);
+  }, [setAssistantActiveTab]);
   const paTabsRef = useRef<HTMLDivElement>(null);
   const paIndicator = useSlidingIndicator(
     paTabsRef,
     '[aria-selected="true"]',
-    [tab, topics.length, memories.length, watches.length],
+    [tab, topics.length, memories.length, watches.length, pendingDraftCount],
   );
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [deleteMemoryTarget, setDeleteMemoryTarget] = useState<AssistantMemory | null>(null);
@@ -968,7 +970,6 @@ export function PersonalAssistantPage() {
     }
   };
 
-  const pendingDraftCount = drafts.filter((d) => d.status === "pending").length;
   const authorizedWorkspaces = (profile?.authorizedWorkspaceIds ?? [])
     .map((id) => ({ id, name: workspaceMap.get(id) ?? id }));
   const affectedTopics = deleteMemoryTarget

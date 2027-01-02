@@ -71,18 +71,39 @@
   max-width: 100%;
 }
 
+.pa-tabs.crea-sliding-tabs::before {
+  top: 3px;
+  bottom: 3px;
+  border: 0;
+  box-shadow: none;
+}
+
+/* 位移和宽度使用同一条无越界曲线，避免底板弹过容器边缘，
+   瞬时生成横向滚动条并改变整个页签栏的高度。 */
+.pa-tabs.crea-sliding-tabs[data-indicator-ready="true"]::before {
+  transition:
+    transform var(--motion-panel) var(--ease-standard),
+    width var(--motion-panel) var(--ease-standard),
+    opacity var(--motion-fast) var(--ease-standard);
+}
+
 .pa-tabs.crea-sliding-tabs > .pa-tab {
   position: relative;
   z-index: 1;
   border-radius: 7px;
+  border-color: transparent;
   border-bottom: none;
   background: transparent;
+  box-shadow: none;
+  font-weight: 500;
 }
 
 .pa-tabs.crea-sliding-tabs > .pa-tab[aria-selected="true"] {
   background: transparent;
   color: var(--accent);
-  font-weight: 600;
+  border-color: transparent;
+  box-shadow: none;
+  font-weight: 500;
 }
 
 /* 右侧工作面板标签滑动底板适配 */
@@ -250,9 +271,18 @@
   min-width: 0;
   border: 0;
   outline: none;
+  box-shadow: none;
   background: transparent;
   color: var(--text-primary);
+  caret-color: var(--text-primary);
   font-size: var(--ui-font-md);
+}
+
+.cmdk-search-input:focus,
+.cmdk-search-input:focus-visible {
+  border: 0;
+  outline: none;
+  box-shadow: none;
 }
 
 .cmdk-search-input::placeholder {
@@ -321,13 +351,34 @@
 
 .cmdk-item:hover,
 .cmdk-item.is-selected {
-  background: var(--accent-soft);
-  color: var(--accent);
+  background: var(--bg-hover);
+  color: var(--text-primary);
 }
 
 .cmdk-item:hover .cmdk-item-sub,
 .cmdk-item.is-selected .cmdk-item-sub {
-  color: var(--accent);
+  color: var(--text-secondary);
+}
+
+@media (forced-colors: active) {
+  .cmdk-search-input:focus,
+  .cmdk-search-input:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .cmdk-item:hover,
+  .cmdk-item.is-selected {
+    background: Highlight;
+    color: HighlightText;
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
+  }
+
+  .cmdk-item:hover .cmdk-item-sub,
+  .cmdk-item.is-selected .cmdk-item-sub {
+    color: HighlightText;
+  }
 }
 
 .cmdk-empty {

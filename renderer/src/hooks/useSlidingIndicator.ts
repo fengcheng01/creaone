@@ -86,6 +86,11 @@ export function useSlidingIndicator(
         ? null
         : new ResizeObserver(() => measure(true));
     observer?.observe(container);
+    for (const child of container.children) {
+      observer?.observe(child);
+    }
+    const activeTarget = container.querySelector<HTMLElement>(activeSelector);
+    if (activeTarget) observer?.observe(activeTarget);
 
     return () => {
       if (rafId) cancelAnimationFrame(rafId);

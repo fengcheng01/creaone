@@ -1383,12 +1383,15 @@ button.primary:disabled { opacity: 0.5; cursor: default; }
   box-shadow: 0 0 0 2px var(--accent-soft);
 }
 .pa-tab:focus-visible {
-  box-shadow: inset 0 0 0 2px var(--accent-soft);
+  outline: 2px solid var(--text-primary);
+  outline-offset: -2px;
+  box-shadow: none;
 }
 .pa-page-scroll {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   padding: 16px 24px 28px;
 }
 .pa-page-inner {
