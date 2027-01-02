@@ -6,7 +6,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createKeychain } from '../electron/keychain.ts';
 import { HarnessRegistry } from '../src/runtime/harnesses/registry.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { Store } from '../src/storage/db.ts';
 
 async function waitUntil(predicate, timeoutMs = 1_000) {

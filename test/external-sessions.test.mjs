@@ -7,7 +7,7 @@ import test from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { ExternalSessions } from '../src/runtime/external-sessions.ts';
 import { ClaudeCodeAdapter } from '../src/runtime/harnesses/claude-code-adapter.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { Store } from '../src/storage/db.ts';
 
 const profileKey = 'a'.repeat(32);

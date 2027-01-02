@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
 import { PermissionGate, interactiveApprovalTimeoutMs } from '../src/runtime/permission-gate.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { Store } from '../src/storage/db.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
 import { FileTools } from '../src/tools/fs-tools.ts';

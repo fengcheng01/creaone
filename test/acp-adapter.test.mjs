@@ -20,7 +20,7 @@ import {
 } from '../src/runtime/harnesses/omp-acp.ts';
 import { HarnessRegistry, resolveHarnessExecutable } from '../src/runtime/harnesses/registry.ts';
 import { OrchestratorEngine } from '../src/runtime/orchestrator.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { Store } from '../src/storage/db.ts';
 

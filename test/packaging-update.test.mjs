@@ -14,7 +14,7 @@ import { createKeychain } from '../electron/keychain.ts';
 import {
   acknowledgeMacUpdateReady, consumeMacUpdateRollbackResult, createUpdateInstaller, safeUpdateFileName, sha256File,
 } from '../electron/update-installer.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { checkUpdate } from '../src/runtime/updater.ts';
 import { compactArgs, describeTool, displayUrl } from '../scripts/packaging-stages.mjs';
 

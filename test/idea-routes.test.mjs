@@ -3,7 +3,7 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 
 test('内置 IDEA 路由默认关闭且不绕过专用开关修改服务', { timeout: 30_000 }, async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-idea-routes-')));

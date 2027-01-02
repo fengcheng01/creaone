@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
 import { runProcess } from '../src/platform/process.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { projectActionInputSchema, teamBundleSchema } from '../src/shared/contract.ts';
 import { Store } from '../src/storage/db.ts';
 import { syncTeamBundle } from '../src/tools/plugin-loader.ts';

@@ -12,7 +12,7 @@ import {
   resolveSkillPrompt,
 } from '../src/runtime/skill-prompt.ts';
 import { turnPrompt } from '../src/runtime/harnesses/types.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { pluginManifestSchema } from '../src/shared/contract.ts';
 import { Store } from '../src/storage/db.ts';
 import { PluginLoader } from '../src/tools/plugin-loader.ts';

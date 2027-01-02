@@ -8,7 +8,7 @@ import { createKeychain } from '../electron/keychain.ts';
 import { matchesSkillIntent, resolveSkillPrompt, skillHandles, UI_DESIGN_PLUGIN_ID } from '../src/runtime/skill-prompt.ts';
 import { createLoadSkillToolSpec, SkillOutputBudget } from '../src/runtime/skill-tools.ts';
 import { turnPrompt } from '../src/runtime/harnesses/types.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { Store } from '../src/storage/db.ts';
 import { PluginLoader } from '../src/tools/plugin-loader.ts';
 import { startFakeModel } from './fixtures/fake-model.mjs';

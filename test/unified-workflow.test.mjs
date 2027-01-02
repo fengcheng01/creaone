@@ -10,7 +10,7 @@ import { workflowDeliveryEvidence, workflowValidationEvidence } from '../common/
 import { runProcess } from '../src/platform/process.ts';
 import { diagnoseWorkflowRun } from '../common/workflow-diagnosis.ts';
 import { WORKFLOW_INTERRUPTED_MESSAGE, workflowRecoveryPlan } from '../common/workflow-recovery.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { DEFAULT_ORCHESTRATION_PROFILE, ORCHESTRATION_PRESETS, presetRoleConfigs } from '../src/shared/orchestration-profile.ts';
 import { createBuiltinWorkflowGraph } from '../src/shared/workflow-graph.ts';
 

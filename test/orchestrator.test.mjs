@@ -12,7 +12,7 @@ import { resolveDefaultMaxOutputTokens } from '../src/runtime/models.ts';
 import { OrchestratorEngine } from '../src/runtime/orchestrator.ts';
 import { PermissionGate } from '../src/runtime/permission-gate.ts';
 import { createValidationGrants, validationGrantCommand } from '../src/runtime/validation-grant.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { ApiError } from '../src/shared/errors.ts';
 import { Store } from '../src/storage/db.ts';

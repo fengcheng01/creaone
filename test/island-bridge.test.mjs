@@ -6,7 +6,7 @@ import test from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { IslandBridge } from '../src/runtime/island-bridge.ts';
 import { PermissionGate } from '../src/runtime/permission-gate.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { redactSensitiveText } from '../src/shared/redaction.ts';
 
 function fixture(t) {

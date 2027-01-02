@@ -9,7 +9,7 @@ import { evaluateCompactionStrategy } from '../src/runtime/compaction-policy.ts'
 import { ContextDeliveryTracker } from '../src/runtime/context-delivery.ts';
 import { CodexAdapter } from '../src/runtime/harnesses/codex-adapter.ts';
 import { PromptCacheDiagnosticsStore } from '../src/runtime/prompt-cache-diagnostics.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { TaskBudgetLedger } from '../src/runtime/task-budget.ts';
 import { canReuseNativeSession } from '../src/runtime/task-context.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';

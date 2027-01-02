@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { createGlobalShortcutBinding } from '../electron/global-shortcut.ts';
 import { createKeychain } from '../electron/keychain.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 
 /** 记录注册调用的快捷键宿主：taken 表示被其它应用占用，throws 表示无法解析。 */
 function fakeShortcutHost(taken = [], throws = []) {

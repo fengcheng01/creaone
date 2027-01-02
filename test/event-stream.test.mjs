@@ -8,7 +8,7 @@ import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
 import { listenLoopback } from '../src/platform/loopback.ts';
 import { EventStreams } from '../src/runtime/event-stream.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 
 test('自动分配到 Fetch 禁用端口时释放监听并重新选端口', async () => {

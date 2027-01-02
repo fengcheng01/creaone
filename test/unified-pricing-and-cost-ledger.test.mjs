@@ -16,7 +16,7 @@ import {
   resolveModelPricing,
 } from '../common/model-pricing.ts';
 import { createKeychain } from '../electron/keychain.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { TaskBudgetLedger } from '../src/runtime/task-budget.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { Store } from '../src/storage/db.ts';

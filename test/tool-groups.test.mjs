@@ -8,7 +8,7 @@ import { createKeychain } from '../electron/keychain.ts';
 import { AgentLoop } from '../src/runtime/agent-loop.ts';
 import { resolveDefaultMaxOutputTokens } from '../src/runtime/models.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../src/runtime/orchestrator-mcp.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { Store } from '../src/storage/db.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';

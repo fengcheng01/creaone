@@ -6,7 +6,7 @@ import test from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { resolveCliExecutable } from '../src/platform/process.ts';
 import { installHarness, npmGlobalExecutableCandidates, parseNpmGlobalPrefix } from '../src/runtime/harnesses/install.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 
 const windows = process.platform === 'win32';
 const npmCommand = 'npm install -g --force --ignore-scripts --no-audit --no-fund @openai/codex@latest';

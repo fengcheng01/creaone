@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { workflowDeliveryEvidence } from '../common/workflow-delivery.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { classifyDraftFiles, detectSecret, draftPreviewDigest } from '../src/runtime/task-draft.ts';
 import { WorkflowPipelineEngine } from '../src/runtime/workflow-pipeline.ts';

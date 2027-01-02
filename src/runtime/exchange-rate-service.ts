@@ -9,6 +9,7 @@ const CACHE_TTL_MS = 12 * 60 * 60 * 1000;
 const STALE_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 5_000;
 const BACKOFF_STEPS_MS = [60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000];
+const DEFAULT_CLOSE_GRACE_MS = 250;
 
 interface PersistedExchangeRateCache {
   usdToCny: number;
@@ -22,6 +23,8 @@ export interface ExchangeRateServiceOptions {
   url?: string;
   fetchImpl?: typeof fetch;
   now?: () => number;
+  timeoutMs?: number;
+  closeGraceMs?: number;
 }
 
 /**
@@ -36,8 +39,15 @@ export class ExchangeRateService {
   private readonly url: string;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
+  private readonly timeoutMs: number;
+  private readonly closeGraceMs: number;
   private cache: PersistedExchangeRateCache | null = null;
   private inFlight: Promise<void> | null = null;
+  private closing: Promise<void> | null = null;
+  private state: 'open' | 'closing' | 'closed' = 'open';
+  private generation = 0;
+  private activeController: AbortController | null = null;
+  private cancelTimeout: (() => void) | null = null;
   private failureCount = 0;
   private nextRetryAt = 0;
   private lastError: string | null = null;
@@ -48,6 +58,8 @@ export class ExchangeRateService {
     this.url = (options.url ?? process.env.CREAONE_EXCHANGE_RATE_URL ?? DEFAULT_EXCHANGE_RATE_URL).trim();
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.now = options.now ?? (() => Date.now());
+    this.timeoutMs = Math.max(1, options.timeoutMs ?? FETCH_TIMEOUT_MS);
+    this.closeGraceMs = Math.max(0, options.closeGraceMs ?? DEFAULT_CLOSE_GRACE_MS);
     this.loadCacheFromDisk();
   }
 
@@ -73,6 +85,7 @@ export class ExchangeRateService {
   }
 
   private saveCacheToDisk(entry: PersistedExchangeRateCache): void {
+    if (this.state !== 'open') return;
     try {
       mkdirSync(dirname(this.cachePath), { recursive: true });
       const tmp = `${this.cachePath}.${process.pid}.${this.now()}.tmp`;
@@ -85,6 +98,7 @@ export class ExchangeRateService {
 
   /** 启动时异步预热（不阻塞主流程启动）。 */
   warmUp(): void {
+    if (this.state !== 'open') return;
     if (!this.isCacheFresh() && this.now() >= this.nextRetryAt) {
       void this.refresh(false).catch(() => undefined);
     }
@@ -98,6 +112,7 @@ export class ExchangeRateService {
 
   /** 触发在线参考汇率刷新（force=true 忽略 TTL 和退避间隔）。 */
   async refresh(force = true): Promise<void> {
+    if (this.state !== 'open') return;
     if (!this.url) {
       this.lastError = '未配置汇率参考源';
       return;
@@ -107,14 +122,19 @@ export class ExchangeRateService {
     if (this.inFlight) return this.inFlight;
 
     const run = (async () => {
+      const generation = this.generation;
+      const isCurrent = () => this.state === 'open' && this.generation === generation;
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+      this.activeController = controller;
+      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+      this.cancelTimeout = () => clearTimeout(timer);
       try {
         const res = await this.fetchImpl(this.url, {
           method: 'GET',
           headers: { Accept: 'application/json' },
           signal: controller.signal,
         });
+        if (!isCurrent()) return;
         if (!res.ok) {
           throw new Error(`汇率服务返回 HTTP ${res.status}`);
         }
@@ -123,6 +143,7 @@ export class ExchangeRateService {
           date?: unknown;
           base?: unknown;
         };
+        if (!isCurrent()) return;
         if (json?.base !== undefined && json.base !== 'USD') {
           throw new Error('汇率响应的基准货币不是 USD');
         }
@@ -146,6 +167,7 @@ export class ExchangeRateService {
           effectiveDate,
           source: hostname,
         };
+        if (!isCurrent()) return;
         this.cache = next;
         this.justFetchedLive = true;
         this.failureCount = 0;
@@ -153,12 +175,17 @@ export class ExchangeRateService {
         this.lastError = null;
         this.saveCacheToDisk(next);
       } catch (error) {
+        if (!isCurrent()) return;
         const delay = BACKOFF_STEPS_MS[Math.min(this.failureCount, BACKOFF_STEPS_MS.length - 1)];
         this.failureCount += 1;
         this.nextRetryAt = this.now() + delay;
         this.lastError = error instanceof Error ? error.message.slice(0, 120) : '获取参考汇率失败';
       } finally {
         clearTimeout(timer);
+        if (this.activeController === controller) {
+          this.activeController = null;
+          this.cancelTimeout = null;
+        }
       }
     })();
 
@@ -168,6 +195,31 @@ export class ExchangeRateService {
     });
     this.inFlight = task;
     return task;
+  }
+
+  /** 幂等关闭：取消在途刷新，有界等待，迟到响应不得更新内存或写盘。 */
+  close(): Promise<void> {
+    if (this.closing) return this.closing;
+    this.state = 'closing';
+    this.generation += 1;
+    this.activeController?.abort();
+    this.cancelTimeout?.();
+    const pending = this.inFlight;
+    this.closing = (async () => {
+      if (pending) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          pending.catch(() => undefined),
+          new Promise<void>(resolve => {
+            timer = setTimeout(resolve, this.closeGraceMs);
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
+      }
+      this.state = 'closed';
+      if (pending && this.inFlight === pending) this.inFlight = null;
+    })();
+    return this.closing;
   }
 
   /** 按当前用户配置解析生效汇率状态（手动覆盖 > 有效缓存 > 宽限期过期缓存 > 不可用）。 */

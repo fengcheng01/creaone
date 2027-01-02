@@ -8,7 +8,7 @@ import { createKeychain } from '../electron/keychain.ts';
 import {
   nativeConfigRevision, nativeConfiguredDefaultModel,
 } from '../src/runtime/harnesses/native-config.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 
 const capabilities = {

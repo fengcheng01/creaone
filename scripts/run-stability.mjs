@@ -4,6 +4,10 @@ import { basename, dirname, join } from 'node:path';
 import {
   classifyStabilityExecution, MIN_STABILITY_ITERATIONS, stabilityTargets, stabilityTargetsByIds,
 } from './stability-evidence.mjs';
+import {
+  createTestRunTempRoot, measureDirectory, removeTestRunTempRoot, testTempEnvironment,
+} from './test-temp-root.mjs';
+import { terminateProcessTree } from './run-full-tests.mjs';
 
 const allTargets = stabilityTargets(process.platform);
 const requested = String(process.env.CREAONE_STABILITY_TARGET_IDS || '').trim();
@@ -17,12 +21,29 @@ const reportPath = process.argv[2] || 'stability-report.json';
 const runName = basename(reportPath, '.json');
 const results = [];
 const startedAt = new Date();
+let interruptedSignal = null;
+let activeChild = null;
+let activeTermination = null;
 
-function run(command, args) {
+const stop = signal => {
+  if (interruptedSignal) return;
+  interruptedSignal = signal;
+  if (activeChild?.pid) activeTermination ??= terminateProcessTree(activeChild.pid);
+};
+const onSigint = () => stop('SIGINT');
+const onSigterm = () => stop('SIGTERM');
+process.once('SIGINT', onSigint);
+process.once('SIGTERM', onSigterm);
+
+function run(command, args, environment) {
   return new Promise(resolve => {
     const child = spawn(command, args, {
+      env: environment,
+      detached: process.platform !== 'win32',
       stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
     });
+    activeChild = child;
+    activeTermination = null;
     let output = '';
     const collect = chunk => {
       const text = String(chunk);
@@ -32,53 +53,78 @@ function run(command, args) {
     child.stdout.on('data', collect);
     child.stderr.on('data', collect);
     child.once('error', error => resolve({ exitCode: 1, output: error.message }));
-    child.once('close', code => resolve({ exitCode: code ?? 1, output }));
+    child.once('close', async code => {
+      await activeTermination;
+      activeChild = null;
+      resolve({ exitCode: code ?? 1, output });
+    });
   });
 }
 
-for (const { target, index } of targets) {
-  for (let iteration = 1; iteration <= iterations; iteration++) {
-    const started = performance.now();
-    const iterationStartedAt = new Date().toISOString();
-    const args = ['--test', '--test-reporter=tap', '--test-name-pattern', target.pattern, target.file];
-    const execution = await run(process.execPath, args);
-    const { exitCode, noMatch, failure } = classifyStabilityExecution(execution, target.pattern);
-    const iterationReportPath = join(
-      dirname(reportPath),
-      `${runName}-${process.platform}-${process.arch}-${String(index + 1).padStart(2, '0')}-${
-        basename(target.file, '.mjs')
-      }-${iteration}.json`,
-    );
-    const result = {
-      id: target.id,
-      file: target.file,
-      pattern: target.pattern,
-      iteration,
-      status: exitCode === 0 ? 'passed' : 'failed',
-      exitCode,
-      startedAt: iterationStartedAt,
-      completedAt: new Date().toISOString(),
-      durationMs: Math.round(performance.now() - started),
-      reportFile: basename(iterationReportPath),
-      ...(failure ?? {}),
-    };
-    mkdirSync(dirname(iterationReportPath), { recursive: true });
-    writeFileSync(iterationReportPath, JSON.stringify({
-      schemaVersion: 1,
-      kind: 'creaone-stability-iteration',
-      platform: process.platform,
-      arch: process.arch,
-      iterations,
-      ...result,
-    }, null, 2) + '\n');
-    results.push({ target, result });
-    console.log(`STABILITY ${target.file} ${iteration}/${iterations}: ${result.status} ${result.durationMs}ms`);
-    if (exitCode !== 0) {
-      if (noMatch) console.error(`STABILITY PATTERN_MATCHED_NO_TESTS ${target.file}: ${target.pattern}`);
-      // 不重试整轮稳定化执行；真实的不稳定必须保留并让门禁失败。
-      break;
+try {
+  targetLoop: for (const { target, index } of targets) {
+    for (let iteration = 1; iteration <= iterations; iteration++) {
+      if (interruptedSignal) break targetLoop;
+      const started = performance.now();
+      const iterationStartedAt = new Date().toISOString();
+      const tempRoot = createTestRunTempRoot();
+      const args = ['--test', '--test-reporter=tap', '--test-name-pattern', target.pattern, target.file];
+      let execution;
+      let tempStorage;
+      try {
+        execution = await run(process.execPath, args, testTempEnvironment(tempRoot));
+      } finally {
+        const usage = measureDirectory(tempRoot);
+        removeTestRunTempRoot(tempRoot);
+        tempStorage = {
+          ...usage,
+          cleaned: true,
+          remaining: measureDirectory(tempRoot),
+        };
+      }
+      const { exitCode, noMatch, failure } = classifyStabilityExecution(execution, target.pattern);
+      const iterationReportPath = join(
+        dirname(reportPath),
+        `${runName}-${process.platform}-${process.arch}-${String(index + 1).padStart(2, '0')}-${
+          basename(target.file, '.mjs')
+        }-${iteration}.json`,
+      );
+      const result = {
+        id: target.id,
+        file: target.file,
+        pattern: target.pattern,
+        iteration,
+        status: exitCode === 0 ? 'passed' : 'failed',
+        exitCode,
+        startedAt: iterationStartedAt,
+        completedAt: new Date().toISOString(),
+        durationMs: Math.round(performance.now() - started),
+        tempStorage,
+        reportFile: basename(iterationReportPath),
+        ...(failure ?? {}),
+      };
+      mkdirSync(dirname(iterationReportPath), { recursive: true });
+      writeFileSync(iterationReportPath, JSON.stringify({
+        schemaVersion: 1,
+        kind: 'creaone-stability-iteration',
+        platform: process.platform,
+        arch: process.arch,
+        iterations,
+        ...result,
+      }, null, 2) + '\n');
+      results.push({ target, result });
+      console.log(`STABILITY ${target.file} ${iteration}/${iterations}: ${result.status} ${result.durationMs}ms`);
+      if (interruptedSignal) break;
+      if (exitCode !== 0) {
+        if (noMatch) console.error(`STABILITY PATTERN_MATCHED_NO_TESTS ${target.file}: ${target.pattern}`);
+        // 不重试整轮稳定化执行；真实的不稳定必须保留并让门禁失败。
+        break;
+      }
     }
   }
+} finally {
+  process.off('SIGINT', onSigint);
+  process.off('SIGTERM', onSigterm);
 }
 
 const failed = results.map(item => item.result).filter(result => result.status === 'failed');
@@ -122,4 +168,8 @@ for (const { target } of targets) {
 if (failed.length) {
   console.error(`稳定性门禁失败：${failed.length} 次真实失败，未自动重跑掩盖`);
   process.exitCode = 1;
+}
+if (interruptedSignal) {
+  console.error(`稳定性执行已取消：${interruptedSignal}`);
+  process.exitCode = interruptedSignal === 'SIGINT' ? 130 : 143;
 }

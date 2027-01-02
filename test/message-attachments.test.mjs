@@ -10,7 +10,7 @@ import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
 import { listenLoopback } from '../src/platform/loopback.ts';
 import { AttachmentStore } from '../src/runtime/attachments.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { schemas } from '../src/shared/contract.ts';
 import { startFakeModel } from './fixtures/fake-model.mjs';
 

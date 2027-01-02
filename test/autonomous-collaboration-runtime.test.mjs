@@ -8,7 +8,7 @@ import { createKeychain } from '../electron/keychain.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../src/runtime/orchestrator-mcp.ts';
 import { externalCapabilities } from '../src/runtime/harnesses/types.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { startFakeModel, writeToolCalls } from './fixtures/fake-model.mjs';
 

@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
 import { PermissionGate } from '../src/runtime/permission-gate.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { projectActionResultSchema } from '../src/shared/contract.ts';
 import { startFakeModel, writeToolCalls } from './fixtures/fake-model.mjs';
 

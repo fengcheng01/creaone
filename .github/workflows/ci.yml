@@ -351,12 +351,12 @@ jobs:
           node_tests='${{ join(fromJSON(needs.plan.outputs.node_tests), ' ') }}'
           if [[ -n "$node_tests" ]]; then
             node scripts/run-stage.mjs --stage test --platform linux-x64 --report qa-tmp/reports/stage-test-linux-x64.json -- \
-              node --test $node_tests
+              node scripts/run-tests-with-temp.mjs -- node --test $node_tests
           fi
           renderer_tests='${{ join(fromJSON(needs.plan.outputs.renderer_tests), ' ') }}'
           if [[ -n "$renderer_tests" ]]; then
             node scripts/run-stage.mjs --stage test --platform linux-renderer --report qa-tmp/reports/stage-test-renderer.json -- \
-              node --test $renderer_tests
+              node scripts/run-tests-with-temp.mjs -- node --test $renderer_tests
           fi
       - name: 生成可复用 Linux 全量证据
         id: linux_evidence
@@ -471,7 +471,8 @@ jobs:
             exit 1
           fi
           node scripts/run-stage.mjs --stage test --platform "${{ matrix.key }}" \
-            --report "qa-tmp/reports/stage-test-${{ matrix.key }}.json" -- node --test "${tests[@]}"
+            --report "qa-tmp/reports/stage-test-${{ matrix.key }}.json" -- \
+            node scripts/run-tests-with-temp.mjs -- node --test "${tests[@]}"
       - name: Windows/macOS TypeScript
         if: needs.plan.outputs[matrix.full_output] == 'true'
         shell: bash

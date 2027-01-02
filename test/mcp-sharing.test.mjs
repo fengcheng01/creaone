@@ -20,7 +20,7 @@ import { McpManager } from '../src/tools/mcp-manager.ts';
 import { PermissionGate } from '../src/runtime/permission-gate.ts';
 import { SessionHostTools } from '../src/runtime/session-host-tools.ts';
 import { ORCHESTRATOR_MCP_NAME, OrchestratorMcpServer } from '../src/runtime/orchestrator-mcp.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { stream } from '../scripts/verify-smoke.mjs';
 
 const fixture = fileURLToPath(new URL('./fixtures/fake-mcp.mjs', import.meta.url));

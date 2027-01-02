@@ -10,7 +10,7 @@ import { MessageQueues } from '../src/runtime/message-queue.ts';
 import { WorkspaceWriteLock } from '../src/runtime/workspace-write-lock.ts';
 import { ApiError, retryableBlockerError } from '../src/shared/errors.ts';
 import { GuidanceTracker } from '../src/runtime/turn-input.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { Store } from '../src/storage/db.ts';
 import { TurnInputOperations } from '../src/storage/turn-input-operations.ts';
 import { recoverWorkflowChatDeliveries } from '../src/runtime/workflow-chat-delivery.ts';

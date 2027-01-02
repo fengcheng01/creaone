@@ -11,7 +11,7 @@ import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
 import { workflowDeliveryEvidence, workflowValidationEvidence } from '../common/workflow-delivery.ts';
 import { workflowRecoveryPlan } from '../common/workflow-recovery.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { formatReworkMinimalContext, recordVisibleFragments, resolveIncrementalDelivery } from '../src/runtime/task-context.ts';
 import { WorkflowPipelineEngine } from '../src/runtime/workflow-pipeline.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';

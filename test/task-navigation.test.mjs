@@ -46,7 +46,7 @@ test('sessionActivity 保留并发 DAG 多审批目标列表与真实节点标�
   const { join } = await import('node:path');
   const { createKeychain } = await import('../electron/keychain.ts');
   const { Store } = await import('../src/storage/db.ts');
-  const { startRuntime } = await import('../src/runtime/server.ts');
+  const { startRuntime } = await import('./runtime-test-support.mjs');
 
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'creaone-activity-targets-')));
   const db = new Store(home);

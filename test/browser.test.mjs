@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
 import { BrowserManager } from '../src/runtime/browser-manager.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { ApiError } from '../src/shared/errors.ts';
 import { browserToolSpecs } from '../src/tools/browser-tools.ts';
 import { memoryBrowser, screenshot } from './fixtures/browser-bridge.mjs';

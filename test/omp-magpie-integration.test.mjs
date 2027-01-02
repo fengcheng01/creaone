@@ -17,7 +17,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createKeychain } from '../electron/keychain.ts';
 import { OMP_ACP_ARGS } from '../src/runtime/harnesses/omp-acp.ts';
 import { resolveHarnessExecutable } from '../src/runtime/harnesses/registry.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 
 function sha256IfExists(file) {
   try {

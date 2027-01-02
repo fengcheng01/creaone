@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
 import { workflowDeliveryEvidence } from '../common/workflow-delivery.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { WorkflowPipelineEngine } from '../src/runtime/workflow-pipeline.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { ApiError } from '../src/shared/errors.ts';

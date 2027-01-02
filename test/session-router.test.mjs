@@ -15,7 +15,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { SessionRouter } from '../src/runtime/harnesses/session-router.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { handoffMaxBytes } from '../src/runtime/harnesses/handoff.ts';

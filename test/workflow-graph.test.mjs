@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { Store } from '../src/storage/db.ts';
 import { LEGACY_ORCHESTRATION_PRESETS } from '../src/shared/orchestration-profile.ts';
 import { createBuiltinWorkflowGraph } from '../src/shared/workflow-graph.ts';

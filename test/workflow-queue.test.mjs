@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createKeychain } from '../electron/keychain.ts';
 import { MessageQueues } from '../src/runtime/message-queue.ts';
 import { WorkspaceWriteLock } from '../src/runtime/workspace-write-lock.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { WorkflowPipelineEngine } from '../src/runtime/workflow-pipeline.ts';
 import { Store } from '../src/storage/db.ts';
 import { startFakeModel } from './fixtures/fake-model.mjs';

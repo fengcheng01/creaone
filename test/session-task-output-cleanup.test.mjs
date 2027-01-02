@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { join } from 'node:path';
 import test from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { Store } from '../src/storage/db.ts';
 import { createTaskOutputWriter, readTaskOutput } from '../src/storage/task-output-store.ts';
 import { fixture, restoreInterruptedRun, reviewWithoutChanges, terminal } from './fixtures/workflow-pipeline-fixture.mjs';

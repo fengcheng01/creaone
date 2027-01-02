@@ -15,7 +15,7 @@ import { MessageQueues } from '../src/runtime/message-queue.ts';
 import { Store } from '../src/storage/db.ts';
 import { createKeychain } from '../electron/keychain.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 
 const node = (id, title, patch = {}) => ({
   id, kind: 'agent', title, modulePrompt: '', prompt: `完成 ${title}`,

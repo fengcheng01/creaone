@@ -124,6 +124,12 @@ export interface RuntimeOptions {
   assistantNow?: () => Date;
   /** 可选自动记忆整理触发间隔毫秒数（缺省 6 小时）。 */
   memoryUpkeepIntervalMs?: number;
+  /**
+   * 可选注入的缓存服务。运行时接管生命周期，在正常关闭和任何启动失败路径调用 close()。
+   * 生产调用方缺省时由运行时按真实 home 创建模型目录与参考汇率服务。
+   */
+  modelsDevCatalog?: ModelsDevCatalog;
+  exchangeRateService?: ExchangeRateService;
 }
 
 /** 严格解析完整轮次守望检查输出的结构化 JSON 结论，无法解析则返回 null（严禁伪装结果）。 */
@@ -212,14 +218,47 @@ function subdirectories(path: string): string[] {
 /** 启动仅绑定回环地址的运行时，并在关闭前中止模型、工具和 SSE。 */
 const SESSION_RUNTIME_DIRS = ['snapshots', 'exports', 'version-content', 'pi-sessions', 'task-outputs'] as const;
 
-export async function startRuntime({
+interface RuntimeClosable {
+  close(): Promise<void>;
+}
+
+interface RuntimeStartupState {
+  early: RuntimeClosable[];
+  caches: RuntimeClosable[];
+  handled: boolean;
+}
+
+function closeRuntimeCacheServices(services: RuntimeClosable[]): Promise<void> {
+  return Promise.allSettled(services.map(service => service.close())).then(() => undefined);
+}
+
+function closeRuntimeStartupResources(startup: RuntimeStartupState): Promise<void> {
+  return closeRuntimeCacheServices([...startup.caches, ...startup.early.reverse()]);
+}
+
+/** 所有启动失败都由这一层统一回收已创建的缓存服务，内部提前抛错也不会遗留后台预热。 */
+export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
+  const startup: RuntimeStartupState = { early: [], caches: [], handled: false };
+  try {
+    return await startRuntimeInternal(options, startup);
+  } catch (error) {
+    if (!startup.handled) await closeRuntimeStartupResources(startup);
+    throw error;
+  }
+}
+
+async function startRuntimeInternal({
   host, home = dataHome(), port = 0, appPath = process.cwd(), version = VERSION, projectActionExecutor, islandBridgePath,
   updateFetch, requireUpdateSignature, updatePublicKeyPem, onUpdateChecked, onUpdateConfigChanged,
-  externalHarnesses, assistantNow, memoryUpkeepIntervalMs,
-}: RuntimeOptions): Promise<Runtime> {
+  externalHarnesses, assistantNow, memoryUpkeepIntervalMs, modelsDevCatalog: suppliedModelsDevCatalog,
+  exchangeRateService: suppliedExchangeRateService,
+}: RuntimeOptions, startup: RuntimeStartupState): Promise<Runtime> {
   mkdirSync(home, { recursive: true, mode: 0o700 });
   home = realpathSync.native(home);
   const store = new Store(home);
+  startup.early.push({
+    close: async () => { store.close(); },
+  });
   externalHarnesses ??= [
     new ClaudeCodeAdapter(),
     new CodexAdapter(undefined, { idleTimeoutMs: 5 * 60_000, maxIdleConnections: 4 }),
@@ -228,10 +267,12 @@ export async function startRuntime({
     new OmpAdapter(home, { protocol: () => (store.harnessConfig('omp') as { protocol?: 'auto' | 'rpc' | 'acp' } | undefined)?.protocol ?? 'auto' }),
   ];
   const modelRelay = await startLocalModelRelay();
+  startup.early.push(modelRelay);
   const promptCacheDiagnostics = new PromptCacheDiagnosticsStore();
   const contextDelivery = new ContextDeliveryTracker(store);
-  const modelsDevCatalog = new ModelsDevCatalog(home);
-  const exchangeRates = new ExchangeRateService({ homeDir: home });
+  const modelsDevCatalog = suppliedModelsDevCatalog ?? new ModelsDevCatalog(home);
+  const exchangeRates = suppliedExchangeRateService ?? new ExchangeRateService({ homeDir: home });
+  startup.caches.push(modelsDevCatalog, exchangeRates);
   exchangeRates.warmUp();
   modelsDevCatalog.warmUp();
   const models = new Models(store, host, {}, { catalog: modelsDevCatalog });
@@ -1873,12 +1914,40 @@ export async function startRuntime({
     scheduleStorageRetention();
     mcp.scheduleDiscovery();
   } catch (error) {
+    const cachesClosed = closeRuntimeCacheServices(startup.caches);
     island.close();
+    shutdown.abort();
+    personalAssistant?.dispose();
+    projectControl?.dispose();
+    clearTimeout(indexTimer);
+    clearTimeout(storageTimer);
+    clearTimeout(retentionTimer);
+    clearTimeout(harnessUpdateTimer);
+    sourceWarmup?.abort();
+    streams.close();
     dag?.close();
-    await pipeline.close();
-    await Promise.allSettled([idea.close(), magpie.close(), orchestratorMcp.close(), agent.close(), mcp.close(), browser.close(),
-      desktop.close(), modelRelay.close()]);
-    store.close();
+    server.closeAllConnections();
+    const serverClosed = new Promise<void>(resolve => server.close(() => resolve()));
+    await Promise.allSettled([
+      pipeline.close().catch(() => undefined).then(() => agent.close()),
+      personalAssistant?.close(),
+      idea.close(),
+      magpie.close(),
+      orchestratorMcp.close(),
+      mcp.close(),
+      browser.close(),
+      desktop.close(),
+      modelRelay.close(),
+      serverClosed,
+      cachesClosed,
+    ]);
+    await Promise.allSettled([writer.close(), jobs.close()]);
+    try {
+      store.close();
+    } catch {
+      // 启动错误是最终结果；回收阶段不能覆盖原始失败原因。
+    }
+    startup.handled = true;
     throw error;
   }
 
@@ -2037,6 +2106,7 @@ export async function startRuntime({
     revokeExternalDeliverable: (sessionId, grantId) => externalFileGrants.revoke(sessionId, grantId),
     close() {
       closing ??= (async () => {
+        const cachesClosed = closeRuntimeCacheServices(startup.caches);
         island.close();
         shutdown.abort();
         for (const [turnId, waiter] of watchTurnWaiters) {
@@ -2058,6 +2128,7 @@ export async function startRuntime({
         activityListeners.clear();
         const closed = new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
         server.closeAllConnections();
+        let closeFailure: { error: unknown } | undefined;
         try {
           dag?.close();
           await Promise.allSettled([
@@ -2073,11 +2144,30 @@ export async function startRuntime({
             ...requests,
           ]);
           await closed;
-        } finally {
-          await writer.close();
-          await jobs.close();
-          store.close();
+        } catch (error) {
+          closeFailure = { error };
         }
+        try {
+          await cachesClosed;
+        } catch (error) {
+          closeFailure ??= { error };
+        }
+        try {
+          await writer.close();
+        } catch (error) {
+          closeFailure ??= { error };
+        }
+        try {
+          await jobs.close();
+        } catch (error) {
+          closeFailure ??= { error };
+        }
+        try {
+          store.close();
+        } catch (error) {
+          closeFailure ??= { error };
+        }
+        if (closeFailure) throw closeFailure.error;
       })();
       return closing;
     },

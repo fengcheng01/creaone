@@ -20,7 +20,7 @@ import { Models } from '../src/runtime/models.ts';
 import { OrchestratorEngine } from '../src/runtime/orchestrator.ts';
 import { SharedModelRouter } from '../src/runtime/shared-model-router.ts';
 import { createKeychain } from '../electron/keychain.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { Store } from '../src/storage/db.ts';
 import { PermissionGate } from '../src/runtime/permission-gate.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';

@@ -6,7 +6,7 @@ import test from 'node:test';
 import ExcelJS from 'exceljs';
 import { createKeychain } from '../electron/keychain.ts';
 import { seedArtifacts } from '../scripts/artifact-fixture.mjs';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { Store } from '../src/storage/db.ts';
 
 test('紧凑历史保留早期产物与交付信息，详情仅对当前会话可见，按筛选顺序导出', async t => {

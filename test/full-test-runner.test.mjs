@@ -14,6 +14,10 @@ test('全量测试逐文件隔离，失败与挂起文件保留输出、心跳�
     join(root, 'scripts', 'full-test-diagnostic-preload.mjs'),
     readFileSync(new URL('../scripts/full-test-diagnostic-preload.mjs', import.meta.url)),
   );
+  writeFileSync(
+    join(root, 'scripts', 'test-temp-root.mjs'),
+    readFileSync(new URL('../scripts/test-temp-root.mjs', import.meta.url)),
+  );
   writeFileSync(join(root, 'test', '01-pass.test.mjs'), [
     "import test from 'node:test';",
     "test('passed file', () => {});",
@@ -60,4 +64,6 @@ test('全量测试逐文件隔离，失败与挂起文件保留输出、心跳�
     JSON.stringify(timeout.diagnostic),
   );
   assert.ok(JSON.parse(readFileSync(reportPath, 'utf8')).files.some(item => item.status === 'timeout'));
+  assert.equal(report.tempStorage.cleaned, true);
+  assert.deepEqual(report.tempStorage.remaining, { directories: 0, files: 0, bytes: 0 });
 });

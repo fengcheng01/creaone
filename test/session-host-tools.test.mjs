@@ -8,7 +8,7 @@ import { ORCHESTRATOR_MCP_NAME } from '../src/runtime/orchestrator-mcp.ts';
 import { BrowserManager } from '../src/runtime/browser-manager.ts';
 import { PermissionGate } from '../src/runtime/permission-gate.ts';
 import { SessionHostTools } from '../src/runtime/session-host-tools.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { Store } from '../src/storage/db.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
 import { memoryBrowser } from './fixtures/browser-bridge.mjs';

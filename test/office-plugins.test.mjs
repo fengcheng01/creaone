@@ -8,7 +8,7 @@ import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import { stream } from '../scripts/verify-smoke.mjs';
 import { listenLoopback } from '../src/platform/loopback.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { Store } from '../src/storage/db.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
 import { exportSpreadsheet, exportWord, readDocument, readSpreadsheet } from '../src/tools/office-tools.ts';

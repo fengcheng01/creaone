@@ -16,7 +16,7 @@ import {
 import { ClaudeCodeAdapter } from '../src/runtime/harnesses/claude-code-adapter.ts';
 import { CodexAdapter } from '../src/runtime/harnesses/codex-adapter.ts';
 import { SessionTitleService } from '../src/runtime/session-title.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { defaultTaskBudgetLimits, TaskBudgetLedger } from '../src/runtime/task-budget.ts';
 import {
   buildComputerUseGuidance,

@@ -6,7 +6,7 @@ import test from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
 import { SessionRouter } from '../src/runtime/harnesses/session-router.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { Store } from '../src/storage/db.ts';
 import { DatabaseWriter } from '../src/storage/database-writer.ts';
 import { NATIVE_HARNESS, PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';

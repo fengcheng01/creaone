@@ -13,7 +13,7 @@ import {
 } from '../src/runtime/anthropic-chat-bridge.ts';
 import { startLocalModelRelay } from '../src/runtime/local-model-relay.ts';
 import { SharedModelRouter } from '../src/runtime/shared-model-router.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { Store } from '../src/storage/db.ts';
 

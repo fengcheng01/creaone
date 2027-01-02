@@ -16,7 +16,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createKeychain } from '../electron/keychain.ts';
 import { OMP_ACP_ARGS } from '../src/runtime/harnesses/omp-acp.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 
 const real = process.env.CREAONE_REAL_OMP === '1';
 const model = process.env.CREAONE_REAL_OMP_MODEL ?? '';

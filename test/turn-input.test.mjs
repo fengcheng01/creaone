@@ -9,7 +9,7 @@ import { createKeychain } from '../electron/keychain.ts';
 import { MessageQueues } from '../src/runtime/message-queue.ts';
 import { Models } from '../src/runtime/models.ts';
 import { startLocalModelRelay } from '../src/runtime/local-model-relay.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { SharedModelRouter } from '../src/runtime/shared-model-router.ts';
 import { SessionRouter } from '../src/runtime/harnesses/session-router.ts';
 import { TurnInputCoordinator } from '../src/runtime/turn-input.ts';

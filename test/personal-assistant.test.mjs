@@ -866,7 +866,7 @@ test('P1-4 授权撤销严格隔离无关普通项目任务，并在派发前实
 
 test('真实 startRuntime 装配 fullTurnRunner：区分 normal/anomaly/不可解析失败与未配探针周期计划（不注入假执行器）', { timeout: 60_000 }, async t => {
   const { createKeychain } = await import('../electron/keychain.ts');
-  const { startRuntime } = await import('../src/runtime/server.ts');
+  const { startRuntime } = await import('./runtime-test-support.mjs');
   const { startFakeModel } = await import('./fixtures/fake-model.mjs');
 
   const home = makeTempDir();
@@ -1016,7 +1016,7 @@ test('真实 startRuntime 装配 fullTurnRunner：区分 normal/anomaly/不可�
 
 test('真实 startRuntime 自动记忆整理：定期触发、有界、可暂停、预算受控与重启保持', { timeout: 30_000 }, async t => {
   const { createKeychain } = await import('../electron/keychain.ts');
-  const { startRuntime } = await import('../src/runtime/server.ts');
+  const { startRuntime } = await import('./runtime-test-support.mjs');
 
   const home = makeTempDir();
   let fakeNow = new Date('2026-12-28T10:00:00.000Z');
@@ -1250,7 +1250,7 @@ test('守望并发安全重检（编辑/暂停/删除/截止/撤权）与探针�
 
 test('真实 startRuntime 下普通项目任务独立性、记忆与双态底座状态完整', { timeout: 30_000 }, async t => {
   const { createKeychain } = await import('../electron/keychain.ts');
-  const { startRuntime } = await import('../src/runtime/server.ts');
+  const { startRuntime } = await import('./runtime-test-support.mjs');
   const home = makeTempDir();
   const wsRoot = makeTempDir();
   let runtime;
@@ -1299,7 +1299,7 @@ test('真实 startRuntime 下普通项目任务独立性、记忆与双态底座
 
 test('P1 自然语言提醒工具 manageWatch 契约推导、矛盾拦截与 normal + always 真实通知', { timeout: 60_000 }, async t => {
   const { createKeychain } = await import('../electron/keychain.ts');
-  const { startRuntime } = await import('../src/runtime/server.ts');
+  const { startRuntime } = await import('./runtime-test-support.mjs');
   const { startFakeModel } = await import('./fixtures/fake-model.mjs');
 
   const home = makeTempDir();
@@ -1559,7 +1559,7 @@ test('A08 完整链路：工具创建草案 → 原话题内确认 → 独立项
 
 test('P1 单一权威底座路由：带旧 composer 参数的 A → B → 恢复默认、运行中旧轮快照保持、排队/stopAndSend、多话题隔离与普通项目独立', { timeout: 60_000 }, async t => {
   const { createKeychain } = await import('../electron/keychain.ts');
-  const { startRuntime } = await import('../src/runtime/server.ts');
+  const { startRuntime } = await import('./runtime-test-support.mjs');
   const { startFakeModel } = await import('./fixtures/fake-model.mjs');
 
   const hits = [];
@@ -8187,7 +8187,7 @@ test('L05：真实本地运行时未配置模型启动失败不占额度，配�
   const { createKeychain } = await import('../electron/keychain.ts');
   const { DatabaseSync } = await import('node:sqlite');
   const { join } = await import('node:path');
-  const { startRuntime } = await import('../src/runtime/server.ts');
+  const { startRuntime } = await import('./runtime-test-support.mjs');
   const { startFakeModel } = await import('./fixtures/fake-model.mjs');
 
   const home = makeTempDir();
@@ -9051,7 +9051,7 @@ test('M03：删除已完成检查会话或工作区不退回当天额度，存�
   const { createKeychain } = await import('../electron/keychain.ts');
   const { DatabaseSync } = await import('node:sqlite');
   const { join } = await import('node:path');
-  const { startRuntime } = await import('../src/runtime/server.ts');
+  const { startRuntime } = await import('./runtime-test-support.mjs');
   const { startFakeModel } = await import('./fixtures/fake-model.mjs');
 
   const home = makeTempDir();

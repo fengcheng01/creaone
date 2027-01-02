@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { deliverableFileRevision } from '../common/deliverable.ts';
 import { createKeychain } from '../electron/keychain.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { Store } from '../src/storage/db.ts';
 
 test('视频产物经会话授权流式读取，支持 Range 拖动并隔离其他会话', { timeout: 20_000 }, async t => {

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { startFakeModel } from './fixtures/fake-model.mjs';
 
 test('模型上下文窗口接口：列表解析、group/* 采信发现值、手动覆盖持久化、清除恢复与会话遥测同步', { timeout: 25_000 }, async t => {

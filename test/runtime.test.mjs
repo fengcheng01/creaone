@@ -6,7 +6,7 @@ import test from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { verifySmoke } from '../scripts/verify-smoke.mjs';
 import { resolveContextWindow } from '../src/runtime/models.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { collectStepStats } from '../src/runtime/telemetry.ts';
 import { Store } from '../src/storage/db.ts';
 import { fakeSummary, startFakeModel } from './fixtures/fake-model.mjs';

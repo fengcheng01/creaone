@@ -7,7 +7,7 @@ import test from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { startLocalModelRelay } from '../src/runtime/local-model-relay.ts';
 import { OrchestratorEngine } from '../src/runtime/orchestrator.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { SharedModelRouter } from '../src/runtime/shared-model-router.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { Store } from '../src/storage/db.ts';

@@ -8,7 +8,7 @@ import { stream } from '../scripts/verify-smoke.mjs';
 import { collapseStaleDesktopObservations } from '../src/runtime/agent-loop.ts';
 import { OrchestratorMcpServer } from '../src/runtime/orchestrator-mcp.ts';
 import { SessionHostTools } from '../src/runtime/session-host-tools.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { Snapshots } from '../src/storage/snapshots.ts';
 import { createSimulatedDesktop, sampleDesktop } from '../src/integrations/computer-use/simulated-driver.ts';
 import { createDesktopRig } from './fixtures/desktop-helper.mjs';

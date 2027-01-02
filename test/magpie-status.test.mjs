@@ -9,7 +9,7 @@ import { createKeychain } from '../electron/keychain.ts';
 import { listenLoopback } from '../src/platform/loopback.ts';
 import { MagpieStatusMonitor } from '../src/runtime/magpie.ts';
 import { detectMagpieInstallation } from '../src/runtime/magpie-install.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 
 function magpieModel(id) {
   return {

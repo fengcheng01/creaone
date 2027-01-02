@@ -10,7 +10,7 @@ import { turnPrompt } from '../src/runtime/harnesses/types.ts';
 import { OrchestratorEngine } from '../src/runtime/orchestrator.ts';
 import { startLocalModelRelay } from '../src/runtime/local-model-relay.ts';
 import { PromptCacheDiagnosticsStore } from '../src/runtime/prompt-cache-diagnostics.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { runSubagent } from '../src/runtime/subagent-runner.ts';
 import { TaskBudgetLedger } from '../src/runtime/task-budget.ts';
 import { captureGitWorkspaceFingerprint } from '../src/runtime/workflow-workspace-fingerprint.ts';

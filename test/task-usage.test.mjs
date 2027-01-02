@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createKeychain } from '../electron/keychain.ts';
 import { OrchestratorEngine } from '../src/runtime/orchestrator.ts';
 import { handleActivityWorkspaceRoutes } from '../src/runtime/routes/activity-workspace-routes.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { TaskUsageTracker } from '../src/runtime/task-usage.ts';
 import { DatabaseWriter } from '../src/storage/database-writer.ts';
 import { Store } from '../src/storage/db.ts';

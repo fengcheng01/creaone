@@ -10,7 +10,7 @@ import { createKeychain } from '../electron/keychain.ts';
 import { resolveSupportedReasoningLevels } from '../src/shared/reasoning-capabilities.ts';
 import { schemas } from '../src/shared/contract.ts';
 import { Models, reasoningProviderOptions } from '../src/runtime/models.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { Store } from '../src/storage/db.ts';
 import { startFakeModel } from './fixtures/fake-model.mjs';
 

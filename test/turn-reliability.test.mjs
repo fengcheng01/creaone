@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { evaluateTurnSettlement, isSideEffectToolName } from '../src/runtime/harnesses/turn-outcome.ts';
 import { RuntimeDiagnosticsStore } from '../src/runtime/runtime-diagnostics.ts';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { ApiError, classifyTurnError } from '../src/shared/errors.ts';
 

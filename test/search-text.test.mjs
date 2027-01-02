@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
-import { startRuntime } from '../src/runtime/server.ts';
+import { startRuntime } from './runtime-test-support.mjs';
 import { FileTools, fsInputs } from '../src/tools/fs-tools.ts';
 import { startFakeModel, writeToolCalls } from './fixtures/fake-model.mjs';
 

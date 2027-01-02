@@ -1,0 +1,135 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { runCommandWithTempRoot } from '../scripts/run-tests-with-temp.mjs';
+import {
+  createTestRunTempRoot, measureDirectory, removeTestRunTempRoot, resolveTestTempBase, testTempEnvironment,
+} from '../scripts/test-temp-root.mjs';
+
+test('测试临时根目录按平台读取配置，CI 只使用 Runner 临时目录', () => {
+  assert.equal(resolveTestTempBase({
+    platform: 'darwin',
+    env: { TMPDIR: '/Volumes/fast-disk/creaone-tmp' },
+    fallback: '/fallback',
+  }), '/Volumes/fast-disk/creaone-tmp');
+  assert.equal(resolveTestTempBase({
+    platform: 'darwin',
+    env: { CI: 'true', RUNNER_TEMP: '/runner/tmp', TMPDIR: '/external/ignored' },
+    fallback: '/fallback',
+  }), '/runner/tmp');
+  assert.equal(resolveTestTempBase({
+    platform: 'win32',
+    env: { TEMP: 'D:\\runner-temp', TMPDIR: 'C:\\ignored' },
+    fallback: 'C:\\fallback',
+  }), 'D:\\runner-temp');
+  const windowsEnvironment = testTempEnvironment('D:\\isolated-run', {
+    TEMP: 'C:\\old-temp',
+    TMP: 'C:\\old-tmp',
+  }, 'win32');
+  assert.equal(windowsEnvironment.TEMP, 'D:\\isolated-run');
+  assert.equal(windowsEnvironment.TMP, 'D:\\isolated-run');
+  assert.equal(windowsEnvironment.CREAONE_TEST_TMP_ROOT, 'D:\\isolated-run');
+});
+
+test('每次运行使用唯一根目录，子环境互相隔离且清理不触碰同级目录', t => {
+  const base = mkdtempSync(join(tmpdir(), 'creaone-temp-policy-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const first = createTestRunTempRoot({ env: { TMPDIR: base }, platform: 'darwin' });
+  const second = createTestRunTempRoot({ env: { TMPDIR: base }, platform: 'darwin' });
+  assert.notEqual(first, second);
+  const sibling = join(base, 'still-running');
+  mkdirSync(sibling);
+  writeFileSync(join(sibling, 'keep.txt'), 'keep');
+  writeFileSync(join(first, 'scratch.bin'), Buffer.alloc(17));
+  const env = testTempEnvironment(first, {}, 'darwin');
+  assert.equal(env.TMPDIR, first);
+  assert.equal(env.CREAONE_TEST_TMP_ROOT, first);
+  assert.deepEqual(measureDirectory(first), { directories: 0, files: 1, bytes: 17 });
+  removeTestRunTempRoot(first);
+  assert.equal(existsSync(first), false);
+  assert.equal(existsSync(sibling), true);
+  removeTestRunTempRoot(second);
+});
+
+function isolatedBase(t) {
+  const base = mkdtempSync(join(tmpdir(), 'creaone-runner-policy-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const env = { ...process.env, TMPDIR: base, TEMP: base, TMP: base };
+  delete env.CI;
+  delete env.RUNNER_TEMP;
+  return { base, env };
+}
+
+function createProbe(base) {
+  const script = join(base, 'temp-probe.cjs');
+  writeFileSync(script, [
+    "const fs = require('node:fs');",
+    "const path = require('node:path');",
+    'const root = process.env.CREAONE_TEST_TMP_ROOT;',
+    "fs.writeFileSync(process.env.CREAONE_TEST_MARKER, root);",
+    "fs.writeFileSync(path.join(root, 'artifact.bin'), Buffer.alloc(23));",
+    "if (process.argv[2] === 'hang') {",
+    "  process.on('SIGTERM', () => {});",
+    '  setInterval(() => {}, 1000);',
+    '} else {',
+    '  process.exit(Number(process.argv[2] || 0));',
+    '}',
+  ].join('\n'));
+  return script;
+}
+
+async function waitFor(predicate, timeoutMs = 5_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error('等待隔离测试命令启动超时');
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+}
+
+test('测试命令成功和失败后都清理本次唯一根目录', async t => {
+  const { base, env } = isolatedBase(t);
+  const script = createProbe(base);
+  const marker = join(base, 'marker.txt');
+  const commandEnv = { ...env, CREAONE_TEST_MARKER: marker };
+  const passed = await runCommandWithTempRoot([process.execPath, script, '0'], { env: commandEnv, report: () => {} });
+  const failed = await runCommandWithTempRoot([process.execPath, script, '7'], { env: commandEnv, report: () => {} });
+  assert.notEqual(passed.root, failed.root);
+  assert.equal(passed.exit.code, 0);
+  assert.equal(failed.exit.code, 7);
+  for (const result of [passed, failed]) {
+    assert.equal(existsSync(result.root), false);
+    assert.equal(result.storage.files, 1);
+    assert.equal(result.storage.bytes, 23);
+    assert.deepEqual(result.storage.remaining, { directories: 0, files: 0, bytes: 0 });
+  }
+});
+
+test('主动取消会终止忽略 SIGTERM 的测试进程树，再清理目录且保留同级运行', { timeout: 15_000 }, async t => {
+  const { base, env } = isolatedBase(t);
+  const script = createProbe(base);
+  const marker = join(base, 'cancel-marker.txt');
+  const sibling = join(base, 'other-running-suite');
+  mkdirSync(sibling);
+  writeFileSync(join(sibling, 'keep.txt'), 'keep');
+  const controller = new AbortController();
+  const pending = runCommandWithTempRoot([process.execPath, script, 'hang'], {
+    env: { ...env, CREAONE_TEST_MARKER: marker },
+    signal: controller.signal,
+    report: () => {},
+  });
+  t.after(async () => {
+    controller.abort();
+    await pending.catch(() => undefined);
+  });
+  await waitFor(() => existsSync(marker) && existsSync(join(readFileSync(marker, 'utf8'), 'artifact.bin')));
+  const root = readFileSync(marker, 'utf8');
+  assert.equal(measureDirectory(root).files, 1);
+  controller.abort();
+  const result = await pending;
+  assert.equal(result.interrupted, true);
+  assert.equal(existsSync(root), false);
+  assert.equal(existsSync(join(sibling, 'keep.txt')), true);
+  assert.deepEqual(result.storage.remaining, { directories: 0, files: 0, bytes: 0 });
+});

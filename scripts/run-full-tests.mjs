@@ -2,6 +2,9 @@ import { spawn, spawnSync } from 'node:child_process';
 import { mkdir, readdir, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import {
+  createTestRunTempRoot, measureDirectory, removeTestRunTempRoot, testTempEnvironment,
+} from './test-temp-root.mjs';
 
 const defaultFileTimeoutMs = 180_000;
 const defaultConcurrency = 4;
@@ -29,6 +32,16 @@ function processStillRunning(pid) {
   if (!pid) return false;
   try {
     process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function processGroupStillRunning(pid) {
+  if (!pid) return false;
+  try {
+    process.kill(-pid, 0);
     return true;
   } catch {
     return false;
@@ -101,7 +114,7 @@ function descendantsOf(rootPid) {
   return all.filter(item => selected.has(item.pid));
 }
 
-async function terminateProcessTree(pid) {
+export async function terminateProcessTree(pid) {
   if (!pid) return;
   if (process.platform === 'win32') {
     spawnSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
@@ -111,17 +124,25 @@ async function terminateProcessTree(pid) {
     });
     return;
   }
+  let inProcessGroup = false;
   try {
     process.kill(-pid, 'SIGTERM');
+    inProcessGroup = true;
   } catch {
     try { process.kill(pid, 'SIGTERM'); } catch {}
   }
-  await wait(1_000);
-  if (processStillRunning(pid)) {
+  const stillRunning = () => inProcessGroup
+    ? processGroupStillRunning(pid)
+    : processStillRunning(pid);
+  const deadline = Date.now() + 1_000;
+  while (stillRunning() && Date.now() < deadline) await wait(50);
+  if (stillRunning()) {
     try {
-      process.kill(-pid, 'SIGKILL');
+      process.kill(inProcessGroup ? -pid : pid, 'SIGKILL');
     } catch {
-      try { process.kill(pid, 'SIGKILL'); } catch {}
+      if (inProcessGroup) {
+        try { process.kill(pid, 'SIGKILL'); } catch {}
+      }
     }
   }
 }
@@ -164,6 +185,7 @@ async function runOneFile(file, options) {
     root,
     timeoutMs,
     preloadUrl,
+    tempRoot,
     onStart,
   } = options;
   const startedAt = new Date();
@@ -172,12 +194,12 @@ async function runOneFile(file, options) {
   delete childEnvironment.NODE_TEST_IPC;
   const child = spawn(process.execPath, ['--import', preloadUrl, resolve(root, file)], {
     cwd: root,
-    env: {
+    env: testTempEnvironment(tempRoot, {
       ...childEnvironment,
       NODE_TEST_CONTEXT: 'creaone-full-tests',
       NO_COLOR: '1',
       FORCE_COLOR: '0',
-    },
+    }),
     detached: process.platform !== 'win32',
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     windowsHide: true,
@@ -270,15 +292,19 @@ export async function runFullTests({
   heartbeatMs = defaultHeartbeatMs,
   reportPath,
   handleSignals = false,
+  tempRoot: providedTempRoot,
 }) {
   if (!Array.isArray(files) || files.length === 0) throw new Error('没有发现可执行的全量测试文件');
   const normalizedRoot = resolve(root);
   const preloadUrl = pathToFileURL(resolve(normalizedRoot, 'scripts/full-test-diagnostic-preload.mjs')).href;
+  const ownsTempRoot = !providedTempRoot;
+  const tempRoot = providedTempRoot || createTestRunTempRoot();
   const active = new Map();
   const results = [];
   let nextIndex = 0;
   let completed = 0;
   let interruptedSignal = null;
+  let interruptTermination = Promise.resolve();
   const startedAt = new Date();
   const started = performance.now();
 
@@ -300,6 +326,7 @@ export async function runFullTests({
         root: normalizedRoot,
         timeoutMs,
         preloadUrl,
+        tempRoot,
         onStart: (_file, pid) => {
           const current = active.get(file);
           if (current) current.pid = pid;
@@ -316,7 +343,7 @@ export async function runFullTests({
     if (interruptedSignal) return;
     interruptedSignal = signal;
     console.error(`[full-tests] ${signal}: terminating ${active.size} active test process trees`);
-    void Promise.all([...active.values()]
+    interruptTermination = Promise.all([...active.values()]
       .map(item => item.pid)
       .filter(Boolean)
       .map(pid => terminateProcessTree(pid)));
@@ -328,11 +355,23 @@ export async function runFullTests({
     process.on('SIGTERM', onSigterm);
   }
 
-  await Promise.all(Array.from({ length: Math.min(concurrency, files.length) }, () => worker()));
-  clearInterval(heartbeat);
-  if (handleSignals) {
-    process.off('SIGINT', onSigint);
-    process.off('SIGTERM', onSigterm);
+  let tempStorage;
+  try {
+    await Promise.all(Array.from({ length: Math.min(concurrency, files.length) }, () => worker()));
+  } finally {
+    clearInterval(heartbeat);
+    if (handleSignals) {
+      process.off('SIGINT', onSigint);
+      process.off('SIGTERM', onSigterm);
+    }
+    await interruptTermination;
+    tempStorage = measureDirectory(tempRoot);
+    if (ownsTempRoot) removeTestRunTempRoot(tempRoot);
+    tempStorage = {
+      ...tempStorage,
+      cleaned: ownsTempRoot,
+      remaining: measureDirectory(tempRoot),
+    };
   }
 
   const counts = {
@@ -352,6 +391,7 @@ export async function runFullTests({
     timeoutMs,
     concurrency,
     heartbeatMs,
+    tempStorage,
     startedAt: startedAt.toISOString(),
     completedAt: new Date().toISOString(),
     durationMs: Math.round(performance.now() - started),
@@ -368,7 +408,8 @@ export async function runFullTests({
   }
   console.log(
     `[full-tests] SUMMARY files=${files.length} passed=${counts.passed} failed=${counts.failed} ` +
-    `timeout=${counts.timeout} error=${counts.error} duration=${report.durationMs}ms`,
+    `timeout=${counts.timeout} error=${counts.error} duration=${report.durationMs}ms ` +
+    `tempFiles=${tempStorage.files} tempBytes=${tempStorage.bytes} tempRemaining=${tempStorage.remaining.files}`,
   );
   return report;
 }
