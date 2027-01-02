@@ -105,3 +105,29 @@ test("v3 组件与样式守卫：原生模态、IME 保护、减弱动效与原�
   assert.match(motionCss, /crea-shimmer/);
   assert.match(motionCss, /crea-sliding-indicator/);
 });
+
+test("阶段 B/C 接入守卫：推理滑动条、侧栏筛选角标、任务阻塞行动带、助手角标与 DAG 微交互", () => {
+  const modelPopover = read("../src/components/ComposerModelPopover.tsx");
+  assert.match(modelPopover, /useSlidingIndicator/);
+  assert.match(modelPopover, /model-popover-reasoning-pills crea-sliding-tabs/);
+  assert.match(modelPopover, /预览中 · 未应用/);
+
+  const sidebar = read("../src/components/Sidebar.tsx");
+  assert.match(sidebar, /useSlidingIndicator/);
+  assert.match(sidebar, /session-filter-row crea-sliding-tabs/);
+  assert.match(sidebar, /sidebar-filter-badge/);
+
+  const taskCenter = read("../src/components/TaskCenter.tsx");
+  assert.match(taskCenter, /task-blocking-banner/);
+  assert.match(taskCenter, /前往处理 →/);
+
+  const assistant = read("../src/components/PersonalAssistantPage.tsx");
+  assert.match(assistant, /pa-tab-badge/);
+
+  const v3Css = read("../src/styles/workbench-v3.css");
+  assert.match(v3Css, /\.composer-box:focus-within/);
+  assert.match(v3Css, /\.dag-node\.is-error/);
+  assert.match(v3Css, /\.task-blocking-banner/);
+  assert.match(v3Css, /\.sidebar-filter-badge/);
+  assert.match(v3Css, /\.pa-tab-badge/);
+});

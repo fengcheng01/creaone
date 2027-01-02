@@ -217,3 +217,23 @@
 | **阶段 A：微交互底座与壳层中枢** | P0 | `styles/tokens.css`、`styles/motion.css`、`components/TitleBar.tsx`、`components/App.tsx`、新增 `components/CommandPalette.tsx`、`components/ui/FloatingTooltip.tsx`、`components/ui/SlidingTabs.tsx` | 落地统一按压/锁定/成功/失败原语、全站滑动指示块、顶栏纯图标 Tooltip 规范、`⌘K` 命令中枢；补齐键盘 Esc 分层与焦点回落单测/组件行为测试。 |
 | **阶段 B：对话与右栏工作现场** | P0–P1 | `components/Sidebar.tsx`、`components/ChatStage.tsx`、`components/TurnInputBar.tsx`、`components/ComposerModelPopover.tsx`、`components/RightPanel.tsx`、`components/SessionOverviewPanel.tsx`、`components/FileConflictCompare.tsx` | 上线侧栏「待关注置顶胶囊」、对话 Live Status Island、LeiBox 推理滑块预览态、指挥台三态 Morph、右栏去重收口与冲突对比 `<dialog>` 模态锁定；跑通 `verify:smoke` 与窄窗 `840px` 抽屉交互回归。 |
 | **阶段 C：跨会话中心与设置收口** | P1–P2 | `components/TaskCenter.tsx`、`components/PersonalAssistantPage.tsx`、`components/studio/OrchestratorStudio.tsx`、`components/studio/DagStudioOverlay.tsx`、`components/SettingsModal.tsx`、`components/ToastContainer.tsx` | 完成任务中心阻塞行动带与原文复用、个人助手草案置顶与影响说明、编排青绿轻画布与预检门禁定位、设置 4 分组直达搜索高亮与实时/显式保存徽标；执行 `npm run typecheck`、`npm run lint`、`npm --prefix renderer run test` 与双平台真实 Electron 回归（`verify:studio-ui`）。 |
+
+---
+
+## 八、分支落地记录（`feat/workbench-ui-v3`）
+
+本方案在独立分支 `feat/workbench-ui-v3`（基于 `main@f4628646`）分阶段完成前端渲染层改造，所有语义令牌均严格沿用 `renderer/src/styles/tokens.css`，不触碰后端数据库、执行协议或发布脚本：
+
+- **阶段 A（提交 `0cfc8362`）**：
+  - 动效物理参数与按键反馈升级（`tokens.css`、`motion.css`、`workbench-v3.css`）：非对称 Hover、压感缩放 `0.965` / 图标 `0.925`、弹簧回弹、失败轻抖 `crea-shake-x`、运行态微光 `crea-shimmer` 与双重减弱动效保护；
+  - 通用共享滑动指示器 `useSlidingIndicator` / `slidingIndicator.ts`，接入 `RightPanel`、`TaskCenter`、`PersonalAssistantPage`；
+  - 全局命令中枢 `CommandPalette`（`⌘⇧P` / `Ctrl+Shift+P`）与顶栏纯图标入口，不冲突保留既有 `⌘K` 会话搜索；
+  - `SettingsModal` 生效模式徽标（「即时生效 / 修改需点击保存」）与命令中枢直达高亮；
+  - `SessionOverviewPanel` 动态状态胶囊视觉增强。
+- **阶段 B/C（收官补齐）**：
+  - `ComposerModelPopover`：推理强度预览档位接入 `useSlidingIndicator` 磁性滑动轨道，优化「预览中 · 未应用」琥珀角标与确认栏入场；
+  - `Sidebar`：会话筛选行接入滑动底板，「需处理」按钮显示紧凑待处理数量角标，待关注区去硬框面块化；
+  - `TaskCenter`：新增顶部「需我处理 · N 项」阻塞行动带，一键直达待审批/待核对任务；
+  - `PersonalAssistantPage`：「活动与待确认」标签突出待确认草案数字徽标；
+  - `workbench-v3.css`：补齐输入指挥台聚焦柔光（`border-color: var(--accent)`）、审批坞与连续读取轨迹柔和分层、编排 DAG 统一压感与错误节点描边。
+- **验证边界说明**：本记录仅包含本地 `typecheck`、`lint`、`renderer` 单元/守卫测试与 `renderer` 生产构建结果，不含远端 CI、真实 Electron 窗口及 Windows / macOS 实机验收证据。

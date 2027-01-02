@@ -1393,6 +1393,26 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
               <History size={14} />历史与趋势
             </button>
           </div>
+          {attention.length > 0 && !(view === "current" && filter === "attention") && (
+            <div className="task-blocking-banner" role="region" aria-label="需我处理的阻塞任务">
+              <div className="task-blocking-copy">
+                <span className="task-blocking-pill">需我处理 · {attention.length} 项</span>
+                <span className="task-blocking-title">
+                  {attention[0]?.session.title || attention[0]?.session.workspaceName || "存在待审批或待核对任务"}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-accent task-blocking-cta"
+                onClick={() => {
+                  setView("current");
+                  setFilter("attention");
+                }}
+              >
+                前往处理 →
+              </button>
+            </div>
+          )}
           {view === "cards" ? <ProjectTasksPane /> : <>
           <div className="task-search">
             <Search size={14} aria-hidden="true" />

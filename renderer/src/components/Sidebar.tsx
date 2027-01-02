@@ -17,6 +17,7 @@ import { ConfirmDialog } from "./ConfirmDialog";
 import { UpdateInstallConfirmDialog } from "./UpdateInstallConfirmDialog";
 import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
+import { useSlidingIndicator } from "../hooks/useSlidingIndicator";
 import {
   formatUpdateProgress,
   formatUpdateStageText,
@@ -346,6 +347,7 @@ export const Sidebar: React.FC = () => {
   const [expandedAttentionSessionId, setExpandedAttentionSessionId] = useState<string | null>(null);
   const { pendingItems, stale: activityStale, jumpPending, openFilter } = useTaskActivityState();
   const sidebarScrollSavedRef = useRef<number | null>(null);
+  const filterRowRef = useRef<HTMLDivElement>(null);
   const [expandedSessionGroups, setExpandedSessionGroups] = useState<Record<string, boolean>>({});
   const [workspaceDragView, setWorkspaceDragView] = useState<WorkspaceDragView | null>(null);
   const [workspacePreviewOrder, setWorkspacePreviewOrder] = useState<string[] | null>(null);
@@ -422,6 +424,11 @@ export const Sidebar: React.FC = () => {
   const query = searchQuery.trim();
   const [sessionFilter, setSessionFilter] = useState<"all" | "recent" | "pinned">("all");
   const filter = query ? "all" : sessionFilter;
+  const filterIndicator = useSlidingIndicator(
+    filterRowRef,
+    'button[aria-pressed="true"]',
+    [filter, query],
+  );
   const [searchAttempt, setSearchAttempt] = useState(0);
   const [matches, setMatches] = useState<{ query: string; ids: Set<string>; failed?: boolean } | null>(null);
   const allSessions = useMemo(() => workspaceSessions.filter(session => !session.assistantTopicKind), [workspaceSessions]);
@@ -898,13 +905,27 @@ export const Sidebar: React.FC = () => {
           <span className="sidebar-order-status" role="status" aria-live="polite">
             {workspaceOrderAnnouncement}
           </span>
-          {!query && <div className="session-filter-row" role="group" aria-label="会话筛选">
+          {!query && <div ref={filterRowRef} className="session-filter-row crea-sliding-tabs" role="group" aria-label="会话筛选">
+            <span
+              className={`crea-sliding-indicator${filterIndicator.ready ? " is-ready" : ""}${!filterIndicator.visible ? " is-hidden" : ""}`}
+              aria-hidden="true"
+              style={{
+                "--indicator-x": `${filterIndicator.left}px`,
+                "--indicator-w": `${filterIndicator.width}px`,
+              } as React.CSSProperties}
+            />
             {(["all", "recent", "pinned"] as const).map(key => (
               <button type="button" key={key} aria-pressed={filter === key} onClick={() => setSessionFilter(key)}>
                 {{ all: "全部", recent: "最近", pinned: "置顶" }[key]}
               </button>
             ))}
-            <button type="button" onClick={() => openFilter("attention")}>需处理</button>
+            <button type="button" onClick={() => openFilter("attention")}>
+              需处理{attentionItems.length > 0 && (
+                <span className="sidebar-filter-badge" aria-label={`${attentionItems.length} 项待处理`}>
+                  {attentionItems.length}
+                </span>
+              )}
+            </button>
           </div>}
           {filter === "all" && !query && (activityStale || attentionItems.length > 0) && (
             <section className="attention-section" aria-label="待确认会话">

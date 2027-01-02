@@ -26,6 +26,7 @@ import { apiClient } from "../api/client";
 import { formatModelPriceTag } from "../utils/costFormat";
 import { useCostDisplay } from "../hooks/useCostDisplay";
 import { useAnimatedPresence } from "../hooks/useAnimatedPresence";
+import { useSlidingIndicator } from "../hooks/useSlidingIndicator";
 import type { SwitchSessionHarnessOptions } from "../utils/harnessModelSelection";
 import { resolveHandoffModeLabel, resolveHarnessDisplayMeta } from "../utils/harness";
 import { REASONING_LABELS, REASONING_OPTION_LABELS } from "../utils/reasoning";
@@ -175,6 +176,7 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
 }) => {
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const modelsListRef = useRef<HTMLDivElement | null>(null);
+  const reasoningPillsRef = useRef<HTMLDivElement | null>(null);
   const [selectedGroupKey, setSelectedGroupKey] = useState<string>("recent");
   const [narrowStep, setNarrowStep] = useState<"groups" | "models">("groups");
   const [kbIndex, setKbIndex] = useState(0);
@@ -191,6 +193,11 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
       ? reasoningPreview
       : "auto";
   const reasoningPreviewDirty = effectiveReasoningPreview !== reasoningLevel;
+  const reasoningIndicator = useSlidingIndicator(
+    reasoningPillsRef,
+    ".model-popover-reasoning-pill.active",
+    [open, effectiveReasoningPreview, browsingHarnessId, activeHarness, supportedReasoningLevels.length],
+  );
   // 弹层打开时非阻塞加载最新统一规格与价格，仅用于悬停详情，不占据主界面宽度。
   useEffect(() => {
     if (!open) return;
@@ -1183,7 +1190,15 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
         {browsingHarnessId === activeHarness && supportedReasoningLevels.length > 0 ? (
           <div className="model-popover-reasoning" role="group" aria-label="推理强度">
             <span className="model-popover-reasoning-label">推理强度</span>
-            <div className="model-popover-reasoning-pills" onKeyDown={focusAdjacentButton}>
+            <div ref={reasoningPillsRef} className="model-popover-reasoning-pills crea-sliding-tabs" onKeyDown={focusAdjacentButton}>
+              <span
+                className={`crea-sliding-indicator${reasoningIndicator.ready ? " is-ready" : ""}${!reasoningIndicator.visible ? " is-hidden" : ""}`}
+                aria-hidden="true"
+                style={{
+                  "--indicator-x": `${reasoningIndicator.left}px`,
+                  "--indicator-w": `${reasoningIndicator.width}px`,
+                } as React.CSSProperties}
+              />
               {(["auto", ...supportedReasoningLevels] as ReasoningLevel[]).map((level) => {
                 const active = effectiveReasoningPreview === level;
                 return (
@@ -1202,7 +1217,7 @@ export const ComposerModelPopover: React.FC<ComposerModelPopoverProps> = ({
               })}
             </div>
             {reasoningPreviewDirty && (
-              <span className="reasoning-preview-note">仅预览</span>
+              <span className="reasoning-preview-note">预览中 · 未应用</span>
             )}
           </div>
         ) : browsingHarnessId !== activeHarness ? (

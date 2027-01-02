@@ -1069,7 +1069,7 @@ export function PersonalAssistantPage() {
           <Clock3 size={14} aria-hidden="true" /> 跟进与提醒 ({watches.length})
         </button>
         <button type="button" role="tab" className="pa-tab" aria-selected={tab === "drafts"} tabIndex={tab === "drafts" ? 0 : -1} onClick={() => void requestAssistantTab("drafts")}>
-          <CheckCircle2 size={14} aria-hidden="true" /> 活动与待确认 {pendingDraftCount > 0 ? `(${pendingDraftCount})` : ""}
+          <CheckCircle2 size={14} aria-hidden="true" /> 活动与待确认 {pendingDraftCount > 0 ? <span className="pa-tab-badge">({pendingDraftCount})</span> : ""}
         </button>
       </div>
 
