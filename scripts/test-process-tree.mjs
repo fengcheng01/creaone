@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { readFile, readdir } from 'node:fs/promises';
 
 // Windows 每次快照都要启动 PowerShell；并发全量测试时高频扫描会挤占被测进程的 CPU。
 // POSIX 的 ps 成本较低，Windows 保留首次立即扫描，之后降低轮询频率。
@@ -117,6 +118,25 @@ async function processSnapshot() {
 async function ownerProcessIds(ownerToken) {
   if (!ownerToken || process.platform === 'win32') return new Set();
   const marker = `CREAONE_TEST_PROCESS_OWNER=${ownerToken}`;
+  if (process.platform === 'linux') {
+    const pids = (await readdir('/proc', { withFileTypes: true }))
+      .filter(entry => entry.isDirectory() && /^\d+$/u.test(entry.name))
+      .map(entry => Number(entry.name));
+    const owned = new Set();
+    // /proc 的 environ 是进程自身仍持有的原始环境，不受父进程退出、进程树断开或
+    // ps 输出格式影响。分批异步读取，既准确又不会用同步扫描阻塞测试事件循环。
+    for (let index = 0; index < pids.length; index += 64) {
+      await Promise.all(pids.slice(index, index + 64).map(async pid => {
+        try {
+          const environment = await readFile(`/proc/${pid}/environ`, 'utf8');
+          if (environment.split('\0').includes(marker)) owned.add(pid);
+        } catch {
+          // 进程可能在扫描期间退出；其余权限或短生命周期进程不构成本次测试归属。
+        }
+      }));
+    }
+    return owned;
+  }
   const script = [
     'IFS= read -r marker;',
     'ps eww -axo pid=,command=',
