@@ -3,13 +3,15 @@ import { readFile, readdir } from 'node:fs/promises';
 
 // Windows 每次快照都要启动 PowerShell；并发全量测试时高频扫描会挤占被测进程的 CPU。
 // POSIX 的 ps 成本较低，Windows 保留首次立即扫描，之后降低轮询频率。
-const defaultPollMs = process.platform === 'win32' ? 500 : 200;
+const defaultPollMs = process.platform === 'win32' ? 2_000 : 200;
 const processSnapshotTimeoutMs = 5_000;
 const maxProcessSnapshotBytes = 8 * 1024 * 1024;
 
 export const WINDOWS_PROCESS_SNAPSHOT_SCRIPT = [
   "$ErrorActionPreference = 'SilentlyContinue'",
-  "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine," +
+  "Get-CimInstance -ClassName Win32_Process " +
+    "-Property ProcessId,ParentProcessId,Name,CommandLine,CreationDate | " +
+    "Select-Object ProcessId,ParentProcessId,Name,CommandLine," +
     "@{Name='START';Expression={ if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString('o') } else { '' } }} | " +
     "ConvertTo-Json -Compress",
 ].join('; ');
@@ -207,6 +209,10 @@ function liveRecords(snapshot, tracked) {
     });
 }
 
+function processIdentityKey(record) {
+  return `${record.pid}:${record.startTime}`;
+}
+
 export function selectWindowsTerminationTargets(snapshot, tracked) {
   return liveRecords(snapshot, tracked);
 }
@@ -329,7 +335,9 @@ export function trackProcessTree(rootPid, options = {}) {
           pollInFlight = false;
         });
     };
-    poll();
+    // Windows 的 WMI 快照成本高；短测试退出时还会做一次权威终结扫描，
+    // 因此后台轮询从首个完整间隔开始，不为每个短文件额外启动 PowerShell。
+    if (process.platform !== 'win32') poll();
     timer = setInterval(poll, pollMs);
     timer.unref?.();
   };
@@ -345,6 +353,7 @@ export function trackProcessTree(rootPid, options = {}) {
 
         const terminationFailures = new Map();
         const terminateVerifiedHandles = async records => {
+          const confirmed = new Set();
           const targets = records.map(record => ({
             pid: record.pid,
             startTime: record.startTime,
@@ -360,7 +369,7 @@ export function trackProcessTree(rootPid, options = {}) {
               signal: result?.signal ?? null,
               error: result?.stderr?.trim().slice(0, 500) || '命令超时或未返回结果',
             });
-            return;
+            return confirmed;
           }
           let outcomes;
           try {
@@ -372,7 +381,7 @@ export function trackProcessTree(rootPid, options = {}) {
               signal: result.signal,
               error: `无法解析终止结果：${result.stdout.trim().slice(0, 500)}`,
             });
-            return;
+            return confirmed;
           }
           for (const outcome of outcomes) {
             if (outcome.outcome !== 'terminated') {
@@ -381,18 +390,25 @@ export function trackProcessTree(rootPid, options = {}) {
                 signal: null,
                 error: outcome.message || outcome.outcome,
               });
+              continue;
+            }
+            for (const record of records) {
+              if (record.pid === Number(outcome.pid)) confirmed.add(processIdentityKey(record));
             }
           }
+          return confirmed;
         };
         const terminateWindowsTree = async () => {
+          const confirmed = new Set();
           let pending = selectWindowsTerminationTargets(initial, tracked);
           for (let attempt = 0; attempt < 4; attempt++) {
             if (!pending.length) return;
-            await terminateVerifiedHandles(pending);
+            for (const key of await terminateVerifiedHandles(pending)) confirmed.add(key);
             await wait(50);
             const current = await refresh({ scanOwner: true });
             if (!current) throw new Error(`无法读取测试进程树：pid=${rootPid}`);
-            pending = selectWindowsTerminationTargets(current, tracked);
+            pending = selectWindowsTerminationTargets(current, tracked)
+              .filter(record => !confirmed.has(processIdentityKey(record)));
           }
           if (!pending.length) return;
           const survivors = pending.map(record => record.pid).join(',') || String(rootPid);
