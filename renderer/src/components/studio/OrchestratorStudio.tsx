@@ -13,6 +13,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { UsageBadge } from "../UsageBadge";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { FileConflictCompare } from "../FileConflictCompare";
+import { FileConflictDialog } from "../FileConflictDialog";
 import { fileConflictConfirmation } from "../../utils/fileConflictPreview";
 import { apiClient } from "../../api/client";
 import { ChevronLeft, ChevronRight, PanelLeft, PanelRight } from "lucide-react";
@@ -959,7 +960,7 @@ export const OrchestratorStudio: React.FC = () => {
           <button
             type="button"
             role="tab"
-            aria-selected={studioMode === "design"}
+            aria-selected={studioMode === "design"} tabIndex={studioMode === "design" ? 0 : -1}
             className={`studio-mode-tab ${studioMode === "design" ? "active" : ""}`}
             onClick={() => setStudioMode("design")}
           >
@@ -968,7 +969,7 @@ export const OrchestratorStudio: React.FC = () => {
           <button
             type="button"
             role="tab"
-            aria-selected={studioMode === "runtime"}
+            aria-selected={studioMode === "runtime"} tabIndex={studioMode === "runtime" ? 0 : -1}
             className={`studio-mode-tab ${studioMode === "runtime" ? "active" : ""}`}
             onClick={() => setStudioMode("runtime")}
           >
@@ -1869,64 +1870,35 @@ export const OrchestratorStudio: React.FC = () => {
         </div>
       )}
 
-      {/* 40901 Checkpoint 强制覆盖回滚确认弹窗 */}
+      {/* 40901 Checkpoint 强制覆盖回滚确认弹窗（原生模态，初始焦点在取消） */}
       {conflictPrompt && (
-        <div className="modal-backdrop" onClick={() => {
-          if (revertingCheckpointId === null) setConflictPrompt(null);
-        }}>
-          <div className="dialog-card conflict-dialog" role="dialog" aria-modal="true"
-            aria-labelledby="studio-file-conflict-title" onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <strong id="studio-file-conflict-title" style={{ color: "var(--amber)" }}>
-                ⚠ 检测到文件外部修改冲突 (40901)
-              </strong>
-              <button
-                type="button"
-                className="icon-btn"
-                aria-label="关闭"
-                title="关闭"
-                disabled={revertingCheckpointId !== null}
-                onClick={() => setConflictPrompt(null)}
-              >
-                ✕
-              </button>
-            </div>
-            <div className="conflict-dialog-copy">
-              <p>{conflictPrompt.message}</p>
-              {conflictPrompt.filePath && (
-                <p style={{ marginTop: 6, fontFamily: "var(--font-mono)", fontSize: "var(--ui-font-detail)" }}>
-                  目标文件：{conflictPrompt.filePath}
-                </p>
-              )}
-            </div>
-            {conflictPrompt.preview?.files.length
-              ? <FileConflictCompare preview={conflictPrompt.preview} />
-              : <div className="conflict-preview-unavailable" role="alert">
-                没有取得可比较的新内容，本次先阻止强制覆盖。请关闭后重试；文件仍保持原样。
-              </div>}
-            <p className="conflict-destructive-note">
-              确认后将用上方待写入内容覆盖当前文件，手工编辑会丢失。
-            </p>
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-              <button
-                type="button"
-                className="btn btn-subtle"
-                disabled={revertingCheckpointId !== null}
-                onClick={() => setConflictPrompt(null)}
-              >
-                取消回滚
-              </button>
-              <button
-                type="button"
-                className="btn btn-danger"
-                disabled={revertingCheckpointId !== null || !conflictPrompt.preview?.files.length}
-                onClick={() => void handleConfirmForceCheckpoint()}
-              >
-                {revertingCheckpointId !== null ? "正在写入…" : "确认强制覆盖回滚"}
-              </button>
-            </div>
+        <FileConflictDialog
+          titleId="studio-file-conflict-title"
+          title="⚠ 检测到文件外部修改冲突 (40901)"
+          busy={revertingCheckpointId !== null}
+          confirmDisabled={!conflictPrompt.preview?.files.length}
+          cancelLabel="取消回滚"
+          confirmLabel="确认强制覆盖回滚"
+          onCancel={() => setConflictPrompt(null)}
+          onConfirm={() => void handleConfirmForceCheckpoint()}
+        >
+          <div className="conflict-dialog-copy">
+            <p>{conflictPrompt.message}</p>
+            {conflictPrompt.filePath && (
+              <p style={{ marginTop: 6, fontFamily: "var(--font-mono)", fontSize: "var(--ui-font-detail)" }}>
+                目标文件：{conflictPrompt.filePath}
+              </p>
+            )}
           </div>
-        </div>
+          {conflictPrompt.preview?.files.length
+            ? <FileConflictCompare preview={conflictPrompt.preview} />
+            : <div className="conflict-preview-unavailable" role="alert">
+              没有取得可比较的新内容，本次先阻止强制覆盖。请关闭后重试；文件仍保持原样。
+            </div>}
+          <p className="conflict-destructive-note">
+            确认后将用上方待写入内容覆盖当前文件，手工编辑会丢失。
+          </p>
+        </FileConflictDialog>
       )}
       {dagStudioOpen && (
         <DagStudioOverlay

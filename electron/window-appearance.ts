@@ -11,7 +11,7 @@ export function normalizeWorkbenchTheme(value: unknown): WorkbenchTheme {
 }
 
 export function workbenchBackgroundColor(theme: WorkbenchTheme): string {
-  return theme === 'dark' ? '#101010' : '#f5f5f5';
+  return theme === 'dark' ? '#15181b' : '#f6f7f7';
 }
 
 export function readWindowPreference(userData: string): ThemePreference {

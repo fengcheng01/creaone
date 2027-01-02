@@ -1,4 +1,6 @@
 import { needsPanelDrawer } from "./utils/sessionOverview";
+import { resolveEscapeLayer, restoreFocusAfterRender } from "./utils/keyboardLayers";
+import { resolveFirstVisitPanelWidth } from "./utils/sessionWorkspaceState";
 /**
  * CreaOne 桌面端主应用根组件
  * 组装自定义标题栏、三栏工作台、设置弹窗与全局 Toast 容器
@@ -81,25 +83,11 @@ const WorkbenchShell: React.FC = () => {
   useLayoutEffect(() => {
     const sessionId = activeSession?.id;
     widthSessionRef.current = sessionId;
-    if (!sessionId) return;
-    const stored = readStoredRightPanelWidth(sessionId);
-    if (stored !== null) setRightPanelWidth(stored);
+    // 首次访问用默认宽度（null），不继承上个会话宽度。
+    setRightPanelWidth(resolveFirstVisitPanelWidth(
+      sessionId ? readStoredRightPanelWidth(sessionId) : null,
+    ));
   }, [activeSession?.id]);
-
-  useEffect(() => {
-    if (rightPanelWidth === null) return;
-    try {
-      window.localStorage.setItem(RIGHT_PANEL_WIDTH_KEY, String(rightPanelWidth));
-      if (widthSessionRef.current === activeSession?.id && activeSession?.id) {
-        window.localStorage.setItem(
-          RIGHT_PANEL_WIDTH_KEY + ":" + encodeURIComponent(activeSession.id),
-          String(rightPanelWidth),
-        );
-      }
-    } catch {
-      // 存储不可用时仍允许本次调整宽度。
-    }
-  }, [rightPanelWidth, activeSession?.id]);
 
   useEffect(() => {
     const updateViewportWidth = () => setViewportWidth(window.innerWidth);
@@ -108,7 +96,20 @@ const WorkbenchShell: React.FC = () => {
   }, []);
 
   const setPanelWidth = (requested: number) => {
-    setRightPanelWidth(clampRightPanelWidth(viewportWidth, requested, activeSidebarWidth));
+    const width = clampRightPanelWidth(viewportWidth, requested, activeSidebarWidth);
+    setRightPanelWidth(width);
+    // 只在用户实际拖动/键盘调整时落盘到当前会话，切会话本身不写宽度键。
+    try {
+      window.localStorage.setItem(RIGHT_PANEL_WIDTH_KEY, String(width));
+      if (widthSessionRef.current === activeSession?.id && activeSession?.id) {
+        window.localStorage.setItem(
+          RIGHT_PANEL_WIDTH_KEY + ":" + encodeURIComponent(activeSession.id),
+          String(width),
+        );
+      }
+    } catch {
+      // 存储不可用时仍允许本次调整宽度。
+    }
   };
 
   const resetPanelWidth = () => {
@@ -179,14 +180,26 @@ const WorkbenchShell: React.FC = () => {
   useEffect(() => {
     if (mainView !== "chat") return;
     const shortcut = (event: KeyboardEvent) => {
-      if (event.isComposing || event.repeat || event.defaultPrevented ||
-          document.querySelector("dialog[open], .modal-backdrop, .doc-viewer-overlay, .attachment-lightbox")) return;
-      if (panelOverlay && event.key === "Escape" && !document.querySelector('[role="listbox"], [role="menu"]')) {
-        event.preventDefault();
-        toggleRightPanel();
-        document.querySelector<HTMLButtonElement>(".panel-switch")?.focus();
+      if (event.isComposing || event.repeat || event.defaultPrevented) return;
+      // Esc 分层：弹窗/菜单层由各自处理器关闭（菜单处理器 stopPropagation），
+      // 这里只在抽屉是最上层时关闭抽屉，绝不吞掉菜单层的 Esc。
+      if (event.key === "Escape") {
+        const layer = resolveEscapeLayer({
+          dialogOpen: Boolean(document.querySelector(
+            "dialog[open], .modal-backdrop, .doc-viewer-overlay, .attachment-lightbox")),
+          menuOpen: Boolean(document.querySelector('[role="listbox"], [role="menu"]')),
+          drawerOpen: panelOverlay,
+        });
+        if (layer === "drawer") {
+          event.preventDefault();
+          toggleRightPanel();
+          // 触发器尚在 inert 标题栏中：等解除 inert 后再恢复焦点。
+          restoreFocusAfterRender(() =>
+            document.querySelector<HTMLButtonElement>(".panel-switch"));
+        }
         return;
       }
+      if (document.querySelector("dialog[open], .modal-backdrop, .doc-viewer-overlay, .attachment-lightbox")) return;
       if (shortcutMatchesEvent(appShortcuts.searchSessions, event, osStyle)) {
         event.preventDefault();
         showSidebar();
@@ -227,7 +240,8 @@ const WorkbenchShell: React.FC = () => {
 
   return (
     <div className="app-shell">
-      <TitleBar leftCollapsed={leftCollapsed} onToggleLeft={() => leftCollapsed ? showSidebar() : setHidden(true)} />
+      <TitleBar leftCollapsed={leftCollapsed} inert={panelOverlay}
+        onToggleLeft={() => leftCollapsed ? showSidebar() : setHidden(true)} />
       <StorageReminderWatcher />
       {mainView === "studio" ? (
         <ErrorBoundary scope="编排画布">
@@ -246,7 +260,10 @@ const WorkbenchShell: React.FC = () => {
                 ? undefined
                 : ({ "--panel-width": `${currentPanelWidth}px` } as React.CSSProperties)}
         >
-          <ErrorBoundary scope="会话侧栏"><Sidebar /></ErrorBoundary>
+          {/* 抽屉打开时标题栏/侧栏/对话区一并 inert，Tab 只在抽屉内循环 */}
+          <div inert={panelOverlay} style={{ display: "contents" }}>
+            <ErrorBoundary scope="会话侧栏"><Sidebar /></ErrorBoundary>
+          </div>
           {mainView === "tasks" ? (
             <ErrorBoundary scope="任务中心">
               <div key="view-tasks" data-view-transition="" style={{ flex: 1, minWidth: 0, minHeight: 0, display: "flex", flexDirection: "column" }}>
@@ -267,7 +284,8 @@ const WorkbenchShell: React.FC = () => {
               {panelOverlay && <button type="button" className="panel-scrim" tabIndex={-1}
                 aria-label="返回对话" onClick={() => {
                   toggleRightPanel();
-                  document.querySelector<HTMLButtonElement>(".panel-switch")?.focus();
+                  restoreFocusAfterRender(() =>
+                    document.querySelector<HTMLButtonElement>(".panel-switch"));
                 }} />}
               {!rightCollapsed && !panelOverlay && <button
                 type="button"

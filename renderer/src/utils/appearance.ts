@@ -31,7 +31,7 @@ export function applyAppearance(settings: AppearanceSettingsV1, theme: ResolvedT
   root.dataset.theme = theme;
   root.dataset.reducedMotion = reducedMotion ? "on" : "off";
   root.style.colorScheme = theme;
-  root.style.backgroundColor = theme === "dark" ? "#101010" : "#f5f5f5";
+  root.style.backgroundColor = theme === "dark" ? "#15181b" : "#f6f7f7";
   const profile = activeProfile(settings, theme);
   for (const channel of ["ui", "content", "code"] as const) {
     const prefix = "--" + channel + "-font-";

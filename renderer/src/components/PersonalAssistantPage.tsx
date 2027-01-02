@@ -1008,16 +1008,16 @@ export function PersonalAssistantPage() {
       )}
 
       <div className="pa-tabs" onKeyDown={focusAdjacentButton} role="tablist" aria-label="个人助手空间">
-        <button type="button" role="tab" className="pa-tab" aria-selected={tab === "topics"} onClick={() => void requestAssistantTab("topics")}>
+        <button type="button" role="tab" className="pa-tab" aria-selected={tab === "topics"} tabIndex={tab === "topics" ? 0 : -1} onClick={() => void requestAssistantTab("topics")}>
           <MessageSquare size={14} aria-hidden="true" /> 话题与底座 ({topics.length})
         </button>
-        <button type="button" role="tab" className="pa-tab" aria-selected={tab === "memory"} onClick={() => void requestAssistantTab("memory")}>
+        <button type="button" role="tab" className="pa-tab" aria-selected={tab === "memory"} tabIndex={tab === "memory" ? 0 : -1} onClick={() => void requestAssistantTab("memory")}>
           <Sparkles size={14} aria-hidden="true" /> 记忆 ({memories.length})
         </button>
-        <button type="button" role="tab" className="pa-tab" aria-selected={tab === "watches"} onClick={() => void requestAssistantTab("watches")}>
+        <button type="button" role="tab" className="pa-tab" aria-selected={tab === "watches"} tabIndex={tab === "watches" ? 0 : -1} onClick={() => void requestAssistantTab("watches")}>
           <Clock3 size={14} aria-hidden="true" /> 跟进与提醒 ({watches.length})
         </button>
-        <button type="button" role="tab" className="pa-tab" aria-selected={tab === "drafts"} onClick={() => void requestAssistantTab("drafts")}>
+        <button type="button" role="tab" className="pa-tab" aria-selected={tab === "drafts"} tabIndex={tab === "drafts" ? 0 : -1} onClick={() => void requestAssistantTab("drafts")}>
           <CheckCircle2 size={14} aria-hidden="true" /> 活动与待确认 {pendingDraftCount > 0 ? `(${pendingDraftCount})` : ""}
         </button>
       </div>

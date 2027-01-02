@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { FileConflictPreviewData, FileConflictSide } from "../types/contract";
+import { focusAdjacentButton } from "../utils/buttonNavigation";
 
 function formatSize(size: number) {
   if (size < 1024) return `${size} B`;
@@ -40,16 +41,16 @@ export function FileConflictCompare({ preview }: { preview: FileConflictPreviewD
   return <div className="conflict-compare">
     <div className="conflict-compare-summary">
       <span><strong>{preview.files.length}</strong> 个冲突文件</span>
-      <div className="conflict-view-switch" role="tablist" aria-label="冲突内容查看方式">
-        <button type="button" role="tab" aria-selected={mode === "diff"} className={mode === "diff" ? "active" : ""}
+      <div className="conflict-view-switch" role="tablist" aria-label="冲突内容查看方式" onKeyDown={focusAdjacentButton}>
+        <button type="button" role="tab" aria-selected={mode === "diff"} tabIndex={mode === "diff" ? 0 : -1} className={mode === "diff" ? "active" : ""}
           onClick={() => setMode("diff")}>逐行差异</button>
-        <button type="button" role="tab" aria-selected={mode === "sides"} className={mode === "sides" ? "active" : ""}
+        <button type="button" role="tab" aria-selected={mode === "sides"} tabIndex={mode === "sides" ? 0 : -1} className={mode === "sides" ? "active" : ""}
           onClick={() => setMode("sides")}>两侧内容</button>
       </div>
     </div>
-    {preview.files.length > 1 && <div className="conflict-file-list" role="tablist" aria-label="冲突文件">
+    {preview.files.length > 1 && <div className="conflict-file-list" role="tablist" aria-label="冲突文件" onKeyDown={focusAdjacentButton}>
       {preview.files.map((item, index) => <button key={item.filePath} type="button" role="tab"
-        aria-selected={index === selected} className={index === selected ? "active" : ""} onClick={() => setSelected(index)}>
+        aria-selected={index === selected} tabIndex={index === selected ? 0 : -1} className={index === selected ? "active" : ""} onClick={() => setSelected(index)}>
         <code>{item.filePath}</code>
         <span>+{item.additions} −{item.deletions}</span>
       </button>)}

@@ -19,8 +19,8 @@ test('工作台窗口背景跟随主题并使用不透明的界面底色', () =>
   assert.equal(normalizeWorkbenchTheme('dark'), 'dark');
   assert.equal(normalizeWorkbenchTheme('light'), 'light');
   assert.equal(normalizeWorkbenchTheme('unexpected'), 'light');
-  assert.equal(workbenchBackgroundColor('light'), '#f5f5f5');
-  assert.equal(workbenchBackgroundColor('dark'), '#101010');
+  assert.equal(workbenchBackgroundColor('light'), '#f6f7f7');
+  assert.equal(workbenchBackgroundColor('dark'), '#15181b');
 });
 
 test('创建窗口前读取启动主题，系统模式按当前系统解析，兼容旧消息和损坏配置', t => {
@@ -37,7 +37,7 @@ test('创建窗口前读取启动主题，系统模式按当前系统解析，�
   saveWindowAppearance(dir, syncWindowAppearance('dark', native));
   const restored = syncWindowAppearance(readWindowPreference(dir), native);
   assert.equal(native.themeSource, 'dark');
-  assert.equal(workbenchBackgroundColor(restored.resolvedTheme), '#101010');
+  assert.equal(workbenchBackgroundColor(restored.resolvedTheme), '#15181b');
   writeFileSync(join(dir, 'window-appearance.json'), '{');
   assert.equal(readWindowPreference(dir), 'system');
   const main = readFileSync(new URL('../electron/main.ts', import.meta.url), 'utf8');

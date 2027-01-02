@@ -305,7 +305,7 @@ export const ComputerUseCard: React.FC = () => {
   const signingInfo = isMac ? view?.host?.signing : undefined;
 
   return (
-    <section className="ext-card idea-card computer-use-card" aria-labelledby="computer-use-title">
+    <section className="ext-card idea-card computer-use-card" aria-labelledby="computer-use-title" data-setting-id="computer-use">
       <div className="ext-top">
         <div className="idea-title-row">
           <MonitorSmartphone size={17} aria-hidden="true" />

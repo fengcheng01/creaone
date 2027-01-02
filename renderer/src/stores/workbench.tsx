@@ -24,6 +24,7 @@ import {
 } from "../utils/workspaceReorder";
 import { sanitizeOutgoingEngineFields } from "../utils/assistantRouting";
 import { clearTurnCostFromStats, setGlobalCostDisplayContext } from "../utils/costFormat";
+import { clearSessionPanelState } from "../utils/sessionWorkspaceState";
 /**
  * CreaOne 工作台全局状态管理（React Context + Actions）
  * 负责协调本地 Runtime 连接、工作空间/会话切换、SSE 实时流归并、审批交互、快照回滚与设置同步
@@ -383,7 +384,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [deliverable, setDeliverable] = useState<DeliverableSelection | null>(null);
   const deliverableOpenIdRef = useRef(0);
   const closeDeliverable = useCallback(() => setDeliverable(null), []);
-  const [rightTab, setRightTab] = useState<RightTabType>("diff");
+  const [rightTab, setRightTab] = useState<RightTabType>("overview");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabType>("plugins");
   const [storageRequest, setStorageRequest] = useState<{
@@ -408,6 +409,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [activeScene, setActiveScene] = useState<SceneType>("coding");
   const [activePermissionMode, setActivePermissionMode] = useState<PermissionMode>("standard");
   const [scenes, setScenes] = useState<SceneConfig[]>(BUILTIN_SCENES);
+  // 场景配置是否已从服务端完整加载：冷启动 scenes 只是出厂兜底，未就绪时
+  // 「用户未配置场景默认」是未知，右栏不得据此结算首次落点（见 RightPanel）。
+  const [scenesLoaded, setScenesLoaded] = useState(false);
   const [agentConfig, setAgentConfig] = useState<AgentRuntimeConfig>(DEFAULT_AGENT_CONFIG);
   const [sessionGroupMode, setSessionGroupMode] = useState<SessionGroupMode>("space");
   const [collapsedSpaces, setCollapsedSpaces] = useState<Record<string, boolean>>({});
@@ -1394,7 +1398,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     if (sceneList && sceneList.length > 0) {
       setScenes(sceneList);
       scenesRef.current = sceneList;
+      setScenesLoaded(true);
     }
+    // 场景列表拉取失败/为空时不置就绪：保留未知状态，待下次成功加载再结算，
+    // 不把出厂兜底误判为用户未配置。
     if (agentCfg) {
       const normalizedConfig: AgentRuntimeConfig = {
         ...agentCfg,
@@ -4194,6 +4201,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     async (sessionId: string) => {
       try {
         await apiClient.deleteSession(sessionId);
+        clearSessionPanelState(localStorage, sessionId);
         sessionMessageCacheRef.current!.delete(sessionId);
         hydratedSessionIdsRef.current.delete(sessionId);
         sessionTurnRuntimeRef.current!.deleteSession(sessionId);
@@ -8432,6 +8440,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     activeScene,
     activePermissionMode,
     scenes,
+    scenesLoaded,
     agentConfig,
     createCustomScene,
     updateSceneConfig,

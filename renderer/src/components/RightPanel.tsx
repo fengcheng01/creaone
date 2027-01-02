@@ -1,5 +1,5 @@
-import { useSessionActivity } from "./TaskCenter";
-import { sessionOverviewStatus } from "../utils/sessionOverview";
+import { useSessionActivity, useTaskActivityState } from "./TaskCenter";
+import { overviewStatusTone, sessionOverviewStatus } from "../utils/sessionOverview";
 /**
  * 右侧按需上下文面板组件
  * Tab 1：代码快照列表、Unified Diff 着色对比、单文件/整轮一键撤销及 40901 冲突确认弹窗
@@ -10,6 +10,7 @@ import { sessionOverviewStatus } from "../utils/sessionOverview";
 
 import { resolvePermissionModeMeta } from "../utils/permissions";
 import { focusAdjacentButton } from "../utils/buttonNavigation";
+import { restoreFocusAfterRender } from "../utils/keyboardLayers";
 import { WorktreeActions } from "./WorktreeActions";
 import { ChangePath, RelatedFiles, WorkflowOverview } from "./WorkflowOverview";
 import { WorkflowIcon } from "./ui/WorkflowIcon";
@@ -55,6 +56,7 @@ import { FileCatalogPanel } from "./FileCatalog";
 import { RecoveryPanel } from "./RecoveryPanel";
 import { TaskDraftDialog } from "./TaskDraftDialog";
 import { FileConflictCompare } from "./FileConflictCompare";
+import { FileConflictDialog } from "./FileConflictDialog";
 import { fileConflictConfirmation } from "../utils/fileConflictPreview";
 import { SessionOverviewPanel } from "./SessionOverviewPanel";
 import { summarizeAgentTasks } from "../utils/sessionOverview";
@@ -62,10 +64,13 @@ import { useCostDisplay } from "../hooks/useCostDisplay";
 import { formatMultiCurrencyCostSummary } from "../utils/costFormat";
 import { useSessionScopedState, isBoolean, isFiniteInteger, isSortState, isString } from "../hooks/useSessionScopedState";
 import {
+  isUserConfiguredSceneDefault,
   readSessionPanelState,
   reconcileScopedCollectionIndex,
+  resolveFirstVisitRightTabResolution,
   writeSessionPanelState,
 } from "../utils/sessionWorkspaceState";
+import { BUILTIN_SCENES, resolveSceneMeta } from "../types/contract";
 import {
   isTableFilterPresets,
   upsertTableFilterPreset,
@@ -140,6 +145,7 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
     runtimeStatus,
     loadingSessionData,
     isStreaming,
+    isStopping,
     messageQueue,
     deliverable,
     closeDeliverable,
@@ -195,25 +201,57 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
     orchestrationPresets,
     orchestrationProfile,
     approveWorkflow,
-    openOrchestratorStudio
+    openOrchestratorStudio,
+    createSession,
+    scenes,
+    scenesLoaded,
+    storageRequest
   } = useWorkbench();
   const costDisplay = useCostDisplay();
   useEffect(() => {
     if (overlay && !document.querySelector("dialog[open]")) {
-      document.querySelector<HTMLButtonElement>("#right-work-panel .right-tab.active")?.focus({ preventScroll: true });
+      // 当前工具在常驻标签时聚焦该标签；在「更多」里时聚焦带指示的触发器。
+      const target = document.querySelector<HTMLButtonElement>(
+        "#right-work-panel .right-tab[aria-pressed=true], #right-work-panel .right-more-trigger.active",
+      ) ?? document.querySelector<HTMLButtonElement>("#right-work-panel .right-tab.active");
+      target?.focus({ preventScroll: true });
     }
   }, [overlay]);
 
   const synced = runtimeStatus === "online" && !loadingSessionData && approvalLoadState === "ready";
   const activity = useSessionActivity(activeSession?.id ?? "");
+  // 与侧栏同源的新鲜度：活动接口失败/离线时旧快照按未知处理，概览明确标记未同步。
+  const { stale: activityStale } = useTaskActivityState();
   const overviewStatus = sessionOverviewStatus({
     recoveryCount: activity?.recoveryCount ?? 0,
     handoff: Boolean(browserState?.handoffRequired),
     synced,
     approvals: pendingApprovals.length,
     paused: Boolean(messageQueue?.paused),
-    running: isStreaming || hasActiveWorkflow
+    running: isStreaming || hasActiveWorkflow,
+    activityStatus: activity?.status,
+    stopping: isStopping,
+    unverified: deliveryCard.status === "unverified",
+    activityStale,
   });
+  const overviewFailureLabel = synced && !activityStale && activity?.status === "failed"
+    ? "查看失败原因"
+    : synced && !activityStale && activity?.status === "interrupted" ? "查看中断原因" : undefined;
+  const openOverviewFailure = () => {
+    if (overlay) toggleRightPanel();
+    requestAnimationFrame(() => {
+      const banners = document.querySelectorAll<HTMLElement>(".main-stage .error-banner");
+      const target = banners[banners.length - 1];
+      if (target) {
+        target.scrollIntoView({ block: "center" });
+        target.querySelector<HTMLElement>("button")?.focus({ preventScroll: true });
+      } else {
+        // 找不到错误卡时不假装已定位：回到对话区并明示。
+        document.querySelector<HTMLElement>(".composer-input")?.focus({ preventScroll: true });
+        pushToast("未在对话区找到错误详情，请查看最近一轮消息", "info");
+      }
+    });
+  };
   const overviewTasks = summarizeAgentTasks(sessionTasks);
   const overviewModel = selectedHarnessModelId || activeHarnessInfo.defaultModel || "默认模型";
   const activeTab = deliverable ? "files" : selectedTab;
@@ -279,6 +317,11 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
   const [previewZoomOpen, setPreviewZoomOpen] = useState(false);
   const orchestrationScrollRestoredRef = useRef<string | null>(null);
   const [moreOpen, setMoreOpen] = useState(false);
+  const moreTriggerRef = useRef<HTMLButtonElement>(null);
+  const closeMoreMenu = (refocusTrigger = false) => {
+    setMoreOpen(false);
+    if (refocusTrigger) requestAnimationFrame(() => moreTriggerRef.current?.focus());
+  };
 
   const [expandedGroups, setExpandedGroups] = useSessionScopedState<Record<string, boolean>>(
     stateSessionId, "diff-expanded", {}, isBooleanRecord,
@@ -287,41 +330,113 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
   const reviewCountRef = useRef<{ sessionId: string; count: number } | null>(null);
   const restoredTableSelectionRef = useRef(false);
   const restoredReviewSelectionRef = useRef(false);
-  const tabSessionRef = useRef<string | null>(null);
-  const skipTabPersistRef = useRef(true);
+  // 首次访问落点解析状态：settled 前只是暂定落点。冷启动时场景配置
+  // （全局配置接口）可能晚于首帧到达，未就绪时 scenes 只是出厂兜底，
+  // 不得把「未知是否主动配置」误判为未配置并结算为概览；配置就绪后
+  // 重新解析。手动选择/已存选择/明确工具定位一旦出现即结算，
+  // 迟到配置不得覆盖。
+  const tabResolutionRef = useRef<{
+    sessionId: string;
+    storedTab: RightTabType | null;
+    appliedTab: RightTabType | null;
+    settled: boolean;
+  } | null>(null);
+  // 本组件程序化设置的落点不落盘冒充用户选择；标记在 persist effect
+  // 消费后即清除，避免吞掉随后真实的手动切换。
+  const ownTabRef = useRef<{ sessionId: string; tab: RightTabType } | null>(null);
+  const persistSessionRef = useRef<string | null>(null);
 
   useLayoutEffect(() => {
-    if (!stateSessionId || tabSessionRef.current === stateSessionId) return;
-    tabSessionRef.current = stateSessionId;
-    skipTabPersistRef.current = true;
-    const storedTab = readSessionPanelState<RightTabType | null>(
-      localStorage, stateSessionId, "right-tab", null,
-      (value): value is RightTabType | null => value === null || isRightTab(value),
-    );
-    if (storedTab) {
-      setRightTab(storedTab);
-    } else if (isRightTab(selectedTab)) {
-      // 首次访问也记录当前标签，避免下一次切换后沿用另一个会话的选择。
-      writeSessionPanelState(localStorage, stateSessionId, "right-tab", selectedTab);
+    if (!stateSessionId) return;
+    let resolution = tabResolutionRef.current;
+    if (!resolution || resolution.sessionId !== stateSessionId) {
+      resolution = {
+        sessionId: stateSessionId,
+        storedTab: readSessionPanelState<RightTabType | null>(
+          localStorage, stateSessionId, "right-tab", null,
+          (value): value is RightTabType | null => value === null || isRightTab(value),
+        ),
+        appliedTab: null,
+        settled: false,
+      };
+      tabResolutionRef.current = resolution;
+      restoredTableSelectionRef.current = readSessionPanelState<number | null>(
+        localStorage, stateSessionId, "table-index", null,
+        (value): value is number => typeof value === "number",
+      ) !== null;
+      restoredReviewSelectionRef.current = readSessionPanelState<number | null>(
+        localStorage, stateSessionId, "review-index", null,
+        (value): value is number => typeof value === "number",
+      ) !== null;
     }
-    restoredTableSelectionRef.current = readSessionPanelState<number | null>(
-      localStorage, stateSessionId, "table-index", null,
-      (value): value is number => typeof value === "number",
-    ) !== null;
-    restoredReviewSelectionRef.current = readSessionPanelState<number | null>(
-      localStorage, stateSessionId, "review-index", null,
-      (value): value is number => typeof value === "number",
-    ) !== null;
-  }, [stateSessionId, selectedTab, setRightTab]);
+    if (resolution.settled) return;
+    const explicitTab = diffFocusRequest?.sessionId === stateSessionId ? "diff" as const
+      : tableFocusRequest?.sessionId === stateSessionId ? "table" as const
+      : storageRequest?.sessionId === stateSessionId ? "files" as const
+      : null;
+    // 暂定期内面板被外部改动（手动点击标题栏图标、工具直达、切换场景等）：
+    // 视为已选定并结算，迟到配置不再跳面板。
+    if (!explicitTab && resolution.appliedTab !== null && selectedTab !== resolution.appliedTab) {
+      resolution.settled = true;
+      return;
+    }
+    // 首次访问落点：明确工具定位请求 > 本会话已存选择 > 用户主动配置的场景
+    // 默认面板 > 概览（普通会话产品默认值）。不继承上个会话标签、也不落盘
+    // 冒充本会话选择；用户手动切换后才由下方 effect 按会话保存。
+    const sceneConfig = resolveSceneMeta(activeSession?.scene, scenes);
+    const next = resolveFirstVisitRightTabResolution(resolution.storedTab, {
+      explicitTab,
+      scenesLoaded,
+      sceneDefaultTab: sceneConfig.defaultRightTab,
+      sceneDefaultConfigured: isUserConfiguredSceneDefault(
+        sceneConfig,
+        BUILTIN_SCENES.find(scene => scene.id === sceneConfig.id)?.defaultRightTab,
+      ),
+    });
+    resolution.appliedTab = next.tab;
+    resolution.settled = next.settled;
+    if (next.tab !== selectedTab) {
+      ownTabRef.current = { sessionId: stateSessionId, tab: next.tab };
+      setRightTab(next.tab);
+    }
+  }, [stateSessionId, selectedTab, setRightTab, scenes, scenesLoaded, activeSession?.scene,
+    diffFocusRequest, tableFocusRequest, storageRequest]);
 
   useEffect(() => {
-    if (!stateSessionId || tabSessionRef.current !== stateSessionId) return;
-    if (skipTabPersistRef.current) {
-      skipTabPersistRef.current = false;
-      return;
+    if (!stateSessionId) return;
+    const resolution = tabResolutionRef.current;
+    if (!resolution || resolution.sessionId !== stateSessionId) return;
+    const own = ownTabRef.current;
+    ownTabRef.current = null;
+    if (persistSessionRef.current !== stateSessionId) {
+      // 切会话后的首个 passive 阶段可能仍带着上个会话的面板值，
+      // 程序化落点尚未应用到 selectedTab：等应用后的渲染再判断，
+      // 绝不把旧面板写进新会话。
+      if (own?.sessionId === stateSessionId && own.tab !== selectedTab) {
+        ownTabRef.current = own;
+        return;
+      }
+      persistSessionRef.current = stateSessionId;
+      // 首次落点（暂定或已结算）不落盘冒充本会话选择。
+      if (selectedTab === resolution.appliedTab) return;
+    }
+    // 本组件程序化应用的落点（如配置就绪后跳评审）不落盘。
+    if (own?.sessionId === stateSessionId && own.tab === selectedTab) return;
+    // 外部/手动改动同样结算暂定落点，随后按会话保存该选择。
+    if (!resolution.settled && resolution.appliedTab !== null && selectedTab !== resolution.appliedTab) {
+      resolution.settled = true;
     }
     writeSessionPanelState(localStorage, stateSessionId, "right-tab", selectedTab);
   }, [stateSessionId, selectedTab]);
+
+  // 本面板内的手动选面板：立即结算暂定落点并落盘（含点选当前面板，
+  // 此时 selectedTab 不变、persist effect 不会触发），迟到配置不覆盖。
+  const selectRightTab = (tab: RightTabType) => {
+    const resolution = tabResolutionRef.current;
+    if (resolution && resolution.sessionId === stateSessionId) resolution.settled = true;
+    if (stateSessionId) writeSessionPanelState(localStorage, stateSessionId, "right-tab", tab);
+    setRightTab(tab);
+  };
 
   useEffect(() => {
     setFocusedTurnId(null);
@@ -437,8 +552,21 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
     const close = (event: PointerEvent) => {
       if (!(event.target as Element | null)?.closest(".right-more-wrap")) setMoreOpen(false);
     };
+    // 菜单层 Esc 兜底：焦点不在菜单内时也先关菜单（有模态弹窗时让弹窗先关）。
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (document.querySelector("dialog[open], .modal-backdrop")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setMoreOpen(false);
+      moreTriggerRef.current?.focus();
+    };
     window.addEventListener("pointerdown", close);
-    return () => window.removeEventListener("pointerdown", close);
+    window.addEventListener("keydown", closeOnEscape);
+    return () => {
+      window.removeEventListener("pointerdown", close);
+      window.removeEventListener("keydown", closeOnEscape);
+    };
   }, [moreOpen]);
 
   /** 切换双会话浏览器模式：若当前会话已接入桌面浏览器且未处于接管中，立即同步切换后端分区 */
@@ -952,7 +1080,7 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
     const group = worktrees.find(group => group.items.some(item => item.key === key));
     if (group) setExpandedGroups(prev => ({ ...prev, [group.key]: true }));
     setSelectedDiffKey(key);
-    setRightTab("diff");
+    selectRightTab("diff");
     requestAnimationFrame(() => document.querySelector(".right-content .diff-file-row.active")?.scrollIntoView({ block: "center" }));
   };
   const workflowApprovalAttention = resolveWorkflowApprovalAttention(
@@ -1038,11 +1166,13 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
           (tab.id === "browser" && browserState?.handoffRequired ? "handoff-alert " : "") +
           (tab.id === "orchestration" && hasActiveWorkflow ? "orch-live-tab" : "")}
         aria-pressed={inMenu ? undefined : activeTab === tab.id}
+        tabIndex={inMenu ? -1 : undefined}
         title={tab.label + badge}
         onClick={() => {
           closeDeliverable();
-          setRightTab(tab.id);
-          if (inMenu) setMoreOpen(false);
+          selectRightTab(tab.id);
+          // 选中后菜单卸载，焦点回触发器（带当前工具指示），不落到 body。
+          if (inMenu) closeMoreMenu(true);
         }}
       >
         <span>{tab.label}</span>
@@ -1066,8 +1196,14 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
           <div className="right-tabs" onKeyDown={focusAdjacentButton}>
             {primaryRightTabs.map(tab => renderRightTab(tab))}
             {moreRightTabs.length > 0 && (
-              <div className="right-more-wrap">
+              <div className="right-more-wrap" onBlur={event => {
+                // 焦点移出菜单（含 Tab 到下一个控件）即关闭，不留悬空菜单。
+                if (moreOpen && !event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                  setMoreOpen(false);
+                }
+              }}>
                 <button
+                  ref={moreTriggerRef}
                   type="button"
                   className={"right-tab right-more-trigger " + (secondaryActive ? "active" : "")}
                   aria-haspopup="menu"
@@ -1077,16 +1213,35 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
                     if (!moreOpen) requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(".right-tools-menu .right-tab")?.focus());
                   }}
                   onKeyDown={event => {
-                    if (event.key !== "Escape" || !moreOpen) return;
-                    event.preventDefault();
-                    setMoreOpen(false);
-                    event.currentTarget.focus();
+                    if (event.key === "Escape" && moreOpen) {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      closeMoreMenu(true);
+                    } else if ((event.key === "ArrowDown" || event.key === "ArrowUp") && !moreOpen) {
+                      event.preventDefault();
+                      setMoreOpen(true);
+                      const last = event.key === "ArrowUp";
+                      requestAnimationFrame(() => {
+                        const items = document.querySelectorAll<HTMLButtonElement>(".right-tools-menu .right-tab");
+                        items[last ? items.length - 1 : 0]?.focus();
+                      });
+                    }
                   }}
                 >
                   <span>更多</span>{secondaryActive && <span className="tab-indicator live" aria-label="当前工具在更多菜单中" />}
                 </button>
                 {moreOpen && (
-                  <div className="right-tools-menu" role="menu" aria-label="更多工作工具" onKeyDown={focusAdjacentButton}>
+                  <div className="right-tools-menu" role="menu" aria-label="更多工作工具"
+                    onKeyDown={event => {
+                      if (event.key === "Escape") {
+                        // Esc 分层：先关菜单并回焦触发器，stopPropagation 防同一次按键连抽屉一起关。
+                        event.preventDefault();
+                        event.stopPropagation();
+                        closeMoreMenu(true);
+                        return;
+                      }
+                      focusAdjacentButton(event, "vertical");
+                    }}>
                     {moreRightTabs.map(tab => renderRightTab(tab, true))}
                   </div>
                 )}
@@ -1095,7 +1250,9 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
           </div>
           <button type="button" className="icon-btn" aria-label="收起工作面板" title="收起工作面板" onClick={() => {
             toggleRightPanel();
-            document.querySelector<HTMLButtonElement>(".panel-switch")?.focus();
+            // 窄窗抽屉态触发器在 inert 标题栏中，解除 inert 后再恢复焦点。
+            restoreFocusAfterRender(() =>
+              document.querySelector<HTMLButtonElement>(".panel-switch"));
           }}>
             <X size={16} />
           </button>
@@ -1106,10 +1263,21 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
         </div>}
         <div className="right-content" key={deliverable ? "file" : "tabs"} hidden={rightTab === "files"}>
           {deliverable && <DeliverablePanel key={deliverableSelectionKey(deliverable)} file={deliverable} close={closeDeliverable} />}
+          {rightTab === "overview" && !activeSession && (
+            <section className="session-overview-page overview-empty" aria-label="当前会话概览">
+              <h3>还没有活动会话</h3>
+              <p>新建或选择一个会话后，这里会汇总状态、步骤、变更与费用。</p>
+              <button type="button" className="btn btn-accent" onClick={() => void createSession()}>
+                新建会话
+              </button>
+            </section>
+          )}
           {rightTab === "overview" && activeSession && (
             <SessionOverviewPanel
               status={overviewStatus}
-              attention={overviewStatus !== "运行中" && overviewStatus !== "空闲"}
+              tone={overviewStatusTone(overviewStatus)}
+              failureActionLabel={overviewFailureLabel}
+              onFailure={openOverviewFailure}
               harnessLabel={resolveHarnessDisplayMeta(activeHarness, harnesses).shortLabel}
               modelLabel={overviewModel}
               workspaceName={activeSession.workspaceName}
@@ -1139,61 +1307,26 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
                   card?.focus({ preventScroll: true });
                 });
               }}
-              onReview={() => setRightTab("review")}
-              onBrowser={() => setRightTab("browser")}
-              onOrchestration={() => setRightTab("orchestration")}
-              onDiff={() => setRightTab("diff")}
-              onFiles={() => setRightTab("files")}
+              onReview={() => selectRightTab("review")}
+              onBrowser={() => selectRightTab("browser")}
+              onOrchestration={() => selectRightTab("orchestration")}
+              onDiff={() => selectRightTab("diff")}
+              onFiles={() => selectRightTab("files")}
             />
           )}
           {/* Tab 1: 代码与 Diff（完整对接 /snapshots 与撤销接口） */}
           {rightTab === "diff" && (
             <>
-              {activeSession && <RecoveryPanel key={activeSession.id} sessionId={activeSession.id} />}
+              {activeSession && <RecoveryPanel key={"recovery-" + activeSession.id} sessionId={activeSession.id} />}
               {activeSession && (
-                <details className="session-overview" key={activeSession.id} open={!diffFocusRequest}>
-                  <summary>会话概览
-                    <span className={overviewStatus === "运行中" || overviewStatus === "空闲" ? "" : "needs-action"}>
-                      {overviewStatus}
-                    </span>
-                  </summary>
-                  <div className="overview-line">
-                    <strong>{resolveHarnessDisplayMeta(activeHarness, harnesses).shortLabel}</strong>
-                    <span>{activeSession.workspaceName}</span>
-                  </div>
-                  <div className="overview-line">权限<span>{resolvePermissionModeMeta(activePermissionMode).label}</span></div>
-                  {synced && sessionStats.lastContextTokens > 0 && sessionStats.contextWindow > 0 && (
-                    <div className="overview-line">上下文
-                      <span>{sessionStats.contextEstimated ? "约 " : ""}
-                        {sessionStats.lastContextTokens.toLocaleString()} / {sessionStats.contextWindow.toLocaleString()}
-                      </span>
-                    </div>
-                  )}
-                  {synced && pendingApprovals.length > 0 && (
-                    <button className="btn btn-subtle" onClick={() => {
-                      if (overlay) toggleRightPanel();
-                      requestAnimationFrame(() => {
-                        const card = document.querySelector<HTMLElement>(".approval-card-dock");
-                        if (card) {
-                          card.scrollIntoView({ block: "nearest" });
-                          card.focus({ preventScroll: true });
-                        } else pushToast("请在对话输入区上方查看审批", "info");
-                      });
-                    }}>查看待确认操作 · {pendingApprovals.length}</button>
-                  )}
-                  {synced && messageQueue && messageQueue.items.length > 0 &&
-                    <p>{messageQueue.paused ? "队列已暂停" : "等待发送"} · {messageQueue.items.length} 条</p>}
-                  {reviewStats.total > 0 &&
-                    <button className="overview-line" onClick={() => setRightTab("review")}>
-                      评审进度 <span>{reviewStats.done} / {reviewStats.total} →</span>
-                    </button>}
-                  {browserState?.handoffRequired &&
-                    <button className="btn btn-subtle" onClick={() => setRightTab("browser")}>浏览器等待接管</button>}
-                  {latestWorkflowRun &&
-                    <button className="overview-line" onClick={() => setRightTab("orchestration")}>
-                      编排 <span>查看运行详情 →</span>
-                    </button>}
-                </details>
+                <button type="button" key={"overview-strip-" + activeSession.id}
+                  className="overview-status-strip" onClick={() => selectRightTab("overview")}>
+                  <span>会话概览</span>
+                  <span className={overviewStatus === "运行中" || overviewStatus === "空闲" ? "" : "needs-action"}>
+                    {overviewStatus}
+                  </span>
+                  <span aria-hidden="true">→</span>
+                </button>
               )}
               <div className="change-heading">
                 <strong>会话变更</strong>
@@ -1777,7 +1910,7 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
                   <button
                     type="button"
                     role="tab"
-                    aria-selected={selectedBrowserMode === "work"}
+                    aria-selected={selectedBrowserMode === "work"} tabIndex={selectedBrowserMode === "work" ? 0 : -1}
                     className={`browser-mode-btn ${selectedBrowserMode === "work" ? "active" : ""}`}
                     disabled={browserBusy || Boolean(browserState?.handoffRequired)}
                     onClick={() => handleSwitchBrowserMode("work")}
@@ -1788,7 +1921,7 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
                   <button
                     type="button"
                     role="tab"
-                    aria-selected={selectedBrowserMode === "ephemeral"}
+                    aria-selected={selectedBrowserMode === "ephemeral"} tabIndex={selectedBrowserMode === "ephemeral" ? 0 : -1}
                     className={`browser-mode-btn ${selectedBrowserMode === "ephemeral" ? "active" : ""}`}
                     disabled={browserBusy || Boolean(browserState?.handoffRequired)}
                     onClick={() => handleSwitchBrowserMode("ephemeral")}
@@ -2100,7 +2233,7 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
                   {worktreeActions(group)}
                 </section>
               ))}
-              <RelatedFiles key={activeSession.id} sessionId={activeSession.id} onFiles={() => setRightTab("files")} />
+              <RelatedFiles key={activeSession.id} sessionId={activeSession.id} onFiles={() => selectRightTab("files")} />
             </div>
           )}
           {rightTab === "orchestration" && showTopology && (
@@ -2421,74 +2554,45 @@ export const RightPanel: React.FC<{ overlay?: boolean }> = ({ overlay = false })
         />
       )}
 
-      {/* 40901 外部修改冲突强制覆盖确认弹窗 */}
+      {/* 40901 外部修改冲突强制覆盖确认弹窗（原生模态，初始焦点在取消） */}
       {conflictAction && (
-        <div className="modal-backdrop" onClick={() => {
-          if (!confirmingConflict) setConflictAction(null);
-        }}>
-          <div className="dialog-card conflict-dialog" role="dialog" aria-modal="true"
-            aria-labelledby="file-conflict-title" onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <strong id="file-conflict-title" style={{ color: "var(--amber)" }}>
-                {conflictAction.kind === "worktree_merge"
-                  ? "⚠ 检测到 Worktree 合并文件冲突 (40901)"
-                  : "⚠ 检测到文件外部修改冲突 (40901)"}
-              </strong>
-              <button
-                type="button"
-                className="icon-btn"
-                aria-label="关闭"
-                title="关闭"
-                disabled={confirmingConflict}
-                onClick={() => {
-                  if (!confirmingConflict) setConflictAction(null);
-                }}
-              >
-                ✕
-              </button>
-            </div>
-            <div className="conflict-dialog-copy">
-              <p>{conflictAction.message}</p>
-              {(conflictAction.kind === "single_snapshot" || conflictAction.kind === "single_checkpoint") && (
-                <p style={{ marginTop: 6, fontFamily: "var(--font-mono)", fontSize: "var(--ui-font-detail)" }}>
-                  目标文件：{conflictAction.filePath}
-                </p>
-              )}
-              {conflictAction.kind === "worktree_merge" && (
-                <p style={{ marginTop: 6, fontFamily: "var(--font-mono)", fontSize: "var(--ui-font-detail)" }}>
-                  子任务：{conflictAction.taskRole}
-                  {conflictAction.worktreeBranch ? ` (${conflictAction.worktreeBranch})` : ""}
-                </p>
-              )}
-            </div>
-            {conflictAction.preview?.files.length
-              ? <FileConflictCompare preview={conflictAction.preview} />
-              : <div className="conflict-preview-unavailable" role="alert">
-                没有取得可比较的新内容，本次先阻止强制覆盖。请关闭后重试；文件仍保持原样。
-              </div>}
-            <p className="conflict-destructive-note">
-              {conflictAction.kind === "worktree_merge"
-                ? "确认后将以 Worktree 待合入内容覆盖主工作区的冲突文件。"
-                : "确认后将用上方待写入内容覆盖当前文件，手工编辑会丢失。"}
-            </p>
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-              <button type="button" className="btn btn-subtle" disabled={confirmingConflict}
-                onClick={() => setConflictAction(null)}>
-                {conflictAction.kind === "worktree_merge" ? "取消合并" : "取消回滚"}
-              </button>
-              <button
-                type="button"
-                className="btn btn-danger"
-                disabled={confirmingConflict || !conflictAction.preview?.files.length}
-                onClick={() => void handleConfirmForceRevert()}
-              >
-                {confirmingConflict
-                  ? "正在写入…"
-                  : conflictAction.kind === "worktree_merge" ? "确认强制覆盖合并" : "确认强制覆盖回滚"}
-              </button>
-            </div>
+        <FileConflictDialog
+          titleId="file-conflict-title"
+          title={conflictAction.kind === "worktree_merge"
+            ? "⚠ 检测到 Worktree 合并文件冲突 (40901)"
+            : "⚠ 检测到文件外部修改冲突 (40901)"}
+          busy={confirmingConflict}
+          confirmDisabled={!conflictAction.preview?.files.length}
+          cancelLabel={conflictAction.kind === "worktree_merge" ? "取消合并" : "取消回滚"}
+          confirmLabel={conflictAction.kind === "worktree_merge" ? "确认强制覆盖合并" : "确认强制覆盖回滚"}
+          onCancel={() => setConflictAction(null)}
+          onConfirm={() => void handleConfirmForceRevert()}
+        >
+          <div className="conflict-dialog-copy">
+            <p>{conflictAction.message}</p>
+            {(conflictAction.kind === "single_snapshot" || conflictAction.kind === "single_checkpoint") && (
+              <p style={{ marginTop: 6, fontFamily: "var(--font-mono)", fontSize: "var(--ui-font-detail)" }}>
+                目标文件：{conflictAction.filePath}
+              </p>
+            )}
+            {conflictAction.kind === "worktree_merge" && (
+              <p style={{ marginTop: 6, fontFamily: "var(--font-mono)", fontSize: "var(--ui-font-detail)" }}>
+                子任务：{conflictAction.taskRole}
+                {conflictAction.worktreeBranch ? ` (${conflictAction.worktreeBranch})` : ""}
+              </p>
+            )}
           </div>
-        </div>
+          {conflictAction.preview?.files.length
+            ? <FileConflictCompare preview={conflictAction.preview} />
+            : <div className="conflict-preview-unavailable" role="alert">
+              没有取得可比较的新内容，本次先阻止强制覆盖。请关闭后重试；文件仍保持原样。
+            </div>}
+          <p className="conflict-destructive-note">
+            {conflictAction.kind === "worktree_merge"
+              ? "确认后将以 Worktree 待合入内容覆盖主工作区的冲突文件。"
+              : "确认后将用上方待写入内容覆盖当前文件，手工编辑会丢失。"}
+          </p>
+        </FileConflictDialog>
       )}
     </>
   );

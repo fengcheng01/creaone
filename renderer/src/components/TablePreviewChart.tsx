@@ -48,8 +48,8 @@ function buildChartOption(
   reduceMotion: boolean
 ): EChartsCoreOption {
   const rootStyles = getComputedStyle(document.documentElement);
-  const accent = cssToken(rootStyles, "--accent", "#3454c5");
-  const fill = cssToken(rootStyles, "--chart-fill", "rgba(52, 84, 197, 0.16)");
+  const accent = cssToken(rootStyles, "--accent", "#087866");
+  const fill = cssToken(rootStyles, "--chart-fill", "rgba(8, 120, 102, 0.16)");
   const panel = cssToken(rootStyles, "--bg-elevated", "#ffffff");
   const border = cssToken(rootStyles, "--border-hairline", "#e5e7ec");
   const primary = cssToken(rootStyles, "--text-primary", "#20232b");

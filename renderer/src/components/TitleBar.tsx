@@ -15,7 +15,9 @@ import { requestLeaveDagStudio } from "../utils/dagStudioNavigation";
 export const TitleBar: React.FC<{
   leftCollapsed: boolean;
   onToggleLeft: () => void;
-}> = ({ leftCollapsed, onToggleLeft }) => {
+  /** 窄窗抽屉打开时标题栏不可达，避免焦点走到遮罩之后。 */
+  inert?: boolean;
+}> = ({ leftCollapsed, onToggleLeft, inert = false }) => {
   const {
     theme,
     mainView,
@@ -218,7 +220,7 @@ export const TitleBar: React.FC<{
 
   return (
     <>
-      <header className="titlebar">
+      <header className="titlebar" inert={inert}>
         {/* 左侧：Mac 红黄绿灯 + 品牌标识 + 极简 Runtime 状态灯 */}
         <div className="tb-left">
           <div className="mac-lights" title="macOS 窗口控件">
@@ -251,7 +253,7 @@ export const TitleBar: React.FC<{
             type="button"
             className="pill-badge runtime-pill"
             aria-label={`本地服务 ${statusText}，配置连接`}
-            title={runtimeError ? `Runtime 异常：${runtimeError}（点击配置）` : `本地 Runtime 运行中 · ${statusText}（点击查看连接）`}
+            data-tooltip={runtimeError ? `Runtime 异常：${runtimeError}（点击配置）` : `本地 Runtime 运行中 · ${statusText}（点击查看连接）`}
             onClick={handleOpenConnModal}
           >
             <span
@@ -268,7 +270,7 @@ export const TitleBar: React.FC<{
 
           {mainView === "chat" && (
             <button className="icon-btn sidebar-toggle" onClick={onToggleLeft}
-              title={leftCollapsed ? "展开侧栏" : "收起侧栏"} aria-label="切换侧栏" aria-expanded={!leftCollapsed}>
+              data-tooltip={leftCollapsed ? "展开侧栏" : "收起侧栏"} aria-label={leftCollapsed ? "展开侧栏" : "收起侧栏"} aria-expanded={!leftCollapsed}>
               <PanelLeft size={17} />
             </button>
           )}
@@ -286,7 +288,7 @@ export const TitleBar: React.FC<{
 
         <div className="tb-right">
           {mainView === "chat" && activeSession && !sourceTask && (
-            <button type="button" className="icon-btn titlebar-find" aria-label="会话内查找" title="会话内查找"
+            <button type="button" className="icon-btn titlebar-find" aria-label="会话内查找" data-tooltip="会话内查找"
               onClick={() => document.querySelector<HTMLButtonElement>(".main-stage .message-find")?.click()}>
               <Search size={16} />
             </button>
@@ -305,9 +307,9 @@ export const TitleBar: React.FC<{
               type="button"
               role="tab"
               data-view="chat"
-              aria-selected={mainView === "chat"}
+              aria-selected={mainView === "chat"} tabIndex={mainView === "chat" ? 0 : -1}
               aria-label="对话"
-              title="对话"
+              data-tooltip="对话"
               className={`titlebar-view-tab ${mainView === "chat" ? "active" : ""}`}
               onClick={() => selectMainView("chat")}
               onKeyDown={handleViewTabKeyDown}
@@ -318,9 +320,9 @@ export const TitleBar: React.FC<{
               type="button"
               role="tab"
               data-view="orchestrator"
-              aria-selected={mainView === "studio" && !dagStudioOpen}
+              aria-selected={mainView === "studio" && !dagStudioOpen} tabIndex={mainView === "studio" && !dagStudioOpen ? 0 : -1}
               aria-label="编排"
-              title={
+              data-tooltip={
                 hasActiveWorkflow
                   ? latestWorkflow?.status === "awaiting_approval"
                     ? "编排 · 待审批"
@@ -344,9 +346,9 @@ export const TitleBar: React.FC<{
               type="button"
               role="tab"
               data-view="dag"
-              aria-selected={mainView === "studio" && dagStudioOpen}
+              aria-selected={mainView === "studio" && dagStudioOpen} tabIndex={mainView === "studio" && dagStudioOpen ? 0 : -1}
               aria-label="自由流程"
-              title="自由流程：配置角色、连线、触发方式并查看运行"
+              data-tooltip="自由流程：配置角色、连线、触发方式并查看运行"
               className={`titlebar-view-tab ${mainView === "studio" && dagStudioOpen ? "active" : ""}`}
               onClick={() => selectMainView("dag")}
               onKeyDown={handleViewTabKeyDown}
@@ -359,7 +361,7 @@ export const TitleBar: React.FC<{
               type="button"
               className="icon-btn panel-switch"
               onClick={handlePanelClick}
-              title={
+              data-tooltip={
                 rightCollapsed
                   ? `${panelLabel}${!attention && diffTimeline.totalFiles > 0 ? ` · ${diffTimeline.totalFiles} 处变更` : ""}`
                   : "收起工作面板"
@@ -376,11 +378,11 @@ export const TitleBar: React.FC<{
               )}
             </button>
           )}
-          <button className="icon-btn" onClick={toggleTheme} title="切换主题" aria-label="切换主题">
+          <button className="icon-btn" onClick={toggleTheme} data-tooltip="切换主题" aria-label="切换主题">
             {theme === "light" ? <Moon size={16} /> : <Sun size={16} />}
           </button>
           {(leftCollapsed || mainView === "studio") && (
-            <button className="icon-btn" title="设置" aria-label="设置" onClick={() => openSettings("models")}>
+            <button className="icon-btn" data-tooltip="设置" aria-label="设置" onClick={() => openSettings("models")}>
               <Settings2 size={17} />
             </button>
           )}

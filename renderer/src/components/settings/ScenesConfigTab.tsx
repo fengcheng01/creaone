@@ -156,7 +156,7 @@ export const ScenesConfigTab: React.FC = () => {
   return (
     <>
       {/* 1. 工作场景列表头部与新增入口 */}
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 4 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 4 }} data-setting-id="scene-templates">
         <span style={{ fontSize: "var(--ui-font-control)", fontWeight: 600 }}>
           工作场景配置（共 {scenes.length} 个，可在对话输入框底部下拉切换）
         </span>

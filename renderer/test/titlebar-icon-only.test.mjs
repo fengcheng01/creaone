@@ -10,11 +10,11 @@ test('顶部工作区导航始终纯图标，保留中文悬停提示和无障�
   assert.equal(tabs.length, 3);
   for (const [i, label] of ['对话', '编排', '自由流程'].entries()) {
     assert.ok(tabs[i][1].includes(`aria-label="${label}"`));
-    assert.match(tabs[i][1], /\btitle=/);
+    assert.match(tabs[i][1], /\bdata-tooltip=/);
     assert.match(tabs[i][2], /<(?:MessageSquare|Workflow|GitBranch)\s/);
     assert.doesNotMatch(tabs[i][2], /[\u4e00-\u9fff]/u);
   }
   const css = read('../src/styles/workbench-slim.css');
   assert.doesNotMatch(css, /\.view-caption\b/);
-  assert.match(css, /\.titlebar \.titlebar-view-tab\s*\{[^}]*width:\s*30px/);
+  assert.match(css, /\.titlebar \.titlebar-view-tab\s*\{[^}]*width:\s*32px/);
 });

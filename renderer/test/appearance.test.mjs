@@ -160,7 +160,7 @@ test("首屏按实时系统主题、分设字号和动态效果渲染，显式�
   const { theme, reducedMotion } = resolveAppearance(current, dark.matches, motion.matches);
   applyAppearance(current, theme, reducedMotion);
   assert.deepEqual(root.dataset, { theme: "dark", reducedMotion: "on" });
-  assert.equal(root.style.backgroundColor, "#101010");
+  assert.equal(root.style.backgroundColor, "#15181b");
   assert.equal(root.style["--ui-font-size"], "17.5px");
   assert.equal(root.style["--code-font-family"], '"Menlo", var(--system-mono)');
   assert.equal(root.style["--content-font-weight"], "500");

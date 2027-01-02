@@ -198,7 +198,7 @@ export const ShortcutsTab: React.FC = () => {
   };
 
   return (
-    <div className="shortcuts-settings">
+    <div className="shortcuts-settings" data-setting-id="shortcuts">
       <form className="ext-card shortcut-card" onSubmit={(event) => void handleSaveAppShortcuts(event)}>
         <div className="ext-top">
           <div className="shortcut-card-title">
